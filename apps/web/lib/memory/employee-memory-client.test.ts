@@ -397,7 +397,11 @@ describe('native memory tab lifetime', () => {
     });
     const attempt = client.remove(record);
     const request = await sent;
-    expect(request).toMatchObject({ method: 'DELETE', keepalive: true });
+    expect(request).toMatchObject({
+      method: 'DELETE',
+      headers: { accept: 'application/json' },
+    });
+    expect(request.keepalive).toBe(true);
     expect(request.signal).toBeUndefined();
     expect(JSON.parse(request.body as string)).toMatchObject({
       idempotencyKey: expect.any(String),
@@ -409,7 +413,12 @@ describe('native memory tab lifetime', () => {
     await expect(reopened.remove(record)).rejects.toBeInstanceOf(
       MemoryClientError,
     );
-    settle(new Response(null, { status: 204 }));
+    settle(
+      Response.json({
+        status: 'recorded',
+        operationKey: JSON.parse(request.body as string).idempotencyKey,
+      }),
+    );
     await expect(attempt).resolves.toBeNull();
     expect(fetcher).toHaveBeenCalledOnce();
     expect(writes.size).toBe(0);

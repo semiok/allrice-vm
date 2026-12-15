@@ -1,3 +1,4 @@
+import { nativeDispatchInboxOutcome } from './account-capabilities/native-proof.js';
 import { getEventListeners, once } from 'node:events';
 import { randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
@@ -1712,6 +1713,36 @@ const insertion: SessionEvent = {
   time: 0,
   data: { target: 'next-turn', start: 0, inserted: [prompt] },
 };
+
+it('attests dispatch absence only from a complete exact Guest journal', () => {
+  const target = {
+    source: 'prompt' as const,
+    requestId: 'issued-request',
+    scopeId: 'fixture-scope',
+  };
+  expect(nativeDispatchInboxOutcome(log([]), target)).toEqual({
+    kind: 'not-accepted',
+  });
+  expect(nativeDispatchInboxOutcome(log([insertion]), target)).toMatchObject({
+    kind: 'accepted',
+    receipt: { messageId: prompt.id, cursor: 0 },
+  });
+  expect(
+    nativeDispatchInboxOutcome(log([insertion]), {
+      ...target,
+      scopeId: 'other',
+    }),
+  ).toEqual({ kind: 'unknown' });
+  expect(nativeDispatchInboxOutcome(log([insertion], 1), target)).toEqual({
+    kind: 'unknown',
+  });
+  expect(
+    nativeDispatchInboxOutcome(
+      log([{ ...insertion, seq: SessionSeq(3) }]),
+      target,
+    ),
+  ).toEqual({ kind: 'unknown' });
+});
 const start: SessionEvent = {
   type: 'turn/start',
   seq: SessionSeq(1),

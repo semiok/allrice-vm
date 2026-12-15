@@ -1,6 +1,7 @@
 import { DataAccessError } from '@allrice/database';
 import {
   EmployeeMemoryListQuerySchema,
+  EmployeeMemoryMutationInputSchema,
   MemoryDetailQueryProjectionSchema,
 } from '@allrice/contracts';
 import { getRequestContext } from '../../../../../lib/identity/session';
@@ -99,15 +100,19 @@ export async function DELETE(
     const workspaceId = new URL(request.url).searchParams.get('workspaceId');
     if (!workspaceId) throw new DataAccessError('not_found');
     const { id } = await route.params;
+    const body = EmployeeMemoryMutationInputSchema.parse(await request.json());
     await personalEmployeeMemory.withdraw(
       context,
-      { target: { workspaceId, memoryId: id }, body: await request.json() },
+      { target: { workspaceId, memoryId: id }, body },
       request.signal,
     );
-    return new Response(null, {
-      status: 204,
-      headers: { 'cache-control': 'private, no-store' },
-    });
+    const headers = { 'cache-control': 'private, no-store', vary: 'Accept' };
+    if (request.headers.get('accept') === 'application/json')
+      return Response.json(
+        { status: 'recorded', operationKey: body.idempotencyKey },
+        { headers },
+      );
+    return new Response(null, { status: 204, headers });
   } catch (error) {
     const response = storageErrorResponse(error);
     response.headers.set('cache-control', 'private, no-store');

@@ -14,6 +14,8 @@ import type { DEntryGoalPauseIntent } from '../d-entry-goal-evidence.ts';
 import type { Active } from './transitions.ts';
 
 export type Source = DEntryTaskSource;
+export const terminalTurnKey = 'nativeTerminalTurn';
+export const dispatchReplayedKey = 'nativeDispatchReplayed';
 export type Row = {
   id: string;
   position: string;
@@ -73,6 +75,7 @@ export type DEntryTaskExecutionTransition = Readonly<{
   previousState: DEntryTaskQueueState;
   previousAttempt: DEntryQueuedNativeAttempt | null;
   priorNoAcceptance: boolean;
+  closeUnconfirmedDispatch?: true;
   notAcceptedReceiptId: string | null;
   acceptance: DEntryTaskNativeAcceptance | null;
   state: DEntryTaskQueueState;

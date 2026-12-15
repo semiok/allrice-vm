@@ -170,7 +170,13 @@ export function apply(
         }
         await setTimeout(25, undefined, { signal });
       }
-      const last = ' A6-' + employee + '-complete';
+      const last =
+        ' A6-' +
+        employee +
+        '-complete' +
+        (keepaliveHistoryCount
+          ? '\n\n## 快照示例\n\n**重点**\n\n| 项目 | 数量 |\n| --- | --- |\n| 销量 | 42 |\n\n[来源](https://example.invalid/source)\n\n![远程图片](https://example.invalid/sample.png)'
+          : '');
       yield { type: 'text-delta', index: 0, text: last };
       yield {
         type: 'block-end',

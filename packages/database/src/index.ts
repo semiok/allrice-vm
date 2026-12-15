@@ -207,6 +207,7 @@ export { readOfficialResource } from './platform-content/vocational-skill-source
 export {
   dEntryDataObjectId,
   publishDEntryNativeData,
+  readDEntryWorkspaceExportReceipt,
   stageDEntryNativeData,
   type RenderedDEntryData,
 } from './d-entry-data-publication.ts';

@@ -122,6 +122,66 @@ describe('account workbench directory', () => {
     expect(state.getDirectory()?.roots).toHaveLength(0);
   });
 
+  it('updates authorized task outcomes on later pages without replacing roots or advancing pagination', () => {
+    const { state } = fixture();
+    const rows = Array.from({ length: 201 }, (_, index) => ({
+      root: {
+        ...projection.roots[0]!,
+        threadId: crypto.randomUUID(),
+        nativeSessionId: `native-${index}`,
+      },
+    })).map(({ root }) => ({
+      root,
+      row: { ...projection.workspace.sessions[0]!, id: root.threadId },
+    }));
+    function page(
+      selection: typeof rows,
+      nextCursor: string | null,
+    ): AccountDirectory {
+      return {
+        ...projection,
+        revision: 2,
+        nextCursor,
+        roots: selection.map(({ root }) => root),
+        workspace: {
+          ...projection.workspace,
+          sessions: selection.map(({ row }) => row),
+        },
+      };
+    }
+    const later = rows[200]!;
+    state.publish(page(rows.slice(0, 200), 'page2'));
+    expect(state.publish(page([later], 'page3'), 'page2')).toBe(true);
+    const roots = state.getDirectory()!.roots;
+    const taskStatus = page([later], null);
+    taskStatus.taskStatusFor = [later.root.nativeSessionId];
+    taskStatus.workspace.sessions[0] = {
+      ...later.row,
+      nativeTask: { state: 'succeeded', terminalTurn: 3 },
+    };
+    expect(state.publish({ ...taskStatus, revision: 1 })).toBe(false);
+    expect(state.getDirectory()!.roots).toBe(roots);
+    expect(state.publish(taskStatus)).toBe(true);
+    expect(state.getDirectory()!.workspace.sessions[200]?.nativeTask).toEqual({
+      state: 'succeeded',
+      terminalTurn: 3,
+    });
+    expect(state.getDirectory()!.roots[200]).toBe(roots[200]);
+    expect(state.getDirectory()!.roots[0]).toBe(roots[0]);
+    expect(state.getCursor()).toBe('page3');
+
+    expect(
+      state.publish({
+        ...page([], null),
+        taskStatusFor: [later.root.nativeSessionId],
+      }),
+    ).toBe(true);
+    expect(roots[200]?.signal.aborted).toBe(true);
+    expect(roots[0]?.signal.aborted).toBe(false);
+    expect(state.getDirectory()!.roots).toHaveLength(200);
+    expect(state.getCursor()).toBe('page3');
+  });
+
   it('does not publish an unrelated VM root and invalidates grants on account abort', () => {
     const { owner, state, root } = fixture();
     const before = root()!;

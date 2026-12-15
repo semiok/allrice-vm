@@ -31,6 +31,7 @@ type Facts = Readonly<{
   cursor: number;
   observedCursor: number;
   terminal: 'succeeded' | 'failed' | null;
+  terminalTurn?: number;
 }>;
 
 export type NativeInboxLookup = (
@@ -47,7 +48,7 @@ export type NativeInboxLookup = (
       scopeId?: string;
     }>
 ) &
-  Readonly<{ teamReturn?: true; steered?: true }>;
+  Readonly<{ teamReturn?: true; steered?: true; terminalDetails?: true }>;
 
 export type NativeDelegationInboxLookup = Readonly<
   | { requestId: string; scopeId: string; messageId?: never; legacy?: never }
@@ -246,6 +247,7 @@ export function nativeInboxFacts(
   const accepted = insertion ?? input;
   if (!accepted) return null;
   let terminal: Facts['terminal'] = null;
+  let terminalTurn: number | undefined;
   if (input) {
     const start = events.findLast(
       (event) =>
@@ -263,9 +265,11 @@ export function nativeInboxFacts(
       ended.data.turn === start.data.turn &&
       (wanted.source !== 'delegation' ||
         ended.data.reason.kind !== 'interrupted')
-    )
+    ) {
       terminal =
         ended.data.reason.kind === 'completed' ? 'succeeded' : 'failed';
+      if (wanted.terminalDetails) terminalTurn = ended.data.turn;
+    }
   } else if (messageId) {
     if (
       (wanted.source === 'delegation' &&
@@ -285,6 +289,7 @@ export function nativeInboxFacts(
     cursor: accepted.seq,
     observedCursor: events.at(-1)!.seq,
     terminal,
+    ...(terminalTurn !== undefined && { terminalTurn }),
   };
 }
 
@@ -336,6 +341,37 @@ export async function readAccountNativeInbox(
     throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
   signal.throwIfAborted();
   return facts;
+}
+
+/** A complete, flushed journal can attest absence after the original wire
+ * scope joined. Any occurrence of the request with a different or ambiguous
+ * scope rules out a negative receipt. */
+export function nativeDispatchInboxOutcome(
+  journal: NativeInboxInspection,
+  wanted: {
+    source: 'prompt' | 'delegation';
+    requestId: string;
+    scopeId: string;
+  },
+) {
+  if (journal.events.some((event, index) => event.seq !== index))
+    return { kind: 'unknown' as const };
+  const receipt = nativeInboxFacts(journal, wanted);
+  if (receipt) return { kind: 'accepted' as const, receipt };
+  if (
+    journal.events.some((event) => {
+      if (event.type === 'agent/inbox/spliced')
+        return event.data.inserted.some(({ source }) =>
+          matchesNativeRequest(source, { requestId: wanted.requestId }),
+        );
+      return (
+        event.type === 'user/message' &&
+        matchesNativeRequest(event.data.source, { requestId: wanted.requestId })
+      );
+    })
+  )
+    return { kind: 'unknown' as const };
+  return { kind: 'not-accepted' as const };
 }
 
 export function nativeDelegationReceipt(

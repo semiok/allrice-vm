@@ -987,6 +987,15 @@ class Scope implements Projection {
       this.startFollowRead();
     return this.pendingPageRefresh ?? this.followRead ?? this.catalogReading;
   }
+  private pendingPublicationRead(
+    chain: ReadonlyMap<SessionId, SessionSummary>,
+  ) {
+    // Keep pending page authorization ahead of the exact live-header check.
+    if (this.pendingPageRefresh) return this.pendingPageRefresh;
+    const live = this.host.liveFollowChain(chain);
+    if (live === false) throw followDenied();
+    return live ? undefined : this.pendingFollowRead();
+  }
   async claimFollowPublication(
     followId: string,
     frameId: string,
@@ -998,11 +1007,17 @@ class Scope implements Projection {
     const offer = publication.offer;
     if (!offer || offer.id !== frameId) throw followDenied();
     const active = AbortSignal.any([signal, follow.signal, this.abort.signal]);
-    let pending;
-    while ((pending = this.pendingFollowRead()))
+    for (;;) {
+      active.throwIfAborted();
+      const pending = this.pendingPublicationRead(follow.chain);
+      if (!pending) break;
       await waitForRead(pending, active);
-    active.throwIfAborted();
-    if (publication.offer !== offer || this.archivedFollow(follow.chain))
+    }
+    if (
+      !this.active ||
+      publication.offer !== offer ||
+      this.archivedFollow(follow.chain)
+    )
       throw followDenied();
     const deadline = this.host.holdFollowPublication(follow.chain.keys());
     publication.offer = undefined;
@@ -1065,6 +1080,10 @@ class Scope implements Projection {
         this.follows.add(follow);
         this.scheduleFollowRead(this.followObservedAt);
         return {
+          pendingRead: () =>
+            publication
+              ? this.pendingPublicationRead(chain)
+              : this.pendingFollowRead(),
           offer(value: JsonValue) {
             if (!publication) return { value };
             if (publication.offer) throw followDenied();
@@ -1295,6 +1314,24 @@ class PrincipalService extends TypertRemoteService {
         await read.task.catch(() => {});
       }
     }
+  }
+  /** Undefined leaves cold or unavailable facts to the native catalog.
+   * Each header belongs to the already-authorized, exact follow chain. */
+  liveFollowChain(chain: ReadonlyMap<SessionId, SessionSummary>) {
+    const sessions = this.hostContext.get('sessions');
+    if (!sessions) return;
+    for (const [id, original] of chain) {
+      const current = sessions.get(id)?.header;
+      if (!current) return;
+      if (
+        current.id !== id ||
+        (current.origin ?? 'session') !== (original.origin ?? 'session') ||
+        current.parentSession !== (original.parentSessionId ?? undefined) ||
+        current.cwd !== original.cwd
+      )
+        return false;
+    }
+    return true;
   }
   holdFollowPublication(ids: SessionId | Iterable<SessionId>) {
     if (!this.publicationPins) throw followDenied();
@@ -2525,7 +2562,7 @@ class PrincipalService extends TypertRemoteService {
         if (next.done) break;
         if (followWatch) {
           let checking;
-          while (!active.aborted && (checking = scope.pendingFollowRead())) {
+          while (!active.aborted && (checking = followWatch.pendingRead())) {
             try {
               await waitForRead(checking, active);
             } catch (error) {

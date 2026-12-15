@@ -1,6 +1,6 @@
 import { StatusNotice } from '@allrice/ui/workbench';
-import { Button, InlineEditor } from '@deepseek-ai/dsh-client-ui-primitives';
-import { useLayoutEffect, useRef, useState } from 'react';
+import { Button } from '@deepseek-ai/dsh-client-ui-primitives';
+import { useState, type ReactNode } from 'react';
 import css from './employee-new-session-guide.module.css';
 
 export function NewSessionGreeting({
@@ -18,40 +18,50 @@ export function NewSessionGreeting({
   );
 }
 
-export function PendingNewSession({
-  name,
-  draft,
-  onDraft,
-  onEditable,
-}: {
-  name?: string;
-  draft: string;
-  onDraft(value: string): void;
-  onEditable?(): void;
-}) {
-  const [text, setText] = useState(draft);
-  const focused = useRef(false);
-  useLayoutEffect(() => {
-    if (focused.current) return;
-    focused.current = true;
-    onEditable?.();
-  }, [onEditable]);
+export function PendingNewSession({ guide }: { guide?: ReactNode }) {
   return (
-    <section className={css.shell} aria-label="新会话">
-      <div className={`${css.column} ${css.home}`}>
-        <NewSessionGreeting name={name}>可以先输入问题。</NewSessionGreeting>
-        <div className={css.preparingDraftFrame}>
-          <InlineEditor
-            label="输入问题"
-            value={text}
-            onChange={(value) => {
-              setText(value);
-              onDraft(value);
-            }}
-            onSave={() => {}}
-            onCancel={() => {}}
-          />
+    <section
+      className={css.shell}
+      aria-label="新建对话"
+      aria-busy="true"
+      data-allrice-new-session-pending={guide ? 'cached' : 'cold'}
+    >
+      <div className={css.scroll}>
+        <div className={`${css.column} ${css.home}`}>
+          {guide ?? (
+            <div role="status" aria-label="正在创建会话">
+              <div
+                className={`${css.welcome} ${css.skeletonGreeting}`}
+                aria-hidden="true"
+              >
+                <span className={css.skeletonPulse} />
+                <span className={css.skeletonPulse} />
+              </div>
+              <div className={css.grid} data-guide-pages="3" aria-hidden="true">
+                {(['industry', 'apps', 'guide'] as const).map((page) => (
+                  <div
+                    key={page}
+                    className={`${css.card} ${css.pendingCard}`}
+                    data-guide-page={page}
+                  >
+                    <span
+                      className={`${css.visualField} ${css.skeletonPulse}`}
+                    />
+                    <span className={`${css.copy} ${css.skeletonCardText}`}>
+                      <span className={css.skeletonPulse} />
+                      <span className={css.skeletonPulse} />
+                    </span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
         </div>
+      </div>
+      <div className={`${css.column} ${css.pendingDock}`} aria-hidden="true">
+        <div
+          className={`${css.preparingDraftFrame} ${guide ? css.cachedDraftFrame : css.skeletonPulse}`}
+        />
       </div>
     </section>
   );

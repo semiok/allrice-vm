@@ -7,6 +7,8 @@ export {
   IconButton,
   StatusNotice,
   Switch,
+  ToolFlowStatus,
+  UserMessageBubble,
   type ButtonProps,
 } from './primitives';
 export { Tabs, TabsContent, TabsList, TabsTrigger } from './tabs';

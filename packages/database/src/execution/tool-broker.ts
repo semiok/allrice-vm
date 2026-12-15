@@ -32,11 +32,7 @@ import {
   type DEntryOperationLease,
 } from '../d-entry-operation-lease.ts';
 import { withDEntryToolOperationPolicy } from '../d-entry-tool-operation.ts';
-import {
-  withDEntryDataAction,
-  type DEntryDataAction,
-  type DEntryDataTool,
-} from '../d-entry-data-action.ts';
+import type { DEntryDataAction } from '../d-entry-data-action.ts';
 import {
   getCompanyMaterialForExecution,
   recordCompanyDerivation,
@@ -493,28 +489,27 @@ export function registerDEntryToolExport(
   );
 }
 
+/** Only the already authorized, SQL-only native publication transaction calls
+ * this writer. Its withDEntryDataAction fence remains held through commit. */
 export function registerDEntryDataExport(
   input: Omit<
     RegisterToolBrokerExportInput,
     'context' | 'sessionId' | 'platformTestRunId' | 'sourceFile'
   >,
   authority: DEntryDataAction,
-  tool: DEntryDataTool,
   tx: TransactionSql,
 ) {
   const { organizationId, workspaceId, personId, threadId } =
     authority.claim.session;
-  return withDEntryDataAction(tx, authority, tool, async ({ runId }) =>
-    registerScopedToolExport({ ...input, sessionId: threadId }, tx, {
-      dataOnly: true,
-      context: {
-        organizationId,
-        workspaceId,
-        policySnapshot: { subjectId: personId },
-        runId,
-      },
-    }),
-  );
+  return registerScopedToolExport({ ...input, sessionId: threadId }, tx, {
+    dataOnly: true,
+    context: {
+      organizationId,
+      workspaceId,
+      policySnapshot: { subjectId: personId },
+      runId: authority.runId,
+    },
+  });
 }
 
 type ExportScope = {

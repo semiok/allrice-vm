@@ -2,7 +2,12 @@
 
 import { Button as BaseButton } from '@base-ui/react/button';
 import { Switch as BaseSwitch } from '@base-ui/react/switch';
-import { forwardRef, type ComponentPropsWithRef, type ReactNode } from 'react';
+import {
+  forwardRef,
+  type ComponentPropsWithoutRef,
+  type ComponentPropsWithRef,
+  type ReactNode,
+} from 'react';
 import { classes } from './class-name';
 import styles from './workbench.module.css';
 
@@ -154,5 +159,30 @@ export function StatusNotice({
       data-tone={tone}
       className={classes(styles.notice, className)}
     />
+  );
+}
+
+/** Status text uses the same typography as a DSH tool step. */
+export function ToolFlowStatus({
+  as: Element = 'p',
+  className,
+  ...props
+}: ComponentPropsWithoutRef<'div'> & { as?: 'p' | 'div' }) {
+  return (
+    <Element
+      {...props}
+      role="status"
+      className={classes(styles.toolFlowStatus, className)}
+    />
+  );
+}
+
+/** A read-only user bubble for a transcript displayed outside a live Session. */
+export function UserMessageBubble({
+  className,
+  ...props
+}: ComponentPropsWithRef<'p'>) {
+  return (
+    <p {...props} className={classes(styles.userMessageBubble, className)} />
   );
 }

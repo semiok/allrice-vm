@@ -925,6 +925,277 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               },
             };
           };
+          const slideArgs = {
+            format: 'pptx',
+            fileName: '季度总结 (完成).pptx',
+            content: '# 季度交付\n实际数据 42',
+          };
+          const warnings = vi
+            .spyOn(console, 'warn')
+            .mockImplementation(() => {});
+          try {
+            const unsupported = await executeVocationalCall(
+              callTool('workspace.export.create', {
+                ...slideArgs,
+                parentObjectId: word.objectId,
+              }),
+            );
+            expect(unsupported).toMatchObject({
+              outcome: 'rejected',
+              code: 'EXPORT_PARENT_UNAVAILABLE',
+            });
+            expect(warnings).toHaveBeenCalledWith(
+              '[person-vm.vocational] failed',
+              {
+                tool: 'workspace.export.create',
+                stage: 'dispatch',
+                errorCode: 'EXPORT_PARENT_UNAVAILABLE',
+                aborted: false,
+              },
+            );
+            expect(
+              await db`select id from allrice_storage_objects where owner_id=${personId} and category='exports'`,
+            ).toEqual([{ id: word.objectId }]);
+            const writing = deferred();
+            const finishWrite = deferred();
+            const put = LocalStorageAdapter.prototype.put;
+            const write = vi
+              .spyOn(LocalStorageAdapter.prototype, 'put')
+              .mockImplementationOnce(async function (
+                this: LocalStorageAdapter,
+                ...args
+              ) {
+                writing.resolve();
+                await finishWrite.promise;
+                return put.apply(this, args);
+              });
+            const publishing = executeVocationalCall(
+              callTool('workspace.export.create', slideArgs),
+            );
+            try {
+              expect(await Promise.race([writing.promise, publishing])).toBe(
+                undefined,
+              );
+              await db.begin(async (tx) => {
+                const [blocker] = await tx<{ pid: number }[]>`
+                  select pg_backend_pid() pid from allrice_runs
+                  where id=${runId} for share`;
+                expect(blocker).toBeDefined();
+                finishWrite.resolve();
+                await vi.waitFor(
+                  async () => {
+                    await tx`select pg_stat_clear_snapshot()`;
+                    const [row] = await tx<{ blocked: boolean }[]>`
+                      select exists (select 1 from pg_stat_activity
+                        where ${blocker!.pid} = any(pg_blocking_pids(pid))) blocked`;
+                    expect(row!.blocked).toBe(true);
+                  },
+                  { timeout: 1_500 },
+                );
+              });
+              await publishing;
+              expect(write).toHaveBeenCalledOnce();
+            } finally {
+              finishWrite.resolve();
+              await publishing.catch(() => {});
+              write.mockRestore();
+            }
+            const slide = await publishing;
+            expect(slide.outcome).toBe('result');
+            const presentation = JSON.parse(slide.text);
+            expect(presentation).toMatchObject({
+              fileName: slideArgs.fileName,
+              downloadUrl: expect.stringContaining('%28'),
+            });
+            const originalBegin = db.begin;
+            const afterStaging = (
+              replace: (args: unknown[]) => Promise<unknown>,
+            ) => {
+              let staged = false;
+              const put = LocalStorageAdapter.prototype.put;
+              const storageWrite = vi
+                .spyOn(LocalStorageAdapter.prototype, 'put')
+                .mockImplementationOnce(async function (
+                  this: LocalStorageAdapter,
+                  ...args
+                ) {
+                  await put.apply(this, args);
+                  staged = true;
+                });
+              const transaction = vi.spyOn(db, 'begin').mockImplementation(((
+                ...args: unknown[]
+              ) => {
+                if (!staged) return Reflect.apply(originalBegin, db, args);
+                staged = false;
+                return replace(args);
+              }) as typeof db.begin);
+              return { storageWrite, transaction };
+            };
+
+            const finalCheck = deferred();
+            const releaseCheck = deferred();
+            const cancelled = new AbortController();
+            const cancellation = afterStaging((args) => {
+              const callback = args.pop() as (
+                tx: Parameters<Parameters<typeof db.begin>[1]>[0],
+              ) => Promise<unknown>;
+              return Reflect.apply(originalBegin, db, [
+                ...args,
+                (tx: Parameters<typeof callback>[0]) =>
+                  callback(
+                    new Proxy(tx, {
+                      apply(target, receiver, values) {
+                        const query = Reflect.apply(target, receiver, values);
+                        const fragments = values[0];
+                        if (
+                          !Array.isArray(fragments) ||
+                          !fragments
+                            .join('?')
+                            .includes('::timestamptz>clock_timestamp()') ||
+                          !fragments[0].startsWith('select 1')
+                        )
+                          return query;
+                        return (async () => {
+                          const rows = await query;
+                          finalCheck.resolve();
+                          await releaseCheck.promise;
+                          return rows;
+                        })();
+                      },
+                    }),
+                  ),
+              ]);
+            });
+            const interrupted = executeVocationalCall({
+              ...callTool('workspace.export.create', {
+                ...slideArgs,
+                fileName: 'cancel-at-authority.pptx',
+              }),
+              signal: cancelled.signal,
+            });
+            // Capture early rejection as well if the final SQL is never reached.
+            try {
+              expect(
+                await Promise.race([finalCheck.promise, interrupted]),
+              ).toBeUndefined();
+              cancelled.abort();
+              releaseCheck.resolve();
+              await expect(interrupted).rejects.toMatchObject({
+                name: 'AbortError',
+              });
+              expect(
+                await db`select id from allrice_deliverable_versions
+                where session_id=${f.a.threadId} and file_name='cancel-at-authority.pptx'`,
+              ).toHaveLength(0);
+            } finally {
+              cancelled.abort();
+              releaseCheck.resolve();
+              await interrupted.catch(() => {});
+              cancellation.transaction.mockRestore();
+              cancellation.storageWrite.mockRestore();
+            }
+
+            for (const lostReceipt of [false, true]) {
+              const originalArgs = {
+                ...slideArgs,
+                fileName: lostReceipt
+                  ? 'receipt-later.pptx'
+                  : 'receipt-now.pptx',
+              };
+              const original = callTool(
+                'workspace.export.create',
+                originalArgs,
+              );
+              const receipt = runtimePolicyDigest([
+                nativeSessionId,
+                1,
+                original.fact.callId,
+              ]);
+              const lost = afterStaging(async (args) => {
+                await Reflect.apply(originalBegin, db, args);
+                if (lostReceipt) {
+                  // The publication committed. Make the automatic read miss
+                  // its deadline too, then recover using the returned receipt.
+                  lost.transaction.mockRejectedValueOnce(
+                    Object.assign(Error('receipt read offline'), {
+                      code: 'CONNECTION_CLOSED',
+                    }),
+                  );
+                }
+                throw Object.assign(Error('COMMIT response lost'), {
+                  code: 'CONNECTION_CLOSED',
+                });
+              });
+              try {
+                const outcome = await executeVocationalCall(original);
+                if (lostReceipt) {
+                  expect(outcome).toMatchObject({
+                    outcome: 'rejected',
+                    code: 'EXPORT_RESULT_UNCONFIRMED',
+                    text: expect.stringContaining(receipt),
+                  });
+                } else {
+                  expect(outcome.outcome).toBe('result');
+                }
+                const recovered = await executeVocationalCall(original);
+                expect(recovered.outcome).toBe('result');
+                const checked = await executeVocationalCall(
+                  callTool('workspace.export.create', {
+                    ...originalArgs,
+                    receipt,
+                  }),
+                );
+                expect(checked).toMatchObject({
+                  outcome: 'result',
+                  text: recovered.text,
+                });
+                if (!lostReceipt) expect(outcome.text).toBe(recovered.text);
+                const wrong = await executeVocationalCall(
+                  callTool('workspace.export.create', {
+                    ...originalArgs,
+                    content: 'different',
+                    receipt,
+                  }),
+                );
+                expect(wrong).toMatchObject({
+                  outcome: 'rejected',
+                  code: 'EXPORT_RESULT_UNCONFIRMED',
+                });
+                expect(lost.storageWrite).toHaveBeenCalledOnce();
+                expect(
+                  await db`select id from allrice_deliverable_versions
+                  where session_id=${f.a.threadId} and file_name=${originalArgs.fileName}`,
+                ).toEqual([{ id: JSON.parse(recovered.text).versionId }]);
+              } finally {
+                lost.transaction.mockRestore();
+                lost.storageWrite.mockRestore();
+              }
+            }
+            for (const [objectId, file, text] of [
+              [word.objectId, 'word/document.xml', '42'],
+              [presentation.objectId, 'ppt/slides/slide1.xml', '季度交付'],
+            ]) {
+              const [stored] = await db<
+                { object_key: string; state: string }[]
+              >`
+                select object_key,state from allrice_storage_objects where id=${objectId}
+              `;
+              expect(stored?.state).toBe('ready');
+              const files = unzipSync(
+                await readFile(join(isolated.storageRoot, stored!.object_key)),
+              );
+              expect(Buffer.from(files[file]!).toString()).toContain(text);
+            }
+            expect(warnings).not.toHaveBeenCalledWith(
+              '[person-vm.vocational] failed',
+              expect.objectContaining({
+                tool: 'workspace.export.create',
+                errorCode: 'UNKNOWN',
+              }),
+            );
+          } finally {
+            warnings.mockRestore();
+          }
           const documentCall = (args: Record<string, unknown>) =>
             callTool('workspace.document.read', args);
           await expect(
@@ -1068,9 +1339,16 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             await Promise.allSettled([parallel]);
             gatedStorage.mockRestore();
           }
-          await expect(executeVocationalCall(call)).rejects.toThrow(
-            'D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE',
-          );
+          await expect(executeVocationalCall(call)).resolves.toEqual(flushed);
+          await expect(
+            executeVocationalCall({
+              ...call,
+              args: {
+                ...call.args,
+                content: 'different arguments for the same native call',
+              },
+            }),
+          ).rejects.toThrow('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
           await expect(
             executeVocationalCall({
               ...call,

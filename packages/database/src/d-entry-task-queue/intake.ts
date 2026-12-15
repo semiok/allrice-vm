@@ -1,3 +1,4 @@
+import { dispatchReplayedKey, terminalTurnKey } from './types.ts';
 import { isDeepStrictEqual } from 'node:util';
 import type { TransactionSql } from 'postgres';
 import {
@@ -589,10 +590,10 @@ export function createIntakeMethods(
           and vm_id=${binding.vmId} and native_session_id=${binding.nativeSessionId}
           and ${
             source === 'delegation'
-              ? tx`((input - 'nativeDispatchScopeId' - ${dEntryTaskModelSelectionKey} - 'teamReturnAuthorization' - 'teamReturnDisclosedMemberIds') #- '{delegation,callId}') =
+              ? tx`((input - ${terminalTurnKey} - ${dispatchReplayedKey} - 'nativeDispatchScopeId' - ${dEntryTaskModelSelectionKey} - 'teamReturnAuthorization' - 'teamReturnDisclosedMemberIds') #- '{delegation,callId}') =
                 ((${tx.json(input.input)}::jsonb - 'teamReturnAuthorization') #- '{delegation,callId}')`
               : source === 'prompt'
-                ? tx`input - 'teamReturnDismissed' - ${dEntryTaskModelSelectionKey} - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey} = ${tx.json(input.input)}::jsonb`
+                ? tx`input - ${terminalTurnKey} - ${dispatchReplayedKey} - 'teamReturnDismissed' - ${dEntryTaskModelSelectionKey} - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey} = ${tx.json(input.input)}::jsonb`
                 : tx`input=${tx.json(input.input)}`
           }`;
       if (!prior) throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');

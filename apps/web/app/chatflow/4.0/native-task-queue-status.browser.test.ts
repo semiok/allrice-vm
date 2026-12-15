@@ -276,6 +276,36 @@ suite(
           const queue = page.getByRole('group', { name: '任务队列' });
           const status = queue.getByText('执行结果未确认', { exact: true });
           await status.waitFor();
+          for (const width of [1440, 390]) {
+            await page.setViewportSize({ width, height: 800 });
+            await page.goto(
+              origin +
+                '/?' +
+                new URLSearchParams({
+                  ...ids,
+                  theme,
+                  shell: '1',
+                  firstPrompt: '1',
+                }),
+            );
+            await status.waitFor();
+            const checking = page.locator(
+              '[data-allrice-first-prompt="checking"]',
+            );
+            await checking.getByRole('button', { name: '核对状态' }).waitFor();
+            const [banner, reference, composer] = await Promise.all([
+              checking.boundingBox(),
+              queue.boundingBox(),
+              page.locator('[data-composer-card]').boundingBox(),
+            ]);
+            expect(banner && reference && composer).toBeTruthy();
+            for (const target of [reference!, composer!]) {
+              expect(Math.abs(banner!.x - target.x)).toBeLessThanOrEqual(0.5);
+              expect(
+                Math.abs(banner!.x + banner!.width - (target.x + target.width)),
+              ).toBeLessThanOrEqual(0.5);
+            }
+          }
           // Even while the 2 queued items are collapsed by default, uncertain row stays visible!
           const header = queue.getByRole('button', { name: /2 条排队消息/ });
           expect(await header.getAttribute('aria-expanded')).toBe('false');

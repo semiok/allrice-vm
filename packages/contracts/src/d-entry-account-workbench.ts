@@ -9,8 +9,13 @@ import {
 import { EmployeeAccentColorSchema } from './employee-colors.ts';
 import { UuidSchema } from './common.ts';
 import { DEntryAccountWorkbenchRootSchema } from './d-entry-employee-session.ts';
-import { DEntryTaskSteerRequestSchema } from './d-entry-task-queue.ts';
+import {
+  DEntryTaskQueueStateSchema,
+  DEntryTaskSteerRequestSchema,
+} from './d-entry-task-queue.ts';
 import { z } from 'zod';
+
+export const dEntryNewSessionTitle = '新建对话';
 
 /** Shared by the account Host launch and released profile capture. General
  * workspace file operations are separate from conversation attachments. */
@@ -83,12 +88,20 @@ export const accountDirectorySchema = z.strictObject({
         archivedAt: z.null(),
         pinnedAt: z.string().nullable().optional(),
         running: z.boolean().optional(),
+        nativeTask: z
+          .object({
+            state: DEntryTaskQueueStateSchema,
+            terminalTurn: z.int().nonnegative().optional(),
+          })
+          .optional(),
         teamSession: z.boolean().optional(),
       }),
     ),
   }),
   roots: z.array(DEntryAccountWorkbenchRootSchema),
   nextCursor: z.string().min(1).nullable().optional(),
+  // Same-revision refresh of already authorized roots. It does not advance pagination.
+  taskStatusFor: z.array(z.string().min(1).max(512)).min(1).max(200).optional(),
 });
 
 export const accountBootstrapSchema = z.strictObject({

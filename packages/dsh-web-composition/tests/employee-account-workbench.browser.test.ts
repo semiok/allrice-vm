@@ -668,6 +668,27 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
               );
             });
           const firstBubble = await bubble(a.nativeSessionId);
+          const rowStyle = (row: ReturnType<typeof page.getByRole>) =>
+            row.evaluate((element) => {
+              const style = getComputedStyle(element);
+              const title = getComputedStyle(element.children[1]!);
+              const time = getComputedStyle(element.children[2]!);
+              return [
+                style.height,
+                style.padding,
+                style.borderRadius,
+                style.backgroundColor,
+                title.fontSize,
+                title.fontWeight,
+                title.lineHeight,
+                time.fontSize,
+                time.fontWeight,
+                time.lineHeight,
+              ];
+            });
+          const selectedStyle = await rowStyle(
+            page.locator('[data-row-key^="session:"][aria-selected="true"]'),
+          );
           const newConversation = page.getByRole('button', {
             name: '和 产品策划 开新会话',
           });
@@ -679,15 +700,27 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           });
           await newConversation.click();
           const pendingWelcome = page.getByRole('region', {
-            name: '新会话',
+            name: '新建对话',
             exact: true,
           });
           await pendingWelcome
-            .getByRole('textbox', { name: '输入问题' })
+            .getByRole('status', { name: '正在创建会话' })
             .waitFor();
-          await page
-            .getByRole('treeitem', { name: /^新会话/, selected: true })
-            .waitFor();
+          expect(await pendingWelcome.getByRole('textbox').count()).toBe(0);
+          const placeholder = page.getByRole('treeitem', {
+            name: /^新建对话/,
+            selected: true,
+          });
+          await placeholder.waitFor();
+          expect(await rowStyle(placeholder)).toEqual(selectedStyle);
+          await page.emulateMedia({ reducedMotion: 'reduce' });
+          expect(
+            await pendingWelcome
+              .locator('[data-guide-page="industry"] > span')
+              .first()
+              .evaluate((element) => getComputedStyle(element).animationName),
+          ).toBe('none');
+          await page.emulateMedia({ reducedMotion: 'no-preference' });
           await newConversation.click();
           expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(1);
           await page.evaluate(async () => {
@@ -5049,9 +5082,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ).toEqual([]);
           await guideCard.click();
           await captureNewSessionGuide(page, browser.version(), 'guide');
-          await guide
-            .getByRole('button', { name: '返回新会话', exact: true })
-            .click();
+          const guideBack = guide.getByRole('button', {
+            name: '返回新会话',
+            exact: true,
+          });
+          const guideHeading = guide.getByRole('heading', {
+            name: '使用指南',
+            exact: true,
+          });
+          await expect
+            .poll(async () => {
+              const button = await guideBack.boundingBox();
+              const heading = await guideHeading.boundingBox();
+              return button && heading
+                ? Math.abs(button.x - heading.x)
+                : Infinity;
+            })
+            .toBeLessThanOrEqual(0.5);
+          expect(await guideBack.getAttribute('data-slot')).toBe(
+            'workbench-button',
+          );
+          await guideBack.click();
           await exerciseScienceGuide(page, editor(roots[0]!), {
             organizationId,
             workspaceId,
@@ -8480,8 +8531,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await pendingOrdinary.close();
               }
 
-              // Back changes the address before A can open. B is still the
-              // visible root when its employee details launch BrandMedia again.
+              // Back presents A while the account still owns B's grant for
+              // launching BrandMedia from that employee's details.
               for (const outcome of [
                 'open',
                 'back',
@@ -8535,10 +8586,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   const pendingComposer = page.locator(
                     `[data-conversation-session="${pendingB.nativeSessionId}"] [data-composer-input]`,
                   );
-                  await pendingComposer.waitFor();
-                  expect(
-                    await pendingComposer.getAttribute('aria-disabled'),
-                  ).toBe('true');
+                  await page
+                    .getByRole('heading', { name: unloadedTitle, exact: true })
+                    .waitFor();
+                  await page
+                    .getByRole('status')
+                    .filter({ hasText: '载入历史...' })
+                    .waitFor();
+                  expect(await pendingComposer.isVisible()).toBe(false);
                   await openDetails('数据分析');
                   if (outcome === 'preflight-back') {
                     const checks = await inventory();
@@ -10970,14 +11025,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ).toBe(200);
             expect(page.url()).toBe(previousUrl);
             const welcome = page.getByRole('region', {
-              name: '新会话',
+              name: '新建对话',
               exact: true,
             });
-            await welcome.getByRole('textbox', { name: '输入问题' }).waitFor();
-            const openingDraft = '等待期间写下这条草稿';
-            await welcome
-              .getByRole('textbox', { name: '输入问题' })
-              .fill(openingDraft);
+            await welcome.waitFor();
+            expect(
+              await welcome.getAttribute('data-allrice-new-session-pending'),
+            ).toBe('cached');
+            expect(await welcome.getByRole('textbox').count()).toBe(0);
             expect(await composer(pendingB).isVisible()).toBe(false);
             expect(await editor(created).count()).toBe(0);
             const presented = await page.evaluate(() =>
@@ -10990,6 +11045,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               (url) => url.searchParams.get('threadId') === created.threadId,
             );
             await editor(created).waitFor();
+            const openingDraft = '会话就绪后写下这条草稿';
+            await editor(created).fill(openingDraft);
             await expect
               .poll(() => editor(created).textContent())
               .toBe(openingDraft);

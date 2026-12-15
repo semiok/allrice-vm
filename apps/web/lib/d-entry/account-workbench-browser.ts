@@ -1,3 +1,4 @@
+import { parseRemoteStreamServerMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import {
   BrandMediaWorkspaceBootstrapResultSchema,
   DEntryDelegationStatusesSchema,
@@ -815,7 +816,7 @@ export function createAccountWorkbenchBrowser(
   ) {
     const previous = directoryRevision;
     const before = directory.getDirectory();
-    if (!cursor)
+    if (!cursor && !snapshot.taskStatusFor)
       directoryRevision = renewed
         ? snapshot.revision
         : Math.max(previous, snapshot.revision);
@@ -823,7 +824,8 @@ export function createAccountWorkbenchBrowser(
       const published = directory.publish(snapshot, cursor, renewed);
       if (
         published &&
-        (directoryMateriallyChanged(before, snapshot) ||
+        ((!snapshot.taskStatusFor &&
+          directoryMateriallyChanged(before, snapshot)) ||
           (hostRoot && hostRoot !== knownRoot(hostRoot.target)))
       )
         invalidateStartupReadRpcs();
@@ -2037,9 +2039,27 @@ export function createAccountWorkbenchBrowser(
     .object({
       type: z.literal('open'),
       endpoint: z.literal('session/follow'),
+      streamId: z.string().min(1).max(256),
       payload: z.object({ args: z.looseObject({}) }),
     })
     .loose();
+
+  // Shared across the physical socket replacement for an opening follow.
+  const followRetries = new Map<string, { until: number; attempts: number }>();
+  function takeFollowRetry(address: string) {
+    const now = performance.now();
+    for (const [key, retry] of followRetries)
+      if (retry.until <= now) followRetries.delete(key);
+    const retry = followRetries.get(address);
+    if (retry) {
+      if (retry.attempts >= 2) return false;
+      retry.attempts++;
+      return true;
+    }
+    if (followRetries.size >= 64) return false;
+    followRetries.set(address, { until: now + 20_000, attempts: 1 });
+    return true;
+  }
 
   let readStopBoundary: ((sessionId: string) => number | undefined) | undefined;
   const workbench: EmployeeAccountWorkbenchPort = {
@@ -2823,25 +2843,45 @@ export function createAccountWorkbenchBrowser(
           brandMedia: '1',
           displaySnapshots: '1',
         }).toString();
+        const follows = new Map<string, { address: string; opened: boolean }>();
         class AccountSocket extends WebSocket {
           override send(data: Parameters<WebSocket['send']>[0]) {
-            if (teamSessions.size && typeof data === 'string') {
-              let decoded: unknown;
-              try {
-                decoded = JSON.parse(data);
-              } catch {
-                return super.send(data);
-              }
-              const frame = streamOpen.safeParse(decoded);
-              const teamThreadId = frame.success && nativeHistory(frame.data);
-              if (frame.success && teamThreadId) {
+            if (typeof data !== 'string') return super.send(data);
+            let decoded: unknown;
+            try {
+              decoded = JSON.parse(data);
+            } catch {
+              return super.send(data);
+            }
+            const frame = streamOpen.safeParse(decoded);
+            if (frame.success) {
+              const { args } = frame.data.payload;
+              const request = args.request;
+              if (
+                follows.size < 64 &&
+                request &&
+                typeof request === 'object' &&
+                'address' in request &&
+                request.address
+              )
+                follows.set(frame.data.streamId, {
+                  address: JSON.stringify(request.address),
+                  opened: false,
+                });
+              const teamThreadId =
+                teamSessions.size && nativeHistory(frame.data);
+              if (teamThreadId)
                 return super.send(
                   JSON.stringify({
                     ...frame.data,
                     payload: { ...frame.data.payload, teamThreadId },
                   }),
                 );
-              }
+            } else {
+              const cancelled = z
+                .object({ type: z.literal('cancel'), streamId: z.string() })
+                .safeParse(decoded);
+              if (cancelled.success) follows.delete(cancelled.data.streamId);
             }
             return super.send(data);
           }
@@ -2862,11 +2902,61 @@ export function createAccountWorkbenchBrowser(
           if (typeof event.data !== 'string') return;
           if (!event.data.startsWith(accountFramePrefix)) {
             if (
-              !signal.aborted &&
-              socket === connecting &&
-              !peer.controller.signal.aborted
+              signal.aborted ||
+              socket !== connecting ||
+              peer.controller.signal.aborted
             )
-              handleNativeMuxInvalidationFrame(event.data);
+              return;
+            if (
+              follows.size &&
+              (event.data.startsWith('{"type":"error"') ||
+                event.data.startsWith('{"type":"end"') ||
+                [...follows.values()].some(({ opened }) => !opened))
+            ) {
+              let frame;
+              try {
+                frame = parseRemoteStreamServerMessage(event.data);
+              } catch {
+                // DSH still owns carrier protocol failures.
+              }
+              const follow = frame && follows.get(frame.streamId);
+              if (follow && frame) {
+                if (frame.type === 'item') {
+                  follow.opened = true;
+                } else {
+                  follows.delete(frame.streamId);
+                  if (
+                    frame.type === 'error' &&
+                    frame.error.code === 'gateway/unavailable' &&
+                    frame.error.message === 'ENTRY_ACTION_UNAVAILABLE' &&
+                    'stage' in frame.error.details &&
+                    [
+                      'follow-claim-timeout',
+                      'follow-pin-expired',
+                      'follow-host-busy',
+                    ].includes(String(frame.error.details.stage)) &&
+                    takeFollowRetry(follow.address)
+                  ) {
+                    event.stopImmediatePropagation();
+                    // An established DSH journal repairs its own cursor on
+                    // stream loss. Before its baseline, use DSH's carrier
+                    // reconnect to get a fresh authenticated opening read.
+                    if (follow.opened)
+                      connecting.dispatchEvent(
+                        new MessageEvent('message', {
+                          data: JSON.stringify({
+                            type: 'end',
+                            streamId: frame.streamId,
+                          }),
+                        }),
+                      );
+                    else connecting.close(4000, 'follow reconnect');
+                    return;
+                  }
+                }
+              }
+            }
+            handleNativeMuxInvalidationFrame(event.data);
             return;
           }
           event.stopImmediatePropagation();

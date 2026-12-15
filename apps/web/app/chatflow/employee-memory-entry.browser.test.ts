@@ -1,6 +1,11 @@
 /** Real tenant/detail/DSH memory UI; synthetic HTTP only, no DB or model. */
 import { mkdir, writeFile } from 'node:fs/promises';
-import { createServer, type Server } from 'node:http';
+import {
+  createServer,
+  type IncomingMessage,
+  type Server,
+  type ServerResponse,
+} from 'node:http';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
@@ -72,6 +77,8 @@ function memoryPage(
 
 suite('U1 employee details personal-memory entry', () => {
   let browser: Browser, server: Server, origin: string;
+  let deleteOverHttp:
+    ((req: IncomingMessage, res: ServerResponse) => Promise<void>) | undefined;
   const evidence = resolve('.local/met246-memory-entry');
   beforeAll(async () => {
     const require = createRequire(import.meta.url);
@@ -95,6 +102,16 @@ suite('U1 employee details personal-memory entry', () => {
     );
     server = createServer((req, res) => {
       const path = new URL(req.url!, 'http://localhost').pathname;
+      if (
+        deleteOverHttp &&
+        req.method === 'DELETE' &&
+        path.startsWith('/api/v1/memories/')
+      ) {
+        void deleteOverHttp(req, res).catch((error: unknown) =>
+          res.destroy(error as Error),
+        );
+        return;
+      }
       const asset = assets.get(path);
       res.setHeader(
         'Content-Type',
@@ -150,6 +167,27 @@ suite('U1 employee details personal-memory entry', () => {
     const deleteGate = new Promise<void>((resolve) => {
       releaseDelete = resolve;
     });
+    const receipt = (body: { idempotencyKey: string }) => ({
+      status: 'recorded',
+      operationKey: body.idempotencyKey,
+    });
+    if (mode === 'live-delete') {
+      deleteOverHttp = async (req, res) => {
+        expect(req.headers.accept).toBe('application/json');
+        expect(req.headers['x-allrice-expected-session-id']).toBe(id(100));
+        const chunks = [];
+        for await (const chunk of req) chunks.push(chunk);
+        const body = JSON.parse(Buffer.concat(chunks).toString());
+        deletions.push(body);
+        await deleteGate;
+        deleted = true;
+        res.writeHead(200, {
+          'content-type': 'application/json',
+          'cache-control': 'private, no-store',
+        });
+        res.end(JSON.stringify(receipt(body)));
+      };
+    }
     let releaseFirstDetail!: () => void;
     const firstDetail = new Promise<void>((resolve) => {
       releaseFirstDetail = resolve;
@@ -194,13 +232,15 @@ suite('U1 employee details personal-memory entry', () => {
       if (!path.includes('/memories')) return route.fulfill(json({}, 404));
       expect(request.headers()['x-allrice-expected-session-id']).toBe(id(100));
       if (request.method() === 'DELETE') {
-        deletions.push(request.postDataJSON());
+        if (mode === 'live-delete') return route.continue();
+        const body = request.postDataJSON();
+        deletions.push(body);
         await deleteGate;
         if (mode === 'unreceived-delete') return route.abort('failed');
         deleted = true;
         if (mode === 'lost-delete-receipt' || mode === 'pending-delete-check')
           return route.abort('failed');
-        return route.fulfill({ status: 204 });
+        return route.fulfill(json(receipt(body)));
       }
       if (path.endsWith('/memories/check')) {
         const body = request.postDataJSON();
@@ -436,7 +476,18 @@ suite('U1 employee details personal-memory entry', () => {
     }
   });
   it('keeps a delete in flight through dismissal and refresh, and submits it once with the original CAS', async () => {
-    const { page, button, deletions, releaseDelete } = await fixture(390);
+    const { page, button, deletions, releaseDelete } = await fixture(
+      390,
+      'live-delete',
+    );
+    const failed: string[] = [];
+    page.on('requestfailed', (request) => {
+      if (request.method() === 'DELETE')
+        failed.push(request.failure()?.errorText ?? '');
+    });
+    const completed = page.waitForEvent('requestfinished', {
+      predicate: (request) => request.method() === 'DELETE',
+    });
     try {
       await button('员工记忆').click();
       const memory = page.getByRole('button', { name: /^周报偏好/ });
@@ -463,12 +514,18 @@ suite('U1 employee details personal-memory entry', () => {
       await confirm.waitFor();
       expect(await confirm.isDisabled()).toBe(true);
       releaseDelete();
+      const response = await (await completed).response();
+      expect(response?.status()).toBe(200);
+      expect(response?.ok()).toBe(true);
+      expect(failed).toEqual([]);
       await page.getByText('还没有员工记忆', { exact: true }).waitFor();
       expect(deletions).toHaveLength(1);
       expect(await memory.count()).toBe(0);
     } finally {
       releaseDelete();
+      deleteOverHttp = undefined;
       await page.close();
+      await completed.catch(() => {});
     }
   });
   it('checks a lost delete receipt from the original confirmation without sending another DELETE', async () => {

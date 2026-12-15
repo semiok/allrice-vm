@@ -1,4 +1,12 @@
 import {
+  lockAccountTeamDelegationSender,
+  readAccountDelegationStatuses,
+} from './account-host/delegation.js';
+import {
+  readAccountTaskModelSelection,
+  recordAccountTaskModelSelection,
+} from './account-model-selection.js';
+import {
   changeTeamTaskPlugin,
   lockTeamTaskEmployee,
   readTeamTaskEmployeeVersion,
@@ -301,6 +309,7 @@ import {
   accountTaskDatabaseUnavailable,
   assertEmployeeInboxClaim,
   createEmployeeTaskDispatcher,
+  JoinedAccountInboxOffer,
   retryAccountPromptPreparation,
   type DEntryTaskNativeInbox,
 } from './employee-task-queue.js';
@@ -3395,6 +3404,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const disconnected = new AbortController();
         const receipts = vi.fn<typeof native.call>(async (...args) => {
           const [, command, data, , , pinned] = args;
+          if (
+            command === 'read-dispatch-inbox' &&
+            plansById.get((data as { requestId: string }).requestId)?.fault ===
+              'unknown'
+          )
+            return { kind: 'unknown' };
           const reply = await native.call(...args);
           if (
             command === 'read-inbox' &&
@@ -3691,8 +3706,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           data: { turn: 1, reason: { kind: 'completed' } },
         },
       );
-      await worker.observeRunning(signal);
-      expect(await f.state(first.id)).toBe('running');
+      await vi.waitFor(
+        async () => {
+          await worker.observeRunning(signal);
+          expect(await f.state(first.id)).toBe('running');
+        },
+        { timeout: 3_000 },
+      );
       await worker.observeRunning(signal);
       expect(await f.state(first.id)).toBe('succeeded');
       await expect(worker.dispatchOne(signal)).resolves.toBe(true);
@@ -5233,6 +5253,273 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(f.send).toHaveBeenCalledTimes(1);
   }, 30_000);
 
+  it.for(['accepted', 'replayed', 'exhausted', 'unknown', 'revoked'] as const)(
+    'settles live-Host prompt and delegation dispatches with %s inbox evidence',
+    { timeout: 45_000 },
+    async (scenario, test) => {
+      const f = await setup({
+        productionFence: true,
+        thirdEmployee: 'Queue C',
+      });
+      await openModelGate(test);
+      const { db } = isolated;
+      const host = f.initial;
+      await f.queue.configureAccount(host.personId, 16);
+      const issuer = await f.prompt(f.a);
+      const issued = (await f.queue.arm(
+        host,
+        (await f.queue.reserve(host))!,
+        'dispatch',
+      ))!;
+      expect(await f.queue.accepted(host, issued, acceptance(issued))).toBe(
+        true,
+      );
+      await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+        values (${issuer.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+      await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+        values (${issuer.id},${db.json({
+          employee: { session: f.a, rootNativeSessionId: f.a.nativeSessionId },
+          source: { kind: 'human', loginSessionId: f.context.sessionId },
+        })})`;
+      const { requestId, operationId } = dEntryDelegationDeliveryIds(
+        issuer.id,
+        f.b.employeeInstanceId,
+        'Background review',
+      );
+      const target = await openDEntryAccountThread(
+        f.context,
+        {
+          workspaceId: f.b.workspaceId,
+          employeeInstanceId: f.b.employeeInstanceId,
+        },
+        operationId,
+        signal,
+        async () => {},
+      );
+      const root = await f.sessionAuthority.open(
+        f.context,
+        host,
+        { ...f.b, threadId: target.threadId },
+        signal,
+      );
+      const delegated = await f.queue.enqueueDelegation(
+        host,
+        root,
+        {
+          requestId,
+          input: {
+            delegation: {
+              runId: issuer.id,
+              nativeSessionId: f.a.nativeSessionId,
+              callId: randomUUID(),
+            },
+            request: { content: [{ type: 'text', text: 'Background review' }] },
+          },
+        },
+        signal,
+      );
+      const ordinaryRequestId = randomUUID();
+      const ordinary = await f.prompt(f.c!, ordinaryRequestId);
+      const pageTerminal = randomUUID();
+      if (scenario === 'unknown')
+        await f.hostStore.withWriter(host, ({ tx }) =>
+          recordDEntryA2Write(
+            tx,
+            host,
+            f.jobId,
+            f.c!,
+            pageTerminal,
+            'page-terminal',
+          ),
+        );
+      const attempts = new Map<string, DEntryTaskClaim[]>();
+      const received = new Map<string, ReturnType<typeof acceptance>>();
+      f.send.mockImplementation(async (task) => {
+        const previous = attempts.get(task.id) ?? [];
+        attempts.set(task.id, [...previous, task]);
+        if (
+          scenario === 'accepted' ||
+          (scenario === 'replayed' && previous.length)
+        ) {
+          expect(received.has(task.requestId)).toBe(false);
+          received.set(task.requestId, acceptance(task));
+        }
+        if (scenario === 'replayed' && previous.length)
+          return received.get(task.requestId)!;
+        if (scenario === 'unknown') throw Error('wire outcome lost');
+        throw new JoinedAccountInboxOffer(
+          Error('wire reply lost after scope join'),
+        );
+      });
+      f.observe.mockImplementation(async (task, _active, joined) => {
+        if (task.id === issuer.id) return { kind: 'unknown' };
+        const evidence = received.get(task.requestId);
+        if (evidence && task.attempt?.messageId)
+          return {
+            ...witness(task),
+            kind: 'succeeded',
+            acceptance: evidence,
+            terminalTurn: 1,
+          };
+        if (evidence) {
+          expect(joined).toBe(true);
+          return task.source === 'delegation'
+            ? { ...evidence, kind: 'delegation-receipt', terminal: false }
+            : evidence;
+        }
+        if (scenario === 'unknown') {
+          expect(joined).toBeUndefined();
+          return { kind: 'unknown' };
+        }
+        if (scenario === 'revoked') return { kind: 'revoked' };
+        expect(joined).toBe(true);
+        return { ...witness(task), kind: 'not-accepted', retryable: true };
+      });
+      const denied = async () => {
+        throw new DataAccessError('authorization_denied');
+      };
+      const runtime = createAccountTaskRuntime({
+        host,
+        lifetime: test.signal,
+        store: f.hostStore,
+        authorizePrompt: denied,
+        businessProof: {
+          assertSource: denied,
+          assertBuiltinModule: denied,
+          assertScheduleAdmission: denied,
+        },
+        ports: {
+          sessionAuthority: f.sessionAuthority,
+          sessionNative: f.sessionNative,
+          recoveryAuthority: { withCurrent: denied },
+          nativeInbox: { send: f.send, observe: f.observe, resume: f.resume },
+        },
+      });
+      const succeeded = scenario === 'accepted' || scenario === 'replayed';
+      const expected = succeeded ? 'succeeded' : 'failed';
+      try {
+        await vi.waitFor(
+          async () => {
+            expect(await f.state(ordinary.id)).toBe(expected);
+            expect(await f.state(delegated.id)).toBe(expected);
+          },
+          { timeout: 35_000, interval: 100 },
+        );
+        for (const [id, originalRequest] of [
+          [ordinary.id, ordinaryRequestId],
+          [delegated.id, requestId],
+        ]) {
+          const sent = attempts.get(id!)!;
+          expect(sent.map(({ requestId }) => requestId)).toEqual(
+            scenario === 'replayed' || scenario === 'exhausted'
+              ? [originalRequest, originalRequest]
+              : [originalRequest],
+          );
+          expect(
+            new Set(sent.map(({ attempt }) => attempt!.attemptId)).size,
+          ).toBe(sent.length);
+          expect(
+            sent.every(({ generation }) => generation === host.generation),
+          ).toBe(true);
+        }
+        const readResult = vi.fn(async () => 'Native result');
+        const status = await readAccountDelegationStatuses(
+          host,
+          f.context,
+          delegated.id,
+          signal,
+          { readResult },
+        );
+        expect(status.statuses).toEqual([
+          expect.objectContaining({ id: delegated.id, state: expected }),
+        ]);
+        expect(readResult).toHaveBeenCalledTimes(succeeded ? 1 : 0);
+        if (scenario === 'unknown')
+          expect(
+            await db`select finished_at from allrice_d_entry_a2_write_operations where operation_id=${pageTerminal}`,
+          ).toEqual([{ finished_at: null }]);
+        const [record] =
+          await db`select native_message_id,native_receipt_id,native_prompt_not_accepted
+          from allrice_d_entry_task_queue where id=${ordinary.id}`;
+        expect(record).toEqual({
+          native_message_id: received.get(ordinaryRequestId)?.messageId ?? null,
+          native_receipt_id: succeeded ? expect.any(String) : null,
+          native_prompt_not_accepted: scenario === 'exhausted',
+        });
+        const directory = await readDEntryAccountDirectory(
+          f.context,
+          {
+            workspaceId: f.a.workspaceId,
+            employeeInstanceId: f.a.employeeInstanceId,
+            threadId: f.a.threadId,
+          },
+          host.vmId,
+          signal,
+        );
+        expect(
+          directory.workspace.sessions.find(({ id }) => id === f.c!.threadId)
+            ?.nativeTask,
+        ).toEqual({ state: expected, ...(succeeded && { terminalTurn: 1 }) });
+        expect(received.size).toBe(succeeded ? 2 : 0);
+        expect(f.resume).not.toHaveBeenCalled();
+      } finally {
+        await runtime.close();
+      }
+    },
+  );
+
+  it('preserves model synchronization committed after the original claim when requeuing the exact undelivered request', async () => {
+    const f = await setup();
+    await f.queue.configureAccount(f.initial.personId, 1);
+    await f.prompt(f.a);
+    const armed = (await f.queue.arm(
+      f.initial,
+      (await f.queue.reserve(f.initial))!,
+      'dispatch',
+    ))!;
+    expect(readAccountTaskModelSelection(armed)).toBeNull();
+    const route = {
+      connectionId: randomUUID(),
+      pickerRevision: 1,
+      selected: {
+        provider: 'openai-codex',
+        model: 'gpt-6-sol',
+        reasoningEffort: 'high',
+      },
+    } as const;
+    await recordAccountTaskModelSelection(
+      isolated.db,
+      armed,
+      f.jobId,
+      route,
+      true,
+    );
+    expect(
+      await f.queue.requeueVerifiedDispatch(f.initial, armed, {
+        receiptId: armed.attempt!.attemptId,
+        retryable: true,
+      }),
+    ).toBe(true);
+    let requeued: DEntryTaskClaim | null = null;
+    await vi.waitFor(
+      async () => {
+        requeued = await f.queue.reserve(f.initial);
+        expect(requeued).toBeTruthy();
+      },
+      { timeout: 4_000 },
+    );
+    expect(requeued).toMatchObject({
+      id: armed.id,
+      requestId: armed.requestId,
+    });
+    expect(readAccountTaskModelSelection(requeued!)).toEqual({
+      attemptId: armed.attempt!.attemptId,
+      jobId: f.jobId,
+      route,
+      synced: true,
+    });
+  }, 30_000);
+
   it('uses the durable checkpoint and keeps the slot if a resume was not accepted', async () => {
     const f = await setup();
     await f.queue.configureAccount(f.initial.personId, 1);
@@ -6202,6 +6489,67 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await opening;
     test.signal.throwIfAborted();
   }
+
+  it('fences replay from a revoked sender preference between Guest readback and the native send', async (test) => {
+    const f = await setup({ productionFence: true });
+    await openModelGate(test);
+    const { db } = isolated;
+    const employee = await requireEmployeePanelsAccess(
+      f.context,
+      {
+        workspaceId: f.a.workspaceId,
+        employeeInstanceId: f.a.employeeInstanceId,
+      },
+      db,
+    );
+    await changeTeamTaskPlugin(
+      f.context,
+      employee,
+      {
+        operation: 'install',
+        revision: 0,
+        employeeIds: [f.a.employeeInstanceId],
+      },
+      test.signal,
+      db,
+    );
+    const epoch = (await db.begin((tx) => readTeamTaskPluginGrant(tx, f.a)))!;
+    const verified = readTeamTaskEmployeeVersion(f.a);
+    const send = vi.fn();
+    const transmit = (preference: number) =>
+      db.begin(async (tx) => {
+        await lockAccountTeamDelegationSender(
+          tx,
+          f.initial,
+          f.a,
+          epoch,
+          preference,
+        );
+        send();
+      });
+    await transmit(verified);
+    const entered = deferred();
+    const release = deferred();
+    const mutation = withTeamTaskEmployeeMutation(
+      f.a,
+      test.signal,
+      async () => {
+        entered.resolve();
+        await release.promise;
+      },
+    );
+    try {
+      await entered.promise;
+      await expect(transmit(verified)).rejects.toBeInstanceOf(
+        TeamTaskPluginConflict,
+      );
+    } finally {
+      release.resolve();
+      await mutation;
+    }
+    await expect(transmit(verified)).rejects.toBeDefined();
+    expect(send).toHaveBeenCalledOnce();
+  }, 30_000);
 
   it('joins a failed account observer before retirement without releasing either native attempt', async (test) => {
     const f = await setup();

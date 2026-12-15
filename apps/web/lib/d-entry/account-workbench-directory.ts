@@ -60,6 +60,48 @@ export function createAccountDirectory(
       )
     )
       throw Error('Account directory authority changed');
+    if (directory.taskStatusFor) {
+      if (!snapshot || renewed || cursor || directory.revision !== revision)
+        return false;
+      const scoped = new Set(directory.taskStatusFor);
+      const refreshed = new Map(
+        directory.roots.map((root) => [root.threadId, root]),
+      );
+      const tasks = new Map(
+        directory.workspace.sessions.map((row) => [row.id, row.nativeTask]),
+      );
+      const known = new Map(roots.map((root) => [root.target.threadId, root]));
+      const withdrawn = new Set<LiveRoot>();
+      let changed = false;
+      const sessions = snapshot.workspace.sessions.flatMap((row) => {
+        const root = known.get(row.id);
+        if (!root || !scoped.has(root.target.nativeSessionId)) return [row];
+        const target = refreshed.get(row.id);
+        if (
+          !target ||
+          !sameAccountWorkbenchRoot(root.target, target) ||
+          !tasks.has(row.id)
+        ) {
+          withdrawn.add(root);
+          changed = true;
+          return [];
+        }
+        const nativeTask = tasks.get(row.id);
+        if (
+          nativeTask?.state === row.nativeTask?.state &&
+          nativeTask?.terminalTurn === row.nativeTask?.terminalTurn
+        )
+          return [row];
+        changed = true;
+        return [{ ...row, nativeTask }];
+      });
+      if (!changed) return true;
+      roots = roots.filter((root) => !withdrawn.has(root));
+      snapshot = { workspace: { ...snapshot.workspace, sessions }, roots };
+      for (const root of withdrawn) root.controller.abort();
+      listeners.forEach((listener) => listener());
+      return true;
+    }
     const workspace: AccountWorkbenchDirectory['workspace'] = {
       ...directory.workspace,
       canAdminister: false,

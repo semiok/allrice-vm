@@ -19,6 +19,7 @@ import type { AccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account
 import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import { Button } from '@allrice/ui/workbench';
 import css from './employee-session-display.module.css';
+import { FirstPromptDisplay } from './employee-session-display';
 import { bindEmployeeTurnContinuation } from './employee-turn-continuation';
 
 const dock = 'conversation.input.dock';
@@ -614,7 +615,7 @@ export function bindEmployeeAccountTaskQueue(
         {(phase === 'failed' ||
           phase === 'checking' ||
           (phase === 'accepted' && !received)) && (
-          <div data-allrice-first-prompt={phase} className={css.snapshot}>
+          <FirstPromptDisplay phase={phase}>
             {!received &&
               !pendingSubmissions.some(
                 (row) => row.requestId === requestId,
@@ -643,7 +644,7 @@ export function bindEmployeeAccountTaskQueue(
                 </Button>
               )}
             </div>
-          </div>
+          </FirstPromptDisplay>
         )}
         <NativeTaskQueueStatus
           queue={queue}

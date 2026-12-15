@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
+import ts from 'typescript';
 import {
   batches,
   BenchError,
@@ -1577,12 +1578,25 @@ process.exit(0);
     const { source } = hooks.load(file.href, {}, () => ({
       source: readFileSync(file, 'utf8'),
     }));
-    const start = source.indexOf('async function observe(task, active) {');
-    const end = source.indexOf('if (start) {', start);
-    expect(start).toBeGreaterThanOrEqual(0);
-    expect(end).toBeGreaterThan(start);
+    const parsed = ts.createSourceFile(
+      fileURLToPath(file),
+      source,
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.JS,
+    );
+    function findObserve(node: ts.Node): ts.FunctionDeclaration | undefined {
+      if (ts.isFunctionDeclaration(node) && node.name?.text === 'observe')
+        return node;
+      return node.forEachChild(findObserve);
+    }
+    const observation = findObserve(parsed);
+    if (!observation) throw Error('Missing instrumented A4 observation');
     const request = new AsyncLocalStorage<string>();
-    const observe = runInNewContext(source.slice(start, end) + '\nobserve', {
+    const observe = runInNewContext(observation.getText(parsed) + '\nobserve', {
+      host: {},
+      offering: new Set<string>(),
+      isUnconfirmedAccountDispatch: () => false,
       async observeInbox() {
         expect(request.getStore()).toBe('request-id');
         return { kind: 'unknown' };

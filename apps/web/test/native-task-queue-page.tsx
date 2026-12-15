@@ -4,6 +4,8 @@ import {
   NativeTaskQueueStatus,
   type NativeTaskQueuePendingSubmission,
 } from '../app/chatflow/4.0/native-task-queue-status';
+import { FirstPromptDisplay } from '../../../packages/dsh-web-composition/src/employee-session-display';
+import { Button } from '@allrice/ui/workbench';
 import { useNativeTaskQueue } from '../lib/d-entry/use-native-task-queue';
 import '../app/dsh-upstream/design-platform.css';
 import '../app/dsh-upstream/base.css';
@@ -105,6 +107,16 @@ function QueueFixture() {
           width: '100%',
         }}
       >
+        {params.get('firstPrompt') === '1' && (
+          <FirstPromptDisplay phase="checking">
+            <div role="status">
+              正在核对首条消息…{' '}
+              <Button variant="outline" size="sm">
+                核对状态
+              </Button>
+            </div>
+          </FirstPromptDisplay>
+        )}
         <NativeTaskQueueStatus
           queue={queue}
           threadId={threadId}

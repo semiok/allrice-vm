@@ -1,3 +1,4 @@
+import { sameDEntryAccountHost } from '@allrice/contracts';
 import type {
   DEntryEmployeeSessionBinding,
   DEntryIdentity,
@@ -10,6 +11,7 @@ import {
   DEntryAccountHostFenceError,
   DEntryAccountModelPolicyBusy,
   DEntryEmployeeVmUnavailableError,
+  dispatchReplayedKey,
   EmployeeInstanceError,
   getDatabase,
   IdentityError,
@@ -97,12 +99,17 @@ type Witness = Readonly<{
 export type DEntryTaskInboxReceipt = Witness &
   (
     | (Readonly<{ kind: 'accepted' }> & DEntryTaskNativeAcceptance)
-    | Readonly<{ kind: 'not-accepted'; retryable: boolean }>
+    | Readonly<{
+        kind: 'not-accepted';
+        retryable: boolean;
+        verifiedDispatch?: true;
+      }>
   );
 export type DEntryTaskTerminalReceipt = Witness &
   Readonly<{
     kind: 'succeeded' | 'failed';
     acceptance: DEntryTaskNativeAcceptance;
+    terminalTurn?: number;
   }>;
 type DelegationRecoveryReceipt = Witness &
   DEntryTaskNativeAcceptance &
@@ -123,7 +130,34 @@ export type DEntryTaskRecoveryObservation =
         checkpointId: string;
         acceptance: DEntryTaskNativeAcceptance;
       }>)
-  | Readonly<{ kind: 'unknown' }>;
+  | Readonly<{ kind: 'unknown' }>
+  | Readonly<{ kind: 'revoked' }>;
+
+// The scoped Guest RPC has joined. Its journal can now distinguish a
+// missing intake from one that was accepted before the reply was lost.
+export class JoinedAccountInboxOffer extends Error {
+  constructor(cause: unknown) {
+    super('D_ENTRY_ACCOUNT_INBOX_OFFER_JOINED', { cause });
+  }
+}
+
+export function isUnconfirmedAccountDispatch(
+  host: DEntryTaskHost,
+  task: DEntryTaskClaim,
+) {
+  const { attempt } = task;
+  return (
+    (task.source === 'prompt' || task.source === 'delegation') &&
+    (task.state === 'dispatching' || task.state === 'uncertain') &&
+    attempt?.operation === 'dispatch' &&
+    !attempt.messageId &&
+    !task.noAcceptance &&
+    sameDEntryAccountHost(host, { ...task, ...attempt })
+  );
+}
+
+const maxDispatchChecks = 5;
+const dispatchCheckTimeoutMs = 3_000;
 
 /** A8 binds this to the actual native inbox and A3 supervisor. Use task.id as
  * execution identity and task.attempt.attemptId for the exact attempted write.
@@ -160,6 +194,7 @@ export interface DEntryTaskNativeInbox {
   observe(
     task: DEntryTaskClaim,
     signal: AbortSignal,
+    joinedOffer?: true,
   ): Promise<DEntryTaskRecoveryObservation>;
   resume(
     task: DEntryTaskClaim,
@@ -313,6 +348,24 @@ export function createEmployeeTaskDispatcher(input: {
     { ticket: DEntryTaskClaim; proof: DEntryTaskNoAcceptance }
   >();
   const offering = new Set<string>();
+  const dispatchChecks = new Map<
+    string,
+    {
+      attemptId: string;
+      joined?: true;
+      checks: number;
+      next: number;
+    }
+  >();
+
+  function dispatchCheck(task: DEntryTaskClaim) {
+    const attemptId = task.attempt!.attemptId;
+    const prior = dispatchChecks.get(task.id);
+    if (prior?.attemptId === attemptId) return prior;
+    const check: NonNullable<typeof prior> = { attemptId, checks: 0, next: 0 };
+    dispatchChecks.set(task.id, check);
+    return check;
+  }
 
   function retryUnsent(task: DEntryTaskClaim): DEntryTaskInboxReceipt {
     const attemptId = task.attempt!.attemptId;
@@ -480,12 +533,21 @@ export function createEmployeeTaskDispatcher(input: {
   ) {
     return proof.receiptId && !proof.retryable
       ? queue.terminal(host, task, 'failed', proof.receiptId)
-      : queue.unsent(host, task, proof.retryable, proof.receiptId ?? undefined);
+      : queue.unsent(
+          host,
+          task,
+          proof.retryable && task.input[dispatchReplayedKey] !== true,
+          proof.receiptId ?? undefined,
+        );
   }
 
-  async function observeInbox(task: DEntryTaskClaim, signal: AbortSignal) {
+  async function observeInbox(
+    task: DEntryTaskClaim,
+    signal: AbortSignal,
+    joinedOffer?: true,
+  ) {
     try {
-      return await nativeInbox.observe(task, signal);
+      return await nativeInbox.observe(task, signal, joinedOffer);
     } catch (error) {
       if (signal.aborted) throw error;
       // A temporary read error cannot revoke the recovery decision already
@@ -656,12 +718,20 @@ export function createEmployeeTaskDispatcher(input: {
           input.onUncertainDispatch(armed, error);
         });
       } else if (receipt.kind === 'not-accepted') {
-        await commit(() => disposeRejection(armed, receipt));
+        if (receipt.verifiedDispatch) {
+          dispatchCheck(armed).joined = true;
+          await commit(async () => {
+            if (await queue.requeueVerifiedDispatch(host, armed, receipt))
+              dispatchChecks.delete(armed.id);
+          });
+        } else await commit(() => disposeRejection(armed, receipt));
       } else {
         throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
       }
       return true;
     } catch (error) {
+      if (error instanceof JoinedAccountInboxOffer)
+        dispatchCheck(armed).joined = true;
       return await commit(() =>
         settleDispatchFailure(armed, signal, invoked, checkpoint, error),
       );
@@ -843,7 +913,7 @@ export function createEmployeeTaskDispatcher(input: {
       }
       const observed = inspection ?? (await observeInbox(task, signal));
       if (!observed) return;
-      if (observed.kind === 'unknown') {
+      if (observed.kind === 'unknown' || observed.kind === 'revoked') {
         await queue.uncertain(host, task);
         return;
       }
@@ -931,6 +1001,7 @@ export function createEmployeeTaskDispatcher(input: {
             observed.kind,
             observed.receiptId,
             observed.acceptance,
+            observed.terminalTurn,
           );
           break;
         default:
@@ -982,6 +1053,7 @@ export function createEmployeeTaskDispatcher(input: {
       observed.kind,
       observed.receiptId,
       observed.acceptance,
+      observed.terminalTurn,
     );
   }
 
@@ -1090,14 +1162,45 @@ export function createEmployeeTaskDispatcher(input: {
       );
       async function observe(task: DEntryTaskClaim, active: AbortSignal) {
         active.throwIfAborted();
+        if (offering.has(task.id)) return;
+        const check = isUnconfirmedAccountDispatch(host, task)
+          ? dispatchCheck(task)
+          : undefined;
+        if (check && check.next > performance.now()) return;
         const retryResume =
           (task.source === 'prompt' || task.source === 'delegation') &&
           task.input.teamReturnToLead !== true &&
           task.attempt?.operation === 'resume' &&
           task.noAcceptance?.retryable &&
           task.checkpoint;
-        const observed = retryResume ? null : await observeInbox(task, active);
+        let observed: DEntryTaskRecoveryObservation | null = null;
+        if (check) {
+          using checking = createLinkedAbortSignal([active], {
+            timeoutMs: dispatchCheckTimeoutMs,
+          });
+          observed = await observeInbox(
+            task,
+            checking.signal,
+            check.joined,
+          ).catch((error: unknown) => {
+            active.throwIfAborted();
+            if (!checking.signal.aborted) throw error;
+            return { kind: 'unknown' } as const;
+          });
+          check.checks++;
+          check.next =
+            performance.now() +
+            Math.min(8_000, 1_000 * 2 ** Math.min(check.checks - 1, 3));
+        } else if (!retryResume) {
+          observed = await observeInbox(task, active);
+        }
+        const closeUnconfirmed =
+          check &&
+          (observed?.kind === 'revoked' ||
+            (observed?.kind === 'unknown' &&
+              check.checks >= maxDispatchChecks));
         if (
+          !closeUnconfirmed &&
           !retryResume &&
           (!observed ||
             (observed.kind === 'unknown' && task.state !== 'recovering'))
@@ -1124,7 +1227,22 @@ export function createEmployeeTaskDispatcher(input: {
             )
               return;
           }
-          if (retryResume) {
+          if (closeUnconfirmed) {
+            if (await queue.closeUnconfirmedDispatch(host, task)) {
+              dispatchChecks.delete(task.id);
+              console.warn('[person-vm] account inbox verification closed', {
+                executionId: task.id,
+                reason:
+                  observed?.kind === 'revoked'
+                    ? 'authority-revoked'
+                    : 'verification-exhausted',
+              });
+            }
+          } else if (check && observed?.kind === 'not-accepted') {
+            assertWitness(task, observed);
+            if (await queue.requeueVerifiedDispatch(host, task, observed))
+              dispatchChecks.delete(task.id);
+          } else if (retryResume) {
             const retry =
               task.state === 'recovering'
                 ? task
@@ -1135,6 +1253,11 @@ export function createEmployeeTaskDispatcher(input: {
           }
         };
         await (commit ? commit(apply) : apply());
+      }
+      if (!wantedIds) {
+        const current = new Set(observedAttempts.map(({ id }) => id));
+        for (const id of dispatchChecks.keys())
+          if (!current.has(id) && !offering.has(id)) dispatchChecks.delete(id);
       }
       if (start) {
         for (const task of observedAttempts)
@@ -1190,6 +1313,7 @@ export function createEmployeeTaskDispatcher(input: {
         receipt.kind,
         receipt.receiptId,
         receipt.acceptance,
+        receipt.terminalTurn,
       );
     },
   };
