@@ -5,6 +5,7 @@ import {
   type IncomingMessage,
   type ServerResponse,
 } from 'node:http';
+import { isDeepStrictEqual } from 'node:util';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
   accountMuxSeatStream,
@@ -2372,6 +2373,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           value: { type: 'stream-released', streamId: 'opening-control' },
         }),
       );
+      const scheduleInvalidations = () =>
+        frames.filter((frame) =>
+          isDeepStrictEqual(frame, {
+            type: 'item',
+            streamId: 'events',
+            value: { type: 'emit', event: 'schedule/changed', args: [] },
+          }),
+        ).length;
+      const beforeControlWithdrawal = scheduleInvalidations();
       withdrawOrdinaryFrame = 'open';
       const recovered = observeControl('active-control');
       await expect
@@ -2392,6 +2402,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         key: 'tokenUsage',
         value: { ...tokenUsage, outputTokens: 32 },
       });
+      await expect
+        .poll(scheduleInvalidations)
+        .toBe(beforeControlWithdrawal + 1);
       await recovered.snapshots.dispose();
       expect(frames).not.toContainEqual({
         type: 'item',
@@ -2406,6 +2419,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           sessionId: controlSource.nativeSessionId,
         },
       });
+      const beforeEventWithdrawal = scheduleInvalidations();
       withdrawEvent = true;
       showStaleEvent.resolve();
       await expect
@@ -2423,6 +2437,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(directories.at(-1)).not.toContain(eventSource.threadId);
       expect(withdrawEvent).toBe(false);
       expect(closeCodes).toEqual([]);
+      // The authorized directory replay also invalidates schedule reads.
+      // Drain that notification before fencing the blocked child update.
+      await expect.poll(scheduleInvalidations).toBe(beforeEventWithdrawal + 1);
       const previousEvents = frames.filter(
         (frame) => (frame as { streamId: string }).streamId === 'events',
       );

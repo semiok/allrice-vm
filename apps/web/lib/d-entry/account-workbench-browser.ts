@@ -20,6 +20,7 @@ import {
 } from '@allrice/contracts';
 import type { EmployeeAccountWorkbenchPort } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
 import { appendAccountBundle } from '../../../../packages/dsh-web-composition/src/employee-account-theme';
+import type { Session } from '../../app/chatflow/chatflow-types';
 import {
   employeeChoice,
   sessionEmployeeKey,
@@ -2774,9 +2775,9 @@ export function createAccountWorkbenchBrowser(
         },
         lifetime: signal,
         acceptSessionChangeReply: (reply) => acceptAccountReply(reply, signal),
-        async onSessionChanged(session) {
+        async onSessionChanged(session?: Session) {
           if (
-            session.archivedAt &&
+            session?.archivedAt &&
             session.ownerId === viewerId &&
             session.visibility === 'private'
           )
