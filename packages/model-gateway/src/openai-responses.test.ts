@@ -1,8 +1,11 @@
-import { expect, it } from 'vitest';
+import { channel } from 'node:diagnostics_channel';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { expect, it, vi } from 'vitest';
+import { deferred } from './gateway.fixture.ts';
 import {
   classifyOpenAiResponses,
   prepareOpenAiResponsesRequest,
-  OpenAiCitationProjection,
+  projectOpenAiResponsesSse,
   OPENAI_RESPONSES_URL,
 } from './openai-responses.ts';
 
@@ -10,6 +13,43 @@ function frame(event: Record<string, unknown>) {
   return Buffer.from(
     `event: ${event.type}\r\ndata: ${JSON.stringify(event)}\r\n\r\n`,
   );
+}
+async function collect(projected: AsyncIterable<Uint8Array>) {
+  const result: Uint8Array[] = [];
+  for await (const chunk of projected) result.push(chunk);
+  return result;
+}
+
+function project(chunks: Iterable<Uint8Array>, hostedSearch = false) {
+  const source = chunks[Symbol.iterator]();
+  const projected = projectOpenAiResponsesSse(
+    async () => {
+      const next = source.next();
+      return next.done
+        ? { done: true, value: undefined }
+        : { done: false, value: next.value };
+    },
+    new AbortController().signal,
+    hostedSearch,
+  );
+  return collect(projected);
+}
+
+const delta = (value: string, fields: Record<string, unknown> = {}) =>
+  frame({
+    type: 'response.function_call_arguments.delta',
+    item_id: 'tool',
+    output_index: 0,
+    delta: value,
+    ...fields,
+  });
+
+function events(data: Uint8Array[]) {
+  return Buffer.concat(data)
+    .toString('utf8')
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith('data: '))
+    .map((line) => JSON.parse(line.slice(6)));
 }
 const citation = (url: string, start_index = 0, end_index = 1) => ({
   type: 'url_citation',
@@ -183,8 +223,7 @@ it('keeps neutral function-result correlation without replaying upstream item ID
   expect(payload.input[0]).not.toHaveProperty('id');
 });
 
-it('links only valid actual citations at character offsets, with interleaved item and content identities', () => {
-  const projector = new OpenAiCitationProjection();
+it('links only valid actual citations at character offsets, with interleaved item and content identities', async () => {
   const source = citation('https://weather.example/a(b)');
   const content2 = citation('https://news.example/');
   const unrelated = citation('https://unrelated.example/');
@@ -203,30 +242,24 @@ it('links only valid actual citations at character offsets, with interleaved ite
     annotation('b', 0, unrelated),
     annotation('a', 1, content2),
     first,
+    answer('b', text('消息。')),
   ]);
-  const bytes: Uint8Array[] = [];
-  for (let i = 0; i < input.length; i += 7)
-    bytes.push(projector.push(input.subarray(i, i + 7)));
-  const output = Buffer.concat(bytes).toString('utf8');
-  const done = output.slice(
-    output.lastIndexOf('event: response.output_item.done'),
-  );
-  expect(parts(Buffer.from(done))).toEqual([
+  function* chunks() {
+    for (let i = 0; i < input.length; i += 7) yield input.subarray(i, i + 7);
+  }
+  const output = await project(chunks(), true);
+  expect(parts(output.at(-2)!)).toEqual([
     '天气 [来源](https://weather.example/a%28b%29)。',
     '🙂好 [来源](https://news.example/)呀。',
   ]);
-  expect(parts(projector.push(answer('b', text('消息。'))))).toEqual([
+  expect(parts(output.at(-1)!)).toEqual([
     '消息 [来源](https://unrelated.example/)。',
   ]);
 });
 
-it('isolates attempt state and passes non-citation or oversized frames through', () => {
-  const a = new OpenAiCitationProjection(),
-    b = new OpenAiCitationProjection();
+it('isolates attempt state and passes non-citation or oversized frames through', async () => {
   const token = 'https://only-in-a.example/';
-  a.push(annotation('same-id', 0, citation(token)));
   const complete = answer('same-id', text('没有引用'));
-  expect(b.push(complete)).toEqual(complete);
   const tool = frame({
     type: 'response.output_item.done',
     item: {
@@ -235,45 +268,55 @@ it('isolates attempt state and passes non-citation or oversized frames through',
       action: { sources: [token] },
     },
   });
-  expect(a.push(tool)).toEqual(tool);
-  expect(parts(a.push(complete))).toEqual([`没有 [来源](${token})引用`]);
   const large = Buffer.concat([
     Buffer.alloc(1024 * 1024 + 1, 120),
     Buffer.from('\r\n\r\n'),
   ]);
-  a.push(annotation('new-id', 0, citation(token, 0, 0)));
-  const received = Buffer.concat([
-    a.push(large.subarray(0, -1)),
-    a.push(Buffer.concat([large.subarray(-1), answer('new-id', text('🙂好'))])),
+  const [a, b] = await Promise.all([
+    project(
+      [
+        annotation('same-id', 0, citation(token)),
+        tool,
+        complete,
+        annotation('new-id', 0, citation(token, 0, 0)),
+        large.subarray(0, -1),
+        Buffer.concat([large.subarray(-1), answer('new-id', text('🙂好'))]),
+      ],
+      true,
+    ),
+    project([complete], true),
   ]);
+  expect(b).toEqual([complete]);
+  expect(a[1]).toEqual(tool);
+  expect(parts(a[2]!)).toEqual([`没有 [来源](${token})引用`]);
+  const received = Buffer.concat(a.slice(4));
   expect(received.subarray(0, large.length)).toEqual(large);
   expect(parts(received.subarray(large.length))).toEqual([
     `🙂 [来源](${token})好`,
   ]);
-  expect(a.finish().byteLength).toBe(0);
 });
 
-it('releases discarded offsets at item completion and accepts CR-only event framing', () => {
-  const projector = new OpenAiCitationProjection();
-  for (let i = 0; i < 128; i++) {
-    projector.push(
-      annotation('first', 0, citation('https://stale.example/' + i, 0, 99)),
-    );
-  }
+it('releases discarded offsets at item completion and accepts CR-only event framing', async () => {
+  const first = Array.from({ length: 128 }, (_, i) =>
+    annotation('first', 0, citation('https://stale.example/' + i, 0, 99)),
+  );
   const uncited = answer('first', text('好'));
-  expect(projector.push(uncited)).toEqual(uncited);
   const second = Buffer.concat([
     annotation('second', 0, citation('https://source.example/', 0, 0)),
     answer('second', text('界。')),
   ])
     .toString('utf8')
     .replaceAll('\r\n', '\r');
-  const result = Buffer.concat([
-    ...Array.from(Buffer.from(second), (byte) =>
-      projector.push(Uint8Array.of(byte)),
-    ),
-    projector.finish(),
-  ]);
+  const output = await project(
+    [
+      ...first,
+      uncited,
+      ...Array.from(Buffer.from(second), (byte) => Uint8Array.of(byte)),
+    ],
+    true,
+  );
+  expect(output[128]).toEqual(uncited);
+  const result = Buffer.concat(output);
   const done = result
     .toString('utf8')
     .split('event: response.output_item.done')
@@ -282,3 +325,229 @@ it('releases discarded offsets at item completion and accepts CR-only event fram
     '界 [来源](https://source.example/)。',
   ]);
 });
+
+it('coalesces only adjacent tool deltas with the same response, item, index and event type', async () => {
+  const first = delta('first');
+  const otherIndex = delta('index', { output_index: 1 });
+  const otherItem = delta('item', { item_id: 'other', output_index: 1 });
+  const otherResponse = delta('response', { response_id: 'resp_2' });
+  const custom = (value: string) =>
+    delta(value, {
+      type: 'response.custom_tool_call_input.delta',
+      response_id: 'resp_2',
+    });
+  const comment = Buffer.from(': heartbeat\n\n');
+  const cursor = Buffer.concat([
+    Buffer.from('id: upstream-cursor\n'),
+    delta('cursor'),
+  ]);
+  const extension = delta('extension', { server_extension: true });
+  const skippedSequence = delta('gap', { sequence_number: 5 });
+  const terminal = frame({
+    type: 'response.completed',
+    response: { id: 'resp_2' },
+  });
+  const output = await project([
+    Buffer.concat([
+      first,
+      delta('a'),
+      delta('b'),
+      otherIndex,
+      otherItem,
+      otherResponse,
+      custom('x'),
+      custom('y'),
+      comment,
+      delta('c'),
+      cursor,
+      extension,
+      delta('d', { sequence_number: 1, obfuscation: 'padding-1' }),
+      delta('e', { sequence_number: 2, obfuscation: 'padding-2' }),
+      skippedSequence,
+      terminal,
+    ]),
+  ]);
+  expect(events(output).map((event) => event.delta)).toEqual([
+    'first',
+    'ab',
+    'index',
+    'item',
+    'response',
+    'xy',
+    'c',
+    'cursor',
+    'extension',
+    'de',
+    'gap',
+    undefined,
+  ]);
+  expect(events(output).at(-3)).toMatchObject({
+    sequence_number: 2,
+    obfuscation: 'padding-2',
+  });
+  for (const untouched of [
+    first,
+    otherIndex,
+    otherItem,
+    otherResponse,
+    comment,
+    cursor,
+    extension,
+    skippedSequence,
+    terminal,
+  ])
+    expect(output).toContainEqual(untouched);
+});
+
+it('preserves byte-split UTF-8, escapes, split surrogate pairs and a truncated tail', async () => {
+  const argumentsParts = [
+    '{"value":"',
+    '界',
+    '\\u4',
+    'e2d',
+    '\ud83d',
+    '\ude42',
+    '"}',
+  ];
+  const tail = Buffer.from('data: {"type":"response.completed');
+  const input = Buffer.concat([
+    ...argumentsParts.map((part) => delta(part)),
+    tail,
+  ]);
+  const output = await project(
+    Array.from(input, (byte) => Uint8Array.of(byte)),
+  );
+  expect(output.at(-1)).toEqual(tail);
+  const joined = events(output.slice(0, -1))
+    .map((event) => event.delta)
+    .join('');
+  expect(joined).toBe(argumentsParts.join(''));
+  expect(JSON.parse(joined)).toEqual({ value: '界中🙂' });
+});
+
+it('bounds batches in UTF-8 bytes and publishes only aggregate diagnostics', async () => {
+  const timing = channel('allrice:model-gateway:responses-sse');
+  const messages: unknown[] = [];
+  const receive = (message: unknown) => messages.push(message);
+  timing.subscribe(receive);
+  try {
+    const size = 12 * 1024;
+    const fragment = '界ab界'; // Eight UTF-8 bytes.
+    const input = Buffer.concat(
+      Array.from({ length: size / 8 }, () => delta(fragment)),
+    );
+    const output = await collect(
+      projectOpenAiResponsesSse(
+        vi
+          .fn()
+          .mockResolvedValueOnce({ done: false, value: input })
+          .mockResolvedValueOnce({ done: true }),
+        new AbortController().signal,
+        false,
+        { nativeCallId: 'call', attemptId: 'attempt' },
+      ),
+    );
+    const batches = events(output).map((event) => event.delta as string);
+    expect(batches.join('')).toBe(fragment.repeat(size / 8));
+    expect(batches.length).toBeLessThan(size / 8);
+    expect(
+      Math.max(...batches.map((part) => Buffer.byteLength(part))),
+    ).toBeLessThanOrEqual(4096);
+    expect(messages).toEqual([
+      {
+        nativeCallId: 'call',
+        attemptId: 'attempt',
+        inputDeltas: size / 8,
+        outputDeltas: batches.length,
+        argumentBytes: size,
+        yields: expect.any(Number),
+        maxLoopLagMs: expect.any(Number),
+      },
+    ]);
+  } finally {
+    timing.unsubscribe(receive);
+  }
+});
+
+it('shares a macrotask budget across active pulls without reading ahead', async () => {
+  await nextTurn();
+  vi.useFakeTimers({ toFake: ['performance'] });
+  const first = frame({ type: 'response.output_text.delta', delta: 'a' });
+  const second = frame({ type: 'response.output_text.delta', delta: 'b' });
+  const read = vi.fn().mockResolvedValue({
+    done: false,
+    value: Buffer.concat([first, second]),
+  });
+  const signal = new AbortController().signal;
+  const early = projectOpenAiResponsesSse(read, signal, false);
+  const late = projectOpenAiResponsesSse(read, signal, false);
+  const io = vi.fn();
+  setImmediate(io);
+  try {
+    expect((await early.next()).value).toEqual(first);
+    vi.advanceTimersByTime(4);
+    expect((await late.next()).value).toEqual(first);
+    expect(io).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(3);
+    expect((await late.next()).value).toEqual(second);
+    expect(io).toHaveBeenCalledOnce();
+    expect(read).toHaveBeenCalledTimes(2);
+  } finally {
+    await Promise.all([early.return(), late.return()]);
+    vi.useRealTimers();
+  }
+});
+
+it.each(['deadline', 'error', 'abort'] as const)(
+  'handles a parked read on %s with at most one read ahead of SDK demand',
+  async (mode) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const stop = new AbortController();
+    const delivered = delta('first');
+    const children = vi.fn();
+    const parked = deferred<ReadableStreamReadResult<Uint8Array>>();
+    const reading = deferred();
+    const raw = vi
+      .fn()
+      .mockResolvedValueOnce({
+        done: false,
+        value: Buffer.concat([delivered, delta('second')]),
+      })
+      .mockImplementationOnce(() => {
+        reading.resolve();
+        return parked.promise;
+      })
+      .mockResolvedValue({ done: true });
+    const stream = projectOpenAiResponsesSse(raw, stop.signal, false);
+    try {
+      expect((await stream.next()).value).toEqual(delivered);
+      expect(raw).toHaveBeenCalledTimes(1);
+      const pending = stream.next();
+      await reading.promise;
+      const failure = new Error('fixture stopped');
+      if (mode === 'abort') {
+        stop.abort(failure);
+        parked.resolve({ done: true, value: undefined });
+        await expect(pending).rejects.toBe(failure);
+      } else if (mode === 'error') {
+        parked.reject(failure);
+        expect((await pending).value).toEqual(delta('second'));
+        await expect(stream.next()).rejects.toBe(failure);
+      } else {
+        await vi.advanceTimersByTimeAsync(32);
+        expect((await pending).value).toEqual(delta('second'));
+        const next = stream.next().then(children);
+        await Promise.resolve();
+        expect(children).not.toHaveBeenCalled();
+        parked.resolve({ done: true, value: undefined });
+        await next;
+        expect(children).toHaveBeenCalledWith({ done: true, value: undefined });
+      }
+      expect(raw).toHaveBeenCalledTimes(2);
+    } finally {
+      parked.resolve({ done: true, value: undefined });
+      await stream.return();
+      vi.useRealTimers();
+    }
+  },
+);

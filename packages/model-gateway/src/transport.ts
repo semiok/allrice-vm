@@ -32,8 +32,8 @@ import {
 } from './native-close.ts';
 import {
   OPENAI_RESPONSES_URL,
-  OpenAiCitationProjection,
   prepareOpenAiResponsesRequest,
+  projectOpenAiResponsesSse,
   readModelJsonRequest,
   replaceModelJsonRequest,
 } from './openai-responses.ts';
@@ -1159,35 +1159,54 @@ export function createMeteredTransport(options: {
           return response;
         }
         const reader = response.body.getReader();
-        const projection =
-          hostedSearch &&
+        const responsesSse =
+          modelWrite &&
+          classification.protocol === 'openai-responses' &&
           response.ok &&
           /^text\/event-stream(?:\s*;|$)/i.test(
             response.headers.get('content-type') ?? '',
-          )
-            ? new OpenAiCitationProjection()
-            : undefined;
+          );
         let canceled: Promise<void> | undefined;
         let target: ReadableStreamDefaultController<Uint8Array> | undefined;
         const cleanup = () => {
           requestSignal.removeEventListener('abort', onAbort);
           cancellations.delete(cancel);
         };
+        const read = async (): Promise<
+          ReadableStreamReadResult<Uint8Array>
+        > => {
+          const result = await reader.read();
+          requestSignal.throwIfAborted();
+          if (canceled) return { done: true, value: undefined };
+          if (result.done) transportJoined = true;
+          else observer.push(result.value);
+          return result;
+        };
+        const projection = responsesSse
+          ? projectOpenAiResponsesSse(read, requestSignal, hostedSearch, {
+              nativeCallId: options.binding.native.callId,
+              attemptId: attempt.id,
+            })
+          : undefined;
         const cancel = () =>
           (canceled ??= (async () => {
-            projection?.finish();
+            const reachedEof = transportJoined;
             // reader.cancel is awaited; an abort request alone never releases a slot.
             try {
-              await reader.cancel(requestSignal.reason);
-              if (requireCloseProof && !(await confirmedClose()))
+              const closing = reader.cancel(requestSignal.reason);
+              if (projection) await Promise.all([closing, projection.return()]);
+              else await closing;
+              if (!reachedEof && requireCloseProof && !(await confirmedClose()))
                 throw new ModelGatewayError('LEDGER_UNAVAILABLE');
               transportJoined = true;
             } catch (error) {
-              if (await confirmedClose()) {
+              if (reachedEof || (await confirmedClose())) {
                 transportJoined = true;
                 cleanup();
                 await finish(
-                  !refreshing && options.signal.aborted ? 'canceled' : 'closed',
+                  !reachedEof && !refreshing && options.signal.aborted
+                    ? 'canceled'
+                    : 'closed',
                 );
                 return;
               }
@@ -1205,13 +1224,15 @@ export function createMeteredTransport(options: {
             // actual client/revoke signal remains authoritative for cancellation.
             cleanup();
             await finish(
-              !refreshing && options.signal.aborted
-                ? 'canceled'
-                : observer.terminal !== null
-                  ? 'closed'
-                  : requestSignal.aborted
-                    ? 'canceled'
-                    : 'failed',
+              reachedEof
+                ? 'closed'
+                : !refreshing && options.signal.aborted
+                  ? 'canceled'
+                  : observer.terminal !== null
+                    ? 'closed'
+                    : requestSignal.aborted
+                      ? 'canceled'
+                      : 'failed',
             );
           })());
         const onAbort = () => {
@@ -1243,26 +1264,22 @@ export function createMeteredTransport(options: {
             async pull(value) {
               try {
                 for (;;) {
-                  const result = await reader.read();
-                  if (requestSignal.aborted) {
-                    await cancel();
-                    value.error(requestSignal.reason);
-                    return;
-                  }
+                  const result = await (projection
+                    ? projection.next()
+                    : read());
+                  requestSignal.throwIfAborted();
+                  if (canceled) return;
                   if (result.done) {
-                    transportJoined = true;
+                    // Keep cancellation linked while the projection still has
+                    // wire bytes to deliver, even after physical EOF.
                     cleanup();
                     await finish('closed');
                     requestSignal.throwIfAborted();
-                    const remaining = projection?.finish();
-                    if (remaining?.byteLength) value.enqueue(remaining);
                     value.close();
                     return;
                   }
-                  observer.push(result.value);
-                  const output = projection?.push(result.value) ?? result.value;
-                  if (output.byteLength) {
-                    value.enqueue(output);
+                  if (result.value.byteLength) {
+                    value.enqueue(result.value);
                     return;
                   }
                 }
