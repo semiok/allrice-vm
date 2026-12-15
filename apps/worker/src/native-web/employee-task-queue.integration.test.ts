@@ -144,6 +144,7 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import { TYPERT_REMOTE as NativeSession } from '@deepseek-ai/dsh-api-session-controller/remote';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import LlmRuntime, {
+  LlmError,
   createAssistantMessage,
   createToolResultMessage,
   createUserMessage,
@@ -1232,13 +1233,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               });
             }
           } catch (error) {
+            const failure =
+              error instanceof LlmError && error.code === 'CONNECTION_CLOSED'
+                ? error.cause
+                : error;
             if (
               !revoked ||
-              !(error instanceof TypeError) ||
-              !error.cause ||
-              typeof error.cause !== 'object' ||
-              !('code' in error.cause) ||
-              error.cause.code !== 'UND_ERR_SOCKET'
+              !(failure instanceof TypeError) ||
+              !failure.cause ||
+              typeof failure.cause !== 'object' ||
+              !('code' in failure.cause) ||
+              failure.cause.code !== 'UND_ERR_SOCKET'
             )
               throw error;
             expect(frames).toEqual([]);

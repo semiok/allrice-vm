@@ -3060,6 +3060,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         memberGate.resolve();
       });
       const memberTurns: Awaited<ReturnType<typeof beginTurn>>[] = [];
+      const memberReceipts = new Map<
+        string,
+        NonNullable<Awaited<ReturnType<typeof readAccountDispatchReceipt>>>
+      >();
       for (const [index, result] of revokeWithMembers.results.entries()) {
         const delivery = deliveries.get(JSON.parse(result.text).delegationId)!;
         const waiting = deferred<void>();
@@ -3092,6 +3096,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         if (!receipt)
           throw Error('Missing member acceptance before issuer revocation');
         expect(await queue.accepted(host, task, receipt)).toBe(true);
+        memberReceipts.set(task.id, receipt);
         await waitForPromptFact(
           Promise.race([waiting.promise, firstError.promise]),
           AbortSignal.any([signal, AbortSignal.timeout(10_000)]),
@@ -3104,6 +3109,30 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         memberTurns.push(member);
       }
       expect(memberTurns.map(({ turn }) => turn.frames)).toEqual([0, 1]);
+      await db.begin(async (tx) => {
+        const assignmentProbeComplete = Error(
+          'Rollback test setup for the separate plugin revocation',
+        );
+        await expect(
+          tx.savepoint(async (probe) => {
+            await probe`update allrice_employee_assignments set active=false where id=${employee.assignmentId}`;
+            for (const { root, turn } of memberTurns) {
+              const receipt = memberReceipts.get(turn.armed.id)!;
+              await expect(
+                queue.readModelAdmission(
+                  host,
+                  root,
+                  'delegation',
+                  receipt.messageId,
+                  receipt.cursor,
+                  probe,
+                ),
+              ).rejects.toMatchObject({ code: 'authorization_denied' });
+            }
+            throw assignmentProbeComplete;
+          }),
+        ).rejects.toBe(assignmentProbeComplete);
+      });
       const earlier = await openDraft(
         'create',
         '1.0.0',

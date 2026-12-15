@@ -209,6 +209,7 @@ export {
   publishDEntryNativeData,
   readDEntryWorkspaceExportReceipt,
   readDEntryWorkspaceExportRecovery,
+  type DEntryWorkspaceExportCall,
   type DEntryWorkspaceExportWitness,
   stageDEntryNativeData,
   type RenderedDEntryData,

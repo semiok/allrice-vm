@@ -15,6 +15,7 @@ import {
   stageDEntryNativeData,
   withRetryableTransaction,
   type DEntryDataAction,
+  type DEntryWorkspaceExportCall,
   type DEntryWorkspaceExportWitness,
 } from '@allrice/database';
 import {
@@ -79,6 +80,7 @@ export async function exportDEntryWorkspaceData(
   options: {
     recovery?: DEntryWorkspaceExportWitness;
     confirmedCallKeys?: readonly string[];
+    priorUnconfirmed?: readonly DEntryWorkspaceExportCall[];
     onRecovery?(original: DEntryWorkspaceExportWitness): void;
   } = {},
 ) {
@@ -157,6 +159,7 @@ export async function exportDEntryWorkspaceData(
         true,
         {
           confirmedCallKeys: options.confirmedCallKeys ?? [],
+          priorUnconfirmed: options.priorUnconfirmed,
           recovered(original) {
             recovered = original;
           },

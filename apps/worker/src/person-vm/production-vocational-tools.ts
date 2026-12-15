@@ -208,13 +208,17 @@ export function validateVocationalToolInput(name: string, args: unknown) {
     // Zod fields are only reflected if they are in the published contract.
     const fields = [
       ...new Set(
-        parsed.error.issues
-          .map(({ path }) => path[0])
-          .filter(
-            (field): field is string =>
-              typeof field === 'string' &&
-              hasInputField(tool.parameters, field),
-          ),
+        parsed.error.issues.flatMap(({ path }) => {
+          const root = path[0];
+          return typeof root === 'string' &&
+            hasInputField(tool.parameters, root)
+            ? [
+                path
+                  .filter((part): part is string => typeof part === 'string')
+                  .join('.'),
+              ]
+            : [];
+        }),
       ),
     ];
     throw new DEntryVocationalInputError(
@@ -914,6 +918,7 @@ export async function executeVocationalCall(input: {
             workspaceExport: {
               recovery,
               confirmedCallKeys: confirmedExportCallKeys,
+              priorUnconfirmed: fact.priorUnconfirmedWorkspaceExportCalls,
             },
           }
         : undefined,

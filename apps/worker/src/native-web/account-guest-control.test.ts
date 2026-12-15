@@ -569,7 +569,7 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
   };
   const secret = 'a'.repeat(64);
   const seen: string[] = [];
-  let bindingPending = false;
+  let bindingPending: false | 'once' | 'persistent' = false;
   const reverse = createServer(async (request, reply) => {
     try {
       const chunks: Buffer[] = [];
@@ -604,12 +604,14 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
         sessionBinding: { binding, peerEmployeeIds: [] },
         modelRoute: route,
       };
+      const pending = body.command === 'read-turn-prep' && bindingPending;
+      if (pending === 'once') bindingPending = false;
       reply
         .writeHead(200, { 'content-type': 'application/json' })
         .end(
           JSON.stringify(
             body.command === 'read-turn-prep'
-              ? bindingPending
+              ? pending
                 ? accountTurnBindingPending
                 : { ...dispatch, brandMediaGrant: null }
               : dispatch,
@@ -727,7 +729,7 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
       ),
     ).resolves.toEqual({ config: 'configured', model: route });
     expect(seen).toEqual(['read-turn-prep', 'read-turn-dispatch']);
-    bindingPending = true;
+    bindingPending = 'persistent';
     seen.length = 0;
     const releaseVocational = await ready.setVocationalTools(
       [],
@@ -735,15 +737,29 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
     );
     const context = { agent, scope: agent, signal };
     try {
+      const assemble = vi.fn();
+      await expect(ready.withTurnPrep(context, assemble)).rejects.toThrow(
+        'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+      );
+      expect(assemble).not.toHaveBeenCalled();
+      expect(seen).toEqual([
+        'read-turn-prep',
+        'read-session',
+        'read-turn-prep',
+      ]);
+
+      bindingPending = 'once';
+      seen.length = 0;
       await expect(
         ready.withTurnPrep(context, async (model) => {
-          expect(model).toBeUndefined();
+          expect(model).toEqual(route);
           return ctx.systemPrompt.assemble(context);
         }),
       ).resolves.toHaveProperty('tools');
       expect(seen).toEqual([
         'read-turn-prep',
         'read-session',
+        'read-turn-prep',
         'read-session:projection',
       ]);
     } finally {

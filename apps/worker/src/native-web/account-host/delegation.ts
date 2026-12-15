@@ -745,7 +745,20 @@ export async function resolveAccountTeamReturn(
     const value = await readResults(
       { items: chunk.map(({ request }) => request) },
       signal,
-    );
+    ).catch((error: unknown) => {
+      signal.throwIfAborted();
+      if (
+        !(error instanceof DataAccessError) ||
+        error.code !== 'authorization_denied'
+      )
+        throw error;
+      return {
+        results: chunk.map(() => ({
+          ok: false,
+          error: 'D_ENTRY_DELEGATION_DENIED',
+        })),
+      };
+    });
     const { results } = batchDelegationResultsSchema(
       DEntryDelegationReturnTextLimit,
     ).parse(value);

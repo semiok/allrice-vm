@@ -42,7 +42,41 @@ import {
   readSkillInputAdmission,
   withNativeToolEvidence,
   withNativeMemoryToolPublication,
+  workspaceExportJournal,
 } from './allrice-native-web-owner.mjs';
+
+it('keeps original export evidence when a later native turn reuses the call ID', () => {
+  const name = 'mcp__allrice__vocational_workspace_export_create';
+  const call = (turn, callId) => ({
+    type: 'tool/call',
+    data: { turn, callId, name },
+  });
+  const delivered = {
+    type: 'tool/result',
+    data: { turn: 1, message: { toolCallId: 'again', isError: false } },
+  };
+  const currentTurn = 104;
+  const session = {
+    snapshotEvents: () => [
+      call(1, 'again'),
+      delivered,
+      call(2, 'again'),
+      ...Array.from({ length: 100 }, (_, index) =>
+        call(index + 3, `other-${index}`),
+      ),
+      call(currentTurn, 'again'),
+    ],
+  };
+  const observed = workspaceExportJournal(session, currentTurn, 'again');
+  expect(observed.confirmedWorkspaceExportCalls).toEqual([
+    { turn: 1, callId: 'again' },
+  ]);
+  expect(observed.priorUnconfirmedWorkspaceExportCalls).toContainEqual({
+    turn: 2,
+    callId: 'again',
+  });
+  expect(observed.priorUnconfirmedWorkspaceExportCalls).toHaveLength(101);
+});
 
 it('loads the owner from a relocated Guest directory without ancestor dependencies', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'allrice-native-owner-'));

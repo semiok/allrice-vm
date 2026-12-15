@@ -112,7 +112,7 @@ const workspaceExportCalls = z
       callId: nativeMessageId,
     }),
   )
-  .max(64)
+  .max(512)
   .optional();
 const nativeMemoryToolObservation = nativeToolObservation.extend({
   executionSessionRef: nativeMessageId,

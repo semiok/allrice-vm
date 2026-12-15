@@ -688,26 +688,34 @@ const scheduleMutationTools = new Set([
 const memoryCallUnavailable = 'Native memory call unavailable';
 const vocationalCallUnavailable = 'Native vocational call unavailable';
 
-function workspaceExportJournal(session, currentCallId) {
+const workspaceExportCallHistoryLimit = 512;
+
+export function workspaceExportJournal(session, currentTurn, currentCallId) {
   const confirmed = [];
   const unconfirmed = [];
   const keys = new Map();
   const events = session.snapshotEvents();
   for (let index = events.length - 1; index >= 0; index--) {
     const { type, data } = events[index];
+    if (type === 'turn/start') keys.delete(data.turn);
     if (type !== 'tool/result' && type !== 'tool/call') continue;
     let turn = keys.get(data.turn);
     if (!turn) keys.set(data.turn, (turn = new Set()));
     if (type === 'tool/result' && !data.message.isError)
       turn.add(data.message.toolCallId);
-    if (type === 'tool/call' && data.name === workspaceExportTool) {
+    if (type === 'tool/call') {
       const delivered = turn.delete(data.callId);
-      if (data.callId !== currentCallId) {
+      if (data.name !== workspaceExportTool) continue;
+      if (data.turn !== currentTurn || data.callId !== currentCallId) {
         const calls = delivered ? confirmed : unconfirmed;
-        if (calls.length < 64)
+        if (calls.length < workspaceExportCallHistoryLimit)
           calls.push({ turn: data.turn, callId: data.callId });
       }
-      if (confirmed.length === 64 && unconfirmed.length === 64) break;
+      if (
+        confirmed.length === workspaceExportCallHistoryLimit &&
+        unconfirmed.length === workspaceExportCallHistoryLimit
+      )
+        break;
     }
   }
   return {
@@ -1606,7 +1614,7 @@ export function observeNativePrompts(
                 executionParentRef: null,
                 dispatch: { kind: 'sealed-handler', version },
                 ...(call.name === workspaceExportTool &&
-                  workspaceExportJournal(session, call.callId)),
+                  workspaceExportJournal(session, attempt.turn, call.callId)),
               },
               exec.signal,
               { value: args },
@@ -1776,7 +1784,8 @@ export function observeNativePrompts(
                 fields.filter(
                   (value) =>
                     typeof value === 'string' &&
-                    /^[a-z][a-z0-9_]{0,63}$/i.test(value),
+                    value.length <= 64 &&
+                    /^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*){0,4}$/i.test(value),
                 ),
               ),
             ]

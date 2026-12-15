@@ -69,10 +69,18 @@ export async function assertDEntryMemberDelegationGrant(
       and s.person_id=q.person_id and s.organization_id=q.organization_id
       and s.workspace_id=q.workspace_id and s.employee_instance_id=q.employee_instance_id
       and s.parent_native_session_id is null
+    join allrice_employee_instances i on i.id=q.employee_instance_id
+      and i.owner_id=q.person_id and i.organization_id=q.organization_id
+      and i.workspace_id=q.workspace_id and i.archived_at is null
+    join allrice_employee_assignments a on a.id=i.assignment_id
+      and a.user_id=q.person_id and a.organization_id=q.organization_id
+      and a.workspace_id=q.workspace_id and a.active
+    join allrice_employees e on e.id=a.employee_id and e.status='active'
+      and e.organization_id=q.organization_id and e.workspace_id=q.workspace_id
     where q.id=${runId} and q.source='prompt'
       and q.person_id=${personId} and q.organization_id=${organizationId} and q.vm_id=${vmId}
       and q.native_session_id=${nativeSessionId} and q.login_session_id=${loginSessionId}
-    for share of q,s`;
+    for share of q,s,i,a,e nowait`;
   if (!lead) return deny();
   const { workspaceId, employeeInstanceId } = lead;
   if (

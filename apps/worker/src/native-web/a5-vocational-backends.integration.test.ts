@@ -1004,6 +1004,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             );
             const readbackCall = {
               ...call,
+              args:
+                outcome === 'legacy_cross_run'
+                  ? { ...call.args, fileName: 'retry-renamed.txt' }
+                  : call.args,
               admission: {
                 ...call.admission,
                 account: {
@@ -1023,7 +1027,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               fact: {
                 ...call.fact,
                 attemptId: nextAttemptId,
-                callId: randomUUID(),
+                callId: publishedCall.fact.callId,
                 human: nextHuman,
                 assistantSequence: nextAcceptance.cursor + 2,
                 sequence: nextAcceptance.cursor + 3,
