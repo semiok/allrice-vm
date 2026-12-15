@@ -14,6 +14,8 @@ import { dirname, join } from 'node:path';
 import { Socket, type AddressInfo } from 'node:net';
 import {
   dEntryEmployeeAgentPresetId,
+  DEntryGoalMutationSchema,
+  DEntryGoalScopeSchema,
   type DEntryAccountHostKey,
   type RequestContext,
 } from '@allrice/contracts';
@@ -44,15 +46,19 @@ import {
   readDEntryDelegationTeam,
   readDEntryEmployeeSessionOriginsWithRoots,
   readDEntryEmployeeSessionOriginWithRoot,
+  revokeSession,
   withDEntryAccountReadPublication,
 } from '@allrice/database';
 import { WebSocket } from 'ws';
 import { Context } from '@deepseek-ai/cordis';
+import { assembleContextFor } from '@deepseek-ai/dsh-agent';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import {
   createAssistantMessage,
   createUserMessage,
+  HarnessError,
 } from '@deepseek-ai/dsh-llm';
+import { ToolCallId } from '@deepseek-ai/dsh-llm/brand';
 import {
   SessionLogOffset,
   SessionSeq,
@@ -88,6 +94,10 @@ import { createRunAuthorityFixture } from '../../../packages/database/src/run-au
 import { createRuntimeFixtureDatabase } from '../../../packages/database/src/runtime.fixture.ts';
 import { admissionFixture } from '../../../packages/egress-gateway/src/admission.fixture.ts';
 import { deferred } from '../../../packages/model-gateway/src/gateway.fixture.ts';
+import {
+  authorizeAccountGuestGoalRound,
+  postAccountGuestControl,
+} from '../src/native-web/account-capabilities/guest-control.js';
 import { createAccountHostCapabilityHandler } from '../src/native-web/account-host/capabilities.js';
 import { createAccountHostDocument } from '../src/native-web/account-host/document.js';
 import {
@@ -107,6 +117,7 @@ import {
 } from '../src/d-entry/account-workbench-http.js';
 import * as releasedProfile from '../src/d-entry/released-profile.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
+import { createAccountGoalGuestFixture } from './account-goal-guest.fixture.js';
 import { fixtureSkillPageAuthority } from './account-skill-page.fixture.js';
 import { createProductionEgressAuthority } from '../src/person-vm/production-egress-authority.js';
 import { bindProductionAccountControl } from '../src/person-vm/production-sources.js';
@@ -154,7 +165,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     }, 30_000);
 
-    async function setup() {
+    async function setup(nativeGoalEnabled = false) {
       const { db } = isolated;
       const fixture = await createRunAuthorityFixture(db, { configure: false });
       const {
@@ -257,7 +268,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const entries = new Map([[personId, entry]]);
       // The synthetic Guest owns a sealed job. All PG authority checks are
       // production calls, including the reverse handler's locked projection.
-      const input = {} as AccountHostInput;
+      const input = {
+        store: hostStore,
+        configuration: { nativeGoalEnabled },
+      } as AccountHostInput;
       const native = {
         ...createAccountHostNative(input, entries),
         assertExact: async (_entry: Entry, signal: AbortSignal) =>
@@ -1680,8 +1694,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     });
 
-    it('publishes exact Team and Subagent grants through real HTTP and the one-use production policy', async () => {
-      const f = await setup();
+    async function openAccountEgress(f: Fixture) {
       const active = new AbortController();
       const egress = createProductionEgressAuthority({
         lifetime: active.signal,
@@ -1726,35 +1739,216 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           remove: async () => {},
         },
       });
-      const receipt = await gateway.prepare(
-        f.host,
-        { mount: '/fixture', gatewayPorts: [] },
-        active.signal,
-      );
+      try {
+        const receipt = await gateway.prepare(
+          f.host,
+          { mount: '/fixture', gatewayPorts: [] },
+          active.signal,
+        );
+        return {
+          config: {
+            host: f.host,
+            reverseOrigin: access.origin,
+            egressCapability: access.capability,
+            secret: f.entry.secret,
+          },
+          async close() {
+            try {
+              await gateway.revoke(receipt, 'stop', active.signal);
+            } finally {
+              active.abort();
+            }
+          },
+        };
+      } catch (error) {
+        active.abort();
+        throw error;
+      }
+    }
+
+    it('publishes exact Team and Subagent grants through real HTTP and the one-use production policy', async () => {
+      const f = await setup();
+      const reverse = await openAccountEgress(f);
       try {
         for (const [command, epoch] of [
           ['read-ant-collab-grant', f.epoch],
           ['read-subagent-grant', '00000000-0000-4000-8000-000000000001'],
         ]) {
-          const response = await fetch(access.origin + '/v1/account-control', {
-            method: 'POST',
-            headers: {
-              authorization: 'Bearer ' + access.capability,
-              'x-allrice-account-control': f.entry.secret,
-            },
-            body: JSON.stringify({
-              command,
-              generation: f.host.generation,
-              args: { id: f.root.nativeSessionId },
-            }),
-            signal: AbortSignal.timeout(3_000),
-          });
+          const response = await postAccountGuestControl(
+            reverse.config,
+            command,
+            { id: f.root.nativeSessionId },
+            AbortSignal.timeout(3_000),
+          );
           expect(response.status).toBe(200);
           await expect(response.json()).resolves.toEqual({ epoch });
         }
       } finally {
-        await gateway.revoke(receipt, 'stop', active.signal);
-        active.abort();
+        await reverse.close();
+      }
+    });
+
+    it('preserves real Goal login denial through Host, Egress, Guest and DSH without spending the failure budget', async () => {
+      const f = await setup(true);
+      const reverse = await openAccountEgress(f);
+      let nativeGuest:
+        Awaited<ReturnType<typeof createAccountGoalGuestFixture>> | undefined;
+      async function control(
+        command: string,
+        args: object,
+        signal: AbortSignal,
+      ) {
+        const response = await postAccountGuestControl(
+          reverse.config,
+          command,
+          args,
+          signal,
+        );
+        expect(response.status).toBe(204);
+      }
+      // Bridge the native mutate command into the real DSH Goal fixture. All
+      // Guest-to-Host authority calls go through the production HTTP path.
+      const owner = {
+        revoked: f.entry.stop.signal,
+        readAccountControl: async (
+          _secret: string,
+          envelope: string,
+          _verify: unknown,
+          signal: AbortSignal,
+        ) => {
+          const { args, command } = JSON.parse(envelope);
+          expect(command).toBe('goal-mutate');
+          const scope = DEntryGoalScopeSchema.parse(args.scope);
+          nativeGuest = await createAccountGoalGuestFixture(
+            {
+              authorize: (args, signal) =>
+                control('authorize-goal', args, signal),
+              authorizeRound: (scope, signal) =>
+                authorizeAccountGuestGoalRound(
+                  reverse.config,
+                  scope,
+                  signal,
+                  HarnessError,
+                ),
+              recordMutation: (receipt, signal) =>
+                control(
+                  'record-goal-mutation',
+                  { scope: receipt.scope, receipt },
+                  signal,
+                ),
+            },
+            true,
+            { scope, binding: f.root },
+          );
+          const value = await nativeGuest.guest.mutate(
+            {
+              scope,
+              mutation: DEntryGoalMutationSchema.parse(args.mutation),
+            },
+            signal,
+          );
+          return { value };
+        },
+      } satisfies Pick<
+        NonNullable<Entry['owner']>,
+        'revoked' | 'readAccountControl'
+      >;
+      f.entry.owner = owner as NonNullable<Entry['owner']>;
+      f.entry.goalAvailable = true;
+      try {
+        const signal = AbortSignal.timeout(20_000);
+        await f.native
+          .goalRuntime(f.entry, f.entry.owner)
+          .mutate(
+            f.context,
+            f.root,
+            randomUUID(),
+            { operation: 'create', objective: 'Check Goal login withdrawal' },
+            signal,
+          );
+        if (!nativeGuest) throw Error('Goal Guest was not started');
+        const { ctx, agent, native, lifecycle, session } = nativeGuest;
+        const goal = ctx.goals.get(agent)!;
+        lifecycle.status = 'running';
+        session.append('turn/start', { turn: 1 });
+        const message = createUserMessage({
+          content: [{ type: 'text', text: goal.objective }],
+          source: {
+            kind: 'goal',
+            goalId: goal.id,
+            revision: goal.revision,
+            round: 1,
+          },
+        });
+        native.emit('agent/inbox/claimed', { message, turn: 1 });
+        await ctx.agents.withInitiator(agent, () =>
+          ctx.systemPrompt.assemble(assembleContextFor(agent, signal)),
+        );
+        await expect(
+          native.waterfall(
+            'agent/pre-step',
+            { messages: [message], turn: 1, step: 1, signal },
+            async () => ({ kind: 'enter', messages: [message] }),
+          ),
+        ).resolves.toMatchObject({ kind: 'enter' });
+        session.append('user/message', message, { surfaceOp: 'append' });
+        const execute = (name: 'get_goal' | 'update_goal', args: object) =>
+          ctx.agents.withInitiator(agent, () =>
+            ctx.tools.execute({
+              agent,
+              name,
+              callId: ToolCallId(randomUUID()),
+              arguments: args,
+              signal,
+            }),
+          );
+        await expect(execute('get_goal', {})).resolves.toMatchObject({
+          isError: false,
+        });
+        const before = session
+          .snapshotEvents()
+          .filter(({ type }) => type === 'goal/change');
+        const finish = () =>
+          execute('update_goal', {
+            goal_id: goal.id,
+            revision: goal.revision,
+            action: 'complete',
+          });
+        const lease = randomUUID();
+        await f.db`update person_virtual_machines set lease_owner=${lease},
+          lease_expires_at=clock_timestamp()+interval '1 minute'
+          where person_id=${f.host.personId}`;
+        try {
+          await expect(finish()).resolves.toMatchObject({
+            isError: true,
+            error: { info: { code: 'UNAVAILABLE' } },
+          });
+        } finally {
+          await f.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
+            where person_id=${f.host.personId} and lease_owner=${lease}`;
+        }
+        await revokeSession(f.login.token);
+        for (let attempt = 0; attempt < 4; attempt++) {
+          await expect(finish()).resolves.toMatchObject({
+            isError: true,
+            error: { info: { code: 'DENIED' } },
+          });
+        }
+        expect(agent.cancel).not.toHaveBeenCalled();
+        expect(ctx.goals.get(agent)).toMatchObject({
+          id: goal.id,
+          revision: goal.revision,
+          phase: 'active',
+        });
+        expect(
+          session.snapshotEvents().filter(({ type }) => type === 'goal/change'),
+        ).toEqual(before);
+      } finally {
+        try {
+          await nativeGuest?.ctx.fiber.dispose();
+        } finally {
+          await reverse.close();
+        }
       }
     });
 

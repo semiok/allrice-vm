@@ -69,7 +69,7 @@ import {
   logAccountAttachment,
 } from './attachment-diagnostics.js';
 import {
-  accountGuestReadFailure,
+  authorizeAccountGuestGoalRound,
   createAccountGuestBrandMedia,
   createAccountGuestDelegationTool,
   createAccountGuestTurnReader,
@@ -530,7 +530,6 @@ export async function apply(ctx: Context, config: Configuration) {
       | 'watch-tool-grants'
       | 'register-child'
       | 'authorize-goal'
-      | 'authorize-goal-round'
       | 'record-goal-mutation'
       | WriteCommand,
     args: object,
@@ -778,10 +777,10 @@ export async function apply(ctx: Context, config: Configuration) {
         return goalControl('authorize-goal', args, signal);
       },
       authorizeRound(scope, signal) {
-        return goalControl(
-          'authorize-goal-round',
-          { scope },
-          signal,
+        return authorizeAccountGuestGoalRound(
+          config,
+          scope,
+          AbortSignal.any([signal, closing.signal]),
           tools.HarnessError,
         );
       },
@@ -795,18 +794,13 @@ export async function apply(ctx: Context, config: Configuration) {
     });
   }
   async function goalControl(
-    command: 'authorize-goal' | 'authorize-goal-round' | 'record-goal-mutation',
+    command: 'authorize-goal' | 'record-goal-mutation',
     args: object,
     caller: AbortSignal,
-    ToolError?: typeof NativeLlm.HarnessError,
   ) {
     const signal = AbortSignal.any([caller, AbortSignal.timeout(3_000)]);
     const response = await reverse(command, args, signal);
     if (response.status !== 204) {
-      if (ToolError) {
-        const failure = await accountGuestReadFailure(response);
-        throw new ToolError('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED', failure.code);
-      }
       await response.body?.cancel();
       throw Error('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
     }

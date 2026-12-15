@@ -2,9 +2,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import type {
   DEntryAccountHostKey,
   DEntryEmployeeSessionBinding,
+  DEntryGoalScope,
 } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import type { HarnessError } from '@deepseek-ai/dsh-llm';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { z as Zod } from 'zod';
 import type {
@@ -268,7 +270,7 @@ export class AccountGuestReadError extends Error {
   }
 }
 
-export async function accountGuestReadFailure(response: Response) {
+async function accountGuestReadFailure(response: Response) {
   if (response.status === 499) {
     await response.body?.cancel();
     return new AccountGuestReadError('CANCELLED');
@@ -295,6 +297,36 @@ export async function accountGuestReadFailure(response: Response) {
       return new AccountGuestReadError('DENIED');
   } else await response.body?.cancel();
   return new AccountGuestReadError('INVALID_RESPONSE');
+}
+
+export async function authorizeAccountGuestGoalRound(
+  config: AccountGuestReverse,
+  scope: DEntryGoalScope,
+  signal: AbortSignal,
+  ToolError: typeof HarnessError,
+) {
+  const active = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
+  try {
+    const response = await postAccountGuestControl(
+      config,
+      'authorize-goal-round',
+      { scope },
+      active,
+    );
+    if (response.status !== 204) throw await accountGuestReadFailure(response);
+    active.throwIfAborted();
+  } catch (error) {
+    signal.throwIfAborted();
+    const code =
+      error instanceof AccountGuestReadError
+        ? error.code
+        : active.aborted || accountGuestReadTransportFailed(error)
+          ? 'UNAVAILABLE'
+          : 'INVALID_RESPONSE';
+    throw new ToolError('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED', code, {
+      cause: error,
+    });
+  }
 }
 
 /** The two read-only A2 session projections share the egress error contract.
