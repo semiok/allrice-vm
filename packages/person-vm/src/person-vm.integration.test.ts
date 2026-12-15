@@ -26,6 +26,7 @@ import {
   harness,
   running,
   signal,
+  syntheticApfsRunner,
 } from './test-support.ts';
 import { ApfsPersonVmDisk, FilePersonVmKeyStore } from './encrypted-disk.ts';
 import type { CommandRunner } from './process.ts';
@@ -50,29 +51,32 @@ async function syntheticDisk(beforeCreate?: (image: string) => Promise<void>) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'ar-vm-pg-')));
   const attachments = new Map<string, string>();
   const payload = 'synthetic-container-' + randomUUID();
-  const runner: CommandRunner = async ({ executable, args, input }) => {
-    if (executable === '/usr/bin/plutil') return Buffer.from(input!).toString();
-    if (args[0] === 'info')
-      return JSON.stringify({
-        images: [...attachments].map(([image, mount]) => ({
-          'image-path': image,
-          'system-entities': [{ 'mount-point': mount }],
-        })),
-      });
-    if (args[0] === 'create') {
-      await beforeCreate?.(args.at(-1)!);
-      await writeFile(args.at(-1)!, payload);
-    } else if (args[0] === 'imageinfo') {
-      if ((await readFile(args[1]!, 'utf8')) !== payload)
-        throw new Error('synthetic corrupt image');
-    } else if (args[0] === 'attach')
-      attachments.set(args[1]!, args[args.indexOf('-mountpoint') + 1]!);
-    else if (args[0] === 'detach') {
-      for (const [image, mount] of attachments)
-        if (mount === args[1]) attachments.delete(image);
-    } else throw new Error('unexpected hdiutil protocol');
-    return '';
-  };
+  const runner: CommandRunner = syntheticApfsRunner(
+    async ({ executable, args, input }) => {
+      if (executable === '/usr/bin/plutil')
+        return Buffer.from(input!).toString();
+      if (args[0] === 'info')
+        return JSON.stringify({
+          images: [...attachments].map(([image, mount]) => ({
+            'image-path': image,
+            'system-entities': [{ 'mount-point': mount }],
+          })),
+        });
+      if (args[0] === 'create') {
+        await beforeCreate?.(args.at(-1)!);
+        await writeFile(args.at(-1)!, payload);
+      } else if (args[0] === 'imageinfo') {
+        if ((await readFile(args[1]!, 'utf8')) !== payload)
+          throw new Error('synthetic corrupt image');
+      } else if (args[0] === 'attach')
+        attachments.set(args[1]!, args[args.indexOf('-mountpoint') + 1]!);
+      else if (args[0] === 'detach') {
+        for (const [image, mount] of attachments)
+          if (mount === args[1]) attachments.delete(image);
+      } else throw new Error('unexpected hdiutil protocol');
+      return '';
+    },
+  );
   const volume = join(root, 'volume');
   const disk = new ApfsPersonVmDisk({
     root: volume,
@@ -2199,7 +2203,7 @@ suite(
           root: join(root, 'volume'),
           keys: new FilePersonVmKeyStore(join(root, 'keys')),
           capacityGiB: 40,
-          runner: async ({ executable, args, input }) => {
+          runner: syntheticApfsRunner(async ({ executable, args, input }) => {
             if (executable === '/usr/bin/plutil')
               return Buffer.from(input!).toString();
             if (args[0] === 'info')
@@ -2221,7 +2225,7 @@ suite(
                 if (mount === args[1]) attachments.delete(image);
             }
             return '';
-          },
+          }),
         });
 
         const rc = context();

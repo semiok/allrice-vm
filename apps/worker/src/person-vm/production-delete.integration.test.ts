@@ -71,6 +71,7 @@ import { authorizeFixturePlatformAdministrator } from '../../../../packages/data
 import {
   harness,
   signal,
+  syntheticApfsRunner,
 } from '../../../../packages/person-vm/src/test-support.ts';
 import { createProductionPersonVmDeleteHttp } from './production-delete-http.js';
 import {
@@ -214,7 +215,7 @@ suite(
         root: diskRoot,
         keys,
         capacityGiB: 1,
-        runner: async ({ args, input, executable }) => {
+        runner: syntheticApfsRunner(async ({ args, input, executable }) => {
           if (executable === '/usr/bin/plutil')
             return Buffer.from(input!).toString();
           if (args[0] === 'info')
@@ -246,7 +247,7 @@ suite(
             if (loseDetachReceipt) throw Error('synthetic detach reply lost');
           } else throw Error('Unexpected hdiutil operation');
           return '';
-        },
+        }),
       });
       newService = (usePool = true, prewarmAuthority) => {
         store = new PostgresPersonVmStore(() => {

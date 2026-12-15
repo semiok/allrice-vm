@@ -16,24 +16,40 @@ import {
   verifySeededPublicImageCacheWithReceipt,
 } from './image-cache.ts';
 import type { CommandRunner } from './process.ts';
-import { signal } from './test-support.ts';
+import {
+  fixtureVolumeUuid,
+  signal,
+  syntheticApfsRunner,
+} from './test-support.ts';
 
 const actions = vi.hoisted(() => ({
   beforeLstat: undefined as ((path: string) => void) | undefined,
+  device: undefined as ((path: string) => bigint) | undefined,
   afterManifestSync: undefined as (() => void) | undefined,
   afterLink: undefined as ((from: string, to: string) => void) | undefined,
   afterUnlink: undefined as ((path: string) => void) | undefined,
 }));
 vi.mock('node:fs/promises', async (original) => {
   const actual = await original<typeof fs>();
+  function observed<T extends { dev: number | bigint }>(stat: T, path: string) {
+    const device = actions.device?.(path);
+    if (device !== undefined)
+      stat.dev = typeof stat.dev === 'bigint' ? device : Number(device);
+    return stat;
+  }
   return {
     ...actual,
     async lstat(...args: Parameters<typeof actual.lstat>) {
       actions.beforeLstat?.(String(args[0]));
-      return actual.lstat(...args);
+      return observed(await actual.lstat(...args), String(args[0]));
     },
     async open(...args: Parameters<typeof actual.open>) {
       const file = await actual.open(...args);
+      const stat = file.stat.bind(file);
+      file.stat = new Proxy(stat, {
+        apply: async (read, _this, options) =>
+          observed(await Reflect.apply(read, file, options), String(args[0])),
+      });
       if (
         actions.afterManifestSync &&
         String(args[0]).includes('/manifests/.stage-')
@@ -60,6 +76,7 @@ vi.mock('node:fs/promises', async (original) => {
 const roots: string[] = [];
 afterEach(async () => {
   actions.beforeLstat = undefined;
+  actions.device = undefined;
   actions.afterManifestSync = undefined;
   actions.afterLink = undefined;
   actions.afterUnlink = undefined;
@@ -78,44 +95,47 @@ async function fixture() {
   const attachments = new Map<string, string>();
   let afterInfo: (() => void) | undefined;
   const keyByInode = new Map<bigint, string>();
-  const runner: CommandRunner = async ({ executable, args, input }) => {
-    if (executable.endsWith('/plutil'))
-      return Buffer.from(input!).toString('utf8');
-    if (args[0] === 'info') {
-      const snapshot = JSON.stringify({
-        images: [...attachments].map(([image, mount]) => ({
-          'image-path': image,
-          'system-entities': [{ 'mount-point': mount }],
-        })),
-      });
-      afterInfo?.();
-      return snapshot;
-    }
-    const verify = async (path: string) => {
-      const { ino } = await fs.stat(path, { bigint: true });
-      if (
-        keyByInode.get(ino) !==
-        createHash('sha256').update(input!).digest('hex')
-      )
-        throw Error('synthetic key rejected');
-    };
-    if (args[0] === 'create') {
-      const path = args.at(-1)!;
-      await fs.writeFile(path, 'synthetic physical image');
-      keyByInode.set(
-        (await fs.stat(path, { bigint: true })).ino,
-        createHash('sha256').update(input!).digest('hex'),
-      );
-    }
-    if (args[0] === 'imageinfo' || args[0] === 'attach') await verify(args[1]!);
-    if (args[0] === 'attach')
-      attachments.set(args[1]!, args[args.indexOf('-mountpoint') + 1]!);
-    if (args[0] === 'detach') {
-      for (const [image, mount] of attachments)
-        if (mount === args[1]) attachments.delete(image);
-    }
-    return '';
-  };
+  const runner: CommandRunner = syntheticApfsRunner(
+    async ({ executable, args, input }) => {
+      if (executable.endsWith('/plutil'))
+        return Buffer.from(input!).toString('utf8');
+      if (args[0] === 'info') {
+        const snapshot = JSON.stringify({
+          images: [...attachments].map(([image, mount]) => ({
+            'image-path': image,
+            'system-entities': [{ 'mount-point': mount }],
+          })),
+        });
+        afterInfo?.();
+        return snapshot;
+      }
+      const verify = async (path: string) => {
+        const { ino } = await fs.stat(path, { bigint: true });
+        if (
+          keyByInode.get(ino) !==
+          createHash('sha256').update(input!).digest('hex')
+        )
+          throw Error('synthetic key rejected');
+      };
+      if (args[0] === 'create') {
+        const path = args.at(-1)!;
+        await fs.writeFile(path, 'synthetic physical image');
+        keyByInode.set(
+          (await fs.stat(path, { bigint: true })).ino,
+          createHash('sha256').update(input!).digest('hex'),
+        );
+      }
+      if (args[0] === 'imageinfo' || args[0] === 'attach')
+        await verify(args[1]!);
+      if (args[0] === 'attach')
+        attachments.set(args[1]!, args[args.indexOf('-mountpoint') + 1]!);
+      if (args[0] === 'detach') {
+        for (const [image, mount] of attachments)
+          if (mount === args[1]) attachments.delete(image);
+      }
+      return '';
+    },
+  );
   const keys = new FilePersonVmKeyStore(keyRoot);
   const disk = new ApfsPersonVmDisk({
     root: diskRoot,
@@ -452,6 +472,12 @@ async function stock(f: Awaited<ReturnType<typeof fixture>>) {
     `${ref}.sparseimage`,
   );
   const oldKey = join(f.keyRoot, '.preprovision-keys', `${ref}.key`);
+  const oldManifest = join(
+    f.diskRoot,
+    '.preprovision-images',
+    'manifests',
+    `${ref}.json`,
+  );
   const files = f.disk.poolFiles({ vmId, tier: 'warm' });
   const oldProof = {
     image: (await fs.lstat(oldImage, { bigint: true })).ino,
@@ -464,6 +490,7 @@ async function stock(f: Awaited<ReturnType<typeof fixture>>) {
     ref,
     oldImage,
     oldKey,
+    oldManifest,
     newImage: files.image,
     newManifest: files.manifest,
     newKey: f.keys.filePath(vmId),
@@ -471,17 +498,145 @@ async function stock(f: Awaited<ReturnType<typeof fixture>>) {
   };
 }
 
+async function legacyStock(s: Awaited<ReturnType<typeof stock>>) {
+  const image = { device: '16777234', inode: String(s.oldProof.image) };
+  const key = { device: '16777234', inode: String(s.oldProof.key) };
+  await fs.writeFile(
+    s.oldManifest,
+    JSON.stringify({ version: 1, vmId: s.ref, ...image }),
+  );
+  return { ...s.claim, proof: JSON.stringify({ image, key }) };
+}
+
+function verifyReady(
+  f: Awaited<ReturnType<typeof fixture>>,
+  stock: DiskPoolClaim,
+) {
+  return MacosPersonVmDiskPool.verifyStockInventory(
+    { root: f.diskRoot, keyRoot: f.keyRoot, capacityGiB: 8, runner: f.runner },
+    [
+      {
+        index: 0,
+        revision: 2,
+        entry: {
+          ref: stock.ref,
+          source: stock.source,
+          proof: stock.proof,
+          state: 'ready',
+        },
+      },
+    ],
+    signal(),
+  );
+}
+
+it.each([1, 2] as const)(
+  'verifies and destroys offline v%i stock on the same volume after st_dev changes',
+  async (version) => {
+    actions.device = () => 16777234n;
+    const f = await fixture();
+    const s = await stock(f);
+    const expected = version === 1 ? await legacyStock(s) : s.claim;
+    if (version === 2) {
+      expect(JSON.parse(expected.proof)).toEqual({
+        image: {
+          volumeUuid: fixtureVolumeUuid,
+          inode: String(s.oldProof.image),
+        },
+        key: { volumeUuid: fixtureVolumeUuid, inode: String(s.oldProof.key) },
+      });
+    }
+    expect(await verifyReady(f, expected)).toBe(true);
+    actions.device = () => 16777229n;
+    expect(await fs.lstat(s.oldImage, { bigint: true })).toMatchObject({
+      dev: 16777229n,
+      ino: s.oldProof.image,
+      nlink: 1n,
+    });
+    expect(await verifyReady(f, expected)).toBe(true);
+    await f.adapter().destroyStock(expected, signal());
+    for (const path of [s.oldImage, s.oldKey, s.oldManifest])
+      await expect(fs.lstat(path)).rejects.toMatchObject({ code: 'ENOENT' });
+  },
+);
+
 it.each([
+  'image-uuid',
+  'key-uuid',
+  'image-device',
+  'key-device',
+  'image-inode',
+  'key-inode',
+  'image-link',
+  'key-link',
+  'key-bytes',
+  'legacy-device',
+] as const)(
+  'refuses inventory, claim and destruction when %s changed',
+  async (conflict) => {
+    actions.device = () => 16777234n;
+    const f = await fixture();
+    const s = await stock(f);
+    const legacy = [
+      'image-device',
+      'key-device',
+      'key-bytes',
+      'legacy-device',
+    ].includes(conflict);
+    const claim = legacy ? await legacyStock(s) : s.claim;
+    const proof = JSON.parse(claim.proof);
+    actions.device = () => 16777229n;
+    if (conflict === 'image-uuid') proof.image.volumeUuid = randomUUID();
+    if (conflict === 'key-uuid') proof.key.volumeUuid = randomUUID();
+    if (conflict === 'image-inode') proof.image.inode = '0';
+    if (conflict === 'key-inode') proof.key.inode = '0';
+    if (conflict === 'legacy-device') proof.image.device = '16777235';
+    if (conflict === 'image-device')
+      actions.device = (path) => (path === s.oldImage ? 16777231n : 16777229n);
+    if (conflict === 'key-device')
+      actions.device = (path) => (path === s.oldKey ? 16777231n : 16777229n);
+    if (conflict === 'image-link')
+      await fs.link(s.oldImage, join(f.root, 'image-alias'));
+    if (conflict === 'key-link')
+      await fs.link(s.oldKey, join(f.root, 'key-alias'));
+    if (conflict === 'key-bytes') await fs.writeFile(s.oldKey, 'x'.repeat(96));
+    const altered = { ...claim, proof: JSON.stringify(proof) };
+    const after = f.adapter();
+    expect(await verifyReady(f, altered)).toBe(false);
+    expect(await after.inspectBinding(altered, signal())).toBe('unknown');
+    await expect(after.destroyStock(altered, signal())).rejects.toMatchObject({
+      code: 'CLEANUP_INCOMPLETE',
+    });
+    expect((await fs.lstat(s.oldImage, { bigint: true })).ino).toBe(
+      s.oldProof.image,
+    );
+    expect((await fs.lstat(s.oldKey, { bigint: true })).ino).toBe(
+      s.oldProof.key,
+    );
+    await expect(fs.lstat(s.newImage)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+  },
+);
+
+const bindingStages = [
   'image-link',
   'key-link',
   'image-unlink',
   'key-unlink',
   'receipt-link',
-] as const)(
-  'resumes the no-overwrite file binding when interrupted after %s',
-  async (stage) => {
+] as const;
+it.each(
+  bindingStages.flatMap((stage) =>
+    [1, 2].map((version) => [stage, version] as const),
+  ),
+)(
+  'resumes the no-overwrite file binding after %s and a reboot with v%i stock',
+  async (stage, version) => {
+    actions.device = () => 16777234n;
     const f = await fixture();
     const s = await stock(f);
+    if (version === 1) s.claim = await legacyStock(s);
     const original = Error(`synthetic interruption at ${stage}`);
     actions.afterLink = (_from, to) => {
       if (
@@ -501,6 +656,7 @@ it.each([
     await expect(s.platform.bindDisk(s.claim, signal())).rejects.toBe(original);
     actions.afterLink = undefined;
     actions.afterUnlink = undefined;
+    actions.device = () => 16777229n;
     const after = f.adapter();
     expect(await after.inspectBinding(s.claim, signal())).toBe(
       stage === 'receipt-link' ? 'bound' : 'pending',
@@ -849,7 +1005,25 @@ it('binds PublicImageCacheSeed into StockProof within the 4096-char ledger limit
     const legacyRef = randomUUID();
     await platform.createEncryptedDisk(legacyRef, signal());
     const legacyStock = { ref: legacyRef, source: platform.source };
-    const legacyProof = await platform.inspectStock(legacyStock, signal());
+    const saved = JSON.parse(
+      await platform.inspectStock(legacyStock, signal()),
+    );
+    const legacyDevice = '16777234';
+    const legacyImage = { device: legacyDevice, inode: saved.image.inode };
+    const legacyProof = JSON.stringify({
+      image: legacyImage,
+      key: { device: legacyDevice, inode: saved.key.inode },
+    });
+    const oldReceipt = join(
+      f.diskRoot,
+      '.preprovision-images',
+      'manifests',
+      `${legacyRef}.json`,
+    );
+    await fs.writeFile(
+      oldReceipt,
+      JSON.stringify({ version: 1, vmId: legacyRef, ...legacyImage }),
+    );
     const legacyClaim: DiskPoolClaim = {
       ...legacyStock,
       proof: legacyProof,
@@ -877,6 +1051,20 @@ it('binds PublicImageCacheSeed into StockProof within the 4096-char ledger limit
     await appendSlot1({ ...legacyClaim, state: 'claiming' });
     await platform.bindDisk(legacyClaim, signal());
     await appendSlot1({ ...legacyClaim, state: 'bound' });
+    const boundPath = f.disk.poolFiles({
+      vmId: legacyBinding.vmId,
+      tier: 'warm',
+    }).manifest;
+    await fs.writeFile(
+      boundPath,
+      JSON.stringify({
+        version: 1,
+        vmId: legacyBinding.vmId,
+        ...legacyImage,
+        poolClaimId: legacyClaim.intent.id,
+        poolSource: platform.source,
+      }),
+    );
     const legacyMount = await f.disk.attach(
       { vmId: legacyBinding.vmId, tier: 'warm' },
       signal(),
@@ -888,6 +1076,23 @@ it('binds PublicImageCacheSeed into StockProof within the 4096-char ledger limit
         signal(),
       ),
     ).resolves.toBeUndefined();
+    const migrated = JSON.parse(await fs.readFile(boundPath, 'utf8'));
+    expect(migrated).toMatchObject({
+      version: 2,
+      legacyDevice,
+      volumeUuid: fixtureVolumeUuid,
+    });
+    await fs.writeFile(
+      boundPath,
+      JSON.stringify({ ...migrated, legacyDevice: '16777235' }),
+    );
+    await expect(
+      platform.readPreparedPublicImageCache(
+        legacyBinding,
+        legacyMount,
+        signal(),
+      ),
+    ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
 
     // Corrupted `cache` string inside StockProof returns null (triggers invalid-receipt fallback).
     const corruptBinding = {

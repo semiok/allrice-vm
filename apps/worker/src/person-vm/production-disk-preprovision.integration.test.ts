@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {
   chmod,
@@ -27,6 +27,8 @@ import {
   readPersonVmDiskPreparationTarget,
 } from '@allrice/database';
 import {
+  ApfsPersonVmDisk,
+  FilePersonVmKeyStore,
   MacosPersonVmDiskPool,
   PersonVmError,
   PersonVmDiskPool,
@@ -51,6 +53,7 @@ import {
   type DiskPoolSlot,
 } from '../../../../packages/person-vm/src/disk-pool-ledger.ts';
 import { DiskPoolInventoryMismatch } from '../../../../packages/person-vm/src/disk-pool-platform.ts';
+import { syntheticApfsRunner } from '../../../../packages/person-vm/src/test-support.ts';
 import {
   startProductionAccountDiskPoolRefill,
   startProductionDiskPreprovision,
@@ -914,6 +917,128 @@ suite('disk-preprovision scanner with actual PostgreSQL sockets', () => {
       }
     },
   );
+
+  it('settles Worker pause and claims a legacy ready disk with its pre-reboot ledger under PostgreSQL locks', async () => {
+    const { root, locks } = await stockPoolFixture();
+    const signal = AbortSignal.timeout(15_000);
+    const keyRoot = join(root, 'keys');
+    const keys = new FilePersonVmKeyStore(keyRoot);
+    const expectedKeys = new Map<string, string>();
+    const runner = syntheticApfsRunner(async ({ args, executable, input }) => {
+      if (executable.endsWith('/plutil')) return Buffer.from(input!).toString();
+      if (args[0] === 'info') return JSON.stringify({ images: [] });
+      const digest = createHash('sha256').update(input!).digest('hex');
+      if (args[0] === 'create') {
+        const payload = randomUUID();
+        await writeFile(args.at(-1)!, payload);
+        expectedKeys.set(payload, digest);
+      } else if (args[0] === 'imageinfo') {
+        if (expectedKeys.get(await readFile(args[1]!, 'utf8')) !== digest)
+          throw Error('wrong stock key');
+      } else throw Error('unexpected test disk command');
+      return '';
+    });
+    function createPlatform() {
+      const disk = new ApfsPersonVmDisk({ root, keys, capacityGiB: 1, runner });
+      const platform = new MacosPersonVmDiskPool({
+        root,
+        keyRoot,
+        disk,
+        keys,
+        capacityGiB: 1,
+        runner,
+        image: `docker.io/library/node@sha256:${'2'.repeat(64)}`,
+        imageCache: {
+          directory: join(root, '1'.repeat(64)),
+          manifestSha256: '1'.repeat(64),
+        },
+      });
+      return { disk, platform };
+    }
+    try {
+      const { platform: before } = createPlatform();
+      const ref = randomUUID();
+      const stock = { ref, source: before.source };
+      await before.createEncryptedDisk(ref, signal);
+      const observed = JSON.parse(await before.inspectStock(stock, signal));
+      const image = { device: '16777234', inode: observed.image.inode };
+      const key = { device: '16777234', inode: observed.key.inode };
+      const stockManifest = join(
+        root,
+        '.preprovision-images',
+        'manifests',
+        `${ref}.json`,
+      );
+      const legacy = JSON.stringify({ version: 1, vmId: ref, ...image });
+      await writeFile(stockManifest, legacy);
+      const ledger = new DiskPoolLedger(root);
+      const [initial] = (await ledger.read(signal)).slots;
+      await ledger.append(initial!, { ...stock, state: 'filling' }, signal);
+      const [filling] = (await ledger.read(signal)).slots;
+      await ledger.append(
+        filling!,
+        { ...stock, state: 'ready', proof: JSON.stringify({ image, key }) },
+        signal,
+      );
+
+      const { disk, platform } = createPlatform();
+      const pool = new PersonVmDiskPool(root, locks, () => {}, {
+        platform,
+        source: platform.source,
+        minimumFreeBytes: 0n,
+        reserveBytes: 512n * 1024n ** 2n,
+        targetReadyDisks: 1,
+        cleanupTimeoutMs: 5_000,
+      });
+      const readInventory = (
+        slots: readonly DiskPoolSlot[],
+        active: AbortSignal,
+      ) =>
+        MacosPersonVmDiskPool.verifyStockInventory(
+          { root, keyRoot, capacityGiB: 1, runner },
+          slots,
+          active,
+        );
+      const check = (active: AbortSignal) =>
+        pool.checkRefillSettled(active, readInventory);
+      await expect(check(signal)).resolves.toBe(true);
+      const loop = startProductionAccountDiskPoolRefill({
+        lifetime: signal,
+        refill: (active) => pool.refill(active, { lane: 'account' }),
+        inForeground: (work, options) => pool.inForeground(work, options),
+        checkRefillSettled: check,
+        observe: () => {},
+      });
+      try {
+        await expect(loop.pause(signal)).resolves.toBeUndefined();
+        expect(await readFile(stockManifest, 'utf8')).toBe(legacy);
+        const owner = {
+          vmId: randomUUID(),
+          personId: randomUUID(),
+          organizationId: randomUUID(),
+        };
+        await expect(
+          pool.claim(owner, randomUUID(), 'foreground', {
+            signal,
+            assertCurrent: async () => {},
+            assertOwner: async () => {},
+          }),
+        ).resolves.toBe(true);
+        expect(
+          (await ledger.read(signal)).bound.get(owner.vmId)?.intent.owner,
+        ).toEqual(owner);
+        expect(await disk.inspect(owner.vmId, signal)).toEqual({
+          state: 'ready',
+          disk: { vmId: owner.vmId, tier: 'warm' },
+        });
+        await expect(check(signal)).resolves.toBe(true);
+      } finally {
+        await loop.close();
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
 
   it('inspects actual anonymous APFS image names with preprovision disabled without creating or deleting files', async () => {
     const { root, signal, locks } = await stockPoolFixture();

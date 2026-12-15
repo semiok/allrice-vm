@@ -1,23 +1,63 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   lstat,
+  link,
   copyFile,
   mkdtemp,
   readFile,
   realpath,
+  rename,
   rm,
   symlink,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
+import type * as fs from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApfsPersonVmDisk, FilePersonVmKeyStore } from './encrypted-disk.ts';
 import type { Command, CommandRunner } from './process.ts';
-import { signal } from './test-support.ts';
+import {
+  fixtureVolumeUuid,
+  signal,
+  syntheticApfsRunner,
+} from './test-support.ts';
+
+const boot = vi.hoisted(() => ({
+  device: undefined as ((path: string) => bigint) | undefined,
+}));
+vi.mock('node:fs/promises', async (original) => {
+  const actual = await original<typeof fs>();
+  function observed<T extends { dev: number | bigint }>(stat: T, path: string) {
+    const device = boot.device?.(path);
+    if (device !== undefined)
+      stat.dev = typeof stat.dev === 'bigint' ? device : Number(device);
+    return stat;
+  }
+  return {
+    ...actual,
+    async lstat(...args: Parameters<typeof actual.lstat>) {
+      return observed(await actual.lstat(...args), String(args[0]));
+    },
+    async stat(...args: Parameters<typeof actual.stat>) {
+      return observed(await actual.stat(...args), String(args[0]));
+    },
+    async open(...args: Parameters<typeof actual.open>) {
+      const file = await actual.open(...args);
+      const stat = file.stat.bind(file);
+      file.stat = new Proxy(stat, {
+        apply: async (read, _this, options) =>
+          observed(await Reflect.apply(read, file, options), String(args[0])),
+      });
+      return file;
+    },
+  };
+});
 
 const temporary: string[] = [];
 afterEach(async () => {
+  boot.device = undefined;
   for (const path of temporary.splice(0))
     await rm(path, { recursive: true, force: true });
 });
@@ -28,6 +68,225 @@ async function directory() {
 }
 const hash = (value: Buffer) =>
   createHash('sha256').update(value).digest('hex');
+
+async function rebootFixture(version: 1 | 2) {
+  const root = await directory();
+  const volume = join(root, 'volume');
+  const keys = new FilePersonVmKeyStore(join(root, 'keys'));
+  const ref = { vmId: randomUUID(), tier: 'warm' as const };
+  let correctKey: string;
+  let attached: string | undefined;
+  let encrypted = true;
+  let volumeUuid = fixtureVolumeUuid;
+  const runner = syntheticApfsRunner(
+    async ({ executable, args, input }) => {
+      if (executable.endsWith('/plutil')) return Buffer.from(input!).toString();
+      if (args[0] === 'create') {
+        correctKey = hash(Buffer.from(input!));
+        await writeFile(args.at(-1)!, 'synthetic image');
+      }
+      if (args[0] === 'imageinfo' || args[0] === 'attach') {
+        if (hash(Buffer.from(input!)) !== correctKey)
+          throw Error('synthetic wrong key');
+        if (args[0] === 'imageinfo')
+          return JSON.stringify({ Properties: { Encrypted: encrypted } });
+        attached = args.at(-1);
+      }
+      if (args[0] === 'detach') attached = undefined;
+      if (args[0] === 'info')
+        return JSON.stringify({
+          images: attached
+            ? [
+                {
+                  'image-path': image,
+                  'system-entities': [{ 'mount-point': attached }],
+                },
+              ]
+            : [],
+        });
+      return '';
+    },
+    () => volumeUuid,
+  );
+  const provider = () =>
+    new ApfsPersonVmDisk({ root: volume, keys, capacityGiB: 1, runner });
+  const disk = provider();
+  const { manifest, image } = disk.poolFiles(ref);
+  let device = 16777234n;
+  let foreignPath: string | undefined;
+  boot.device = (path) => (path === foreignPath ? 16777231n : device);
+  const created = (await disk.create(ref, signal()))!;
+  expect(created.device).toBe('16777234');
+  const stable = {
+    version: 2,
+    vmId: ref.vmId,
+    volumeUuid,
+    inode: created.inode,
+  };
+  expect(JSON.parse(await readFile(manifest, 'utf8'))).toEqual(stable);
+  const receipt =
+    version === 1
+      ? {
+          version,
+          vmId: ref.vmId,
+          device: created.device,
+          inode: created.inode,
+        }
+      : stable;
+  await writeFile(manifest, JSON.stringify(receipt));
+  const reviewed = await disk.inspectDeletionTarget(ref.vmId, signal());
+  expect(reviewed.state).toBe('ready');
+  device = 16777229n;
+  expect(await lstat(image, { bigint: true })).toMatchObject({
+    dev: device,
+    ino: BigInt(created.inode),
+  });
+  return {
+    root,
+    ref,
+    image,
+    key: keys.filePath(ref.vmId),
+    manifest,
+    receipt,
+    reviewed,
+    provider,
+    disk,
+    setForeign(path: string) {
+      foreignPath = path;
+    },
+    setMounted(mount: string) {
+      attached = mount;
+    },
+    setUnencrypted() {
+      encrypted = false;
+    },
+    remount(otherVolumeUuid = fixtureVolumeUuid) {
+      device = 16777228n;
+      volumeUuid = otherVolumeUuid;
+    },
+  };
+}
+
+it.each([1, 2] as const)(
+  'opens a v%i formal disk after st_dev changes and preserves its erase identity',
+  async (version) => {
+    const f = await rebootFixture(version);
+    const after = f.provider();
+    expect(await after.inspect(f.ref.vmId, signal())).toEqual({
+      state: 'ready',
+      disk: f.ref,
+    });
+    expect(JSON.parse(await readFile(f.manifest, 'utf8'))).toEqual(f.receipt);
+    const observed = await after.inspectMount(f.ref, signal());
+    expect(observed).toEqual({
+      state: 'absent',
+      image: { device: '16777229', inode: f.receipt.inode },
+    });
+    const mount = await after.attach(f.ref, signal());
+    const stable = JSON.parse(await readFile(f.manifest, 'utf8'));
+    expect(stable).toEqual({
+      version: 2,
+      vmId: f.ref.vmId,
+      volumeUuid: fixtureVolumeUuid,
+      inode: f.receipt.inode,
+      ...(version === 1 && { legacyDevice: '16777234' }),
+    });
+    expect(await f.provider().verifyAttachedMount(f.ref, signal())).toBe(mount);
+    await after.detach(f.ref, signal());
+    f.remount();
+    expect(await after.inspectDeletionTarget(f.ref.vmId, signal())).toEqual(
+      f.reviewed,
+    );
+    if (f.reviewed.state !== 'ready') throw Error('missing reviewed disk');
+    const erasing = f.reviewed.identitySha256!;
+    // Simulate interruption after the authorized image unlink and before the
+    // manifest and key are removed, then resume using the pre-reboot audit hash.
+    await unlink(f.image);
+    expect(
+      await after.inspectDeletionTarget(f.ref.vmId, signal(), erasing),
+    ).toEqual({ state: 'absent' });
+    expect(
+      await after.inspectDeletionTarget(f.ref.vmId, signal(), '0'.repeat(64)),
+    ).toEqual({ state: 'unknown' });
+    await after.delete(f.ref, signal(), {
+      identitySha256: erasing,
+      beforeErase: async () => {},
+    });
+    expect(await after.confirmAbsence(f.ref.vmId, signal())).toBe(true);
+  },
+);
+
+it.each([
+  'image-volume',
+  'key-volume',
+  'image-link',
+  'key-link',
+  'inode',
+  'vmId',
+  'key',
+  'unencrypted',
+  'mounted',
+] as const)(
+  'rejects a legacy reboot receipt when %s evidence conflicts',
+  async (conflict) => {
+    const f = await rebootFixture(1);
+    if (conflict === 'image-volume') f.setForeign(f.image);
+    if (conflict === 'key-volume') f.setForeign(f.key);
+    if (conflict === 'image-link')
+      await link(f.image, join(f.root, 'image-alias'));
+    if (conflict === 'key-link') await link(f.key, join(f.root, 'key-alias'));
+    if (conflict === 'inode')
+      await writeFile(f.manifest, JSON.stringify({ ...f.receipt, inode: '0' }));
+    if (conflict === 'vmId')
+      await writeFile(
+        f.manifest,
+        JSON.stringify({ ...f.receipt, vmId: randomUUID() }),
+      );
+    if (conflict === 'key') await writeFile(f.key, 'x'.repeat(96));
+    if (conflict === 'unencrypted') f.setUnencrypted();
+    if (conflict === 'mounted') f.setMounted(join(f.root, 'other-mount'));
+    const disk = f.provider();
+    await expect(disk.inspect(f.ref.vmId, signal())).resolves.toEqual({
+      state: 'unknown',
+    });
+    await expect(disk.attach(f.ref, signal())).rejects.toMatchObject({
+      code: 'PROVIDER_FAILED',
+    });
+    expect(await readFile(f.image, 'utf8')).toBe('synthetic image');
+  },
+);
+
+it('re-resolves the volume when the live device changes and rejects a different UUID with the original inode', async () => {
+  const f = await rebootFixture(2);
+  const disk = f.provider();
+  expect((await disk.inspect(f.ref.vmId, signal())).state).toBe('ready');
+  f.remount(randomUUID());
+  expect(await disk.inspectMount(f.ref, signal())).toEqual({
+    state: 'unknown',
+  });
+  expect(await disk.inspectDeletionTarget(f.ref.vmId, signal())).toEqual({
+    state: 'unknown',
+  });
+});
+
+it('retains both files when the reviewed image is replaced at the erase checkpoint', async () => {
+  const f = await rebootFixture(2);
+  if (f.reviewed.state !== 'ready') throw Error('missing reviewed disk');
+  const original = join(f.root, 'reviewed-image');
+  await expect(
+    f.provider().delete(f.ref, signal(), {
+      identitySha256: f.reviewed.identitySha256!,
+      beforeErase: async () => {
+        await rename(f.image, original);
+        await writeFile(f.image, 'unrelated replacement', { mode: 0o600 });
+      },
+    }),
+  ).rejects.toMatchObject({ code: 'LEASE_LOST' });
+  expect(await readFile(original, 'utf8')).toBe('synthetic image');
+  expect(await readFile(f.image, 'utf8')).toBe('unrelated replacement');
+  expect(await readFile(f.manifest, 'utf8')).toBe(JSON.stringify(f.receipt));
+  expect((await lstat(f.key)).isFile()).toBe(true);
+});
 
 async function aliasedDisk(alias: 'configured' | 'reported') {
   const lexical = await mkdtemp('/tmp/ar-apfs-alias-');
@@ -55,7 +314,7 @@ async function aliasedDisk(alias: 'configured' | 'reported') {
     root: configured,
     keys,
     capacityGiB: 8,
-    runner: async ({ executable, args, input }) => {
+    runner: syntheticApfsRunner(async ({ executable, args, input }) => {
       if (executable.endsWith('/plutil')) return Buffer.from(input!).toString();
       if (args[0] === 'info') return JSON.stringify({ images: attachments });
       if (args[0] === 'create') await writeFile(args.at(-1)!, 'test image');
@@ -65,7 +324,7 @@ async function aliasedDisk(alias: 'configured' | 'reported') {
         attachments = [];
       }
       return '';
-    },
+    }),
   });
   return { disk, keys, ref, mount, report, detachments };
 }
@@ -145,7 +404,7 @@ describe('APFS adapter protocol and private filesystem (not actual encryption ac
       root: volume,
       keys,
       capacityGiB: 40,
-      runner,
+      runner: syntheticApfsRunner(runner),
     });
     const freshImage = await disk.create(ref, signal());
     const image = join(volume, 'warm', ref.vmId + '.sparseimage');
@@ -266,7 +525,8 @@ describe('APFS adapter protocol and private filesystem (not actual encryption ac
     const keys = new FilePersonVmKeyStore(join(root, 'keys'));
     let creates = 0,
       partial = false;
-    const runner: CommandRunner = async ({ args }) => {
+    const runner: CommandRunner = async ({ executable, args, input }) => {
+      if (executable.endsWith('/plutil')) return Buffer.from(input!).toString();
       if (args[0] === 'create') {
         creates += 1;
         if (partial) {
@@ -283,7 +543,7 @@ describe('APFS adapter protocol and private filesystem (not actual encryption ac
       root: volume,
       keys,
       capacityGiB: 40,
-      runner,
+      runner: syntheticApfsRunner(runner),
     });
     const ref = { vmId: randomUUID(), tier: 'warm' as const };
     await expect(disk.create(ref, signal())).rejects.toThrow(
@@ -345,11 +605,13 @@ describe('APFS adapter protocol and private filesystem (not actual encryption ac
       root: volume,
       keys,
       capacityGiB: 40,
-      runner: async (command) => {
+      runner: syntheticApfsRunner(async (command) => {
+        if (command.executable.endsWith('/plutil'))
+          return Buffer.from(command.input!).toString();
         if (command.args[0] === 'create')
           await writeFile(command.args.at(-1)!, 'fixture');
         return '';
-      },
+      }),
     });
     const ref = { vmId, tier: 'warm' as const };
     await disk.create(ref, signal());
@@ -373,7 +635,7 @@ describe('APFS adapter protocol and private filesystem (not actual encryption ac
       root: volume,
       keys,
       capacityGiB: 8,
-      runner: async (command) => {
+      runner: syntheticApfsRunner(async (command) => {
         calls.push(command);
         if (command.executable === '/usr/bin/plutil')
           return Buffer.from(command.input!).toString();
@@ -396,7 +658,7 @@ describe('APFS adapter protocol and private filesystem (not actual encryption ac
             if (mount === command.args[1]) attachments.delete(image);
         }
         return '';
-      },
+      }),
     });
 
     const createdImage = await disk.create(ref, signal());
