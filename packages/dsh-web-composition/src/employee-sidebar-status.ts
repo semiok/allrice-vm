@@ -141,6 +141,15 @@ export function createEmployeeSidebarStatus(
       turn: number;
     }
   >();
+  const runs = new WeakMap<
+    AccountWorkbenchRoot,
+    {
+      running?: boolean;
+      settledTurn: number;
+      previousTurn: number;
+      startingTask?: Session['nativeTask'];
+    }
+  >();
   let snapshot = {
     sessions: rows,
     nativeSessionIds: new Map<string, SidebarNativeSessionId>(),
@@ -220,9 +229,17 @@ export function createEmployeeSidebarStatus(
         : undefined;
       const queueReadable = id && root && !prompt?.readAuthority(root).aborted;
       const observation = root && outcomes.get(root);
+      const candidate = queueReadable ? thread.nativeTask : undefined;
+      const run = root && runs.get(root);
+      const began = running === true && run?.running !== true;
+      const previousTurn = began
+        ? (run?.settledTurn ?? candidate?.terminalTurn ?? 0)
+        : (run?.previousTurn ?? 0);
+      const startingTask = began ? candidate : run?.startingTask;
       const verified =
         queueReadable &&
         observation &&
+        observation.turn > previousTurn &&
         (projectedTurn === undefined || observation.turn >= projectedTurn)
           ? observation.outcome
           : undefined;
@@ -231,13 +248,31 @@ export function createEmployeeSidebarStatus(
         (projectedTurn === undefined || observation.turn > projectedTurn)
           ? observation.turn
           : projectedTurn;
-      const candidate = queueReadable ? thread.nativeTask : undefined;
+      const starting =
+        observation &&
+        observation.outcome === undefined &&
+        observation.turn === lastTurn;
       const task =
-        candidate?.terminalTurn !== undefined &&
-        lastTurn !== undefined &&
-        candidate.terminalTurn < lastTurn
+        (candidate?.terminalTurn !== undefined &&
+          (candidate.terminalTurn <= previousTurn ||
+            (lastTurn !== undefined && candidate.terminalTurn < lastTurn))) ||
+        (candidate?.terminalTurn === undefined &&
+          (candidate?.state === 'failed' || candidate?.state === 'cancelled') &&
+          (verified === 'succeeded' || candidate.state === startingTask?.state))
           ? undefined
           : candidate;
+      if (root) {
+        runs.set(root, {
+          running: running ?? run?.running,
+          previousTurn,
+          startingTask,
+          settledTurn: Math.max(
+            run?.settledTurn ?? 0,
+            observation?.outcome ? observation.turn : 0,
+            candidate?.terminalTurn ?? 0,
+          ),
+        });
+      }
       const taskFailure =
         task?.state === 'failed' || task?.state === 'cancelled'
           ? task.state
@@ -250,10 +285,6 @@ export function createEmployeeSidebarStatus(
         verified === 'succeeded' &&
         task &&
         !['uncertain', 'succeeded', 'failed', 'cancelled'].includes(task.state);
-      const starting =
-        observation &&
-        observation.outcome === undefined &&
-        observation.turn === lastTurn;
       const success =
         (taskSucceeded || (!task && verified === 'succeeded')) && !starting;
       const unread =

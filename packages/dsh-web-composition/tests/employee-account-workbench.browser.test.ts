@@ -249,6 +249,8 @@ declare global {
       openMain(): void;
       openFiles(): void;
       openTerminal(): void;
+      closeForegroundTabs(): void;
+      refreshSessions(): Promise<void>;
       cancelNavigation(): void;
       readModelCatalog(): Promise<boolean>;
       replacementNavigationAborted?: boolean;
@@ -3075,6 +3077,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 }
               }
             } finally {
+              if (native.readyState === nativeConnect.CONNECTING)
+                native.once('error', () => {});
               native.terminate();
             }
           }
@@ -3496,6 +3500,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             seal.mockRestore();
           }
           const explicitCreates: Array<(typeof directory.roots)[number]> = [];
+          let holdNewWorkspace:
+            | { workspaceId: string; reached(): void; until: Promise<void> }
+            | undefined;
           const localeRevisions: number[] = [];
           const modelProjections: unknown[] = [];
           let publishFixtureDirectory:
@@ -3591,15 +3598,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const reveal = target.threadId === unlistedThread;
                 const receipt = {
                   threadId: target.threadId,
-                  directory: reveal
-                    ? { ...directory, revision: directory.revision + 1 }
-                    : browserDirectory(),
+                  directory: {
+                    ...(reveal ? directory : browserDirectory()),
+                    revision: directory.revision + 1,
+                  },
                 };
                 await publish!(receipt, () => {
-                  if (reveal) {
-                    unlistedThread = undefined;
-                    directory.revision = receipt.directory.revision;
-                  }
+                  if (reveal) unlistedThread = undefined;
+                  directory.revision = receipt.directory.revision;
                   focusFixtureRoot(target);
                 });
                 return receipt;
@@ -3745,6 +3751,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const ownedFrames = new PassThrough({ objectMode: true });
               const streams = new Set<string>();
               const eventStreams = new Set<string>();
+              const workspaceStreams = new Set<string>();
               const directoryWatchStreams = new Set<string>();
               const controlled = modelCarrier!.mux({
                 ...socket,
@@ -3752,6 +3759,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 async send(text, assertObserved) {
                   const frame = JSON.parse(text);
                   const value = frame.value;
+                  const hold = holdNewWorkspace;
+                  if (
+                    hold &&
+                    frame.type === 'item' &&
+                    workspaceStreams.has(frame.streamId) &&
+                    (value?.workspace?.workspaceId === hold.workspaceId ||
+                      value?.value?.items?.some(
+                        (item: { workspaceId: string }) =>
+                          item.workspaceId === hold.workspaceId,
+                      ))
+                  ) {
+                    hold.reached();
+                    await whileFixtureOpen(hold.until);
+                  }
                   if (
                     value?.type === 'projection' &&
                     value.key === 'modelSelection'
@@ -3795,6 +3816,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     if (frame.type === 'open') {
                       if (frame.endpoint === '$events')
                         eventStreams.add(frame.streamId);
+                      if (frame.endpoint === 'workspace/follow')
+                        workspaceStreams.add(frame.streamId);
                       if (frame.endpoint === 'workspaceFiles/changes')
                         directoryWatchStreams.add(frame.streamId);
                       if (
@@ -7298,7 +7321,57 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           const title = '账号工作台品牌选题';
           await page.setViewportSize({ width: 1440, height: 900 });
+          await editor(roots[1]!).waitFor();
+          await page.evaluate(() => window.__a6Observed!.closeForegroundTabs());
           await runtime.close();
+          // Keep an unrelated authorized root available while the BrandMedia
+          // tests withdraw A and temporarily omit B from the directory.
+          const fallbackSource = directory.roots[0]!;
+          const fallbackOrigin =
+            await readDEntryEmployeeSessionOrigin(fallbackSource);
+          if (!fallbackOrigin) throw Error('Missing fallback seed binding');
+          const { referenceNativeSessionId: fallbackId, referenceTitle } =
+            roots[0]!;
+          const fallbackThread = await createChatSession(
+            context,
+            { workspaceId, employeeInstanceId, title: referenceTitle },
+            { executionGeneration: '4.0' },
+          );
+          const fallbackRoot = {
+            ...fallbackSource,
+            threadId: fallbackThread.id,
+            nativeSessionId: fallbackId,
+          };
+          await db.begin(async (tx) => {
+            const { cwd, preset } = fallbackOrigin.binding;
+            const claimed = await claimDEntryEmployeeSessionRoot(
+              tx,
+              { ...fallbackRoot, cwd },
+              fallbackOrigin.preset,
+            );
+            expect(claimed).toBeTruthy();
+            await pinDEntryEmployeeSession(tx, {
+              ...fallbackRoot,
+              cwd,
+              preset,
+              parentNativeSessionId: null,
+            });
+          });
+          directory.roots.push(fallbackRoot);
+          directory.workspace.sessions.push({
+            ...directory.workspace.sessions[0]!,
+            id: fallbackThread.id,
+            title: referenceTitle,
+          });
+          directory.revision++;
+          await publishFixtureDirectory!(browserDirectory());
+          await page.evaluate(() => window.__a6Observed!.refreshSessions());
+          await page.waitForFunction((id) => {
+            const snapshot = window.__a6Observed?.inspect() as {
+              sessions?: [string, unknown][];
+            };
+            return snapshot.sessions?.some(([sessionId]) => sessionId === id);
+          }, fallbackId);
           expect(
             await taskQueue.terminal(hostKey, armed, 'succeeded', randomUUID()),
           ).toBe(true);
@@ -7782,6 +7855,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'deny-restoration',
               ] as const) {
                 await waitForFocusedRoot(directory.roots[0]!);
+                await page.evaluate(() =>
+                  window.__a6Observed!.closeForegroundTabs(),
+                );
                 await unloadBrandThread();
                 const holdOpeningStream =
                   invalidate === 'restore-success' ||
@@ -10330,7 +10406,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   and a.resource_type='chat_session' and a.action='session.brand_media.prepare'
                 limit 1
               ) marker on true where s.person_id=${viewerId}`,
-          ).toEqual([{ visible: 2, archived_fixture: 200, brand_media: 5 }]);
+          ).toEqual([{ visible: 3, archived_fixture: 200, brand_media: 5 }]);
           expect(await guestSessions()).toEqual(originalGuestSessions);
           const employeeA = await requireEmployeePanelsAccess(
             context,
@@ -10990,6 +11066,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             };
           });
           const releaseTeamRead = Promise.withResolvers<void>();
+          const workspaceMembership = Promise.withResolvers<void>();
+          const releaseWorkspace = Promise.withResolvers<void>();
+          holdNewWorkspace = {
+            workspaceId: roots[0]!.nativeWorkspaceId,
+            reached: workspaceMembership.resolve,
+            until: releaseWorkspace.promise,
+          };
+          const guideRecovery = Promise.withResolvers<void>();
+          const releaseGuide = Promise.withResolvers<void>();
+          const guideTeam = (url: URL) =>
+            url.pathname ===
+            `/api/v1/d-entry/panels/${employeeInstanceId}/team-task-plugin`;
+          let guideAttempts = 0;
+          const holdGuideRetry = async (route: Route) => {
+            if (++guideAttempts === 1) return route.fulfill({ status: 503 });
+            guideRecovery.resolve();
+            await releaseGuide.promise;
+            await route.fallback().catch(() => {});
+          };
           let created: (typeof explicitCreates)[number];
           try {
             await page
@@ -10999,6 +11094,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               'new-session creation',
               creationPersisted.promise,
             );
+            for (let click = 1; click < 10; click++)
+              await page
+                .getByRole('button', { name: /和 产品策划 开新会话/ })
+                .click();
             expect(explicitCreates).toHaveLength(1);
             created = explicitCreates[0]!;
             holdTeamRenewal = {
@@ -11074,6 +11173,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(presented?.active).toBeFalsy();
             expect(presented?.account).toBe(pendingB.threadId);
             releaseRecheck.resolve();
+            await waitForAccountFixture(
+              'native Workspace membership',
+              workspaceMembership.promise,
+            );
+            expect(await welcome.isVisible()).toBe(true);
+            expect(
+              await welcome.getAttribute('data-allrice-new-session-pending'),
+            ).toBe('');
+            expect(await editor(created).count()).toBe(0);
+            await page.route(guideTeam, holdGuideRetry);
+            holdNewWorkspace = undefined;
+            releaseWorkspace.resolve();
+            await waitForAccountFixture('guide retry', guideRecovery.promise);
+            expect(await welcome.isVisible()).toBe(true);
+            expect(
+              await welcome.getAttribute('data-allrice-new-session-pending'),
+            ).toBe('');
+            expect(await editor(created).count()).toBe(0);
+            releaseGuide.resolve();
             await page.waitForURL(
               (url) => url.searchParams.get('threadId') === created.threadId,
             );
@@ -11167,6 +11285,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           } finally {
             focusDispatched.resolve();
             releaseRecheck.resolve();
+            holdNewWorkspace = undefined;
+            releaseWorkspace.resolve();
+            releaseGuide.resolve();
+            await page.unroute(guideTeam, holdGuideRetry);
             holdTeamRenewal = undefined;
             releaseTeamRead.resolve();
             heldGuideRefresh.release();

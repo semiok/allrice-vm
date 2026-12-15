@@ -866,14 +866,15 @@ it('updates the carrier for a committed selection and a current status directory
     expect(f.didPublishDirectory).not.toHaveBeenCalled();
     expect(f.setSelection).not.toHaveBeenCalled();
     prepare();
-    publish.mockImplementationOnce(async (result, commit) => {
+    publish.mockImplementationOnce(async (_result, commit) => {
       expect(f.didPublishDirectory).not.toHaveBeenCalled();
       commit();
-      expect(f.didPublishDirectory).toHaveBeenCalledExactlyOnceWith(
-        result.directory,
-      );
+      expect(f.didPublishDirectory).not.toHaveBeenCalled();
     });
     const { directory: selectedDirectory } = await select();
+    expect(f.didPublishDirectory).toHaveBeenCalledExactlyOnceWith(
+      selectedDirectory,
+    );
     expect(f.setSelection).toHaveBeenCalledExactlyOnceWith(
       selected,
       selectedDirectory.revision,
@@ -893,80 +894,97 @@ it('updates the carrier for a committed selection and a current status directory
   }
 });
 
-it('replays a task wake superseded by another directory revision', async () => {
-  const connected = deferred<void>();
-  const disconnected = deferred<void>();
-  const reading = deferred<void>();
-  const release = deferred<void>();
-  const delivered = deferred<DEntryAccountDirectory>();
-  let granted: string[] = [];
-  const archiveSubscription = vi.mocked(
-    database.subscribeDEntryEmployeeArchive,
-  );
-  const taskSubscription = vi.mocked(database.subscribeDEntryTaskWakeups);
-  archiveSubscription.mockResolvedValueOnce(async () => {});
-  taskSubscription.mockReturnValueOnce(async () => {});
-  const f = await fixture(undefined, undefined, {
-    publishedDirectoryRootIds: () => granted,
-    mux() {
-      connected.resolve();
-      return disconnected.promise;
-    },
-  });
-  const directoryReads = vi.mocked(database.readDEntryAccountDirectory);
-  granted = [f.root.nativeSessionId];
-  const newId = 'another-granted-root';
-  const connection = new AbortController();
-  const published: DEntryAccountDirectory[] = [];
-  directoryReads
-    .mockResolvedValueOnce(f.directory)
-    .mockImplementationOnce(
-      async (_context, _selection, _vm, _signal, query) => {
-        expect(query?.nativeSessionIds).toEqual([f.root.nativeSessionId]);
-        reading.resolve();
-        await release.promise;
-        return f.directory;
-      },
-    )
-    .mockResolvedValueOnce(f.directory)
-    .mockImplementationOnce(
-      async (_context, _selection, _vm, _signal, query) => {
-        expect(query?.nativeSessionIds).toEqual([newId]);
-        return f.directory;
-      },
+it.each([true, false])(
+  'replays a superseded task wake with a newer publication succeeding=%s',
+  async (succeeds) => {
+    const connected = deferred<void>();
+    const disconnected = deferred<void>();
+    const reading = deferred<void>();
+    const release = deferred<void>();
+    const delivered = deferred<DEntryAccountDirectory>();
+    let granted: string[] = [];
+    const archiveSubscription = vi.mocked(
+      database.subscribeDEntryEmployeeArchive,
     );
-  const mux = f.document.mux({
-    signal: connection.signal,
-    current: async () => f.context,
-    incoming: (async function* () {})(),
-    async send() {},
-    async publish(result) {
-      const snapshot = await result;
-      published.push(snapshot);
-      if (snapshot.taskStatusFor) delivered.resolve(snapshot);
-    },
-  });
-  try {
-    await connected.promise;
-    const wake = taskSubscription.mock.lastCall![1];
-    wake.receive({ personId: f.identity.personId, kind: 'settled' });
-    await reading.promise;
-    const latest = await f.document.directory(f.context, f.lifetime);
-    granted = [newId];
-    release.resolve();
-    expect(await delivered.promise).toMatchObject({
-      revision: latest.revision,
-      taskStatusFor: [newId],
+    const taskSubscription = vi.mocked(database.subscribeDEntryTaskWakeups);
+    archiveSubscription.mockResolvedValueOnce(async () => {});
+    taskSubscription.mockReturnValueOnce(async () => {});
+    const f = await fixture(undefined, undefined, {
+      publishedDirectoryRootIds: () => granted,
+      mux() {
+        connected.resolve();
+        return disconnected.promise;
+      },
     });
-    expect(published).toHaveLength(2);
-  } finally {
-    release.resolve();
-    connection.abort();
-    disconnected.resolve();
-    await Promise.allSettled([mux]);
-    await f.owner.close();
-  }
-});
+    const directoryReads = vi.mocked(database.readDEntryAccountDirectory);
+    granted = [f.root.nativeSessionId];
+    const newId = 'another-granted-root';
+    const connection = new AbortController();
+    const published: DEntryAccountDirectory[] = [];
+    directoryReads
+      .mockResolvedValueOnce(f.directory)
+      .mockImplementationOnce(
+        async (_context, _selection, _vm, _signal, query) => {
+          expect(query?.nativeSessionIds).toEqual([f.root.nativeSessionId]);
+          reading.resolve();
+          await release.promise;
+          return f.directory;
+        },
+      )
+      .mockImplementationOnce(async () => {
+        if (!succeeds) throw Error('Reserved directory did not publish');
+        return f.directory;
+      })
+      .mockImplementationOnce(
+        async (_context, _selection, _vm, _signal, query) => {
+          expect(query?.nativeSessionIds).toEqual([
+            succeeds ? newId : f.root.nativeSessionId,
+          ]);
+          return f.directory;
+        },
+      );
+    const mux = f.document.mux({
+      signal: connection.signal,
+      current: async () => f.context,
+      incoming: (async function* () {})(),
+      async send() {},
+      async publish(result) {
+        const snapshot = await result;
+        published.push(snapshot);
+        if (snapshot.taskStatusFor) delivered.resolve(snapshot);
+      },
+    });
+    try {
+      await connected.promise;
+      const wake = taskSubscription.mock.lastCall![1];
+      wake.receive({ personId: f.identity.personId, kind: 'settled' });
+      await reading.promise;
+      const status = f.document.directory(f.context, f.lifetime);
+      let latest: DEntryAccountDirectory;
+      if (succeeds) {
+        latest = await status;
+        granted = [newId];
+      } else {
+        await expect(status).rejects.toThrow(
+          'Reserved directory did not publish',
+        );
+        latest = published[0]!;
+      }
+      release.resolve();
+      expect(await delivered.promise).toMatchObject({
+        revision: latest.revision,
+        taskStatusFor: [succeeds ? newId : f.root.nativeSessionId],
+      });
+      expect(published).toHaveLength(2);
+    } finally {
+      release.resolve();
+      connection.abort();
+      disconnected.resolve();
+      await Promise.allSettled([mux]);
+      await f.owner.close();
+    }
+  },
+);
 
 async function brandMediaFixture() {
   const f = await fixture();

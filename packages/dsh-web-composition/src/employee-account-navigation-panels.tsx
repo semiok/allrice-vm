@@ -30,7 +30,9 @@ export function readConversationColumn(): CSSProperties | undefined {
     .getPropertyValue('--dsh-composer-side-clearance')
     .trim();
   return {
-    ...(maxWidth && { '--dsh-chat-user-width': maxWidth }),
+    ...(maxWidth && {
+      '--dsh-chat-user-width': `min(${maxWidth}, max(640px, 100cqi - 176px))`,
+    }),
     ...(clearance && { '--dsh-composer-side-clearance': clearance }),
   } as CSSProperties;
 }

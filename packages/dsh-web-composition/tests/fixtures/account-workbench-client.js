@@ -64,6 +64,7 @@ window.__ModuleLoader__.load({
             panels: !!ctx.get('allriceEmployeePanels'),
           }),
           generation: () => ctx.connection.generation.getSnapshot()?.id ?? null,
+          refreshSessions: () => ctx.sessions.refresh(),
           setTheme: (mode) => ctx.theme.setTheme(mode),
           clearDraft: () => visibleInput().setDraft(''),
           notifyComposer: (text) => visibleInput().notify('info', text),
@@ -85,6 +86,14 @@ window.__ModuleLoader__.load({
           openMain: () => ctx.layout.selectPanel(id),
           openVocational: () =>
             ctx.layout.selectPanel('allrice.vocational-skills'),
+          closeForegroundTabs() {
+            const active = ctx.sidebarRight.mounted.getSnapshot();
+            for (const {
+              sessionId,
+              tabId,
+            } of ctx.sidebarRight.openTabs.getSnapshot())
+              if (active === sessionId) ctx.sidebarRight.close(tabId);
+          },
           openFiles() {
             const target = ctx.sidebarRight.commandTarget(
               document.activeElement,

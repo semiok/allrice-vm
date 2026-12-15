@@ -493,6 +493,57 @@ it.each([
   },
 );
 
+it('does not reuse an earlier green result when an evicted session starts and stops again', () => {
+  const f = fixture();
+  const initial = f.getDirectory();
+  const root = initial.roots[0]!;
+  const id = nativeId('a1');
+  const outcome = () => f.sidebar.getSnapshot().sessions[0]?.completionOutcome;
+  const activity = (running: boolean) =>
+    f.activity.publish(
+      new Map([[id, { running, completionUnread: !running }]]),
+    );
+  const end = (turn: number) => ({
+    type: 'event',
+    event: {
+      seq: turn * 5,
+      type: 'turn/end',
+      data: { turn, reason: { kind: 'completed' } },
+    },
+  });
+  const entries = source<{ entries: unknown[] }>({ entries: [end(1)] });
+  const binding = { eventSource: entries } as unknown as Parameters<
+    typeof f.sidebar.observeOutcome
+  >[1];
+  const observer = new AbortController();
+  activity(false);
+  f.sidebar.observeOutcome(root, binding, observer.signal, vi.fn());
+  expect(outcome()).toBe('succeeded');
+  observer.abort();
+  activity(true);
+  expect(outcome()).toBeUndefined();
+  activity(false);
+  expect(outcome()).toBe('unknown');
+  f.setDirectory({
+    ...initial,
+    workspace: {
+      ...initial.workspace,
+      sessions: [
+        { ...initial.workspace.sessions[0]!, nativeTask: { state: 'failed' } },
+        ...initial.workspace.sessions.slice(1),
+      ],
+    },
+  });
+  entries.publish({ entries: [end(2)] });
+  f.sidebar.observeOutcome(
+    root,
+    binding,
+    new AbortController().signal,
+    vi.fn(),
+  );
+  expect(outcome()).toBe('succeeded');
+});
+
 it('discards confirmed completion when queue access is withdrawn before the directory changes', () => {
   const f = fixture();
   const directory = f.getDirectory();

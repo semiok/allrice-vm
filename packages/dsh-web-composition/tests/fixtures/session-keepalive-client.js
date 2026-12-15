@@ -2,7 +2,7 @@
 window.__ModuleLoader__.load({
   id: '@allrice/composition-test-fixture',
   factory: () => ({
-    inject: ['sessions'],
+    inject: ['sessions', 'uiSession'],
     apply(ctx) {
       ctx.effect(() => {
         const { ids } = window.__sessionKeepaliveFixture;
@@ -18,9 +18,17 @@ window.__ModuleLoader__.load({
           return {
             title: header?.querySelector('nav')?.innerText,
             actions: [...(header?.querySelectorAll('button') ?? [])].map(
-              (node) => node.getAttribute('aria-label') ?? node.title,
+              (node) => [
+                node.getAttribute('aria-label') ?? node.title,
+                [...node.querySelectorAll('svg path')].map((path) =>
+                  path.getAttribute('d'),
+                ),
+              ],
             ),
             text: flow?.innerText,
+            kinds: [
+              ...(flow?.querySelectorAll('[data-chat-flow-kind]') ?? []),
+            ].map((node) => node.getAttribute('data-chat-flow-kind')),
             headings: [...(flow?.querySelectorAll('h1,h2,h3') ?? [])].map(
               (node) => node.innerText,
             ),
@@ -51,7 +59,10 @@ window.__ModuleLoader__.load({
           sample,
           watchFirstFrame(id) {
             const before = ctx.sessions.binding(id);
+            const current = ctx.uiSession.adapter.current;
+            const previous = current.getSnapshot().key;
             let dropped = false;
+            let missing = false;
             const info = ctx.sessions.retainInfo(id);
             const off = info.subscribe(() => {
               if (!info.getSnapshot().referenceCount) dropped = true;
@@ -59,12 +70,17 @@ window.__ModuleLoader__.load({
             painted = new Promise((resolve) => {
               const tick = () => {
                 const frame = sample(id);
-                if (!frame) return requestAnimationFrame(tick);
+                if (!frame) {
+                  missing ||=
+                    current.getSnapshot().key !== previous || !sample(previous);
+                  return requestAnimationFrame(tick);
+                }
                 off();
                 resolve({
                   frame,
                   sameBinding: before === ctx.sessions.binding(id),
                   dropped,
+                  missing,
                 });
               };
               requestAnimationFrame(tick);

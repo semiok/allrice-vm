@@ -78,12 +78,14 @@ const missingThreadReply = z.object({
 const blankIntentSchema = z.object({
   id: UuidSchema,
   anchor: z.string().optional(),
-  occupied: z.boolean().optional(),
+  phase: z.enum(['empty', 'draft', 'sending', 'accepted']).default('empty'),
+  draftOwner: UuidSchema.optional(),
 });
 
 /** Share an exact create ID between tabs, without sharing their native drafts. */
 export function createAccountBlankIntents() {
   const local = new Map<string, z.infer<typeof blankIntentSchema>>();
+  const writer = crypto.randomUUID();
   const storageKey = (scope: string) => 'allrice:account-new:' + scope;
   function read(key: string) {
     try {
@@ -114,7 +116,7 @@ export function createAccountBlankIntents() {
       anchor: string | undefined,
       independent: boolean,
       signal: AbortSignal,
-      usable: (id: string) => boolean,
+      usable: (id: string, sending: boolean) => boolean,
     ) {
       const key = storageKey(scope);
       return underLock(key, signal, () => {
@@ -123,23 +125,47 @@ export function createAccountBlankIntents() {
         if (
           !independent &&
           current &&
-          !current.occupied &&
+          (current.phase === 'empty' || current.phase === 'sending') &&
           (anchor === current.anchor || anchor === current.id) &&
-          usable(current.id)
+          usable(current.id, current.phase === 'sending')
         )
           return current.id;
         const id = crypto.randomUUID();
-        write(key, { id, anchor });
+        write(key, { id, anchor, phase: 'empty' });
         return id;
       });
     },
-    occupy(scope: string, id: string, signal: AbortSignal) {
+    readPhase(scope: string, id: string) {
+      const current = read(storageKey(scope));
+      return current?.id === id && current.phase !== 'accepted'
+        ? current.phase
+        : undefined;
+    },
+    change(
+      scope: string,
+      id: string,
+      next: 'draft' | 'clear' | 'sending' | 'accepted' | 'rejected',
+      signal: AbortSignal,
+    ) {
       const key = storageKey(scope);
       void underLock(key, signal, () => {
         if (signal.aborted) return;
         const current = read(key);
-        if (current?.id === id && !current.occupied)
-          write(key, { ...current, occupied: true });
+        if (current?.id !== id || current.phase === 'accepted') return;
+        if (next === 'accepted' || next === 'sending') {
+          write(key, { ...current, phase: next });
+        } else if (
+          next === 'rejected' ||
+          (next === 'draft' && current.phase !== 'sending')
+        ) {
+          write(key, { ...current, phase: 'draft', draftOwner: writer });
+        } else if (
+          next === 'clear' &&
+          current.phase === 'draft' &&
+          current.draftOwner === writer
+        ) {
+          write(key, { ...current, phase: 'empty', draftOwner: undefined });
+        }
       }).catch(() => {});
     },
   };
@@ -168,7 +194,7 @@ export function createAccountMuxSeats(
   type Pending = { stream: Stream; frames: string[] };
   const streams = new Map<string, Stream>();
   const waiting = new Map<string, Pending>();
-  let acknowledged = false;
+  let mode: 'pending' | 'managed' | 'legacy' = 'pending';
   let peakOpening = 1;
   let opening = 0;
 
@@ -180,14 +206,25 @@ export function createAccountMuxSeats(
     changed();
   }
 
+  function drain() {
+    while (waiting.size && streams.size < ACCOUNT_MUX_LIMIT) {
+      const [id, { stream, frames }] = waiting.entries().next().value!;
+      waiting.delete(id);
+      open(id, stream, frames[0]!);
+      for (const data of frames.slice(1)) send(data);
+    }
+    changed();
+  }
+
   return {
     admit() {
-      acknowledged = true;
+      if (mode !== 'pending') return;
+      mode = 'managed';
       changed();
     },
     open(streamId: string, sessionId: string | undefined, data: string) {
       const stream: Stream = { sessionId, phase: 'opening' };
-      if (acknowledged && streams.size >= ACCOUNT_MUX_LIMIT) {
+      if (streams.size >= ACCOUNT_MUX_LIMIT) {
         waiting.set(streamId, { stream, frames: [data] });
         changed();
       } else open(streamId, stream, data);
@@ -203,11 +240,12 @@ export function createAccountMuxSeats(
         const stream = streams.get(streamId);
         if (stream) {
           if (stream.phase === 'opening') opening--;
-          if (acknowledged) stream.phase = 'closing';
+          if (mode !== 'legacy') stream.phase = 'closing';
           else streams.delete(streamId);
         }
       }
       send(data);
+      if (type === 'cancel' && mode === 'legacy' && waiting.size) drain();
     },
     needsReceipt(data: string) {
       return (
@@ -219,26 +257,27 @@ export function createAccountMuxSeats(
     observe(streamId: string, type: string) {
       const stream = streams.get(streamId);
       if (!stream || stream.phase === 'closing') return;
+      // A compatible Worker announces its capability before it accepts an open.
+      if (mode === 'pending') {
+        mode = 'legacy';
+        for (const [id, entry] of streams)
+          if (entry.phase === 'closing') streams.delete(id);
+      }
       if (stream.phase === 'opening') opening--;
       if (type === 'item') stream.phase = 'open';
-      else if (acknowledged) stream.phase = 'closing';
+      else if (mode === 'managed') stream.phase = 'closing';
       else streams.delete(streamId);
+      if (mode === 'legacy' && waiting.size) drain();
     },
     release(streamId: string) {
       const stream = streams.get(streamId);
-      if (!acknowledged || !stream) return;
+      if (mode !== 'managed' || !stream) return;
       if (stream.phase === 'opening') opening--;
       streams.delete(streamId);
-      while (waiting.size && streams.size < ACCOUNT_MUX_LIMIT) {
-        const [id, { stream, frames }] = waiting.entries().next().value!;
-        waiting.delete(id);
-        open(id, stream, frames[0]!);
-        for (const data of frames.slice(1)) send(data);
-      }
-      changed();
+      drain();
     },
     seats(retained: ReadonlySet<string>) {
-      if (!acknowledged) return 0;
+      if (mode !== 'managed') return 0;
       const background = [...streams.values()].filter(
         ({ sessionId, phase }) =>
           sessionId && phase === 'open' && retained.has(sessionId),
@@ -464,6 +503,8 @@ function createNavigationPeer() {
     connectionId: undefined as string | undefined,
     hostGeneration: undefined as string | undefined,
     sequence: 0,
+    taskRecoveryRevision: -1,
+    recoveringTaskDirectory: false,
   };
 }
 type ReleasedAssets = {
@@ -538,9 +579,10 @@ export function createAccountWorkbenchBrowser(
   const firstPrompt = createAccountFirstPromptTracker(
     loginSessionId,
     AbortSignal.any([signal, businessReads.signal]),
-    occupyBlankIntent,
+    updateBlankIntent,
   );
   let navigationPeer = createNavigationPeer();
+  let lastHostGeneration: string | undefined;
   let brandReads: AbortSignal | undefined;
   let currentNavigation = new AbortController();
   let directoryRevision = bootstrap.directory.revision;
@@ -1015,6 +1057,8 @@ export function createAccountWorkbenchBrowser(
         : Math.max(previous, snapshot.revision);
     try {
       const published = directory.publish(snapshot, cursor, renewed);
+      if (snapshot.taskStatusFor && snapshot.revision > directoryRevision)
+        recoverTaskDirectory(snapshot.revision);
       if (
         published &&
         ((!snapshot.taskStatusFor &&
@@ -1059,6 +1103,24 @@ export function createAccountWorkbenchBrowser(
       publishScheduleDirectory(null);
       socket?.close();
     }
+  }
+
+  function replaceNativeDocument(target?: DEntrySelectionInput) {
+    if (signal.aborted) return;
+    const url = new URL(location.href);
+    const root = target && knownRoot(target);
+    if (root && hostRoot === root) {
+      const { workspaceId, employeeInstanceId, threadId } = root.target;
+      url.search = new URLSearchParams({
+        workspaceId,
+        employeeInstanceId,
+        threadId,
+      }).toString();
+    }
+    // The entry closes on any abort. A denial also starts its error redirect,
+    // which would race this navigation to a fresh native document.
+    cancel();
+    if (typeof location.replace === 'function') location.replace(url.href);
   }
 
   // Zero-secret cross-window auth fence (CARBON-REVIEW P0-1):
@@ -1189,6 +1251,27 @@ export function createAccountWorkbenchBrowser(
     } catch {
       return cancel('denied');
     }
+  }
+
+  function recoverTaskDirectory(revision: number) {
+    const peer = navigationPeer;
+    const active = peer.controller.signal;
+    if (active.aborted) return;
+    peer.taskRecoveryRevision = Math.max(peer.taskRecoveryRevision, revision);
+    if (peer.recoveringTaskDirectory) return;
+    peer.recoveringTaskDirectory = true;
+    void (async () => {
+      while (!signal.aborted && !active.aborted) {
+        const requested = peer.taskRecoveryRevision;
+        await openingThread;
+        if (active.aborted || signal.aborted || directoryRevision >= requested)
+          return;
+        await readDirectory(active).catch(() => {});
+        if (peer.taskRecoveryRevision === requested) return;
+      }
+    })().finally(() => {
+      peer.recoveringTaskDirectory = false;
+    });
   }
 
   let loadingPage = false;
@@ -1371,6 +1454,10 @@ export function createAccountWorkbenchBrowser(
     return {
       authority,
       active,
+      whenAdmitted: () =>
+        peer.connectionId
+          ? undefined
+          : waitForAcknowledgement(peer.ready, active),
       withTicket<T>(
         dispatch: (
           navigation: BrandMediaWorkspaceBootstrapInput['navigation'],
@@ -1462,7 +1549,7 @@ export function createAccountWorkbenchBrowser(
       workspace &&
       employeeChoice(workspace, selection.employeeInstanceId)?.currentVersion
         .id;
-    if (!version || !navigationPeer.hostGeneration) return;
+    if (!version || !navigationPeer.connectionId) return;
     return JSON.stringify([
       loginSessionId,
       viewerId,
@@ -1470,14 +1557,17 @@ export function createAccountWorkbenchBrowser(
       workspaceId,
       selection.employeeInstanceId,
       version,
-      navigationPeer.hostGeneration,
+      navigationPeer.hostGeneration ?? accountId,
     ]);
   }
 
-  function occupyBlankIntent(root: AccountWorkbenchRoot) {
+  function updateBlankIntent(
+    root: AccountWorkbenchRoot,
+    next: Parameters<typeof blankIntents.change>[2],
+  ) {
     const scope = blankScope(root.target);
     if (scope && knownRoot(root.target) === root)
-      blankIntents.occupy(scope, root.target.threadId, root.signal);
+      blankIntents.change(scope, root.target.threadId, next, root.signal);
   }
 
   const selectThread: EmployeeAccountWorkbenchPort['openThread'] = async (
@@ -1486,7 +1576,12 @@ export function createAccountWorkbenchBrowser(
   ) => {
     if (!directory.isWorkspace(selection)) throw Error('Workspace unavailable');
     const anchor = catalogSelection.threadId;
-    const { active, withTicket } = beginSelection(selection, options.signal);
+    const { active, withTicket, whenAdmitted } = beginSelection(
+      selection,
+      options.signal,
+    );
+    const admission = options.create && whenAdmitted();
+    if (admission) await admission;
     const scope = options.create ? blankScope(selection) : undefined;
     const operationId = options.create
       ? scope
@@ -1495,15 +1590,14 @@ export function createAccountWorkbenchBrowser(
             anchor,
             options.independent === true,
             active,
-            (id) => {
+            (id, sending) => {
               const row = directory
                 .getDirectory()
                 ?.workspace.sessions.find((session) => session.id === id);
               return (
                 !row ||
                 (!row.archivedAt &&
-                  !row.nativeTask &&
-                  !row.running &&
+                  (sending || (!row.nativeTask && !row.running)) &&
                   sessionEmployeeKey(row) === selection.employeeInstanceId)
               );
             },
@@ -1552,6 +1646,8 @@ export function createAccountWorkbenchBrowser(
         )
           throw new AccountThreadDataUnavailable(target.threadId);
       }
+      if (reply.status === 403)
+        throw new DOMException('Session unavailable', 'NotAllowedError');
       if (!reply.ok) throw Error('Session unavailable');
       const body = await reply.json().catch((error: unknown) => {
         if (error instanceof TypeError && !active.aborted)
@@ -1822,8 +1918,17 @@ export function createAccountWorkbenchBrowser(
                 retainViewOnTemporaryFailure &&
                 error instanceof TemporarySelectionFailure
               )
-            )
-              focusFailures.forEach((listener) => listener(expected));
+            ) {
+              if (!(error instanceof TemporarySelectionFailure)) {
+                if (
+                  error instanceof AccountThreadDataUnavailable ||
+                  (error instanceof DOMException &&
+                    error.name === 'NotAllowedError')
+                )
+                  directory.retire(expected);
+                focusFailures.forEach((listener) => listener(expected));
+              }
+            }
           }
         }
         throw error;
@@ -2323,7 +2428,15 @@ export function createAccountWorkbenchBrowser(
         if (readStopBoundary === read) readStopBoundary = undefined;
       };
     },
-    protectBlankDraft: occupyBlankIntent,
+    blankCreationIntent(root) {
+      const scope = blankScope(root.target);
+      if (scope && knownRoot(root.target) === root)
+        return blankIntents.readPhase(scope, root.target.threadId);
+    },
+    protectBlankDraft: (root, occupied) =>
+      updateBlankIntent(root, occupied ? 'draft' : 'clear'),
+    retireSessionAuthority: directory.retire,
+    replaceNativeDocument,
     sessionMuxBudget: {
       seats: (retained) => muxSeats?.seats(retained) ?? 0,
       subscribe(listener) {
@@ -3089,6 +3202,7 @@ export function createAccountWorkbenchBrowser(
           organizationId,
           workspaceId,
           brandMedia: '1',
+          // The deployed gateway uses this wire option to attest Host generation.
           displaySnapshots: '1',
         }).toString();
         const follows = new Map<string, { address: string; opened: boolean }>();
@@ -3255,6 +3369,15 @@ export function createAccountWorkbenchBrowser(
               frame.hostGeneration !== peer.hostGeneration
             )
               throw Error('Account Host generation changed');
+            if (
+              lastHostGeneration &&
+              frame.hostGeneration &&
+              frame.hostGeneration !== lastHostGeneration
+            ) {
+              replaceNativeDocument();
+              return;
+            }
+            lastHostGeneration ??= frame.hostGeneration;
             peer.hostGeneration = frame.hostGeneration;
             // The directory can trail a newer HTTP projection. Its validated
             // scope still attests to the ticket for this exact physical mux.

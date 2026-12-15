@@ -1332,6 +1332,7 @@ describe('account workbench browser focus', () => {
         fixture();
       const navigation = new AbortController();
       const opened = create(navigation.signal);
+      await vi.waitFor(() => expect(pending).toHaveLength(1));
       const created = { ...next, threadId: pending[0]!.threadId };
       const result =
         authority === 'preserved'
@@ -4612,6 +4613,20 @@ it('reserves front interaction slots and holds closing streams until Worker recl
   expect(sent.slice(-2)).toEqual(['open-terminal', 'first-terminal-input']);
 });
 
+it('keeps pre-admission cancellations occupied until capability and reclaim arrive', () => {
+  const sent: string[] = [];
+  const mux = createAccountMuxSeats((frame) => sent.push(frame), vi.fn());
+  for (let index = 0; index < 64; index++)
+    mux.open(`${index}`, undefined, `${index}`);
+  mux.forward('0', 'cancel', 'cancel-0');
+  mux.admit();
+  mux.open('65', undefined, 'open-65');
+  expect(sent).toHaveLength(65);
+  expect(sent.at(-1)).toBe('cancel-0');
+  mux.release('0');
+  expect(sent.at(-1)).toBe('open-65');
+});
+
 it('consumes reclaim notices on the reserved native-compatible mux stream', () => {
   const account = fixture();
   const socket = account.socket();
@@ -4685,7 +4700,23 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
       () => true,
     ),
   ).toBe(first[0]);
-  a.occupy('same-login/workspace/employee/version', first[0], signal);
+  const scope = 'same-login/workspace/employee/version';
+  a.change(scope, first[0], 'draft', signal);
+  expect(b.readPhase(scope, first[0])).toBe('draft');
+  a.change(scope, first[0], 'sending', signal);
+  const refreshedTab = createAccountBlankIntents();
+  expect(refreshedTab.readPhase(scope, first[0])).toBe('sending');
+  expect(
+    await refreshedTab.claim(
+      scope,
+      'prior',
+      false,
+      signal,
+      (_id, sending) => sending,
+    ),
+  ).toBe(first[0]);
+  a.change(scope, first[0], 'accepted', signal);
+  expect(refreshedTab.readPhase(scope, first[0])).toBeUndefined();
   expect(
     await b.claim(
       'same-login/workspace/employee/version',
@@ -4704,4 +4735,42 @@ it('uses one exact creation ID for the same blank intent across documents', asyn
       () => true,
     ),
   ).not.toBe(first[0]);
+});
+
+it('withdraws the native document when a replacement mux attests a different Host', () => {
+  const account = fixture(true, true, false);
+  const replace = vi.fn();
+  const url = location.href;
+  Object.assign(location, { replace });
+  const publish = (socket: WebSocket, hostGeneration: string) => {
+    socket.dispatchEvent(
+      new MessageEvent('message', {
+        data:
+          accountFramePrefix +
+          JSON.stringify({
+            type: 'directory',
+            directory: account.initialProjection,
+            brandMediaConnectionId: crypto.randomUUID(),
+            hostGeneration,
+          }),
+      }),
+    );
+  };
+  try {
+    const first = account.mux();
+    publish(first, crypto.randomUUID());
+    const grant = account.workbench.getDirectory()!.roots[0]!;
+    first.close(1000);
+    const second = account.mux();
+    publish(second, crypto.randomUUID());
+    expect(account.workbench.signal.aborted).toBe(true);
+    expect(account.workbench.signal.reason).toMatchObject({
+      name: 'AbortError',
+    });
+    expect(replace).toHaveBeenCalledExactlyOnceWith(url);
+    expect(grant.signal.aborted).toBe(true);
+    expect(account.workbench.getDirectory()).toBeNull();
+  } finally {
+    account.cancel();
+  }
 });

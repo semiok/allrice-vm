@@ -182,6 +182,43 @@ describe('account workbench directory', () => {
     expect(root()?.signal.aborted).toBe(false);
   });
 
+  it('withdraws an older grant when only the task delta has the new employee version', () => {
+    const { state, root } = fixture();
+    const original = root();
+    const changed = {
+      ...projection,
+      revision: 3,
+      workspace: {
+        ...projection.workspace,
+        employees: [
+          {
+            ...projection.workspace.employees[0]!,
+            currentVersion: { ...version, id: crypto.randomUUID() },
+          },
+        ],
+      },
+    };
+    state.publish({
+      ...changed,
+      taskStatusFor: [projection.roots[0]!.nativeSessionId],
+    });
+    expect(original?.signal.aborted).toBe(true);
+    expect(root()).toBeUndefined();
+    state.publish({ ...projection, revision: 2 });
+    expect(root()).toBeUndefined();
+    state.publish(changed);
+    const current = root();
+    expect(current?.signal.aborted).toBe(false);
+    expect(current).not.toBe(original);
+    expect(
+      state.publish({
+        ...projection,
+        taskStatusFor: [projection.roots[0]!.nativeSessionId],
+      }),
+    ).toBe(false);
+    expect(root()).toBe(current);
+  });
+
   it('updates authorized task outcomes on later pages without replacing roots or advancing pagination', () => {
     const { state } = fixture();
     const rows = Array.from({ length: 201 }, (_, index) => ({

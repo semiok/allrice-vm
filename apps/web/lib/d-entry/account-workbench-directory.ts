@@ -50,6 +50,7 @@ export function createAccountDirectory(
   let snapshot: AccountWorkbenchDirectory | null = null;
   let roots: LiveRoot[] = [];
   let revision = -1;
+  const withdrawnThrough = new Map<string, number>();
   let earlyTaskStatus:
     | { revision: number; updates: Map<string, TaskStatus | undefined> }
     | undefined;
@@ -58,6 +59,8 @@ export function createAccountDirectory(
 
   function mergeTaskStatus(
     updates: ReadonlyMap<string, TaskStatus | undefined>,
+    mark: number,
+    invalidationsOnly = false,
   ) {
     if (!snapshot || !updates.size) return false;
     const known = new Map(roots.map((root) => [root.target.threadId, root]));
@@ -67,16 +70,18 @@ export function createAccountDirectory(
       const root = known.get(row.id);
       if (!root || !updates.has(root.target.nativeSessionId)) return [row];
       const status = updates.get(root.target.nativeSessionId);
-      if (!status || !sameAccountWorkbenchRoot(root.target, status.target)) {
+      if (
+        !status ||
+        !sameAccountWorkbenchRoot(root.target, status.target) ||
+        root.employeeVersion !== status.employeeVersion ||
+        row.employeeVersionId !== status.employeeVersionId
+      ) {
         withdrawn.add(root);
+        withdrawnThrough.set(row.id, mark);
         changed = true;
         return [];
       }
-      if (
-        root.employeeVersion !== status.employeeVersion ||
-        row.employeeVersionId !== status.employeeVersionId
-      )
-        return [row];
+      if (invalidationsOnly) return [row];
       const nativeTask = status.task;
       if (
         nativeTask?.state === row.nativeTask?.state &&
@@ -135,7 +140,7 @@ export function createAccountDirectory(
         const row = target && rows.get(target.threadId);
         updates.set(
           id,
-          target && row
+          target && row && !row.archivedAt
             ? {
                 target,
                 task: row.nativeTask,
@@ -148,6 +153,8 @@ export function createAccountDirectory(
         );
       }
       if (directory.revision > revision) {
+        if (mergeTaskStatus(updates, directory.revision, true))
+          listeners.forEach((listener) => listener());
         // A mux delta can overtake the HTTP response establishing its grants.
         // Hold only the newest revision and apply it after that full receipt.
         if (!earlyTaskStatus || directory.revision > earlyTaskStatus.revision)
@@ -157,7 +164,8 @@ export function createAccountDirectory(
             earlyTaskStatus.updates.set(id, status);
         return false;
       }
-      if (mergeTaskStatus(updates)) listeners.forEach((listener) => listener());
+      if (mergeTaskStatus(updates, directory.revision))
+        listeners.forEach((listener) => listener());
       return true;
     }
     const workspace: AccountWorkbenchDirectory['workspace'] = {
@@ -191,6 +199,7 @@ export function createAccountDirectory(
       if (directory.revision < revision) return false;
       if (directory.revision === revision) return true;
     }
+    if (renewed) withdrawnThrough.clear();
     const byThread = new Map(roots.map((root) => [root.target.threadId, root]));
     const employeeVersions = new Map(
       workspace.employees.map(({ instanceId, id, currentVersion }) => [
@@ -204,7 +213,15 @@ export function createAccountDirectory(
         employeeVersionId,
       ]),
     );
-    const next = targets.map((target) => {
+    const next = targets.flatMap((target) => {
+      const withdrawn = withdrawnThrough.get(target.threadId);
+      if (
+        withdrawn !== undefined &&
+        (directory.revision < withdrawn ||
+          (cursor && directory.revision === withdrawn))
+      )
+        return [];
+      withdrawnThrough.delete(target.threadId);
       const existing = byThread.get(target.threadId);
       const employeeVersion = employeeVersions.get(target.employeeInstanceId);
       const sessionVersion = sessionVersions.get(target.threadId);
@@ -234,7 +251,8 @@ export function createAccountDirectory(
     else if (earlyTaskStatus && revision >= earlyTaskStatus.revision) {
       const pending = earlyTaskStatus;
       earlyTaskStatus = undefined;
-      if (revision === pending.revision) mergeTaskStatus(pending.updates);
+      if (revision === pending.revision)
+        mergeTaskStatus(pending.updates, revision);
     }
     for (const root of byThread.values()) root.controller.abort();
     listeners.forEach((listener) => listener());
@@ -246,6 +264,7 @@ export function createAccountDirectory(
     () => {
       snapshot = null;
       earlyTaskStatus = undefined;
+      withdrawnThrough.clear();
       for (const root of roots) root.controller.abort();
       roots = [];
       listeners.forEach((listener) => listener());
@@ -257,6 +276,15 @@ export function createAccountDirectory(
   return {
     principal,
     publish,
+    retire(root: AccountWorkbenchRoot) {
+      const current = roots.find((entry) => entry === root);
+      if (!snapshot || !current) return;
+      withdrawnThrough.set(root.target.threadId, revision);
+      roots = roots.filter((entry) => entry !== current);
+      snapshot = { ...snapshot, roots };
+      current.controller.abort();
+      listeners.forEach((listener) => listener());
+    },
     isWorkspace(selection: DEntrySelectionInput) {
       return selection.workspaceId === workspaceId;
     },

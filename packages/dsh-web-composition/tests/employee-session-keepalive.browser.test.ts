@@ -22,6 +22,7 @@ declare global {
       ids: string[];
       remove(index: number): void;
       revoke(index: number): void;
+      regrant(index: number): void;
       resetReadAuthority(): void;
       setSeats(seats: number): void;
       setLongTitle(index: number, title: string): void;
@@ -41,6 +42,7 @@ declare global {
         frame: unknown;
         sameBinding: boolean;
         dropped: boolean;
+        missing: boolean;
       }>;
     };
   }
@@ -226,6 +228,20 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               for (const listener of listeners) listener();
             },
             revoke: (index) => grants[index]!.abort(),
+            regrant(index) {
+              grants[index] = new AbortController();
+              roots[index] = {
+                ...roots[index]!,
+                signal: grants[index]!.signal,
+              };
+              directory = {
+                ...directory,
+                roots: directory.roots.map((root) =>
+                  root.target === roots[index]!.target ? roots[index]! : root,
+                ),
+              };
+              for (const listener of listeners) listener();
+            },
             setLongTitle(index, title) {
               directory = {
                 ...directory,
@@ -233,7 +249,11 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                   ...directory.workspace,
                   sessions: directory.workspace.sessions.map((row) =>
                     row.id === roots[index]!.target.threadId
-                      ? { ...row, title, nativeTask: { state: 'failed' } }
+                      ? {
+                          ...row,
+                          title,
+                          nativeTask: { state: 'failed', terminalTurn: 1 },
+                        }
                       : row,
                   ),
                 },
@@ -491,11 +511,13 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             ),
             sameBinding: true,
             dropped: false,
+            missing: false,
           });
           expect(
             followOpens.filter((followed) => followed === id),
           ).toHaveLength(count);
         }
+        expect(referenceErrors).toEqual([]);
         await page.evaluate(() => window.__sessionKeepaliveFixture.setSeats(2));
         await expect.poll(background).toEqual([1, 2]);
         await expect.poll(() => followCancels).toContain(seeds[3]!.sessionId);
@@ -529,6 +551,29 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await show(1);
         await history(1);
         expect(await background()).toContain(4);
+        const runningFollows = followOpens.filter((id) => id === delayedId);
+        await page.evaluate(
+          (id) => window.__sessionKeepalive.watchFirstFrame(id),
+          delayedId,
+        );
+        await show(4);
+        const runningFrame = await page.evaluate(() =>
+          window.__sessionKeepalive.firstFrame(),
+        );
+        expect(runningFrame).toEqual({
+          frame: await page.evaluate(
+            (id) => window.__sessionKeepalive.sample(id),
+            delayedId,
+          ),
+          sameBinding: true,
+          dropped: false,
+          missing: false,
+        });
+        expect(followOpens.filter((id) => id === delayedId)).toEqual(
+          runningFollows,
+        );
+        await show(1);
+        await history(1);
         await writeFile(join(fixture, 'release-keepalive-run'), '');
         await page
           .getByRole('treeitem', { name: /保活会话 5/ })
@@ -656,6 +701,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           ),
           sameBinding: true,
           dropped: false,
+          missing: false,
         });
         expect(followOpens.filter((id) => id === documentId)).toHaveLength(
           documentFollows,
@@ -753,6 +799,15 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         ).toMatchObject({ allriceChildHistory: 1 });
         await page.evaluate(() => window.__sessionKeepaliveFixture.revoke(15));
         await child.waitFor({ state: 'hidden' });
+        const withdrawnParent = seeds[15]!.sessionId;
+        await expect
+          .poll(() =>
+            page.evaluate(
+              (id) => window.__sessionKeepalive.retained(id),
+              withdrawnParent,
+            ),
+          )
+          .toEqual({});
         await expect
           .poll(() =>
             page.evaluate(
@@ -761,6 +816,15 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             ),
           )
           .toEqual({});
+        const priorFollows = followOpens.filter(
+          (id) => id === withdrawnParent,
+        ).length;
+        await page.evaluate(() => window.__sessionKeepaliveFixture.regrant(15));
+        await show(15);
+        await history(15);
+        expect(followOpens.filter((id) => id === withdrawnParent)).toHaveLength(
+          priorFollows + 1,
+        );
         await show(8);
         await history(8);
         await show(9);
@@ -771,15 +835,14 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             return window.__sessionKeepalive.background();
           }),
         ).toEqual([]);
-        // rc.2 SidebarSessionView logs the rejected opening waiter when a
-        // loading Session is deliberately abandoned. Hot handoffs should have
-        // no released references or uncaught errors.
+        // The native sidebar rejects its opening waiter if we leave a cold
+        // Session or its follow is denied. Keep hot handoffs out of this set.
+        const abandoned = [delayedId, seeds[5]!.sessionId].map(
+          (id) =>
+            `Sidebar Session opening failed: Error: Session reference "${id}" is released`,
+        );
         expect(
-          referenceErrors.filter(
-            (message) =>
-              message !==
-              `Sidebar Session opening failed: Error: Session reference "${delayedId}" is released`,
-          ),
+          referenceErrors.filter((error) => !abandoned.includes(error)),
         ).toEqual([]);
       } finally {
         await browser.close();

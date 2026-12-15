@@ -31,7 +31,10 @@ const receiptEnvelope = z.object({
 export function createAccountFirstPromptTracker(
   loginSessionId: string,
   lifetime: AbortSignal,
-  accepted?: (root: AccountWorkbenchRoot) => void,
+  blankState?: (
+    root: AccountWorkbenchRoot,
+    phase: 'sending' | 'accepted' | 'rejected',
+  ) => void,
 ) {
   const records = new Map<AbortSignal, Pending>();
   const confirmed = new WeakSet<AbortSignal>();
@@ -46,7 +49,7 @@ export function createAccountFirstPromptTracker(
   function noteAcceptance(record: Pending) {
     if (record.signal.aborted || confirmed.has(record.root.signal)) return;
     confirmed.add(record.root.signal);
-    accepted?.(record.root);
+    blankState?.(record.root, 'accepted');
   }
   function update(record: Pending, phase: FirstPrompt['phase']) {
     const previous = record.value.phase;
@@ -59,6 +62,8 @@ export function createAccountFirstPromptTracker(
       return;
     record.value = { ...record.value, phase };
     if (phase === 'accepted') noteAcceptance(record);
+    else if (phase === 'checking') blankState?.(record.root, 'sending');
+    else if (phase === 'rejected') blankState?.(record.root, 'rejected');
     publish();
   }
   function get(root: AccountWorkbenchRoot) {
@@ -188,6 +193,7 @@ export function createAccountFirstPromptTracker(
       if (!record || record.value.requestId !== requestId) return send();
       if (record.dispatched) return new Response(null, { status: 409 });
       record.dispatched = true;
+      blankState?.(root, 'sending');
       const opening = setTimeout(() => update(record, 'checking'), 1500);
       try {
         const response = await send();
