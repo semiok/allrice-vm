@@ -57,6 +57,9 @@
 - **失败、中断与恢复**：切换中断或收 `INT/TERM/HUP` 时自动恢复原 launchd 并核对回原版；进度记于 `~/allrice40-dev/qa/deploy-inflight/`；被强杀后 `--status` 会提示，用 `--release-manager --recover` 恢复。**数据库迁移与日志契约均不回退**：旧版不认识已执行迁移或契约高水位时拒绝拉起旧版，服务保持停止并将两份 plist 移至 `~/allrice40-dev/qa/deploy-disabled/`，按 [m1-database.md](m1-database.md) 恢复快照或往前修。
 - **回滚**：`--rollback` 停服前先核对目标版本是否认识已执行迁移（含 `archivedMigrationNames`）、是否认识当前日志契约高水位（带 `native-journal-contract-store.js`）、是否覆盖现有会话与定时控制器；持锁后复核前两项。回滚后再次切换须显式传 `--rollback <发布目录>`（非栈式回退）。
 - **`--status` 与记录**：`--status` 显示配置版本、双服务实跑版本、执行包、工具版本、日志契约高水位、回滚兼容检查、锁状态、未完部署及近期记录。日志存 `~/allrice40-dev/qa/deploy-logs/`，事件记 `~/allrice40-dev/qa/deploys.jsonl`。构建/检查失败删构建目录；拿不到锁或构建期间换版则保留目录待重跑。
+- **账户 VM 升级排水**：`deploy-dev` 先收旧 Web 连接，再请求旧 Worker 停止领取任务。现有任务有 30 秒收口；原 VM、Guest、磁盘和未结写入通过复核后，部署器消费绑定旧 boot 的退出回执，并确认原 PID 退出码为 `0`、监听端口释放。退出认领前被拒时，部署器恢复同版本 Web。认领后退出不明确时保留原发布记录，使用 `--recover` 核实。
+- **升级维护**：在旧 Worker 的私有维护 socket 上以当前平台管理员身份调用 `POST /inspect-upgrade-blockers`、`POST /reconcile-upgrade-blockers` 或 `POST /handoff-confirmed-inactive`。请求提供 `X-AllRice-Worker-Boot`、`X-AllRice-Person-Id`、`X-AllRice-VM-Id`、`X-AllRice-Host-Generation`。审计记录请求对应的操作人、目标、原始证据和结果。已核实停止的历史尝试保留原票据和未知结果，由新版接管后继续核对。
+- **冒烟前置检查**：启用登录态冒烟时，停服前检查 `qa/smoke-cred.json`、Chrome 和候选版本的 Playwright。缺凭据写 `NOT_RUN / MISSING_CREDENTIALS`，缺浏览器或配置无效也保留未执行回执。发布、就绪和登录态冒烟分别记账。首装排水修复仍由旧 Worker 签发回执，旧版拒绝时先用原有权威入口核对，再重试本次切换。
 - **冒烟测试（`smoke-test --dev`）**：用真实模型跑 6 项（聊天、续聊[追问并查库确认新 Run 成功且 `native_root_origin` 未变，无前次会话时仅建会话记跳过]、Office 导出、数据分析、云端浏览器、定时提醒），约 6–9 分钟；结果与截图存 `~/allrice40-dev/qa/smoke/<时间>/`。起止各核对 Web/Worker 实跑版本与 `--expect-sha`，不符即不通过。**注意断言偏弱**（Office/数据分析只看回复含 `.docx`/`.png`，浏览器未核真实工具调用），仅作参考；失败不自动回滚。
 - **已知限制**：
   1. 切换前检查按 DSH 代际、日志契约、存储根与定时控制日志可读性判定（同代执行包 ID 变化不阻断部署，执行由当前 primary 承担；封印完整性或定时 partition 不兼容仍停服前中止）。

@@ -105,6 +105,7 @@ import { closeHarnessAdapters, getHarnessRouter } from './harness/router.js';
 import {
   canFinishWorkerAfterModelRecovery,
   closeWorkerResources,
+  ownWorkerHttpSockets,
   startWorkerShutdownTask,
   WorkerShutdownError,
 } from './worker-shutdown.js';
@@ -534,7 +535,7 @@ export async function recoverProductionPersonVmModelOwner(
         if (endpoint) await (await endpoint).close();
         if (recoveryEndpoint === endpoint) recoveryEndpoint = undefined;
         await closeDatabase();
-        process.exit(0);
+        process.exitCode = 0;
       } catch {
         shutdownStatus = receipt;
         if (recoveryEndpoint === endpoint) recoveryEndpoint = undefined;
@@ -594,6 +595,13 @@ const personVmDeleteHttp = createProductionPersonVmDeleteHttp({
   },
 });
 const server = createServer(async (request, response) => {
+  if (
+    stopping ||
+    (upgradeQuiescing() && !request.url?.startsWith('/health/'))
+  ) {
+    response.writeHead(503, { connection: 'close' }).end();
+    return;
+  }
   if (await personVmDeleteHttp.handle(request, response)) return;
   if (await dEntryProfile.handle(request, response)) return;
   if (await dEntryPageRpc.handle(request, response)) return;
@@ -980,17 +988,34 @@ const cloudPreviewTransport = process.env.ALLRICE_CLOUD_PREVIEW_SOCKET
     )
   : null;
 const httpListenObservation = startup.start('http_listen');
+const httpSockets = ownWorkerHttpSockets(server);
+let upgradeQuiescing = () => false;
 server.on('upgrade', (request, socket, head) => {
-  if (dEntryAccount.matches(request)) {
-    void dEntryAccount.upgrade(request, socket, head, stopping).catch(() => {});
-  } else if (dEntryPageMux.matches(request)) {
-    void dEntryPageMux.upgrade(request, socket, head).catch(() => {});
-  } else if (dEntryMux.matches(request)) {
-    void dEntryMux.upgrade(request, socket, head).catch(() => {});
-  } else
+  const reject = (status: string) => {
+    socket.once('error', () => socket.destroy());
     socket.end(
-      'HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+      `HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+      () => socket.destroy(),
     );
+  };
+  if (stopping || upgradeQuiescing()) return reject('503 Service Unavailable');
+  const endpoint = [dEntryAccount, dEntryPageMux, dEntryMux].find((candidate) =>
+    candidate.matches(request),
+  );
+  if (!endpoint) return reject('404 Not Found');
+  // Each endpoint takes ownership synchronously. A failed upgrade may leave
+  // the HTTP parser detached, so it cannot fall back to the HTTP server.
+  try {
+    void endpoint.upgrade(request, socket, head).catch((error: unknown) => {
+      if (!socket.destroyed) socket.destroy();
+      if (stopping) return;
+      console.warn('[worker] upgrade closed', {
+        errorType: error instanceof Error ? error.name : 'Error',
+      });
+    });
+  } catch {
+    socket.destroy();
+  }
 });
 server.listen(port, listenHost, () => {
   httpListenObservation.complete();
@@ -1044,11 +1069,10 @@ function shutdown(signal: string) {
       },
       {
         name: 'http_server',
-        run: () =>
-          new Promise<void>((resolve, reject) => {
-            httpAborter.abort();
-            server.close((error) => (error ? reject(error) : resolve()));
-          }),
+        run: () => {
+          httpAborter.abort();
+          return httpSockets.close();
+        },
       },
       ...[...activeAborters].map((abort, index) => ({
         name: `execution_abort_${index}`,
@@ -1066,7 +1090,23 @@ function shutdown(signal: string) {
     clearInterval(automationTimer);
     clearInterval(platformEmployeeTestTimer);
     clearInterval(codexAuthorizationTimer);
+    const pendingStages = new Set<string>();
     await closeWorkerResources({
+      observe(event) {
+        if (event.phase === 'started') pendingStages.add(event.stage);
+        else pendingStages.delete(event.stage);
+        if (shutdownStatus?.state === 'draining')
+          shutdownStatus = {
+            ...shutdownStatus,
+            stage: event.stage,
+            pendingStages: [...pendingStages],
+            sockets: httpSockets.remaining,
+          };
+        console.info('[MET-273] worker shutdown stage', {
+          ...event,
+          sockets: httpSockets.remaining,
+        });
+      },
       drainTasks: [
         ...fenceTasks.map(({ name, task }) => ({ name, run: () => task })),
         {
@@ -1165,7 +1205,6 @@ function shutdown(signal: string) {
         await closeDatabase();
       },
     });
-    process.exit(0);
   })();
   return shutdownTask;
 }
@@ -1187,6 +1226,7 @@ async function keepLocalShutdownMaintenance(host: ProductionPersonVmHost) {
       bootId: startup.bootId,
       authenticate: authenticatePlatformSession,
       drainTimeoutMs: host.upgradeDrainTimeoutMs,
+      maintain: host.upgradeMaintenance,
       drain: (context, signal, onAuthorized) => {
         if (shutdownProbe || stopping)
           throw new PersonVmError('LEASE_CONFLICT');
@@ -1277,8 +1317,10 @@ const stopWorker = (signal: string) => {
     });
 };
 void personVmHost.then((result) => {
-  if (!stopping && result.state === 'installed')
+  if (!stopping && result.state === 'installed') {
+    upgradeQuiescing = result.host.isUpgradeQuiescing ?? upgradeQuiescing;
     return keepLocalShutdownMaintenance(result.host);
+  }
 });
 process.on('SIGINT', () => stopWorker('SIGINT'));
 process.on('SIGTERM', () => stopWorker('SIGTERM'));

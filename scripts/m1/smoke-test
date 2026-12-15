@@ -93,7 +93,9 @@ def verify(out, seal, seed_path, started, rc):
     path = os.path.join(out, 'result.json')
     if not os.path.exists(path) or os.path.getmtime(path) < float(started):
         print('[smoke-test] this run wrote no result.json in ' + out, file=sys.stderr); return int(rc) or 1
-    r, seed_r = json.load(open(path)), load(seed_path) or {}
+    r = json.load(open(path))
+    if r.get('status') == 'NOT_RUN': return int(rc) or 2
+    seed_r = load(seed_path) or {}
     r['nativeArtifactId'] = seal or None
     try: found, error = origins(x.get('sessionId') for x in r['results']), None
     except Exception as e: found, error = {}, str(e)
@@ -129,6 +131,7 @@ def verify(out, seal, seed_path, started, rc):
         if problems: x['pass'], x['detail'] = False, '; '.join(filter(None, [x.get('detail')] + problems))
     failed = [x for x in r['results'] if not x.get('pass')]
     r['passed'], r['failed'] = len(r['results']) - len(failed), len(failed)
+    r['status'] = 'FAILED' if failed else 'PASSED'
     json.dump(r, open(path + '.tmp', 'w'), indent=1); os.replace(path + '.tmp', path)
     return 1 if failed else 0
 if __name__ == '__main__':

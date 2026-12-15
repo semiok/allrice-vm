@@ -3,9 +3,14 @@ import { chmod, mkdtemp, rmdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { RequestContext } from '@allrice/contracts';
-import type { authenticateSession } from '@allrice/database';
+import { UuidSchema, type RequestContext } from '@allrice/contracts';
+import { DataAccessError, type authenticateSession } from '@allrice/database';
 import { PersonVmError, PersonVmUpgradeBlocked } from '@allrice/person-vm';
+import {
+  upgradeMaintenanceOperations,
+  type UpgradeMaintenanceRequest,
+} from './host-lifecycle/account-upgrade-maintenance.js';
+import { ownWorkerHttpSockets } from '../worker-shutdown.js';
 import { ProductionAccountDiskPoolPauseFailed } from './production-disk-preprovision.js';
 
 export type ProductionShutdownStatus = Readonly<{
@@ -14,7 +19,13 @@ export type ProductionShutdownStatus = Readonly<{
   attemptId: string;
 }> &
   (
-    | Readonly<{ state: 'checking' | 'draining' }>
+    | Readonly<{ state: 'checking' }>
+    | Readonly<{
+        state: 'draining';
+        stage?: string;
+        pendingStages?: readonly string[];
+        sockets?: number;
+      }>
     | Readonly<{ state: 'deferred' | 'drain-failed'; reason: string }>
   );
 
@@ -38,6 +49,11 @@ export async function openProductionRecoverySocket(input: {
       signal?: AbortSignal,
     ): Promise<RequestContext | null>;
     drainTimeoutMs?: number;
+    maintain?(
+      context: RequestContext,
+      target: UpgradeMaintenanceRequest,
+      signal: AbortSignal,
+    ): Promise<object>;
     drain(
       context: RequestContext,
       signal: AbortSignal,
@@ -64,10 +80,14 @@ export async function openProductionRecoverySocket(input: {
   const server = createServer({ maxHeaderSize: 8192 }, (request, response) => {
     const recovery = request.method === 'POST' && request.url === '/recover';
     const claim = request.url === '/shutdown-after-drain';
+    const maintenance = upgradeMaintenanceOperations.find(
+      (operation) => request.url === '/' + operation,
+    );
     const upgrade =
       request.method === 'POST' &&
       (request.url === '/drain-for-upgrade' ||
-        (claim && input.upgrade?.claimShutdown))
+        (claim && input.upgrade?.claimShutdown) ||
+        (maintenance && input.upgrade?.maintain))
         ? input.upgrade
         : undefined;
     const shutdown =
@@ -131,6 +151,42 @@ export async function openProductionRecoverySocket(input: {
           return;
         }
         try {
+          if (maintenance && upgrade.maintain) {
+            const person = UuidSchema.safeParse(
+              request.headers['x-allrice-person-id'],
+            );
+            const vm = UuidSchema.safeParse(request.headers['x-allrice-vm-id']);
+            const generation = UuidSchema.safeParse(
+              request.headers['x-allrice-host-generation'],
+            );
+            if (
+              !person.success ||
+              !vm.success ||
+              !generation.success ||
+              request.headers['x-allrice-force'] !== undefined
+            ) {
+              writeStatus(400);
+              return;
+            }
+            const result = await upgrade.maintain(
+              context,
+              {
+                operation: maintenance,
+                bootId: upgrade.bootId,
+                personId: person.data,
+                vmId: vm.data,
+                generation: generation.data,
+              },
+              active,
+            );
+            onAuthorized();
+            writeStatus(200, {
+              ...result,
+              requestId: context.requestId,
+              bootId: upgrade.bootId,
+            });
+            return;
+          }
           if (claim) {
             const expected = request.headers['x-allrice-drain-expires'];
             if (typeof expected !== 'string' || !upgrade.claimShutdown) {
@@ -154,6 +210,15 @@ export async function openProductionRecoverySocket(input: {
           deadline?.throwIfAborted();
           writeStatus(200, { ...drained, bootId: upgrade.bootId });
         } catch (error) {
+          if (
+            maintenance &&
+            error instanceof DataAccessError &&
+            (error.code === 'authentication_required' ||
+              error.code === 'authorization_denied')
+          ) {
+            writeStatus(403);
+            return;
+          }
           const code = productionMaintenanceFailureCode(
             error,
             'DRAIN_UNCONFIRMED',
@@ -189,19 +254,20 @@ export async function openProductionRecoverySocket(input: {
   });
   server.on('connect', (_request, socket) => socket.destroy());
   server.on('upgrade', (_request, socket) => socket.destroy());
+  const connections = ownWorkerHttpSockets(server);
   let closing: Promise<void> | undefined;
   function close() {
-    return (closing ??= new Promise<void>((resolve, reject) => {
-      server.close((error) => {
-        if (error && server.listening) reject(error);
-        else resolve();
-      });
-    }).then(async () => {
-      // A disconnected client can release its socket while authentication or
-      // recovery still owns database work. The pool must outlive both.
-      await Promise.allSettled([...requests]);
-      await rmdir(directory);
-    }));
+    return (closing ??= connections
+      .close()
+      .catch((error: unknown) => {
+        if (server.listening) throw error;
+      })
+      .then(async () => {
+        // A disconnected client can release its socket while authentication or
+        // recovery still owns database work. The pool must outlive both.
+        await Promise.allSettled([...requests]);
+        await rmdir(directory);
+      }));
   }
   try {
     await chmod(directory, 0o700);

@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import type { BusinessTransaction } from './production-dentry-business.js';
 import {
   sameDEntryAccountVm,
@@ -12,6 +13,8 @@ import {
   createDEntryAccountHostStore,
   getDatabase,
   isDEntryFirstEmployee,
+  readCurrentWorkspaceWriteContext,
+  type readDEntryBacklogWakeBatch,
   requireDEntryNativeIdentity,
   type DEntryAccountHostStore,
 } from '@allrice/database';
@@ -39,7 +42,10 @@ import {
 import { accountControlDiagnostic } from '../native-web/startup-diagnostic.js';
 import type { createProductionPersonVmProviders } from './production-providers.js';
 import { createProductionAccountIdle } from './production-account-idle.js';
-import { createAccountUpgradeActivity } from './host-lifecycle/account-upgrade-drain.js';
+import {
+  createAccountUpgradeActivity,
+  sampleActiveAccountUpgrade,
+} from './host-lifecycle/account-upgrade-drain.js';
 import { withAccountUpgradeDatabase } from './host-lifecycle/account-upgrade-read.js';
 import {
   isAccountUpgradeStop,
@@ -636,7 +642,64 @@ export function createProductionAccountWorkbench(input: {
   return {
     runtime,
     stoppingIdle: idle.stopping,
+    sampleUpgradeActivity(binding: PersonVmBinding, signal: AbortSignal) {
+      return sampleActiveAccountUpgrade({
+        accountStore: input.store,
+        native: input.control,
+        binding,
+        signal,
+      });
+    },
     withUpgradeBrowserFence: idle.withUpgradeBrowserFence,
+    async resumeBacklog(
+      wake: Awaited<ReturnType<typeof readDEntryBacklogWakeBatch>>[number],
+      signal: AbortSignal,
+    ) {
+      idle.assertUpgradeAdmissionOpen();
+      const vm = await input.vm.store.read(wake.personId, signal);
+      if (
+        !vm ||
+        vm.vmId !== wake.vmId ||
+        vm.organizationId !== wake.organizationId ||
+        vm.leaseEpoch !== Number(wake.leaseEpoch) ||
+        !vm.diskRetained ||
+        vm.leaseOwner ||
+        (vm.phase !== 'stopped' && vm.phase !== 'cold')
+      )
+        return;
+      const context = await readCurrentWorkspaceWriteContext(
+        {
+          requestId: randomUUID(),
+          actor: { type: 'user', id: wake.personId },
+          organizationId: wake.organizationId,
+          workspaceId: wake.workspaceId,
+          sessionId: wake.loginSessionId,
+          authenticatedAt: new Date().toISOString(),
+          memberships: [],
+        },
+        wake.workspaceId,
+      );
+      const identity = await requireDEntryNativeIdentity(context, {
+        workspaceId: wake.workspaceId,
+        employeeInstanceId: wake.employeeInstanceId,
+        threadId: wake.threadId,
+      });
+      signal.throwIfAborted();
+      idle.assertUpgradeAdmissionOpen();
+      await input.authority.withCurrentSelection(
+        context,
+        identity,
+        signal,
+        () =>
+          runtime.service.start(context, signal, {
+            vmId: vm.vmId,
+            instanceId: null,
+            leaseEpoch: vm.leaseEpoch + 1,
+            deletionFence: vm.prewarmDeletionFence ?? null,
+            assertAuthority: assertAccountSelection(context, identity),
+          }),
+      );
+    },
     publish() {
       if (closing || uninstall)
         throw Error('D_ENTRY_ACCOUNT_WORKBENCH_NOT_PUBLISHABLE');

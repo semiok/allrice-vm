@@ -1,5 +1,6 @@
 import type { TransactionSql } from 'postgres';
 import { UuidSchema } from '@allrice/contracts';
+import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
 import { z } from 'zod';
 import { getDatabase, registerDatabaseCloseHook } from '../core/client.ts';
 import { openPostgresNotifications } from '../core/notification-client.ts';
@@ -169,4 +170,79 @@ export function subscribeDEntryTaskWakeups(
       if (listeners.size === 0) feed.accounts.delete(personId);
       if (feed.accounts.size === 0) await feed.close();
     })());
+}
+
+/** Durable demand for a retained VM, independent of browser subscriptions.
+ * This returns a selector and the original login ID. Startup reauthorizes
+ * both under the same Person VM entry path as an authenticated page. */
+export function readDEntryBacklogWakeBatch(
+  afterPersonId: string | null,
+  sql = getDatabase(),
+) {
+  return sql<
+    {
+      personId: string;
+      organizationId: string;
+      vmId: string;
+      leaseEpoch: number;
+      workspaceId: string;
+      employeeInstanceId: string;
+      threadId: string;
+      loginSessionId: string;
+    }[]
+  >`
+    select vm.person_id as "personId", vm.organization_id as "organizationId",
+      vm.vm_id as "vmId", vm.lease_epoch as "leaseEpoch", demand.*
+    from person_virtual_machines vm
+    join allrice_d_entry_account_hosts host using (person_id, organization_id, vm_id)
+    cross join lateral (
+      select q.workspace_id as "workspaceId", q.employee_instance_id as "employeeInstanceId",
+        q.thread_id as "threadId", q.login_session_id as "loginSessionId"
+      from allrice_d_entry_task_queue q
+      join allrice_sessions login on login.id=q.login_session_id and login.user_id=q.person_id
+        and login.revoked_at is null and login.expires_at>statement_timestamp()
+      join allrice_chat_sessions thread on thread.id=q.thread_id and thread.owner_id=q.person_id
+        and thread.workspace_id=q.workspace_id and thread.organization_id=q.organization_id
+        and thread.employee_instance_id=q.employee_instance_id and thread.archived_at is null
+        and thread.execution_generation='4.0' and thread.visibility='private'
+      join allrice_employee_instances employee on employee.id=q.employee_instance_id
+        and employee.owner_id=q.person_id and employee.organization_id=q.organization_id
+        and employee.workspace_id=q.workspace_id and employee.archived_at is null
+      join allrice_employee_assignments assignment on assignment.id=employee.assignment_id and assignment.active
+      join allrice_workspaces workspace on workspace.id=q.workspace_id and workspace.archived_at is null
+      where q.person_id=vm.person_id and q.organization_id=vm.organization_id and q.vm_id=vm.vm_id
+        and q.source in ('prompt','delegation')
+        and exists (select 1 from allrice_memberships membership
+          where membership.user_id=q.person_id and membership.organization_id=q.organization_id
+            and membership.active and (membership.workspace_id is null or membership.workspace_id=q.workspace_id))
+        and ((q.state='queued' and q.eligible_at<=statement_timestamp())
+          or q.state in ('reserved','dispatching','running','recovering','uncertain')
+          or (q.source='prompt' and q.state in ('succeeded','failed')
+            and q.native_message_id is not null
+            and q.input->>'teamReturnDismissed' is distinct from 'true'
+            and exists (select 1 from allrice_d_entry_task_queue member
+              join allrice_settings plugin on plugin.scope_type='user' and plugin.scope_id=q.person_id
+                and plugin.key=${'vocational.plugin.' + teamTaskPlugin.id + ':'} || q.organization_id::text
+                and plugin.value->>'installed'='true'
+                and plugin.value->'grants' @> jsonb_build_array(jsonb_build_object(
+                  'workspaceId',q.workspace_id,'employeeInstanceId',q.employee_instance_id,
+                  'epoch',member.input->'teamReturnAuthorization'->>'grantEpoch'))
+              where member.person_id=q.person_id and member.organization_id=q.organization_id
+                and member.vm_id=q.vm_id and member.source='delegation'
+                and member.login_session_id=q.login_session_id
+                and member.input->'delegation'->>'runId'=q.id::text
+                and member.input->'delegation'->>'nativeSessionId'=q.native_session_id
+                and member.input ? 'teamReturnAuthorization'
+                and member.input->>'teamReturnToLead' is distinct from 'true')
+            and not exists (select 1 from allrice_d_entry_task_queue delivered
+              where delivered.person_id=q.person_id and delivered.organization_id=q.organization_id
+                and delivered.vm_id=q.vm_id and delivered.source='delegation'
+                and delivered.input->'delegation'->>'runId'=q.id::text
+                and delivered.input->>'teamReturnToLead'='true')))
+      order by q.position limit 1
+    ) demand
+    where (${afterPersonId}::uuid is null or vm.person_id>${afterPersonId}::uuid)
+      and vm.phase in ('stopped','cold') and vm.lease_owner is null and vm.disk_retained
+      and vm.egress_receipt is null and host.phase='stopped' and host.stop_receipt is not null
+    order by vm.person_id limit 16`;
 }

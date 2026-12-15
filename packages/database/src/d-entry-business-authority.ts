@@ -1,7 +1,7 @@
 import { createLinkedAbortSignal } from '@allrice/person-vm';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import type { Fragment, TransactionSql } from 'postgres';
+import type { Fragment, ISql, TransactionSql } from 'postgres';
 import {
   DEntryGoalModelReceiptSchema,
   UuidSchema,
@@ -337,7 +337,7 @@ export function unsettledDEntryModelAttempts(
 /** Native turn end does not prove that a separately leased backend operation
  * has settled. Unknown outcomes remain fenced across Host replacement. */
 export function unsettledDEntryToolOperations(
-  tx: TransactionSql,
+  tx: ISql,
   scope: {
     organizationId: string;
     workspaceId: string | Fragment;
@@ -374,22 +374,20 @@ export function unsettledDEntryToolOperations(
  * belonging to the same retained VM. */
 export async function hasUnfinishedDEntryHostToolOperations(
   host: Pick<DEntryAccountHostKey, 'organizationId' | 'personId' | 'vmId'>,
-  sql = getDatabase(),
+  sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
 ) {
-  return sql.begin(async (tx) => {
-    const [pending] = await tx`
+  const [pending] = await sql`
       select r.id from allrice_d_entry_business_run_origins o
       join allrice_runs r on r.id=o.run_id
       where r.organization_id=${host.organizationId} and r.owner_id=${host.personId}
         and o.origin->'employee'->'session'->>'vmId'=${host.vmId}
-        and ${unsettledDEntryToolOperations(tx, {
+        and ${unsettledDEntryToolOperations(sql, {
           organizationId: host.organizationId,
-          workspaceId: tx`r.workspace_id`,
-          runId: tx`r.id`,
+          workspaceId: sql`r.workspace_id`,
+          runId: sql`r.id`,
         })}
       limit 1`;
-    return Boolean(pending);
-  });
+  return Boolean(pending);
 }
 
 /** Call under the account writer before advancing an A4 terminal or accepting

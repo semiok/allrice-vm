@@ -93,6 +93,28 @@ function loginPrincipal(sql: postgres.ISql) {
   )::text`;
 }
 
+function isRestartedPostmaster(origin: string, proof: Proof) {
+  // A single direct loopback listener is exclusive to one local postmaster.
+  // Through a proxy or a multi-host DSN, a different start time can instead
+  // mean the probe reached another server while the old one is still alive.
+  if (!proof.direct || origin === proof.server) return false;
+  const old = JSON.parse(origin) as unknown;
+  const current = JSON.parse(proof.server) as unknown;
+  return (
+    Array.isArray(old) &&
+    Array.isArray(current) &&
+    old.length === 3 &&
+    current.length === 3 &&
+    old[0] === current[0] &&
+    old[1] === current[1] &&
+    typeof old[2] === 'number' &&
+    Number.isFinite(old[2]) &&
+    old[2] > 0 &&
+    typeof current[2] === 'number' &&
+    current[2] > old[2]
+  );
+}
+
 function backendStart(sql: postgres.ISql) {
   return sql`extract(epoch from backend_start)::text`;
 }
@@ -377,13 +399,20 @@ export function createAccountPgReaderCustody(
         ...(previous?.servers ?? []),
         ...(previous?.origin ? [previous.origin] : []),
       ];
-      if (
-        servers.some((server) => server !== observed.server) ||
-        (previous?.version === 2 && previous.principal !== observed.principal)
-      )
+      if (previous?.version === 2 && previous.principal !== observed.principal)
+        throw custodyError(predecessorUnconfirmed);
+      const restarted =
+        previous?.version === 2 &&
+        previous.origin !== undefined &&
+        servers.every((server) => server === previous.origin) &&
+        isRestartedPostmaster(previous.origin, observed);
+      if (!restarted && servers.some((server) => server !== observed.server))
         throw custodyError(predecessorUnconfirmed);
       if (!observed.retired) throw custodyError(predecessorActive);
-      if (previous && (unresolved || previous.version === 1)) {
+      // Old backends, including unresolved handshakes, cannot outlive a
+      // replaced local postmaster. Same-generation handshakes still need
+      // the listener and child-process census below.
+      if (!restarted && previous && (unresolved || previous.version === 1)) {
         if (!servers.length && previous.opening)
           throw custodyError(predecessorUnconfirmed);
         await proveLocalRetirement(observed, probe, active, target);

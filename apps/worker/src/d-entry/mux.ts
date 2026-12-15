@@ -1,3 +1,4 @@
+import { closeUpgradeTransports } from '../worker-shutdown.js';
 import { randomUUID } from 'node:crypto';
 import { on } from 'node:events';
 import type { IncomingMessage } from 'node:http';
@@ -36,6 +37,7 @@ export function createDEntryMuxHandler(
   serviceSignal?: AbortSignal,
 ) {
   const wss = new WebSocketServer({ noServer: true });
+  const sockets = new Set<Duplex>();
   const pending = new Set<Promise<void>>();
   const aborters = new Set<AbortController>();
   const cleanupErrors: unknown[] = [];
@@ -44,6 +46,12 @@ export function createDEntryMuxHandler(
   const matches = (request: IncomingMessage) =>
     request.url?.split('?')[0] === '/internal/d-entry/native-mux';
   const upgrade = (request: IncomingMessage, socket: Duplex, head: Buffer) => {
+    if (stopping) {
+      socket.destroy();
+      return Promise.resolve();
+    }
+    sockets.add(socket);
+    socket.once('close', () => sockets.delete(socket));
     const operation = (async () => {
       const abort = new AbortController();
       const browserClosed = new Promise<void>((resolve) =>
@@ -402,6 +410,7 @@ export function createDEntryMuxHandler(
     close() {
       if (closing) return closing;
       stopping = true;
+      const clear = closeUpgradeTransports(wss, sockets);
       for (const abort of aborters) abort.abort();
       closing = (async () => {
         await Promise.allSettled([...pending]);
@@ -413,7 +422,7 @@ export function createDEntryMuxHandler(
             cleanupErrors,
             'D entry Mux cleanup is unknown',
           );
-      })();
+      })().finally(clear);
       return closing;
     },
   };

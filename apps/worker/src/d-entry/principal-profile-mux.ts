@@ -1,3 +1,4 @@
+import { closeUpgradeTransports } from '../worker-shutdown.js';
 import { randomUUID } from 'node:crypto';
 import { on } from 'node:events';
 import type { IncomingMessage } from 'node:http';
@@ -1164,6 +1165,7 @@ export function createDEntryPageMux(
   serviceSignal: AbortSignal,
 ) {
   const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+  const sockets = new Set<Duplex>();
   const supportsReconnect = (request: IncomingMessage) =>
     request.headers[dEntryPageReconnectHeader] === dEntryPageReconnectProtocol;
   wss.on('headers', (headers, request) => {
@@ -1183,6 +1185,12 @@ export function createDEntryPageMux(
   return {
     matches,
     upgrade(request: IncomingMessage, socket: Duplex, head: Buffer) {
+      if (lifetime.signal.aborted) {
+        socket.destroy();
+        return Promise.resolve();
+      }
+      sockets.add(socket);
+      socket.once('close', () => sockets.delete(socket));
       const disconnected = new AbortController();
       const closed = new Promise<void>((resolve) =>
         socket.once('close', resolve),
@@ -1300,14 +1308,14 @@ export function createDEntryPageMux(
     },
     close() {
       if (closing) return closing;
+      const clear = closeUpgradeTransports(wss, sockets);
       lifetime.abort();
       closing = (async () => {
-        for (const client of wss.clients) client.terminate();
         await Promise.allSettled([...pending]);
         await new Promise<void>((resolve, reject) =>
           wss.close((error) => (error ? reject(error) : resolve())),
         );
-      })();
+      })().finally(clear);
       return closing;
     },
   };

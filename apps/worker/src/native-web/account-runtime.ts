@@ -155,7 +155,7 @@ export interface StageAAccountControlPort {
     host: DEntryAccountHostKey,
     signal: AbortSignal,
     frozen?: { owner: string; stopId?: string },
-  ): Promise<{ revision: number; quiet: boolean }>;
+  ): Promise<{ revision: number; quiet: boolean; busy?: boolean }>;
   idleSampleCurrent?(host: DEntryAccountHostKey, revision: number): boolean;
   adopt?(
     host: DEntryAccountHostKey,

@@ -26,6 +26,8 @@
 | [allrice-4.0-dsh-ui.md](../development/allrice-4.0-dsh-ui.md)                | 4.0 DSH 原生前端规范                                                          |
 | [dsh-reuse-and-replacement.md](../architecture/dsh-reuse-and-replacement.md) | `patch-ledger.json` 逐 id 决策记录（`pnpm dsh:verify` 核对）                  |
 
+发布脚本的升级回执应能关联原 Worker boot、PID、退出码和端口释放。测试与复核应覆盖停接前后的 claim、已认领任务收口、原版本恢复、无浏览器接管持久化待办以及 PG 重启后旧 reader 账本核销。停机前配置拒绝、上线后就绪和登录态 smoke 各自保留证据。操作口径见 [共享 Dev 部署与锁](m1-agent-commands.md#2-共享-dev-部署与锁deploy-dev--deploy-lock--smoke-test)。
+
 ### 旧章节号 → 新结构速查（兼容仓内既有注释/引用）
 
 | 原 `AGENTS.md` 章节          | 新位置                                                                                   |

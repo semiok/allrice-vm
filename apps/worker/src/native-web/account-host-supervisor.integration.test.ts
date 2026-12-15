@@ -19,6 +19,8 @@ import {
   createSession,
   dEntryReleasePolicyKey,
   readDEntryEmployeeSessionOrigin,
+  readDEntryBacklogWakeBatch,
+  readDEntryUpgradeQueue,
   runDEntryCutoverWrite,
 } from '@allrice/database';
 import {
@@ -607,6 +609,93 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
         key=${dEntryReleasePolicyKey} and value->'selections' @> ${db.json([{ organizationId: vm.organizationId, personId: vm.personId }])}
         or key='d_entry_account_cutover' and value->>'cutoverId'=${plan.cutoverId}
       )`;
+    }
+  });
+
+  it('preserves a queued and joined-uncertain backlog across a physical stop and wakes only a current login', async () => {
+    const { db } = fixture;
+    const { vm, origin } = await bindSession();
+    const store = createDEntryAccountHostStore(db);
+    const first = (await store.reserve(vm)).record.key;
+    const joined = exited(first);
+    await store.registerJob(first, joined.jobId);
+    await store.publishReady(first);
+    const login = await createSession(vm.personId);
+    const { workspaceId, employeeInstanceId, threadId, nativeSessionId } =
+      origin.binding;
+    const queued = randomUUID(),
+      uncertain = randomUUID(),
+      attempt = randomUUID();
+    const read = (host = first, joinedHost = false) =>
+      db.begin('read only', (tx) =>
+        readDEntryUpgradeQueue(tx, host, joinedHost),
+      );
+    const find = (
+      items: Awaited<ReturnType<typeof read>>,
+      executionId: string,
+    ) => items.tasks.find((task) => task.executionId === executionId);
+    try {
+      await db`insert into allrice_d_entry_task_quotas (person_id,next_position) values (${vm.personId},2)`;
+      await db`insert into allrice_d_entry_task_queue
+        (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,thread_id,
+          vm_id,native_session_id,source,request_id,login_session_id,input,state)
+        values (${queued},1,1,${vm.personId},${vm.organizationId},${workspaceId},${employeeInstanceId},${threadId},
+          ${vm.vmId},${nativeSessionId},'prompt',${queued},${login.id},'{}','queued'),
+        (${uncertain},2,2,${vm.personId},${vm.organizationId},${workspaceId},${employeeInstanceId},${threadId},
+          ${vm.vmId},${nativeSessionId},'delegation',${uncertain},${login.id},
+          ${db.json({ delegation: { runId: randomUUID(), nativeSessionId } })},'queued')`;
+      expect(find(await read(), queued)).toMatchObject({
+        disposition: 'retained',
+      });
+      await db.begin(async (tx) => {
+        await tx`update allrice_d_entry_task_queue set state='uncertain',claim_id=${attempt},
+          claim_instance_id=${vm.instanceId},claim_epoch=${vm.leaseEpoch},claim_generation=${first.generation},
+          native_attempt_id=${attempt},native_operation='dispatch',native_instance_id=${vm.instanceId},
+          native_epoch=${vm.leaseEpoch},native_generation=${first.generation} where id=${uncertain}`;
+        await tx`insert into allrice_d_entry_account_execution_fences
+          (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage)
+          values (${vm.personId},${vm.organizationId},${uncertain},${first.generation},${vm.vmId},${nativeSessionId},'effect-unknown')`;
+      });
+      expect(find(await read(), uncertain)).toMatchObject({
+        disposition: 'active',
+      });
+      await db`update allrice_d_entry_account_execution_fences set organization_id=${randomUUID()} where execution_id=${uncertain}`;
+      expect(
+        (await read(first, true)).tasks.filter(
+          ({ executionId }) => executionId === uncertain,
+        ),
+      ).toEqual([
+        expect.objectContaining({ disposition: 'unconfirmed' }),
+        expect.objectContaining({ disposition: 'unconfirmed' }),
+      ]);
+      await db`update allrice_d_entry_account_execution_fences set organization_id=${vm.organizationId} where execution_id=${uncertain}`;
+      expect(await store.confirmStopped(joined)).toBe(true);
+      await db`update person_virtual_machines set phase='stopped',egress_receipt=null,stopped_at=clock_timestamp() where person_id=${vm.personId}`;
+      expect(find(await read(first, true), uncertain)).toMatchObject({
+        disposition: 'confirmed-inactive',
+        state: 'uncertain',
+        attemptId: attempt,
+      });
+      expect(await readDEntryBacklogWakeBatch(null, db)).toContainEqual(
+        expect.objectContaining({
+          personId: vm.personId,
+          vmId: vm.vmId,
+          loginSessionId: login.id,
+        }),
+      );
+      await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${login.id}`;
+      expect(await readDEntryBacklogWakeBatch(null, db)).not.toContainEqual(
+        expect.objectContaining({ personId: vm.personId }),
+      );
+      expect(
+        await db`select state,native_attempt_id from allrice_d_entry_task_queue where id=${uncertain}`,
+      ).toEqual([{ state: 'uncertain', native_attempt_id: attempt }]);
+      expect(
+        await db`select stage,superseded_by from allrice_d_entry_account_execution_fences where execution_id=${uncertain}`,
+      ).toEqual([{ stage: 'effect-unknown', superseded_by: null }]);
+    } finally {
+      await db`delete from allrice_settings where scope_type='system' and key=${dEntryReleasePolicyKey}
+        and value->'selections' @> ${db.json([{ organizationId: vm.organizationId, personId: vm.personId }])}`;
     }
   });
 

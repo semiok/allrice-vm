@@ -28,10 +28,11 @@ export function createWebRuntimeClose({
       });
     closing = (async () => {
       const results = await Promise.allSettled(pending);
-      server.closeAllConnections();
-      await new Promise((resolve, reject) =>
-        server.close((error) => (error ? reject(error) : resolve())),
-      );
+      await new Promise((resolve, reject) => {
+        server.close((error) => (error ? reject(error) : resolve()));
+        server.closeAllConnections();
+        server.closeUpgrades?.();
+      });
       await lifecycle.waitForCurrentRoots();
       if (results.some((result) => result.status === 'rejected'))
         throw Error('WEB_GATEWAY_CLEANUP_UNCONFIRMED');

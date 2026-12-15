@@ -1,3 +1,9 @@
+import {
+  createAccountUpgradeMaintenance,
+  type UpgradeMaintenanceRequest,
+} from './host-lifecycle/account-upgrade-maintenance.js';
+import { accountUpgradeAdmission } from './host-lifecycle/account-upgrade-drain.js';
+import { waitForPromptFact } from '../native-web/prompt-observation.js';
 import { randomUUID } from 'node:crypto';
 import type { IncomingHttpHeaders } from 'node:http';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -22,6 +28,7 @@ import {
   projectPersonVmAdmissionBinding,
   readApplicationBuiltinModules,
   readContentPrincipal,
+  readDEntryBacklogWakeBatch,
   readPersonNativeWebRosterInTransaction,
   readPersonVmDiskPreparationForegroundBusy,
   readPersonVmDiskPreparationRoster,
@@ -60,6 +67,7 @@ import {
   withLinkedAbortSignal,
   MacosPersonVmDiskPool,
   PersonVmError,
+  PersonVmUpgradeBlocked,
   PersonVmDiskPool,
   PersonVmService,
   PostgresPersonVmStore,
@@ -267,10 +275,13 @@ type BoundSources = Awaited<ReturnType<ProductionPersonVmHostSources['bind']>>;
 
 const UPGRADE_HANDOFF_MS = 30_000;
 const UPGRADE_WAIT_MS = 120_000;
+const ACTIVE_TASK_WAIT_MS = 30_000;
 type UpgradeDrainReceipt = Readonly<{ stopped: number; expiresAt: string }>;
 
 export interface ProductionPersonVmHost {
   readonly upgradeDrainTimeoutMs?: number;
+  isUpgradeQuiescing?(): boolean;
+  upgradeMaintenance?: ReturnType<typeof createAccountUpgradeMaintenance>;
   resolveLaunchProfile(organizationId: string): PersonVmLaunchProfile;
   recoveryState(): 'host-ready' | 'wake-ready' | 'drain-required';
   prepareStopWithWake(
@@ -384,9 +395,11 @@ export function createProductionPersonVmHost(input: {
   const inspectingIdle = new Set<string>();
   let upgradeDraining = false;
   let shutdownChecking = false;
+  let upgradeMaintenancePending = false;
   let upgradeDrained: UpgradeDrainReceipt | undefined;
   let upgradeDrainRequested = false;
   let upgradeHandoff: ReturnType<typeof setTimeout> | undefined;
+  let resumeAccountClaims: (() => void) | undefined;
   const nativeSubscriptions = new Set<PersonVmAdmissionSubscription>();
   const uncertainPreparation = new Map<
     PersonVmBinding,
@@ -625,7 +638,15 @@ export function createProductionPersonVmHost(input: {
       if (scheduledWake) await settle('scheduled_wake', [scheduledWake.close]);
       await settle('host_sources', [
         ...(installation ? [() => installation.close()] : []),
-        ...(accountWorkbench ? [() => accountWorkbench!.close()] : []),
+        ...(accountWorkbench
+          ? [
+              async () => {
+                await accountWorkbench!.close();
+                resumeAccountClaims?.();
+                resumeAccountClaims = undefined;
+              },
+            ]
+          : []),
         ...(preparation ? [() => preparation.close()] : []),
         ...(authorityOwner ? [() => authorityOwner.close()] : []),
         ...(sourceOwner ? [() => sourceOwner.runtime.close()] : []),
@@ -1609,6 +1630,44 @@ export function createProductionPersonVmHost(input: {
         }
         lifetime.throwIfAborted();
         accountWorkbench.publish();
+        const workbench = accountWorkbench;
+        void own(async () => {
+          let cursor: string | null = null;
+          while (!lifetime.aborted) {
+            try {
+              if (!pauseIdle && !gracefulStop) {
+                const demand = await withAccountUpgradeDatabase(
+                  trustedDatabase,
+                  lifetime,
+                  (sql) => readDEntryBacklogWakeBatch(cursor, sql),
+                );
+                for (const wake of demand) {
+                  if (lifetime.aborted || pauseIdle || gracefulStop) break;
+                  try {
+                    await workbench.resumeBacklog(wake, lifetime);
+                  } catch (error) {
+                    if (!lifetime.aborted)
+                      console.warn(
+                        '[person-vm] retained backlog start declined',
+                        {
+                          personId: wake.personId,
+                          code:
+                            error instanceof PersonVmError
+                              ? error.code
+                              : 'BACKLOG_NOT_ADMITTED',
+                        },
+                      );
+                  }
+                }
+                cursor = demand.at(-1)?.personId ?? null;
+              }
+            } catch {
+              if (!lifetime.aborted)
+                console.warn('[person-vm] backlog scan unavailable');
+            }
+            await sleep(5000, undefined, { signal: lifetime, ref: false });
+          }
+        }).catch(() => {});
       } else {
         installed = installAssignedDEntryNativeRuntime({
           vm,
@@ -2024,8 +2083,40 @@ export function createProductionPersonVmHost(input: {
           }
         });
       }
+      const maintainAccountUpgrade = createAccountUpgradeMaintenance({
+        database: trustedDatabase,
+        vm: store,
+      });
       return Object.freeze({
-        ...(accountWorkbench && { upgradeDrainTimeoutMs: UPGRADE_WAIT_MS }),
+        ...(accountWorkbench && {
+          upgradeDrainTimeoutMs: UPGRADE_WAIT_MS,
+          upgradeMaintenance(
+            context: RequestContext,
+            request: UpgradeMaintenanceRequest,
+            signal: AbortSignal,
+          ) {
+            if (
+              upgradeDraining ||
+              upgradeDrained ||
+              gracefulStop ||
+              shutdownChecking ||
+              upgradeMaintenancePending
+            )
+              throw new PersonVmError('LEASE_CONFLICT');
+            upgradeMaintenancePending = true;
+            return own(() =>
+              maintainAccountUpgrade(
+                context,
+                request,
+                AbortSignal.any([signal, lifetime]),
+              ),
+            ).finally(() => {
+              upgradeMaintenancePending = false;
+            });
+          },
+        }),
+        isUpgradeQuiescing: () =>
+          upgradeDraining || upgradeDrained !== undefined || gracefulStop,
         resolveLaunchProfile: (organizationId: string) =>
           providers!.resolveLaunchProfile(organizationId),
         recoveryState: () =>
@@ -2082,7 +2173,12 @@ export function createProductionPersonVmHost(input: {
           await authorize(active);
           active.throwIfAborted();
           onAuthorized?.();
-          if (upgradeDraining || shutdownChecking || gracefulStop)
+          if (
+            upgradeDraining ||
+            shutdownChecking ||
+            gracefulStop ||
+            upgradeMaintenancePending
+          )
             throw new PersonVmError('LEASE_CONFLICT');
           if (upgradeDrained) {
             const receipt = upgradeDrained;
@@ -2116,10 +2212,44 @@ export function createProductionPersonVmHost(input: {
             upgradeDrained = undefined;
             pauseIdle = false;
             reopen?.();
+            resumeAccountClaims?.();
+            resumeAccountClaims = undefined;
             scheduledWake?.resume();
             accountDiskPool?.resume();
           };
           try {
+            using taskWindow = accountWorkbench
+              ? createLinkedAbortSignal([active], {
+                  timeoutMs: ACTIVE_TASK_WAIT_MS,
+                })
+              : undefined;
+            const taskDeadline = taskWindow?.signal;
+            if (accountWorkbench && taskDeadline) {
+              const gate = accountUpgradeAdmission.freeze();
+              resumeAccountClaims = gate.resume;
+              await waitForPromptFact(gate.joined, taskDeadline);
+            }
+            async function waitForAccountActivity(error: unknown) {
+              if (
+                !taskDeadline ||
+                taskDeadline.aborted ||
+                !(error instanceof PersonVmError) ||
+                error.code !== 'VM_ACTIVE' ||
+                (error instanceof PersonVmUpgradeBlocked &&
+                  error.phase !== 'CURRENT_ACTIVE')
+              )
+                throw error;
+              try {
+                // No transaction or VM stop lease survives the probe that declined.
+                await sleep(500, undefined, {
+                  signal: taskDeadline,
+                  ref: false,
+                });
+              } catch {
+                active.throwIfAborted();
+                throw error;
+              }
+            }
             // An older idle inspection can still publish its wake after
             // dispatch. Let it finish with the scheduler running.
             if (inspectingIdle.size || accountWorkbench?.stoppingIdle())
@@ -2144,8 +2274,43 @@ export function createProductionPersonVmHost(input: {
               )
             ) {
               await assertNoCommittedWake(deadline);
-              await sleep(1000, undefined, { signal: deadline, ref: false });
-              candidates = await store.listUpgradeCandidates(deadline);
+              if (taskDeadline)
+                await waitForAccountActivity(new PersonVmError('VM_ACTIVE'));
+              else
+                await sleep(1000, undefined, { signal: deadline, ref: false });
+              candidates = await store.listUpgradeCandidates(
+                taskDeadline ?? deadline,
+              );
+            }
+            // Let every known local Host finish before stopping any VM.
+            // A predecessor without a local owner still needs its exact
+            // Guest/disk proof in the physical stop path below.
+            if (accountWorkbench && taskDeadline) {
+              for (;;) {
+                try {
+                  await assertNoCommittedWake(taskDeadline);
+                  for (const row of candidates) {
+                    const owned = ownedVms.get(row.personId);
+                    if (
+                      !owned ||
+                      row.phase !== 'running' ||
+                      !row.instanceId ||
+                      !sameVmBinding(owned.binding, {
+                        ...row,
+                        instanceId: row.instanceId,
+                      })
+                    )
+                      continue;
+                    await accountWorkbench.sampleUpgradeActivity(
+                      owned.binding,
+                      taskDeadline,
+                    );
+                  }
+                  break;
+                } catch (error) {
+                  await waitForAccountActivity(error);
+                }
+              }
             }
             for (const row of candidates) {
               if (!row.instanceId) throw new PersonVmError('LEASE_LOST');
@@ -2294,8 +2459,11 @@ export function createProductionPersonVmHost(input: {
                   await drain();
                   break;
                 } catch (error) {
+                  if (accountWorkbench) {
+                    await waitForAccountActivity(error);
+                    continue;
+                  }
                   if (
-                    accountWorkbench ||
                     !(error instanceof PersonVmError) ||
                     ![
                       'VM_ACTIVE',
@@ -2358,7 +2526,7 @@ export function createProductionPersonVmHost(input: {
           )
             throw new PersonVmError('RUNTIME_NOT_READY');
           if (gracefulStop) return;
-          if (upgradeDraining || shutdownChecking)
+          if (upgradeDraining || shutdownChecking || upgradeMaintenancePending)
             throw new PersonVmError('LEASE_CONFLICT');
           if (upgradeDrained) {
             // A signal may complete an already claimed shutdown. It cannot
