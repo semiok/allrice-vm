@@ -390,6 +390,9 @@ export async function streamAccountToolGrants(
               }),
           } satisfies AccountToolLeaseFrame;
           const bytes = JSON.stringify(frame) + '\n';
+          // The independent commit witness cannot attest that this business
+          // transaction still owns the rows used for publication.
+          await tx`select 1`;
           if (entry.job !== job || entry.unpublished) throw denied();
           if (before !== revision || expiresAt <= performance.now()) return;
           publish(() => send(bytes));

@@ -863,7 +863,7 @@ export function createDEntryAccountWorkbenchHandlers(
       assertDEntryCutoverOpen('account', signal),
   },
 ) {
-  const publishAccount =
+  const publishAccountOutput =
     dependencies.publishAccount ?? publishDEntryAccountOutput;
   const explainBrowserDenial =
     dependencies.explainBrowserDenial ?? explainDEntryAccountBrowserDenial;
@@ -1264,7 +1264,7 @@ export function createDEntryAccountWorkbenchHandlers(
           (() => void) | { catalog(proof: DEntryAccountPublication): void },
         bodySources?: DEntryAccountPublicationSource[],
       ) {
-        await publishAccount(
+        await publishAccountOutput(
           bodySources
             ? { ...proof, sources: [...proof.sources, ...bodySources] }
             : proof,
@@ -3091,92 +3091,6 @@ export function createDEntryAccountWorkbenchHandlers(
             }),
           ).catch(() => {});
       }
-      async function claimFrame(
-        delivery: AbortSignal,
-        claim: FrameClaim,
-        timing: ClaimTiming,
-        streamId?: string,
-      ) {
-        if (pendingClaims.size >= 32)
-          throw new FollowPublicationUnavailable('follow-claim-capacity');
-        const started = performance.now();
-        let offerSentAt: number | undefined;
-        let guestStartedAt: number | undefined;
-        const id = randomUUID();
-        const ready = new Promise<void>((resolve) => {
-          pendingClaims.set(id, resolve);
-        });
-        using budget = createLinkedAbortSignal([delivery], {
-          timeoutMs: accountPublicationClaimMaxMs,
-        });
-        const checking = budget.signal;
-        let issued = false;
-        try {
-          checking.throwIfAborted();
-          await waitForDEntryAccountRead(
-            Promise.all([
-              send(
-                JSON.stringify({
-                  type: 'follow-publication-offer',
-                  peer: publicationPeer,
-                  id,
-                  ...(streamId && { streamId }),
-                }),
-              ).then(() => {
-                offerSentAt = performance.now();
-                timing.offerSendMs = Math.round(offerSentAt - started);
-              }),
-              ready,
-            ]),
-            checking,
-          );
-          guestStartedAt = performance.now();
-          timing.webWaitMs = Math.round(guestStartedAt - started);
-          const held = await waitForDEntryAccountRead(
-            claim(checking),
-            checking,
-          );
-          checking.throwIfAborted();
-          if (held) {
-            timing.guestPreparationMs = held.observedMs;
-            timing.claimTransportMs = Math.max(
-              0,
-              Math.round(performance.now() - guestStartedAt) - held.observedMs,
-            );
-            issued = true;
-            return { id, ...held };
-          }
-        } catch (error) {
-          if (
-            checking.aborted &&
-            !delivery.aborted &&
-            error === checking.reason
-          )
-            throw new FollowPublicationUnavailable('follow-claim-timeout', {
-              ...(offerSentAt !== undefined && {
-                offerSendMs: Math.round(offerSentAt - started),
-              }),
-              webWaitMs: Math.round(
-                (guestStartedAt ?? performance.now()) - started,
-              ),
-              ...(guestStartedAt !== undefined && {
-                guestWaitMs: Math.round(performance.now() - guestStartedAt),
-              }),
-            });
-          const remote = remoteErrorOf(error);
-          if (
-            remote?.code === 'gateway/service-unavailable' &&
-            remote.message === 'follow-pin-expired'
-          )
-            throw new FollowPublicationUnavailable('follow-pin-expired');
-          throw error;
-        } finally {
-          if (guestStartedAt !== undefined)
-            timing.guestWaitMs = Math.round(performance.now() - guestStartedAt);
-          pendingClaims.delete(id);
-          if (!issued) releaseFrameClaim(id);
-        }
-      }
       async function publishFrame(
         frame: string | readonly string[] | FrameClaim,
         delivery: AbortSignal,
@@ -3213,6 +3127,94 @@ export function createDEntryAccountWorkbenchHandlers(
         const started = performance.now();
         const claimTiming: ClaimTiming = {};
         const timing: DEntryAccountPublicationTiming = {};
+        async function claimFrame(
+          delivery: AbortSignal,
+          claim: FrameClaim,
+          streamId?: string,
+        ) {
+          if (pendingClaims.size >= 32)
+            throw new FollowPublicationUnavailable('follow-claim-capacity');
+          const started = performance.now();
+          let offerSentAt: number | undefined;
+          let guestStartedAt: number | undefined;
+          const id = randomUUID();
+          const ready = new Promise<void>((resolve) => {
+            pendingClaims.set(id, resolve);
+          });
+          using budget = createLinkedAbortSignal([delivery], {
+            timeoutMs: accountPublicationClaimMaxMs,
+          });
+          const checking = budget.signal;
+          let issued = false;
+          try {
+            checking.throwIfAborted();
+            await waitForDEntryAccountRead(
+              Promise.all([
+                send(
+                  JSON.stringify({
+                    type: 'follow-publication-offer',
+                    peer: publicationPeer,
+                    id,
+                    ...(streamId && { streamId }),
+                  }),
+                ).then(() => {
+                  offerSentAt = performance.now();
+                  claimTiming.offerSendMs = Math.round(offerSentAt - started);
+                }),
+                ready,
+              ]),
+              checking,
+            );
+            guestStartedAt = performance.now();
+            claimTiming.webWaitMs = Math.round(guestStartedAt - started);
+            const held = await waitForDEntryAccountRead(
+              claim(checking),
+              checking,
+            );
+            checking.throwIfAborted();
+            if (held) {
+              claimTiming.guestPreparationMs = held.observedMs;
+              claimTiming.claimTransportMs = Math.max(
+                0,
+                Math.round(performance.now() - guestStartedAt) -
+                  held.observedMs,
+              );
+              issued = true;
+              return { id, ...held };
+            }
+          } catch (error) {
+            if (
+              checking.aborted &&
+              !delivery.aborted &&
+              error === checking.reason
+            )
+              throw new FollowPublicationUnavailable('follow-claim-timeout', {
+                ...(offerSentAt !== undefined && {
+                  offerSendMs: Math.round(offerSentAt - started),
+                }),
+                webWaitMs: Math.round(
+                  (guestStartedAt ?? performance.now()) - started,
+                ),
+                ...(guestStartedAt !== undefined && {
+                  guestWaitMs: Math.round(performance.now() - guestStartedAt),
+                }),
+              });
+            const remote = remoteErrorOf(error);
+            if (
+              remote?.code === 'gateway/service-unavailable' &&
+              remote.message === 'follow-pin-expired'
+            )
+              throw new FollowPublicationUnavailable('follow-pin-expired');
+            throw error;
+          } finally {
+            if (guestStartedAt !== undefined)
+              claimTiming.guestWaitMs = Math.round(
+                performance.now() - guestStartedAt,
+              );
+            pendingClaims.delete(id);
+            if (!issued) releaseFrameClaim(id);
+          }
+        }
         let pgStarted: number | undefined;
         let enqueueMs: number | undefined;
         let sendStarted: number | undefined;
@@ -3229,7 +3231,7 @@ export function createDEntryAccountWorkbenchHandlers(
           }).slice(0, -1);
           if (typeof frame === 'function') {
             stage = 'follow-claim';
-            pin = await claimFrame(delivery, frame, claimTiming, streamId);
+            pin = await claimFrame(delivery, frame, streamId);
             if (!pin) return;
           }
           stage = pin ? 'follow-publication' : 'publication';
@@ -3245,7 +3247,7 @@ export function createDEntryAccountWorkbenchHandlers(
           const payload = batchOutput
             ? { frames: output, ...(streamId && { streamId }) }
             : { frame: output };
-          const wrapped = envelope + ',' + JSON.stringify(payload).slice(1, -1);
+          const wrapped = envelope + ',' + JSON.stringify(payload).slice(1);
           const receipt =
             pin &&
             JSON.stringify({
@@ -3266,12 +3268,36 @@ export function createDEntryAccountWorkbenchHandlers(
               throw new FollowPublicationUnavailable('follow-pin-expired');
             // Web measures the original Guest hold from its own claim ACK.
             sendStarted = performance.now();
-            sent = send(wrapped + (receipt ? ',"pin":' + receipt : '') + '}');
+            if (receipt) {
+              sent = send(wrapped.slice(0, -1) + ',"pin":' + receipt + '}');
+            } else {
+              sent = send(wrapped);
+            }
             enqueueMs = performance.now() - sendStarted;
             void sent.catch(() => {});
           };
           const isolate =
             !options?.followTerminal && Boolean(streamId || options?.directory);
+          const publishAccount = (
+            publication: DEntryAccountPublication,
+            claimToken: string,
+            signal: AbortSignal,
+            write: () => void,
+            terminal?: true,
+          ) =>
+            publishDEntryAccountSocketOutput(
+              publishAccountOutput,
+              publication,
+              claimToken,
+              signal,
+              write,
+              terminal,
+              {
+                timing,
+                ...(pin && { pinned: true }),
+                ...(isolate && { isolate: true }),
+              },
+            );
           pgStarted = performance.now();
           if (pin) {
             const remaining = Math.floor(pin.deadline - performance.now());
@@ -3282,32 +3308,24 @@ export function createDEntryAccountWorkbenchHandlers(
             );
             const expiring = AbortSignal.timeout(remaining);
             const pinned = AbortSignal.any([delivery, expiring]);
-            await publishDEntryAccountSocketOutput(
-              publishAccount,
-              proof,
-              token,
-              pinned,
-              enqueue,
-              undefined,
-              { timing, pinned: true, ...(isolate && { isolate: true }) },
-            ).catch((error: unknown) => {
-              if (
-                sent === undefined &&
-                expiring.aborted &&
-                error === expiring.reason
-              )
-                throw expiry;
-              throw error;
-            });
+            await publishAccount(proof, token, pinned, enqueue).catch(
+              (error: unknown) => {
+                if (
+                  sent === undefined &&
+                  expiring.aborted &&
+                  error === expiring.reason
+                )
+                  throw expiry;
+                throw error;
+              },
+            );
           } else
-            await publishDEntryAccountSocketOutput(
-              publishAccount,
+            await publishAccount(
               proof,
               token,
               delivery,
               enqueue,
               options?.followTerminal ? true : undefined,
-              { timing, ...(isolate && { isolate: true }) },
             );
           await sent;
         } catch (cause) {

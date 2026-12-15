@@ -792,12 +792,12 @@ export function createProductionAccountCarrier(
 
     async function directory(
       context: RequestContext,
-      signal: AbortSignal,
+      caller: AbortSignal,
       nativeSessionIds?: readonly string[],
     ) {
-      return awaitAccountAuthorityRead(signal, (checking) =>
+      return awaitAccountAuthorityRead(caller, (signal) =>
         withDatabaseShortRead(
-          checking,
+          signal,
           async (tx, active) => {
             await native.assertCurrent(context, active, tx);
             const value = await readDEntryAccountDirectory(
@@ -3826,6 +3826,32 @@ export function createProductionAccountCarrier(
                     if (!browserCancel.signal.aborted) throw error;
                   });
                 };
+                const sendFailure = (error: unknown, reportLoss: boolean) => {
+                  const publicationLoss =
+                    error instanceof DEntryAccountPublicationUnavailable &&
+                    socket.finishFollow !== undefined &&
+                    !browserCancel.signal.aborted;
+                  if (!publicationLoss && !reportLoss) return;
+                  // The transient publication failure is unsent. The exact
+                  // account fence can deliver a source-free, scoped terminal.
+                  return send(
+                    {
+                      type: 'error',
+                      streamId,
+                      error: publicationLoss
+                        ? {
+                            code: 'gateway/unavailable',
+                            message: error.message,
+                            details: { stage: 'publication-read-unavailable' },
+                          }
+                        : pageRemoteFailure(error),
+                    },
+                    undefined,
+                    undefined,
+                    [],
+                    publicationLoss ? true : undefined,
+                  );
+                };
                 const joined = (async () => {
                   let { payload } = frame;
                   let teamThreadId: string | undefined;
@@ -5387,44 +5413,11 @@ export function createProductionAccountCarrier(
                 })()
                   .catch(async (error: unknown) => {
                     if (
-                      error instanceof DEntryAccountPublicationUnavailable &&
-                      socket.finishFollow &&
-                      !browserCancel.signal.aborted
-                    ) {
-                      // No data from the failed operation reached the mux.
-                      // Send a source-free terminal through the existing exact
-                      // account fence so only this projection is reopened.
-                      await send(
-                        {
-                          type: 'error',
-                          streamId,
-                          error: {
-                            code: 'gateway/unavailable',
-                            message: error.message,
-                            details: { stage: 'publication-read-unavailable' },
-                          },
-                        },
-                        undefined,
-                        undefined,
-                        [],
-                        true,
-                      );
-                      return;
-                    }
-                    if (
                       !child.aborted ||
                       (record.reportLoss && !signal.aborted)
                     )
-                      await send(
-                        {
-                          type: 'error',
-                          streamId,
-                          error: pageRemoteFailure(error),
-                        },
-                        undefined,
-                        undefined,
-                        [],
-                      );
+                      await sendFailure(error, true);
+                    else await sendFailure(error, false);
                   })
                   .finally(async () => {
                     record.inputReady?.reject(
