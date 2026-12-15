@@ -179,6 +179,7 @@ import {
   vi,
 } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
+import * as modelSelection from '../../../../packages/database/src/d-entry-account-model-selection.ts';
 import * as buildIdentity from '../../../../packages/database/src/service-build-identity.ts';
 import { insertEmployeeMemoryPair } from '../../../../packages/database/src/workspace/employee-memory-mutation.ts';
 import {
@@ -10259,6 +10260,114 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       return selected.withSkillDelivery;
     };
     const firstOptOut = await prepareDelivery();
+
+    const noWrite = vi.fn(async () => {});
+    const loginDeadline = modelSelection.readDEntryLoginDispatchDeadline;
+    const clock = vi.spyOn(performance, 'now');
+    const loginProof = vi
+      .spyOn(modelSelection, 'readDEntryLoginDispatchDeadline')
+      .mockImplementationOnce(async (tx, context) => {
+        const deadline = await loginDeadline(tx, context);
+        clock.mockReturnValue(performance.now() + 5_001);
+        return deadline;
+      });
+    try {
+      await expect(firstOptOut(signal, noWrite)).rejects.toMatchObject({
+        name: 'TimeoutError',
+        message: 'Account authority read deadline',
+      });
+      expect(loginProof).toHaveBeenCalledOnce();
+      expect(noWrite).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+      loginProof.mockRestore();
+    }
+
+    const occupiedPool = database.createDedicatedDatabase(db, {
+      max: 1,
+      lockTimeoutMs: 500,
+      statementTimeoutMs: 1500,
+    });
+    const occupied = deferred();
+    const freeCheckout = deferred();
+    const holding = occupiedPool.begin(async (tx) => {
+      await tx`select 1`;
+      occupied.resolve();
+      await freeCheckout.promise;
+    });
+    const receiptHeld = deferred();
+    const releaseReceipt = deferred();
+    const begin = db.begin.bind(db);
+    const delayedCommit = vi.spyOn(db, 'begin').mockImplementationOnce((async (
+      run: (tx: TransactionSql) => Promise<unknown>,
+    ) => {
+      const result = await begin(run);
+      receiptHeld.resolve();
+      await releaseReceipt.promise;
+      return result;
+    }) as typeof db.begin);
+    const sendOnce = vi.fn(async (active: AbortSignal) => {
+      active.throwIfAborted();
+    });
+    let receiptSettled = false;
+    const delivery = firstOptOut(signal, sendOnce).finally(() => {
+      receiptSettled = true;
+    });
+    void delivery.catch(() => {});
+    try {
+      await Promise.race([receiptHeld.promise, delivery]);
+      await Promise.race([occupied.promise, holding]);
+      const statements: string[] = [];
+      occupiedPool.options.debug = (_id, statement) =>
+        statements.push(statement);
+      vi.mocked(database.getDatabase).mockReturnValueOnce(occupiedPool);
+      await expect(firstOptOut(signal, noWrite)).rejects.toMatchObject({
+        name: 'TimeoutError',
+        message: 'Account authority read deadline',
+      });
+      expect(noWrite).not.toHaveBeenCalled();
+      expect(receiptSettled).toBe(false);
+      expect(sendOnce).toHaveBeenCalledOnce();
+      expect(sendOnce.mock.calls[0]![0].aborted).toBe(false);
+      freeCheckout.resolve();
+      await holding;
+      await occupiedPool`select 2`;
+      expect(statements.some((sql) => sql.includes('rollback'))).toBe(true);
+      expect(
+        statements.some((sql) => sql.includes('transaction_timeout')),
+      ).toBe(false);
+      releaseReceipt.resolve();
+      await expect(delivery).resolves.toBeUndefined();
+      expect(sendOnce).toHaveBeenCalledOnce();
+    } finally {
+      delayedCommit.mockRestore();
+      releaseReceipt.resolve();
+      freeCheckout.resolve();
+      await Promise.allSettled([holding, delivery]);
+      await occupiedPool.end({ timeout: 0 });
+    }
+
+    const lostReceipt = Object.assign(
+      Error('Fixture lost the COMMIT receipt'),
+      {
+        code: 'CONNECTION_CLOSED',
+      },
+    );
+    const missingCommit = vi.spyOn(db, 'begin').mockImplementationOnce((async (
+      run: (tx: TransactionSql) => Promise<unknown>,
+    ): Promise<unknown> => {
+      await begin(run);
+      throw lostReceipt;
+    }) as typeof db.begin);
+    sendOnce.mockClear();
+    try {
+      await expect(firstOptOut(signal, sendOnce)).rejects.toBe(lostReceipt);
+      expect(sendOnce).toHaveBeenCalledOnce();
+      expect(sendOnce.mock.calls[0]![0].reason).toBe(lostReceipt);
+    } finally {
+      missingCommit.mockRestore();
+    }
+
     const responseText = '0123456789abcdef'.repeat(65);
     const upstream = createServer((req, reply) => {
       req.resume();
@@ -10484,7 +10593,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       code: 'authorization_denied',
     });
     expect(writeTeamFrame).toHaveBeenCalledOnce();
-  });
+  }, 30_000);
 
   it(
     'executes native recurring reminders with managed capabilities and writes BrandMedia topics for the same employee',

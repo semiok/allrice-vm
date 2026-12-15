@@ -78,7 +78,7 @@ export function accountAuthorityTemporarilyUnavailable(error: unknown) {
 
 export function awaitAccountAuthorityRead<T>(
   signal: AbortSignal,
-  read: (active: AbortSignal) => Promise<T>,
+  read: (active: AbortSignal, remainingMs: () => number) => Promise<T>,
   retry = accountAuthorityTemporarilyUnavailable,
 ) {
   return withConnectionReadRetryBudget(async (spend) => {
@@ -94,16 +94,18 @@ export function awaitAccountAuthorityRead<T>(
     let waiting = lifetime.signal;
     let budget: ModelDispatchRetryBudget | undefined;
     let retryLifetime: LinkedAbortSignal | undefined;
-    const assertCurrent = () => {
+    const remainingMs = () => {
       waiting.throwIfAborted();
-      if (performance.now() >= deadline) throw expired;
       budget?.assertCurrent();
+      const ms = Math.ceil(deadline - performance.now());
+      if (ms <= 0) throw expired;
+      return ms;
     };
     try {
       for (;;) {
-        assertCurrent();
+        remainingMs();
         try {
-          const result = await read(waiting);
+          const result = await read(waiting, remainingMs);
           // The owner must check the budget before publishing. A commit
           // witness can settle later and still describes the original result.
           signal.throwIfAborted();
@@ -111,7 +113,7 @@ export function awaitAccountAuthorityRead<T>(
         } catch (error) {
           signal.throwIfAborted();
           if (!retry(error)) throw error;
-          assertCurrent();
+          remainingMs();
           if (isModelConnectionClosed(error) && !spend()) throw error;
           if (
             !budget &&
@@ -124,7 +126,7 @@ export function awaitAccountAuthorityRead<T>(
               budget.signal,
             ]);
             waiting = retryLifetime.signal;
-            assertCurrent();
+            remainingMs();
           }
           // These reads have no side effects. Recheck the exact grant after the
           // temporary deadline or physical lease, without forwarding any bytes.
@@ -151,14 +153,22 @@ export function awaitAccountVmShortRead<T>(
   read: (active: AbortSignal) => Promise<T>,
 ) {
   let retryAvailable = true;
-  return awaitAccountAuthorityRead(signal, read, (error) => {
-    if (
-      !retryAvailable ||
-      accountVmShortReadPoolBusy(error) ||
-      !authorityConnectionBusy(error)
-    )
-      return false;
-    retryAvailable = false;
-    return true;
-  });
+  return awaitAccountAuthorityRead(
+    signal,
+    async (active, remainingMs) => {
+      const result = await read(active);
+      remainingMs();
+      return result;
+    },
+    (error) => {
+      if (
+        !retryAvailable ||
+        accountVmShortReadPoolBusy(error) ||
+        !authorityConnectionBusy(error)
+      )
+        return false;
+      retryAvailable = false;
+      return true;
+    },
+  );
 }

@@ -336,6 +336,7 @@ export function createAccountHostReverseService(
         const readWithCurrentHost = async <T>(
           active: AbortSignal,
           read: (checking: AbortSignal) => Promise<T>,
+          pure?: true,
         ) => {
           using checkingLink = createLinkedAbortSignal([
             active,
@@ -352,7 +353,13 @@ export function createAccountHostReverseService(
           const authorize = () =>
             awaitAccountAuthorityRead(
               checking,
-              () => read(checking),
+              async (budgeted, remainingMs) => {
+                const result = await read(budgeted);
+                // A capability may publish inside read(). Its queued reply
+                // can settle after the deadline, like other publications.
+                if (pure) remainingMs();
+                return result;
+              },
               (error) =>
                 !accountVmShortReadPoolBusy(error) &&
                 accountAuthorityTemporarilyUnavailable(error),
@@ -374,13 +381,16 @@ export function createAccountHostReverseService(
               ? createLinkedAbortSignal([active, grantBudget.signal])
               : undefined;
             const reading = readingLink?.signal ?? active;
-            const proof = readWithCurrentHost(reading, (checking) =>
-              assertExact(entry, checking, true, job.jobId, {
-                shortRead: true,
-                ...(body.command === 'watch-tool-grants' && {
-                  toolLeaseId: body.args.id,
+            const proof = readWithCurrentHost(
+              reading,
+              (checking) =>
+                assertExact(entry, checking, true, job.jobId, {
+                  shortRead: true,
+                  ...(body.command === 'watch-tool-grants' && {
+                    toolLeaseId: body.args.id,
+                  }),
                 }),
-              }),
+              true,
             );
             return await (
               grantBudget ? waitForDEntryAccountRead(proof, reading) : proof
@@ -395,8 +405,8 @@ export function createAccountHostReverseService(
               entry.stop.signal,
             ]);
             const checking = checkingLink.signal;
-            return await awaitAccountVmShortRead(checking, () =>
-              assertExact(entry, checking, true, undefined, {
+            return await awaitAccountVmShortRead(checking, (budgeted) =>
+              assertExact(entry, budgeted, true, undefined, {
                 shortRead: true,
               }),
             );
@@ -433,7 +443,7 @@ export function createAccountHostReverseService(
         const lookup = async () => {
           if (waitsForReadAuthority) {
             const reading = grantBudget?.signal ?? signal;
-            const found = readWithCurrentHost(reading, async (checking) => {
+            const projectWithExactHost = async (checking: AbortSignal) => {
               if (turnRead) {
                 return probeAccountTurnBinding(
                   checking,
@@ -477,7 +487,12 @@ export function createAccountHostReverseService(
               return watchesToolGrants
                 ? readAccountToolLease(entry, id, checking, read)
                 : read();
-            });
+            };
+            const found = readWithCurrentHost(
+              reading,
+              projectWithExactHost,
+              true,
+            );
             return grantBudget
               ? waitForDEntryAccountRead(found, reading)
               : found;
@@ -488,8 +503,8 @@ export function createAccountHostReverseService(
               entry.stop.signal,
             ]);
             const checking = checkingLink.signal;
-            return await awaitAccountVmShortRead(checking, () =>
-              withDatabaseShortRead(checking, async (transaction, active) => {
+            return await awaitAccountVmShortRead(checking, (budgeted) =>
+              withDatabaseShortRead(budgeted, async (transaction, active) => {
                 await assertExact(entry, active, true, job.jobId, {
                   transaction,
                 });
