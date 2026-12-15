@@ -176,7 +176,7 @@ export function subscribeDEntryTaskWakeups(
  * This returns a selector and the original login ID. Startup reauthorizes
  * both under the same Person VM entry path as an authenticated page. */
 export function readDEntryBacklogWakeBatch(
-  afterPersonId: string | null,
+  after: { personId: string; position: string } | null,
   sql = getDatabase(),
 ) {
   return sql<
@@ -185,6 +185,7 @@ export function readDEntryBacklogWakeBatch(
       organizationId: string;
       vmId: string;
       leaseEpoch: number;
+      position: string;
       workspaceId: string;
       employeeInstanceId: string;
       threadId: string;
@@ -196,7 +197,7 @@ export function readDEntryBacklogWakeBatch(
     from person_virtual_machines vm
     join allrice_d_entry_account_hosts host using (person_id, organization_id, vm_id)
     cross join lateral (
-      select q.workspace_id as "workspaceId", q.employee_instance_id as "employeeInstanceId",
+      select q.position, q.workspace_id as "workspaceId", q.employee_instance_id as "employeeInstanceId",
         q.thread_id as "threadId", q.login_session_id as "loginSessionId"
       from allrice_d_entry_task_queue q
       join allrice_sessions login on login.id=q.login_session_id and login.user_id=q.person_id
@@ -209,12 +210,18 @@ export function readDEntryBacklogWakeBatch(
         and employee.owner_id=q.person_id and employee.organization_id=q.organization_id
         and employee.workspace_id=q.workspace_id and employee.archived_at is null
       join allrice_employee_assignments assignment on assignment.id=employee.assignment_id and assignment.active
-      join allrice_workspaces workspace on workspace.id=q.workspace_id and workspace.archived_at is null
+      join allrice_users owner on owner.id=q.person_id and owner.status='active'
+      join allrice_organizations org on org.id=q.organization_id and org.archived_at is null
+      join allrice_workspaces workspace on workspace.id=q.workspace_id
+        and workspace.organization_id=q.organization_id and workspace.archived_at is null
       where q.person_id=vm.person_id and q.organization_id=vm.organization_id and q.vm_id=vm.vm_id
         and q.source in ('prompt','delegation')
+        and (${after?.personId ?? null}::uuid is null or
+          (q.person_id,q.position)>(${after?.personId ?? null}::uuid,${after?.position ?? null}::bigint))
         and exists (select 1 from allrice_memberships membership
           where membership.user_id=q.person_id and membership.organization_id=q.organization_id
-            and membership.active and (membership.workspace_id is null or membership.workspace_id=q.workspace_id))
+            and membership.active and membership.role in ('admin','member')
+            and (membership.workspace_id is null or membership.workspace_id=q.workspace_id))
         and ((q.state='queued' and q.eligible_at<=statement_timestamp())
           or q.state in ('reserved','dispatching','running','recovering','uncertain')
           or (q.source='prompt' and q.state in ('succeeded','failed')
@@ -239,10 +246,10 @@ export function readDEntryBacklogWakeBatch(
                 and delivered.vm_id=q.vm_id and delivered.source='delegation'
                 and delivered.input->'delegation'->>'runId'=q.id::text
                 and delivered.input->>'teamReturnToLead'='true')))
-      order by q.position limit 1
+      order by q.position limit 16
     ) demand
-    where (${afterPersonId}::uuid is null or vm.person_id>${afterPersonId}::uuid)
+    where (${after?.personId ?? null}::uuid is null or vm.person_id>=${after?.personId ?? null}::uuid)
       and vm.phase in ('stopped','cold') and vm.lease_owner is null and vm.disk_retained
       and vm.egress_receipt is null and host.phase='stopped' and host.stop_receipt is not null
-    order by vm.person_id limit 16`;
+    order by vm.person_id, demand.position limit 16`;
 }

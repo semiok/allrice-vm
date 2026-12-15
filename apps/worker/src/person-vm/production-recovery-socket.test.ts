@@ -510,10 +510,16 @@ it('binds upgrade maintenance to the authenticated operator, Worker boot and exa
     vmId: randomUUID(),
     generation: randomUUID(),
   };
-  const maintain = vi.fn(async () => ({
-    before: 'uncertain',
-    after: 'uncertain',
-  }));
+  const maintain = vi.fn(
+    async (
+      _context: unknown,
+      _target: unknown,
+      _signal: AbortSignal,
+      publish: (result: object) => void,
+    ) => {
+      publish({ before: 'uncertain', after: 'uncertain' });
+    },
+  );
   const socket = await openProductionRecoverySocket({
     authenticate: async (token) => (token === 'operator' ? context : null),
     recover: async () => 0,
@@ -597,6 +603,7 @@ it('binds upgrade maintenance to the authenticated operator, Worker boot and exa
         context,
         { ...target, bootId, operation },
         expect.any(AbortSignal),
+        expect.any(Function),
       );
     }
   } finally {

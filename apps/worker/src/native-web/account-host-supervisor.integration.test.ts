@@ -626,6 +626,7 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
     const queued = randomUUID(),
       uncertain = randomUUID(),
       attempt = randomUUID();
+    const delegationRequest = uncertain.replaceAll('-', '').repeat(2);
     const read = (host = first, joinedHost = false) =>
       db.begin('read only', (tx) =>
         readDEntryUpgradeQueue(tx, host, joinedHost),
@@ -642,8 +643,8 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
         values (${queued},1,1,${vm.personId},${vm.organizationId},${workspaceId},${employeeInstanceId},${threadId},
           ${vm.vmId},${nativeSessionId},'prompt',${queued},${login.id},'{}','queued'),
         (${uncertain},2,2,${vm.personId},${vm.organizationId},${workspaceId},${employeeInstanceId},${threadId},
-          ${vm.vmId},${nativeSessionId},'delegation',${uncertain},${login.id},
-          ${db.json({ delegation: { runId: randomUUID(), nativeSessionId } })},'queued')`;
+          ${vm.vmId},${nativeSessionId},'delegation',${delegationRequest},${login.id},
+          ${db.json({ delegation: { runId: randomUUID(), nativeSessionId, callId: 'original-delegation-call' } })},'queued')`;
       expect(find(await read(), queued)).toMatchObject({
         disposition: 'retained',
       });
@@ -671,6 +672,21 @@ suite('MET-299 A3 account Host supervisor on real PostgreSQL', () => {
       await db`update allrice_d_entry_account_execution_fences set organization_id=${vm.organizationId} where execution_id=${uncertain}`;
       expect(await store.confirmStopped(joined)).toBe(true);
       await db`update person_virtual_machines set phase='stopped',egress_receipt=null,stopped_at=clock_timestamp() where person_id=${vm.personId}`;
+      await db`update allrice_d_entry_task_queue set input=input || jsonb_build_object('nativeDispatchScopeId',${randomUUID()}::text)
+        where id=${uncertain}`;
+      expect(find(await read(first, true), uncertain)).toMatchObject({
+        disposition: 'unconfirmed',
+      });
+      await db`update allrice_d_entry_task_queue set native_operation='resume' where id=${uncertain}`;
+      expect(find(await read(first, true), uncertain)).toMatchObject({
+        disposition: 'unconfirmed',
+      });
+      await db`update allrice_d_entry_task_queue set input=input-'nativeDispatchScopeId',native_operation='dispatch' where id=${uncertain}`;
+      await db`update allrice_d_entry_task_queue set native_generation=${randomUUID()} where id=${uncertain}`;
+      expect(find(await read(first, true), uncertain)).toMatchObject({
+        disposition: 'unconfirmed',
+      });
+      await db`update allrice_d_entry_task_queue set native_generation=${first.generation} where id=${uncertain}`;
       expect(find(await read(first, true), uncertain)).toMatchObject({
         disposition: 'confirmed-inactive',
         state: 'uncertain',

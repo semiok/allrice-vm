@@ -5,6 +5,7 @@ import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { addAbortListener, EventEmitter, on, once } from 'node:events';
 import { URL, URLSearchParams } from 'node:url';
 import process from 'node:process';
+import { clearTimeout, setTimeout } from 'node:timers';
 import { WebSocket, WebSocketServer } from 'ws';
 import { parseRemoteStreamServerMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import {

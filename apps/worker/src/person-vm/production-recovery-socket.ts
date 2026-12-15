@@ -26,7 +26,14 @@ export type ProductionShutdownStatus = Readonly<{
         pendingStages?: readonly string[];
         sockets?: number;
       }>
-    | Readonly<{ state: 'deferred' | 'drain-failed'; reason: string }>
+    | Readonly<{ state: 'deferred'; reason: string }>
+    | Readonly<{
+        state: 'drain-failed';
+        reason: string;
+        stage?: string;
+        pendingStages?: readonly string[];
+        sockets?: number;
+      }>
   );
 
 export function productionMaintenanceFailureCode(
@@ -53,7 +60,8 @@ export async function openProductionRecoverySocket(input: {
       context: RequestContext,
       target: UpgradeMaintenanceRequest,
       signal: AbortSignal,
-    ): Promise<object>;
+      publish: (result: object) => void,
+    ): Promise<void>;
     drain(
       context: RequestContext,
       signal: AbortSignal,
@@ -168,7 +176,7 @@ export async function openProductionRecoverySocket(input: {
               writeStatus(400);
               return;
             }
-            const result = await upgrade.maintain(
+            await upgrade.maintain(
               context,
               {
                 operation: maintenance,
@@ -178,13 +186,15 @@ export async function openProductionRecoverySocket(input: {
                 generation: generation.data,
               },
               active,
+              (result) => {
+                onAuthorized();
+                writeStatus(200, {
+                  ...result,
+                  requestId: context.requestId,
+                  bootId: upgrade.bootId,
+                });
+              },
             );
-            onAuthorized();
-            writeStatus(200, {
-              ...result,
-              requestId: context.requestId,
-              bootId: upgrade.bootId,
-            });
             return;
           }
           if (claim) {

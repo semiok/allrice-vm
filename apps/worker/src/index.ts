@@ -1,6 +1,7 @@
 import { createProductionNativeModelExecution } from './person-vm/production-native-model-execution.js';
 import { createProductionPersonVmSources } from './person-vm/production-sources.js';
 import { createProductionPersonVmDeleteHttp } from './person-vm/production-delete-http.js';
+import { accountUpgradeAdmission } from './person-vm/host-lifecycle/account-upgrade-drain.js';
 import {
   openProductionRecoverySocket,
   productionMaintenanceFailureCode,
@@ -476,6 +477,7 @@ const personVmHost = startCurrentDEntryPersonVmHost(
     return createProductionPersonVmHost({
       lifetime: httpAborter.signal,
       sources: createProductionPersonVmSources(execution),
+      workerUpgradeActive: () => activeExecutions.size > 0,
       ...(lane === 'account' && {
         account: {
           prepareGuestModelAdapter: execution.prepareGuestModelAdapter,
@@ -521,6 +523,7 @@ export async function recoverProductionPersonVmModelOwner(
   if (
     stopping &&
     receipt?.state === 'drain-failed' &&
+    receipt.reason !== 'WORKER_SHUTDOWN_TIMEOUT' &&
     !result.host.modelOwnerMaintenancePending() &&
     canFinishWorkerAfterModelRecovery(
       await shutdownTask?.catch((error: unknown) => error),
@@ -689,7 +692,11 @@ const server = createServer(async (request, response) => {
             ...(['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(
               request.socket.remoteAddress ?? '',
             ) && {
-              personVmRecovery: { pid: process.pid, state: personVmRecovery() },
+              personVmRecovery: {
+                pid: process.pid,
+                state: personVmRecovery(),
+                upgradeQuiescing: upgradeQuiescing(),
+              },
             }),
             nativeCloseIdentity,
             nativeArtifact,
@@ -741,8 +748,10 @@ async function runClaimed(jobId: string, leaseToken: string) {
 }
 
 const queueTicks = createCoalescedTick(
-  runQueueTick,
-  () => !stopping && readiness.ready,
+  async () => {
+    await accountUpgradeAdmission.run(runQueueTick);
+  },
+  () => !stopping && !accountUpgradeAdmission.frozen && readiness.ready,
 );
 function tick() {
   return queueTicks.tick();
@@ -758,7 +767,7 @@ async function runQueueTick() {
           gate: memoryGate,
           concurrency,
           active: () => activeExecutions.size,
-          stopping: () => stopping,
+          stopping: () => stopping || accountUpgradeAdmission.frozen,
           claim: () => claimNextJob(workerId, leaseMs),
           start(job, leaseToken) {
             const execution = scope
@@ -786,8 +795,10 @@ async function runQueueTick() {
 }
 
 const automationTicks = createCoalescedTick(
-  runAutomationTick,
-  () => !stopping && readiness.ready,
+  async () => {
+    await accountUpgradeAdmission.run(runAutomationTick);
+  },
+  () => !stopping && !accountUpgradeAdmission.frozen && readiness.ready,
 );
 function automationTick() {
   return automationTicks.tick();
@@ -883,11 +894,18 @@ function maintenanceReportingTick() {
 }
 
 function platformEmployeeTestTick() {
-  if (platformEmployeeTestTask || stopping || !readiness.ready)
+  if (
+    platformEmployeeTestTask ||
+    stopping ||
+    accountUpgradeAdmission.frozen ||
+    !readiness.ready
+  )
     return platformEmployeeTestTask;
-  platformEmployeeTestTask = runPlatformEmployeeTestTick().finally(() => {
-    platformEmployeeTestTask = null;
-  });
+  platformEmployeeTestTask = accountUpgradeAdmission
+    .run(runPlatformEmployeeTestTick)
+    .finally(() => {
+      platformEmployeeTestTask = null;
+    });
   return platformEmployeeTestTask;
 }
 async function runPlatformEmployeeTestTick() {
@@ -1091,17 +1109,37 @@ function shutdown(signal: string) {
     clearInterval(platformEmployeeTestTimer);
     clearInterval(codexAuthorizationTimer);
     const pendingStages = new Set<string>();
+    let overdueShutdown = false;
     await closeWorkerResources({
       observe(event) {
+        if (event.phase === 'timeout') {
+          overdueShutdown = true;
+          process.exitCode = 1;
+        }
         if (event.phase === 'started') pendingStages.add(event.stage);
-        else pendingStages.delete(event.stage);
-        if (shutdownStatus?.state === 'draining')
+        if (event.phase === 'finished' || event.phase === 'failed')
+          pendingStages.delete(event.stage);
+        if (
+          shutdownStatus?.state === 'draining' ||
+          (shutdownStatus?.state === 'drain-failed' &&
+            shutdownStatus.reason === 'WORKER_SHUTDOWN_TIMEOUT')
+        ) {
+          const overdue =
+            event.phase === 'timeout' ||
+            shutdownStatus.state === 'drain-failed';
           shutdownStatus = {
             ...shutdownStatus,
+            ...(overdue
+              ? {
+                  state: 'drain-failed' as const,
+                  reason: 'WORKER_SHUTDOWN_TIMEOUT',
+                }
+              : { state: 'draining' as const }),
             stage: event.stage,
             pendingStages: [...pendingStages],
             sockets: httpSockets.remaining,
           };
+        }
         console.info('[MET-273] worker shutdown stage', {
           ...event,
           sockets: httpSockets.remaining,
@@ -1205,6 +1243,7 @@ function shutdown(signal: string) {
         await closeDatabase();
       },
     });
+    if (overdueShutdown) process.exitCode = 0;
   })();
   return shutdownTask;
 }

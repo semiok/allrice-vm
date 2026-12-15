@@ -2,11 +2,13 @@ import { randomUUID } from 'node:crypto';
 import {
   sameDEntryAccountVm,
   type DEntryAccountHostKey,
+  type DEntryAccountVm,
   type RequestContext,
 } from '@allrice/contracts';
 import {
   assertDEntryCutoverAdmission,
   readDEntryUpgradeQueue,
+  readDEntryUpgradeBatch,
   getDatabase,
   hasUnfinishedDEntryA2Writes,
   hasUnfinishedDEntryHostToolOperations,
@@ -100,28 +102,40 @@ function assertQueueCanDrain(
   if (activity.tasks.some(({ disposition }) => disposition === 'active'))
     throw new PersonVmUpgradeBlocked('VM_ACTIVE', phase);
   if (activity.writes || activity.tools)
-    throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'PENDING_DELIVERY');
+    throw new PersonVmUpgradeBlocked('VM_ACTIVE', phase);
 }
 
-/** Probe a locally owned running Host before claiming a physical stop lease.
- * The final stop repeats all of these checks under its existing VM fence. */
-export async function sampleActiveAccountUpgrade(input: {
-  accountStore: Pick<DEntryAccountHostStore, 'read'>;
-  native: Pick<StageAAccountControlPort, 'readIdleSample'>;
-  binding: PersonVmBinding;
-  signal: AbortSignal;
-}) {
-  const { binding, signal } = input;
-  const record = await input.accountStore.read(binding.personId);
-  if (record?.phase !== 'running' || !sameDEntryAccountVm(binding, record.key))
-    throw unknown();
-  assertQueueCanDrain(
-    await readAccountUpgradeBlockers(getDatabase(), record.key, signal),
+/** Sample the whole durable roster before asking each exact Guest to prove
+ * physical quiet. Neither this scan nor the wait owns a physical stop lease. */
+export async function readAccountUpgradeBatch(
+  database: ReturnType<typeof getDatabase>,
+  signal: AbortSignal,
+  running: readonly DEntryAccountVm[] | null,
+) {
+  const { blocker, hosts } = await withAccountUpgradeDatabase(
+    database,
+    signal,
+    (sql) =>
+      sql.begin('read only', async (tx) => readDEntryUpgradeBatch(tx, running)),
   );
-  const sample = await input.native.readIdleSample?.(record.key, signal);
-  if (sample?.busy)
+  if (blocker === 'unconfirmed')
+    throw new PersonVmUpgradeBlocked('ACTIVITY_UNKNOWN', 'PENDING_DELIVERY');
+  if (blocker === 'active')
     throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE');
-  if (!sample?.quiet) throw unknown();
+  return hosts;
+}
+
+export function sampleActiveAccountUpgrade(
+  native: Pick<StageAAccountControlPort, 'readIdleSample'>,
+  host: DEntryAccountHostKey,
+  signal: AbortSignal,
+) {
+  return sampleAccountUpgrade(signal, async () => {
+    const sample = await native.readIdleSample?.(host, signal);
+    if (sample?.busy)
+      throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE');
+    if (!sample?.quiet) throw unknown();
+  });
 }
 
 /** Adapt the exact Account Host observation to the existing physical upgrade

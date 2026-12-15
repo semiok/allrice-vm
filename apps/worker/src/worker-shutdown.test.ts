@@ -1,4 +1,5 @@
 import { once } from 'node:events';
+import type { AddressInfo } from 'node:net';
 import { describe, expect, it, vi } from 'vitest';
 import {
   canFinishWorkerAfterModelRecovery,
@@ -186,31 +187,33 @@ describe('Worker shutdown ownership and dependency drain', () => {
   });
 });
 
-it('reports an unjoined owner and keeps dependent resources open at the shutdown deadline', async () => {
+it('reports a delayed owner and finishes the same shutdown after that owner joins', async () => {
   const p = plan();
   const owner = deferred();
-  const observe = vi.fn();
-  await expect(
-    closeWorkerResources({
-      ...p.input,
-      drainTasks: [{ name: 'account-mux', run: () => owner.promise }],
-      timeoutMs: 25,
-      observe,
-    }),
-  ).rejects.toMatchObject({
-    code: 'WORKER_SHUTDOWN_UNCONFIRMED',
-    failures: [
-      { name: 'account-mux', error: new Error('WORKER_SHUTDOWN_TIMEOUT') },
-    ],
+  const timeout = deferred();
+  const observe = vi.fn(({ phase }) => {
+    if (phase === 'timeout') timeout.resolve();
   });
+  const run = vi.fn(() => owner.promise);
+  const closing = closeWorkerResources({
+    ...p.input,
+    drainTasks: [{ name: 'account-mux', run }],
+    timeoutMs: 25,
+    observe,
+  });
+  await timeout.promise;
   expect(observe).toHaveBeenCalledWith({
     stage: 'account-mux',
     phase: 'timeout',
-    remaining: 0,
+    remaining: 1,
   });
   expect(p.input.closeDatabase).not.toHaveBeenCalled();
   expect(p.input.closeHarness).not.toHaveBeenCalled();
   owner.resolve();
+  await closing;
+  expect(run).toHaveBeenCalledOnce();
+  expect(p.input.closeHarness).toHaveBeenCalledOnce();
+  expect(p.input.closeDatabase).toHaveBeenCalledOnce();
 });
 
 it('joins idle keep-alive and an orphan upgrade socket before releasing the listen port', async () => {
@@ -223,7 +226,7 @@ it('joins idle keep-alive and an orphan upgrade socket before releasing the list
   server.on('upgrade', () => {}); // Simulate an authentication/upgrade handler that never replies.
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  const { port } = server.address() as import('node:net').AddressInfo;
+  const { port } = server.address() as AddressInfo;
   await fetch(`http://127.0.0.1:${port}`).then((reply) => reply.text());
   const orphan = connect(port, '127.0.0.1');
   const closed = once(orphan, 'close');

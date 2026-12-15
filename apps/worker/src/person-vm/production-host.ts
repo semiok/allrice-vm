@@ -2,7 +2,10 @@ import {
   createAccountUpgradeMaintenance,
   type UpgradeMaintenanceRequest,
 } from './host-lifecycle/account-upgrade-maintenance.js';
-import { accountUpgradeAdmission } from './host-lifecycle/account-upgrade-drain.js';
+import {
+  accountUpgradeAdmission,
+  readAccountUpgradeBatch,
+} from './host-lifecycle/account-upgrade-drain.js';
 import { waitForPromptFact } from '../native-web/prompt-observation.js';
 import { randomUUID } from 'node:crypto';
 import type { IncomingHttpHeaders } from 'node:http';
@@ -319,6 +322,7 @@ export function createProductionPersonVmHost(input: {
   lifetime: AbortSignal;
   sources?: ProductionPersonVmHostSources;
   nativeMemory?: ProductionNativeMemorySource;
+  workerUpgradeActive?(): boolean;
   account?: {
     accountWebSearchEnabled?(): boolean;
     waitForStartupMemory?: VmStartupMemoryWait;
@@ -1632,7 +1636,7 @@ export function createProductionPersonVmHost(input: {
         accountWorkbench.publish();
         const workbench = accountWorkbench;
         void own(async () => {
-          let cursor: string | null = null;
+          let cursor: Parameters<typeof readDEntryBacklogWakeBatch>[0] = null;
           while (!lifetime.aborted) {
             try {
               if (!pauseIdle && !gracefulStop) {
@@ -1641,10 +1645,13 @@ export function createProductionPersonVmHost(input: {
                   lifetime,
                   (sql) => readDEntryBacklogWakeBatch(cursor, sql),
                 );
+                const started = new Set<string>();
                 for (const wake of demand) {
                   if (lifetime.aborted || pauseIdle || gracefulStop) break;
+                  if (started.has(wake.personId)) continue;
                   try {
                     await workbench.resumeBacklog(wake, lifetime);
+                    started.add(wake.personId);
                   } catch (error) {
                     if (!lifetime.aborted)
                       console.warn(
@@ -1659,7 +1666,7 @@ export function createProductionPersonVmHost(input: {
                       );
                   }
                 }
-                cursor = demand.at(-1)?.personId ?? null;
+                cursor = demand.at(-1) ?? null;
               }
             } catch {
               if (!lifetime.aborted)
@@ -2094,6 +2101,7 @@ export function createProductionPersonVmHost(input: {
             context: RequestContext,
             request: UpgradeMaintenanceRequest,
             signal: AbortSignal,
+            publish: (result: object) => void,
           ) {
             if (
               upgradeDraining ||
@@ -2109,6 +2117,7 @@ export function createProductionPersonVmHost(input: {
                 context,
                 request,
                 AbortSignal.any([signal, lifetime]),
+                publish,
               ),
             ).finally(() => {
               upgradeMaintenancePending = false;
@@ -2185,8 +2194,13 @@ export function createProductionPersonVmHost(input: {
             if (accountWorkbench)
               await withLinkedAbortSignal(
                 [active],
-                (current) =>
-                  reconcileAccountUpgradeReceipts(trustedDatabase, current),
+                async (current) => {
+                  await reconcileAccountUpgradeReceipts(
+                    trustedDatabase,
+                    current,
+                  );
+                  await readAccountUpgradeBatch(trustedDatabase, current, null);
+                },
                 {
                   timeoutMs: Math.max(
                     0,
@@ -2227,7 +2241,13 @@ export function createProductionPersonVmHost(input: {
             if (accountWorkbench && taskDeadline) {
               const gate = accountUpgradeAdmission.freeze();
               resumeAccountClaims = gate.resume;
-              await waitForPromptFact(gate.joined, taskDeadline);
+              try {
+                await waitForPromptFact(gate.joined, taskDeadline);
+              } catch (error) {
+                active.throwIfAborted();
+                if (!taskDeadline.aborted) throw error;
+                throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE');
+              }
             }
             async function waitForAccountActivity(error: unknown) {
               if (
@@ -2250,6 +2270,10 @@ export function createProductionPersonVmHost(input: {
                 throw error;
               }
             }
+            while (input.workerUpgradeActive?.())
+              await waitForAccountActivity(
+                new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE'),
+              );
             // An older idle inspection can still publish its wake after
             // dispatch. Let it finish with the scheduler running.
             if (inspectingIdle.size || accountWorkbench?.stoppingIdle())
@@ -2289,7 +2313,7 @@ export function createProductionPersonVmHost(input: {
               for (;;) {
                 try {
                   await assertNoCommittedWake(taskDeadline);
-                  for (const row of candidates) {
+                  const running = candidates.flatMap((row) => {
                     const owned = ownedVms.get(row.personId);
                     if (
                       !owned ||
@@ -2300,11 +2324,20 @@ export function createProductionPersonVmHost(input: {
                         instanceId: row.instanceId,
                       })
                     )
-                      continue;
-                    await accountWorkbench.sampleUpgradeActivity(
-                      owned.binding,
+                      return [];
+                    return [owned.binding];
+                  });
+                  if (running.length) {
+                    const hosts = await readAccountUpgradeBatch(
+                      trustedDatabase,
                       taskDeadline,
+                      running,
                     );
+                    for (const host of hosts)
+                      await accountWorkbench.sampleUpgradeActivity(
+                        host,
+                        taskDeadline,
+                      );
                   }
                   break;
                 } catch (error) {
@@ -2483,9 +2516,13 @@ export function createProductionPersonVmHost(input: {
               // A joined stop can publish a wake while it is recovered.
               await assertNoCommittedWake(deadline);
             }
+            if (input.workerUpgradeActive?.())
+              throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE');
             const verifying = accountWorkbench ? deadline : active;
-            if (accountWorkbench)
+            if (accountWorkbench) {
               await reconcileAccountUpgradeReceipts(trustedDatabase, verifying);
+              await readAccountUpgradeBatch(trustedDatabase, verifying, null);
+            }
             if ((await store.listUpgradeCandidates(verifying)).length)
               throw new PersonVmError('CLEANUP_INCOMPLETE');
             // Recovery of a joined stop can publish a previously invisible
@@ -2539,8 +2576,17 @@ export function createProductionPersonVmHost(input: {
               if (accountWorkbench)
                 await withLinkedAbortSignal(
                   [signal],
-                  (current) =>
-                    reconcileAccountUpgradeReceipts(trustedDatabase, current),
+                  async (current) => {
+                    await reconcileAccountUpgradeReceipts(
+                      trustedDatabase,
+                      current,
+                    );
+                    await readAccountUpgradeBatch(
+                      trustedDatabase,
+                      current,
+                      null,
+                    );
+                  },
                   {
                     timeoutMs: Math.max(
                       0,

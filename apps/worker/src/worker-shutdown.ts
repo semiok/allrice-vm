@@ -74,10 +74,7 @@ export function startWorkerShutdownTask(run: WorkerShutdownTask['run']) {
 
 export class WorkerShutdownError extends AggregateError {
   readonly code = 'WORKER_SHUTDOWN_UNCONFIRMED';
-  constructor(
-    readonly failures: readonly { name: string; error: unknown }[],
-    readonly unjoined = false,
-  ) {
+  constructor(readonly failures: readonly { name: string; error: unknown }[]) {
     super(
       failures.map(({ error }) => error),
       'Worker shutdown remains unconfirmed',
@@ -90,7 +87,6 @@ export class WorkerShutdownError extends AggregateError {
 export function canFinishWorkerAfterModelRecovery(error: unknown) {
   return (
     error instanceof WorkerShutdownError &&
-    !error.unjoined &&
     error.failures.some(({ name }) => name === 'person_vm_host') &&
     error.failures.every(
       ({ name }) => name === 'person_vm_host' || name === 'database',
@@ -117,75 +113,59 @@ export async function closeWorkerResources(input: {
   }): void;
 }) {
   const failures: { name: string; error: unknown }[] = [];
-  const deadline =
-    performance.now() + (input.timeoutMs ?? workerShutdownBudgetMs);
+  const outstanding = new Set<string>();
+  const report = (
+    stage: string,
+    phase: 'started' | 'finished' | 'failed' | 'timeout',
+  ) => input.observe?.({ stage, phase, remaining: outstanding.size });
   async function settle(tasks: readonly WorkerShutdownTask[]) {
-    const outstanding = new Set(tasks.map(({ name }) => name));
-    let alarm: ReturnType<typeof setTimeout> | undefined;
-    const report = (
-      stage: string,
-      phase: 'started' | 'finished' | 'failed' | 'timeout',
-    ) => input.observe?.({ stage, phase, remaining: outstanding.size });
-    const joined = Promise.all(
+    for (const { name } of tasks) outstanding.add(name);
+    await Promise.all(
       tasks.map(async ({ name, run }) => {
         report(name, 'started');
         try {
           await startWorkerShutdownTask(run);
-          if (outstanding.delete(name)) report(name, 'finished');
         } catch (error) {
-          if (outstanding.delete(name)) {
-            failures.push({ name, error });
-            report(name, 'failed');
-          }
+          outstanding.delete(name);
+          failures.push({ name, error });
+          report(name, 'failed');
+          return;
         }
+        outstanding.delete(name);
+        report(name, 'finished');
       }),
     );
-    try {
-      await Promise.race([
-        joined,
-        new Promise<void>((_, reject) => {
-          alarm = setTimeout(
-            () => {
-              for (const name of outstanding) {
-                outstanding.delete(name);
-                failures.push({
-                  name,
-                  error: Error('WORKER_SHUTDOWN_TIMEOUT'),
-                });
-                report(name, 'timeout');
-              }
-              // An unjoined owner can still use dependent resources.
-              reject(new WorkerShutdownError(failures, true));
-            },
-            Math.max(0, deadline - performance.now()),
-          );
-        }),
-      ]);
-    } finally {
-      clearTimeout(alarm);
-    }
   }
-  await settle([
-    ...input.drainTasks,
-    { name: 'd_entry_browser_workspaces', run: stopDEntryBrowserWorkspaces },
-  ]);
-  // In-flight claim/admission/retained children must settle before pool close.
-  await settle([{ name: 'producer_roots', run: input.waitForProducerRoots }]);
-  await settle([{ name: 'cloud_services', run: input.stopCloudProjects }]);
-  await settle([{ name: 'harness', run: input.closeHarness }]);
-  // A previously started heartbeat must not overwrite the final physical view.
-  await settle([{ name: 'inventory_drain', run: input.waitForInventory }]);
-  await settle([
-    { name: 'runtime_close_readback', run: input.verifyRuntimeClosure },
-  ]);
-  await settle([
-    { name: 'worker_capabilities', run: input.removeCapabilities },
-  ]);
-  await settle([
-    {
-      name: 'database',
-      run: () => input.closeDatabase(failures.map(({ name }) => name)),
-    },
-  ]);
-  if (failures.length) throw new WorkerShutdownError(failures);
+  // Keep the actual join after reporting a missed deadline. The original
+  // authorized shutdown can finish once the delayed owner settles.
+  const alarm = setTimeout(() => {
+    for (const name of outstanding) report(name, 'timeout');
+  }, input.timeoutMs ?? workerShutdownBudgetMs);
+  try {
+    await settle([
+      ...input.drainTasks,
+      { name: 'd_entry_browser_workspaces', run: stopDEntryBrowserWorkspaces },
+    ]);
+    // In-flight claim/admission/retained children must settle before pool close.
+    await settle([{ name: 'producer_roots', run: input.waitForProducerRoots }]);
+    await settle([{ name: 'cloud_services', run: input.stopCloudProjects }]);
+    await settle([{ name: 'harness', run: input.closeHarness }]);
+    // A previously started heartbeat must not overwrite the final physical view.
+    await settle([{ name: 'inventory_drain', run: input.waitForInventory }]);
+    await settle([
+      { name: 'runtime_close_readback', run: input.verifyRuntimeClosure },
+    ]);
+    await settle([
+      { name: 'worker_capabilities', run: input.removeCapabilities },
+    ]);
+    await settle([
+      {
+        name: 'database',
+        run: () => input.closeDatabase(failures.map(({ name }) => name)),
+      },
+    ]);
+    if (failures.length) throw new WorkerShutdownError(failures);
+  } finally {
+    clearTimeout(alarm);
+  }
 }

@@ -4704,6 +4704,25 @@ suite('short reads on real PostgreSQL', () => {
           code: 'ACCOUNT_PG_READER_PREDECESSOR_ACTIVE',
         });
         expect(await readFile(receiptPath, 'utf8')).toBe(original);
+        await old.end({ timeout: 1 });
+        await expect
+          .poll(
+            () => inspector`select 1 from pg_stat_activity where pid=${pid}
+            and extract(epoch from backend_start)::text=${started}`,
+          )
+          .toHaveLength(0);
+        const samePostmaster = JSON.stringify({
+          ...receipt,
+          opening: 1,
+          backends: [],
+          pendingBackends: [{ pid, started }],
+        });
+        await writeFile(receiptPath, samePostmaster);
+        await expect(check()).rejects.toMatchObject({
+          code: 'ACCOUNT_PG_READER_PREDECESSOR_UNCONFIRMED',
+        });
+        expect(await readFile(receiptPath, 'utf8')).toBe(samePostmaster);
+        await writeFile(receiptPath, original);
         stop();
         await expect(check()).rejects.toMatchObject({ code: 'ECONNREFUSED' });
         expect(await readFile(receiptPath, 'utf8')).toBe(original);

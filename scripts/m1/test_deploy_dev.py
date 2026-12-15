@@ -207,7 +207,7 @@ class DeployDevMigrations(unittest.TestCase):
         plist['KeepAlive'] = {'SuccessfulExit': False}
         with open(self.live_plist('worker'), 'wb') as f:
             plistlib.dump(plist, f)
-        for mode in ('missing', 'stale', 'expired', 'deferred', 'wake-before', 'wake-during', 'wake-after', 'success'):
+        for mode in ('missing', 'still-quiescing', 'stale', 'expired', 'deferred', 'wake-before', 'wake-during', 'wake-after', 'success'):
             with self.subTest(mode=mode):
                 p = self.run_dd(r"""
                   M1_LAUNCHCTL=test_launchctl
@@ -232,7 +232,7 @@ class DeployDevMigrations(unittest.TestCase):
                   DRAIN_SOCKET=/test/owner
                   DRAIN_TOKEN=fixture
                   read_drain_receipt() {
-                    [ "$MODE" != missing ] || return 1
+                    [[ "$MODE" != missing && "$MODE" != still-quiescing ]] || return 1
                     local valid='661e00de-c0fc-45e6-a1db-bfd158aedad8' year=2099
                     [ "$MODE" != stale ] || valid='144d2c90-65c5-44a7-b3e2-54589ab0eb79'
                     [ "$MODE" != expired ] || year=2020
@@ -247,6 +247,8 @@ class DeployDevMigrations(unittest.TestCase):
                   port_closed() { return 0; }
                   stop_job() { echo "stop-web"; }
                   resume_restored_web() { echo "restore-web"; }
+                  worker_admission_open() { [ "$MODE" != still-quiescing ]; }
+                  sleep() { :; }
                   mkdir -p "$STATE"
                   rm -f "$STATE/fixture-wake"
                   stop_both release
@@ -261,7 +263,9 @@ class DeployDevMigrations(unittest.TestCase):
                     self.assertNotEqual(p.returncode, 0)
                     self.assertEqual('bootout' in lines, mode == 'wake-after')
                     self.assertEqual('stop-web' in lines, mode != 'wake-before')
-                    self.assertEqual('restore-web' in lines, mode in ('missing', 'stale', 'expired', 'wake-during'))
+                    self.assertEqual('restore-web' in lines, mode in ('missing', 'still-quiescing', 'stale', 'expired', 'wake-during'))
+                    if mode == 'still-quiescing':
+                        self.assertNotIn('original Web and Worker are serving', p.stdout)
                     self.assertEqual('claim' in lines, mode in ('deferred', 'wake-after'))
                     if mode.startswith('wake-'):
                         self.assertIn('outstanding Person VM wake', p.stdout)

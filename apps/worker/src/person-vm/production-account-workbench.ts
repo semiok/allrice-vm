@@ -3,6 +3,7 @@ import type { BusinessTransaction } from './production-dentry-business.js';
 import {
   sameDEntryAccountVm,
   sameDEntryIdentity,
+  type DEntryAccountHostKey,
   type DEntryIdentity,
   type RequestContext,
 } from '@allrice/contracts';
@@ -642,13 +643,8 @@ export function createProductionAccountWorkbench(input: {
   return {
     runtime,
     stoppingIdle: idle.stopping,
-    sampleUpgradeActivity(binding: PersonVmBinding, signal: AbortSignal) {
-      return sampleActiveAccountUpgrade({
-        accountStore: input.store,
-        native: input.control,
-        binding,
-        signal,
-      });
+    sampleUpgradeActivity(host: DEntryAccountHostKey, signal: AbortSignal) {
+      return sampleActiveAccountUpgrade(input.control, host, signal);
     },
     withUpgradeBrowserFence: idle.withUpgradeBrowserFence,
     async resumeBacklog(

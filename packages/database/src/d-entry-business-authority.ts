@@ -339,7 +339,7 @@ export function unsettledDEntryModelAttempts(
 export function unsettledDEntryToolOperations(
   tx: ISql,
   scope: {
-    organizationId: string;
+    organizationId: string | Fragment;
     workspaceId: string | Fragment;
     runId: string | Fragment;
   },
@@ -372,21 +372,31 @@ export function unsettledDEntryToolOperations(
 
 /** A Host generation change does not settle an older physical operation
  * belonging to the same retained VM. */
-export async function hasUnfinishedDEntryHostToolOperations(
-  host: Pick<DEntryAccountHostKey, 'organizationId' | 'personId' | 'vmId'>,
-  sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+export function dEntryHostToolOperationOrigins(
+  sql: ISql,
+  host: {
+    organizationId: string | Fragment;
+    personId: string | Fragment;
+    vmId: string | Fragment;
+  },
 ) {
-  const [pending] = await sql`
-      select r.id from allrice_d_entry_business_run_origins o
+  return sql`from allrice_d_entry_business_run_origins o
       join allrice_runs r on r.id=o.run_id
       where r.organization_id=${host.organizationId} and r.owner_id=${host.personId}
-        and o.origin->'employee'->'session'->>'vmId'=${host.vmId}
+        and o.origin->'employee'->'session'->>'vmId'=${host.vmId}::text
         and ${unsettledDEntryToolOperations(sql, {
           organizationId: host.organizationId,
           workspaceId: sql`r.workspace_id`,
           runId: sql`r.id`,
-        })}
-      limit 1`;
+        })}`;
+}
+
+export async function hasUnfinishedDEntryHostToolOperations(
+  host: Pick<DEntryAccountHostKey, 'organizationId' | 'personId' | 'vmId'>,
+  sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+) {
+  const [pending] =
+    await sql`select 1 ${dEntryHostToolOperationOrigins(sql, host)} limit 1`;
   return Boolean(pending);
 }
 

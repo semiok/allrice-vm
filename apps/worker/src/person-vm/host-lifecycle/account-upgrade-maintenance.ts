@@ -34,6 +34,7 @@ export function createAccountUpgradeMaintenance(input: {
     context: RequestContext,
     target: UpgradeMaintenanceRequest,
     signal: AbortSignal,
+    publish: (result: object) => void,
   ) => {
     await withAccountUpgradeDatabase(database, signal, (sql) =>
       requireCurrentPlatformAdmin(context, sql, false),
@@ -88,37 +89,50 @@ export function createAccountUpgradeMaintenance(input: {
         blockers,
       };
     }
-    async function audit(
+    const audit = (
+      tx: BusinessTransaction,
       phase: string,
       data: Record<string, unknown>,
-      tx?: BusinessTransaction,
-    ) {
-      const write = (
-        sql: typeof database | BusinessTransaction,
-      ) => sql`insert into allrice_audit_events
-        (organization_id, actor_id, action, resource_type, resource_id, decision, reason, request_id, metadata)
-        values (${context.organizationId},${context.actor.id},${'person_vm.' + target.operation},
-          'person_vm',${target.vmId},'recorded',${phase},${context.requestId},
-          ${JSON.stringify({ target, ...data })}::jsonb)`;
-      if (tx) await write(tx);
-      else
-        await withAccountUpgradeDatabase(database, signal, async (sql) => {
-          await requireCurrentPlatformAdmin(context, sql, false);
-          await write(sql);
-        });
+    ) => tx`insert into allrice_audit_events
+      (organization_id, actor_id, action, resource_type, resource_id, decision, reason, request_id, metadata)
+      values (${context.organizationId},${context.actor.id},${'person_vm.' + target.operation},
+        'person_vm',${target.vmId},'recorded',${phase},${context.requestId},
+        ${tx.json({ target, ...data })})`;
+    function withTarget<T>(run: (tx: BusinessTransaction) => Promise<T>) {
+      return withAccountUpgradeDatabase(database, signal, (sql) =>
+        sql.begin(async (tx) => {
+          // Serialize publication with revocation and the exact VM/Host.
+          // The socket callback buffers the response without waiting on I/O.
+          await requireCurrentPlatformAdmin(context, tx);
+          const [vm] = await tx`select 1 from person_virtual_machines
+            where person_id=${target.personId} and vm_id=${target.vmId} for share`;
+          if (!vm) throw new PersonVmError('LEASE_LOST');
+          const [row] = await tx`select 1 from person_virtual_machines vm
+            join allrice_d_entry_account_hosts host using (person_id,organization_id,vm_id)
+            where host.person_id=${target.personId} and host.vm_id=${target.vmId}
+              and host.generation=${target.generation}
+              and vm.instance_id=host.instance_id and vm.lease_epoch=host.lease_epoch
+            for share of host`;
+          if (!row) throw new PersonVmError('LEASE_LOST');
+          signal.throwIfAborted();
+          return run(tx);
+        }),
+      );
     }
-    const before = await inspect().catch(async (error: unknown) => {
-      await audit('target_unconfirmed', {});
-      throw error;
-    });
-    if (target.operation === 'inspect-upgrade-blockers') {
-      await audit('inspected', { before, after: before });
-      return before;
-    }
-    await audit('started', { before });
-    let after: typeof before | undefined;
+    let before: Awaited<ReturnType<typeof inspect>> | undefined;
+    let after: typeof before;
     try {
-      const proof = before.proof;
+      before = await inspect();
+      const sampled = before;
+      if (target.operation === 'inspect-upgrade-blockers') {
+        await withTarget((tx) =>
+          audit(tx, 'inspected', { before, after: before }),
+        );
+        await withTarget(async () => publish(sampled));
+        return;
+      }
+      await withTarget((tx) => audit(tx, 'started', { before }));
+      const proof = sampled.proof;
       if (!proof) throw new PersonVmError('ACTIVITY_UNKNOWN');
       const host = proof.host;
       const confirmed = await account.confirmStopped(proof, {
@@ -150,30 +164,42 @@ export function createAccountUpgradeMaintenance(input: {
           const writes = await hasUnfinishedDEntryA2Writes(host, tx);
           const tools = await hasUnfinishedDEntryHostToolOperations(host, tx);
           after = {
-            ...before,
-            host: { ...before.host, phase: 'stopped' },
+            ...sampled,
+            host: { ...sampled.host, phase: 'stopped' },
             blockers: { ...queue, writes, tools },
           };
           // Commit the before/after audit with the A3 stop confirmation.
-          await audit(
-            'completed',
-            { before, after, action: 'confirmStopped' },
-            tx,
-          );
+          await audit(tx, 'completed', {
+            before,
+            after,
+            action: 'confirmStopped',
+          });
         },
       });
       if (!confirmed || !after) throw new PersonVmError('LEASE_LOST');
-      return after;
+      const result = after;
+      await withTarget(async () => publish(result));
     } catch (error) {
-      const current = await inspect().catch(() => null);
-      await audit('unconfirmed', {
-        before,
-        after: current,
-        code:
-          error instanceof PersonVmError
-            ? error.code
-            : 'RECONCILIATION_UNCONFIRMED',
-      });
+      // The request may have disconnected or lost authority after its audit
+      // started. The already verified actor owns this append-only outcome.
+      const current = signal.aborted ? null : await inspect().catch(() => null);
+      await withAccountUpgradeDatabase(
+        database,
+        AbortSignal.timeout(2500),
+        (sql) =>
+          sql.begin(async (tx) => {
+            await audit(tx, before ? 'unconfirmed' : 'target_unconfirmed', {
+              before: before ?? null,
+              after: after ?? current,
+              code:
+                error instanceof PersonVmError
+                  ? error.code
+                  : signal.aborted
+                    ? 'REQUEST_ENDED'
+                    : 'RECONCILIATION_UNCONFIRMED',
+            });
+          }),
+      );
       throw error;
     }
   };

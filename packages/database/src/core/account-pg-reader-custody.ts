@@ -409,6 +409,17 @@ export function createAccountPgReaderCustody(
       if (!restarted && servers.some((server) => server !== observed.server))
         throw custodyError(predecessorUnconfirmed);
       if (!observed.retired) throw custodyError(predecessorActive);
+      // An opening on the original local postmaster still owns startup
+      // custody. Only a later postmaster can retire that incomplete ledger.
+      // A fully identified backend on another transport retains the existing
+      // exact retirement path, without inferring anything about unknown dials.
+      if (
+        previous?.version === 2 &&
+        previous.opening > 0 &&
+        !restarted &&
+        (observed.direct || unresolved)
+      )
+        throw custodyError(predecessorUnconfirmed);
       // Old backends, including unresolved handshakes, cannot outlive a
       // replaced local postmaster. Same-generation handshakes still need
       // the listener and child-process census below.

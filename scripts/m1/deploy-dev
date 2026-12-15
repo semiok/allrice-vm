@@ -88,6 +88,26 @@ worker_boot() { # prints the bootId the ready Worker reports, or nothing; never 
 try: b=str(json.load(sys.stdin)["identity"]["bootId"])
 except Exception: b=""
 print(b if re.fullmatch("[0-9a-f-]{36}",b) else "")' ; }
+worker_admission_open() { # exact boot, exact PID
+  curl -q --noproxy '*' -fsS -m 2 "http://127.0.0.1:$(worker_port)/health/ready" 2>/dev/null |
+    "$M1_PY" -c 'import json,sys
+try:
+    doc=json.load(sys.stdin)
+    proof=doc["personVmRecovery"]
+    quiescing=proof.get("upgradeQuiescing")
+    opened=quiescing is False or (quiescing is None and proof.get("state") in ("host-ready","wake-ready"))
+    ok=doc["status"]=="ready" and doc["identity"]["bootId"]==sys.argv[1] and proof["pid"]==int(sys.argv[2]) and opened
+except (KeyError, ValueError, TypeError): ok=False
+sys.exit(not ok)' "$1" "$2"
+}
+wait_for_worker_admission() {
+  local i
+  for i in $(seq 1 35); do
+    worker_admission_open "$1" "$2" && return 0
+    sleep 1
+  done
+  return 1
+}
 wait_ready() { # url sha seconds role release
   local i; for i in $(seq 1 "$3"); do [ "$(ready_sha "$1" "$4" "$5")" = "$2" ] && return 0; sleep 1; done; return 1; }
 dev_sql() { "$BIN/with-env" worker sh -c 'psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -At -F " " -c "$1"' sh "$1"; }
@@ -397,7 +417,9 @@ stop_both() {
     { [ -z "$boot_before" ] || [ "$(worker_boot)" = "$boot_before" ]; } &&
     resume_restored_web "$sha" "$rel" &&
     [ "$(job_state "$WORKER_LABEL" "$(dev_plist worker)" "$rel")" = "$worker_before" ] &&
-    { [ -z "$boot_before" ] || [ "$(worker_boot)" = "$boot_before" ]; }; then
+    [ -n "$boot_before" ] &&
+    wait_for_worker_admission "$boot_before" "${worker_before#running }" &&
+    [ "$(job_state "$WORKER_LABEL" "$(dev_plist worker)" "$rel")" = "$worker_before" ]; then
     # Before the exit claim, the exact old Worker remains the owner. Its
     # drain handler releases admission on refusal or on receipt expiry.
     RELEASE_STOP_UNCONFIRMED=""
