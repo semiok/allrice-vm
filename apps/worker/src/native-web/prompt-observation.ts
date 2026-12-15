@@ -105,11 +105,21 @@ const nativeToolObservation = z
   .strict();
 
 export type NativeToolObservation = z.infer<typeof nativeToolObservation>;
+const workspaceExportCalls = z
+  .array(
+    z.strictObject({
+      turn: z.int().positive(),
+      callId: nativeMessageId,
+    }),
+  )
+  .max(64)
+  .optional();
 const nativeMemoryToolObservation = nativeToolObservation.extend({
   executionSessionRef: nativeMessageId,
   executionParentRef: nativeMessageId.nullable(),
   memoryFact: NativeMemoryFactProofSchema.optional(),
-  confirmedWorkspaceExportCalls: z.array(nativeMessageId).max(64).optional(),
+  confirmedWorkspaceExportCalls: workspaceExportCalls,
+  priorUnconfirmedWorkspaceExportCalls: workspaceExportCalls,
 });
 export type NativeMemoryToolObservation = z.infer<
   typeof nativeMemoryToolObservation
@@ -118,6 +128,7 @@ export type NativeToolInputRejection = Readonly<{
   outcome: 'rejected';
   code: string;
   text: string;
+  fields?: readonly string[];
   skillSource?: { name: string; revision: string };
 }>;
 export type NativeMemoryToolResult =

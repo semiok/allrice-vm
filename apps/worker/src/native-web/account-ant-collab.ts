@@ -139,6 +139,11 @@ export function createAccountAntCollabPreferenceStore(
   const unconfirmed = new Set<string>();
   const employees = new Map<string, EmployeePreference>();
   const legacy = new Map<string, RootPreference>();
+  const startupRoots = ctx.workspaceRegistry
+    .list()
+    .flatMap((workspace) =>
+      workspace.sessionIds.map((id): [string, string] => [id, workspace.id]),
+    );
   let legacyWorkspaceByRoot = new Map<string, string>();
   let domain: Domain | undefined;
   let hasOpened = false;
@@ -178,16 +183,9 @@ export function createAccountAntCollabPreferenceStore(
             ({ nativeWorkspaceId }) => nativeWorkspaceId,
           ),
         );
-        legacyRoots = ctx.workspaceRegistry
-          .list()
-          .flatMap((workspace) =>
-            workspaces.has(workspace.id)
-              ? workspace.sessionIds.map((id): [string, string] => [
-                  id,
-                  workspace.id,
-                ])
-              : [],
-          );
+        legacyRoots = startupRoots.filter(([, workspaceId]) =>
+          workspaces.has(workspaceId),
+        );
         await membership.put('roots', legacyRoots);
       }
       legacyWorkspaceByRoot = new Map(legacyRoots);

@@ -17,7 +17,6 @@ import {
   publishDEntryNativeData,
   stageDEntryNativeData,
   type RenderedDEntryData,
-  type DEntryDataWitness,
   readArtifactBytes,
   readDEntryRunInputFile,
   readOfficialResource,
@@ -172,6 +171,7 @@ export class DEntryVocationalInputError extends HandlerError {
     message: string,
     code = 'TOOL_INPUT_INVALID',
     readonly skill?: string,
+    readonly fields?: readonly string[],
   ) {
     super(code, message, false);
   }
@@ -260,6 +260,7 @@ export function skillResourceRejection(
     outcome: 'rejected' as const,
     code: error.code,
     text: error.message,
+    ...(error.fields?.length && { fields: error.fields }),
   };
   if (
     error.code !== 'TOOL_SKILL_NOT_AVAILABLE' &&
@@ -344,7 +345,7 @@ export async function prepareDEntryVocationalBackend(
     db?: ReturnType<typeof getDatabase>;
     cloud?: CloudRunnerBackend;
     browser?: typeof startBrowserControlDriver;
-    exportRecovery?: DEntryDataWitness;
+    workspaceExport?: Parameters<typeof exportDEntryWorkspaceData>[3];
   } = {},
 ): Promise<Dispatch> {
   const { claim, signal, storageRoot } = input;
@@ -540,16 +541,18 @@ export async function prepareDEntryVocationalBackend(
   }
   if (claim.tool === 'workspace.export.create')
     return async () => {
-      const { version, object } = await exportDEntryWorkspaceData(
+      const receipt = await exportDEntryWorkspaceData(
         input,
         storageRoot,
         db,
-        options.exportRecovery,
+        options.workspaceExport,
       ).catch((error: unknown) => {
         if (error instanceof ExportResultUnconfirmed) throw error;
         throw exportRejection(error) ?? error;
       });
-      return {
+      const { version, object } =
+        'original' in receipt ? receipt.original : receipt;
+      const result = {
         versionId: version.id,
         objectId: object.id,
         checksum: object.checksum,
@@ -559,6 +562,9 @@ export async function prepareDEntryVocationalBackend(
           fileName: version.fileName,
         }),
       };
+      return 'original' in receipt
+        ? { kind: receipt.kind, message: receipt.message, original: result }
+        : result;
     };
   if (claim.tool === 'workspace.reconciliation.export') {
     const created = await createDEntryReconciliationExport(input, db);

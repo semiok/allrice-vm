@@ -15,7 +15,7 @@ import {
   stageDEntryNativeData,
   withRetryableTransaction,
   type DEntryDataAction,
-  type DEntryDataWitness,
+  type DEntryWorkspaceExportWitness,
 } from '@allrice/database';
 import {
   ChangesetProposalSchema,
@@ -76,7 +76,10 @@ export async function exportDEntryWorkspaceData(
   authority: DEntryDataAction,
   storageRoot: string,
   db = getDatabase(),
-  recovery?: DEntryDataWitness,
+  options: {
+    recovery?: DEntryWorkspaceExportWitness;
+    confirmedCallKeys?: readonly string[];
+  } = {},
 ) {
   const args = dEntryWorkspaceExportArguments.parse(authority.arguments);
   if (
@@ -93,17 +96,34 @@ export async function exportDEntryWorkspaceData(
       false,
     );
   authority.signal.throwIfAborted();
-  if (recovery) {
+  let recovered = options.recovery;
+  type Receipt = NonNullable<
+    Awaited<ReturnType<typeof readDEntryWorkspaceExportReceipt>>
+  >;
+  const present = (receipt: Receipt) =>
+    recovered &&
+    (recovered.runId !== authority.runId ||
+      recovered.argumentsDigest !== authority.claim.argumentsDigest)
+      ? {
+          kind: 'workspace-export-reconciled',
+          message:
+            recovered.argumentsDigest === authority.claim.argumentsDigest
+              ? '已核对原导出，原成果可在当前会话查看。'
+              : '已核对原导出，成果可在原会话查看。本次新参数尚未执行。',
+          original: receipt,
+        }
+      : receipt;
+  if (recovered) {
     const result = await readDEntryWorkspaceExportReceipt(
       authority,
       db,
-      recovery,
+      recovered,
     ).catch((cause: unknown) => {
       throw new ExportResultUnconfirmed(cause);
     });
     authority.signal.throwIfAborted();
     if (!result) throw new ExportResultUnconfirmed();
-    return result;
+    return present(result);
   }
   let rendered;
   try {
@@ -149,6 +169,12 @@ export async function exportDEntryWorkspaceData(
         undefined,
         undefined,
         true,
+        {
+          confirmedCallKeys: options.confirmedCallKeys ?? [],
+          recovered(original) {
+            recovered = original;
+          },
+        },
       );
       authority.signal.throwIfAborted();
       readyToCommit = true;
@@ -159,6 +185,7 @@ export async function exportDEntryWorkspaceData(
       signal: authority.signal,
       beforeAttempt: async () => {
         readyToCommit = false;
+        recovered = undefined;
       },
     },
   ).catch(async (cause: unknown) => {
@@ -166,6 +193,8 @@ export async function exportDEntryWorkspaceData(
       cause && typeof cause === 'object' && 'code' in cause
         ? cause.code
         : undefined;
+    if (code === 'd_entry_export_result_unconfirmed')
+      throw new ExportResultUnconfirmed(cause);
     // A serialization failure during COMMIT still proves a rollback.
     if (!readyToCommit || code === '40001' || code === '40P01') throw cause;
     // The transaction callback completed. A failed COMMIT response alone
@@ -180,6 +209,7 @@ export async function exportDEntryWorkspaceData(
           ]),
         },
         db,
+        recovered,
       );
       if (result) return result;
     } catch (readFailure) {
@@ -189,6 +219,7 @@ export async function exportDEntryWorkspaceData(
     }
     throw new ExportResultUnconfirmed(cause);
   });
+  if (recovered) return present(artifact);
   warmPublishedOfficePreview(
     artifact.version.fileName,
     artifact.object,

@@ -39,10 +39,24 @@ export type RenderedDEntryData = {
 
 type PublicationPart = 'source' | 'report' | 'diff' | 'screenshot' | 'snapshot';
 
-export type DEntryDataWitness = Pick<
+type DEntryDataWitness = Pick<
   DEntryDataAction['claim'],
   'callKey' | 'witnessId' | 'argumentsDigest'
 >;
+
+export type DEntryWorkspaceExportWitness = DEntryDataWitness & {
+  runId: string;
+  attemptId: string;
+};
+export type DEntryWorkspaceExportCall = { turn: number; callId: string };
+
+function workspaceExportWitness({
+  runId,
+  claim,
+}: DEntryDataAction): DEntryWorkspaceExportWitness {
+  const { attemptId, callKey, witnessId, argumentsDigest } = claim;
+  return { runId, attemptId, callKey, witnessId, argumentsDigest };
+}
 
 function dataRequest(
   witness: DEntryDataWitness,
@@ -109,6 +123,7 @@ async function readPublishedData(
   tool: DEntryDataTool,
   publicationPart?: PublicationPart,
   witness: DEntryDataWitness = authority.claim,
+  originalRunId = authority.runId,
 ) {
   const { organizationId, workspaceId, threadId, personId } =
     authority.claim.session;
@@ -121,7 +136,7 @@ async function readPublishedData(
     select a.version_id,a.request_digest from allrice_workbench_artifacts a
     join allrice_deliverable_versions v on v.id=a.version_id
       and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id and v.owner_id=a.owner_id
-    where a.run_id=${authority.runId} and a.organization_id=${organizationId}
+    where a.run_id=${originalRunId} and a.organization_id=${organizationId}
       and a.workspace_id=${workspaceId} and a.owner_id=${personId}
       and a.request_id=${requestId} and v.session_id=${threadId}
     for share of a,v`;
@@ -142,50 +157,44 @@ async function readPublishedData(
 
 const exportOperationSource = 'dsh-native-workspace-export-v1';
 
-/** Serialized by the existing Run event writer. A reservation survives
- * process loss, failed receipt reads and native call ID changes. */
-export async function readPendingDEntryWorkspaceExport(
+function workspaceExportRuns(
   tx: TransactionSql,
-  {
-    runId,
+  session: DEntryDataAction['claim']['session'],
+) {
+  const {
+    personId,
     organizationId,
     workspaceId,
-  }: {
-    runId: string;
-    organizationId: string;
-    workspaceId: string;
-  },
-  nativeSessionId: string,
-): Promise<DEntryDataWitness | undefined> {
-  const [pending] = await tx<{ payload: DEntryDataWitness; state: string }[]>`
-    select payload, payload->>'state' as state from allrice_run_events
-    where run_id=${runId} and organization_id=${organizationId}
-      and workspace_id=${workspaceId} and event_type='harness.native'
-      and payload @> ${tx.json({ source: exportOperationSource, nativeSessionId })}
-      and payload->>'state' in ('pending', 'settled')
-    order by sequence desc limit 1`;
-  return pending?.state === 'pending' ? pending.payload : undefined;
+    vmId,
+    threadId,
+    nativeSessionId,
+  } = session;
+  return tx`select r.id,r.organization_id,r.workspace_id
+    from allrice_d_entry_business_run_origins o
+    join allrice_runs r on r.id=o.run_id
+    where r.organization_id=${organizationId} and r.workspace_id=${workspaceId}
+      and r.owner_id=${personId} and r.visibility='private'
+      and o.origin->'employee'->'session'->>'vmId'=${vmId}
+      and o.origin->'employee'->'session'->>'threadId'=${threadId}
+      and o.origin->'employee'->>'rootNativeSessionId'=${nativeSessionId}`;
 }
 
-export async function appendDEntryWorkspaceExportState(
+async function appendWorkspaceExportReceipt(
   tx: TransactionSql,
-  authority: Pick<DEntryDataAction, 'runId' | 'claim'>,
-  witness: DEntryDataWitness,
+  authority: DEntryDataAction,
+  witness: DEntryWorkspaceExportWitness,
   state: 'pending' | 'settled' | 'readback',
 ) {
   const { runId, claim } = authority;
-  const { session } = claim;
-  const { organizationId, workspaceId, nativeSessionId } = session;
+  const { organizationId, workspaceId, nativeSessionId } = claim.session;
   await tx`insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
     select ${organizationId},${workspaceId},${runId},coalesce(max(sequence)+1,0),
       'harness.native',
       ${tx.json({
+        ...witness,
         source: exportOperationSource,
         nativeSessionId,
         state,
-        callKey: witness.callKey,
-        witnessId: witness.witnessId,
-        argumentsDigest: witness.argumentsDigest,
         ...(state === 'readback' && {
           readbackBy: claim.witnessId,
           readbackCallKey: claim.callKey,
@@ -194,81 +203,117 @@ export async function appendDEntryWorkspaceExportState(
     from allrice_run_events where run_id=${runId}`;
 }
 
-/** Only a durable native tool result confirms delivery of the pending export. */
-export async function hasDEntryWorkspaceExportDelivery(
+/** Call under the current Run event writer. Old Runs are immutable inputs to
+ * recovery. A readback or settlement is written to the current Run. */
+export async function readDEntryWorkspaceExportRecovery(
   tx: TransactionSql,
-  { runId, claim }: Pick<DEntryDataAction, 'runId' | 'claim'>,
-  original: DEntryDataWitness,
-  confirmedCallKeys: string[],
-) {
-  if (confirmedCallKeys.includes(original.callKey)) return true;
-  if (!confirmedCallKeys.length) return false;
+  authority: DEntryDataAction,
+  confirmedCallKeys: readonly string[],
+  priorUnconfirmed: readonly DEntryWorkspaceExportCall[] = [],
+): Promise<DEntryWorkspaceExportWitness | undefined> {
+  const { runId, claim } = authority;
   const { organizationId, workspaceId, nativeSessionId } = claim.session;
-  const [row] = await tx`select 1 from allrice_run_events
-    where run_id=${runId} and organization_id=${organizationId}
-      and workspace_id=${workspaceId} and event_type='harness.native'
-      and payload @> ${tx.json({
-        source: exportOperationSource,
-        nativeSessionId,
-        state: 'readback',
-        witnessId: original.witnessId,
-      })}
-      and payload->>'readbackCallKey'=any(${tx.array(confirmedCallKeys)}::text[])
-    limit 1`;
-  return Boolean(row);
-}
-
-export async function readDEntryWorkspaceExportReadback(
-  tx: TransactionSql,
-  { runId, claim }: Pick<DEntryDataAction, 'runId' | 'claim'>,
-) {
-  const { organizationId, workspaceId, nativeSessionId } = claim.session;
-  const [entry] = await tx<{ payload: DEntryDataWitness }[]>`
+  const address = { source: exportOperationSource, nativeSessionId };
+  const [alias] = await tx<{ payload: DEntryWorkspaceExportWitness }[]>`
     select payload from allrice_run_events
     where run_id=${runId} and organization_id=${organizationId}
       and workspace_id=${workspaceId} and event_type='harness.native'
-      and payload @> ${tx.json({
-        source: exportOperationSource,
-        nativeSessionId,
-        state: 'readback',
-        readbackBy: claim.witnessId,
-      })}
+      and (payload @> ${tx.json({ ...address, state: 'readback', readbackBy: claim.witnessId })}
+        or payload @> ${tx.json({ ...address, state: 'pending', witnessId: claim.witnessId })})
     limit 1`;
-  return entry?.payload;
+  if (alias) return alias.payload;
+  const pending = await tx<
+    { payload: DEntryWorkspaceExportWitness; confirmed: boolean }[]
+  >`
+    with runs as (${workspaceExportRuns(tx, claim.session)}), receipts as materialized (
+      select e.payload,e.sequence,e.occurred_at
+      from runs r
+      join allrice_run_events e on e.run_id=r.id
+        and e.organization_id=r.organization_id and e.workspace_id=r.workspace_id
+      where e.event_type='harness.native' and e.payload @> ${tx.json(address)}
+    )
+    select p.payload, (p.payload->>'callKey'=any(${tx.array([...confirmedCallKeys])}::text[])
+      or exists (select 1 from receipts a where a.payload->>'state'='readback'
+        and a.payload->>'witnessId'=p.payload->>'witnessId'
+        and a.payload->>'readbackCallKey'=any(${tx.array([...confirmedCallKeys])}::text[]))) as confirmed
+    from receipts p
+    where p.payload->>'state'='pending'
+      and (p.payload->>'runId'<>${runId} or p.payload->>'attemptId'<>${claim.attemptId}
+        or p.payload->>'argumentsDigest'=${claim.argumentsDigest})
+      and not exists (select 1 from receipts s where s.payload->>'state'='settled'
+        and s.payload->>'witnessId'=p.payload->>'witnessId')
+    order by (p.payload->>'argumentsDigest'=${claim.argumentsDigest}) desc,
+      p.occurred_at desc,p.sequence desc
+    limit ${confirmedCallKeys.length + 1}`;
+  for (const receipt of pending) {
+    const { payload: original, confirmed } = receipt;
+    if (confirmed) {
+      await appendWorkspaceExportReceipt(tx, authority, original, 'settled');
+    } else {
+      await appendWorkspaceExportReceipt(tx, authority, original, 'readback');
+      return original;
+    }
+  }
+  if (!priorUnconfirmed.length) return;
+  // Before receipt journaling, the committed artifact and the exact observed
+  // invocation were the only durable facts. Each is required to recover it.
+  const legacy = await tx<
+    ({
+      runId: string;
+      witnessId: string;
+      attemptId: string;
+    } & DEntryWorkspaceExportCall)[]
+  >`
+    with runs as materialized (${workspaceExportRuns(tx, claim.session)})
+    select w.run_id as "runId",w.id as "witnessId",w.payload->>'attemptId' as "attemptId",c.turn,c."callId"
+    from runs r
+    join allrice_run_events w on w.run_id=r.id and w.organization_id=r.organization_id and w.workspace_id=r.workspace_id
+    join jsonb_to_recordset(${tx.json([...priorUnconfirmed])}::jsonb) as c(turn integer, "callId" text)
+      on w.payload->>'callId'=c."callId" and w.payload->>'turn'=c.turn::text
+    where w.event_type='harness.native' and w.id<>${claim.witnessId}
+      and w.payload @> ${tx.json({
+        source: 'dsh-native-tool-operation-v1',
+        kind: 'witness',
+        nativeSessionId,
+        tool: 'workspace.export.create',
+        argumentsDigest: claim.argumentsDigest,
+      })}
+      and not exists (select 1 from runs s join allrice_run_events e on e.run_id=s.id
+        where e.event_type='harness.native' and e.payload @> ${tx.json(address)}
+          and e.payload->>'state' in ('pending','settled') and e.payload->>'witnessId'=w.id::text)
+    order by w.occurred_at desc,w.sequence desc
+    limit ${priorUnconfirmed.length}`;
+  for (const { runId, witnessId, attemptId, turn, callId } of legacy) {
+    const original = {
+      runId,
+      witnessId,
+      attemptId,
+      argumentsDigest: claim.argumentsDigest,
+      callKey: runtimePolicyDigest([nativeSessionId, turn, callId]),
+    };
+    if (
+      !(await readPublishedData(
+        tx,
+        authority,
+        'workspace.export.create',
+        undefined,
+        original,
+        runId,
+      ))
+    )
+      continue;
+    await appendWorkspaceExportReceipt(tx, authority, original, 'pending');
+    await appendWorkspaceExportReceipt(tx, authority, original, 'readback');
+    return original;
+  }
 }
 
-export async function settleDEntryWorkspaceExport(
-  db: ReturnType<typeof getDatabase>,
-  authority: DEntryDataAction,
-  witness: DEntryDataWitness,
-) {
-  const {
-    runId,
-    claim: { session },
-  } = authority;
-  const { organizationId, workspaceId, personId, nativeSessionId } = session;
-  await db.begin(async (tx) => {
-    await tx`set local lock_timeout = '1500ms'`;
-    const [run] = await tx`select id from allrice_runs where id=${runId}
-      and organization_id=${organizationId} and workspace_id=${workspaceId}
-      and owner_id=${personId} for no key update`;
-    if (!run) return;
-    const pending = await readPendingDEntryWorkspaceExport(
-      tx,
-      { runId, organizationId, workspaceId },
-      nativeSessionId,
-    );
-    if (pending?.witnessId === witness.witnessId)
-      await appendDEntryWorkspaceExportState(tx, authority, witness, 'settled');
-  });
-}
-
-/** The caller proves the current native occurrence. The original witness is
- * selected by the private Run ledger, even when that occurrence has a new ID. */
+/** The current occurrence proves authority to read the original artifact.
+ * The original Run may have finished while its reply was in flight. */
 export function readDEntryWorkspaceExportReceipt(
   authority: DEntryDataAction,
   db = getDatabase(),
-  original: DEntryDataWitness = authority.claim,
+  original = workspaceExportWitness(authority),
 ) {
   const tool = 'workspace.export.create';
   return db.begin((tx) =>
@@ -276,7 +321,15 @@ export function readDEntryWorkspaceExportReceipt(
       tx,
       authority,
       tool,
-      () => readPublishedData(tx, authority, tool, undefined, original),
+      () =>
+        readPublishedData(
+          tx,
+          authority,
+          tool,
+          undefined,
+          original,
+          original.runId,
+        ),
       'read',
     ),
   );
@@ -385,6 +438,10 @@ export async function publishDEntryNativeData(
   registered?: (version: { id: string; checksum: string }) => Promise<void>,
   publicationPart?: PublicationPart,
   staged = false,
+  exportReceipt?: {
+    confirmedCallKeys: readonly string[];
+    recovered(original: DEntryWorkspaceExportWitness): void;
+  },
 ) {
   const { organizationId, workspaceId, personId, threadId } =
     authority.claim.session;
@@ -412,6 +469,27 @@ export async function publishDEntryNativeData(
         publicationPart,
       );
       if (previous) return previous;
+      if (exportReceipt) {
+        const original = await readDEntryWorkspaceExportRecovery(
+          tx,
+          authority,
+          exportReceipt.confirmedCallKeys,
+        );
+        if (original) {
+          const receipt = await readPublishedData(
+            tx,
+            authority,
+            tool,
+            undefined,
+            original,
+            original.runId,
+          );
+          if (!receipt)
+            throw new RuntimePolicyError('d_entry_export_result_unconfirmed');
+          exportReceipt.recovered(original);
+          return receipt;
+        }
+      }
       const content = await render();
       const kind = await exportParent(
         tx,
@@ -462,6 +540,13 @@ export async function publishDEntryNativeData(
             stepId: null,
           })},${requestId},${requestDigest})`;
       await registered?.({ id: version.id, checksum });
+      if (exportReceipt)
+        await appendWorkspaceExportReceipt(
+          tx,
+          authority,
+          workspaceExportWitness(authority),
+          'pending',
+        );
       return readArtifact(tx, principal, threadId, version.id);
     },
     tool === 'workspace.export.create',

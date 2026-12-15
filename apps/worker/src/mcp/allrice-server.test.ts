@@ -1778,4 +1778,16 @@ it('fuzzes all 11 independently registered MCP schemas and SDK dispatch paths', 
       },
     }),
   ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+  await expect(
+    client.callTool({
+      name: 'deliverable_create',
+      arguments: {
+        fileName: 'result.xlsx',
+        format: 'xlsx',
+        parentObjectId: nil,
+        python: { script: 'print(1)', inputs: [], changeSummary: 'revision' },
+      },
+    }),
+  ).rejects.toMatchObject({ code: ErrorCode.InvalidParams });
+  expect(f.services.deliverableCreate).toHaveBeenCalledTimes(2);
 });

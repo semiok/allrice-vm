@@ -514,6 +514,29 @@ export const riceToolDefinitions = [
           },
         },
         {
+          if: {
+            required: ['python', 'parentObjectId'],
+            properties: {
+              python: {
+                type: 'object',
+                anyOf: [
+                  {
+                    required: ['changeSummary'],
+                    properties: { changeSummary: { type: 'string' } },
+                  },
+                  {
+                    required: ['sourceObjectId'],
+                    properties: { sourceObjectId: { type: 'string' } },
+                  },
+                ],
+              },
+            },
+          },
+          then: {
+            properties: { parentObjectId: z.toJSONSchema(ToolObjectIdSchema) },
+          },
+        },
+        {
           if: { required: ['officePdf'] },
           then: { properties: { format: { const: 'pdf' } } },
         },

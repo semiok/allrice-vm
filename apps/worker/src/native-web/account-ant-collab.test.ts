@@ -135,6 +135,7 @@ it('isolates restored preferences, CAS and lost write acknowledgements by native
     );
     await expect(store.ensureAvailable()).rejects.toThrow('startup offline');
     expect(store.available()).toBe(false);
+    sessionIds.push('new-root');
     await store.ensureAvailable();
     expect(store.get('a', epoch)).toEqual({ enabled: true, revision: 10 });
     expect(store.legacyRevision('a', epoch)).toBe(8);
@@ -146,7 +147,6 @@ it('isolates restored preferences, CAS and lost write acknowledgements by native
       enabled: false,
       revision: 0,
     });
-    sessionIds.push('new-root');
     expect(store.get('new-root', epoch)).toEqual({
       enabled: false,
       revision: 0,

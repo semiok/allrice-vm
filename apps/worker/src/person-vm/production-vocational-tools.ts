@@ -10,11 +10,7 @@ import {
 } from '@allrice/contracts';
 import {
   ArtifactReviewError,
-  appendDEntryWorkspaceExportState,
-  hasDEntryWorkspaceExportDelivery,
-  readPendingDEntryWorkspaceExport,
-  readDEntryWorkspaceExportReadback,
-  settleDEntryWorkspaceExport,
+  readDEntryWorkspaceExportRecovery,
   browserControlEnabled,
   DataAccessError,
   getDatabase,
@@ -225,6 +221,9 @@ export function validateVocationalToolInput(name: string, args: unknown) {
       fields.length
         ? `请按工具声明修正参数 ${fields.join('、')} 的类型或取值。`
         : '参数不符合工具声明。请核对必填字段、类型和值域。',
+      undefined,
+      undefined,
+      fields,
     );
   }
 }
@@ -590,8 +589,14 @@ export async function executeVocationalCall(input: {
     } catch (error) {
       if (!(error instanceof AuthoredSkillValidationError))
         return report('proof')(error);
+      const fields = [
+        ...(error.details.missingFields ?? []),
+        ...(error.details.invalidFields ?? []),
+      ];
       return {
-        outcome: 'result' as const,
+        outcome: 'rejected' as const,
+        code: 'SKILL_AUTHOR_' + error.code.toUpperCase(),
+        ...(fields.length && { fields }),
         text: JSON.stringify({
           kind: 'skill-validation-error',
           code: error.code,
@@ -626,8 +631,20 @@ export async function executeVocationalCall(input: {
     typeof args === 'object' &&
     'grantId' in args &&
     (args as { grantId?: unknown }).grantId != null;
+  const browserTool =
+    tool.ref === 'browser.run' || tool.ref === 'browser.workspace';
+  let invalidBrowserInput: DEntryVocationalInputError | undefined;
+  if (browserTool) {
+    try {
+      validateVocationalToolInput(fact.name, args);
+    } catch (error) {
+      if (!(error instanceof DEntryVocationalInputError)) throw error;
+      invalidBrowserInput = error;
+    }
+  }
   if (
     browserControlEnabled() &&
+    !invalidBrowserInput &&
     !explicitBrowserGrantId &&
     (tool.ref === 'browser.run' ||
       browserCommand === 'open' ||
@@ -685,6 +702,11 @@ export async function executeVocationalCall(input: {
     argumentsDigest: runtimePolicyDigest(args),
   };
   const workspaceExport = tool.ref === 'workspace.export.create';
+  const confirmedExportCallKeys = (
+    fact.confirmedWorkspaceExportCalls ?? []
+  ).map(({ turn, callId }) =>
+    runtimePolicyDigest([session.nativeSessionId, turn, callId]),
+  );
   let backendAdmissionStarted = false;
   let personalResourceSource: { name: string; revision: string } | undefined;
   const prepare = async (transaction: BusinessTransaction) => {
@@ -698,6 +720,7 @@ export async function executeVocationalCall(input: {
       and owner_id=${run.ownerId} and state='running' and visibility='private'
       and execution_spec->>'generation'='4.0' for no key update`;
     if (!locked) throw unavailable();
+    if (invalidBrowserInput) throw invalidBrowserInput;
     const witness = {
       ...native,
       kind: 'witness',
@@ -748,7 +771,7 @@ export async function executeVocationalCall(input: {
         Promise.resolve(
           vocationalOperationStatus(unsettled.id, unsettled.status),
         );
-    validateVocationalToolInput(fact.name, args);
+    if (!browserTool) validateVocationalToolInput(fact.name, args);
     signal.throwIfAborted();
     if (!prior)
       await transaction`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
@@ -795,7 +818,11 @@ export async function executeVocationalCall(input: {
         packageChecksum: selected.packageChecksum,
       });
       if (pin && pin !== resourcePin)
-        return async () => ({ kind: 'skill-resource-stale' });
+        return async () =>
+          new DEntryVocationalInputError(
+            JSON.stringify({ kind: 'skill-resource-stale' }),
+            'SKILL_AUTHOR_RESOURCE_STALE',
+          );
       return async () => {
         const value = await readResolvedSkillResource(
           selected,
@@ -871,76 +898,31 @@ export async function executeVocationalCall(input: {
         expiresAt: new Date(Date.now() + 675_000).toISOString(),
       },
     };
-    let pending = workspaceExport
-      ? await readPendingDEntryWorkspaceExport(
+    const recovery = workspaceExport
+      ? await readDEntryWorkspaceExportRecovery(
           transaction,
-          run,
-          session.nativeSessionId,
+          action,
+          confirmedExportCallKeys,
+          fact.priorUnconfirmedWorkspaceExportCalls,
         )
       : undefined;
-    if (
-      pending &&
-      (await hasDEntryWorkspaceExportDelivery(
-        transaction,
-        action,
-        pending,
-        (fact.confirmedWorkspaceExportCalls ?? []).map((callId) =>
-          runtimePolicyDigest([session.nativeSessionId, request.turn, callId]),
-        ),
-      ))
-    ) {
-      await appendDEntryWorkspaceExportState(
-        transaction,
-        action,
-        pending,
-        'settled',
-      );
-      pending = undefined;
-    }
-    // The new call remains its own exact authorization witness. Only the
-    // receipt pointer refers to the original publication.
-    const recovery = workspaceExport
-      ? prior
-        ? ((await readDEntryWorkspaceExportReadback(transaction, action)) ??
-          action.claim)
-        : pending
-      : undefined;
-    if (workspaceExport && !recovery)
-      await appendDEntryWorkspaceExportState(
-        transaction,
-        action,
-        action.claim,
-        'pending',
-      );
-    else if (recovery && !prior)
-      await appendDEntryWorkspaceExportState(
-        transaction,
-        action,
-        recovery,
-        'readback',
-      );
-
     backendAdmissionStarted = true;
     const execute = await prepareDEntryVocationalBackend(
       action,
-      recovery && { exportRecovery: recovery },
+      workspaceExport
+        ? {
+            workspaceExport: {
+              recovery,
+              confirmedCallKeys: confirmedExportCallKeys,
+            },
+          }
+        : undefined,
     );
     return async () => {
       try {
-        const result = await execute();
-        return recovery && recovery.argumentsDigest !== native.argumentsDigest
-          ? {
-              kind: 'workspace-export-reconciled',
-              message: '已核对原导出，成果可在原会话查看。本次新参数尚未执行。',
-              original: result,
-            }
-          : result;
+        return await execute();
       } catch (error) {
         if (error instanceof ExportResultUnconfirmed) return error;
-        // A fresh exporter only throws another error before it could have
-        // committed a publication. Recovery misses keep the original open.
-        if (workspaceExport && !recovery)
-          await settleDEntryWorkspaceExport(db, action, action.claim);
         signal.throwIfAborted();
         if (error instanceof DEntryVocationalInputError) {
           if (tool.ref === 'workspace.export.create')
@@ -977,7 +959,11 @@ export async function executeVocationalCall(input: {
   const dispatch = await prepared.catch((error: unknown) => {
     if (error instanceof DEntryVocationalInputError) return async () => error;
     if (error instanceof EmployeeSkillDraftError)
-      return async () => ({ kind: 'skill-validation-error', code: error.code });
+      return async () =>
+        new DEntryVocationalInputError(
+          JSON.stringify({ kind: 'skill-validation-error', code: error.code }),
+          'SKILL_AUTHOR_DRAFT_' + error.code.toUpperCase(),
+        );
     if (backendAdmissionStarted && !signal.aborted) {
       const rejection = mapZeroSideEffectAdmissionRejection(error);
       if (rejection) {

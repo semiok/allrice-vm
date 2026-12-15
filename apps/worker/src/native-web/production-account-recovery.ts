@@ -7,6 +7,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  assertDEntryMemberDelegationGrant,
   createDEntryTaskQueue,
   databaseErrorCode,
   DataAccessError,
@@ -413,6 +414,13 @@ export function createAccountRecoveryAuthority(
             for share of q,f`;
           if (!arm || (await hasUnsettledDEntryRootEffects(tx, binding)))
             throw denied();
+          if (task.source === 'delegation')
+            await assertDEntryMemberDelegationGrant(
+              tx,
+              binding,
+              task.input,
+              task.loginSessionId,
+            );
           await assertAccountTeamReturn(
             tx,
             host,

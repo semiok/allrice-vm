@@ -461,6 +461,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         runtimeDispatch?: true;
         stopSkillLoopAfter?: number;
         beforeTool?: () => Promise<void>;
+        beforeReference?: (frames: number) => Promise<void>;
+        issuerRevoked?: true;
         nativeCalls: NativeCall[];
         nativeResults: { isError: boolean; text: string }[];
         reply?: (messages: unknown) => string | Promise<string>;
@@ -545,13 +547,20 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             if (!resolveReference)
               throw Error('Missing production model reference route');
+            await turn.beforeReference?.(turn.frames);
             const input = Object.assign(Readable.from([bytes]), {
               headers: request.headers,
               method: request.method,
               url: request.url,
             }) as IncomingMessage;
             const resolved = await resolveReference(input, binding, signal);
-            if (!resolved) throw Error('Production model reference denied');
+            if (!resolved) {
+              if (turn.issuerRevoked) {
+                response.writeHead(403).end();
+                return;
+              }
+              throw Error('Production model reference denied');
+            }
             await referenceSkillFence.run(skillHistoryFence, () =>
               resolved.dispatch(response, signal),
             );
@@ -817,6 +826,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(Boolean(pluginDispatch)).toBe(
               !withoutSubagents ||
                 turn.armed?.input.teamReturnToLead === true ||
+                (turn.delegated === true &&
+                  turn.armed.input.teamReturnAuthorization !== undefined) ||
                 Boolean(admission?.skillHistoryFence),
             );
             if (pluginDispatch) {
@@ -1571,6 +1582,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           | 'expected'
           | 'upstreamUnavailable'
           | 'beforeTool'
+          | 'beforeReference'
           | 'nativeCalls'
           | 'reply'
           | 'runtimeDispatch'
@@ -2919,8 +2931,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         files: null,
         skillMd: `---\nname: ${name}\ndescription: 核对报告。\n---\n\n核对摘要。\n`,
       });
-      expect(missing.result?.isError).toBe(false);
-      expect(JSON.parse(missing.result!.text)).toMatchObject({
+      expect(missing.result?.isError).toBe(true);
+      expect(
+        JSON.parse(missing.result!.text.replace(/^Error: /, '')),
+      ).toMatchObject({
         code: 'invalid_frontmatter',
         missingFields: ['title', 'version', 'examples'],
       });
@@ -3014,6 +3028,56 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       };
       let revokedTeam:
         Awaited<ReturnType<typeof changeTeamTaskPlugin>> | undefined;
+      await queue.configureAccount(user, 3);
+      const revokeWithMembers = await prompt(
+        false,
+        false,
+        delegate(colleague.id),
+        {
+          prompt: '请两位同事分别核对当前数字。',
+          moreCalls: [delegate(secondColleague.id)],
+        },
+      );
+      const memberGate = deferred<void>();
+      cleanup.push(async () => {
+        memberGate.resolve();
+      });
+      const memberTurns: Awaited<ReturnType<typeof beginTurn>>[] = [];
+      for (const [index, result] of revokeWithMembers.results.entries()) {
+        const delivery = deliveries.get(JSON.parse(result.text).delegationId)!;
+        const waiting = deferred<void>();
+        const task = await claim(delivery.id);
+        const member = await beginTurn(
+          task,
+          delivery.root,
+          {
+            expected: false,
+            upstreamUnavailable: false,
+            runtimeDispatch: true,
+            nativeCalls: index
+              ? [{ name: 'skill', args: { name: market.name } }]
+              : [],
+            async beforeReference(frames) {
+              if (frames !== index) return;
+              waiting.resolve();
+              await memberGate.promise;
+            },
+          },
+          signal,
+        );
+        const receipt = await readAccountDispatchReceipt(
+          readRecipientInbox,
+          task,
+          signal,
+          member.ack.messageId,
+        );
+        if (!receipt)
+          throw Error('Missing member acceptance before issuer revocation');
+        expect(await queue.accepted(host, task, receipt)).toBe(true);
+        await waitForPromptFact(waiting.promise, signal);
+        memberTurns.push(member);
+      }
+      expect(memberTurns.map(({ turn }) => turn.frames)).toEqual([0, 1]);
       const earlier = await openDraft(
         'create',
         '1.0.0',
@@ -3035,6 +3099,16 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect.arrayContaining([colleague.id, secondColleague.id]),
           );
           teamEnabled = false;
+          for (const { turn } of memberTurns) turn.issuerRevoked = true;
+          memberGate.resolve();
+          for (const { root, turn, ack } of memberTurns) {
+            expect(await waitForPromptFact(ack.settled, signal)).toBe('ended');
+            expect(
+              await queue.terminal(host, turn.armed, 'failed', randomUUID()),
+            ).toBe(true);
+            turns.delete(root.nativeSessionId);
+          }
+          expect(memberTurns.map(({ turn }) => turn.frames)).toEqual([0, 1]);
         },
       );
       expect(revokedTeam).toBeDefined();
@@ -3421,7 +3495,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         offset: resourceStart.nextOffset,
         resourcePin: resourceStart.resourcePin,
       });
-      expect(JSON.parse(stale.result!.text)).toEqual({
+      expect(stale.result?.isError).toBe(true);
+      expect(JSON.parse(stale.result!.text.replace(/^Error: /, ''))).toEqual({
         kind: 'skill-resource-stale',
       });
       const final = await prompt(false, false, {
@@ -3438,7 +3513,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         resourcePath: 'templates/check.txt',
         offset: 40,
       });
-      expect(JSON.parse(missingPin.result!.text)).toMatchObject({
+      expect(missingPin.result?.isError).toBe(true);
+      expect(
+        JSON.parse(missingPin.result!.text.replace(/^Error: /, '')),
+      ).toMatchObject({
         code: 'invalid_arguments',
         missingFields: ['resourcePin'],
       });

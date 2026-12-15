@@ -1687,10 +1687,11 @@ it.each(['ordinary', 'memory-reference', 'memory-host', 'memory-host-stale'])(
           );
         } else await reply(uncertain, null);
         const unknown = {
-          isError: false,
-          value: staleWrite
-            ? hostUnknown
-            : expect.stringContaining('Do not retry.'),
+          isError: true,
+          error: {
+            message: expect.stringContaining('Do not retry.'),
+            info: { code: 'TOOL_OUTCOME_UNKNOWN' },
+          },
         };
         expect(await lost).toMatchObject(staleWrite ? unavailable : unknown);
         registry.set(tool.name, tool);

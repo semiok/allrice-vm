@@ -2,12 +2,15 @@ import { createHash } from 'node:crypto';
 import {
   DEntryDelegationOriginSchema,
   DEntryDelegationTeamSchema,
+  DEntryTeamReturnAuthorizationSchema,
   EmployeeAccentColorSchema,
+  readDEntryAdmittedTeamIntent,
   selectDEntryGeneration,
   type DEntryAccountDirectory,
   type DEntryAccountHostKey,
   type DEntryDelegationOrigin,
   type DEntryDelegationTeam,
+  type DEntryEmployeeSessionBinding,
   type DEntryTaskQueueState,
   type RequestContext,
 } from '@allrice/contracts';
@@ -28,6 +31,83 @@ import {
   readDEntryReleasePolicy,
 } from './d-entry-release-policy.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
+
+/** The accepted member keeps the lead's original intent and needs the same
+ * live grant when it resumes, writes to the provider, or discloses a result. */
+export async function assertDEntryMemberDelegationGrant(
+  tx: Sql | TransactionSql,
+  recipient: DEntryEmployeeSessionBinding,
+  input: Record<string, unknown>,
+  loginSessionId: string | null,
+) {
+  if (
+    input.teamReturnToLead === true ||
+    input.teamReturnAuthorization === undefined
+  )
+    return;
+  const proof = DEntryTeamReturnAuthorizationSchema.safeParse(
+    input.teamReturnAuthorization,
+  );
+  const issuer = DEntryDelegationOriginSchema.safeParse(input.delegation);
+  const deny = () => {
+    throw new DataAccessError('authorization_denied');
+  };
+  if (!proof.success || !issuer.success || !loginSessionId) return deny();
+  const { personId, organizationId, vmId } = recipient;
+  const { nativeSessionId, runId } = issuer.data;
+  const [lead] = await tx<
+    {
+      input: Record<string, unknown>;
+      workspaceId: string;
+      employeeInstanceId: string;
+    }[]
+  >`
+    select q.input,q.workspace_id as "workspaceId",q.employee_instance_id as "employeeInstanceId"
+    from allrice_d_entry_task_queue q
+    join allrice_d_entry_employee_sessions s on s.vm_id=q.vm_id
+      and s.native_session_id=q.native_session_id and s.thread_id=q.thread_id
+      and s.person_id=q.person_id and s.organization_id=q.organization_id
+      and s.workspace_id=q.workspace_id and s.employee_instance_id=q.employee_instance_id
+      and s.parent_native_session_id is null
+    where q.id=${runId} and q.source='prompt'
+      and q.person_id=${personId} and q.organization_id=${organizationId} and q.vm_id=${vmId}
+      and q.native_session_id=${nativeSessionId} and q.login_session_id=${loginSessionId}
+    for share of q,s`;
+  if (!lead) return deny();
+  const { workspaceId, employeeInstanceId } = lead;
+  if (
+    workspaceId !== recipient.workspaceId &&
+    !(
+      await readContentPrincipal(
+        {
+          actor: { type: 'user', id: personId },
+          sessionId: loginSessionId,
+          organizationId,
+          workspaceId,
+        },
+        tx,
+        true,
+      )
+    )?.writable
+  )
+    return deny();
+  const intent = readDEntryAdmittedTeamIntent(lead.input, nativeSessionId);
+  if (
+    intent &&
+    (!intent.enabled ||
+      intent.grantEpoch !== proof.data.grantEpoch ||
+      intent.preferenceRevision !== proof.data.preferenceRevision)
+  )
+    return deny();
+  if (
+    (await readTeamTaskPluginGrant(
+      tx,
+      { personId, organizationId, workspaceId, employeeInstanceId },
+      true,
+    )) !== proof.data.grantEpoch
+  )
+    return deny();
+}
 
 /** Retries of one delivery can have different native call IDs. Both the
  * queue key and provisional thread identify the same task in the source Run. */

@@ -76,6 +76,7 @@ import {
   readAccountAntCollabStatus,
   readAccountGuestSessionBinding,
   readAccountGuestSessionProjection,
+  AccountGuestReadError,
   readAccountGuestSubagentGrant,
   readAccountGuestTeamGrant,
   readAccountGuestVocationalTools,
@@ -2262,6 +2263,18 @@ export async function apply(ctx: Context, config: Configuration) {
         signal.throwIfAborted();
         return Response.json({ value });
       } catch (error) {
+        if (
+          body.command === 'read-delegation-result' ||
+          body.command === 'read-delegation-results'
+        ) {
+          if (error instanceof AccountGuestReadError)
+            return Response.json({ guestRead: error.code });
+          if (
+            error instanceof Error &&
+            error.message === 'D_ENTRY_DELEGATION_DENIED'
+          )
+            return Response.json({ guestRead: 'DENIED' });
+        }
         if (error instanceof AccountDelegationBatchArgumentError)
           return Response.json(
             {

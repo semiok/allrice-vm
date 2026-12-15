@@ -588,28 +588,37 @@ export function createProductionAccountModel(
     const readAdmission = async (tx?: BusinessTransaction) => {
       if (goal)
         return queue.readGoalModelAdmission(key, root.binding, goal, tx);
-      return (
-        (await queue.readModelAdmission(
-          key,
-          root.binding,
-          sourceKind,
-          messageId,
-          acceptedCursor,
-          tx,
-          scheduleTurn,
-        )) ??
-        (sourceKind === 'prompt'
-          ? await queue.readModelAdmission(
-              key,
-              root.binding,
-              'delegation',
-              messageId,
-              acceptedCursor,
-              tx,
-              scheduleTurn,
-            )
-          : null)
-      );
+      try {
+        return (
+          (await queue.readModelAdmission(
+            key,
+            root.binding,
+            sourceKind,
+            messageId,
+            acceptedCursor,
+            tx,
+            scheduleTurn,
+          )) ??
+          (sourceKind === 'prompt'
+            ? await queue.readModelAdmission(
+                key,
+                root.binding,
+                'delegation',
+                messageId,
+                acceptedCursor,
+                tx,
+                scheduleTurn,
+              )
+            : null)
+        );
+      } catch (error) {
+        if (
+          error instanceof DataAccessError &&
+          error.code === 'authorization_denied'
+        )
+          return denied();
+        throw error;
+      }
     };
     // The native turn can reach Llm before the A4 dispatch callback persists
     // its genuine acceptance. Wait only for that original receipt.
@@ -1227,6 +1236,10 @@ export function createProductionAccountModel(
     }
     const teamEmployee = root.binding;
     const teamReturnTask = task.input.teamReturnToLead === true ? task : null;
+    const teamMemberTask =
+      task.source === 'delegation' &&
+      !teamReturnTask &&
+      task.input.teamReturnAuthorization !== undefined;
     let subagentGrantRetry: ModelDispatchRetryBudget | undefined;
     async function assertPluginGrants(
       signal: AbortSignal,
@@ -1440,7 +1453,7 @@ export function createProductionAccountModel(
               // pins. Ordinary frames reuse the live stream authority checked
               // by the gateway at enqueue, then pin the exact disclosure rows.
               let assertCurrent: (() => void) | undefined;
-              if (teamReturnTask) {
+              if (teamReturnTask || teamMemberTask) {
                 if (
                   !(await readPersonVmWakeRoster(
                     tx,
@@ -2015,14 +2028,21 @@ export function createProductionAccountModel(
         wanted.managed ||
         brandMediaAi ||
         teamReturnTask ||
+        teamMemberTask ||
         wanted.teamGrantEpoch ||
         wanted.brandMediaGrant ||
         wanted.brandMediaHistory ||
         wanted.subagentGrantEpoch ||
         wanted.skillHistoryFence
-          ? lockPluginModelDispatch
+          ? async (...args: Parameters<typeof lockPluginModelDispatch>) => {
+              if (teamMemberTask) await lockTaskAdmission(args[0], args[1]);
+              return lockPluginModelDispatch(...args);
+            }
           : undefined,
       withTeamReturnDelivery: teamReturnTask
+        ? withProtectedDelivery
+        : undefined,
+      withDelegationDelivery: teamMemberTask
         ? withProtectedDelivery
         : undefined,
       withSkillDelivery:

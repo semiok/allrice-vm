@@ -644,6 +644,7 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
       binding.preset.agentPreset,
     );
     const services = {
+      workspaceRegistry: { list: () => [] },
       agentPresets: { composedPreset: () => binding.preset.agentPreset },
       agents: { get: (id: string) => (id === agent.id ? agent : undefined) },
       attachments: { publish() {} },
@@ -843,6 +844,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     await ctx.plugin(SkillRegistry, {});
     await ctx.plugin(ToolRuntime, {});
     const services = {
+      workspaceRegistry: { list: () => [] },
       agentPresets: {
         composedPreset: () => binding.preset.agentPreset,
         register: async (definition: PresetDefinition) => {
@@ -1010,7 +1012,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     );
     expect(proveResponse.status).toBe(200);
     await expect(proveResponse.json()).resolves.toMatchObject({
-      value: { toolPrompt: 'account-employee-tool-prompt-v22' },
+      value: { toolPrompt: 'account-employee-tool-prompt-v23' },
     });
   } finally {
     await ctx.fiber.dispose();
@@ -2582,6 +2584,7 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
   const deniedSession = SessionId('delegation-denied');
   const frozenSession = SessionId('delegation-frozen');
   const missingSession = SessionId('delegation-missing');
+  let rejectProjection = false;
   const reverse = createServer((req, res) => {
     const chunks: Buffer[] = [];
     req.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
@@ -2591,6 +2594,11 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
         args: { id?: string; ids?: string[] };
       };
       reverseCalls.push({ command: body.command, args: body.args });
+      if (rejectProjection) {
+        res.writeHead(403, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ code: 'DENIED' }));
+        return;
+      }
       if (body.command === 'read-sessions') {
         const ids = body.args.ids ?? [];
         res.writeHead(200, { 'content-type': 'application/json' });
@@ -2672,6 +2680,7 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
     await ctx.plugin(SkillRegistry, {});
     await ctx.plugin(ToolRuntime, {});
     const services = {
+      workspaceRegistry: { list: () => [] },
       agentPresets: { composedPreset: () => 'fixture' },
       agents: { get: () => undefined },
       attachments: { publish() {} },
@@ -2823,6 +2832,20 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
     expect(legacy.status).toBe(200);
     expect(await legacy.json()).toEqual({ value: 'Batch delegation reply' });
     expect(reverseCalls.at(-1)?.command).toBe('read-session');
+    rejectProjection = true;
+    const item = {
+      id: allowedSession,
+      messageId: prompt.id,
+      requestId: original.requestId,
+    };
+    for (const [command, args] of [
+      ['read-delegation-result', item],
+      ['read-delegation-results', { items: [item] }],
+    ] as const) {
+      const rejected = await callControl(command, args);
+      expect(rejected.status).toBe(200);
+      expect(await rejected.json()).toEqual({ guestRead: 'DENIED' });
+    }
   } finally {
     await ctx.fiber.dispose();
     reverse.closeAllConnections();
@@ -2968,6 +2991,7 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
       binding.preset.agentPreset,
     );
     const services = {
+      workspaceRegistry: { list: () => [] },
       agentPresets: { composedPreset: () => binding.preset.agentPreset },
       agents: {
         get: (id: string) =>
@@ -3507,7 +3531,7 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
           inputModalities: imageSupported ? ['text', 'image'] : ['text'],
         }),
       },
-      workspaceRegistry: { archivedSessionIds: [] },
+      workspaceRegistry: { archivedSessionIds: [], list: () => [] },
       attachments: {
         publish() {},
         admitPromptContent: async (parts: unknown[]) => parts,

@@ -25,7 +25,15 @@ function failureCategory(exec: ToolExecution, result: ToolExecutionResult) {
       return undefined;
     // MCP failures do not always carry structured metadata. Their detail may
     // include paths, server text or changing IDs, so use the failure category.
-    return code && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'TOOL_ERROR';
+    const category =
+      code && /^[A-Z][A-Z0-9_]{0,63}$/.test(code) ? code : 'TOOL_ERROR';
+    const fields = result.error.info?.reason;
+    return fields &&
+      /^allrice-input-fields:[a-z][a-z0-9_]{0,63}(,[a-z][a-z0-9_]{0,63}){0,15}$/i.test(
+        fields,
+      )
+      ? category + ':' + fields
+      : category;
   }
   // rc.2 Bash reports a completed foreground process as a structured value,
   // including when the process exited unsuccessfully.

@@ -701,15 +701,26 @@ it('waits for a pending A2 binding before handing off to the separate model read
   expect(finish).not.toHaveBeenCalled();
 });
 
-it('waits for pending prep before starting the independent model selection', async () => {
+it('reads the admitted Team intent after a pending first read recovers the binding', async () => {
   const f = fixture();
+  const value = {
+    ...f.value,
+    teamIntent: {
+      rootSessionId: f.agent.session.id,
+      enabled: true as const,
+      grantEpoch: randomUUID(),
+      preferenceRevision: 2,
+    },
+  };
   const assemble = vi.fn(async (model: unknown) => {
-    expect(model).toBeUndefined();
-    expect(f.authority.prepFor(f.context)).toEqual(accountTurnBindingPending);
+    expect(model).toEqual(value.modelRoute);
+    expect(f.authority.prepFor(f.context)).toEqual(value);
   });
   vi.useFakeTimers();
   try {
-    f.readPrep.mockResolvedValueOnce(accountTurnBindingPending);
+    f.readPrep
+      .mockResolvedValueOnce({ ...accountTurnBindingPending })
+      .mockResolvedValueOnce(value);
     f.readLegacyBinding.mockImplementationOnce(
       () =>
         new Promise((resolve) =>
@@ -729,10 +740,22 @@ it('waits for pending prep before starting the independent model selection', asy
     expect(assemble).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(1_999);
     await prepared;
-    expect(assemble).toHaveBeenCalledExactlyOnceWith(undefined);
+    expect(assemble).toHaveBeenCalledExactlyOnceWith(value.modelRoute);
+    expect(f.readPrep).toHaveBeenCalledTimes(2);
   } finally {
     vi.useRealTimers();
   }
+});
+
+it('blocks assembly when the current Worker still cannot read the admitted intent', async () => {
+  const f = fixture();
+  const assemble = vi.fn();
+  f.readPrep.mockResolvedValue({ ...accountTurnBindingPending });
+  await expect(f.authority.withPrep(f.context, assemble)).rejects.toThrow(
+    'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+  );
+  expect(f.readPrep).toHaveBeenCalledTimes(2);
+  expect(assemble).not.toHaveBeenCalled();
 });
 
 it('links the old assembly reads to the same model owner after fallback', async () => {

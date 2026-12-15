@@ -688,26 +688,32 @@ const scheduleMutationTools = new Set([
 const memoryCallUnavailable = 'Native memory call unavailable';
 const vocationalCallUnavailable = 'Native vocational call unavailable';
 
-function confirmedWorkspaceExports(session, turn) {
-  const successful = new Set();
+function workspaceExportJournal(session, currentCallId) {
   const confirmed = [];
+  const unconfirmed = [];
+  const keys = new Map();
   const events = session.snapshotEvents();
   for (let index = events.length - 1; index >= 0; index--) {
     const { type, data } = events[index];
-    if (type === 'turn/start') break;
-    if (data.turn !== turn) continue;
+    if (type !== 'tool/result' && type !== 'tool/call') continue;
+    let turn = keys.get(data.turn);
+    if (!turn) keys.set(data.turn, (turn = new Set()));
     if (type === 'tool/result' && !data.message.isError)
-      successful.add(data.message.toolCallId);
-    if (
-      type === 'tool/call' &&
-      data.name === workspaceExportTool &&
-      successful.delete(data.callId)
-    ) {
-      confirmed.push(data.callId);
-      if (confirmed.length === 64) break;
+      turn.add(data.message.toolCallId);
+    if (type === 'tool/call' && data.name === workspaceExportTool) {
+      const delivered = turn.delete(data.callId);
+      if (data.callId !== currentCallId) {
+        const calls = delivered ? confirmed : unconfirmed;
+        if (calls.length < 64)
+          calls.push({ turn: data.turn, callId: data.callId });
+      }
+      if (confirmed.length === 64 && unconfirmed.length === 64) break;
     }
   }
-  return confirmed;
+  return {
+    confirmedWorkspaceExportCalls: confirmed,
+    priorUnconfirmedWorkspaceExportCalls: unconfirmed,
+  };
 }
 const unknownMemoryText =
   'Memory outcome is unknown. Do not retry. Check current entries in 员工记忆';
@@ -1549,7 +1555,7 @@ export function observeNativePrompts(
           /^sha256:[a-f0-9]{64}$/.test(reply.skillSource.revision)
         )
           resourceReceipt = reply;
-        if (vocational && reply?.outcome === 'unknown') {
+        if (reply?.outcome === 'unknown') {
           inputRejection = { code: 'TOOL_OUTCOME_UNKNOWN', text: reply.text };
           return null;
         }
@@ -1599,12 +1605,8 @@ export function observeNativePrompts(
                 executionSessionRef: session.id,
                 executionParentRef: null,
                 dispatch: { kind: 'sealed-handler', version },
-                ...(call.name === workspaceExportTool && {
-                  confirmedWorkspaceExportCalls: confirmedWorkspaceExports(
-                    session,
-                    attempt.turn,
-                  ),
-                }),
+                ...(call.name === workspaceExportTool &&
+                  workspaceExportJournal(session, call.callId)),
               },
               exec.signal,
               { value: args },
@@ -1697,8 +1699,8 @@ export function observeNativePrompts(
                 currentMemoryTools(attempt.memoryToolWitness)
               ) {
                 if (remember && isUnknownMemoryResult(ref))
-                  return (
-                    observer.rememberOutcomeUnknown ?? unknownMemoryReply(ref)
+                  return acceptReply(
+                    observer.rememberOutcomeUnknown ?? unknownMemoryReply(ref),
                   );
                 return inHost ? acceptReply(ref) : ref;
               }
@@ -1767,7 +1769,20 @@ export function observeNativePrompts(
             content: [{ type: 'text', text: 'Error: ' + text }],
           };
         }
-        const { code, text } = inputRejection;
+        const { code, text, fields } = inputRejection;
+        const names = Array.isArray(fields)
+          ? [
+              ...new Set(
+                fields.filter(
+                  (value) =>
+                    typeof value === 'string' &&
+                    /^[a-z][a-z0-9_]{0,63}$/i.test(value),
+                ),
+              ),
+            ]
+              .sort()
+              .slice(0, 16)
+          : [];
         const content = [{ type: 'text', text: 'Error: ' + text }];
         if (resourceReceipt === inputRejection)
           recordSkillResource?.(
@@ -1779,7 +1794,16 @@ export function observeNativePrompts(
           );
         return {
           ...result,
-          error: { message: text, info: { name: 'Error', code } },
+          error: {
+            message: text,
+            info: {
+              name: 'Error',
+              code,
+              ...(names.length && {
+                reason: 'allrice-input-fields:' + names.join(','),
+              }),
+            },
+          },
           content,
         };
       }
