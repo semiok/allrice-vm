@@ -50,6 +50,13 @@ vi.mock('@allrice/database', async (original) => ({
 type WorkbenchOwnerRuntime = Parameters<
   typeof createStageAAccountWorkbenchOwner
 >[0]['runtime'];
+type WorkbenchControl = Awaited<
+  ReturnType<WorkbenchOwnerRuntime['runningControl']>
+>;
+type FixtureControl = Pick<WorkbenchControl, 'host' | 'jobId'> &
+  Partial<Omit<WorkbenchControl, 'host' | 'jobId' | 'history'>> & {
+    history?: Partial<NonNullable<WorkbenchControl['history']>>;
+  };
 
 async function fixture(
   waitForStartupMemory?: VmStartupMemoryWait,
@@ -68,9 +75,7 @@ async function fixture(
     mux?: DEntryAccountDocument['mux'];
     publishedDirectoryRootIds?: () => string[];
     checkWorkbenchRoute?: WorkbenchOwnerRuntime['checkWorkbenchRoute'];
-    control?: Partial<
-      Awaited<ReturnType<WorkbenchOwnerRuntime['runningControl']>>
-    >;
+    control?: Partial<FixtureControl>;
   },
 ) {
   const root: DEntryAccountWorkbenchRoot = {
@@ -138,7 +143,7 @@ async function fixture(
   const read = vi.fn<() => Promise<{ phase: string } | null>>(async () => ({
     phase: 'running',
   }));
-  const runningControl = vi.fn(async () => ({
+  const runningControl = vi.fn<() => Promise<FixtureControl>>(async () => ({
     host,
     jobId,
     ...options?.control,
@@ -907,11 +912,10 @@ it('updates the carrier for a committed selection and a current status directory
 });
 
 it('reuses the authenticated Guest enrollment for a new blank root until the employee revision changes', async () => {
-  type Control = Awaited<ReturnType<WorkbenchOwnerRuntime['runningControl']>>;
   const enrollEmployee = vi.fn(async () => 'native-workspace');
   const control = {
     revoked: new AbortController().signal,
-    sessions: {} as Control['sessions'],
+    sessions: {} as WorkbenchControl['sessions'],
     enrollEmployee,
   };
   const open = vi.fn();
@@ -930,7 +934,10 @@ it('reuses the authenticated Guest enrollment for a new blank root until the emp
       _observe,
       read,
     ) => {
-      await check({ ...control, host, jobId } as Control, active);
+      await check(
+        { ...control, host, jobId } as unknown as WorkbenchControl,
+        active,
+      );
       if (read) await read({} as Parameters<typeof read>[0], active);
     },
   });
