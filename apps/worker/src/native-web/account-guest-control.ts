@@ -69,6 +69,7 @@ import {
   logAccountAttachment,
 } from './attachment-diagnostics.js';
 import {
+  accountGuestReadFailure,
   createAccountGuestBrandMedia,
   createAccountGuestDelegationTool,
   createAccountGuestTurnReader,
@@ -764,6 +765,7 @@ export async function apply(ctx: Context, config: Configuration) {
     const scope: typeof NativeScope = await import(
       pathToFileURL(fromCli.resolve('@deepseek-ai/dsh-scope')).href
     );
+    const tools = await loadAccountGoalTools(ctx, config.cliPath);
     return installAccountGoalGuest(ctx, {
       host,
       lifetime: closing.signal,
@@ -771,12 +773,17 @@ export async function apply(ctx: Context, config: Configuration) {
       runLinux: guest.linux.run,
       parseCommand: commands.parseCommand,
       carrierKeyOf: scope.carrierKeyOf,
-      tools: await loadAccountGoalTools(ctx, config.cliPath),
+      tools,
       authorize(args, signal) {
         return goalControl('authorize-goal', args, signal);
       },
       authorizeRound(scope, signal) {
-        return goalControl('authorize-goal-round', { scope }, signal);
+        return goalControl(
+          'authorize-goal-round',
+          { scope },
+          signal,
+          tools.HarnessError,
+        );
       },
       recordMutation(receipt, signal) {
         return goalControl(
@@ -791,10 +798,15 @@ export async function apply(ctx: Context, config: Configuration) {
     command: 'authorize-goal' | 'authorize-goal-round' | 'record-goal-mutation',
     args: object,
     caller: AbortSignal,
+    ToolError?: typeof NativeLlm.HarnessError,
   ) {
     const signal = AbortSignal.any([caller, AbortSignal.timeout(3_000)]);
     const response = await reverse(command, args, signal);
     if (response.status !== 204) {
+      if (ToolError) {
+        const failure = await accountGuestReadFailure(response);
+        throw new ToolError('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED', failure.code);
+      }
       await response.body?.cancel();
       throw Error('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
     }

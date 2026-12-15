@@ -268,6 +268,35 @@ export class AccountGuestReadError extends Error {
   }
 }
 
+export async function accountGuestReadFailure(response: Response) {
+  if (response.status === 499) {
+    await response.body?.cancel();
+    return new AccountGuestReadError('CANCELLED');
+  }
+  if (
+    response.status === 409 ||
+    response.status === 429 ||
+    response.status >= 500
+  ) {
+    await response.body?.cancel();
+    return new AccountGuestReadError('UNAVAILABLE');
+  }
+  if (
+    response.status === 403 &&
+    response.headers.get('content-type')?.startsWith('application/json')
+  ) {
+    const error: unknown = await response.json();
+    if (
+      error &&
+      typeof error === 'object' &&
+      'code' in error &&
+      (error.code === 'DENIED' || error.code === 'STALE_BINDING')
+    )
+      return new AccountGuestReadError('DENIED');
+  } else await response.body?.cancel();
+  return new AccountGuestReadError('INVALID_RESPONSE');
+}
+
 /** The two read-only A2 session projections share the egress error contract.
  * A proxy status alone does not prove that the bound Guest was revoked. */
 export async function readAccountGuestSessionProjection<T>(
@@ -307,34 +336,7 @@ export async function readAccountGuestSessionProjection<T>(
           retried = true;
           continue;
         }
-        if (!response.ok) {
-          if (response.status === 499) {
-            await response.body?.cancel();
-            throw new AccountGuestReadError('CANCELLED');
-          }
-          if (
-            response.status === 409 ||
-            response.status === 429 ||
-            response.status >= 500
-          ) {
-            await response.body?.cancel();
-            throw new AccountGuestReadError('UNAVAILABLE');
-          }
-          if (
-            response.status === 403 &&
-            response.headers.get('content-type')?.startsWith('application/json')
-          ) {
-            const error: unknown = await response.json();
-            if (
-              error &&
-              typeof error === 'object' &&
-              'code' in error &&
-              (error.code === 'DENIED' || error.code === 'STALE_BINDING')
-            )
-              throw new AccountGuestReadError('DENIED');
-          } else await response.body?.cancel();
-          throw new AccountGuestReadError('INVALID_RESPONSE');
-        }
+        if (!response.ok) throw await accountGuestReadFailure(response);
         const value: unknown = await response.json();
         active.signal.throwIfAborted();
         return { value: parse(value), headers: response.headers };
