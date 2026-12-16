@@ -357,6 +357,7 @@ function firstWriteReason(error: unknown): ModelFirstWriteReason | undefined {
       while (error instanceof Error && !seen.has(error)) {
         seen.add(error);
         if ('code' in error && error.code === code) {
+          // r1-exempt(external-text): PostgreSQL shares 55P03 between NOWAIT and lock timeouts. Its fixed prefix only labels the diagnostic.
           if (
             code === '55P03' &&
             error.message.startsWith('could not obtain lock on ')

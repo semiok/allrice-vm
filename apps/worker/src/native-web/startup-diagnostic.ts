@@ -218,10 +218,12 @@ export function nativeFirstWriteDiagnostic(
         message === 'D_ENTRY_ACCOUNT_HOST_FENCE'
       )
         return 'authorization_denied';
-      if (code === '55P03')
+      if (code === '55P03') {
+        // r1-exempt(external-text): PostgreSQL shares 55P03 between NOWAIT and lock timeouts. Its fixed prefix only labels the diagnostic.
         return message.startsWith('could not obtain lock on ')
           ? 'authority_lease_busy'
           : 'lock_timeout';
+      }
       if (code === '57014')
         return message === 'canceling statement due to statement timeout'
           ? 'statement_timeout'
