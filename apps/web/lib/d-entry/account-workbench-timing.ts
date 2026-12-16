@@ -8,7 +8,7 @@ export const accountPrepareRequestTimeoutMs = 13_000;
 // held the connection >= 5s (genuine Worker 8s long poll) re-polls after 250ms.
 // Immediate replies (< 5s, e.g. newly created attempt, Worker version skew, or
 // transient errors) back off 1s -> 2s -> 3s to avoid 4 req/s polling storms.
-const accountLongPollObservedThresholdMs = 5_000;
+export const accountLongPollObservedThresholdMs = 5_000;
 const accountLongPollNextDelayMs = 250;
 const accountShortReplyBackoffMs = [1_000, 2_000, 3_000] as const;
 

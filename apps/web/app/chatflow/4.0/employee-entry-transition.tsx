@@ -16,7 +16,9 @@ import {
   type DEntrySelectionInput,
 } from '@allrice/contracts';
 import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
+import { waitForPrewarmPoll } from '../../../lib/d-entry/entry-client';
 import {
+  accountLongPollObservedThresholdMs,
   accountPrepareRequestTimeoutMs,
   readAccountReply,
   waitForAccountPreparation,
