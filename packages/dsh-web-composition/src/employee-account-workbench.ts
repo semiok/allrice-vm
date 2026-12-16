@@ -50,7 +50,10 @@ import {
   type EmployeeSidebarSnapshot,
 } from './employee-sidebar';
 import { createEmployeeSidebarStatus } from './employee-sidebar-status';
-import { isEmployeeSessionVisible } from '../../../apps/web/app/chatflow/employee-navigation';
+import {
+  draftReplayCookie,
+  isEmployeeSessionVisible,
+} from '../../../apps/web/app/chatflow/employee-navigation';
 import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots';
 import type {
   BrandMediaCalendar,
@@ -1012,7 +1015,7 @@ export function bindEmployeeAccountWorkbench(
             reasoningEffort: model.reasoning?.defaultEffort,
           })),
         );
-        return { options, current: result.value.default };
+        return { options, defaultModel: result.value.default };
       }
 
       function firstMessageTitle(text: string) {
@@ -1064,19 +1067,38 @@ export function bindEmployeeAccountWorkbench(
         const attempt = new AbortController();
         let attachments: ReturnType<ConversationController['createDrafts']> =
           [];
-        const create = !owner.threadId || input.failure === 'retry-create';
+        const create = !owner.threadId;
+        const replaying = !create && input.failure === 'retry-create';
         try {
-          const rootView = await select(
-            {
-              workspaceId: view.scope.workspaceId,
-              employeeInstanceId: view.scope.employeeInstanceId,
-              threadId: create ? undefined : owner.threadId,
-            },
-            create,
-            'user',
-            view.signal,
-            { localDraft: owner },
-          );
+          const { workspaceId, employeeInstanceId } = view.scope;
+          const marker =
+            replaying && owner.threadId && port.accountId
+              ? draftReplayCookie(
+                  port.accountId,
+                  workspaceId,
+                  employeeInstanceId,
+                  owner.threadId,
+                )
+              : undefined;
+          if (replaying && !marker) throw Error('Draft replay unavailable');
+          const cookieScope =
+            'Path=/api/v1/d-entry/account/select; SameSite=Strict' +
+            (location.protocol === 'https:' ? '; Secure' : '');
+          let rootView: EmployeeAccountActiveRoot | null | undefined;
+          try {
+            if (marker)
+              document.cookie = `${marker.name}=${marker.value}; ${cookieScope}; Max-Age=30`;
+            rootView = await select(
+              { workspaceId, employeeInstanceId, threadId: owner.threadId },
+              create,
+              'user',
+              view.signal,
+              { localDraft: owner },
+            );
+          } finally {
+            if (marker)
+              document.cookie = `${marker.name}=; ${cookieScope}; Max-Age=0`;
+          }
           view.signal.throwIfAborted();
           if (!rootView || getSelected() !== rootView)
             throw Error('Draft root unavailable');
@@ -1117,7 +1139,7 @@ export function bindEmployeeAccountWorkbench(
                 if (current.root === rootView && !current.busy) return current;
               },
               teamDock.subscribe,
-              readySignal,
+              AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
             );
             if (!preference.granted && preference.historyGrant === false)
               return;
@@ -1160,29 +1182,32 @@ export function bindEmployeeAccountWorkbench(
               port.isHostSelectionCurrent?.(root.target) === false
             )
               throw Error('Draft model unavailable');
-            owner.modelDefault ??= catalog.current;
+            owner.modelDefault ??= catalog.defaultModel;
             const wanted = input.model
               ? catalog.options.find(({ key }) => key === input.model?.key)
               : owner.modelDefault;
             if (!wanted) throw Error('Draft model unavailable');
-            if (owner.pendingModel) {
-              if (!sameDraftModel(catalog.current, owner.pendingModel))
-                throw Error('Draft model result unconfirmed');
+            const choose = async (model: DraftModelSelection) => {
+              signal.throwIfAborted();
+              owner.pendingModel = model;
+              const chosen = await native.remote.session.selectModel({
+                sessionId: id,
+                provider: model.provider,
+                model: model.model,
+                reasoningEffort: model.reasoningEffort,
+              });
               owner.pendingModel = undefined;
-            }
-            if (sameDraftModel(catalog.current, wanted)) return;
-            const { provider, model, reasoningEffort } = wanted;
-            signal.throwIfAborted();
-            owner.pendingModel = wanted;
-            const chosen = await native.remote.session.selectModel({
-              sessionId: id,
-              provider,
-              model,
-              reasoningEffort,
-            });
-            owner.pendingModel = undefined;
-            if (!chosen.ok || !sameDraftModel(chosen.value.selected, wanted))
-              throw Error('Draft model unavailable');
+              if (!chosen.ok || !sameDraftModel(chosen.value.selected, model))
+                throw Error('Draft model unavailable');
+            };
+            if (
+              owner.pendingModel &&
+              !sameDraftModel(owner.pendingModel, wanted)
+            )
+              await choose(owner.pendingModel);
+            // The catalog default is an authorized reset target. It does not
+            // report the employee's current persisted choice.
+            await choose(wanted);
           };
           const queue = taskQueue;
           if (!queue) throw Error('Draft queue unavailable');
@@ -1294,7 +1319,7 @@ export function bindEmployeeAccountWorkbench(
               failure: owner.receivedCreation
                 ? 'prepare'
                 : owner.threadId
-                  ? create
+                  ? create || replaying
                     ? 'check'
                     : 'retry-create'
                   : 'create',
@@ -1910,14 +1935,9 @@ export function bindEmployeeAccountWorkbench(
           !request.signal.aborted
         )
           return;
-        const originalOperationId = create ? localDraft?.threadId : undefined;
-        const independent = Boolean(
-          options.draft || (localDraft && !originalOperationId),
-        );
-        const anchor = originalOperationId && activeRoot()?.target.threadId;
-        let historicalThreadId =
-          anchor && anchor !== originalOperationId ? anchor : undefined;
-        if (create && source === 'user' && !independent && !localDraft) {
+        const independent = Boolean(options.draft || localDraft);
+        let historicalThreadId: string | undefined;
+        if (create && source === 'user' && !independent) {
           const view = getSelected();
           const root = view?.root;
           const prompt = root && port.firstPrompt?.read(root);
@@ -2643,15 +2663,6 @@ export function bindEmployeeAccountWorkbench(
                   ...(create && {
                     reusableBlank,
                     onCreationClaimed(threadId) {
-                      // After exact readback, the public intent can reclaim the
-                      // original UUID. The callback runs before the Host write.
-                      if (
-                        originalOperationId &&
-                        threadId !== originalOperationId
-                      )
-                        throw Error(
-                          'Original draft creation intent unavailable',
-                        );
                       if (request?.controller !== current || signal.aborted)
                         return;
                       if (localDraft) {

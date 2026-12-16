@@ -11694,6 +11694,103 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /选择模型，当前.*Codex OAuth.*High/,
           });
           await selectedModel.waitFor();
+          async function readFixtureTeamIntent(
+            binding: Awaited<ReturnType<typeof authorizeFixturePrompt>>,
+          ) {
+            const rootSessionId = binding.nativeSessionId;
+            const epoch = await db.begin((tx) =>
+              readTeamTaskPluginGrant(tx, binding),
+            );
+            const saved =
+              epoch && antEpochs.get(rootSessionId) === epoch
+                ? antPreferences.get(rootSessionId)
+                : undefined;
+            return saved?.enabled && epoch
+              ? {
+                  rootSessionId,
+                  enabled: true as const,
+                  preferenceRevision: saved.revision,
+                  grantEpoch: epoch,
+                }
+              : {
+                  rootSessionId,
+                  enabled: false as const,
+                  preferenceRevision: saved?.revision ?? 0,
+                };
+          }
+
+          function startDraftPromptRuntime() {
+            const accepted = new Map<
+              string,
+              Extract<DEntryTaskInboxReceipt, { kind: 'accepted' }>
+            >();
+            const next = createAccountTaskRuntime({
+              host: hostKey,
+              lifetime: active,
+              store: accountStore,
+              authorizePrompt: authorizeFixturePrompt,
+              readTeamIntent: readFixtureTeamIntent,
+              businessProof: {
+                assertSource: unexpected,
+                assertBuiltinModule: unexpected,
+                assertScheduleAdmission: unexpected,
+              },
+              ports: {
+                sessionAuthority: {
+                  async dispatch(login, _host, _target, id, signal, send) {
+                    const { preset } = await authorizeFixturePrompt(login, id);
+                    return send(id, signal, {
+                      current: preset,
+                      currentContext: async () => login,
+                    });
+                  },
+                },
+                sessionNative: {
+                  ensurePreset: unexpected,
+                  create: unexpected,
+                  inspect: unexpected,
+                  selectBlankPreset: unexpected,
+                },
+                recoveryAuthority: { withCurrent: unexpected },
+                nativeInbox: {
+                  async send(task, signal) {
+                    await expect(
+                      guestRpc('session/prompt', {
+                        request: task.input.request,
+                      }),
+                    ).resolves.toEqual({ accepted: true });
+                    signal.throwIfAborted();
+                    const id = task.attempt!.attemptId;
+                    const receipt = {
+                      kind: 'accepted' as const,
+                      executionId: task.id,
+                      attemptId: id,
+                      receiptId: id,
+                      messageId: id,
+                      cursor: 1,
+                    };
+                    accepted.set(task.id, receipt);
+                    return receipt;
+                  },
+                  async observe(task) {
+                    const receipt = accepted.get(task.id);
+                    if (!receipt) return { kind: 'unknown' };
+                    // This fixture owns the queue lifecycle after genuine Guest intake.
+                    return {
+                      ...receipt,
+                      kind: 'succeeded',
+                      acceptance: receipt,
+                      terminalTurn: 1,
+                    };
+                  },
+                  resume: unexpected,
+                },
+              },
+            });
+            taskForBrowserRpc = taskRuntime = next;
+            return next;
+          }
+
           async function expectDraftTeamMode(
             nativeSessionId: string,
             enabled: boolean,
@@ -11810,6 +11907,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const releasePrompt = Promise.withResolvers<void>();
               let nativePrompts = 0;
               const recovered = explicitCreates[1]!;
+              await taskQueue.configureAccount(viewerId, 2);
+              const draftRuntime = startDraftPromptRuntime();
               const holdFirst = async (route: Route) => {
                 const body = route.request().postDataJSON();
                 if (body.endpoint !== 'session/prompt' || body.promptReceipt)
@@ -11880,6 +11979,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               } finally {
                 releasePrompt.resolve();
                 await page.unroute(teamRpcUrl, holdFirst);
+                await draftRuntime.close();
               }
             } finally {
               await page.unroute(selectUrl, failOpen);
@@ -12301,28 +12401,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             lifetime: active,
             store: accountStore,
             authorizePrompt: authorizeFixturePrompt,
-            async readTeamIntent(binding) {
-              const rootSessionId = binding.nativeSessionId;
-              const epoch = await db.begin((tx) =>
-                readTeamTaskPluginGrant(tx, binding),
-              );
-              const saved =
-                epoch && antEpochs.get(rootSessionId) === epoch
-                  ? antPreferences.get(rootSessionId)
-                  : undefined;
-              return saved?.enabled && epoch
-                ? {
-                    rootSessionId,
-                    enabled: true,
-                    preferenceRevision: saved.revision,
-                    grantEpoch: epoch,
-                  }
-                : {
-                    rootSessionId,
-                    enabled: false,
-                    preferenceRevision: saved?.revision ?? 0,
-                  };
-            },
+            readTeamIntent: readFixtureTeamIntent,
             businessProof: {
               assertSource: unexpected,
               assertBuiltinModule: unexpected,
@@ -12554,6 +12633,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await offSwitch.getAttribute('aria-checked')).toBe('false');
           const offText = '请单独整理这份资料，保留每条记录的来源。';
           await offDraft.getByRole('textbox').fill(offText);
+          const offRuntime = startDraftPromptRuntime();
           const creationsBeforeOff = explicitCreates.length;
           const replayAttempts: string[] = [];
           const denyFirst = async (route: Route) => {
@@ -12566,8 +12646,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (
               replayAttempts.length === 1 &&
               data.selection.threadId === replayAttempts[0]
-            )
-              return route.fulfill({ status: 404 });
+            ) {
+              const { cookie } = await route.request().allHeaders();
+              if (
+                !cookie?.includes(
+                  `allrice-draft-replay-${data.selection.threadId}=`,
+                )
+              )
+                return route.fulfill({ status: 404 });
+              replayAttempts.push(data.selection.threadId);
+            }
             return route.fallback();
           };
           await page.route(selectUrl, denyFirst);
@@ -12604,6 +12692,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(
             antPreferences.get(offRoot.nativeSessionId)?.enabled ?? false,
           ).toBe(false);
+          await offRuntime.close();
           await navigateTo(createdUrl);
           await createdEditor.waitFor();
           await teamReady.waitFor();

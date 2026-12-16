@@ -1,5 +1,6 @@
 import { Buffer } from 'node:buffer';
 import { setTimeout as delay } from 'node:timers/promises';
+import { draftReplayCookie } from '../../app/chatflow/employee-navigation';
 import {
   DEntryDelegationStatusRequestSchema,
   DEntryDelegationStatusSchema,
@@ -670,8 +671,33 @@ export async function controlAccountWorkbench(
           fields.selection.workspaceId,
         );
         measure(fields.timingId, 'forward');
+        const { workspaceId, employeeInstanceId, threadId } = fields.selection;
+        const replayCookie =
+          fields.navigation && !fields.operationId && threadId
+            ? draftReplayCookie(
+                fields.accountId,
+                workspaceId,
+                employeeInstanceId,
+                threadId,
+              )
+            : undefined;
+        const replay =
+          replayCookie &&
+          request.headers
+            .get('cookie')
+            ?.split(';')
+            .some(
+              (value) =>
+                value.trim() === `${replayCookie.name}=${replayCookie.value}`,
+            );
+        // Use the normal creation admission with the original ID and the fresh
+        // navigation ticket from exact selection. The marker grants no access.
         const upstream = await requestAccountWorkbench(input, operation, {
           ...fields,
+          ...(replay && {
+            selection: { workspaceId, employeeInstanceId },
+            operationId: threadId,
+          }),
           portalExpiresAt,
         });
         if (accountRenewal(upstream))

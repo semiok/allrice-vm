@@ -35,6 +35,18 @@ export const employeeAccent = resolveEmployeeAccent;
 
 export const employeeSessionPreviewLimit = 5;
 
+export function draftReplayCookie(
+  accountId: string,
+  workspaceId: string,
+  employeeInstanceId: string,
+  threadId: string,
+) {
+  return {
+    name: `allrice-draft-replay-${threadId}`,
+    value: `${accountId}.${workspaceId}.${employeeInstanceId}`,
+  };
+}
+
 /** Pinned, selected and running work take preview slots, never extra rows. */
 export function employeeSessionPreview(
   sessions: readonly SessionNode[],

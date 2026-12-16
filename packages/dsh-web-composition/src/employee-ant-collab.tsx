@@ -788,15 +788,40 @@ export function bindEmployeeAntCollab(
     subscribe,
     getSnapshot: () => snapshot,
     async readPreference(owns, caller) {
-      if (!ownsCurrent(owns) || !granted || !read || caller.aborted) return;
+      if (
+        !ownsCurrent(owns) ||
+        !granted ||
+        !read ||
+        caller.aborted ||
+        snapshot.busy
+      )
+        return;
+      const owner = read;
+      const version = preferenceVersion;
+      const previous = state;
       const signal = AbortSignal.any([
         owns.signal,
-        read.signal,
+        owner.signal,
         caller,
         AbortSignal.timeout(teamGrantResponseMs),
       ]);
       const next = await readOrWrite(owns.root.target, undefined, signal);
-      if (!signal.aborted && ownsCurrent(owns) && granted) return next;
+      if (
+        !signal.aborted &&
+        ownsCurrent(owns) &&
+        granted &&
+        !snapshot.busy &&
+        read === owner &&
+        version === preferenceVersion &&
+        (!state ||
+          (state.grantEpoch === next.grantEpoch &&
+            state.revision <= next.revision)) &&
+        (state === previous ||
+          (state?.revision === next.revision &&
+            state.grantEpoch === next.grantEpoch &&
+            state.enabled === next.enabled))
+      )
+        return next;
     },
     setEnabled,
     retry(owns) {

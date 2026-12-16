@@ -50,6 +50,37 @@ const stamp = '1'.repeat(64);
 const accountId = '00000000-0000-4000-8000-000000000007';
 const vmId = '00000000-0000-4000-8000-000000000008';
 
+it.each([true, false])(
+  'forwards an exact draft replay only with its scoped marker (%s)',
+  async (matching) => {
+    const cookie = `allrice-draft-replay-${selection.threadId}=${matching ? accountId : vmId}.${selection.workspaceId}.${selection.employeeInstanceId}`;
+    const navigation = { connectionId: vmId, sequence: 3 };
+    const replay = new Request(
+      'https://allrice.test/api/v1/d-entry/account/select',
+      {
+        method: 'POST',
+        headers: {
+          origin: 'https://allrice.test',
+          'content-type': 'application/json',
+          cookie,
+        },
+        body: JSON.stringify({ accountId, navigation, selection }),
+      },
+    );
+    requestAccount.mockResolvedValueOnce(new Response(null, { status: 503 }));
+    await controlAccountWorkbench(replay, 'select');
+    expect(requestAccount).toHaveBeenCalledTimes(1);
+    const forwarded = requestAccount.mock.calls[0]?.[2];
+    expect(forwarded).toMatchObject({ accountId, navigation });
+    expect(forwarded.operationId).toBe(
+      matching ? selection.threadId : undefined,
+    );
+    expect(forwarded.selection.threadId).toBe(
+      matching ? undefined : selection.threadId,
+    );
+  },
+);
+
 function request(suffix = query, destination = 'document') {
   return new Request('https://allrice.test/chatflow/4.0/account?' + suffix, {
     headers: {
