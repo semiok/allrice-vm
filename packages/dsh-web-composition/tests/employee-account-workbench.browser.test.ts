@@ -34,6 +34,7 @@ import {
   OfficialSkillViewSchema,
   accountNativeProfileRestrictions,
   dEntryEmployeeAgentPresetId,
+  dEntryNewSessionTitle,
   readDEntryAdmittedTeamIntent,
 } from '@allrice/contracts';
 import type {
@@ -3678,7 +3679,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 {
                   workspaceId,
                   employeeInstanceId: target.employeeInstanceId,
-                  title: '新会话',
+                  title: dEntryNewSessionTitle,
                 },
                 { executionGeneration: '4.0', sessionId: operationId },
               );
@@ -3708,7 +3709,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               directory.workspace.sessions.push({
                 ...previous,
                 id: threadId,
-                title: '新会话',
+                title: dEntryNewSessionTitle,
               });
               directory.roots.push(root);
               directory.revision++;
@@ -11822,11 +11823,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(recovered.employeeInstanceId).toBe(
                   created.employeeInstanceId,
                 );
-                await sessionRow(recovered.threadId)
-                  .getByText(Array.from(text).slice(0, 36).join('') + '…', {
-                    exact: true,
-                  })
-                  .waitFor();
+                const recoveredRow = sessionRow(recovered.threadId);
+                const expectedTitle =
+                  Array.from(text).slice(0, 36).join('') + '…';
+                await expect
+                  .poll(async () =>
+                    (await recoveredRow.count())
+                      ? (await recoveredRow.innerText()).split('\n')[0]
+                      : '',
+                  )
+                  .toBe(expectedTitle);
                 await waitForThreadAddress(recovered.threadId);
                 expect(nativePrompts).toBe(1);
                 releasePrompt.resolve();
@@ -11842,7 +11848,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ).toBe(0);
                 const renamed = '已核对的清单';
                 await renameAccountSessionFromConversation(page, renamed);
-                await sessionRow(recovered.threadId)
+                await recoveredRow
                   .getByText(renamed, { exact: true })
                   .waitFor();
                 expect(explicitCreates).toHaveLength(2);
