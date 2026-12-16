@@ -390,6 +390,33 @@ export async function primeAccountEntry(
   }
 }
 
+/** Decode a replay marker on a selection that already passed Web authentication. */
+export function accountDraftSelection<
+  T extends z.infer<typeof accountSelectSchema>,
+>(fields: T, cookie: string | null | undefined): T {
+  const { workspaceId, employeeInstanceId, threadId } = fields.selection;
+  if (!fields.navigation || fields.operationId || !threadId) return fields;
+  const marker = draftReplayCookie(
+    fields.accountId,
+    workspaceId,
+    employeeInstanceId,
+    threadId,
+  );
+  if (
+    !cookie
+      ?.split(';')
+      .some((value) => value.trim() === `${marker.name}=${marker.value}`)
+  )
+    return fields;
+  // Use the normal creation admission with the original ID and the fresh
+  // navigation ticket from exact selection. The marker grants no access.
+  return {
+    ...fields,
+    selection: { workspaceId, employeeInstanceId },
+    operationId: threadId,
+  };
+}
+
 export async function controlAccountWorkbench(
   request: Request,
   operation: string,
@@ -671,33 +698,8 @@ export async function controlAccountWorkbench(
           fields.selection.workspaceId,
         );
         measure(fields.timingId, 'forward');
-        const { workspaceId, employeeInstanceId, threadId } = fields.selection;
-        const replayCookie =
-          fields.navigation && !fields.operationId && threadId
-            ? draftReplayCookie(
-                fields.accountId,
-                workspaceId,
-                employeeInstanceId,
-                threadId,
-              )
-            : undefined;
-        const replay =
-          replayCookie &&
-          request.headers
-            .get('cookie')
-            ?.split(';')
-            .some(
-              (value) =>
-                value.trim() === `${replayCookie.name}=${replayCookie.value}`,
-            );
-        // Use the normal creation admission with the original ID and the fresh
-        // navigation ticket from exact selection. The marker grants no access.
         const upstream = await requestAccountWorkbench(input, operation, {
-          ...fields,
-          ...(replay && {
-            selection: { workspaceId, employeeInstanceId },
-            operationId: threadId,
-          }),
+          ...accountDraftSelection(fields, request.headers.get('cookie')),
           portalExpiresAt,
         });
         if (accountRenewal(upstream))

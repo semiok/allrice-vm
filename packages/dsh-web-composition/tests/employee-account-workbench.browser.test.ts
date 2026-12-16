@@ -28,7 +28,7 @@ import {
 import { resolveAccountModelRoute } from '../../../apps/worker/src/native-web/account-model-selection';
 import { renderEmployeeInstructions } from '../../../apps/worker/src/native-web/employee-instructions';
 import { createProductionAccountCarrier } from '../../../apps/worker/src/native-web/production-account-carrier';
-import { controlAccountWorkbench } from '../../../apps/web/lib/d-entry/account-workbench-http';
+import { accountDraftSelection } from '../../../apps/web/lib/d-entry/account-workbench-http';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
   employeeColorPalette,
@@ -4212,34 +4212,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const fields = JSON.parse(
                   Buffer.concat(input).toString('utf8'),
                 );
-                const replay =
-                  operation === 'select' &&
-                  request.headers.cookie?.includes(
-                    `allrice-draft-replay-${fields.selection?.threadId}=`,
-                  );
-                let result: Response;
-                if (replay) {
-                  // The other fixture routes use a thin gateway. Exercise the
-                  // production replay translation and its auth checks directly.
-                  const headers = new Headers();
-                  for (const [name, values] of Object.entries(
-                    request.headersDistinct,
-                  ))
-                    for (const value of values ?? [])
-                      headers.append(name, value);
-                  result = await accountCookie.run(session, () =>
-                    controlAccountWorkbench(
-                      new Request(url, {
-                        method: 'POST',
-                        headers,
-                        body: Buffer.concat(input).toString('utf8'),
-                      }),
-                      operation,
-                    ),
-                  );
-                } else {
-                  result = await workerPost(operation, fields, session);
-                }
+                const forwarded =
+                  operation === 'select'
+                    ? accountDraftSelection(fields, request.headers.cookie)
+                    : fields;
+                const result = await workerPost(operation, forwarded, session);
                 const bytes = Buffer.from(await result.arrayBuffer());
                 const contentType =
                   result.headers.get('content-type') ??
@@ -11916,6 +11893,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
               await localTeam.waitFor();
               expect(await localTeam.getAttribute('aria-checked')).toBe('true');
+              const modelSelector = local.getByLabel('选择模型', {
+                exact: true,
+              });
+              await modelSelector.click();
+              await page
+                .getByRole('option')
+                .filter({ hasNotText: /^(沿用当前模型|默认模型)$/ })
+                .first()
+                .click();
+              await modelSelector.click();
+              await page
+                .getByRole('option', { name: '默认模型', exact: true })
+                .click();
               await local.getByRole('textbox').fill(text);
               await local.getByRole('button', { name: '发送消息' }).click();
               const recheck = local.getByRole('button', {
@@ -11934,17 +11924,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const promptArrived = Promise.withResolvers<void>();
               const releasePrompt = Promise.withResolvers<void>();
               let nativePrompts = 0;
+              let defaultModelWrite: string | undefined;
               const recovered = explicitCreates[1]!;
               await taskQueue.configureAccount(viewerId, 2);
               const draftRuntime = startDraftPromptRuntime();
               const holdFirst = async (route: Route) => {
                 const body = route.request().postDataJSON();
+                if (body.endpoint === 'session/selectModel') {
+                  const { request } = JSON.parse(body.envelope).payload.args;
+                  defaultModelWrite = request.sessionId;
+                }
                 if (body.endpoint !== 'session/prompt' || body.promptReceipt)
                   return route.fallback();
                 const { request } = JSON.parse(body.envelope).payload.args;
                 if (request.sessionId !== recovered.nativeSessionId)
                   return route.fallback();
                 nativePrompts++;
+                expect(defaultModelWrite).toBe(recovered.nativeSessionId);
                 expect(request.content).toEqual([{ type: 'text', text }]);
                 expect(
                   antPreferences.get(recovered.nativeSessionId)?.enabled,
@@ -12699,6 +12695,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(explicitCreates).toHaveLength(creationsBeforeOff);
             expect(replayAttempts).toHaveLength(1);
             await replay.click();
+            await expect.poll(() => replayAttempts.length).toBe(2);
             await expect
               .poll(() => explicitCreates.length)
               .toBe(creationsBeforeOff + 1);

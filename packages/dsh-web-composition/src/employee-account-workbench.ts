@@ -370,7 +370,6 @@ export function bindEmployeeAccountWorkbench(
         revealing?: boolean;
         releaseComposer?: () => void;
         teamPreference?: AccountAntCollabViewState;
-        modelDefault?: DraftModelSelection;
         pendingModel?: DraftModelSelection;
       };
       let draft: DraftOwner | undefined;
@@ -1175,17 +1174,20 @@ export function bindEmployeeAccountWorkbench(
             if (writing) owner.teamPreference = confirmed;
           };
           const prepareModel = async () => {
-            if (!input.model && !owner.modelDefault) return;
+            if (input.model === undefined && !owner.pendingModel) return;
             const catalog = await readDraftModels(signal);
             if (
               !catalog ||
               port.isHostSelectionCurrent?.(root.target) === false
             )
               throw Error('Draft model unavailable');
-            owner.modelDefault ??= catalog.defaultModel;
-            const wanted = input.model
-              ? catalog.options.find(({ key }) => key === input.model?.key)
-              : owner.modelDefault;
+            const selected = input.model;
+            const wanted =
+              selected === 'default'
+                ? catalog.defaultModel
+                : selected
+                  ? catalog.options.find(({ key }) => key === selected.key)
+                  : owner.pendingModel;
             if (!wanted) throw Error('Draft model unavailable');
             const choose = async (model: DraftModelSelection) => {
               signal.throwIfAborted();

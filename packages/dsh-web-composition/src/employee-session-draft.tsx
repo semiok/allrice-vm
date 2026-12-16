@@ -65,7 +65,7 @@ type DraftInput = {
   text: string;
   files: readonly File[];
   models: readonly DraftModel[];
-  model?: DraftModel;
+  model?: DraftModel | 'default';
   teamEnabled?: boolean;
   teamAllowed: boolean;
   busy: boolean;
@@ -146,6 +146,10 @@ export function EmployeeSessionDraftView({
   }, [draft, input.focusRequest]);
 
   const editable = () => !draft.signal.aborted && !draft.snapshot().busy;
+  const selectedModel =
+    typeof input.model === 'object' ? input.model : undefined;
+  const modelValue =
+    input.model === 'default' ? 'default' : (selectedModel?.key ?? 'current');
   const canSend =
     !input.busy && (!!input.text.trim() || input.files.length > 0);
   return (
@@ -276,19 +280,31 @@ export function EmployeeSessionDraftView({
             )}
             <div className={css.draftTrailing}>
               <Select
-                value={input.model?.key ?? ''}
+                value={modelValue}
                 disabled={input.busy || !input.models.length}
-                onValueChange={(key) =>
-                  draft.patch({
-                    model: input.models.find((model) => model.key === key),
-                  })
-                }
+                onValueChange={(key) => {
+                  if (key === 'current') {
+                    draft.patch({ model: undefined });
+                    return;
+                  }
+                  const model =
+                    key === 'default'
+                      ? 'default'
+                      : input.models.find((option) => option.key === key);
+                  if (model) draft.patch({ model });
+                }}
               >
                 <SelectTrigger aria-label="选择模型" className={css.draftModel}>
-                  <SelectValue>{input.model?.label ?? '默认模型'}</SelectValue>
+                  <SelectValue>
+                    {selectedModel?.label ??
+                      (input.model === 'default' || !input.models.length
+                        ? '默认模型'
+                        : '沿用当前模型')}
+                  </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="">默认模型</SelectItem>
+                  <SelectItem value="current">沿用当前模型</SelectItem>
+                  <SelectItem value="default">默认模型</SelectItem>
                   {input.models.map((model) => (
                     <SelectItem key={model.key} value={model.key}>
                       {model.label}
