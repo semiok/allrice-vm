@@ -443,14 +443,14 @@ export function apply(ctx: Context) {
     const root = document.documentElement;
     const body = document.body;
     const shell = mobileCss.workbenchShell!;
-    root?.classList?.add(shell);
+    root?.classList?.add(shell, 'allrice-account-workbench');
     body?.classList?.add(shell);
     const stopViewport = bindMobileViewportSync();
     const stopScrollToBottom = scrollController.start();
     return () => {
       stopScrollToBottom();
       stopViewport();
-      root?.classList?.remove(shell);
+      root?.classList?.remove(shell, 'allrice-account-workbench');
       body?.classList?.remove(shell);
     };
   });
