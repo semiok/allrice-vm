@@ -2657,6 +2657,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       function checkHistory(
         requested: typeof reports,
         options?: Parameters<typeof lockAccountTeamHistory>[6],
+        subjects?: readonly string[],
       ) {
         return db.begin(async (tx) => {
           const assertCurrent = await lockAccountTeamHistory(
@@ -2664,7 +2665,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             host,
             lead.binding,
             grant!,
-            { returns: requested },
+            { returns: requested, subjects },
             signal,
             options,
           );
@@ -2730,15 +2731,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
         values (${org},'instance',${workspace},${frozenEmployee},1,clock_timestamp()+interval '1 minute')`;
       try {
-        for (const pair of [
-          [dismissed, frozen],
-          [frozen, dismissed],
-        ]) {
-          exclude.mockClear();
-          await expect(checkHistory(pair, { exclude })).rejects.toBeInstanceOf(
-            DEntryA2WriteFrozenError,
-          );
-          expect(exclude.mock.calls).toEqual([['returns', dismissed.runId]]);
+        for (const subjects of [[], [frozenEmployee]]) {
+          for (const pair of [
+            [dismissed, frozen],
+            [frozen, dismissed],
+          ]) {
+            exclude.mockClear();
+            await expect(
+              checkHistory(pair, { exclude }, subjects),
+            ).rejects.toBeInstanceOf(DEntryA2WriteFrozenError);
+            expect(exclude.mock.calls).toEqual([['returns', dismissed.runId]]);
+          }
         }
       } finally {
         await db`delete from allrice_d_entry_a2_revocation_freezes

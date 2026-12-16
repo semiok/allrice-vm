@@ -1002,8 +1002,7 @@ export function projectSkillHistory(
       // The Host may rewrite file locators before sending provider bytes.
       !message.content.some(
         (block) =>
-          block.type === 'text' &&
-          block.text.includes('[allrice-file:v1:'),
+          block.type === 'text' && block.text.includes('[allrice-file:v1:'),
       ) &&
       skillContentDigest(message.content) === receipt.digest
     )

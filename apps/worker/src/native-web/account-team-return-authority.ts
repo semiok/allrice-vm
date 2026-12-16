@@ -640,7 +640,7 @@ async function pinHistoricalAuthority(
     const workspaceId = id !== root.employeeInstanceId && roster.get(id);
     return workspaceId ? [{ id, workspaceId }] : [];
   });
-  await assertRosterSubjectsWriteOpen(tx, root, subjects);
+  const frozenSubject = await hasFrozenRosterSubject(tx, root, subjects);
 
   const eligible = proven.filter(({ members }) =>
     members.every(
@@ -685,7 +685,7 @@ async function pinHistoricalAuthority(
     else authorized.set(report, { deadline, loginSessionId });
   }
   signal.throwIfAborted();
-  return { currentLoginDeadline, authorized, frozen, subjects };
+  return { currentLoginDeadline, authorized, frozen, frozenSubject, subjects };
 }
 
 /** Revalidate one sealed report through the same transaction and lock order
@@ -717,12 +717,12 @@ export async function assertHistoricalAccountTeamReturn(
   return authority;
 }
 
-async function assertRosterSubjectsWriteOpen(
+async function hasFrozenRosterSubject(
   tx: EmployeeInboxTransaction,
   root: DEntryEmployeeSessionBinding,
   subjects: readonly { id: string; workspaceId: string }[],
 ) {
-  if (subjects.length === 0) return;
+  if (subjects.length === 0) return false;
   const ids = subjects.map(({ id }) => id);
   const workspaceIds = subjects.map(({ workspaceId }) => workspaceId);
   // The dispatch roster read already pins all three revocation writers.
@@ -754,7 +754,7 @@ async function assertRosterSubjectsWriteOpen(
         )
       )
     limit 1`;
-  if (frozen) throw new DEntryA2WriteFrozenError();
+  return Boolean(frozen);
 }
 
 async function boundHistoryTransaction(
@@ -819,7 +819,7 @@ export async function lockAccountTeamHistory(
   }
   const uniqueSubjects = [...new Set(history.subjects)].sort();
   const reports = history.returns ?? [];
-  const { authorized, currentLoginDeadline, frozen, subjects } =
+  const { authorized, currentLoginDeadline, frozen, frozenSubject, subjects } =
     await pinHistoricalAuthority(
       tx,
       host,
@@ -849,7 +849,7 @@ export async function lockAccountTeamHistory(
   }
   signal.throwIfAborted();
   // Retry temporary freezes while publishing confirmed exclusions from other runs.
-  if (frozen.size) throw new DEntryA2WriteFrozenError();
+  if (frozenSubject || frozen.size) throw new DEntryA2WriteFrozenError();
   if (rejected) return deny();
   if (transactionLoginId) {
     historyLogins.add(transactionLoginId);
