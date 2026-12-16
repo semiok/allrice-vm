@@ -1,6 +1,7 @@
 import { useSyncExternalStore } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import { Switch, Toast } from '@deepseek-ai/dsh-client-ui-primitives';
+import type { AccountAntCollabViewState } from '@allrice/contracts';
 import styles from './employee-ant-collab.module.css';
 import {
   requestTeamTaskPlugin,
@@ -63,12 +64,18 @@ export interface EmployeeTeamTaskDock {
     enabled: boolean | undefined;
     busy: boolean;
     preferenceVersion: number;
+    preference?: AccountAntCollabViewState;
   };
   subscribe(listener: () => void): () => void;
+  readPreference(
+    owns: EmployeeAccountActiveRoot,
+    caller: AbortSignal,
+  ): Promise<AccountAntCollabViewState | undefined>;
   setEnabled(
     owns: EmployeeAccountActiveRoot,
     enabled: boolean,
     caller?: AbortSignal,
+    expected?: Pick<AccountAntCollabViewState, 'grantEpoch' | 'revision'>,
   ): Promise<boolean>;
   retry(owns: EmployeeAccountActiveRoot): void;
 }
@@ -138,6 +145,7 @@ export function bindEmployeeAntCollab(
     root: current,
     installed,
     enabled: state?.enabled,
+    preference: state,
     busy: busy || !!selectedIntent(),
     granted,
     historyGrant,
@@ -536,13 +544,17 @@ export function bindEmployeeAntCollab(
     owns: EmployeeAccountActiveRoot,
     enabled: boolean,
     caller?: AbortSignal,
+    expected?: Pick<Preference, 'grantEpoch' | 'revision'>,
   ) {
     if (
       !ownsCurrent(owns) ||
       !granted ||
       snapshot.busy ||
       !state ||
-      caller?.aborted
+      caller?.aborted ||
+      (expected &&
+        (state.grantEpoch !== expected.grantEpoch ||
+          state.revision !== expected.revision))
     )
       return false;
     if (state.enabled !== enabled) await load(enabled, caller);
@@ -775,6 +787,17 @@ export function bindEmployeeAntCollab(
   return {
     subscribe,
     getSnapshot: () => snapshot,
+    async readPreference(owns, caller) {
+      if (!ownsCurrent(owns) || !granted || !read || caller.aborted) return;
+      const signal = AbortSignal.any([
+        owns.signal,
+        read.signal,
+        caller,
+        AbortSignal.timeout(teamGrantResponseMs),
+      ]);
+      const next = await readOrWrite(owns.root.target, undefined, signal);
+      if (!signal.aborted && ownsCurrent(owns) && granted) return next;
+    },
     setEnabled,
     retry(owns) {
       if (ownsCurrent(owns)) void load();

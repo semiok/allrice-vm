@@ -1214,20 +1214,11 @@
   overflow-wrap: anywhere;
 }
 
-.draftSidebar {
-  display: none;
-}
-
 @media (width < 768px) {
   .draftDock {
-    padding-block-end: 0;
-  }
-
-  :global([data-sidebar-collapsed]) .draftSidebar {
-    display: inline-flex;
-    block-size: 30px;
-    align-self: flex-start;
-    margin-inline-start: var(--ar-space-3);
-    margin-block-end: env(safe-area-inset-bottom);
+    /* Leave the existing fixed panel menu below the composer. */
+    padding-block-end: calc(
+      var(--ar-space-10) + var(--ar-space-4) + env(safe-area-inset-bottom)
+    );
   }
 }

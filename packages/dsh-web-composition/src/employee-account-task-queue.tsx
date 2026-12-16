@@ -114,6 +114,7 @@ export function bindCancelledQueuedPromptConvergence(
     selection: EmployeeAccountSelection;
     queueReady?: WeakSet<AccountWorkbenchRoot>;
   },
+  submissionObservers?: WeakMap<AbortSignal, (requestId: string) => void>,
 ) {
   ctx.inject(['conversation', 'remote.session'], (scope) => {
     const conversation = scope.get('conversation') as
@@ -217,6 +218,7 @@ export function bindCancelledQueuedPromptConvergence(
                 handle.abandon();
                 throw Error('正在核对首条消息，请稍候。');
               }
+              if (signal) submissionObservers?.get(signal)?.(handle.requestId);
               activeSendRequests.add(handle.requestId);
               const snapshot =
                 typeof target.getSnapshot === 'function'
@@ -379,10 +381,12 @@ export function bindEmployeeAccountTaskQueue(
   const refreshers = new Map<string, SessionTaskQueueRefreshHandle>();
   const queueReady = new WeakSet<AccountWorkbenchRoot>();
   const queueReadyListeners = new Set<() => void>();
+  const submissionObservers = new WeakMap<AbortSignal, (id: string) => void>();
   bindCancelledQueuedPromptConvergence(
     ctx,
     refreshers,
     firstPrompt && { tracker: firstPrompt, selection, queueReady },
+    submissionObservers,
   );
   const publishIdleQueue = bindEmployeeTurnContinuation(ctx, selection, (id) =>
     refreshers.get(id)?.refreshNow(),
@@ -755,6 +759,9 @@ export function bindEmployeeAccountTaskQueue(
     ),
   );
   return {
+    observeSubmission(signal: AbortSignal, report: (id: string) => void) {
+      submissionObservers.set(signal, report);
+    },
     ready(root: AccountWorkbenchRoot) {
       return !firstPrompt || queueReady.has(root);
     },

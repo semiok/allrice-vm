@@ -1347,6 +1347,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(await sidebar.getByRole('tree').innerText()).toBe(history);
         expect(calls).toEqual([]);
         await editor.fill('这段文字只存在于切走前的草稿。');
+        await plus.click();
+        expect(await editor.inputValue()).toBe(
+          '这段文字只存在于切走前的草稿。',
+        );
+        expect(calls).toEqual([]);
         const group = sidebar.getByRole('region', {
           name: name.c,
           exact: true,
@@ -1364,11 +1369,12 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(calls).toEqual([third.selection]);
         const viewport = { width: 390, height: 844 };
         await page.setViewportSize(viewport);
-        const mobile = local.getByRole('button', {
+        const mobile = page.getByRole('button', {
           name: '展开侧边栏',
           exact: true,
         });
         await mobile.waitFor();
+        expect(await mobile.count()).toBe(1);
         expect(
           await mobile.evaluate(
             (element) => element.closest('header') === null,
@@ -1377,14 +1383,14 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const composer = local.locator('form');
         const bottom = () =>
           composer.evaluate((node) => node.getBoundingClientRect().bottom);
-        expect(viewport.height - (await bottom())).toBeCloseTo(30, 0);
+        expect(viewport.height - (await bottom())).toBeCloseTo(56, 0);
         expect((await mobile.boundingBox())!.y).toBeGreaterThanOrEqual(
           await bottom(),
         );
         await local.evaluate((node) =>
           node.style.setProperty('--dsh-content-font-delta-secondary', '-4px'),
         );
-        expect(viewport.height - (await bottom())).toBeCloseTo(30, 0);
+        expect(viewport.height - (await bottom())).toBeCloseTo(56, 0);
         await mobile.click();
         await sidebar.getByRole('button', { name: '收起侧边栏' }).waitFor();
         expect(

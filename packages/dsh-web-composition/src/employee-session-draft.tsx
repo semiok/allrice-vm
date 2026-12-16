@@ -6,7 +6,6 @@ import {
   type ReactNode,
 } from 'react';
 import {
-  IconChevronLeftOutlineRegular,
   IconPaperclipOutlineRegular,
   IconSendOutlineRegular,
   Switch,
@@ -70,7 +69,8 @@ type DraftInput = {
   teamEnabled?: boolean;
   teamAllowed: boolean;
   busy: boolean;
-  failure?: 'create' | 'check' | 'prepare';
+  focusRequest: number;
+  failure?: 'create' | 'check' | 'retry-create' | 'prepare';
 };
 
 export class EmployeeSessionDraft {
@@ -81,6 +81,7 @@ export class EmployeeSessionDraft {
     models: [],
     teamAllowed: false,
     busy: false,
+    focusRequest: 0,
   };
 
   constructor(
@@ -111,6 +112,10 @@ export class EmployeeSessionDraft {
 
   readonly snapshot = () => this.value;
 
+  focus() {
+    this.patch({ focusRequest: this.value.focusRequest + 1 });
+  }
+
   readonly subscribe = (listener: () => void) => {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
@@ -127,12 +132,10 @@ export function EmployeeSessionDraftView({
   draft,
   renderGuide,
   send,
-  showSidebar,
 }: {
   draft: EmployeeSessionDraft;
   renderGuide(input: DraftGuideInput): ReactNode;
   send(): void;
-  showSidebar(): void;
 }) {
   const input = useSyncExternalStore(draft.subscribe, draft.snapshot);
   const field = useRef<HTMLDivElement>(null);
@@ -140,7 +143,7 @@ export function EmployeeSessionDraftView({
   useLayoutEffect(() => {
     if (!draft.signal.aborted)
       field.current?.querySelector('textarea')?.focus({ preventScroll: true });
-  }, [draft]);
+  }, [draft, input.focusRequest]);
 
   const editable = () => !draft.signal.aborted && !draft.snapshot().busy;
   const canSend =
@@ -172,9 +175,11 @@ export function EmployeeSessionDraftView({
           <StatusNotice tone={input.failure === 'check' ? 'neutral' : 'danger'}>
             {input.failure === 'check'
               ? '暂时无法确认会话是否已创建。'
-              : input.failure === 'create'
-                ? '暂时无法创建会话。可以重试。'
-                : '暂时无法发送首条消息。可以重试。'}
+              : input.failure === 'retry-create'
+                ? '仍未确认会话创建结果。可以重试原请求。'
+                : input.failure === 'create'
+                  ? '暂时无法创建会话。可以重试。'
+                  : '暂时无法发送首条消息。可以重试。'}
           </StatusNotice>
         )}
         <form
@@ -293,7 +298,11 @@ export function EmployeeSessionDraftView({
               </Select>
               {input.failure ? (
                 <Button type="submit" size="sm" disabled={!canSend}>
-                  {input.failure === 'check' ? '核对状态' : '重试'}
+                  {input.failure === 'check'
+                    ? '核对状态'
+                    : input.failure === 'retry-create'
+                      ? '重试原请求'
+                      : '重试'}
                 </Button>
               ) : (
                 <IconButton
@@ -308,17 +317,6 @@ export function EmployeeSessionDraftView({
             </div>
           </div>
         </form>
-      </div>
-      <div className={css.draftSidebar}>
-        <IconButton
-          type="button"
-          variant="ghost"
-          size="xs"
-          aria-label="展开侧边栏"
-          onClick={showSidebar}
-        >
-          <IconChevronLeftOutlineRegular size={16} />
-        </IconButton>
       </div>
     </section>
   );

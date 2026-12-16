@@ -11694,6 +11694,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /选择模型，当前.*Codex OAuth.*High/,
           });
           await selectedModel.waitFor();
+          async function expectDraftTeamMode(
+            nativeSessionId: string,
+            enabled: boolean,
+          ) {
+            await expect
+              .poll(async () => {
+                const rows = await db<{ input: Record<string, unknown> }[]>`
+                select input from allrice_d_entry_task_queue
+                where native_session_id=${nativeSessionId}
+                  and employee_instance_id=${employeeInstanceId}
+                  and login_session_id=${login.id}`;
+                return rows.map(
+                  ({ input }) =>
+                    readDEntryAdmittedTeamIntent(input, nativeSessionId)
+                      ?.enabled,
+                );
+              })
+              .toEqual([enabled]);
+          }
           // A rejected submission keeps its original draft. An explicit plus
           // starts another conversation even if native history is still blank.
           const rejectedQuestion = '请保留这条明确未接收的首问。';
@@ -11793,7 +11812,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const recovered = explicitCreates[1]!;
               const holdFirst = async (route: Route) => {
                 const body = route.request().postDataJSON();
-                if (body.endpoint !== 'session/prompt') return route.fallback();
+                if (body.endpoint !== 'session/prompt' || body.promptReceipt)
+                  return route.fallback();
                 const { request } = JSON.parse(body.envelope).payload.args;
                 if (request.sessionId !== recovered.nativeSessionId)
                   return route.fallback();
@@ -11836,6 +11856,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await waitForThreadAddress(recovered.threadId);
                 expect(nativePrompts).toBe(1);
                 releasePrompt.resolve();
+                await expectDraftTeamMode(recovered.nativeSessionId, true);
                 await page
                   .locator(
                     `[data-conversation-session="${recovered.nativeSessionId}"]`,
@@ -11846,11 +11867,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(
                   await page.getByText('消息已接收。', { exact: true }).count(),
                 ).toBe(0);
+                const nativeEditor = editor(recovered);
+                await expect.poll(() => nativeEditor.isEditable()).toBe(true);
+                await nativeEditor.focus();
                 const renamed = '已核对的清单';
                 await renameAccountSessionFromConversation(page, renamed);
                 await recoveredRow
                   .getByText(renamed, { exact: true })
                   .waitFor();
+                expect(nativePrompts).toBe(1);
                 expect(explicitCreates).toHaveLength(2);
               } finally {
                 releasePrompt.resolve();
@@ -12530,12 +12555,47 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const offText = '请单独整理这份资料，保留每条记录的来源。';
           await offDraft.getByRole('textbox').fill(offText);
           const creationsBeforeOff = explicitCreates.length;
-          await offDraft.getByRole('button', { name: '发送消息' }).click();
+          const replayAttempts: string[] = [];
+          const denyFirst = async (route: Route) => {
+            const data = route.request().postDataJSON();
+            if (isCreation(route.request())) {
+              replayAttempts.push(data.operationId);
+              if (replayAttempts.length === 1)
+                return route.fulfill({ status: 403 });
+            }
+            if (
+              replayAttempts.length === 1 &&
+              data.selection.threadId === replayAttempts[0]
+            )
+              return route.fulfill({ status: 404 });
+            return route.fallback();
+          };
+          await page.route(selectUrl, denyFirst);
+          try {
+            await offDraft.getByRole('button', { name: '发送消息' }).click();
+            await offDraft.getByRole('button', { name: '核对状态' }).click();
+            const replay = offDraft.getByRole('button', { name: '重试原请求' });
+            await replay.waitFor();
+            expect(await offDraft.getByRole('textbox').inputValue()).toBe(
+              offText,
+            );
+            expect(await offSwitch.getAttribute('aria-checked')).toBe('false');
+            expect(explicitCreates).toHaveLength(creationsBeforeOff);
+            expect(replayAttempts).toHaveLength(1);
+            await replay.click();
+            await expect
+              .poll(() => explicitCreates.length)
+              .toBe(creationsBeforeOff + 1);
+          } finally {
+            await page.unroute(selectUrl, denyFirst);
+          }
           await expect
             .poll(() => explicitCreates.length)
             .toBe(creationsBeforeOff + 1);
           const offRoot = explicitCreates.at(-1)!;
+          expect(replayAttempts).toEqual([offRoot.threadId, offRoot.threadId]);
           await waitForThreadAddress(offRoot.threadId);
+          await expectDraftTeamMode(offRoot.nativeSessionId, false);
           await page
             .locator(`[data-conversation-session="${offRoot.nativeSessionId}"]`)
             .getByText(offText, { exact: true })
