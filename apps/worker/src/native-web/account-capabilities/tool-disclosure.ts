@@ -92,17 +92,30 @@ type DeniedHistory = {
 };
 const denialSnapshots = new WeakMap<readonly SessionEvent[], DeniedHistory>();
 
-function readDeniedHistory(events: readonly SessionEvent[]): DeniedHistory {
+function readDeniedHistory(
+  events: readonly SessionEvent[],
+  legacyDenial: string,
+): DeniedHistory {
   const cached = denialSnapshots.get(events);
   if (cached) return cached;
   const history: DeniedHistory = { calls: new Map(), withheld: new Set() };
   const deniedSequences = new Set<number>();
   let deniedNames = new Set<string>();
+  let currentAssistant:
+    Extract<SessionEvent, { type: 'assistant/message' }> | undefined;
+  function deny(assistantId: string, callId: ToolCallId, name: string) {
+    const calls = history.calls.get(assistantId) ?? new Set<ToolCallId>();
+    calls.add(callId);
+    history.calls.set(assistantId, calls);
+    deniedNames.add(name);
+  }
   for (const event of events as readonly (SessionEvent | PluginRecord)[]) {
     switch (event.type) {
       case 'turn/start':
       case 'assistant/message':
         deniedNames = new Set();
+        currentAssistant =
+          event.type === 'assistant/message' ? event : undefined;
         break;
       case skillHistoryRecord: {
         if (
@@ -140,20 +153,55 @@ function readDeniedHistory(events: readonly SessionEvent[]): DeniedHistory {
           )
         )
           break;
-        const id = assistant.data.message.id;
-        const calls = history.calls.get(id) ?? new Set<ToolCallId>();
-        calls.add(call.data.callId);
-        history.calls.set(id, calls);
-        deniedNames.add(call.data.name);
+        deny(assistant.data.message.id, call.data.callId, call.data.name);
         deniedSequences.add(callSeq);
         break;
       }
-      case 'tool/result':
-        if (event.sourceEventSeqs?.some((seq) => deniedSequences.has(seq))) {
+      case 'tool/result': {
+        const { message, turn, step } = event.data;
+        const first = message.content[0];
+        if (
+          currentAssistant?.data.turn === turn &&
+          currentAssistant.data.step === step &&
+          message.isError &&
+          message.content.length === 1 &&
+          first?.type === 'text' &&
+          first.text === legacyDenial
+        ) {
+          // Older journals lack the guard record. The exact native refusal
+          // and its owning assistant can only withhold history, never prove
+          // zero side effects or generate a correction for a later turn.
+          const matching = currentAssistant.data.message.content.filter(
+            (block) =>
+              block.type === 'tool-call' && block.id === message.toolCallId,
+          );
+          const call = matching.length === 1 ? matching[0] : undefined;
+          const sourceSeq = event.sourceEventSeqs?.[0];
+          const source =
+            sourceSeq === undefined ? undefined : events[sourceSeq];
+          if (
+            call?.type === 'tool-call' &&
+            requiresHumanAccountInput(call.name) &&
+            (sourceSeq === undefined ||
+              (source?.type === 'tool/call' &&
+                source.data.turn === turn &&
+                source.data.step === step &&
+                source.data.callId === call.id &&
+                source.data.name === call.name))
+          ) {
+            deny(currentAssistant.data.message.id, call.id, call.name);
+            deniedSequences.add(event.seq);
+          }
+        }
+        if (
+          deniedSequences.has(event.seq) ||
+          event.sourceEventSeqs?.some((seq) => deniedSequences.has(seq))
+        ) {
           history.withheld.add(event.data.message.id);
           deniedSequences.add(event.seq);
         }
         break;
+      }
       case 'user/message':
         if (deniedNames.has(repeatedAccountTool(event.data) ?? ''))
           history.withheld.add(event.data.id);
@@ -169,8 +217,9 @@ function readDeniedHistory(events: readonly SessionEvent[]): DeniedHistory {
 export function redactAccountToolDenials(
   request: GenerateOptions,
   events: readonly SessionEvent[],
+  legacyDenial: string,
 ): GenerateOptions {
-  const { calls, withheld } = readDeniedHistory(events);
+  const { calls, withheld } = readDeniedHistory(events, legacyDenial);
   if (!calls.size && !withheld.size) return request;
   return {
     ...request,

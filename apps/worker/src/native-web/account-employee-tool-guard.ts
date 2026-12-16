@@ -3201,7 +3201,12 @@ export function installAccountEmployeeToolGuard(
               ?.inspect(request.sessionId, signal)
           )?.events
         : undefined);
-    if (events) request = redactAccountToolDenials(request, events);
+    if (events)
+      request = redactAccountToolDenials(
+        request,
+        events,
+        'Error: ' + unavailable,
+      );
     const readTeamReturn = options.teamReturnHistory;
     const teamReturn =
       !special && !request.purpose && agent

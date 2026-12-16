@@ -1788,11 +1788,13 @@ export function createAccountHostTaskRuntime(
               const offer = (async () => {
                 stage = 'inbox-offer';
                 const deadline = AbortSignal.timeout(nativeInboxOfferMs);
+                const stopUnsent = new AbortController();
                 const active = AbortSignal.any([
                   signal,
                   owner.revoked,
                   owner.jobExited,
                   deadline,
+                  stopUnsent.signal,
                 ]);
                 await measureInboxStage('attach', async () => {
                   await assertAttached(active);
@@ -1800,6 +1802,7 @@ export function createAccountHostTaskRuntime(
                 });
                 const offering = beginInboxOffer(active);
                 const writeJoined = deferredPromptFact<void>();
+                let authorizing: Promise<void> | undefined;
                 let finishReply: ReturnType<typeof startInboxStage> | undefined;
                 let rejectedBeforeSend: { error: unknown } | undefined;
                 const authorize = authorizeOffer(
@@ -1818,7 +1821,7 @@ export function createAccountHostTaskRuntime(
                 const wire: PromptOfferWire = {
                   authorize: (send) => {
                     const finish = startInboxStage('authorize');
-                    return authorize(() => {
+                    authorizing = authorize(() => {
                       const finishSend = startInboxStage('wire-send');
                       offered = true;
                       try {
@@ -1845,6 +1848,7 @@ export function createAccountHostTaskRuntime(
                         throw error;
                       },
                     );
+                    return authorizing;
                   },
                 };
                 try {
@@ -1874,15 +1878,17 @@ export function createAccountHostTaskRuntime(
                   if (!offered) throw unavailable();
                   if (durableReceipt) return confirmed(durableReceipt);
                 } catch (error) {
+                  // A lost socket can precede the first write even after the
+                  // authorization transaction started. Close the write gate
+                  // and join that transaction before any A4 state change.
+                  if (!offered) stopUnsent.abort(error);
+                  await authorizing?.catch(() => {});
                   if (!offered && deadline.aborted && stagingSent)
                     throw Error(turnPreparationExpired, {
                       cause: deadline.reason,
                     });
                   if (!offered)
                     throw rejectedBeforeSend?.error ?? wire.error ?? error;
-                  // End the original short PG transaction before a receipt
-                  // probe, scope join or A4 writer can borrow another one.
-                  await writeJoined.promise;
                   rejected =
                     !!error &&
                     typeof error === 'object' &&
@@ -1979,7 +1985,8 @@ export function createAccountHostTaskRuntime(
               // durable acceptance still goes through the current A3/A4
               // writer. The private read needs the exact original Guest.
               try {
-                const receipt = await readDurable();
+                const early = await durable?.catch(() => undefined);
+                const receipt = early ?? (await readDurable());
                 if (!receipt) throw unavailable();
                 return confirmed(receipt);
               } catch (error) {

@@ -5585,6 +5585,7 @@ it.for(['corrected', 'erased', 'changed-hidden', 'steered'] as const)(
 it.for([
   'human',
   'recipient',
+  'legacy-recipient',
   'brand-skill',
   'brand-writer',
   'team-return',
@@ -5654,8 +5655,10 @@ it.for([
         readToolTurn: () => (humanTurn ? 'human' : 'other'),
         delegationDepthOf: () => 0,
         brandMedia,
-        appendSkillHistory: (session, record) =>
-          appendPluginRecord(session, skillHistoryRecord, record),
+        ...(inputKind !== 'legacy-recipient' && {
+          appendSkillHistory: (session, record) =>
+            appendPluginRecord(session, skillHistoryRecord, record),
+        }),
         ...(inputKind === 'team-return' && {
           teamReturnHistory: () =>
             humanTurn ? undefined : { notice: human, claims: {} },

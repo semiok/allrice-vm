@@ -2560,6 +2560,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ? await enqueueRecipient()
         : await f.prompt(f.a);
       const id = SessionId(recipient.nativeSessionId);
+      if (highWatermark) {
+        await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+          values (${execution.id},${host.organizationId},${recipient.workspaceId},${host.personId},'running','{}')`;
+        await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+          values (${execution.id},${db.json({ employee: { session: recipient, rootNativeSessionId: id } })})`;
+      }
       const root = await mkdtemp(join(tmpdir(), 'allrice-terminal-fuse-'));
       const original = new Context();
       let ctx = original;
@@ -2601,7 +2607,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ctx.provide('fileUploads', {
           registerAgentResolver: () => () => {},
         } as unknown as Context['fileUploads']);
-        installAccountEmployeeDispatchProof(ctx);
+        if (!highWatermark) installAccountEmployeeDispatchProof(ctx);
         return new SessionController(ctx, { nativeOpen: false });
       }
       try {
@@ -2929,11 +2935,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const worker = f.worker(host);
         expect(await worker.dispatchOne(test.signal)).toBe(true);
         const [task] = await f.queue.readActiveAttempts(host);
+        if (highWatermark) expect(f.send).toHaveBeenCalledOnce();
         const readQueueAndFence = () => db`
           select q.state, f.stage from allrice_d_entry_task_queue q
           join allrice_d_entry_account_execution_fences f on f.execution_id=q.id
             and f.generation=${host.generation} where q.id=${execution.id}`;
-        await waitForPromptFact(thirdTool.promise, test.signal);
+        await waitForPromptFact(
+          Promise.race([
+            thirdTool.promise,
+            agent.whenIdle().then(() => {
+              throw Error(
+                'Native turn stopped before the held tool: ' +
+                  JSON.stringify(agent.session.snapshotEvents().at(-1)),
+              );
+            }),
+          ]),
+          test.signal,
+        );
         expect(await readQueueAndFence()).toEqual([
           { state: 'running', stage: 'accepted' },
         ]);
@@ -3151,6 +3169,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             'a5-or-external-effects-pending',
           );
         }
+        if (highWatermark)
+          await db`update allrice_runs set state='failed' where id=${execution.id}`;
         readTeam.mockClear();
         if (scenario === 'cold reattach' || orphan) {
           expect(await f.worker(host).recoverOne(test.signal)).toBe(true);
@@ -4068,7 +4088,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const wireErrors: unknown[] = [];
       const heldReply = deferred();
       const releaseReply = deferred();
-      const earlyReadFailed = deferred();
+      const earlyReadStarted = deferred();
       let receiptReadAttempts = 0;
       const capability = randomBytes(32).toString('base64url');
       const secret = randomBytes(32).toString('hex');
@@ -4301,7 +4321,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                     if (plan.fault === 'read-retry') {
                       const original = await scope.invoke(call, checking);
                       await waitForPromptFact(
-                        earlyReadFailed.promise,
+                        earlyReadStarted.promise,
                         checking,
                       );
                       return original;
@@ -4450,7 +4470,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               'read-retry' &&
             ++receiptReadAttempts === 1
           ) {
-            earlyReadFailed.resolve();
+            earlyReadStarted.resolve();
+            await new Promise<void>((resolve) => setImmediate(resolve));
             throw lost();
           }
           if (
@@ -4664,7 +4685,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         failures.push(error, ...wireErrors);
       }
       releaseReply.resolve();
-      earlyReadFailed.resolve();
+      earlyReadStarted.resolve();
       for (const release of cleanup.reverse()) {
         try {
           await release();
