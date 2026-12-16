@@ -3571,7 +3571,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let fixtureHostThread = directory.roots[0]!.threadId;
           const focusFixtureRoot = (root: (typeof directory.roots)[number]) => {
             fixtureHostThread = root.threadId;
-            modelCarrier!.setSelection?.(root);
+            modelCarrier!.setSelection?.(root, directory.revision);
           };
           let benchmarkDocument: DEntryAccountDocument | undefined;
           let fixtureMuxSignal: AbortSignal | undefined;
@@ -8488,6 +8488,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                             threadId,
                             nativeSessionId: roots[0]!.nativeSessionId,
                           }),
+                          expect.any(Number),
                         );
                       } else {
                         await page
@@ -8795,6 +8796,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         expect.objectContaining({
                           threadId: pendingB.threadId,
                         }),
+                        expect.any(Number),
                       );
                     } finally {
                       await held.release();
@@ -11910,6 +11912,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 threadId: pendingB.threadId,
                 nativeSessionId: pendingB.nativeSessionId,
               }),
+              expect.any(Number),
             );
             const finalSelection = page.waitForResponse(
               (reply) =>
@@ -11940,6 +11943,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 threadId,
                 nativeSessionId: roots[0]!.nativeSessionId,
               }),
+              expect.any(Number),
             );
           } finally {
             releaseTarget.resolve();
@@ -12357,7 +12361,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       },
                     }),
                   });
-                  return (await reply.json()).result;
+                  const body = await reply.text();
+                  if (!reply.ok)
+                    throw Error(
+                      `Fixture ${label} prompt failed (${reply.status}): ${body}`,
+                    );
+                  return JSON.parse(body).result;
                 },
                 { sessionId: root.nativeSessionId, label },
               );

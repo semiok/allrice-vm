@@ -615,8 +615,10 @@ describe('account browser directory', () => {
     const update = deferred<void>();
     const finish = deferred<void>();
     const openTransient = deferred<void>();
+    const openSurvivor = deferred<void>();
     const terminalWaiting = deferred<void>();
     let streams = 0;
+    let focusInNativeWorkspace = false;
     type Open = Parameters<typeof createProductionAccountCarrier>[0];
     const native = {
       host: root,
@@ -628,8 +630,21 @@ describe('account browser directory', () => {
             return {
               revoked: stop.signal,
               async *streamPage() {
-                const original = ++streams === 1;
-                yield { scopeId, value: baseline };
+                const read = ++streams;
+                const original = read === 1;
+                yield {
+                  scopeId,
+                  value:
+                    original || focusInNativeWorkspace
+                      ? baseline
+                      : {
+                          ...baseline,
+                          value: {
+                            ...baseline.value,
+                            items: read === 2 ? [] : [nativeWorkspace],
+                          },
+                        },
+                };
                 if (original) {
                   await update.promise;
                   yield { scopeId, value: { type: 'upsert', workspace } };
@@ -664,9 +679,11 @@ describe('account browser directory', () => {
         ReturnType<typeof database.requireDEntryAccountSessionChangeRoot>
       >;
     });
-    vi.spyOn(database, 'readDEntryAccountDirectory').mockResolvedValue({
-      roots: [root, focused],
-    } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
+    const readDirectory = vi
+      .spyOn(database, 'readDEntryAccountDirectory')
+      .mockResolvedValue({
+        roots: [root, focused],
+      } as Awaited<ReturnType<typeof database.readDEntryAccountDirectory>>);
     const open = createProductionAccountCarrier(async () => native);
     const context = { sessionId: 'sidebar-login' } as RequestContext;
     const carrier = await open({
@@ -688,15 +705,24 @@ describe('account browser directory', () => {
       revision: 1,
       roots: [root],
     } as DEntryAccountDirectory);
+    let archiveOriginal = false;
     const send = vi
       .fn<Parameters<typeof carrier.mux>[0]['send']>()
-      .mockImplementation(async (raw) => {
+      .mockImplementation(async (raw, _guard, _signal, _publish, sources) => {
         const frame = JSON.parse(raw);
         if (frame.streamId === 'transient' && frame.type === 'item')
           throw new database.DEntryAccountPublicationUnavailable(
             'pg-contention',
             Error('fixture before enqueue'),
           );
+        if (
+          archiveOriginal &&
+          frame.streamId === 'workspace' &&
+          sources?.some(
+            ({ nativeSessionId }) => nativeSessionId === root.nativeSessionId,
+          )
+        )
+          throw new database.DEntryAccountPublicationSourceDenied();
       });
     const finishFollow = vi.fn<
       NonNullable<Parameters<typeof carrier.mux>[0]['finishFollow']>
@@ -734,6 +760,14 @@ describe('account browser directory', () => {
           };
           await terminalWaiting.promise;
           yield { type: 'cancel' as const, streamId: 'transient' };
+          await openSurvivor.promise;
+          if (stop.signal.aborted) return;
+          yield {
+            type: 'open' as const,
+            streamId: 'survivor',
+            endpoint: 'workspace/follow',
+            payload: { args: {} },
+          };
           await finish.promise;
         })(),
       })
@@ -752,10 +786,26 @@ describe('account browser directory', () => {
         expect.any(AbortSignal),
         pinTransaction,
       );
+      const beforeFocus = readDirectory.mock.calls.length;
       carrier.setSelection?.(focused);
+      await vi.waitFor(() => expect(streams).toBe(2));
+      expect(send).toHaveBeenCalledTimes(2);
+      carrier.setSelection?.({ ...focused });
       await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(3));
-      update.resolve();
+      expect(
+        JSON.parse(send.mock.lastCall![0]).value.workspace.sessionIds,
+      ).toEqual([root.nativeSessionId]);
+      // First the Workspace is absent, then it lacks the focused member.
+      // All three native baselines use the same authorized business directory.
+      focusInNativeWorkspace = true;
+      carrier.setSelection?.({ ...focused });
       await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(4));
+      expect(
+        JSON.parse(send.mock.lastCall![0]).value.workspace.sessionIds,
+      ).toEqual([root.nativeSessionId, focused.nativeSessionId]);
+      expect(readDirectory.mock.calls.slice(beforeFocus)).toHaveLength(1);
+      update.resolve();
+      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(5));
       const [frame, , , , sources] = send.mock.lastCall!;
       expect(JSON.parse(frame).value).toEqual({
         type: 'upsert',
@@ -785,10 +835,30 @@ describe('account browser directory', () => {
           expect.objectContaining({ type: 'item', streamId: 'workspace' }),
         ),
       );
+      // Losing a source at the refresh send gate terminates only that stream.
+      archiveOriginal = true;
+      carrier.setSelection?.(focused);
+      await expect
+        .poll(() =>
+          send.mock.calls
+            .filter(([raw]) => {
+              const frame = JSON.parse(raw);
+              return frame.streamId === 'workspace' && frame.type === 'error';
+            })
+            .map((call) => call[4]),
+        )
+        .toEqual([[]]);
+      openSurvivor.resolve();
+      await expect
+        .poll(() => send.mock.calls.map(([raw]) => JSON.parse(raw)))
+        .toContainEqual(
+          expect.objectContaining({ type: 'item', streamId: 'survivor' }),
+        );
     } finally {
       stop.abort();
       update.resolve();
       openTransient.resolve();
+      openSurvivor.resolve();
       terminalWaiting.resolve();
       finish.resolve();
       await mux;

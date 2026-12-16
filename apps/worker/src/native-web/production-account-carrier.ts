@@ -2544,12 +2544,10 @@ export function createProductionAccountCarrier(
           selection.organizationId === next.organizationId &&
           selection.personId === next.personId &&
           selection.vmId === next.vmId;
-        if (
-          same &&
-          selectionDirectoryRevision === directoryRevision &&
-          notifiedPublicationVersion === publicationVersion
-        )
-          return;
+        const changed =
+          !same ||
+          selectionDirectoryRevision !== directoryRevision ||
+          notifiedPublicationVersion !== publicationVersion;
         const catalogChanged = Boolean(
           native.adapter?.accountModelSelection && !same,
         );
@@ -2562,7 +2560,7 @@ export function createProductionAccountCarrier(
         selectionDirectoryRevision = directoryRevision;
         notifiedPublicationVersion = publicationVersion;
         for (const notify of selectionObservers) notify(catalogChanged);
-        publishModelChange(next.nativeSessionId, false);
+        if (changed) publishModelChange(next.nativeSessionId, false);
       },
       publishedDirectoryRootIds() {
         return [...publishedRoots.keys()];
@@ -4783,11 +4781,15 @@ export function createProductionAccountCarrier(
                       ]);
                       const delivery = deliveryLink.signal;
                       const titleStop = new AbortController();
+                      using titleScope = {
+                        signal: AbortSignal.any([delivery, titleStop.signal]),
+                        [Symbol.dispose]: () => titleStop.abort(),
+                      };
                       const titleReader = {
                         context,
                         scope,
                         scopeId,
-                        signal: AbortSignal.any([delivery, titleStop.signal]),
+                        signal: titleScope.signal,
                       };
                       const titleJoins = new Set<Promise<void>>();
                       let eventsSent = Promise.resolve();
@@ -4838,11 +4840,7 @@ export function createProductionAccountCarrier(
                           .catch(async (error: unknown) => {
                             if (active.aborted) return;
                             try {
-                              await send({
-                                type: 'error',
-                                streamId,
-                                error: pageRemoteFailure(error),
-                              });
+                              await sendFailure(error, true);
                             } finally {
                               streamStop.abort(error);
                             }
@@ -4977,7 +4975,9 @@ export function createProductionAccountCarrier(
                       };
                       const notifyModel = (id = selection.nativeSessionId) =>
                         queueRefresh(() => publishModels(id));
-                      let lastFullRefresh:
+                      let queuedCatalog:
+                        ReturnType<typeof selectionCatalog> | undefined;
+                      let deliveredCatalog:
                         ReturnType<typeof selectionCatalog> | undefined;
                       const notify = (
                         catalogChanged: boolean,
@@ -4987,12 +4987,19 @@ export function createProductionAccountCarrier(
                         const catalog = selectionCatalog();
                         const expected = catalog.root;
                         const refreshCatalog =
-                          !catalogOnly && lastFullRefresh !== catalog;
-                        if (refreshCatalog) lastFullRefresh = catalog;
+                          !catalogOnly &&
+                          deliveredCatalog !== catalog &&
+                          queuedCatalog !== catalog;
+                        if (refreshCatalog) queuedCatalog = catalog;
                         if (!refreshCatalog && !catalogChanged) return;
                         const currentFocus = () =>
                           !catalog.focus.aborted && !active.aborted;
                         const run = async () => {
+                          if (refreshCatalog && queuedCatalog === catalog)
+                            queuedCatalog = undefined;
+                          const refresh =
+                            refreshCatalog && deliveredCatalog !== catalog;
+                          if (!refresh && !catalogChanged) return;
                           if (!currentFocus()) return;
                           const view = await catalog
                             .read()
@@ -5005,15 +5012,13 @@ export function createProductionAccountCarrier(
                             render: () => JsonValue | undefined,
                             sources = [rootSource(expected)],
                           ) => {
-                            if (selection !== expected || active.aborted)
-                              return;
+                            if (!currentFocus()) return;
                             // Recheck the selected root after the native read.
                             await pin(context, expected, active);
-                            if (selection !== expected) return;
+                            if (!currentFocus()) return;
                             if (endpoint === '$events') {
                               await sendEvent(
-                                () =>
-                                  selection === expected ? render() : undefined,
+                                () => (currentFocus() ? render() : undefined),
                                 sources,
                               );
                             } else {
@@ -5036,7 +5041,7 @@ export function createProductionAccountCarrier(
                               )
                             )
                               return;
-                            if (refreshCatalog && lastFullRefresh === catalog) {
+                            if (refresh) {
                               const catalogAtRead = liveCatalogChange;
                               const { value } = await scope.invokePage(
                                 {
@@ -5071,34 +5076,35 @@ export function createProductionAccountCarrier(
                                   (row) =>
                                     row.sessionId === expected.nativeSessionId,
                                 );
-                              if (!row) throw denied();
-                              await publish(() => {
-                                if (
-                                  liveCatalogChange !== catalogAtRead &&
-                                  liveCatalogChange?.root === expected
-                                )
-                                  return;
-                                const status =
-                                  liveStatus?.root === expected
-                                    ? liveStatus
-                                    : undefined;
-                                return {
-                                  type: 'emit',
-                                  event: 'api-session/added',
-                                  args: [
-                                    status
-                                      ? {
-                                          ...row,
-                                          running: status.running,
-                                          agentAvailable: true,
-                                          blank:
-                                            !status.started &&
-                                            row.blank === true,
-                                        }
-                                      : row,
-                                  ],
-                                };
-                              });
+                              if (row)
+                                await publish(() => {
+                                  if (
+                                    liveCatalogChange !== catalogAtRead &&
+                                    liveCatalogChange?.root === expected
+                                  )
+                                    return;
+                                  const status =
+                                    liveStatus?.root === expected
+                                      ? liveStatus
+                                      : undefined;
+                                  deliveredCatalog = catalog;
+                                  return {
+                                    type: 'emit',
+                                    event: 'api-session/added',
+                                    args: [
+                                      status
+                                        ? {
+                                            ...row,
+                                            running: status.running,
+                                            agentAvailable: true,
+                                            blank:
+                                              !status.started &&
+                                              row.blank === true,
+                                          }
+                                        : row,
+                                    ],
+                                  };
+                                });
                             }
                             // rc.2 caches the catalog per Host generation. Its
                             // standard adapter event refreshes a changed view.
@@ -5108,10 +5114,7 @@ export function createProductionAccountCarrier(
                                 event: 'llm/adapters-updated',
                                 args: [],
                               }));
-                          } else if (
-                            refreshCatalog &&
-                            lastFullRefresh === catalog
-                          ) {
+                          } else if (refresh) {
                             const view = scope.streamPage(
                               {
                                 kind: 'page',
@@ -5144,7 +5147,7 @@ export function createProductionAccountCarrier(
                                     row.workspaceId ===
                                     expected.nativeWorkspaceId,
                                 );
-                              if (!workspace) throw denied();
+                              if (!workspace) break;
                               const frame = {
                                 type: 'upsert',
                                 workspace,
@@ -5156,13 +5159,21 @@ export function createProductionAccountCarrier(
                                   current.roots,
                                 ),
                               );
+                              // The authorized Workspace can arrive before
+                              // it contains the new root. A later focus receipt
+                              // can retry that native pull using the same SQL view.
+                              if (
+                                ids
+                                  .parse(workspace.sessionIds)
+                                  .includes(expected.nativeSessionId)
+                              )
+                                deliveredCatalog = catalog;
                               break;
                             }
                           }
                         };
                         queueRefresh(run);
                       };
-                      let nativeEnded = false;
                       try {
                         for await (const item of stream) {
                           if (
@@ -5539,9 +5550,7 @@ export function createProductionAccountCarrier(
                             }
                           }
                         }
-                        nativeEnded = true;
                       } finally {
-                        if (!nativeEnded) titleStop.abort();
                         scheduleObservers.delete(notifySchedule);
                         childCatalogObservers.delete(notifyChildCatalog);
                         selectionObservers.delete(notify);
