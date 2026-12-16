@@ -3403,7 +3403,13 @@ it('blocks a first model write when the account changes after the attempt is reg
   }
 });
 
-it.each(['current', 'renewed', 'revoked', 'renewed before schedule'] as const)(
+it.each([
+  'current',
+  'renewed',
+  'revoked',
+  'renewed before schedule',
+  'settled change in preparation',
+] as const)(
   'only enters the scheduled first-write grant with a current observation (%s)',
   async (state) => {
     const upstream = await upstreamFixture();
@@ -3416,7 +3422,10 @@ it.each(['current', 'renewed', 'revoked', 'renewed before schedule'] as const)(
     });
     const provider = await memoryProvider(upstream.url);
     const binding = modelBinding();
+    const nativeAttemptId = 'private-fixture-attempt';
+    const settledChange = state === 'settled change in preparation';
     const delivery = new AbortController();
+    let revision = 0;
     let current = false;
     let preparations = 0;
     let observations = 0;
@@ -3433,7 +3442,7 @@ it.each(['current', 'renewed', 'revoked', 'renewed before schedule'] as const)(
       NonNullable<ModelGatewayAuthority['withScheduledDispatch']>
     >(async (_binding, signal, write) => {
       expect(current).toBe(true);
-      expect(observations).toBe(state === 'current' ? 1 : 2);
+      expect(observations).toBe(state === 'current' || settledChange ? 1 : 2);
       expect(preparations).toBe(state === 'current' ? 1 : 2);
       await write(signal);
     });
@@ -3443,6 +3452,7 @@ it.each(['current', 'renewed', 'revoked', 'renewed before schedule'] as const)(
         ...binding,
         native: {
           ...binding.native,
+          attemptId: nativeAttemptId,
           scheduledMessageIds: ['fixture-reminder'],
         },
       },
@@ -3453,6 +3463,19 @@ it.each(['current', 'renewed', 'revoked', 'renewed before schedule'] as const)(
         openDelivery: () => ({
           signal: delivery.signal,
           canDispatch: () => current,
+          ...(settledChange && {
+            async firstWriteProof() {
+              const observed = revision;
+              return () => ({
+                reason:
+                  observed === revision
+                    ? undefined
+                    : ('proof_changed' as const),
+                pending: false,
+                changePending: false,
+              });
+            },
+          }),
           async close() {},
         }),
         async assertDeliveryObserved(_binding, signal) {
@@ -3460,8 +3483,9 @@ it.each(['current', 'renewed', 'revoked', 'renewed before schedule'] as const)(
           observations++;
           current = true;
         },
-        async withFirstWritePreparation(_binding, signal, write) {
+        async withFirstWritePreparation(_binding, signal, write, checkpoint) {
           signal.throwIfAborted();
+          if (settledChange && preparations === 0) revision++;
           if (
             ++preparations === 1 &&
             (state === 'renewed' || state === 'revoked')
@@ -3470,6 +3494,7 @@ it.each(['current', 'renewed', 'revoked', 'renewed before schedule'] as const)(
             if (state === 'revoked')
               delivery.abort(new ModelGatewayError('AUTHORIZATION_DENIED'));
           }
+          if (settledChange) checkpoint!.assertProofCurrent!();
           await write();
         },
         withAccountModelDispatch: grant,
@@ -3483,7 +3508,28 @@ it.each(['current', 'renewed', 'revoked', 'renewed before schedule'] as const)(
       },
     });
     cleanup.push(f.close);
-    const events = await f.collect();
+    const records: unknown[][] = [];
+    const info = vi
+      .spyOn(console, 'info')
+      .mockImplementation((...args: unknown[]) => {
+        records.push(args);
+      });
+    const events = await f.collect().finally(() => info.mockRestore());
+    if (settledChange) {
+      expect(records).toContainEqual([
+        '[model-gateway] first-write recovered',
+        expect.objectContaining({
+          nativeAttemptId: createHash('sha256')
+            .update(nativeAttemptId)
+            .digest('hex'),
+          retryReason: 'proof_changed',
+          retryCount: 1,
+          enqueued: true,
+          wroteBody: true,
+        }),
+      ]);
+      expect(JSON.stringify(records)).not.toContain(nativeAttemptId);
+    }
     const accepted = state !== 'revoked';
     if (accepted)
       expect(finish(events)).toMatchObject({ reason: { kind: 'stop' } });

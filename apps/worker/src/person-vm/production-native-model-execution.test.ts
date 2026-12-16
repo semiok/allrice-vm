@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { Readable } from 'node:stream';
 import { SessionId } from '@deepseek-ai/dsh-session';
@@ -16,6 +16,7 @@ import {
   type openNativeWebOwner,
 } from '../native-web/owner.js';
 import { installDEntryNativeOwnerPort } from '../d-entry/native-owner.js';
+import { nativeModelPinTiming } from '../native-web/startup-diagnostic.js';
 import type { BusinessTransaction } from './production-dentry-business.js';
 import { createProductionPersonVmAuthority } from './production-authority.js';
 import { selectNativeMemoryConfiguration } from './production-native-memory.js';
@@ -121,6 +122,7 @@ it.each(['begin', 'write', 'cancel', 'release'] as const)(
     const stop = new AbortController();
     const nativeAttemptId = 'session:1';
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const pinTiming = vi.fn();
     const release = vi.fn(async () => {
       throw cleanup;
     });
@@ -128,18 +130,20 @@ it.each(['begin', 'write', 'cancel', 'release'] as const)(
       if (phase === 'write') throw first;
     });
     try {
-      const operation = withNativeModelWritePin({
-        async begin() {
-          if (phase === 'begin') throw first;
-          if (phase === 'cancel') stop.abort(first);
-          return 'true';
-        },
-        write,
-        release,
-        signal: stop.signal,
-        purpose: 'assistant',
-        nativeAttemptId,
-      });
+      const operation = nativeModelPinTiming.run(pinTiming, () =>
+        withNativeModelWritePin({
+          async begin() {
+            if (phase === 'begin') throw first;
+            if (phase === 'cancel') stop.abort(first);
+            return 'true';
+          },
+          write,
+          release,
+          signal: stop.signal,
+          purpose: 'assistant',
+          nativeAttemptId,
+        }),
+      );
       if (phase === 'release') await expect(operation).rejects.toBe(cleanup);
       else
         await expect(operation).rejects.toMatchObject({
@@ -147,6 +151,7 @@ it.each(['begin', 'write', 'cancel', 'release'] as const)(
           cause: { cause: first, errors: [first, cleanup] },
         });
       expect(release).toHaveBeenCalledOnce();
+      expect(pinTiming).toHaveBeenCalledExactlyOnceWith(expect.any(Number));
       expect(write).toHaveBeenCalledTimes(
         phase === 'write' || phase === 'release' ? 1 : 0,
       );
@@ -154,7 +159,10 @@ it.each(['begin', 'write', 'cancel', 'release'] as const)(
       expect(stages.at(-1)).toMatchObject({
         firstWriteStage: 'pin-release',
         purpose: 'assistant',
-        nativeAttemptId,
+        nativeAttemptId: createHash('sha256')
+          .update(nativeAttemptId)
+          .digest('hex'),
+        pinMs: pinTiming.mock.calls[0]![0],
         cleanup: { errorType: 'TimeoutError' },
       });
       if (phase !== 'release')

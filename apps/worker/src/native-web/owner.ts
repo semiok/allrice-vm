@@ -91,6 +91,8 @@ import {
 import type { NativeScheduleAction } from '../d-entry/schedules.js';
 import {
   accountControlDiagnostic,
+  nativeFirstWriteDiagnostic,
+  nativeModelPinTiming,
   nativeSetupError,
   nativeSetupTarget,
 } from './startup-diagnostic.js';
@@ -154,6 +156,7 @@ export async function withNativeModelWritePin(input: {
   let needsRelease = true;
   let failed: { error: unknown } | undefined;
   let writeEntered = false;
+  let pinMs: number | undefined;
   const report = (
     stage: 'guest-pin' | 'authority' | 'pin-release',
     error: unknown,
@@ -163,18 +166,32 @@ export async function withNativeModelWritePin(input: {
         dispatchPhase: 'first-write',
         firstWriteStage: stage,
         purpose: input.purpose,
-        nativeAttemptId: input.nativeAttemptId,
+        nativeAttemptId: createHash('sha256')
+          .update(input.nativeAttemptId)
+          .digest('hex'),
+        pinMs,
         writeEntered,
         ...(stage === 'pin-release'
-          ? { cleanup: accountControlDiagnostic(error) }
-          : { failure: accountControlDiagnostic(error, input.signal) }),
+          ? { cleanup: nativeFirstWriteDiagnostic(error) }
+          : { failure: nativeFirstWriteDiagnostic(error, input.signal) }),
       });
     } catch {
       // Diagnostics must not replace the failure or prevent the join.
     }
   };
   try {
-    const accepted = await input.begin();
+    const started = performance.now();
+    let accepted;
+    try {
+      accepted = await input.begin();
+    } finally {
+      pinMs = performance.now() - started;
+      try {
+        nativeModelPinTiming.getStore()?.(pinMs);
+      } catch {
+        // Timing must preserve the pin result and its release.
+      }
+    }
     if (accepted !== 'true') {
       needsRelease = false;
       if (accepted === '"busy"') throw new AccountAuthorityLeaseBusy();

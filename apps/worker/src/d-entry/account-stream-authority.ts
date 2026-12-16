@@ -42,6 +42,7 @@ export async function openAccountStreamAuthority(
     invalidate(Error('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED'));
   const retryAgedProof =
     options && ('modelDelivery' in options || 'workbenchDelivery' in options);
+  const modelDelivery = Boolean(options && 'modelDelivery' in options);
   const startupWaitMs =
     options && 'boundStartup' in options ? deliveryLeaseMs : undefined;
   const startupDeadlineAt =
@@ -90,6 +91,11 @@ export async function openAccountStreamAuthority(
             scope.threadId,
             false,
             accountTeam,
+            undefined,
+            // Permit counters do not change the attempt's grant. The scoped
+            // feed keeps all VM route changes and falls back to raw hints
+            // when the semantic trigger cannot be verified.
+            modelDelivery,
           ),
         );
         signal.throwIfAborted();

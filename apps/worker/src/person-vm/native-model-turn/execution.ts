@@ -94,6 +94,7 @@ import {
   recoverNativeMemoryRun,
 } from '../production-native-execution-evidence.js';
 import { createTurnDelivery } from './delivery.js';
+import { nativeModelPinTiming } from '../../native-web/startup-diagnostic.js';
 import {
   assertAccountExecutionInTransaction,
   assertAccountExecutionProjection,
@@ -237,9 +238,14 @@ export function createProductionNativeModelExecution(
         if (!installed) return reject();
         await installed.assertCall(call, signal);
       },
-      async withFirstWritePreparation(call, signal, send) {
+      async withFirstWritePreparation(call, signal, send, checkpoint) {
         if (!installed) return reject();
-        return installed.withFirstWritePreparation(call, signal, send);
+        return installed.withFirstWritePreparation(
+          call,
+          signal,
+          send,
+          checkpoint,
+        );
       },
       async withScheduledDispatch(call, signal, dispatch, transaction) {
         if (!installed) return reject();
@@ -1570,6 +1576,7 @@ export function createProductionNativeModelExecution(
         signal: AbortSignal,
         checkpoint?: 'before-wire',
         transaction?: BusinessTransaction,
+        recordPoolWait?: (durationMs: number) => void,
       ) {
         return run(signal, async (active) => {
           const owned = calls.get(call.native.callId);
@@ -1738,22 +1745,43 @@ export function createProductionNativeModelExecution(
                 tx,
               );
             if (transaction) await readLogin(transaction);
-            else await withDatabaseShortRead(active, readLogin, getDatabase());
+            else {
+              const requested = performance.now();
+              await withDatabaseShortRead(
+                active,
+                (tx) => {
+                  recordPoolWait?.(performance.now() - requested);
+                  return readLogin(tx);
+                },
+                getDatabase(),
+              );
+            }
           }
           route.throwIfAborted();
           active.throwIfAborted();
           return { owner: profile.owner, attempt, profile, owned, route };
         });
       }
-      async function assertCall(call: ModelCallBinding, signal: AbortSignal) {
-        const read = () => readAuthorizedCall(call, signal);
+      async function assertCall(
+        call: ModelCallBinding,
+        signal: AbortSignal,
+        recordPoolWait?: (durationMs: number) => void,
+      ) {
+        const read = () =>
+          readAuthorizedCall(
+            call,
+            signal,
+            undefined,
+            undefined,
+            recordPoolWait,
+          );
         if (calls.get(call.native.callId)?.account)
           await awaitAccountAuthorityRead(signal, read);
         else await read();
       }
 
       const withFirstWritePreparation: Installed['withFirstWritePreparation'] =
-        (call, signal, send) =>
+        (call, signal, send, checkpoint) =>
           run(signal, async (active) => {
             const owned = calls.get(call.native.callId);
             const account = owned?.account;
@@ -1864,13 +1892,26 @@ export function createProductionNativeModelExecution(
                 : []),
             ]);
             const current = currentLink.signal;
-            await account.assertAdmission(current);
+            current.throwIfAborted();
+            // The ordinary projection is verified with the exact task and
+            // Host under the observation's admission locks. Reuse that read;
+            // the dispatch transaction still locks its own current grants.
+            if (
+              !checkpoint?.assertProofCurrent ||
+              !account.ordinaryAttemptEvidence ||
+              !owned.executionProjection
+            )
+              await account.assertAdmission(current);
+            checkpoint?.assertProofCurrent?.();
             const write = () => {
               current.throwIfAborted();
               if (calls.get(call.native.callId) !== owned) return reject();
-              return (
-                account.withTeamFirstWrite?.(current, dispatch) ?? dispatch()
-              );
+              checkpoint?.assertProofCurrent?.();
+              const prepare = () =>
+                account.withTeamFirstWrite?.(current, dispatch) ?? dispatch();
+              return checkpoint
+                ? nativeModelPinTiming.run(checkpoint.recordPinMs, prepare)
+                : prepare();
             };
             if (owned.scheduled) {
               if (!account.withPreparedScheduleWrite) return reject();

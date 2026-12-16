@@ -47,7 +47,7 @@ suite('account stream authority on committed PostgreSQL changes', () => {
     }
   }, 30_000);
 
-  it('drops counter-only VM hints for tool observers and falls back to raw when 0275 is disabled', async () => {
+  it('keeps 13 model proofs current across permit counters and observes real VM changes', async () => {
     const { db } = fixture;
     const f = await createRunAuthorityFixture(db, { configure: false });
     const signal = new AbortController().signal;
@@ -80,14 +80,48 @@ suite('account stream authority on committed PostgreSQL changes', () => {
     };
     const semantic = await observe(true);
     const raw = await observe(false);
+    const retired = Error('fixture VM epoch retired');
+    const openModel = (verify: (signal: AbortSignal) => Promise<void>) =>
+      openAccountStreamAuthority(
+        {
+          ...scope,
+          employeeRevision: 1,
+          employeeVersionId: f.version,
+          threadId: f.session,
+        },
+        undefined,
+        signal,
+        verify,
+        undefined,
+        { modelDelivery: true },
+      );
+    const opened = await Promise.allSettled(
+      Array.from({ length: 13 }, () =>
+        openModel(async (active) => {
+          const [row] = await db<{ current: boolean }[]>`
+            select lease_epoch=1 as current from person_virtual_machines
+            where person_id=${f.user}`;
+          active.throwIfAborted();
+          if (!row?.current) throw retired;
+        }),
+      ),
+    );
+    const models = opened.flatMap((result) =>
+      result.status === 'fulfilled' ? [result.value] : [],
+    );
+    const preparations = models.map((model) => model.firstWriteProof());
     const churn = () => db`update person_virtual_machines
       set admission_revision=admission_revision+1
       where person_id=${f.user}`;
     try {
+      for (const result of opened)
+        if (result.status === 'rejected') throw result.reason;
       for (let i = 0; i < 13; i++) await churn();
       await semantic.watch.throughCommit(signal);
       expect(raw.seen).toHaveBeenCalledTimes(13);
       expect(semantic.seen).not.toHaveBeenCalled();
+      for (const proof of preparations)
+        expect(proof().reason).not.toBe('proof_changed');
       const patches = [
         { binding: { vmId: vm, instanceId: native } },
         { round: { frozen: ['gateway'] } },
@@ -105,14 +139,21 @@ suite('account stream authority on committed PostgreSQL changes', () => {
         where person_id=${f.user}`;
       await semantic.watch.throughCommit(signal);
       expect(semantic.seen).toHaveBeenCalledTimes(4);
+      await vi.waitFor(() => {
+        for (const model of models) expect(model.signal.reason).toBe(retired);
+      });
+      for (const proof of preparations) expect(proof).toThrow(retired);
     } finally {
       semantic.watch.close();
       raw.watch.close();
+      await Promise.all(models.map((model) => model.close()));
     }
     await db`alter table person_virtual_machines disable trigger allrice_d_entry_vm_route_changed`;
     try {
       const fallback = await observe(true);
+      const model = await openModel(async () => {});
       try {
+        const proof = model.firstWriteProof();
         await churn();
         await fallback.watch.throughCommit(signal);
         expect(fallback.seen).toHaveBeenCalledWith(
@@ -122,8 +163,10 @@ suite('account stream authority on committed PostgreSQL changes', () => {
             personId: f.user,
           }),
         );
+        expect(proof().reason).toBe('proof_changed');
       } finally {
         fallback.watch.close();
+        await model.close();
       }
     } finally {
       await db`alter table person_virtual_machines enable trigger allrice_d_entry_vm_route_changed`;

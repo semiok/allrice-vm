@@ -1,10 +1,19 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import {
   PersonVmError,
   postgresShortReadErrorCode,
   type NativeWebSetupFailure,
 } from '@allrice/person-vm';
-import { databaseShortReadCapacity } from '@allrice/database';
+import {
+  databaseShortReadCapacity,
+  DEntryAccountHostLeaseBusy,
+} from '@allrice/database';
 import { DEntryNativeUnavailable } from '../d-entry/native-owner.js';
+import { AccountAuthorityLeaseBusy } from '../person-vm/model-authorization/authority-read.js';
+
+export const nativeModelPinTiming = new AsyncLocalStorage<
+  (durationMs: number) => void
+>();
 
 const vmCodes = new Set([
   'AUTHORIZATION_DENIED',
@@ -127,6 +136,17 @@ const postgresControlCodes = new Set([
   '53300', // too_many_connections
 ]);
 
+const followFailureReasons = {
+  D_ENTRY_FOLLOW_AUTHORITY_PENDING: 'proof_pending',
+  D_ENTRY_FOLLOW_AUTHORITY_EXPIRED: 'proof_expired',
+  D_ENTRY_FOLLOW_AUTHORITY_CHANGED: 'proof_changed',
+} as const;
+
+function followFailureCode(value: unknown) {
+  if (typeof value === 'string' && Object.hasOwn(followFailureReasons, value))
+    return value as keyof typeof followFailureReasons;
+}
+
 /** Diagnose the failed phase without exposing a native reply, SQL or payload. */
 export function accountControlDiagnostic(error: unknown, signal?: AbortSignal) {
   const cause =
@@ -143,6 +163,9 @@ export function accountControlDiagnostic(error: unknown, signal?: AbortSignal) {
     }
     if (reason instanceof Error) {
       const code = Object.getOwnPropertyDescriptor(reason, 'code')?.value;
+      const follow =
+        followFailureCode(code) ?? followFailureCode(reason.message);
+      if (follow) return { errorType: 'Error', errorCode: follow };
       if (code === 'authorization_denied')
         return { errorType: 'Error', errorCode: 'AUTHORIZATION_DENIED' };
       if (
@@ -163,6 +186,55 @@ export function accountControlDiagnostic(error: unknown, signal?: AbortSignal) {
     }),
     ...(cause !== undefined && { cause: project(cause) }),
     ...(signal?.aborted && { cancellation: project(signal.reason) }),
+  };
+}
+
+export function nativeFirstWriteDiagnostic(
+  error: unknown,
+  signal?: AbortSignal,
+) {
+  function reasonFor(error: unknown) {
+    const seen = new Set<Error>();
+    let cancelled = false;
+    for (let current = error; current instanceof Error && !seen.has(current);) {
+      seen.add(current);
+      const { message } = current;
+      const code = Object.getOwnPropertyDescriptor(current, 'code')?.value;
+      const follow = followFailureCode(code) ?? followFailureCode(message);
+      if (follow) return followFailureReasons[follow];
+      if (
+        code === 'LEASE_CONFLICT' ||
+        current instanceof AccountAuthorityLeaseBusy ||
+        current instanceof DEntryAccountHostLeaseBusy
+      )
+        return 'authority_lease_busy';
+      if (
+        code === 'AUTHORIZATION_DENIED' ||
+        code === 'authorization_denied' ||
+        message === 'D_ENTRY_BUSINESS_ATTRIBUTION_DENIED' ||
+        message === 'D_ENTRY_ACCOUNT_HOST_FENCE'
+      )
+        return 'authorization_denied';
+      if (code === '55P03') return 'lock_timeout';
+      if (code === '57014')
+        return message === 'canceling statement due to statement timeout'
+          ? 'statement_timeout'
+          : 'cancelled';
+      const pool = postgresShortReadErrorCode(current);
+      if (pool && pool !== 'DATABASE_SHORT_READ_DEADLINE') return 'pool_wait';
+      if (current.name === 'AbortError' || code === 'ABORT_ERR')
+        cancelled = true;
+      current = Object.getOwnPropertyDescriptor(current, 'cause')?.value;
+    }
+    if (cancelled) return 'cancelled';
+  }
+  const reason =
+    reasonFor(error) ??
+    (signal?.aborted && (reasonFor(signal.reason) ?? 'cancelled')) ??
+    undefined;
+  return {
+    ...accountControlDiagnostic(error, signal),
+    ...(reason && { reason }),
   };
 }
 

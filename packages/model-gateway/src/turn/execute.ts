@@ -21,6 +21,8 @@ import type {
   ModelCallBinding,
   ModelGatewayAuthority,
   ModelGatewayPort,
+  ModelFirstWriteProof,
+  ModelFirstWriteReason,
   ModelPredispatchFailure,
 } from '../contract.ts';
 import {
@@ -197,6 +199,7 @@ const localDiagnosticCodes = new Set([
   'D_ENTRY_AUTHORITY_FENCE_TIMEOUT',
   'D_ENTRY_BUSINESS_ATTRIBUTION_DENIED',
   'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED',
+  'D_ENTRY_FOLLOW_AUTHORITY_CHANGED',
   'D_ENTRY_FOLLOW_AUTHORITY_PENDING',
   'MEMORY_CONTEXT_BUDGET_EXHAUSTED',
   'MEMORY_CONTEXT_UNAVAILABLE',
@@ -330,6 +333,59 @@ function diagnosticCode(error: unknown): string {
   return deniedByIdentityOrData(error) ? 'AUTHORIZATION_DENIED' : fallback;
 }
 
+function firstWriteReason(error: unknown): ModelFirstWriteReason | undefined {
+  switch (diagnosticCode(error)) {
+    case 'D_ENTRY_FOLLOW_AUTHORITY_PENDING':
+      return 'proof_pending';
+    case 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED':
+      return 'proof_expired';
+    case 'D_ENTRY_FOLLOW_AUTHORITY_CHANGED':
+      return 'proof_changed';
+    case 'LEASE_CONFLICT':
+      return 'authority_lease_busy';
+    case '53300':
+    case 'DATABASE_SHORT_READ_CAPACITY_UNAVAILABLE':
+    case 'DATABASE_SHORT_READ_STARTUP_TIMEOUT':
+    case 'DATABASE_SHORT_READ_WAIT_TIMEOUT':
+      return 'pool_wait';
+    case '55P03':
+      return 'lock_timeout';
+    case '57014': {
+      const seen = new Set<Error>();
+      while (error instanceof Error && !seen.has(error)) {
+        seen.add(error);
+        if (
+          'code' in error &&
+          error.code === '57014' &&
+          error.message === 'canceling statement due to statement timeout'
+        )
+          return 'statement_timeout';
+        error = error.cause;
+      }
+      return 'cancelled';
+    }
+    case 'D_ENTRY_BUSINESS_ATTRIBUTION_DENIED':
+    case 'AUTHORIZATION_DENIED':
+      return 'authorization_denied';
+    case 'ABORTED':
+      return 'cancelled';
+    case 'D_ENTRY_ACCOUNT_HOST_FENCE':
+      return error instanceof Error &&
+        error.name === 'DEntryAccountHostLeaseBusy'
+        ? 'authority_lease_busy'
+        : 'authorization_denied';
+  }
+}
+
+function projectFirstWriteProof(proof: ReturnType<ModelFirstWriteProof>) {
+  return {
+    ageMs: proof.ageMs,
+    remainingMs: proof.remainingMs,
+    pending: proof.pending,
+    changePending: proof.changePending,
+  };
+}
+
 export function createModelTurnHandler(
   options: ModelGatewayOptions,
   lifecycle: TurnLifecycle,
@@ -354,6 +410,32 @@ export function createModelTurnHandler(
     let visualPredispatchFailure: string | undefined;
     let sealPhase: SealPhase | undefined;
     let purpose = binding.native.attemptKind ?? 'assistant';
+    const firstWriteEvidence = (firstWrite: ModelFirstWriteFailure) => ({
+      purpose,
+      ...(typeof binding.native.attemptId === 'string' && {
+        nativeAttemptId: createHash('sha256')
+          .update(binding.native.attemptId)
+          .digest('hex'),
+      }),
+      attemptId: firstWrite.attemptId,
+      firstWriteStage: firstWrite.stage,
+      preparationEntered: firstWrite.preparationEntered,
+      enqueued: firstWrite.enqueued,
+      wroteBody: firstWrite.wroteBody,
+      mayHaveDispatched: firstWrite.mayHaveDispatched,
+      timing: firstWrite.timing,
+      ...(firstWrite.proof && {
+        proof: projectFirstWriteProof(firstWrite.proof),
+      }),
+      ...(firstWrite.retry && {
+        retryCount: firstWrite.retry.count,
+        retryReason: firstWriteReason(firstWrite.retry.error),
+        retryCode: diagnosticCode(firstWrite.retry.error),
+        ...(firstWrite.retry.proof && {
+          retryProof: projectFirstWriteProof(firstWrite.retry.proof),
+        }),
+      }),
+    });
     type RequestStage =
       | 'request-input'
       | 'gateway-admission'
@@ -407,14 +489,13 @@ export function createModelTurnHandler(
               cancellation: diagnosticCode(checkpoint.cancellation),
             }),
           ...(firstWrite && {
-            purpose,
-            nativeAttemptId: binding.native.attemptId,
-            attemptId: firstWrite.attemptId,
-            firstWriteStage: firstWrite.stage,
-            preparationEntered: firstWrite.preparationEntered,
-            enqueued: firstWrite.enqueued,
-            wroteBody: firstWrite.wroteBody,
-            mayHaveDispatched: firstWrite.mayHaveDispatched,
+            ...firstWriteEvidence(firstWrite),
+            reason:
+              firstWriteReason(error) ??
+              firstWriteReason(firstWrite.wireRefusal) ??
+              ('cancellation' in firstWrite
+                ? (firstWriteReason(firstWrite.cancellation) ?? 'cancelled')
+                : undefined),
             ...(firstWrite.cleanup.length && {
               cleanup: firstWrite.cleanup.map(({ stage, error }) => ({
                 stage,
@@ -715,12 +796,24 @@ export function createModelTurnHandler(
                   },
                   evidence,
                 ),
+              onFirstWriteRecovery(evidence) {
+                try {
+                  console.info(
+                    '[model-gateway] first-write recovered',
+                    firstWriteEvidence(evidence),
+                  );
+                } catch {
+                  // Diagnostics cannot interfere with the owned response.
+                }
+              },
               // Observe at a real capacity wait or before connecting.
               // Neither should charge the lease for native preparation.
               observeModelDelivery: ownedDelivery
                 ? (active) => assertDelivery(active)
                 : undefined,
               canDispatchModel: ownedDelivery?.canDispatch?.bind(ownedDelivery),
+              firstWriteProof:
+                ownedDelivery?.firstWriteProof?.bind(ownedDelivery),
               // Without an actual observer the connection gate re-runs
               // assertCall, even when a legacy writer exposes canDispatch.
               reuseModelDeliveryObservation: Boolean(
@@ -731,11 +824,12 @@ export function createModelTurnHandler(
                 ownedDelivery?.retryBeforeDispatch?.bind(ownedDelivery),
               withFirstWritePreparation: options.authority
                 .withFirstWritePreparation
-                ? (active, send) =>
+                ? (active, send, checkpoint) =>
                     options.authority.withFirstWritePreparation!(
                       binding,
                       active,
                       send,
+                      checkpoint,
                     )
                 : undefined,
               withScheduledDispatch: options.authority.withScheduledDispatch
