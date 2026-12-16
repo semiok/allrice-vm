@@ -437,7 +437,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const deliveries = new Map<string, Delivery>();
       type NativeCall = { name: string; args: unknown };
       function expectSkillRepeatReminder(messages: unknown) {
-        expect(messages).toContainEqual(
+        const history = z
+          .array(z.object({ role: z.string(), source: z.unknown() }))
+          .parse(messages);
+        const lastResult = history.findLastIndex(({ role }) => role === 'tool');
+        expect(lastResult).toBeGreaterThanOrEqual(0);
+        expect(history.slice(lastResult + 1)).toContainEqual(
           expect.objectContaining({
             role: 'user',
             source: {
@@ -3361,6 +3366,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect.objectContaining({
               role: 'tool',
               toolCallId: load.callId,
+              isError: false,
               content: expect.arrayContaining([
                 expect.objectContaining({
                   type: 'text',

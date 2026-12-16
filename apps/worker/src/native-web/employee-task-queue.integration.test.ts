@@ -147,6 +147,7 @@ import { GoalId } from '@deepseek-ai/dsh-goal';
 import { TYPERT_REMOTE as NativeSession } from '@deepseek-ai/dsh-api-session-controller/remote';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import LlmRuntime, {
+  HarnessError,
   LlmAdapter,
   LlmError,
   createAssistantMessage,
@@ -247,7 +248,7 @@ import {
   installAccountEmployeeDispatchProof,
   readAccountNativeInbox,
 } from './account-capabilities/native-proof.js';
-import { installAccountToolFailureBudget } from './account-tool-failure-budget.js';
+import { installAccountUnknownToolOutcomeGuard } from './account-tool-failure-budget.js';
 import type * as AccountTerminalProvider from './account-terminal-provider.js';
 import type { createAccountVocationalTools } from './account-capabilities/registry.js';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
@@ -2519,7 +2520,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       try {
         const originalDisk = join(root, 'original');
         let controller = await mountNativeSession(originalDisk);
-        installAccountToolFailureBudget(ctx);
+        installAccountUnknownToolOutcomeGuard(ctx);
         ctx.tools.register(
           defineTool({
             name,
@@ -2534,6 +2535,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               if (parameters.length === 3) {
                 thirdTool.resolve();
                 await releaseThird.promise;
+                throw new HarnessError(
+                  'Lookup outcome is unknown',
+                  'TOOL_OUTCOME_UNKNOWN',
+                );
               }
               throw Error('Lookup failed');
             },
@@ -2846,7 +2851,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           data: {
             reason: {
               kind: 'aborted',
-              reason: { reason: 'ACCOUNT_TOOL_FAILURE_LIMIT' },
+              reason: { reason: 'TOOL_OUTCOME_UNKNOWN' },
             },
           },
         });
