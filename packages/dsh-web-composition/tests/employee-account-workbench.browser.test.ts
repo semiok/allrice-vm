@@ -4387,6 +4387,35 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           const editor = (native: { nativeSessionId: string }) =>
             composer(native).and(page.locator('[contenteditable="true"]'));
+          async function waitForFocusedRoot(root: {
+            threadId: string;
+            nativeSessionId: string;
+          }) {
+            // A remounted editor can be visible before the Host acknowledges
+            // the selection. Check both sides before acting on that root.
+            await page.waitForFunction(
+              ({ threadId, nativeSessionId }) => {
+                const selected = window.__a6Observed?.inspect() as
+                  { active?: string; account?: string } | undefined;
+                const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+                const bound = port
+                  ?.getDirectory()
+                  ?.roots.find((root) => root.target.threadId === threadId);
+                return (
+                  selected?.active === nativeSessionId &&
+                  selected.account === threadId &&
+                  bound?.target.nativeSessionId === nativeSessionId &&
+                  !bound.signal.aborted &&
+                  port?.isHostSelectionCurrent?.(bound.target) === true
+                );
+              },
+              {
+                threadId: root.threadId,
+                nativeSessionId: root.nativeSessionId,
+              },
+              { timeout: 7_000 },
+            );
+          }
           const employeeHeader = (name: RegExp) =>
             page.getByRole('treeitem', { name });
           const sessionRow = (id: string) =>
@@ -7901,36 +7930,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   where organization_id=${organizationId} and workspace_id=${workspaceId}
                     and owner_id=${viewerId} and instance_id=${pendingB.employeeInstanceId}
                     and module_id=${brandMediaRelease.moduleId} returning revision`;
-              async function waitForFocusedRoot(root: {
-                threadId: string;
-                nativeSessionId: string;
-              }) {
-                // A remounted editor can be visible before the Host has
-                // acknowledged the previous restoration. Start each case
-                // with the same committed browser and Host selection.
-                await page.waitForFunction(
-                  ({ threadId, nativeSessionId }) => {
-                    const selected = window.__a6Observed?.inspect() as
-                      { active?: string; account?: string } | undefined;
-                    const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
-                    const bound = port
-                      ?.getDirectory()
-                      ?.roots.find((root) => root.target.threadId === threadId);
-                    return (
-                      selected?.active === nativeSessionId &&
-                      selected.account === threadId &&
-                      bound &&
-                      !bound.signal.aborted &&
-                      port?.isHostSelectionCurrent?.(bound.target) === true
-                    );
-                  },
-                  {
-                    threadId: root.threadId,
-                    nativeSessionId: root.nativeSessionId,
-                  },
-                  { timeout: 7_000 },
-                );
-              }
               for (const invalidate of [
                 'silent-revoke',
                 'replace-grant-before-commit',
@@ -12326,6 +12325,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               next.searchParams.set('threadId', root.threadId);
               await navigateTo(next.href);
               await editor(root).waitFor();
+              await waitForFocusedRoot(root);
+              // The new root's Team read settles after the transport opens
+              // the prompt admission gate for this selection.
+              await composerTeamState(false).waitFor();
               if (label === 'D1' || label === 'D9')
                 await clickComposerAndWaitForSave(true);
               const result = await page.evaluate(
@@ -12430,16 +12433,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const address = new URL(createdUrl);
             address.searchParams.set('threadId', prior.threadId);
             await navigateTo(address.href);
-            await page.waitForFunction(
-              ([id, nativeId]) => {
-                const selected = window.__a6Observed?.inspect() as
-                  { account?: string; active?: string } | undefined;
-                return (
-                  selected?.account === id && selected?.active === nativeId
-                );
-              },
-              [prior.threadId, prior.nativeSessionId],
-            );
+            await waitForFocusedRoot(prior);
             await editor(prior).waitFor();
             await teamReady.waitFor();
             const createdBeforeClick = explicitCreates.length;
