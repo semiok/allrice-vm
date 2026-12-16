@@ -10,8 +10,10 @@ export type FirstPrompt = Readonly<{
   requestId: string;
   text: string;
   phase: 'sending' | 'checking' | 'accepted' | 'failed' | 'rejected';
+  checkingNoticeAt: number;
   confirmedFailure?: true;
 }>;
+export const accountFirstPromptCheckingNoticeDelayMs = 4_000;
 type Pending = {
   root: AccountWorkbenchRoot;
   value: FirstPrompt;
@@ -115,11 +117,12 @@ export function createAccountFirstPromptTracker(
       noteAcceptance(record);
       return;
     }
-    const { requestId, text } = record.value;
+    const { requestId, text, checkingNoticeAt } = record.value;
     record.value = {
       requestId,
       text,
       phase,
+      checkingNoticeAt,
       ...(confirmedFailure && { confirmedFailure: true }),
     };
     if (phase === 'accepted') noteAcceptance(record);
@@ -237,6 +240,8 @@ export function createAccountFirstPromptTracker(
           requestId: requestId.data,
           text: text.slice(0, 256 * 1024),
           phase: 'sending',
+          checkingNoticeAt:
+            performance.now() + accountFirstPromptCheckingNoticeDelayMs,
         },
         dispatched: false,
         signal,

@@ -968,6 +968,13 @@ export async function renderAccountWorkbenchDocument(request: Request) {
     const authStartedAt = performance.now();
     const input = await currentAccountRequest(request);
     const authMs = Math.max(0, Math.round(performance.now() - authStartedAt));
+    if (new URL(request.url).search === '')
+      return reply(
+        new Response(null, {
+          status: 307,
+          headers: { location: '/chatflow/4.0' },
+        }),
+      );
     const selection = DEntrySelectionInputSchema.parse(
       exactProfileQuery(request.url),
     );

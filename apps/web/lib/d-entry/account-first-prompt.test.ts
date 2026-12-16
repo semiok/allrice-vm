@@ -32,6 +32,31 @@ function fixture(
 }
 afterEach(() => vi.unstubAllGlobals());
 
+it('keeps the four-second notice deadline separate from receipt checking', async () => {
+  const { tracker, root } = fixture();
+  const readClock = vi.spyOn(performance, 'now').mockReturnValue(10_000);
+  try {
+    expect(tracker.begin(root, 'original', '保存这条问题')).toBe(true);
+    expect(tracker.read(root)).toMatchObject({
+      phase: 'sending',
+      checkingNoticeAt: 14_000,
+    });
+    readClock.mockReturnValue(10_001);
+    await tracker.dispatch(
+      root,
+      'original',
+      'rpc',
+      async () => new Response(null, { status: 503 }),
+    );
+    expect(tracker.read(root)).toMatchObject({
+      phase: 'checking',
+      checkingNoticeAt: 14_000,
+    });
+  } finally {
+    readClock.mockRestore();
+  }
+});
+
 it('returns a definitively rejected first question to the draft and permits another attempt', async () => {
   const blankState = vi.fn();
   const { tracker, root } = fixture(blankState);
@@ -315,6 +340,7 @@ it('reconciles the Worker-confirmed earlier prompt and keeps the later draft', a
     phase: 'rejected',
     requestId: 'later',
     text: '另一页的草稿',
+    checkingNoticeAt: expect.any(Number),
   });
   expect(mark).toHaveBeenCalledWith(root, 'checking', 'original', 'later');
   await vi.waitFor(() =>

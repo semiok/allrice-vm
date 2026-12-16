@@ -503,6 +503,47 @@ it('requires the current login scope and sealed assets before publishing the top
   expect(await missing.text()).toBe('');
 });
 
+it('redirects a bare account navigation to discovery after authenticating', async () => {
+  const original = new Request('https://allrice.test/chatflow/4.0/account');
+  const response = await account(original);
+  expect(authenticated).toHaveBeenCalledExactlyOnceWith(original);
+  expect(response.status).toBe(307);
+  expect(response.headers.get('location')).toBe('/chatflow/4.0');
+  expect(response.headers.get('cache-control')).toContain('no-store');
+  expect(requestAccount).not.toHaveBeenCalled();
+});
+
+it('retains the login redirect for a bare account navigation', async () => {
+  authenticated.mockRejectedValueOnce(
+    new DataAccessError('authentication_required'),
+  );
+  const original = new Request('https://allrice.test/chatflow/4.0/account');
+  const response = await account(original);
+  expect(response.status).toBe(307);
+  const redirect = new URL(
+    response.headers.get('location')!,
+    original.url,
+  );
+  expect(redirect.pathname).toBe('/login');
+  expect(redirect.searchParams.get('next')).toBe('/chatflow/4.0?');
+  expect(requestAccount).not.toHaveBeenCalled();
+});
+
+it.each([
+  ['workspaceId=', 'failed'],
+  ['unknown=', 'failed'],
+  [`${query}&workspaceId=${selection.workspaceId}`, 'failed'],
+  [query.replace(selection.workspaceId, accountId), 'denied'],
+])(
+  'retains the rejection of account selectors %s',
+  async (selectors, reason) => {
+    const response = await account(request(selectors));
+    expect(response.status).toBe(307);
+    expect(response.headers.get('location')).toContain(`openError=${reason}`);
+    expect(requestAccount).not.toHaveBeenCalled();
+  },
+);
+
 it.each(['dark', 'system', '<script>bad-preference</script>'])(
   'uses only the preferred native first-paint palette (%s)',
   async (preference) => {

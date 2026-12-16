@@ -1257,6 +1257,49 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             seeds.map(({ sessionId, title }) => ({ sessionId, title })),
           ),
         ).toEqual([]);
+
+        const promptPage = await context.newPage();
+        try {
+          await promptPage.clock.install();
+          let accepted = false;
+          const text = '等待原始首问回执';
+          await promptPage.route(queueUrl, (route) =>
+            route.fulfill({
+              json: {
+                activeLimit: 16,
+                tasks: [],
+                nextCursor: null,
+                firstPrompt: {
+                  requestId: 'checking-original-prompt',
+                  text,
+                  state: accepted ? 'running' : 'recovering',
+                  nativeAccepted: accepted,
+                },
+              },
+            }),
+          );
+          await promptPage.goto(host.origin);
+          const echo = promptPage.locator(
+            '[data-allrice-first-prompt] [data-role="user"]',
+          );
+          const checking = promptPage.getByRole('button', { name: '核对状态' });
+          await echo.filter({ hasText: text }).waitFor();
+          expect(await checking.count()).toBe(0);
+          await promptPage.clock.fastForward(4_000);
+          await checking.waitFor();
+          expect(
+            await promptPage
+              .locator('[data-allrice-first-prompt="checking"]')
+              .innerText(),
+          ).toContain('正在核对首条消息…');
+          accepted = true;
+          await checking.click();
+          await checking.waitFor({ state: 'hidden' });
+          expect(await echo.allTextContents()).toEqual([text]);
+          expect(await promptPage.getByText('消息已接收。').count()).toBe(0);
+        } finally {
+          await promptPage.close();
+        }
       } finally {
         await browser.close();
       }
