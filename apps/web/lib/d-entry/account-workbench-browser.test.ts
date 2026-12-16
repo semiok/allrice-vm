@@ -940,7 +940,13 @@ describe('account workbench browser focus', () => {
     }
   });
 
-  it.each(['unchanged', 'member-replaced'] as const)(
+  it.each([
+    'unchanged',
+    'paged',
+    'unrelated-removed',
+    'member-replaced',
+    'paged-then-replaced',
+  ] as const)(
     'fences an overlapping new receipt and first roster with %s directory authority',
     async (authority) => {
       const {
@@ -965,7 +971,7 @@ describe('account workbench browser focus', () => {
         if (!path.endsWith('/delegation?metrics=1'))
           return upstream(path, init);
         enter();
-        return response;
+        return response.then((reply) => reply.clone());
       });
       const member = (root: typeof first) => ({
         workspaceId: root.workspaceId,
@@ -987,13 +993,30 @@ describe('account workbench browser focus', () => {
         ],
       };
       try {
+        const removed =
+          authority === 'member-replaced' ||
+          authority === 'paged-then-replaced';
+        const paged =
+          authority === 'paged' || authority === 'paged-then-replaced';
+        if (authority === 'unrelated-removed')
+          await publishDirectory([
+            first,
+            next,
+            {
+              ...next,
+              threadId: crypto.randomUUID(),
+              nativeSessionId: 'unrelated-member',
+            },
+          ]);
+        const old = workbench
+          .getDirectory()!
+          .roots.find(({ target }) => target.threadId === next.threadId)!;
         const initial = workbench.readDelegationTeam!(first, signal);
-        const verified =
-          authority === 'member-replaced'
-            ? expect(initial).rejects.toThrow(
-                'Team membership changed during roster read',
-              )
-            : expect(initial).resolves.toEqual(roster);
+        const verified = removed
+          ? expect(initial).rejects.toThrow(
+              'Team membership changed during roster read',
+            )
+          : expect(initial).resolves.toEqual(roster);
         await entered;
         vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
         const newTask = {
@@ -1007,15 +1030,27 @@ describe('account workbench browser focus', () => {
         await vi.advanceTimersByTimeAsync(20);
         expect(delegationBatches).toHaveLength(0);
         vi.useRealTimers();
-        if (authority === 'member-replaced')
+        if (paged) {
+          await publishDirectory([first], next.threadId, 'next-page');
+          expect(old.signal.aborted).toBe(false);
+          expect(workbench.isDirectoryRootUncovered!(old)).toBe(false);
+        }
+        if (removed) {
           await publishDirectory([first], next.threadId);
+          expect(old.signal.aborted).toBe(true);
+        }
         await publishDirectory([first, next]);
+        if (!removed) expect(workbench.getDirectory()!.roots).toContain(old);
         reply(Response.json(roster));
         await verified;
         await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
         expect(delegationBatches[0]!.ids).toEqual([newTask.id]);
         delegationBatches[0]!.reply(Response.json({ statuses: [newTask] }));
         await expect(fresh).resolves.toEqual(newTask);
+        if (removed)
+          await expect(
+            workbench.readDelegationTeam!(first, signal),
+          ).resolves.toEqual(roster);
       } finally {
         vi.useRealTimers();
         cancel();

@@ -358,7 +358,9 @@ export function createAccountDirectory(
           root.employeeVersion &&
         !withdrawnEmployees.has(root.target.employeeInstanceId)
       ) {
-        if (held.has(root)) {
+        // A pending roster needs to observe a later authoritative withdrawal
+        // even if no consumer held this root before it left a partial page.
+        if (held.has(root) || withdrawals.size) {
           uncovered.set(id, root);
           byThread.delete(id);
         } else pagedOut.add(root);
@@ -432,13 +434,16 @@ export function createAccountDirectory(
     },
     isUncovered(root: AccountWorkbenchRoot) {
       return (
-        uncovered.get(root.target.threadId) === root && !root.signal.aborted
+        uncovered.get(root.target.threadId) === root &&
+        held.has(root) &&
+        !root.signal.aborted
       );
     },
     isUncoveredSelection(selection: DEntrySelectionInput) {
       const root = selection.threadId && uncovered.get(selection.threadId);
       return (
         !!root &&
+        held.has(root) &&
         !root.signal.aborted &&
         root.target.workspaceId === selection.workspaceId &&
         root.target.employeeInstanceId === selection.employeeInstanceId
@@ -449,7 +454,7 @@ export function createAccountDirectory(
         active.aborted ||
         root.signal.aborted ||
         (!roots.some((entry) => entry === root) &&
-          uncovered.get(root.target.threadId) !== root)
+          (uncovered.get(root.target.threadId) !== root || !held.has(root)))
       )
         return;
       const holds = held.get(root) ?? new Set<AbortSignal>();
@@ -464,7 +469,7 @@ export function createAccountDirectory(
             held.delete(root);
             const id = root.target.threadId;
             const missing = uncovered.get(id);
-            if (missing === root) {
+            if (missing === root && !withdrawals.size) {
               uncovered.delete(id);
               missing.controller.abort();
             }
@@ -478,9 +483,23 @@ export function createAccountDirectory(
     },
     getDirectory: () => snapshot,
     getCursor: () => snapshot && nextCursor,
-    subscribeWithdrawals(listener: (root: AccountWorkbenchRoot) => void) {
+    subscribeWithdrawals(
+      listener: (root: AccountWorkbenchRoot) => void,
+      active: AbortSignal,
+    ) {
+      if (active.aborted) return () => {};
       withdrawals.add(listener);
-      return () => withdrawals.delete(listener);
+      const off = () => {
+        active.removeEventListener('abort', off);
+        if (!withdrawals.delete(listener) || withdrawals.size) return;
+        for (const [id, root] of uncovered) {
+          if (held.has(root)) continue;
+          uncovered.delete(id);
+          root.controller.abort();
+        }
+      };
+      active.addEventListener('abort', off, { once: true });
+      return off;
     },
     subscribeDirectory(listener: () => void) {
       listeners.add(listener);

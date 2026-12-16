@@ -3629,8 +3629,9 @@ export function createAccountWorkbenchBrowser(
       });
       pendingTeamRosters.add(settled);
       const withdrawn = new Set<string>();
-      const off = directory.subscribeWithdrawals(({ target }) =>
-        withdrawn.add(target.threadId),
+      const off = directory.subscribeWithdrawals(
+        ({ target }) => withdrawn.add(target.threadId),
+        active,
       );
       try {
         const observed = new Set([
