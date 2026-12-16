@@ -85,7 +85,7 @@ function useManagedPlugin(
   }: PluginProps,
   plugin: PluginDefinition,
   client: typeof teamTaskPluginClient,
-): VocationalPlugin {
+): VocationalPlugin & { initialReading: boolean } {
   const loadError = `暂时无法读取${plugin.name}状态。`;
   const isTeam = plugin.id === teamTaskPlugin.id;
   const resource = isTeam ? 'team-task' : 'subagent';
@@ -353,6 +353,7 @@ function useManagedPlugin(
     })),
     saving: saving || entryOpening || inFlightChanges.has(pendingKey),
     reading,
+    initialReading: active && !view && !error,
     opening: entryOpening,
     canManage: canManage && !!view && !error && !reading,
     denied,
@@ -376,8 +377,6 @@ function useManagedPlugin(
           </Button>
         )}
       </>
-    ) : active && !view ? (
-      <StatusNotice>正在读取安装状态…</StatusNotice>
     ) : undefined,
     setEmployees(ids, enabled, expectedRevision) {
       const current = latest.current;

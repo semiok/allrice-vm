@@ -1,0 +1,57 @@
+.card {
+  display: grid;
+  gap: var(--ar-space-2);
+  min-inline-size: 0;
+  padding: var(--ar-space-3);
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-md);
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-xs-13);
+  overflow-wrap: anywhere;
+}
+
+.heading,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--ar-space-2);
+}
+
+.heading {
+  justify-content: space-between;
+}
+
+.actions {
+  justify-content: flex-end;
+}
+
+.actions > button {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.actionLabel {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.receipt {
+  min-inline-size: 0;
+}
+
+.receipt > summary {
+  width: fit-content;
+  cursor: pointer;
+}
+
+.markdown {
+  margin-block-start: var(--ar-space-2);
+  overflow-x: auto;
+}
+
+.notice {
+  margin: 0;
+  color: var(--dsw-alias-label-secondary);
+}

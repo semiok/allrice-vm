@@ -1535,16 +1535,25 @@ function VocationalView({
   }
 
   function pluginFeedback() {
-    return plugins.map(({ id, title, feedback }) =>
-      feedback ? (
-        <section
-          key={id}
-          className={css.peopleNotice}
-          aria-label={`${title}状态`}
-        >
-          {feedback}
-        </section>
-      ) : null,
+    return (
+      <>
+        {plugins.some(({ initialReading }) => initialReading) && (
+          <div className={css.peopleNotice}>
+            <StatusNotice>正在读取插件状态…</StatusNotice>
+          </div>
+        )}
+        {plugins.map(({ id, title, feedback }) =>
+          feedback ? (
+            <section
+              key={id}
+              className={css.peopleNotice}
+              aria-label={`${title}状态`}
+            >
+              {feedback}
+            </section>
+          ) : null,
+        )}
+      </>
     );
   }
 

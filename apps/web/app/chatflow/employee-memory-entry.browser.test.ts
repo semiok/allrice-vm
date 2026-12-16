@@ -202,7 +202,7 @@ suite('U1 employee details personal-memory entry', () => {
       if (path.endsWith('/content')) {
         const details = detailsFor(path.split('/').at(-2)!);
         detailsReads++;
-        if (mode === 'hold-first-details') {
+        if (new URLSearchParams(mode).has('hold-first-details')) {
           if (detailsReads === 1) {
             await firstDetail;
           } else {
@@ -366,12 +366,62 @@ suite('U1 employee details personal-memory entry', () => {
     };
   }
 
+  const detailViewports = [
+    { width: 1440, height: 900 },
+    { width: 390, height: 844 },
+  ].flatMap((viewport) =>
+    ['light', 'dark'].map((theme) => ({ ...viewport, theme })),
+  );
+
+  it.each(detailViewports)(
+    'fits the single-column employee detail skeleton at $width × $height ($theme)',
+    async ({ width, height, theme }) => {
+      const f = await fixture(
+        width,
+        `hold-first-details&theme=${theme}`,
+        height,
+      );
+      try {
+        const skeleton = f.page.getByRole('status', {
+          name: '正在加载员工详情',
+        });
+        await skeleton.waitFor();
+        const dialog = f.page.getByRole('dialog');
+        const loading = (await dialog.boundingBox())!;
+        const avatar = (await skeleton.locator('span').first().boundingBox())!;
+        expect(avatar).toMatchObject({ width: 40, height: 40 });
+        expect(loading.height).toBeLessThan(300);
+        expect(loading.width).toBeLessThanOrEqual(560);
+        expect(loading.width).toBeLessThan(width);
+        await f.page.screenshot({
+          path: resolve(evidence, `profile-loading-${width}-${theme}.png`),
+          animations: 'disabled',
+        });
+        f.releaseFirstDetail();
+        await dialog
+          .getByRole('heading', { name: 'Rice', exact: true })
+          .waitFor();
+        await skeleton.waitFor({ state: 'hidden' });
+        const loaded = (await dialog.boundingBox())!;
+        expect(loaded.width).toBe(loading.width);
+        expect(loaded.height).toBeGreaterThanOrEqual(loading.height - 8);
+        await f.page.screenshot({
+          path: resolve(evidence, `profile-ready-${width}-${theme}.png`),
+          animations: 'disabled',
+        });
+      } finally {
+        f.releaseFirstDetail();
+        await f.page.close();
+      }
+    },
+  );
+
   it.each([
-    { width: 1440, height: 900, theme: 'light' },
-    { width: 390, height: 844, theme: 'dark' },
+    ...detailViewports,
+    { width: 1440, height: 720, theme: 'light' },
     { width: 320, height: 440, theme: 'light' },
   ])(
-    'pins the title, search, add and clear controls while a paged list scrolls at $width × $height',
+    'pins the title, search, add and clear controls while a paged list scrolls at $width × $height ($theme)',
     async ({ width, height, theme }) => {
       const { page, button } = await fixture(
         width,
@@ -401,7 +451,7 @@ suite('U1 employee details personal-memory entry', () => {
           Promise.all(controls.map((control) => control.boundingBox()));
         const initial = await positions();
         const [popup] = initial;
-        expect(popup!.height).toBeCloseTo(Math.min(680, height * 0.85), 0);
+        expect(popup!.height).toBeCloseTo(Math.min(560, height * 0.75), 0);
         for (const bounds of initial) {
           expect(bounds).not.toBeNull();
           expect(bounds!.y).toBeGreaterThanOrEqual(popup!.y);

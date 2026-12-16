@@ -1129,21 +1129,34 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await page.evaluate(() => window.__a6AdvanceDelegation());
           await page.getByText('同事处理中', { exact: true }).waitFor();
           await page.evaluate(() => window.__a6AdvanceDelegation());
-          await page
-            .getByText('同事完成了独立会话中的任务', { exact: true })
-            .waitFor();
+          const receiptBody = page.getByText('同事完成了独立会话中的任务', {
+            exact: true,
+          });
+          const receiptToggle = page.getByText('查看任务回执', { exact: true });
+          const openDelegation = page.getByRole('button', {
+            name: '打开数据分析的会话',
+            exact: true,
+          });
+          await receiptToggle.click();
+          await receiptBody.waitFor();
           await page.evaluate(() => window.__a6AdvanceDelegation());
-          await page.getByRole('button', { name: '打开同事的会话' }).click();
+          await openDelegation.click();
           await page.getByText('暂时无法查看委派', { exact: true }).waitFor();
-          await page
-            .getByText('同事完成了独立会话中的任务', { exact: true })
-            .waitFor({ state: 'hidden' });
+          await receiptBody.waitFor({ state: 'hidden' });
           await page.evaluate(() => {
             window.__a6AdvanceDelegation();
             window.__a6PrepareDelegationTarget();
           });
-          await page.getByRole('button', { name: '打开同事的会话' }).click();
-          await editor(b.referenceNativeSessionId).waitFor();
+          const mainUrl = page.url();
+          await openDelegation.click();
+          await page
+            .getByText('暂时无法在右侧打开这段会话。', { exact: true })
+            .waitFor();
+          expect(page.url()).toBe(mainUrl);
+          await editor(a.nativeSessionId).waitFor();
+          expect(await editor(b.referenceNativeSessionId).isVisible()).toBe(
+            false,
+          );
           await page.setViewportSize({ width: 1440, height: 900 });
           await selectThread('a');
           await editor(a.nativeSessionId).waitFor();
@@ -2170,8 +2183,9 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           .toBe(turnsBeforeDelegating + 1);
         await expandNewestTurn();
         await page
-          .getByRole('button', { name: '打开同事的会话', exact: true })
+          .getByRole('button', { name: '打开运营助理的会话', exact: true })
           .waitFor();
+        await page.getByText('查看任务回执', { exact: true }).click();
         await page.getByText('同事已完成独立复核。', { exact: true }).waitFor();
         const upgradeTurn = completedTurns.nth(turnsBeforeDelegating - 1);
         if ((await upgradeTurn.getAttribute('aria-expanded')) === 'false')
