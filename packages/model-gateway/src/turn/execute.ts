@@ -28,7 +28,11 @@ import {
   withLinkedAbortSignal,
   PersonVmError,
 } from '@allrice/person-vm';
-import { createMeteredTransport, measureGatewayStage } from '../transport.ts';
+import {
+  createMeteredTransport,
+  measureGatewayStage,
+  type ModelFirstWriteFailure,
+} from '../transport.ts';
 import { deniedByIdentityOrData, runGatewayAdmission } from '../admission.ts';
 import {
   isModelConnectionClosed,
@@ -203,7 +207,7 @@ const localDiagnosticCodes = new Set([
   'model_gateway_binding_revoked',
 ]);
 
-const connectionDiagnosticCodes = new Set([
+const retryableFirstWriteCodes = new Set([
   'CONNECTION_CLOSED',
   'CONNECTION_DESTROYED',
   'CONNECTION_ENDED',
@@ -211,10 +215,19 @@ const connectionDiagnosticCodes = new Set([
   'EAI_AGAIN',
   'ECONNREFUSED',
   'ECONNRESET',
+  'UND_ERR_CONNECT_TIMEOUT',
   'UND_ERR_SOCKET',
-  'ENOTFOUND',
   'EPIPE',
   'ETIMEDOUT',
+]);
+const connectionDiagnosticCodes = new Set([
+  ...retryableFirstWriteCodes,
+  'ENOTFOUND',
+  'CERT_HAS_EXPIRED',
+  'DEPTH_ZERO_SELF_SIGNED_CERT',
+  'ERR_TLS_CERT_ALTNAME_INVALID',
+  'SELF_SIGNED_CERT_IN_CHAIN',
+  'UNABLE_TO_VERIFY_LEAF_SIGNATURE',
 ]);
 
 const postgresDiagnosticCodes = new Set([
@@ -340,6 +353,7 @@ export function createModelTurnHandler(
     let diagnosed = false;
     let visualPredispatchFailure: string | undefined;
     let sealPhase: SealPhase | undefined;
+    let purpose = binding.native.attemptKind ?? 'assistant';
     type RequestStage =
       | 'request-input'
       | 'gateway-admission'
@@ -362,13 +376,14 @@ export function createModelTurnHandler(
         | RequestStage,
       error: unknown,
       checkpoint?: Parameters<ModelPredispatchFailure>[2],
+      firstWrite?: ModelFirstWriteFailure,
     ) => {
       if (
         error instanceof ModelGatewayError &&
         employeeVisualMentionFailureText(error.code)
       )
         visualPredispatchFailure ??= error.code;
-      if (diagnosed) return;
+      if (diagnosed && !firstWrite) return;
       diagnosed = true;
       try {
         const code = diagnosticCode(error);
@@ -391,6 +406,23 @@ export function createModelTurnHandler(
             'cancellation' in checkpoint && {
               cancellation: diagnosticCode(checkpoint.cancellation),
             }),
+          ...(firstWrite && {
+            purpose,
+            nativeAttemptId: binding.native.attemptId,
+            attemptId: firstWrite.attemptId,
+            firstWriteStage: firstWrite.stage,
+            preparationEntered: firstWrite.preparationEntered,
+            enqueued: firstWrite.enqueued,
+            wroteBody: firstWrite.wroteBody,
+            mayHaveDispatched: firstWrite.mayHaveDispatched,
+            ...(firstWrite.cleanup.length && {
+              cleanup: firstWrite.cleanup.map(({ stage, error }) => ({
+                stage,
+                code: diagnosticCode(error),
+                errorName: diagnosticErrorName(error),
+              })),
+            }),
+          }),
           ...(callId && { callId }),
           ...(!callId && { nativeCallId: binding.native.callId }),
         });
@@ -537,6 +569,7 @@ export function createModelTurnHandler(
               received.purpose !== (kind === 'assistant' ? undefined : kind)
             )
               throw new ModelGatewayError('BINDING_INVALID');
+            purpose = received.purpose ?? 'assistant';
             let trustedContext: string | undefined;
             if (options.readTrustedContext && !received.purpose) {
               requestStage = 'memory-context';
@@ -670,6 +703,18 @@ export function createModelTurnHandler(
               assertCurrent,
               activate,
               onPredispatchFailure: reportFailure,
+              onFirstWriteFailure: (error, evidence) =>
+                reportFailure(
+                  'dispatch-authorization',
+                  error,
+                  {
+                    phase: 'first-write',
+                    ...('cancellation' in evidence && {
+                      cancellation: evidence.cancellation,
+                    }),
+                  },
+                  evidence,
+                ),
               // Observe at a real capacity wait or before connecting.
               // Neither should charge the lease for native preparation.
               observeModelDelivery: ownedDelivery
@@ -904,6 +949,29 @@ export function createModelTurnHandler(
               const interrupted =
                 terminal.reason.kind === 'error' &&
                 isModelConnectionFailure(failure.code, failure.message);
+              // Only the authenticated managed stream can redeem this receipt.
+              // Both the physical zero-byte join and every durable model
+              // attempt must agree. There is no inference from provider text.
+              const safeRetry =
+                terminal.reason.kind === 'error' &&
+                binding.native.attemptKind === 'assistant' &&
+                request.headers['x-allrice-managed-model-selection'] !==
+                  undefined &&
+                !deliveredPayload &&
+                attempts.length > 0 &&
+                attempts.every((attempt) => {
+                  const unsent = transport!.unsentFailure(attempt.id);
+                  return (
+                    attempt.dispatchObserved === false &&
+                    attempt.outcome === 'failed' &&
+                    attempt.httpStatus === null &&
+                    unsent !== undefined &&
+                    (unsent.stage === 'socket-connect' ||
+                      unsent.stage === 'headers-ready' ||
+                      unsent.stage === 'write-join') &&
+                    retryableFirstWriteCodes.has(diagnosticCode(unsent.error))
+                  );
+                });
               if (!last)
                 reportFailure(
                   'provider-stream',
@@ -912,16 +980,21 @@ export function createModelTurnHandler(
                     failure.code,
                   ),
                 );
-              terminalReply = {
-                ...terminal,
+              const failedTerminal = {
+                type: 'finish' as const,
+                ...(safeRetry && { allriceNotDispatched: true }),
                 reason: {
                   kind: terminal.reason.kind,
                   failure: new LlmError(
-                    interrupted
+                    interrupted || safeRetry
                       ? modelConnectionInterruptedCopy
                       : (employeeVisualMentionFailureText(failureCode) ??
                           'Upstream model request failed'),
-                    interrupted ? 'CONNECTION_CLOSED' : failureCode,
+                    safeRetry
+                      ? 'TRANSPORT'
+                      : interrupted
+                        ? 'CONNECTION_CLOSED'
+                        : failureCode,
                     {
                       ...(failure.status === undefined
                         ? {}
@@ -941,6 +1014,7 @@ export function createModelTurnHandler(
                   ).failure,
                 },
               };
+              terminalReply = failedTerminal;
             } else {
               if (
                 !terminal ||

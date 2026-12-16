@@ -1,9 +1,13 @@
 import { randomUUID } from 'node:crypto';
+import { getEventListeners } from 'node:events';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { MessageId } from '@deepseek-ai/dsh-llm/brand';
+import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import { createGuestTurnContext } from './turn-context.js';
+import { readAccountGuestSessionBinding } from './guest-control.js';
+import { accountModelReadTimeoutMs } from './model-wire.js';
 import {
   accountTurnBindingPending,
   accountTurnContextReceipts,
@@ -346,6 +350,285 @@ it('uses one adopted occurrence across two separately consumed selectable-model 
     true,
   );
   expect(take(4)).toBeUndefined();
+});
+
+it.each([
+  'exact',
+  'missing start',
+  'wrong occurrence',
+  'picker changed',
+] as const)(
+  'consumes a native retry only with the current start and unchanged choice (%s)',
+  async (scenario) => {
+    const f = fixture(true);
+    const staged = managedCandidate(f);
+    if (!('authority' in staged)) throw Error('Missing managed authority');
+    const message = await claim(f, staged);
+    const selected = f.value.modelRoute!;
+    const position = { turn: 1, step: 1 };
+    const dispatch = (signal = f.turn.signal) =>
+      f.authority.withDispatch(
+        f.agent,
+        signal,
+        async () => selected,
+        (_config, route) => route,
+        undefined,
+        true,
+        position,
+      );
+    const take = (id: string) =>
+      f.authority.takeManagedReceipt(
+        f.agent,
+        f.turn.signal,
+        { ...position, id },
+        selected,
+      );
+    await dispatch();
+    f.authority.recordAdoption(f.agent, message, 14);
+    const first = take('first-opening');
+    await expect(dispatch()).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    const failure = { code: 'TRANSPORT', message: 'An exact failed attempt' };
+    const error = {
+      agent: f.agent,
+      signal: f.turn.signal,
+      ...position,
+      provider: selected.provider,
+      failure,
+    };
+    const next = vi.fn(async () => ({ kind: 'retry' as const }));
+    await expect(
+      f.authority.withManagedRetry(error, next),
+    ).resolves.toBeUndefined();
+    expect(next).not.toHaveBeenCalled();
+    f.authority.recordManagedFailure(
+      f.agent,
+      f.turn.signal,
+      { ...position, id: 'wrong-opening' },
+      failure,
+    );
+    await expect(
+      f.authority.withManagedRetry(error, next),
+    ).resolves.toBeUndefined();
+    expect(next).not.toHaveBeenCalled();
+    f.authority.recordManagedFailure(
+      f.agent,
+      f.turn.signal,
+      { ...position, id: 'first-opening' },
+      failure,
+    );
+    await expect(
+      f.authority.withManagedRetry(
+        {
+          ...error,
+          failure: { ...failure, message: 'Another failed attempt' },
+        },
+        next,
+      ),
+    ).resolves.toBeUndefined();
+    expect(next).not.toHaveBeenCalled();
+    const retry = { ...position, retry: 1, retryId: randomUUID() };
+    next.mockImplementationOnce(async () => {
+      f.authority.observeRetry(f.agent, {
+        seq: 40,
+        type: 'llm/retry',
+        data: { ...retry, provider: selected.provider, failure },
+      } as SessionEvent);
+      if (scenario !== 'missing start')
+        f.authority.observeRetry(f.agent, {
+          seq: 41,
+          type: 'llm/retry-started',
+          data:
+            scenario === 'wrong occurrence' ? { ...retry, retry: 2 } : retry,
+        } as SessionEvent);
+      return { kind: 'retry' };
+    });
+    const allowed = scenario === 'exact' || scenario === 'picker changed';
+    await expect(f.authority.withManagedRetry(error, next)).resolves.toEqual(
+      allowed ? { kind: 'retry' } : undefined,
+    );
+    await expect(dispatch(new AbortController().signal)).rejects.toThrow(
+      'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+    );
+    const picker = staged.authority.route!;
+    f.readDispatch.mockResolvedValue({
+      ...f.dispatchValue,
+      modelRoute: selected,
+      picker:
+        scenario === 'picker changed'
+          ? { ...picker, pickerRevision: picker.pickerRevision! + 1 }
+          : picker,
+    });
+    if (scenario === 'exact') {
+      await expect(dispatch()).resolves.toEqual(selected);
+      expect(() => f.authority.assertManagedRetryRoute(f.agent)).toThrow(
+        'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+      );
+      expect(() => take('first-opening')).toThrow(
+        'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+      );
+      expect(take('second-opening')).toEqual(first);
+      expect(() => take('second-opening')).toThrow(
+        'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+      );
+    } else
+      await expect(dispatch()).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    await expect(dispatch()).rejects.toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  },
+);
+
+const readConfig = {
+  host: {
+    personId: randomUUID(),
+    organizationId: randomUUID(),
+    vmId: randomUUID(),
+    instanceId: randomUUID(),
+    generation: randomUUID(),
+    leaseEpoch: 1,
+  },
+  secret: 'session-fixture',
+  reverseOrigin: 'http://127.0.0.1:1',
+  egressCapability: 'session-fixture',
+};
+const frozen = () =>
+  new Response(null, {
+    status: 503,
+    headers: { 'x-allrice-account-retry': 'a2-write-frozen' },
+  });
+
+it('joins concurrent frozen reads of the exact authorization and keeps caller cancellation local', async () => {
+  const owner = new AbortController();
+  const first = new AbortController();
+  const second = new AbortController();
+  let respond!: (reply: Response) => void;
+  const reply = new Promise<Response>((resolve) => {
+    respond = resolve;
+  });
+  const fetch = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementationOnce(() => reply)
+    .mockImplementation(async (_url, init) => {
+      const { args } = JSON.parse(String(init?.body));
+      return Response.json({
+        binding: { nativeSessionId: args.id },
+        peerEmployeeIds: args.peers ?? [],
+      });
+    });
+  const session = 'shared-session';
+  const peer = randomUUID();
+  const one = readAccountGuestSessionBinding(
+    readConfig,
+    owner.signal,
+    session,
+    first.signal,
+  );
+  const two = readAccountGuestSessionBinding(
+    readConfig,
+    owner.signal,
+    session,
+    second.signal,
+  );
+  const stopped = Error('only the first caller cancelled');
+  try {
+    expect(fetch).toHaveBeenCalledOnce();
+    first.abort(stopped);
+    respond(frozen());
+    await expect(one).rejects.toBe(stopped);
+    await expect(
+      readAccountGuestSessionBinding(
+        readConfig,
+        owner.signal,
+        session,
+        second.signal,
+        [peer],
+      ),
+    ).resolves.toMatchObject({ peerEmployeeIds: [peer] });
+    await expect(two).resolves.toMatchObject({
+      binding: { nativeSessionId: session },
+    });
+    expect(fetch).toHaveBeenCalledTimes(3);
+    expect(getEventListeners(first.signal, 'abort')).toHaveLength(0);
+    expect(getEventListeners(second.signal, 'abort')).toHaveLength(0);
+    expect(getEventListeners(owner.signal, 'abort')).toHaveLength(0);
+  } finally {
+    owner.abort();
+    await Promise.allSettled([one, two]);
+    fetch.mockRestore();
+  }
+});
+
+it('ends a permanent write freeze at the original reverse-read deadline even for late joiners', async () => {
+  vi.useFakeTimers();
+  const fetch = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementation(async () => frozen());
+  const owner = new AbortController();
+  const caller = new AbortController();
+  const read = () =>
+    readAccountGuestSessionBinding(
+      readConfig,
+      owner.signal,
+      'frozen-session',
+      caller.signal,
+    );
+  try {
+    const first = expect(read()).rejects.toMatchObject({ code: 'UNAVAILABLE' });
+    await vi.advanceTimersByTimeAsync(accountModelReadTimeoutMs - 1);
+    const second = expect(read()).rejects.toMatchObject({
+      code: 'UNAVAILABLE',
+    });
+    const count = fetch.mock.calls.length;
+    await vi.advanceTimersByTimeAsync(1);
+    await Promise.all([first, second]);
+    await vi.advanceTimersByTimeAsync(accountModelReadTimeoutMs);
+    expect(fetch).toHaveBeenCalledTimes(count);
+    expect(caller.signal.aborted).toBe(false);
+    expect(owner.signal.aborted).toBe(false);
+  } finally {
+    owner.abort();
+    fetch.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it('requires a probe issued after the caller joined even when the preceding successful reply is still in flight', async () => {
+  const owner = new AbortController();
+  let respond!: (reply: Response) => void;
+  const oldReply = new Promise<Response>((resolve) => {
+    respond = resolve;
+  });
+  const fetch = vi
+    .spyOn(globalThis, 'fetch')
+    .mockImplementationOnce(() => oldReply)
+    .mockResolvedValueOnce(Response.json({ code: 'DENIED' }, { status: 403 }));
+  const session = 'revoked-after-first-probe';
+  const read = () =>
+    readAccountGuestSessionBinding(
+      readConfig,
+      owner.signal,
+      session,
+      new AbortController().signal,
+    );
+  const old = read();
+  const fresh = read();
+  const denied = expect(fresh).rejects.toMatchObject({ code: 'DENIED' });
+  try {
+    expect(fetch).toHaveBeenCalledOnce();
+    respond(
+      Response.json({
+        binding: { nativeSessionId: session },
+        peerEmployeeIds: [],
+      }),
+    );
+    await expect(old).resolves.toMatchObject({
+      binding: { nativeSessionId: session },
+    });
+    await denied;
+    expect(fetch).toHaveBeenCalledTimes(2);
+  } finally {
+    owner.abort();
+    await Promise.allSettled([old, fresh]);
+    fetch.mockRestore();
+  }
 });
 
 it('rejects a durable v2 input whose candidate is missing', async () => {

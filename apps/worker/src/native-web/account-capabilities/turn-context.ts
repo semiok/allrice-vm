@@ -2,7 +2,9 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
 import type { DEntryEmployeeSessionBinding as Binding } from '@allrice/contracts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { UserMessage } from '@deepseek-ai/dsh-session';
+import type { LlmFailure } from '@deepseek-ai/dsh-llm';
+import type { LlmRetryEventData } from '@deepseek-ai/dsh-llm-retry';
+import type { SessionEvent, UserMessage } from '@deepseek-ai/dsh-session';
 import type { AccountPickerReceipt } from './model-wire.js';
 import { isNativeTurnAdvisory } from './tool-disclosure.js';
 import {
@@ -34,6 +36,23 @@ type Dispatch = Turn & { configuring: boolean };
 type LegacyBinding = { binding: Binding; supportsTurnContext?: true };
 type NativeInput = Pick<UserMessage, 'id' | 'source'>;
 type Step = { turn: number; step: number };
+type StepDispatch = Step & {
+  model: ModelRoute;
+  picker: AccountPickerReceipt | null;
+  retry?: InvokedModel;
+};
+type SpentDispatch = StepDispatch & {
+  attemptId?: string;
+  invoked: InvokedModel;
+  failure?: LlmFailure | false;
+  recovering?: {
+    provider: string;
+    failure: LlmFailure;
+    scheduled?: LlmRetryEventData;
+    started?: number;
+  };
+  retryStarted?: number;
+};
 type InvokedModel = {
   provider: string;
   model: string;
@@ -47,8 +66,8 @@ type ClaimedPreparation = {
   entered?: true;
   dispatched?: 'push' | 'pull';
   receipt?: AccountTurnNativeReceipt;
-  step?: Step & { model: ModelRoute; picker: AccountPickerReceipt | null };
-  usedStep?: number;
+  step?: StepDispatch;
+  used?: SpentDispatch;
   next?: { afterStep: number; caller: AbortSignal; value: AccountTurnPrep };
 };
 type Claim = {
@@ -433,7 +452,7 @@ export function createGuestTurnContext(input: {
     takeManagedReceipt(
       agent: Agent,
       caller: AbortSignal | undefined,
-      position: Step | undefined,
+      position: (Step & { id?: string }) | undefined,
       model: InvokedModel,
     ) {
       const claim = currentClaim(agent);
@@ -447,6 +466,7 @@ export function createGuestTurnContext(input: {
         return;
       const { receipt, step } = prepared;
       const selected = step?.model;
+      const expected = step?.retry ?? selected;
       input.assertCarrier?.(prepared.candidate);
       if (
         !receipt ||
@@ -458,10 +478,12 @@ export function createGuestTurnContext(input: {
         !step ||
         step.turn !== position.turn ||
         step.step !== position.step ||
-        (selected &&
-          (selected.provider !== model.provider ||
-            selected.model !== model.model ||
-            selected.reasoningEffort !== model.reasoningEffort))
+        (step.retry &&
+          (!position.id || position.id === prepared.used?.attemptId)) ||
+        (expected &&
+          (expected.provider !== model.provider ||
+            expected.model !== model.model ||
+            expected.reasoningEffort !== model.reasoningEffort))
       )
         throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
       input.assertBinding(
@@ -470,7 +492,11 @@ export function createGuestTurnContext(input: {
       );
       delete prepared.step;
       delete prepared.next;
-      prepared.usedStep = position.step;
+      prepared.used = {
+        ...step,
+        attemptId: position.id,
+        invoked: { ...model },
+      };
       return {
         locator: receipt,
         modelChoice:
@@ -478,6 +504,119 @@ export function createGuestTurnContext(input: {
             ? { ...step.picker, reasoningEffort: selected.reasoningEffort }
             : null,
       };
+    },
+    recordManagedFailure(
+      agent: Agent,
+      caller: AbortSignal,
+      position: Step & { id: string },
+      failure: LlmFailure,
+    ) {
+      const prepared = currentClaim(agent)?.preparation;
+      const used = prepared?.used;
+      if (
+        used?.attemptId === position.id &&
+        used.turn === position.turn &&
+        used.step === position.step &&
+        used.failure === undefined &&
+        prepared?.caller === caller &&
+        !caller.aborted &&
+        !input.lifetime.aborted
+      )
+        used.failure = failure;
+    },
+    observeRetry(agent: Agent, event: SessionEvent) {
+      if (event.type !== 'llm/retry' && event.type !== 'llm/retry-started')
+        return;
+      const used = currentClaim(agent)?.preparation?.used;
+      const recovering = used?.recovering;
+      if (
+        !recovering ||
+        event.data.turn !== used.turn ||
+        event.data.step !== used.step
+      )
+        return;
+      if (
+        event.type === 'llm/retry' &&
+        !recovering.scheduled &&
+        event.data.provider === recovering.provider &&
+        isDeepStrictEqual(event.data.failure, recovering.failure)
+      )
+        recovering.scheduled = event.data;
+      else if (
+        event.type === 'llm/retry-started' &&
+        recovering.started === undefined &&
+        recovering.scheduled &&
+        event.data.retryId === recovering.scheduled.retryId &&
+        event.data.retry === recovering.scheduled.retry
+      )
+        recovering.started = event.seq;
+      else delete used.recovering;
+    },
+    async withManagedRetry<T extends { kind: string } | undefined>(
+      request: Step & {
+        agent: Agent;
+        signal: AbortSignal;
+        provider: string;
+        failure: LlmFailure;
+      },
+      recover: () => Promise<T>,
+    ): Promise<T | undefined> {
+      const { agent, turn, step, signal, failure, provider } = request;
+      const claim = currentClaim(agent);
+      const prepared = claim?.managed;
+      const used = prepared?.used;
+      if (!used || used.turn !== turn || used.step !== step) return recover();
+      const previous = used.failure;
+      if (
+        claim?.preparation !== prepared ||
+        prepared?.caller !== signal ||
+        !input.eligible(agent) ||
+        signal.aborted ||
+        input.lifetime.aborted
+      )
+        return;
+      if (!previous || !isDeepStrictEqual(failure, previous)) {
+        // These public DSH handlers can repair the conversation for the next
+        // request. Their recovery decision carries no model-dispatch proof.
+        if (
+          previous === undefined &&
+          (failure.code === 'CONTEXT_WINDOW_EXCEEDED' ||
+            (failure.code === 'IMAGE_OFFLOAD_REQUIRED' &&
+              failure.offloadImages !== undefined))
+        ) {
+          used.failure = false;
+          await recover();
+        }
+        return;
+      }
+      used.failure = false;
+      const recovering: NonNullable<SpentDispatch['recovering']> = {
+        failure,
+        provider,
+      };
+      used.recovering = recovering;
+      try {
+        const result = await recover();
+        if (
+          result?.kind !== 'retry' ||
+          recovering.started === undefined ||
+          used.recovering !== recovering ||
+          currentClaim(agent)?.preparation !== prepared ||
+          prepared.used !== used ||
+          !input.eligible(agent) ||
+          signal.aborted ||
+          input.lifetime.aborted
+        )
+          return;
+        used.retryStarted = recovering.started;
+        return result;
+      } finally {
+        delete used.recovering;
+      }
+    },
+    assertManagedRetryRoute(agent: Agent) {
+      const prepared = currentClaim(agent)?.managed;
+      if (prepared?.step?.retry) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
     },
     discard(agent: Agent, message: NativeInput) {
       const pending = staged.get(agent.session.id);
@@ -531,7 +670,7 @@ export function createGuestTurnContext(input: {
         pushed && 'authority' in pushed.candidate
           ? pushed.candidate
           : undefined;
-      const afterStep = staged ? pushed?.usedStep : undefined;
+      const afterStep = staged ? pushed?.used?.step : undefined;
       const includePicker = staged?.authority.route ? true : undefined;
       let receipt =
         afterStep !== undefined
@@ -650,9 +789,28 @@ export function createGuestTurnContext(input: {
       wantsModel?: boolean,
       position?: Step,
     ) {
-      if (!input.eligible(agent)) return finish(await configure());
+      const initialClaim = currentClaim(agent);
+      const initial = initialClaim?.preparation;
+      const used = initialClaim?.managed?.used;
+      const sameStep = !!used && position?.step === used.step;
+      if (!input.eligible(agent)) {
+        if (sameStep) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        return finish(await configure());
+      }
       const turn = { ...begin(agent, signal, owner), configuring: true };
-      await verifyClaim(turn, currentClaim(agent));
+      if (sameStep) {
+        if (
+          used.retryStarted === undefined ||
+          position?.turn !== used.turn ||
+          initial?.caller !== signal ||
+          initial.used !== used ||
+          !initial.receipt ||
+          initial.next
+        )
+          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        delete used.retryStarted;
+      }
+      await verifyClaim(turn, initialClaim);
       let config: T;
       try {
         config = await dispatch.run(turn, configure);
@@ -688,15 +846,19 @@ export function createGuestTurnContext(input: {
           : undefined;
       // Keep a later step's prompt snapshot and its dispatch on the same
       // authorized choice. Only the native occurrence crosses step boundaries.
-      const laterStep = !!staged && pushed?.usedStep !== undefined;
+      const fresh = !!staged && pushed?.used !== undefined;
       const next = pushed?.next;
       if (
-        laterStep &&
-        (!next || next.afterStep !== pushed?.usedStep || next.caller !== signal)
+        sameStep
+          ? !fresh || pushed !== initial || pushed?.used !== used
+          : fresh &&
+            (!next ||
+              next.afterStep !== pushed?.used?.step ||
+              next.caller !== signal)
       )
         throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
       const readPicker = staged?.authority.route ? true : undefined;
-      const outcome = laterStep
+      const outcome = fresh
         ? await input.readDispatch(
             turn.session.id,
             turn.active,
@@ -711,17 +873,24 @@ export function createGuestTurnContext(input: {
                 turn.active,
                 wantsModel,
               )));
-      const picker = laterStep ? outcome?.picker : staged?.authority.route;
+      const picker = fresh ? outcome?.picker : staged?.authority.route;
       if (
-        laterStep &&
+        fresh &&
         (!outcome ||
-          !next ||
           !isDeepStrictEqual(
             outcome.sessionBinding.binding,
-            next.value.sessionBinding.binding,
+            sameStep
+              ? staged.preparation.sessionBinding.binding
+              : next?.value.sessionBinding.binding,
           ) ||
-          !isDeepStrictEqual(outcome.modelRoute, next.value.modelRoute) ||
-          !isDeepStrictEqual(outcome.picker, next.value.picker))
+          !isDeepStrictEqual(
+            outcome.modelRoute,
+            sameStep ? used.model : next?.value.modelRoute,
+          ) ||
+          !isDeepStrictEqual(
+            outcome.picker ?? null,
+            sameStep ? used.picker : (next?.value.picker ?? null),
+          ))
       )
         throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
       assertTurn(turn);
@@ -739,13 +908,16 @@ export function createGuestTurnContext(input: {
         if (
           !position ||
           position.turn !== currentClaim(agent)?.turn ||
-          (pushed.usedStep !== undefined && position.step <= pushed.usedStep)
+          (sameStep
+            ? pushed.used !== used || pushed.step !== undefined
+            : pushed.used !== undefined && position.step <= pushed.used.step)
         )
           throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
         pushed.step = {
           ...position,
           model: outcome?.modelRoute ?? null,
           picker: picker ?? null,
+          ...(sameStep && { retry: used.invoked }),
         };
       }
       return result;

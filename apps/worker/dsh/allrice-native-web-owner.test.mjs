@@ -1,25 +1,35 @@
 import { expect, it, vi } from 'vitest';
+import { Buffer } from 'node:buffer';
 import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
-import { createHash, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import { copyFile, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execPath } from 'node:process';
 import { URL } from 'node:url';
 import { promisify, TextDecoder } from 'node:util';
-import { selectScopedModel } from '@allrice/model-gateway';
+import {
+  createModelGateway,
+  registerManagedGatewayAdapter,
+  selectScopedModel,
+} from '@allrice/model-gateway';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import BasicCompaction from '@deepseek-ai/dsh-compaction-basic';
+import * as ImageOffload from '@deepseek-ai/dsh-compaction-image-offload';
 import ToolResultPruner from '@deepseek-ai/dsh-compaction-tool-result-pruner';
 import LlmRuntime, {
+  CONTEXT_WINDOW_EXCEEDED_CODE,
+  IMAGE_OFFLOAD_REQUIRED_CODE,
   LlmAdapter,
   ToolCallId,
   createUserMessage,
   isAgentLoopRequest,
 } from '@deepseek-ai/dsh-llm';
+import * as LlmRetry from '@deepseek-ai/dsh-llm-retry';
 import SessionStore, { SessionId } from '@deepseek-ai/dsh-session';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
@@ -28,11 +38,28 @@ import TokenMeter from '@deepseek-ai/dsh-token-meter';
 import Tools, { defineTool } from '@deepseek-ai/dsh-tools';
 import { nativeEventView } from '../src/harness/dsh/event-projector.ts';
 import { nativeInboxFacts } from '../src/native-web/account-capabilities/native-proof.ts';
+import { createGuestTurnContext } from '../src/native-web/account-capabilities/turn-context.ts';
+import {
+  createManagedStream,
+  createModelStreamService,
+} from '../src/person-vm/native-model-turn/managed-stream.ts';
+import {
+  closeServer,
+  FixtureAdmission,
+  FixtureStore,
+  freshCall,
+  listen,
+  modelBinding,
+  nativeProviderFixture,
+  upstreamFixture,
+} from '../../../packages/model-gateway/src/gateway.fixture.ts';
+import { createOwnedModelTransport } from '../../../packages/model-gateway/src/owned-transport.ts';
 import { findDEntryNativeRunTerminal } from './allrice-native-run-journal.mjs';
 import {
   installDeferredAutomationCompaction,
   managedModelRequest,
   managedModelPrompt,
+  managedModelRetryEvidence,
   nativePromptOccurrence,
   observeDelegatedInputs,
   observeNativePrompts,
@@ -3142,6 +3169,610 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
     }
   }
 }, 25_000);
+
+async function installRetryLoop(ctx, root) {
+  await ctx.plugin(jsonl, { root, compression: 'none' });
+  await ctx.plugin(LlmRuntime);
+  await ctx.plugin(SessionStore);
+  await ctx.plugin(SessionProjectionRegistry);
+  await ctx.plugin(SystemPrompt, {});
+  await ctx.plugin(Tools, {});
+  await ctx.plugin(AgentRegistry);
+  await ctx.plugin(AgentLoop, {});
+  await ctx.plugin(LlmRetry, {});
+}
+
+function bindManagedRetryFixture(ctx, turns) {
+  let opening;
+  const failures = [];
+  const global = { global: true };
+  ctx.on(
+    'agent/inbox/inserted',
+    ({ agent, message }) => turns.inserted(agent, message),
+    global,
+  );
+  ctx.on(
+    'agent/inbox/claimed',
+    ({ agent, message, turn }) => turns.claim(agent, message, turn),
+    global,
+  );
+  ctx.on(
+    'agent/pre-step',
+    async ({ agent, signal, turn }, next) => {
+      const decision = await next();
+      if (decision.kind === 'enter')
+        turns.enter(agent, turn, signal, decision.messages);
+      return decision;
+    },
+    global,
+  );
+  ctx.on(
+    'agent/request',
+    ({ agent, signal, turn, step }, next) =>
+      turns.withDispatch(
+        agent,
+        signal,
+        next,
+        (config) => config,
+        undefined,
+        false,
+        { turn, step },
+      ),
+    global,
+  );
+  ctx.on(
+    'session/event',
+    (session, event) => {
+      const agent = ctx.agents.get(session.id);
+      if (event.type === 'user/message')
+        turns.recordAdoption(agent, event.data, event.seq);
+      if (event.type === 'turn/end') turns.finishTurn(agent, event.data.turn);
+      turns.observeRetry(agent, event);
+    },
+    global,
+  );
+  ctx.on(
+    'agent/assistant-stream',
+    ({ agent, frame }) => {
+      if (frame.type === 'start')
+        opening = {
+          id: frame.attemptId,
+          turn: frame.turn,
+          step: frame.step,
+          cursor: agent.session.seq - 1,
+        };
+      if (frame.type === 'end') opening = undefined;
+    },
+    global,
+  );
+  ctx.on(
+    'agent/request-error',
+    (request, next) => {
+      failures.push(request.failure.code);
+      return turns.withManagedRetry(request, next);
+    },
+    { ...global, prepend: true },
+  );
+  return { failures, opening: () => opening };
+}
+
+it.each(['zero bytes', 'written without a result'])(
+  'lets the real DSH same-step loop send only once after %s',
+  async (scenario) => {
+    const zero = scenario === 'zero bytes';
+    const dir = await mkdtemp(join(tmpdir(), 'allrice-managed-native-retry-'));
+    const ctx = new Context();
+    const lifetime = new globalThis.AbortController();
+    const { signal } = lifetime;
+    const sessionId = SessionId(randomUUID());
+    const binding = modelBinding();
+    const store = new FixtureStore();
+    const upstream = await upstreamFixture({ disconnectBeforeHeaders: !zero });
+    const native = await nativeProviderFixture(upstream.url);
+    const refused = createServer();
+    const refusedOrigin = await listen(refused);
+    await closeServer(refused);
+    const refusedOwner = createOwnedModelTransport('refused-first-write', 1);
+    const owner = createOwnedModelTransport('managed-first-write', 1);
+    const warn = vi
+      .spyOn(globalThis.console, 'warn')
+      .mockImplementation(() => {});
+    let connects = 0;
+    const gateway = createModelGateway({
+      ownerId: randomUUID(),
+      store,
+      admission: new FixtureAdmission().injection,
+      authority: {
+        async assertCall(_call, active) {
+          active.throwIfAborted();
+        },
+        openDelivery: (_call, active) => ({ signal: active, async close() {} }),
+        async withAccountModelDispatch(
+          _call,
+          active,
+          _authority,
+          _effort,
+          write,
+        ) {
+          active.throwIfAborted();
+          await write();
+        },
+      },
+      provider: {
+        ...native.provider,
+        stream: (call, ...args) =>
+          native.provider.stream({ ...call, ...native.route }, ...args),
+        fetchOwned(fetch, request, init, authority) {
+          if (++connects === 1 && zero) {
+            // The refused TCP connection uses the actual owned HTTP/1 lane.
+            const target = new URL(
+              new URL(request.url).pathname,
+              refusedOrigin,
+            );
+            return refusedOwner.fetchOwned(
+              fetch,
+              new globalThis.Request(target, {
+                method: request.method,
+                headers: request.headers,
+              }),
+              init,
+              authority,
+            );
+          }
+          return owner.fetchOwned(fetch, request, init, authority);
+        },
+      },
+    });
+    const registry = createManagedStream(signal);
+    const offer = registry.openCarrier(
+      {
+        host: { ...binding.vm, generation: randomUUID() },
+        carrier: randomUUID(),
+        adapterId: 'a'.repeat(64),
+        jobId: 'native-retry-fixture',
+      },
+      signal,
+    );
+    expect(offer.confirm(offer.proof)).toBe(true);
+    const route = { provider: 'openai', model: 'fixture-model' };
+    const preparation = {
+      sessionBinding: {
+        binding: { nativeSessionId: sessionId },
+        peerEmployeeIds: [],
+      },
+      modelRoute: null,
+    };
+    const currentDispatch = vi.fn(async () => preparation);
+    const turns = createGuestTurnContext({
+      lifetime: signal,
+      eligible: () => true,
+      assertBinding(_agent, current) {
+        expect(current).toEqual(preparation.sessionBinding.binding);
+      },
+      assertCarrier(candidate) {
+        expect(candidate.authority.carrier).toEqual(offer.proof);
+      },
+      readClaimBinding: async () => preparation.sessionBinding.binding,
+      readDispatch: currentDispatch,
+    });
+    const admitted = [];
+    const errors = [];
+    let live;
+    const service = createModelStreamService({
+      model: gateway,
+      admission: {
+        async withGatewayPreparation(_context, request, run) {
+          await request.prepare(request.request);
+          return run();
+        },
+      },
+      resolveLegacy: () => {
+        throw Error('Unexpected legacy model request');
+      },
+      resolveManaged: (request, vm, active) =>
+        registry.resolve(request, vm, active, async (selection) => {
+          const attempt = live;
+          expect(selection.recipient).toBe(attempt.recipient);
+          expect(selection.locator).toEqual(attempt.locator);
+          return {
+            call: {
+              ...freshCall(binding),
+              ...route,
+              native: {
+                ...freshCall(binding).native,
+                sessionId,
+                rootSessionId: sessionId,
+                attemptKind: 'assistant',
+                attemptId: attempt.opening.id,
+                attemptTurn: attempt.opening.turn,
+                attemptCursor: attempt.opening.cursor,
+              },
+            },
+            lifetime: signal,
+            async prepare() {
+              expect(live).toBe(attempt);
+              const events = attempt.agent.session.snapshotEvents();
+              expect(events[selection.locator.sequence]).toMatchObject({
+                type: 'user/message',
+                data: { id: selection.locator.messageId },
+              });
+              admitted.push(attempt);
+            },
+            close() {},
+          };
+        }),
+      async redeemManaged() {},
+      checkRoute: (call) =>
+        call.provider === route.provider && call.model === route.model,
+    });
+    const server = createServer((request, response) => {
+      void (async () => {
+        const resolved = await service.resolve(request, binding.vm, signal);
+        try {
+          await resolved.dispatch(response, signal);
+        } finally {
+          await resolved.close?.();
+        }
+      })().catch((error) => {
+        errors.push(error);
+        response.destroy();
+      });
+    });
+    try {
+      const origin = await listen(server);
+      await installRetryLoop(ctx, dir);
+      const hooks = bindManagedRetryFixture(ctx, turns);
+      const global = { global: true };
+      const observedReceipts = [];
+      ctx.on(
+        'llm/stream',
+        managedModelRetryEvidence((request, failure) => {
+          const attempt = live;
+          expect(request.signal).toBe(attempt.caller);
+          return () => {
+            observedReceipts.push(attempt.opening.id);
+            turns.recordManagedFailure(
+              attempt.agent,
+              attempt.caller,
+              attempt.opening,
+              failure,
+            );
+          };
+        }),
+        { ...global, prepend: true },
+      );
+      // This downstream listener makes the post-write failure retryable under
+      // DSH's default policy to exercise the managed gate independently.
+      if (!zero)
+        ctx.on(
+          'llm/stream',
+          async function* (_request, next) {
+            for await (const chunk of next()) {
+              if (chunk.type === 'finish' && chunk.reason.kind === 'error') {
+                expect(chunk).not.toHaveProperty('allriceNotDispatched');
+                yield {
+                  ...chunk,
+                  reason: {
+                    ...chunk.reason,
+                    failure: { ...chunk.reason.failure, code: 'TRANSPORT' },
+                  },
+                };
+              } else yield chunk;
+            }
+          },
+          global,
+        );
+      registerManagedGatewayAdapter(ctx.llm, {
+        origin,
+        capability: randomBytes(32).toString('base64url'),
+        route: {
+          ...route,
+          managedStream: true,
+          modelInfo: {
+            ...route,
+            id: route.model,
+            name: route.model,
+            context: { contextWindow: 4096 },
+            defaultMaxTokens: 512,
+          },
+          async resolveCallReference(
+            selection,
+            _active,
+            purpose,
+            caller,
+            reasoningEffort,
+          ) {
+            expect(purpose).toBeUndefined();
+            const agent = ctx.agents.get(sessionId);
+            const opening = hooks.opening();
+            const managed = turns.takeManagedReceipt(agent, caller, opening, {
+              ...route,
+              reasoningEffort,
+            });
+            const recipient = randomBytes(32).toString('base64url');
+            const attempt = {
+              agent,
+              opening,
+              caller,
+              recipient,
+              locator: managed.locator,
+            };
+            live = attempt;
+            return {
+              managedSelection: Buffer.from(
+                JSON.stringify({
+                  ...selection,
+                  ...managed,
+                  recipient,
+                  adapterId: offer.proof.adapterId,
+                  offer: offer.proof.offer,
+                }),
+              ).toString('base64url'),
+              release() {
+                if (live === attempt) live = undefined;
+              },
+            };
+          },
+        },
+      });
+      const { agent } = await ctx.agents.create({
+        sessionId,
+        agentOptions: route,
+      });
+      const locator = {
+        sessionId,
+        scopeId: randomUUID(),
+        requestId: randomUUID(),
+      };
+      const message = createUserMessage({
+        source: {
+          kind: 'user',
+          rpcId: locator.requestId,
+          principal: {
+            kind: 'allrice-d-entry',
+            scopeId: locator.scopeId,
+            managedTurn: 2,
+          },
+        },
+        content: [{ type: 'text', text: 'An exact managed input' }],
+      });
+      expect(
+        turns.stage(
+          agent,
+          { locator, preparation, authority: { carrier: offer.proof } },
+          signal,
+        ),
+      ).toBe(true);
+      agent.send(message, 'next-turn', true);
+      await agent.whenIdle();
+      const events = agent.session.snapshotEvents();
+      expect(errors).toEqual([]);
+      expect(hooks.failures).toEqual(['TRANSPORT']);
+      expect(upstream.requests).toHaveLength(1);
+      expect(events.filter((e) => e.type === 'user/message')).toHaveLength(1);
+      expect(events.find((e) => e.type === 'turn/end')?.data.reason.kind).toBe(
+        zero ? 'completed' : 'error',
+      );
+      expect(events.filter((e) => e.type === 'llm/retry-started')).toHaveLength(
+        zero ? 1 : 0,
+      );
+      expect(observedReceipts).toEqual(zero ? [admitted[0].opening.id] : []);
+      expect(admitted).toHaveLength(zero ? 2 : 1);
+      expect(store.rows.size).toBe(zero ? 2 : 1);
+      expect(
+        [...store.rows.values()].map((row) => row.dispatchObserved),
+      ).toEqual(zero ? [false, true] : [true]);
+      expect(
+        await store.usage(binding.vm.personId, binding.vm.organizationId),
+      ).toMatchObject({ attemptCount: 1, totalTokens: zero ? 15 : null });
+      if (zero) {
+        expect(events.find((e) => e.type === 'llm/retry')?.data).toMatchObject({
+          retry: 1,
+          maxRetries: 5,
+          turn: admitted[0].opening.turn,
+          step: admitted[0].opening.step,
+        });
+        expect(admitted[1]).toMatchObject({
+          locator: admitted[0].locator,
+          caller: admitted[0].caller,
+        });
+        expect(admitted[1].recipient).not.toBe(admitted[0].recipient);
+        expect(admitted[1].opening.id).not.toBe(admitted[0].opening.id);
+        expect(events.some((e) => e.type === 'assistant/message')).toBe(true);
+        expect(warn).toHaveBeenCalledWith(
+          '[model-gateway] request checkpoint failed',
+          expect.objectContaining({
+            dispatchPhase: 'first-write',
+            firstWriteStage: 'socket-connect',
+            purpose: 'assistant',
+            nativeAttemptId: admitted[0].opening.id,
+            attemptId: [...store.rows.keys()][0],
+            code: 'ECONNREFUSED',
+            causeCode: 'ECONNREFUSED',
+            preparationEntered: false,
+            enqueued: false,
+            wroteBody: false,
+          }),
+        );
+      }
+      expect(currentDispatch).toHaveBeenCalledTimes(zero ? 1 : 0);
+    } finally {
+      warn.mockRestore();
+      lifetime.abort();
+      await ctx.fiber.dispose();
+      await Promise.all([
+        gateway.close(),
+        closeServer(server),
+        owner.close(),
+        refusedOwner.close(),
+        upstream.close(),
+        native.close(),
+        rm(dir, { recursive: true, force: true }),
+      ]);
+    }
+  },
+  15_000,
+);
+
+it.each([
+  [IMAGE_OFFLOAD_REQUIRED_CODE, 'image/offload'],
+  [CONTEXT_WINDOW_EXCEEDED_CODE, 'compaction/summary'],
+])(
+  'lets DSH repair history after %s without granting another dispatch',
+  async (code, repair) => {
+    const dir = await mkdtemp(join(tmpdir(), 'allrice-managed-native-repair-'));
+    const ctx = new Context();
+    const lifetime = new globalThis.AbortController();
+    const route = { provider: 'fixture', model: 'fixture-model' };
+    const sessionId = SessionId(randomUUID());
+    const preparation = {
+      sessionBinding: { binding: { nativeSessionId: sessionId } },
+      modelRoute: null,
+    };
+    let managed = false;
+    let dispatches = 0;
+    const turns = createGuestTurnContext({
+      lifetime: lifetime.signal,
+      eligible: () => managed,
+      assertBinding() {},
+      readClaimBinding: async () => preparation.sessionBinding.binding,
+    });
+    const hooks = bindManagedRetryFixture(ctx, turns);
+    class RepairFixtureAdapter extends LlmAdapter {
+      async resolveModel(provider, model) {
+        return {
+          provider,
+          id: model,
+          name: model,
+          inputModalities: ['text', 'image'],
+          context: { contextWindow: 32768 },
+          defaultMaxTokens: 512,
+        };
+      }
+      async *stream(options) {
+        if (managed && !options.purpose) {
+          const agent = ctx.agents.get(sessionId);
+          expect(
+            turns.takeManagedReceipt(
+              agent,
+              options.signal,
+              hooks.opening(),
+              route,
+            )?.locator.turn,
+          ).toBe(3);
+          dispatches++;
+          yield {
+            type: 'finish',
+            reason: {
+              kind: 'error',
+              failure: {
+                code,
+                message: 'A definitive input limit',
+                ...(code === IMAGE_OFFLOAD_REQUIRED_CODE && {
+                  offloadImages: 1,
+                }),
+              },
+            },
+          };
+          return;
+        }
+        yield { type: 'block-start', index: 0, blockType: 'text' };
+        yield {
+          type: 'block-end',
+          index: 0,
+          block: { type: 'text', text: 'A retained summary' },
+        };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      }
+    }
+    try {
+      await installRetryLoop(ctx, dir);
+      await ctx.plugin(TokenMeter);
+      await ctx.plugin(BasicCompaction, { auto: true });
+      await ctx.plugin(ImageOffload);
+      ctx.llm.registerAdapter([route.provider], new RepairFixtureAdapter());
+      const { agent } = await ctx.agents.create({
+        sessionId,
+        agentOptions: route,
+      });
+      for (let turn = 1; turn <= 2; turn++) {
+        agent.send(
+          createUserMessage({
+            source: { kind: 'user' },
+            content: [
+              {
+                type: 'text',
+                text: 'History from an earlier turn. '.repeat(48),
+              },
+              ...(turn === 1 && code === IMAGE_OFFLOAD_REQUIRED_CODE
+                ? [
+                    {
+                      type: 'image',
+                      attachment: {
+                        attachmentId: 'fixture-image',
+                        mediaType: 'image/png',
+                        bytes: 1,
+                        width: 1,
+                        height: 1,
+                      },
+                    },
+                  ]
+                : []),
+            ],
+          }),
+          'next-turn',
+          true,
+        );
+        await agent.whenIdle();
+      }
+      managed = true;
+      const locator = {
+        sessionId,
+        scopeId: randomUUID(),
+        requestId: randomUUID(),
+      };
+      const message = createUserMessage({
+        source: {
+          kind: 'user',
+          rpcId: locator.requestId,
+          principal: {
+            kind: 'allrice-d-entry',
+            scopeId: locator.scopeId,
+            managedTurn: 2,
+          },
+        },
+        content: [{ type: 'text', text: 'Keep the exact adopted input' }],
+      });
+      expect(
+        turns.stage(
+          agent,
+          { locator, preparation, authority: {} },
+          lifetime.signal,
+        ),
+      ).toBe(true);
+      agent.send(message, 'next-turn', true);
+      await agent.whenIdle();
+      const events = agent.session.snapshotEvents();
+      expect(hooks.failures).toEqual([code]);
+      expect(events.filter((event) => event.type === repair)).toHaveLength(1);
+      expect(events.some((event) => event.type === 'llm/retry-started')).toBe(
+        false,
+      );
+      expect(
+        events.findLast((event) => event.type === 'turn/end')?.data.reason,
+      ).toMatchObject({
+        kind: 'error',
+        error: { code },
+      });
+      expect(dispatches).toBe(1);
+    } finally {
+      lifetime.abort();
+      await ctx.fiber.dispose();
+      await rm(dir, { recursive: true, force: true });
+    }
+  },
+  15_000,
+);
 
 it('anchors antOrigin to prompts[0] across steered root prompts while keeping brandMediaOrigin single-claim', () => {
   const f = fixture();

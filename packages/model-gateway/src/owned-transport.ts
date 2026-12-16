@@ -24,6 +24,19 @@ type Lane = {
   settled?: Promise<void>;
 };
 
+type OwnedFirstWrite = {
+  stage: 'socket-connect' | 'headers-ready' | 'authority';
+  closeFailure?: { error: unknown };
+};
+const firstWrites = new WeakMap<RequestInit, OwnedFirstWrite>();
+
+/** The exact init object belongs to one physical dispatch, including reconnects. */
+export function observeOwnedFirstWrite(init: RequestInit) {
+  const checkpoint: OwnedFirstWrite = { stage: 'socket-connect' };
+  firstWrites.set(init, checkpoint);
+  return checkpoint;
+}
+
 /** One client per lane. Reserve that lane before native Fetch so Undici never
  * queues a second request in another request's diagnostics context. */
 export function createOwnedModelTransport(
@@ -204,6 +217,7 @@ export function createOwnedModelTransport(
     caller: AbortSignal,
     authority: ModelDispatchAuthority | undefined,
   ) {
+    const firstWrite = firstWrites.get(init);
     const lifetime = createLinkedAbortSignal([caller, stop.signal]);
     const signal = lifetime.signal;
     const lane = await acquire(signal).catch((error: unknown) => {
@@ -301,7 +315,12 @@ export function createOwnedModelTransport(
         const target = new URL(options.origin).origin;
         if (origin && origin !== target)
           throw new errors.MaxOriginsReachedError();
-        authority?.assertCurrent();
+        try {
+          authority?.assertCurrent();
+        } catch (error) {
+          if (firstWrite) firstWrite.stage = 'authority';
+          throw error;
+        }
         origin = target;
         lane.client ??= createClient(target, lane);
         submitted = true;
@@ -311,6 +330,7 @@ export function createOwnedModelTransport(
             {
               onConnect(abortRequest) {
                 if (finished) return;
+                if (firstWrite) firstWrite.stage = 'headers-ready';
                 cancelDispatched = abortRequest;
                 if (cancellation.signal.aborted) {
                   deliverCancellation();
@@ -319,6 +339,7 @@ export function createOwnedModelTransport(
                 try {
                   authority?.assertCurrent();
                 } catch (error) {
+                  if (firstWrite) firstWrite.stage = 'authority';
                   cancel(
                     error instanceof Error || isNativeError(error)
                       ? error
@@ -357,7 +378,12 @@ export function createOwnedModelTransport(
       else cancel(error);
       // Fetch can reject before a TLS handshake has produced a native HTTP
       // socket. A refused or aborted fetch returns only after its lane joins.
-      await settled;
+      try {
+        await settled;
+      } catch (cleanup) {
+        if (!firstWrite) throw cleanup;
+        firstWrite.closeFailure = { error: cleanup };
+      }
       throw error;
     }
   }

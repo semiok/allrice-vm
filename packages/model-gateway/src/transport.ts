@@ -37,7 +37,10 @@ import {
   readModelJsonRequest,
   replaceModelJsonRequest,
 } from './openai-responses.ts';
-import { createOwnedModelTransport } from './owned-transport.ts';
+import {
+  createOwnedModelTransport,
+  observeOwnedFirstWrite,
+} from './owned-transport.ts';
 
 type Fetch = typeof globalThis.fetch;
 const gatewayTiming = channel('allrice:model-gateway:timing');
@@ -345,6 +348,31 @@ async function fetchWithRequestWrite(
   }
 }
 
+type FirstWriteStage =
+  | 'body-read'
+  | 'socket-connect'
+  | 'headers-ready'
+  | 'authority'
+  | 'enqueue'
+  | 'write-join';
+type FirstWriteTrace = {
+  stage: FirstWriteStage;
+  preparationEntered: boolean;
+  enqueued: boolean;
+  cleanup: { stage: 'body-read' | 'write-join'; error: unknown }[];
+  owned?: ReturnType<typeof observeOwnedFirstWrite>;
+  writeJoinFailed?: true;
+};
+export type ModelFirstWriteFailure = Omit<
+  FirstWriteTrace,
+  'owned' | 'writeJoinFailed'
+> & {
+  attemptId: string;
+  wroteBody: boolean;
+  mayHaveDispatched: boolean;
+  cancellation?: unknown;
+};
+
 export function createMeteredTransport(options: {
   binding: ModelCallBinding;
   callId: string;
@@ -386,6 +414,7 @@ export function createMeteredTransport(options: {
     transaction?: Sql,
   ): Promise<void>;
   onPredispatchFailure?: ModelPredispatchFailure;
+  onFirstWriteFailure?(error: unknown, evidence: ModelFirstWriteFailure): void;
   observeModelDelivery?(signal: AbortSignal): Promise<void>;
   canDispatchModel?(): boolean;
   reuseModelDeliveryObservation?: boolean;
@@ -403,6 +432,10 @@ export function createMeteredTransport(options: {
   let closureKnown = true;
   let stopped = false;
   let hasStartedAttempt = false;
+  const unsentFailures = new Map<
+    string,
+    { stage: FirstWriteStage; error: unknown }
+  >();
   const scope: FetchScope = {
     async authTransaction(operation) {
       if (stopped) throw new ModelGatewayError('ADMISSION_CLOSED');
@@ -500,18 +533,25 @@ export function createMeteredTransport(options: {
       let assertFirstPayload: (() => void) | undefined;
       let wireProofPending = false;
       let wireMayHaveQueued = false;
+      let firstWrite: FirstWriteTrace | undefined;
       const observeWire = () =>
         observeNativeClose(
           modelWrite && contextStop
             ? () => {
-                requestSignal.throwIfAborted();
-                if (options.canDispatchModel?.() === false) {
-                  wireProofPending = true;
-                  throw proofPending;
+                try {
+                  requestSignal.throwIfAborted();
+                  if (options.canDispatchModel?.() === false) {
+                    wireProofPending = true;
+                    throw proofPending;
+                  }
+                  if (!assertFirstPayload)
+                    throw new ModelGatewayError('AUTHORIZATION_DENIED');
+                  assertFirstPayload();
+                } catch (error) {
+                  if (firstWrite && !nativeClose.wroteBody)
+                    firstWrite.stage = 'authority';
+                  throw error;
                 }
-                if (!assertFirstPayload)
-                  throw new ModelGatewayError('AUTHORIZATION_DENIED');
-                assertFirstPayload();
                 // Even corked headers can enter the socket's write queue.
                 wireMayHaveQueued = true;
               }
@@ -721,10 +761,14 @@ export function createMeteredTransport(options: {
         const scheduledWrite =
           modelWrite &&
           options.binding.native.scheduledMessageIds !== undefined;
-        const send = (init: RequestInit) =>
+        const send = (init: RequestInit) => {
+          if (firstWrite) {
+            firstWrite.owned = observeOwnedFirstWrite(init);
+            firstWrite.stage = 'socket-connect';
+          }
           // Disable redirects and hidden 421 replay. Each later SDK fetch
           // gets its own durable attempt.
-          nativeClose.run(() =>
+          return nativeClose.run(() =>
             options.provider.fetchOwned
               ? options.provider.fetchOwned(
                   nativeFetch,
@@ -734,15 +778,43 @@ export function createMeteredTransport(options: {
                 )
               : nativeFetch(request, init),
           );
+        };
         let response: Response;
         dispatchPhase = 'first-write';
+        const trace: FirstWriteTrace = (firstWrite = {
+          stage: 'authority',
+          preparationEntered: false,
+          enqueued: false,
+          cleanup: [],
+        });
         if (contextStop && options.withContextCurrent) {
+          trace.stage = 'body-read';
           // Authority held through the first write requires the owned HTTP/1 dispatcher.
           // Node's implicit dispatcher does not provide first-chunk proof.
           if (!options.provider.fetchOwned || !request.body)
             throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
           const source = request.body.getReader();
+          let sourceReleased = false;
+          let sourceCancellation: Promise<void> | undefined;
+          function releaseSource() {
+            if (sourceReleased) return;
+            source.releaseLock();
+            sourceReleased = true;
+          }
+          async function cancelSource(reason: unknown) {
+            if (sourceReleased) return;
+            await (sourceCancellation ??= source
+              .cancel(reason)
+              .catch((error: unknown) => {
+                trace.cleanup.push({ stage: 'body-read', error });
+                throw error;
+              })
+              .finally(releaseSource));
+          }
           let head: ReadableStreamReadResult<Uint8Array>;
+          const abortRead = addAbortListener(requestSignal, () => {
+            void cancelSource(requestSignal.reason).catch(() => {});
+          });
           try {
             do {
               requestSignal.throwIfAborted();
@@ -751,28 +823,12 @@ export function createMeteredTransport(options: {
             requestSignal.throwIfAborted();
             if (head.done) throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
           } catch (error) {
-            try {
-              await source.cancel(error);
-            } finally {
-              source.releaseLock();
-            }
+            await cancelSource(error).catch(() => {});
             throw error;
+          } finally {
+            abortRead[Symbol.dispose]();
           }
           const first = head.value;
-          let sourceReleased = false;
-          function releaseSource() {
-            if (sourceReleased) return;
-            source.releaseLock();
-            sourceReleased = true;
-          }
-          async function cancelSource(reason: unknown) {
-            if (sourceReleased) return;
-            try {
-              await source.cancel(reason);
-            } finally {
-              releaseSource();
-            }
-          }
           let retryBudget: ModelDispatchRetryBudget | undefined;
           let reconnectOwned = false;
           let retriedConnection = false;
@@ -856,10 +912,14 @@ export function createMeteredTransport(options: {
               );
               await waitForWire(wire.headersReady, connecting, sending).catch(
                 (error: unknown) => {
+                  trace.stage = wire.owned
+                    ? trace.owned!.stage
+                    : 'headers-ready';
                   if (waitForSocket) requestSignal.throwIfAborted();
                   throw error;
                 },
               );
+              trace.stage = 'authority';
               if (waitForSocket) {
                 forwardReconnectAbort = addAbortListener(requestSignal, () =>
                   stopWire.abort(requestSignal.reason),
@@ -891,12 +951,15 @@ export function createMeteredTransport(options: {
                   if (!wire.wroteBody) retryBudget?.assertCurrent();
                 };
                 authorized = true;
+                trace.stage = 'enqueue';
                 bodyController.enqueue(first);
+                trace.enqueued = true;
                 releaseBody();
                 void wire.bodyWritten.then(() =>
                   retryDeadlineListener?.[Symbol.dispose](),
                 );
                 try {
+                  trace.stage = 'write-join';
                   using deadline = createLinkedAbortSignal([active], {
                     timeoutMs: 3000,
                   });
@@ -919,7 +982,15 @@ export function createMeteredTransport(options: {
                     options.requireCompleteBody ||
                     options.withFirstWritePreparation
                   )
-                    await wire.abortRequestWrites();
+                    await wire
+                      .abortRequestWrites()
+                      .catch((cleanup: unknown) => {
+                        trace.writeJoinFailed = true;
+                        trace.cleanup.push({
+                          stage: 'write-join',
+                          error: cleanup,
+                        });
+                      });
                   throw denial;
                 }
               };
@@ -1038,12 +1109,13 @@ export function createMeteredTransport(options: {
                   }
                 }
                 try {
-                  if (options.withFirstWritePreparation)
+                  if (options.withFirstWritePreparation) {
+                    trace.preparationEntered = true;
                     await options.withFirstWritePreparation(
                       wireSignal,
                       dispatchFirst,
                     );
-                  else await dispatchFirst();
+                  } else await dispatchFirst();
                   break;
                 } catch (error) {
                   // Once a block is enqueued, this socket is never reused for
@@ -1085,15 +1157,24 @@ export function createMeteredTransport(options: {
             } catch (error) {
               stopWire.abort(error);
               releaseBody();
-              await sending
-                ?.then((value) => value.body?.cancel(error))
-                .catch(() => {});
+              await sending?.then(
+                async (value) => {
+                  try {
+                    await value.body?.cancel(error);
+                  } catch (cleanup) {
+                    trace.cleanup.push({ stage: 'write-join', error: cleanup });
+                  }
+                },
+                () => {},
+              );
               dispatched = wire.mayHaveDispatched;
               if (
                 !retriedWire &&
                 !requestSignal.aborted &&
                 !dispatched &&
                 !wireMayHaveQueued &&
+                !trace.cleanup.length &&
+                !trace.owned?.closeFailure &&
                 ((error === proofPending &&
                   wireProofPending &&
                   wire.rejectedBeforeFlush &&
@@ -1116,6 +1197,8 @@ export function createMeteredTransport(options: {
                 reconnectOwned = wire.owned;
                 assertFirstPayload = undefined;
                 wireProofPending = false;
+                trace.preparationEntered = false;
+                trace.enqueued = false;
                 nativeClose = observeWire();
                 continue;
               }
@@ -1123,7 +1206,19 @@ export function createMeteredTransport(options: {
                 error === proofPending && requestSignal.aborted
                   ? requestSignal.reason
                   : error;
-              await cancelSource(failure);
+              await cancelSource(failure).catch(() => {});
+              if (
+                modelWrite &&
+                !requestSignal.aborted &&
+                !wireMayHaveQueued &&
+                !trace.cleanup.length &&
+                !trace.owned?.closeFailure &&
+                (await wire.joinedBeforeFirstWrite())
+              )
+                unsentFailures.set(attempt.id, {
+                  stage: trace.stage,
+                  error: failure,
+                });
               throw failure;
             } finally {
               retryDeadlineListener?.[Symbol.dispose]();
@@ -1143,10 +1238,14 @@ export function createMeteredTransport(options: {
           try {
             response = await send(dispatchInit);
           } catch (error) {
+            trace.stage = nativeClose.owned
+              ? (trace.owned?.stage ?? 'socket-connect')
+              : 'headers-ready';
             if (nativeClose.owned) dispatched = nativeClose.mayHaveDispatched;
             throw error;
           }
         }
+        firstWrite = undefined;
         status = response.status;
         if (!response.body) {
           if (
@@ -1307,7 +1406,31 @@ export function createMeteredTransport(options: {
           headers,
         });
       } catch (error) {
-        if (!dispatched)
+        if (firstWrite && options.onFirstWriteFailure) {
+          const { stage, preparationEntered, enqueued, cleanup } = firstWrite;
+          const closeFailure = firstWrite.owned?.closeFailure;
+          if (
+            closeFailure &&
+            !cleanup.some((failure) => failure.error === closeFailure.error)
+          )
+            cleanup.push({
+              stage: 'write-join',
+              error: closeFailure.error,
+            });
+          options.onFirstWriteFailure(error, {
+            stage,
+            preparationEntered,
+            enqueued,
+            cleanup,
+            attemptId: attempt.id,
+            wroteBody: nativeClose.wroteBody,
+            mayHaveDispatched:
+              dispatched || nativeClose.mayHaveDispatched || wireMayHaveQueued,
+            ...(requestSignal.aborted && {
+              cancellation: requestSignal.reason,
+            }),
+          });
+        } else if (!dispatched)
           options.onPredispatchFailure?.(registrationStage, error, {
             phase: dispatchPhase,
             ...(requestSignal.aborted && {
@@ -1318,7 +1441,11 @@ export function createMeteredTransport(options: {
         // rejection proves neither that socket nor a dispatched request joined.
         const refusedSocket =
           !dispatched && !!contextStop && nativeClose.attachedSocket;
-        const mustJoin = dispatched || refusedSocket;
+        const mustJoin =
+          dispatched ||
+          refusedSocket ||
+          firstWrite?.owned?.closeFailure !== undefined ||
+          firstWrite?.writeJoinFailed === true;
         if (mustJoin && !transportJoined) {
           transportJoined = refusedSocket
             ? await withLinkedAbortSignal(
@@ -1344,6 +1471,9 @@ export function createMeteredTransport(options: {
     },
   };
   return {
+    unsentFailure(attemptId: string) {
+      return unsentFailures.get(attemptId);
+    },
     get hasStartedAttempt() {
       return hasStartedAttempt;
     },

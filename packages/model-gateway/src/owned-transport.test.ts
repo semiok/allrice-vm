@@ -430,6 +430,7 @@ function meteredPost(
       | 'withFirstWritePreparation'
       | 'requireCompleteBody'
       | 'signal'
+      | 'onFirstWriteFailure'
     > &
       Pick<
         Parameters<typeof createMeteredTransport>[0]['provider'],
@@ -476,6 +477,54 @@ function meteredPost(
   };
 }
 
+it('keeps the connector failure when the owned lane also rejects cleanup', async () => {
+  const server = createServer();
+  const endpoint = await listen(server);
+  await closeServer(server);
+  const owner = createOwnedModelTransport('failed-first-write-join', 1);
+  const uninstall = installScopedFetch();
+  const failed = vi.fn();
+  const cleanup = Error('fixture could not confirm the retired lane');
+  const destroy = Client.prototype.destroy;
+  const retire = vi
+    .spyOn(Client.prototype, 'destroy')
+    .mockImplementationOnce(async function (this: Client, ...args) {
+      await destroy.apply(this, args);
+      throw cleanup;
+    });
+  const call = meteredPost(owner, endpoint, {
+    withContextCurrent: async (_signal, _authority, write) => write(),
+    onFirstWriteFailure: failed,
+  });
+  try {
+    await expect(call.post()).rejects.toMatchObject({
+      name: 'TypeError',
+      cause: { code: 'ECONNREFUSED' },
+    });
+    expect(failed).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        cause: expect.objectContaining({ code: 'ECONNREFUSED' }),
+      }),
+      expect.objectContaining({
+        stage: 'socket-connect',
+        enqueued: false,
+        wroteBody: false,
+        cleanup: [{ stage: 'write-join', error: cleanup }],
+      }),
+    );
+    expect([...call.store.rows.values()]).toMatchObject([
+      { dispatchObserved: false, outcome: 'unknown' },
+    ]);
+    await expect(call.drain()).rejects.toMatchObject({
+      code: 'LEDGER_UNAVAILABLE',
+    });
+  } finally {
+    uninstall();
+    retire.mockRestore();
+    await owner.close().catch(() => {});
+  }
+});
+
 it.each(['allowed', 'revoked'] as const)(
   'prepares the native first write before opening the writer and flushes no revoked body (%s)',
   async (outcome) => {
@@ -490,6 +539,7 @@ it.each(['allowed', 'revoked'] as const)(
     const owner = createOwnedModelTransport('prepared-write', 1);
     const release = installScopedFetch();
     const denied = Error('fixture rejected before first byte');
+    const failed = vi.fn();
     let revoked = false;
     const writer = vi.fn<
       NonNullable<
@@ -501,6 +551,7 @@ it.each(['allowed', 'revoked'] as const)(
     });
     const call = meteredPost(owner, endpoint, {
       withContextCurrent: writer,
+      onFirstWriteFailure: failed,
       async withFirstWritePreparation(signal, send) {
         entered.resolve();
         await resume.promise;
@@ -522,9 +573,20 @@ it.each(['allowed', 'revoked'] as const)(
         expect([...call.store.rows.values()]).toMatchObject([
           { dispatchObserved: false },
         ]);
+        expect(failed).toHaveBeenCalledExactlyOnceWith(
+          denied,
+          expect.objectContaining({
+            stage: 'authority',
+            preparationEntered: true,
+            enqueued: false,
+            wroteBody: false,
+            mayHaveDispatched: false,
+          }),
+        );
       } else {
         await expect((await pending).text()).resolves.toBe('ok');
         expect(body.join('')).toBe('{}');
+        expect(failed).not.toHaveBeenCalled();
       }
       expect(writer).toHaveBeenCalledOnce();
     } finally {
