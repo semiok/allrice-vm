@@ -7,6 +7,8 @@ import {
   isNativeCompactionRecord,
   isNativeTurnAdvisory,
   repeatedAccountTool,
+  skillHistoryRecord,
+  type AccountToolDenial,
 } from './tool-disclosure.js';
 
 export function isPrincipalSkill(skill: {
@@ -27,7 +29,7 @@ export function isPrincipalSkill(skill: {
     resources.description === 'AllRice instruction-only Skill'
   );
 }
-export const skillHistoryRecord = 'plugin:allrice/skill-history';
+export { skillHistoryRecord };
 const unknownSource = 'unknown';
 const managedInstructions =
   /^<skill_content name="([a-z0-9]+(?:-[a-z0-9]+)*)">\n<skill_resources>\nResources for this skill: AllRice instruction-only Skill\n/u;
@@ -78,7 +80,7 @@ type Catalog = Pick<Load, 'version' | 'callId' | 'digest'> & {
   phase: 'catalog';
   replaySession?: Session['id'];
 };
-type Proof = Dispatch | Load | Resource | Catalog;
+type Proof = Dispatch | Load | Resource | Catalog | AccountToolDenial;
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
     [skillHistoryRecord]: Proof;
@@ -417,7 +419,7 @@ function indexSkillHistory(
       typeof recordEvent.data === 'object'
     ) {
       const record = recordEvent.data as Proof;
-      if (record.version !== 1) continue;
+      if (record.version !== 1 || record.phase === 'tool-denial') continue;
       if (record.phase === 'catalog') {
         if (
           typeof record.callId === 'string' &&

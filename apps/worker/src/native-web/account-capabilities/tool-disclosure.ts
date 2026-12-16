@@ -42,15 +42,13 @@ export function usesBrandMediaMemory(frame: BrandMediaFrame | undefined) {
 
 export type DisclosureKind = 'human-tools' | 'brand-media' | 'goal';
 export const accountHistoryRecord = 'plugin:allrice/account-history-proof';
-export const accountToolDenialRecord = 'plugin:allrice/account-tool-denial';
-declare module '@deepseek-ai/dsh-session/types' {
-  interface PluginRecordMap {
-    [accountToolDenialRecord]: {
-      assistantSeq: SessionSeq;
-      callSeq: SessionSeq;
-    };
-  }
-}
+export const skillHistoryRecord = 'plugin:allrice/skill-history';
+export type AccountToolDenial = {
+  version: 1;
+  phase: 'tool-denial';
+  assistantSeq: SessionSeq;
+  callSeq: SessionSeq;
+};
 export const accountDisclosurePolicy = 2;
 export const brandMediaCompactionPolicy = 1;
 export const projectedBrandRequests = new WeakSet<GenerateOptions>();
@@ -106,12 +104,16 @@ function readDeniedHistory(events: readonly SessionEvent[]): DeniedHistory {
       case 'assistant/message':
         deniedNames = new Set();
         break;
-      case accountToolDenialRecord: {
+      case skillHistoryRecord: {
         if (
           !('ignorable' in event) ||
           event.ignorable !== true ||
           !event.data ||
           typeof event.data !== 'object' ||
+          !('version' in event.data) ||
+          event.data.version !== 1 ||
+          !('phase' in event.data) ||
+          event.data.phase !== 'tool-denial' ||
           !('assistantSeq' in event.data) ||
           !('callSeq' in event.data) ||
           typeof event.data.assistantSeq !== 'number' ||

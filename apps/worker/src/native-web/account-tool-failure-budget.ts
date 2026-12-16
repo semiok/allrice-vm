@@ -5,16 +5,13 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { GenerateOptions, ToolCallId } from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
-import {
-  TOOL_ABORTED_BEFORE_DISPATCH,
-  type ToolExecution,
-  type ToolExecutionResult,
+import type {
+  ToolExecution,
+  ToolExecutionResult,
 } from '@deepseek-ai/dsh-tools';
-import { appendPluginRecord, type SessionSeq } from '@deepseek-ai/dsh-session';
-import {
-  accountToolDenialRecord,
-  admittedAccountSteerTarget,
-} from './account-capabilities/tool-disclosure.js';
+import type { SessionSeq } from '@deepseek-ai/dsh-session';
+import { admittedAccountSteerTarget } from './account-capabilities/tool-disclosure.js';
+import type { AppendSkillHistory } from './account-capabilities/skill-history.js';
 
 const unknownCode = 'TOOL_OUTCOME_UNKNOWN';
 const stoppedMessage = '本轮已停止。请核对失败的工具结果后再继续。';
@@ -110,7 +107,10 @@ function outcomeUnknown(exec: ToolExecution, result: ToolExecutionResult) {
   );
 }
 
-export function installAccountToolFailureBudget(ctx: Context) {
+export function installAccountToolFailureBudget(
+  ctx: Context,
+  appendHistory?: AppendSkillHistory,
+) {
   const turns = new WeakMap<Agent['session'], Turn>();
 
   function noteOutcome(exec: ToolExecution, result: ToolExecutionResult) {
@@ -183,7 +183,7 @@ export function installAccountToolFailureBudget(ctx: Context) {
             seq: event.seq,
             ...(message.isError &&
               error?.code !== unknownCode &&
-              error?.code !== TOOL_ABORTED_BEFORE_DISPATCH && {
+              error?.code !== 'ABORTED_BEFORE_DISPATCH' && {
                 failure: error?.code ?? digest(message.content),
               }),
           };
@@ -342,7 +342,9 @@ export function installAccountToolFailureBudget(ctx: Context) {
       ) {
         // The guard runs between native call and result. Persist only the
         // occurrence so later turns can crop it even after a new grant.
-        appendPluginRecord(exec.agent.session, accountToolDenialRecord, {
+        appendHistory?.(exec.agent.session, {
+          version: 1,
+          phase: 'tool-denial',
           assistantSeq: step.assistant.seq,
           callSeq: call.seq,
         });

@@ -1378,6 +1378,7 @@ export function installAccountEmployeeToolGuard(
     readReturnToolLease?: ReadAccountToolLease;
     waitForReturnToolLease?(agent: Agent, signal: AbortSignal): Promise<void>;
     appendAccountHistory?: AppendAccountHistory;
+    appendSkillHistory?: AppendSkillHistory;
     readTeamReturnNotices?: ReadTeamReturnNotices;
     teamReturnHistory?(agent: Agent): ActiveAccountTeamReturn | undefined;
     subagents?: {
@@ -1392,7 +1393,8 @@ export function installAccountEmployeeToolGuard(
     writes?: AccountEmployeeWriteObservation;
   } & AssemblyReads,
 ) {
-  const failures = options && installAccountToolFailureBudget(ctx);
+  const failures =
+    options && installAccountToolFailureBudget(ctx, options.appendSkillHistory);
   const writes = options?.writes;
   const scheduleDefinition =
     options && writes?.registerSchedule && writes.discard
@@ -4225,6 +4227,7 @@ export async function installAccountEmployeeTools(
     readReturnToolLease: input.readReturnToolLease,
     waitForReturnToolLease: input.waitForReturnToolLease,
     appendAccountHistory: input.appendAccountHistory,
+    appendSkillHistory: input.appendSkillHistory,
     readTeamReturnNotices: input.readTeamReturnNotices,
     teamReturnHistory: input.teamReturnHistory,
     ...(input.subagents && {

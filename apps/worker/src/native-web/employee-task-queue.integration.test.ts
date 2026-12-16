@@ -169,6 +169,7 @@ import {
   type ScheduleCatalogEntry,
 } from '@deepseek-ai/dsh-schedule';
 import {
+  appendPluginRecord,
   SessionId,
   SessionLogOffset,
   SessionSeq,
@@ -209,6 +210,7 @@ import {
 } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
 import { installAccountEmployeeToolGuard } from './account-employee-tool-guard.js';
 import { accountCapabilityCorrection } from './account-tool-failure-budget.js';
+import { skillHistoryRecord } from './account-capabilities/skill-history.js';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { LocalStorageAdapter } from '@allrice/storage';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
@@ -2484,6 +2486,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       let host = f.initial;
       const { db } = isolated;
       const highWatermark = scenario === '12-step no progress';
+      if (highWatermark) await openModelGate(test);
       let recipient = f.a;
       async function enqueueRecipient() {
         const issuer = await f.prompt(f.a);
@@ -2631,6 +2634,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               admitted: () => new Map([[name, definition]]),
               readToolTurn: () => 'other',
               delegationDepthOf: () => 0,
+              appendSkillHistory: (session, record) =>
+                appendPluginRecord(session, skillHistoryRecord, record),
               current: new AsyncLocalStorage(),
               lifetime: test.signal,
               readCurrent: async () => ({

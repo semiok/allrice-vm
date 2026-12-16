@@ -5654,6 +5654,8 @@ it.for([
         readToolTurn: () => (humanTurn ? 'human' : 'other'),
         delegationDepthOf: () => 0,
         brandMedia,
+        appendSkillHistory: (session, record) =>
+          appendPluginRecord(session, skillHistoryRecord, record),
         ...(inputKind === 'team-return' && {
           teamReturnHistory: () =>
             humanTurn ? undefined : { notice: human, claims: {} },
