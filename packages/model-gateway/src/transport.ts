@@ -761,10 +761,14 @@ export function createMeteredTransport(options: {
         const scheduledWrite =
           modelWrite &&
           options.binding.native.scheduledMessageIds !== undefined;
-        const send = (init: RequestInit) =>
+        const send = (init: RequestInit) => {
+          if (firstWrite) {
+            firstWrite.owned = observeOwnedFirstWrite(init);
+            firstWrite.stage = 'socket-connect';
+          }
           // Disable redirects and hidden 421 replay. Each later SDK fetch
           // gets its own durable attempt.
-          nativeClose.run(() =>
+          return nativeClose.run(() =>
             options.provider.fetchOwned
               ? options.provider.fetchOwned(
                   nativeFetch,
@@ -774,6 +778,7 @@ export function createMeteredTransport(options: {
                 )
               : nativeFetch(request, init),
           );
+        };
         let response: Response;
         dispatchPhase = 'first-write';
         const trace: FirstWriteTrace = (firstWrite = {
@@ -893,10 +898,7 @@ export function createMeteredTransport(options: {
               const connecting = waitForSocket ? stopWire.signal : wireSignal;
               if (reconnectOwned && retryBudget)
                 observeRetryBudget(retryBudget);
-              const wireInit = { ...dispatchInit, signal: connecting, body };
-              trace.owned = observeOwnedFirstWrite(wireInit);
-              trace.stage = 'socket-connect';
-              sending = send(wireInit);
+              sending = send({ ...dispatchInit, signal: connecting, body });
               void sending.then(
                 () => {
                   if (!authorized)
@@ -1080,7 +1082,6 @@ export function createMeteredTransport(options: {
                 );
               let reuseSettledProof = false;
               for (let retried = false; ; retried = true) {
-                trace.stage = 'authority';
                 wireSignal.throwIfAborted();
                 retryBudget?.assertCurrent();
                 const observeDelivery = options.observeModelDelivery;
@@ -1234,13 +1235,11 @@ export function createMeteredTransport(options: {
           authority?.assertCurrent();
           assertProviderCredential?.();
           dispatched = true;
-          const checkpoint = (trace.owned =
-            observeOwnedFirstWrite(dispatchInit));
           try {
             response = await send(dispatchInit);
           } catch (error) {
             trace.stage = nativeClose.owned
-              ? checkpoint.stage
+              ? (trace.owned?.stage ?? 'socket-connect')
               : 'headers-ready';
             if (nativeClose.owned) dispatched = nativeClose.mayHaveDispatched;
             throw error;
