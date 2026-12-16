@@ -11,8 +11,9 @@ import type { ContextSnapshotSection } from '@deepseek-ai/dsh-llm/message';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
-import type { SkillCatalogSource } from '@deepseek-ai/dsh-tool-skill';
+import type {} from '@deepseek-ai/dsh-tool-skill';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
+import { redactSkillCatalog } from './account-capabilities/skill-history.js';
 import type { AccountBrandMediaGrantReceipt } from './account-capabilities/brand-media-wire.js';
 import {
   brandMediaHistoryGrants,
@@ -22,6 +23,7 @@ import {
   projectedBrandRequests,
   readAccountToolDisclosure,
   readBrandMediaHistoryProof,
+  repeatedAccountTool,
   usesBrandMediaMemory,
   type AccountToolDisclosure,
   type BrandMediaFrame,
@@ -180,7 +182,10 @@ export function createAccountBrandMedia(
     GenerateOptions,
     GenerateOptions['messages']
   >();
-  const listening = new WeakMap<Agent, string>();
+  const listening = new WeakMap<
+    Agent,
+    { grant: string; signal?: AbortSignal }
+  >();
   const turns = new WeakMap<
     Agent,
     {
@@ -192,6 +197,10 @@ export function createAccountBrandMedia(
   >();
   const isAiRoot = (agent: Agent) =>
     authority.rootKind?.(agent) === 'brand-media';
+  function currentListing(agent: Agent) {
+    const current = listening.get(agent);
+    return current?.signal?.aborted ? undefined : current;
+  }
 
   function mount(agent: Agent) {
     if (mounted.has(agent)) return false;
@@ -252,25 +261,29 @@ export function createAccountBrandMedia(
       return {
         name: providerName,
         async list(options) {
-          const grant = listening.get(agent);
+          const listing = currentListing(agent);
           const signal = options.signal
             ? AbortSignal.any([options.signal, lifetime])
             : lifetime;
           const current =
-            grant && (await authority.grant(agent, signal, 'assembly'));
-          return current && current === grant
-            ? [{ ...skill, rank: 100, locator: grant }]
+            listing && (await authority.grant(agent, signal, 'assembly'));
+          return current &&
+            current === listing?.grant &&
+            currentListing(agent) === listing
+            ? [{ ...skill, rank: 100, locator: current }]
             : [];
         },
         async get(candidate, options) {
           const signal = options.signal
             ? AbortSignal.any([options.signal, lifetime])
             : lifetime;
-          const grant = listening.get(agent);
+          const listing = currentListing(agent);
           if (
-            !grant ||
-            candidate.locator !== grant ||
-            (await authority.grant(agent, signal, 'dispatch')) !== grant
+            !listing ||
+            candidate.locator !== listing.grant ||
+            (await authority.grant(agent, signal, 'dispatch')) !==
+              listing.grant ||
+            currentListing(agent) !== listing
           )
             return undefined;
           signal.throwIfAborted();
@@ -284,7 +297,7 @@ export function createAccountBrandMedia(
       required: true,
       interpolate: false,
       text: () =>
-        listening.get(agent)
+        currentListing(agent)
           ? `仅当用户要求查看品牌自媒体库中已有选题、文章或排期时，才用 ${skillName} 技能了解读取流程。选入、变更文章和发布由品牌自媒体面板确认。`
           : '',
     });
@@ -337,12 +350,12 @@ export function createAccountBrandMedia(
       return name !== writeTool?.name;
     },
     definition(agent: Agent, name: string, retainReader = false) {
-      if (name === writeTool?.name && listening.has(agent))
+      if (name === writeTool?.name && currentListing(agent))
         return writers.get(agent);
       if (
         name === readTool.name &&
         !isAiRoot(agent) &&
-        ((retainReader && readerPublished.get(agent)) || listening.has(agent))
+        ((retainReader && readerPublished.get(agent)) || currentListing(agent))
       )
         return mounted.get(agent);
     },
@@ -364,7 +377,7 @@ export function createAccountBrandMedia(
         ? AbortSignal.any([readSignal, lifetime])
         : lifetime;
       active.throwIfAborted();
-      const previous = listening.get(agent);
+      const previous = listening.get(agent)?.grant;
       listening.delete(agent);
       if (!readGrant) {
         if (previous) catalog.get(agent)?.invalidate();
@@ -382,15 +395,20 @@ export function createAccountBrandMedia(
         readerPublished.set(agent, Boolean(retained));
         return retained ? mount(agent) : false;
       }
+      const aiRoot = isAiRoot(agent);
+      if (!human && !aiRoot) {
+        if (previous) catalog.get(agent)?.invalidate();
+        readerPublished.set(agent, false);
+        return false;
+      }
       const grant = await authority.grant(agent, active, 'assembly', prepared);
       active.throwIfAborted();
       if (previous !== grant) catalog.get(agent)?.invalidate();
       if (signal) assembled.set(signal, { agent, grant, human });
-      const aiRoot = isAiRoot(agent);
       readerPublished.set(agent, Boolean(grant && !aiRoot));
       if (!grant) return false;
       const changed = aiRoot ? mountWriter(agent) : mount(agent);
-      listening.set(agent, grant);
+      listening.set(agent, { grant, signal });
       return changed;
     },
     requiresGrant(name: string, args: unknown) {
@@ -398,6 +416,9 @@ export function createAccountBrandMedia(
         toolNames.includes(name) ||
         (name === 'skill' && hasSkillName(args, skillName))
       );
+    },
+    hasDispatchGrant(agent: Agent, signal: AbortSignal) {
+      return !signal.aborted && permitted.get(signal)?.agent === agent;
     },
     searchGrant(agent: Agent, input: string | undefined) {
       const turn = turns.get(agent);
@@ -423,12 +444,17 @@ export function createAccountBrandMedia(
       assembledSignal: AbortSignal,
       signal: AbortSignal,
       next: () => Promise<T>,
+      onDenied?: () => void,
     ) {
       const proof = permitted.get(assembledSignal);
-      if (proof?.agent !== agent)
+      if (proof?.agent !== agent) {
+        onDenied?.();
         throw accountBrandMediaUnavailable('tool-model-proof');
-      if ((await authority.grant(agent, signal, 'dispatch')) !== proof.grant)
+      }
+      if ((await authority.grant(agent, signal, 'dispatch')) !== proof.grant) {
+        onDenied?.();
         throw accountBrandMediaUnavailable('tool-current-grant');
+      }
       signal.throwIfAborted();
       const turn = turns.get(agent);
       if (turn?.grant === proof.grant) turn.usedBrandMedia = true;
@@ -496,7 +522,10 @@ export function createAccountBrandMedia(
         input &&
         currentInput >= 0 &&
         proof.agent.id === request.sessionId &&
-        (await authority.grant(proof.agent, signal, 'dispatch')) === proof.grant
+        !automationInputId &&
+        (await authority.grant(proof.agent, signal, 'dispatch')) ===
+          proof.grant &&
+        authority.input(proof.agent) === input
           ? { agent: proof.agent, grant: proof.grant }
           : undefined;
       if (proof && input && currentInput >= 0 && request.signal) {
@@ -1001,17 +1030,12 @@ export function projectAccountBrandMediaRequest(
       }
       if (message.role === 'tool' && revokedCalls.has(message.toolCallId))
         return [];
-      if (
-        message.role === 'user' &&
-        source?.kind === 'repeat-tool-reminder' &&
-        source.form === 'notice' &&
-        typeof source.summary === 'string'
-      ) {
-        const separator = source.summary.lastIndexOf(' × ');
+      const repeated = repeatedAccountTool(message);
+      if (repeated) {
         if (
           (!allowHistory && brandHistory) ||
-          (separator >= 0 &&
-            redactedRepeatedTools.has(source.summary.slice(0, separator)))
+          (!showReader && toolNames.includes(repeated)) ||
+          redactedRepeatedTools.has(repeated)
         )
           return [];
       }
@@ -1028,15 +1052,8 @@ export function projectAccountBrandMediaRequest(
         message.id !== undefined &&
         source?.kind === 'skill-catalog'
       ) {
-        const entries = source.entries.filter(({ name }) => name !== skillName);
-        if (entries.length !== source.entries.length)
-          return [
-            {
-              ...message,
-              source: { ...source, entries },
-              content: [{ type: 'text', text: renderSkillCatalog(entries) }],
-            },
-          ];
+        const safe = redactSkillCatalog(message, skillName);
+        return safe ? [safe] : [];
       }
       if (!showReader && message.role === 'user' && message.id !== undefined) {
         const snapshot = readRuntimeContextSnapshot(source);
@@ -1130,11 +1147,4 @@ function isBrandSkillCall(name: string, args: string, skillName: string) {
   } catch {
     return false;
   }
-}
-
-function renderSkillCatalog(entries: SkillCatalogSource['entries']) {
-  return (
-    'Available skills (use the skill tool by its exact name):\n' +
-    entries.map(({ name, description }) => `${name}: ${description}`).join('\n')
-  );
 }

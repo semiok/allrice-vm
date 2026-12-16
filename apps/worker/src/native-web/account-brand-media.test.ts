@@ -1499,6 +1499,60 @@ it('keeps ordinary history and other skills while stripping native BrandMedia re
   expect(JSON.stringify(output)).toContain('brand-media: personal ZIP guide');
   expect(JSON.stringify(output)).not.toContain(skillName);
   expect(JSON.stringify(output)).not.toContain('BrandMedia');
+  const approvedRevision = 'sha256:' + 'a'.repeat(64);
+  const pinnedCatalog = createUserMessage({
+    content: [
+      {
+        type: 'text',
+        text: [
+          '<available_skills>',
+          '- `' + skillName + '`: private reader',
+          '- `approved`: current personal skill',
+          '</available_skills>',
+        ].join('\n'),
+      },
+    ],
+    source: {
+      kind: 'skill-catalog',
+      form: 'catalog',
+      entries: [
+        { name: skillName, description: 'private reader' },
+        { name: 'approved', description: 'current personal skill' },
+      ],
+    },
+  });
+  expect(
+    projectAccountBrandMediaRequest(
+      {
+        ...options,
+        messages: [
+          {
+            ...pinnedCatalog,
+            source: {
+              ...pinnedCatalog.source,
+              allriceCatalogRevisions: [null, approvedRevision],
+            },
+          } as UserMessage,
+        ],
+      },
+      false,
+      joinContextSections,
+      accountBrandMediaDescriptor,
+    ).messages,
+  ).toEqual([
+    expect.objectContaining({
+      source: expect.objectContaining({
+        entries: [{ name: 'approved', description: 'current personal skill' }],
+        allriceCatalogRevisions: [approvedRevision],
+      }),
+      content: [
+        {
+          type: 'text',
+          text: '<available_skills>\n- `approved`: current personal skill\n</available_skills>',
+        },
+      ],
+    }),
+  ]);
   const current = createUserMessage({
     content: [{ type: 'text', text: 'new ordinary request' }],
     source: { kind: 'user' },

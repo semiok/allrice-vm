@@ -6,6 +6,66 @@ import {
   nextTeamReturnRetry,
   promptAcceptanceRpcResult,
 } from './account-task-runtime.js';
+import { waitForAccountInboxReply } from './account-host/tasks.js';
+import { deferredPromptFact } from './prompt-observation.js';
+
+it('returns the exact durable receipt while the original inbox reply is parked', async () => {
+  vi.useFakeTimers();
+  const sent = deferredPromptFact<void>();
+  const reply = deferredPromptFact<void>();
+  const now = new AbortController();
+  const receipt = {
+    executionId: 'original',
+    receiptId: 'original-message',
+    cursor: 4,
+  };
+  const read = vi.fn(async () => receipt);
+  let inserted = false;
+  try {
+    const pending = waitForAccountInboxReply(
+      reply.promise,
+      sent.promise,
+      () => inserted,
+      read,
+      now.signal,
+    );
+    await vi.advanceTimersByTimeAsync(100);
+    expect(read).not.toHaveBeenCalled();
+    sent.resolve();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(read).not.toHaveBeenCalled();
+    inserted = true;
+    await vi.advanceTimersByTimeAsync(25);
+    await expect(pending).resolves.toBe(receipt);
+    expect(read).toHaveBeenCalledOnce();
+  } finally {
+    now.abort();
+    reply.resolve();
+    vi.useRealTimers();
+  }
+});
+
+it('requires durable proof or the original inbox reply after an insertion notification', async () => {
+  const reply = deferredPromptFact<void>();
+  const checked = deferredPromptFact<void>();
+  const failure = Error('original reply unavailable');
+  const pending = waitForAccountInboxReply(
+    reply.promise,
+    Promise.resolve(),
+    () => true,
+    async () => {
+      checked.resolve();
+      return null;
+    },
+    AbortSignal.timeout(1_000),
+  );
+  const settled = vi.fn();
+  void pending.then(settled, settled);
+  await checked.promise;
+  expect(settled).not.toHaveBeenCalled();
+  reply.reject(failure);
+  await expect(pending).rejects.toBe(failure);
+});
 
 it('returns a committed pending ticket in five seconds and polls it without another intake', async () => {
   vi.useFakeTimers();

@@ -45,6 +45,21 @@ export function requiresHumanAccountInput(name: string) {
     name.startsWith('mcp__allrice__vocational_')
   );
 }
+
+export function repeatedAccountTool(
+  message: GenerateOptions['messages'][number],
+) {
+  const source = message.role === 'user' && message.source;
+  if (
+    !source ||
+    source.kind !== 'repeat-tool-reminder' ||
+    source.form !== 'notice' ||
+    typeof source.summary !== 'string'
+  )
+    return undefined;
+  const separator = source.summary.lastIndexOf(' × ');
+  return separator > 0 ? source.summary.slice(0, separator) : undefined;
+}
 type BrandMediaHistoryIdentity = {
   sessionId: string;
   grant: string | null;
@@ -421,18 +436,13 @@ export function readAccountToolDisclosure(
             hide(id, event.seq);
         } else if (inputKind === 'tool-goal') {
           if (afterRestrictedCall || hidden.has(id)) hide(id, event.seq);
-        } else if (
-          source.kind === 'repeat-tool-reminder' &&
-          source.form === 'notice' &&
-          typeof source.summary === 'string'
-        ) {
-          const separator = source.summary.lastIndexOf(' × ');
-          if (afterMemoryFrame) memorySequences.add(event.seq);
-          if (
-            afterRestrictedCall ||
-            (separator >= 0 && repeated.get(source.summary.slice(0, separator)))
-          )
-            hide(id, event.seq);
+        } else {
+          const repeatedTool = repeatedAccountTool(event.data);
+          if (repeatedTool) {
+            if (afterMemoryFrame) memorySequences.add(event.seq);
+            if (afterRestrictedCall || repeated.get(repeatedTool))
+              hide(id, event.seq);
+          }
         }
         break;
       }

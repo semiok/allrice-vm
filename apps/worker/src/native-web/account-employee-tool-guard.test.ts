@@ -73,7 +73,10 @@ import {
   loadAccountEmployeeToolModules,
   type AccountToolTurn,
 } from './account-employee-tool-guard.js';
-import { installAccountUnknownToolOutcomeGuard } from './account-tool-failure-budget.js';
+import {
+  accountCapabilityCorrection,
+  installAccountToolFailureBudget,
+} from './account-tool-failure-budget.js';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import { accountGuestProviderProof } from './account-terminal-provider.js';
@@ -1516,7 +1519,7 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
     session.append('turn/start', { turn });
     const messages: GenerateOptions['messages'] = [];
     let step = 0;
-    const load = async (context = messages) => {
+    const load = async (context = messages, skillName = h.skill.name) => {
       const invocation = new AbortController().signal;
       const request: GenerateOptions = {
         provider: 'fixture',
@@ -1533,7 +1536,7 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
       h.installed.observeSkillLoadContext(outbound, invocation);
       const callId = ToolCallId(randomUUID());
       const name = 'skill';
-      const args = { name: h.skill.name };
+      const args = { name: skillName };
       const assistant = createAssistantMessage({
         source: { provider: 'fixture', model: 'fixture' },
         content: [
@@ -1577,6 +1580,12 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
       messages.push(assistant, message, ...(result.additionalContexts ?? []));
       return { result, outbound };
     };
+    for (let attempt = 1; attempt <= 4; attempt++)
+      expect(
+        (await load(messages, 'missing-skill-' + attempt)).result,
+      ).toMatchObject({
+        isError: true,
+      });
     const first = (await load()).result;
     expect(first, JSON.stringify(first)).toMatchObject({ isError: false });
     for (let count = 2; count <= 6; count++) {
@@ -5214,7 +5223,7 @@ it.each(['reported error', 'uncertain delegation'] as const)(
     const ctx = new Context();
     await ctx.plugin(SystemPrompt, {});
     await ctx.plugin(ToolRuntime, {});
-    installAccountUnknownToolOutcomeGuard(ctx);
+    installAccountToolFailureBudget(ctx);
     const agent = {
       id: SessionId('first'),
       session: {},
@@ -5328,12 +5337,15 @@ it.each(['reported error', 'uncertain delegation'] as const)(
   },
 );
 
-it('lets the native DSH loop correct four invalid tool calls and complete the turn', async () => {
+async function exerciseNativeToolSteps(scenario: 'corrected' | 'erased') {
   const ctx = new Context();
   const root = await mkdtemp(join(tmpdir(), 'allrice-tool-recovery-loop-'));
   let requests = 0;
   const name = 'mcp__fixture__lookup';
   const execute = vi.fn(async () => 'corrected lookup');
+  const erased = scenario === 'erased';
+  const invalidCalls = 14;
+  let failures = 0;
   try {
     await ctx.plugin(AgentRegistry);
     await ctx.plugin(jsonl, { root, compression: 'none' });
@@ -5343,7 +5355,29 @@ it('lets the native DSH loop correct four invalid tool calls and complete the tu
     await ctx.plugin(ToolRuntime, {});
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
-    installAccountUnknownToolOutcomeGuard(ctx);
+    await ctx.plugin(RepeatToolReminder, {});
+    const budget = installAccountToolFailureBudget(ctx);
+    if (erased)
+      ctx.on(
+        'agent/pre-step',
+        async ({ step }, next) => {
+          const decision = await next();
+          if (decision.kind !== 'enter') return decision;
+          return {
+            ...decision,
+            messages: [
+              ...decision.messages,
+              createUserMessage({
+                source: { kind: 'time-context' } as Parameters<
+                  typeof createUserMessage
+                >[0]['source'],
+                content: [{ type: 'text', text: 'clock update ' + step }],
+              }),
+            ],
+          };
+        },
+        { global: true },
+      );
     ctx.tools.register(
       defineTool({
         name,
@@ -5354,6 +5388,7 @@ it('lets the native DSH loop correct four invalid tool calls and complete the tu
           render: (_args, value) => [{ type: 'text', text: value }],
         },
         async execute({ query }) {
+          if (erased) throw Error('Transient detail ' + ++failures);
           if (query !== 'revised')
             throw new HarnessError(
               'Choose a supported lookup query.',
@@ -5369,10 +5404,14 @@ it('lets the native DSH loop correct four invalid tool calls and complete the tu
         const index = ++requests;
         const id = ToolCallId(randomUUID());
         const args = JSON.stringify({
-          query: index < 5 ? 'probe-' + index : 'revised',
+          query: erased
+            ? 'unchanged'
+            : index <= invalidCalls
+              ? 'probe-' + index
+              : 'revised',
         });
         const frames =
-          index > 5
+          index > invalidCalls + 1
             ? [
                 { type: 'block-start', index: 0, blockType: 'text' },
                 { type: 'text-delta', index: 0, text: 'recovered' },
@@ -5417,6 +5456,22 @@ it('lets the native DSH loop correct four invalid tool calls and complete the tu
           systemPromptUpdate: 'in-history',
         },
         resolveCallReference: async () => 'a'.repeat(43),
+        ...(erased && {
+          async prepareTeamModelRequest(request: GenerateOptions) {
+            return {
+              request: {
+                ...request,
+                messages: request.messages.filter(
+                  ({ role }) => role !== 'assistant' && role !== 'tool',
+                ),
+              },
+              completeRequest(outbound: GenerateOptions) {
+                const agent = ctx.agents.get(request.sessionId!);
+                return budget.projectRequest(agent!, outbound, []);
+              },
+            };
+          },
+        }),
       }),
     );
     const { agent } = await ctx.agents.create({
@@ -5433,6 +5488,21 @@ it('lets the native DSH loop correct four invalid tool calls and complete the tu
     );
     await agent.whenIdle();
     const events = agent.session.snapshotEvents();
+    if (erased) {
+      expect(requests).toBe(12);
+      expect(failures).toBe(12);
+      expect(execute).not.toHaveBeenCalled();
+      expect(events.at(-1)).toMatchObject({
+        type: 'turn/end',
+        data: {
+          reason: {
+            kind: 'aborted',
+            reason: { reason: 'ACCOUNT_STEP_NO_PROGRESS' },
+          },
+        },
+      });
+      return;
+    }
     expect(
       events
         .filter((event) => event.type === 'tool/result')
@@ -5441,7 +5511,7 @@ it('lets the native DSH loop correct four invalid tool calls and complete the tu
           code: data.error?.code,
         })),
     ).toEqual([
-      ...Array.from({ length: 4 }, () => ({
+      ...Array.from({ length: invalidCalls }, () => ({
         isError: true,
         code: 'TOOL_INPUT_INVALID',
       })),
@@ -5451,7 +5521,7 @@ it('lets the native DSH loop correct four invalid tool calls and complete the tu
       { data: { reason: { kind: 'completed' } } },
     ]);
     expect(execute).toHaveBeenCalledOnce();
-    expect(requests).toBe(6);
+    expect(requests).toBe(invalidCalls + 2);
     expect(JSON.stringify(agent.session.deriveMessages())).toContain(
       'recovered',
     );
@@ -5460,4 +5530,185 @@ it('lets the native DSH loop correct four invalid tool calls and complete the tu
     await ctx.fiber.dispose();
     await rm(root, { recursive: true, force: true });
   }
-});
+}
+
+it.for(['corrected', 'erased'] as const)(
+  'counts completed steps in the native DSH loop (%s)',
+  exerciseNativeToolSteps,
+);
+
+it.for(['human', 'recipient', 'brand-skill'] as const)(
+  'uses current native authority for the first schema and next model request (%s)',
+  async (inputKind) => {
+    const ctx = new Context();
+    const root = await mkdtemp(join(tmpdir(), 'allrice-account-disclosure-'));
+    const lifetime = new AbortController();
+    const requests: GenerateOptions[] = [];
+    const privateArgument = 'restricted-argument-sentinel';
+    const schemaName = 'mcp__allrice__memory_read';
+    const skillName = accountBrandMediaDescriptor.skillName;
+    const name = inputKind === 'brand-skill' ? 'skill' : schemaName;
+    const human = createUserMessage({
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: 'Finish this task.' }],
+    });
+    const execute = vi.fn(async () => 'Authorized result');
+    const brandGrant = vi.fn(async () => 'fixture-grant');
+    try {
+      await ctx.plugin(AgentRegistry);
+      await ctx.plugin(jsonl, { root, compression: 'none' });
+      await ctx.plugin(SessionStore);
+      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SystemPrompt, {});
+      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(SkillRegistry, {});
+      await ctx.plugin(LlmRuntime);
+      await ctx.plugin(AgentLoop, {});
+      await ctx.plugin(RepeatToolReminder, {});
+      const definition = defineTool({
+        name,
+        description: 'Fixture lookup',
+        parameters: { name: { type: 'string', required: true } },
+        output: {
+          schema: { type: 'string' },
+          render: (_args, value) => [{ type: 'text', text: value }],
+        },
+        execute,
+      });
+      ctx.tools.register(definition);
+      const brandMedia = createAccountBrandMedia(
+        ctx,
+        {
+          input: () => human.id,
+          grant: brandGrant,
+          read: async () => {
+            throw Error('Unexpected BrandMedia body');
+          },
+        },
+        lifetime.signal,
+        accountBrandMediaDescriptor,
+      );
+      const prepare = installAccountEmployeeToolGuard(ctx, {
+        admitted: () => new Map([[name, definition]]),
+        readToolTurn: () => (inputKind === 'human' ? 'human' : 'other'),
+        delegationDepthOf: () => 0,
+        brandMedia,
+        joinContextSections,
+        readCurrent: async () => ({
+          binding: {} as DEntryEmployeeSessionBinding,
+          revoked: lifetime.signal,
+        }),
+        current: new AsyncLocalStorage(),
+        lifetime: lifetime.signal,
+      });
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async (_url: string, init: RequestInit) => {
+          requests.push(JSON.parse(String(init.body)));
+          const call = {
+            type: 'tool-call',
+            id: randomUUID(),
+            name,
+            arguments: JSON.stringify({
+              name: inputKind === 'brand-skill' ? skillName : privateArgument,
+            }),
+          };
+          const frames =
+            requests.length === 1
+              ? [
+                  { type: 'block-start', index: 0, blockType: 'tool-call' },
+                  {
+                    type: 'tool-call-delta',
+                    index: 0,
+                    id: call.id,
+                    name,
+                    argumentsDelta: call.arguments,
+                  },
+                  { type: 'block-end', index: 0, block: call },
+                  { type: 'finish', reason: { kind: 'tool-calls' } },
+                ]
+              : [{ type: 'finish', reason: { kind: 'stop' } }];
+          return new Response(
+            frames.map((frame) => JSON.stringify(frame)).join('\n') + '\n',
+          );
+        }),
+      );
+      ctx.llm.registerAdapter(
+        ['fixture'],
+        new GatewayLlmAdapter('http://fixture.invalid/v1/stream', 'fixture', {
+          provider: 'fixture',
+          model: 'model',
+          modelInfo: {
+            provider: 'fixture',
+            id: 'model',
+            name: 'Fixture',
+            toolUpdate: 'in-history',
+          },
+          prepareTeamModelRequest: prepare,
+          prepareBrandMediaModelRequest: (request) =>
+            brandMedia.prepare(request, joinContextSections),
+          resolveCallReference: async () => 'a'.repeat(43),
+        }),
+      );
+      const { agent } = await ctx.agents.create({
+        sessionId: SessionId(randomUUID()),
+        agentOptions: { provider: 'fixture', model: 'model' },
+      });
+      // Install the reader in this same Session before the recipient turn.
+      if (inputKind !== 'human') {
+        await brandMedia.observe(agent, lifetime.signal);
+        brandGrant.mockClear();
+      }
+      agent.send(human, 'next-turn', true);
+      await agent.whenIdle();
+      expect(requests).toHaveLength(2);
+      expect(agent.session.snapshotEvents().at(-1)).toMatchObject({
+        type: 'turn/end',
+        data: { reason: { kind: 'completed' } },
+      });
+      if (inputKind === 'human') {
+        expect(requests[0]?.tools).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ name: schemaName }),
+          ]),
+        );
+        expect(execute).toHaveBeenCalledOnce();
+        expect(JSON.stringify(requests[1])).toContain('Authorized result');
+      } else {
+        expect(execute).not.toHaveBeenCalled();
+        expect(brandGrant).not.toHaveBeenCalled();
+        expect(JSON.stringify(requests)).not.toContain(schemaName);
+        expect(JSON.stringify(requests)).not.toContain(skillName);
+        expect(JSON.stringify(requests)).not.toContain(privateArgument);
+        expect(requests[1]?.messages.at(-1)).toEqual({
+          role: 'user',
+          content: [{ type: 'text', text: accountCapabilityCorrection }],
+        });
+        expect(JSON.stringify(requests[0])).not.toContain(
+          accountCapabilityCorrection,
+        );
+        expect(JSON.stringify(agent.session.deriveMessages())).not.toContain(
+          accountCapabilityCorrection,
+        );
+        agent.send(
+          createUserMessage({
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'Start a new turn.' }],
+          }),
+          'next-turn',
+          true,
+        );
+        await agent.whenIdle();
+        expect(requests).toHaveLength(3);
+        expect(JSON.stringify(requests[2])).not.toContain(
+          accountCapabilityCorrection,
+        );
+      }
+    } finally {
+      lifetime.abort();
+      vi.unstubAllGlobals();
+      await ctx.fiber.dispose();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+);

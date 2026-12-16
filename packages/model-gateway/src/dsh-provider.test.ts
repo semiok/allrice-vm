@@ -410,7 +410,7 @@ it('does not sign or send history when the scoped Skill catalog cannot be verifi
   expect(request).not.toHaveBeenCalled();
 });
 
-it('keeps the final BrandMedia projection when a Team finalizer returns only proof', async () => {
+it('sends request-only feedback after BrandMedia, Team and Skill projection', async () => {
   const transport = vi
     .fn<typeof fetch>()
     .mockResolvedValue(
@@ -421,6 +421,16 @@ it('keeps the final BrandMedia projection when a Team finalizer returns only pro
   vi.stubGlobal('fetch', transport);
   const resolveCallReference = vi.fn(async () => 'a'.repeat(43));
   const observeSkillLoadContext = vi.fn();
+  const correction = {
+    role: 'user',
+    content: [
+      { type: 'text', text: 'Use a capability available in this turn.' },
+    ],
+  } as const;
+  const completeRequest = vi.fn((request: GenerateOptions) => ({
+    ...request,
+    messages: [...request.messages, correction],
+  }));
   const options = {
     ...input(),
     sessionId: modelBinding().native.sessionId as GenerateOptions['sessionId'],
@@ -432,26 +442,40 @@ it('keeps the final BrandMedia projection when a Team finalizer returns only pro
       return {
         request,
         finalize: () => ({ grantEpoch: 'fixture-team-epoch' }),
+        completeRequest,
       };
     },
     async prepareBrandMediaModelRequest(request) {
       return { request: { ...request, system: 'Final BrandMedia prompt.' } };
+    },
+    async prepareSkillHistory(request) {
+      return { request: { ...request, messages: [] }, fence: 'fixture-fence' };
     },
     observeSkillLoadContext,
     resolveCallReference,
   });
   expect(await collect(adapter, options)).toEqual(chunks);
   expect(resolveCallReference).toHaveBeenCalledWith(
-    expect.objectContaining({ teamGrantEpoch: 'fixture-team-epoch' }),
+    expect.objectContaining({
+      teamGrantEpoch: 'fixture-team-epoch',
+      skillHistoryFence: 'fixture-fence',
+    }),
     expect.any(AbortSignal),
   );
-  expect(JSON.parse(transport.mock.calls[0]![1]!.body as string).system).toBe(
-    'Final BrandMedia prompt.',
+  expect(completeRequest).toHaveBeenCalledExactlyOnceWith(
+    expect.objectContaining({ messages: [] }),
+    ['fixture-team-epoch', undefined, undefined, 'fixture-fence'],
+  );
+  expect(JSON.parse(transport.mock.calls[0]![1]!.body as string)).toMatchObject(
+    {
+      system: 'Final BrandMedia prompt.',
+      messages: [correction],
+    },
   );
   expect(observeSkillLoadContext).toHaveBeenCalledExactlyOnceWith(
     expect.objectContaining({
       system: 'Final BrandMedia prompt.',
-      messages: options.messages,
+      messages: [],
     }),
     options.signal,
   );

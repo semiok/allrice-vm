@@ -1,5 +1,6 @@
 import type {} from '@allrice/d-entry-principal/host';
 import { accountGuestReadTransportFailed } from './guest-control.js';
+import { accountEmployeeToolUnavailable } from './native-proof.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ContentBlock, GenerateOptions } from '@deepseek-ai/dsh-llm';
@@ -37,6 +38,10 @@ type AgentLoads = {
   skills: Map<string, SkillLane>;
 };
 type TurnContext = { turn: number; agents: WeakMap<Agent, AgentLoads> };
+type SkillContext = {
+  visible: readonly SkillLoadProof[];
+  withheld: ReadonlySet<string>;
+};
 type SkillLookup = { cwd: string; signal: AbortSignal; scope: Agent };
 const repeatMessage =
   '该技能已在当前上下文中且版本未变，请直接推进任务，勿重复加载。';
@@ -73,13 +78,10 @@ export function installSkillLoadGuard(
   appendHistory?: AppendSkillHistory,
 ) {
   const turns = new WeakMap<Agent['session'], TurnContext>();
-  const projectedLoads = new WeakMap<
-    GenerateOptions,
-    ReadonlyMap<string, SkillLoadProof>
-  >();
+  const projectedLoads = new WeakMap<GenerateOptions, SkillContext>();
   const requests = new WeakMap<
     AbortSignal,
-    { sessionId: string; visible: readonly SkillLoadProof[] }
+    SkillContext & { agent: Agent; turn: TurnContext }
   >();
   const projectedCatalogs = new WeakMap<ToolExecution, boolean>();
   const pending = new WeakMap<
@@ -300,16 +302,24 @@ export function installSkillLoadGuard(
         ...(rejected && { rejected }),
       });
     },
-    observeContext(request: GenerateOptions, signal?: AbortSignal) {
+    observeContext(
+      request: GenerateOptions,
+      signal?: AbortSignal,
+      hideLoads = false,
+    ) {
       if (!signal) return;
       requests.delete(signal);
       if (!request.sessionId || request.purpose) return;
-      const loaded = projectedLoads.get(request);
-      if (!loaded?.size) return;
-      // The provider observes after all request projections. A replacement
-      // request has no receipt from prepareHistory.
-      const visible = [...loaded.values()];
-      requests.set(signal, { sessionId: request.sessionId, visible });
+      const projection = projectedLoads.get(request);
+      const agent = ctx.get('agents')?.get(request.sessionId);
+      const turn = agent && turns.get(agent.session);
+      if (!projection || !agent || !turn) return;
+      requests.set(signal, {
+        agent,
+        turn,
+        visible: hideLoads ? [] : projection.visible,
+        withheld: projection.withheld,
+      });
     },
     async prepareHistory(
       request: GenerateOptions,
@@ -379,8 +389,14 @@ export function installSkillLoadGuard(
       // provider write and protected response delivery.
       live?.changed.throwIfAborted();
       projectedLoads.delete(request);
-      if (!request.purpose && projection.skillLoads.size)
-        projectedLoads.set(projection.request, projection.skillLoads);
+      if (
+        !request.purpose &&
+        (projection.skillLoads.size || projection.withheldSkills.size)
+      )
+        projectedLoads.set(projection.request, {
+          visible: [...projection.skillLoads.values()],
+          withheld: projection.withheldSkills,
+        });
       return {
         request: projection.request,
         ...(projection.sources.size &&
@@ -396,6 +412,7 @@ export function installSkillLoadGuard(
       invocation: AbortSignal,
       assistantId: string | undefined,
       authorize: (load: ExecuteSkillLoad) => Promise<ToolExecutionResult>,
+      onDenied?: () => void,
     ): Promise<ToolExecutionResult> {
       const { agent: routed, arguments: args } = exec;
       const request = requests.get(invocation);
@@ -418,6 +435,10 @@ export function installSkillLoadGuard(
       const { name } = args;
       const current = turns.get(agent.session);
       if (!current) return invalid();
+      const offered =
+        request?.agent === agent && request.turn === current
+          ? request
+          : undefined;
       const sameContext = () => turns.get(agent.session) === current;
       const loads = current.agents.get(agent) ?? {
         calls: new Set<string | symbol>(),
@@ -446,6 +467,10 @@ export function installSkillLoadGuard(
         await previous;
         if (!sameContext()) return invalid();
         invocation.throwIfAborted();
+        if (offered?.withheld.has(name)) {
+          onDenied?.();
+          throw Error(accountEmployeeToolUnavailable);
+        }
         const result = await authorize((next) =>
           executeCurrent(agent, current, next),
         );
@@ -493,8 +518,8 @@ export function installSkillLoadGuard(
         const workingDirectory = ctx.get('workingDirectory');
         const principal = ctx.get('allricePrincipal')?.skills;
         const prior =
-          request?.sessionId === agent.id && !exec.parent
-            ? request.visible.filter((proof) => proof.name === name)
+          offered && !exec.parent
+            ? offered.visible.filter((proof) => proof.name === name)
             : [];
         if (
           !exec.parent &&
