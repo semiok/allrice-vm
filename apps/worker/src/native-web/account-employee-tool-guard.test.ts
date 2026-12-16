@@ -1637,6 +1637,77 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
   }
 });
 
+it.each(['authority', 'post-execute'])(
+  'loads the skill again after %s rejects its first result in the same assistant batch',
+  async (rejection) => {
+    const h = await managedFixture('read-only', undefined, undefined, true);
+    try {
+      const { session } = h.agent;
+      const calls = Array.from({ length: 3 }, () => ToolCallId(randomUUID()));
+      const args = { name: h.skill.name };
+      const failure = 'Skill result rejected before delivery.';
+      session.append('turn/start', { turn: 1 });
+      session.append(
+        'assistant/message',
+        {
+          message: createAssistantMessage({
+            source: { provider: 'fixture', model: 'fixture' },
+            content: calls.map((id) => ({
+              type: 'tool-call',
+              id,
+              name: 'skill',
+              arguments: JSON.stringify(args),
+            })),
+          }),
+          turn: 1,
+          step: 1,
+          stream: [],
+        },
+        { surfaceOp: 'append' },
+      );
+      if (rejection === 'authority') {
+        h.readCurrent
+          .mockImplementationOnce(h.readCurrent.getMockImplementation()!)
+          .mockRejectedValueOnce(Error(failure));
+      } else {
+        h.ctx.on('tools/post-execute', async (exec, result, next) => {
+          if (exec.callId !== calls[0]) return next();
+          expect(result).toMatchObject({ isError: false });
+          return {
+            kind: 'block',
+            feedback: [{ type: 'text', text: failure }],
+          };
+        });
+      }
+      const load = (callId: ToolCallId) =>
+        h.ctx.tools.execute({
+          agent: h.agent,
+          name: 'skill',
+          callId,
+          arguments: args,
+          signal: new AbortController().signal,
+        });
+      const rejected = await load(calls[0]!);
+      expect(rejected).toMatchObject({
+        isError: true,
+        error: { message: expect.stringContaining(failure) },
+      });
+      expect(JSON.stringify(rejected)).not.toContain(h.skill.content);
+      expect(await load(calls[1]!)).toMatchObject({
+        isError: false,
+        value: { name: h.skill.name, content: h.skill.content },
+      });
+      expect(await load(calls[2]!)).toMatchObject({
+        isError: true,
+        error: { info: { code: 'SKILL_ALREADY_LOADED' } },
+      });
+      expect(h.agent.cancel).not.toHaveBeenCalled();
+    } finally {
+      await h.close();
+    }
+  },
+);
+
 it('blocks the registered employee tools when a BrandMedia root owns the turn', async () => {
   const fixture = await managedFixture('read-only', undefined, true);
   try {

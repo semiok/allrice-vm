@@ -46,12 +46,17 @@ type AgentAttempts = {
   stopped?: string;
   skills: Map<string, SkillAttempts>;
 };
+type LoadProof = Omit<CommittedLoad, 'messageId'>;
+type PendingLoad = {
+  name: string;
+  execution: ToolExecution;
+  batch?: { assistantId: string; lane: SkillAttempts };
+  localProof?: LoadProof;
+  proof?: LoadProof;
+};
 type TurnContext = {
   turn: number;
-  pending: Map<
-    string,
-    { name: string; proof?: Omit<CommittedLoad, 'messageId'> }
-  >;
+  pending: Map<string, PendingLoad>;
   committed: Map<string, CommittedLoad>;
   attempts: WeakMap<Agent, AgentAttempts>;
 };
@@ -111,7 +116,15 @@ export function installSkillLoadGuard(
   ctx.on(
     'tools/result',
     (exec, result) => {
-      if (!exec.agent || result.isError) return;
+      if (!exec.agent) return;
+      const session = exec.agent.session;
+      const current = turns.get(session);
+      const candidate = current?.pending.get(exec.callId);
+      const pending = candidate?.execution === exec ? candidate : undefined;
+      if (result.isError) {
+        if (pending) current?.pending.delete(exec.callId);
+        return;
+      }
       const replaySafe = projectedCatalogs.get(exec);
       if (replaySafe !== undefined) {
         projectedCatalogs.delete(exec);
@@ -127,41 +140,47 @@ export function installSkillLoadGuard(
       if (exec.name !== 'skill') return;
       const loaded = ctx.get('allricePrincipal')?.skills.takeToolLoad(exec);
       const value = result.value;
-      if (
-        !loaded ||
-        !value ||
-        typeof value !== 'object' ||
-        Array.isArray(value) ||
-        !isPrincipalSkill(value)
-      )
-        return;
-      const expected = render({
-        name: loaded.name,
-        provider: value.provider,
-        resourceBase: value.resourceBase,
-        content: loaded.content,
-      });
-      if (
-        result.content.length !== 1 ||
-        result.content[0]?.type !== 'text' ||
-        result.content[0].text !== expected
-      )
-        return;
+      if (!value || typeof value !== 'object' || Array.isArray(value)) return;
       const content = digest(result.content);
-      const session = exec.agent.session;
       // rc.2 normalizes around-dispatch results through the native schema. Use
-      // its final-result event and pair the receipt with the committed body.
-      appendHistory?.(session, {
-        version: 1,
-        phase: 'load',
-        callId: exec.callId,
-        name: loaded.name,
-        revision: loaded.revision,
-        digest: content,
-      });
-      const pending = turns.get(session)?.pending.get(exec.callId);
-      if (pending?.name === loaded.name)
-        pending.proof = { revision: loaded.revision, managed: true, content };
+      // the final result after post-dispatch authorization and presentation.
+      let proof: LoadProof | undefined;
+      if (isPrincipalSkill(value)) {
+        if (!loaded) return;
+        const expected = render({
+          name: loaded.name,
+          provider: value.provider,
+          resourceBase: value.resourceBase,
+          content: loaded.content,
+        });
+        if (
+          result.content.length !== 1 ||
+          result.content[0]?.type !== 'text' ||
+          result.content[0].text !== expected
+        )
+          return;
+        appendHistory?.(session, {
+          version: 1,
+          phase: 'load',
+          callId: exec.callId,
+          name: loaded.name,
+          revision: loaded.revision,
+          digest: content,
+        });
+        if (pending?.name === loaded.name)
+          proof = { revision: loaded.revision, managed: true, content };
+      } else if (pending?.localProof?.content === content) {
+        proof = pending.localProof;
+      }
+      if (!pending || !proof) return;
+      pending.proof = proof;
+      const batch = pending.batch;
+      if (batch?.lane.revision === proof.revision)
+        batch.lane.loaded = {
+          assistantId: batch.assistantId,
+          managed: proof.managed,
+          revision: proof.revision,
+        };
     },
     { global: true },
   );
@@ -629,16 +648,17 @@ export function installSkillLoadGuard(
         const value = result.value;
         if (!value || typeof value !== 'object' || Array.isArray(value))
           return result;
+        const pending: PendingLoad = {
+          name,
+          execution: exec,
+          ...(assistantId && { batch: { assistantId, lane } }),
+        };
         if (isPrincipalSkill(value)) {
           // The final result listener pairs the principal provider's receipt
           // with this call. The guard needs no second body read.
-          current.pending.set(exec.callId, { name });
+          current.pending.set(exec.callId, pending);
           const revision = principal?.observedSkillRevision(name);
-          if (revision) {
-            confirmRevision(revision);
-            if (assistantId)
-              lane.loaded = { assistantId, managed: true, revision };
-          }
+          if (revision) confirmRevision(revision);
         } else if (skills && workingDirectory) {
           lookup ??= {
             cwd: await workingDirectory.ensure(agent, signal),
@@ -648,11 +668,9 @@ export function installSkillLoadGuard(
           const revision = await localRevision(name, lookup, result.content);
           if (revision && sameContext()) {
             confirmRevision(revision);
-            if (assistantId)
-              lane.loaded = { assistantId, managed: false, revision };
             current.pending.set(exec.callId, {
-              name,
-              proof: {
+              ...pending,
+              localProof: {
                 revision,
                 managed: false,
                 content: digest(result.content),
