@@ -11,7 +11,10 @@ import {
   observeNativePrompt,
   type NativePromptObservation,
 } from '../native-web/prompt-observation.js';
-import type { openNativeWebOwner } from '../native-web/owner.js';
+import {
+  withNativeModelWritePin,
+  type openNativeWebOwner,
+} from '../native-web/owner.js';
 import { installDEntryNativeOwnerPort } from '../d-entry/native-owner.js';
 import type { BusinessTransaction } from './production-dentry-business.js';
 import { createProductionPersonVmAuthority } from './production-authority.js';
@@ -105,6 +108,69 @@ beforeEach(() => {
       }),
     );
 });
+
+it.each(['begin', 'write', 'cancel', 'release'] as const)(
+  'reports the native pin phase and joins cleanup while preserving the original %s failure',
+  async (phase) => {
+    const first = new TypeError('private original failure', {
+      cause: Object.assign(Error('private upstream origin'), {
+        code: 'ECONNRESET',
+      }),
+    });
+    const cleanup = new DOMException('private cleanup detail', 'TimeoutError');
+    const stop = new AbortController();
+    const nativeAttemptId = 'session:1';
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const release = vi.fn(async () => {
+      throw cleanup;
+    });
+    const write = vi.fn(async () => {
+      if (phase === 'write') throw first;
+    });
+    try {
+      const operation = withNativeModelWritePin({
+        async begin() {
+          if (phase === 'begin') throw first;
+          if (phase === 'cancel') stop.abort(first);
+          return 'true';
+        },
+        write,
+        release,
+        signal: stop.signal,
+        purpose: 'assistant',
+        nativeAttemptId,
+      });
+      if (phase === 'release') await expect(operation).rejects.toBe(cleanup);
+      else
+        await expect(operation).rejects.toMatchObject({
+          code: 'CLEANUP_INCOMPLETE',
+          cause: { cause: first, errors: [first, cleanup] },
+        });
+      expect(release).toHaveBeenCalledOnce();
+      expect(write).toHaveBeenCalledTimes(
+        phase === 'write' || phase === 'release' ? 1 : 0,
+      );
+      const stages = warn.mock.calls.map(([, record]) => record);
+      expect(stages.at(-1)).toMatchObject({
+        firstWriteStage: 'pin-release',
+        purpose: 'assistant',
+        nativeAttemptId,
+        cleanup: { errorType: 'TimeoutError' },
+      });
+      if (phase !== 'release')
+        expect(stages[0]).toMatchObject({
+          firstWriteStage: phase === 'write' ? 'authority' : 'guest-pin',
+          failure: {
+            errorType: 'TypeError',
+            cause: { errorCode: 'ECONNRESET' },
+          },
+        });
+      expect(JSON.stringify(stages)).not.toContain('private');
+    } finally {
+      warn.mockRestore();
+    }
+  },
+);
 
 it('checks the exact adopted message occurrence for billing after the native turn has ended', async () => {
   const source = {

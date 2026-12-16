@@ -999,18 +999,29 @@ export async function apply(ctx: Context, config: Configuration) {
   ctx.on(
     'session/event',
     (session, event) => {
-      if (event.type !== 'turn/end' && event.type !== 'user/message') return;
+      if (
+        event.type !== 'turn/end' &&
+        event.type !== 'user/message' &&
+        event.type !== 'llm/retry' &&
+        event.type !== 'llm/retry-started'
+      )
+        return;
       const agent = ctx.agents.get(session.id);
       if (agent?.session !== session) return;
       if (event.type === 'turn/end') {
         delegationFence.finished(agent, event.data.turn);
         turnContext?.finishTurn(agent, event.data.turn);
-      } else {
+      } else if (event.type === 'user/message') {
         turnContext?.recordAdoption(agent, event.data, event.seq);
-      }
+      } else turnContext?.observeRetry(agent, event);
     },
     { global: true },
   );
+  if (turnContext)
+    ctx.on('agent/request-error', turnContext.withManagedRetry, {
+      global: true,
+      prepend: true,
+    });
   if (turnContext)
     ctx.on(
       'agent/pre-step',
@@ -2667,6 +2678,8 @@ export async function apply(ctx: Context, config: Configuration) {
       withTurnDispatch: turnContext.withDispatch,
       readTurnPreparationReceipt: turnContext.receipt,
       takeManagedTurnReceipt: turnContext.takeManagedReceipt,
+      assertManagedRetryRoute: turnContext.assertManagedRetryRoute,
+      recordManagedTurnFailure: turnContext.recordManagedFailure,
     }),
     ...(brandMedia && {
       prepareBrandMediaModelRequest: (

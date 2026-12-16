@@ -141,6 +141,71 @@ type EditorEvidence<T> = (
 export type NativeModelAttemptKind =
   'assistant' | 'compaction' | 'session-title';
 
+/** Join the exact Guest pin even when begin lost its reply. The caller still
+ * receives its original failure if both dispatch and the pin join fail. */
+export async function withNativeModelWritePin(input: {
+  begin(): Promise<string | null>;
+  write(): Promise<void>;
+  release(): Promise<void>;
+  signal: AbortSignal;
+  purpose: NativeModelAttemptKind;
+  nativeAttemptId: string;
+}) {
+  let needsRelease = true;
+  let failed: { error: unknown } | undefined;
+  let writeEntered = false;
+  const report = (
+    stage: 'guest-pin' | 'authority' | 'pin-release',
+    error: unknown,
+  ) => {
+    try {
+      console.warn('[native-model] first-write checkpoint failed', {
+        dispatchPhase: 'first-write',
+        firstWriteStage: stage,
+        purpose: input.purpose,
+        nativeAttemptId: input.nativeAttemptId,
+        writeEntered,
+        ...(stage === 'pin-release'
+          ? { cleanup: accountControlDiagnostic(error) }
+          : { failure: accountControlDiagnostic(error, input.signal) }),
+      });
+    } catch {
+      // Diagnostics must not replace the failure or prevent the join.
+    }
+  };
+  try {
+    const accepted = await input.begin();
+    if (accepted !== 'true') {
+      needsRelease = false;
+      if (accepted === '"busy"') throw new AccountAuthorityLeaseBusy();
+      throw new PersonVmError('AUTHORIZATION_DENIED');
+    }
+    input.signal.throwIfAborted();
+    writeEntered = true;
+    await input.write();
+  } catch (error) {
+    failed = { error };
+    report(writeEntered ? 'authority' : 'guest-pin', error);
+  }
+  if (needsRelease)
+    try {
+      await input.release();
+    } catch (error) {
+      report('pin-release', error);
+      if (!failed) throw error;
+      // Preserve both causes and the unresolved owner-join contract. A
+      // primary pre-write error alone does not authorize reuse of this pin.
+      throw new PersonVmError('CLEANUP_INCOMPLETE', {
+        cause: new AggregateError(
+          [failed.error, error],
+          'Native model dispatch and pin release failed',
+          { cause: failed.error },
+        ),
+      });
+    }
+  if (failed) throw failed.error;
+}
+
 export type NativeTeamWritePreference = Readonly<{
   rootSessionId: string;
   grantEpoch: string;
@@ -2862,26 +2927,19 @@ export async function openNativeWebOwner(input: {
           }
         };
         await own(
-          (async () => {
-            let needsRelease = true;
-            try {
-              const accepted = await withLinkedAbortSignal(
+          withNativeModelWritePin({
+            signal: active,
+            purpose: args.purpose,
+            nativeAttemptId: args.nativeAttemptId,
+            begin: () =>
+              withLinkedAbortSignal(
                 [active],
                 (current) => statement('begin-first-write', current),
                 { timeoutMs: 1_000 },
-              );
-              if (accepted !== 'true') {
-                needsRelease = false;
-                if (accepted === '"busy"')
-                  throw new AccountAuthorityLeaseBusy();
-                throw new PersonVmError('AUTHORIZATION_DENIED');
-              }
-              active.throwIfAborted();
-              await write(active);
-            } finally {
-              if (needsRelease) await release();
-            }
-          })(),
+              ),
+            write: () => write(active),
+            release,
+          }),
         );
       },
       waitNativeTurnEnd(

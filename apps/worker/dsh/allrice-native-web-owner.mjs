@@ -3445,6 +3445,24 @@ export function managedModelRequest(
   };
 }
 
+// The managed adapter relays the Host terminal. Strip its transport evidence
+// before DSH journals the failure, and accept it only after the stream joins.
+export function managedModelRetryEvidence(attest) {
+  return async function* (request, next) {
+    let settle;
+    for await (const frame of next()) {
+      settle = undefined;
+      if (frame.type === 'finish' && 'allriceNotDispatched' in frame) {
+        const { allriceNotDispatched, ...terminal } = frame;
+        if (allriceNotDispatched === true && terminal.reason.kind === 'error')
+          settle = attest(request, terminal.reason.failure);
+        yield terminal;
+      } else yield frame;
+    }
+    settle?.();
+  };
+}
+
 export function managedModelPrompt(
   select,
   rules,
@@ -3831,6 +3849,29 @@ export function applyNativeWebOwner(
             { global: true },
           );
           const account = ctx.get('allriceAccountGuestReady');
+          if (modelAdapter.managedStream && account?.recordManagedTurnFailure)
+            scope.on(
+              'llm/stream',
+              managedModelRetryEvidence((request, failure) => {
+                if (request.purpose || !request.sessionId || !request.signal)
+                  return;
+                const owned = modelCalls.get(
+                  JSON.stringify([request.sessionId, 'assistant']),
+                );
+                const managed = owned?.managed;
+                if (!managed || managed.invocation !== request.signal) return;
+                return () => {
+                  if (current() && !owned.signal.aborted)
+                    account.recordManagedTurnFailure(
+                      managed.agent,
+                      managed.invocation,
+                      managed.opening,
+                      failure,
+                    );
+                };
+              }),
+              { global: true, prepend: true },
+            );
           const delivery = observeNativeDeliveries(scope, {
             root: account?.deliveryRoot ?? workdir,
             lifetime: signal,
@@ -4526,6 +4567,9 @@ export function applyNativeWebOwner(
               active.throwIfAborted();
               const carrier = writeCarrier;
               const offer = streamOffer;
+              const agent = !purpose && scope.agents.get(selection.sessionId);
+              const opening =
+                agent && assistantOpenings.get(original(session))?.active;
               if (
                 modelAdapter.managedStream &&
                 !purpose &&
@@ -4535,10 +4579,6 @@ export function applyNativeWebOwner(
                 !selection.brandMediaGrant &&
                 !selection.brandMediaHistory
               ) {
-                const agent = scope.agents.get(selection.sessionId);
-                const opening = assistantOpenings.get(
-                  original(session),
-                )?.active;
                 // Every native opening consumes its own dispatch. The adopted
                 // human receipt stays fixed through later steps of that turn.
                 const managed =
@@ -4571,12 +4611,14 @@ export function applyNativeWebOwner(
                     throw Error(
                       'Native managed stream selection exceeds limit',
                     );
+                  owned.managed = { agent, invocation, opening };
                   return {
                     managedSelection: request.toString('base64url'),
                     release,
                   };
                 }
               }
+              if (agent) account?.assertManagedRetryRoute?.(agent);
               const endpoint = new URL(
                 purpose ? '/v1/reference/' + purpose : '/v1/reference',
                 origin,

@@ -1,4 +1,5 @@
 import { setTimeout as delay } from 'node:timers/promises';
+import { addAbortListener } from 'node:events';
 import type {
   DEntryAccountHostKey,
   DEntryEmployeeSessionBinding,
@@ -331,64 +332,190 @@ export async function authorizeAccountGuestGoalRound(
 
 /** The two read-only A2 session projections share the egress error contract.
  * A proxy status alone does not prove that the bound Guest was revoked. */
+async function fetchAccountGuestSessionProjection(
+  config: AccountGuestReverse,
+  command: 'read-session' | 'read-sessions',
+  args: object,
+  active: AbortSignal,
+  onProbe?: () => void,
+) {
+  let retried = false;
+  for (;;) {
+    try {
+      onProbe?.();
+      const response = await postAccountGuestControl(
+        config,
+        command,
+        args,
+        active,
+      );
+      active.throwIfAborted();
+      if (command === 'read-session' && isAccountGuestWriteFrozen(response)) {
+        await response.body?.cancel();
+        await waitForAccountGuestControlRetry(active);
+        continue;
+      }
+      if (response.status === 502 && !retried) {
+        await response.body?.cancel();
+        retried = true;
+        continue;
+      }
+      if (!response.ok) throw await accountGuestReadFailure(response);
+      const value: unknown = await response.json();
+      active.throwIfAborted();
+      return { value, headers: response.headers };
+    } catch (error) {
+      active.throwIfAborted();
+      if (error instanceof AccountGuestReadError) throw error;
+      const transportFailure = accountGuestReadTransportFailed(error);
+      if (!retried && transportFailure) {
+        retried = true;
+        continue;
+      }
+      throw new AccountGuestReadError(
+        transportFailure ? 'UNAVAILABLE' : 'INVALID_RESPONSE',
+        error,
+      );
+    }
+  }
+}
+
+type SessionProjection = Awaited<
+  ReturnType<typeof fetchAccountGuestSessionProjection>
+>;
+type SessionProjectionRead = (
+  caller: AbortSignal,
+) => Promise<SessionProjection>;
+const sessionProjectionReads = new WeakMap<
+  AccountGuestReverse,
+  WeakMap<AbortSignal, Map<string, SessionProjectionRead>>
+>();
+
+function startSessionProjectionRead(
+  config: AccountGuestReverse,
+  args: object,
+  revoked: AbortSignal,
+  forget: () => void,
+): SessionProjectionRead {
+  const controller = new AbortController();
+  type Waiter = {
+    resolve(result: SessionProjection): void;
+    reject(error: unknown): void;
+  };
+  const waiters = new Set<Waiter>();
+  let probe = new Set<Waiter>();
+  let reading = false;
+  const guest = addAbortListener(revoked, () => stop(revoked.reason));
+  const timer = setTimeout(
+    () => stop(new AccountGuestReadError('UNAVAILABLE')),
+    accountModelReadTimeoutMs,
+  ).unref();
+
+  function close() {
+    guest[Symbol.dispose]();
+    clearTimeout(timer);
+    forget();
+  }
+  function stop(reason: unknown) {
+    close();
+    controller.abort(reason);
+    for (const waiter of waiters) waiter.reject(reason);
+    waiters.clear();
+    probe.clear();
+  }
+  function settle(deliver: (waiter: Waiter) => void) {
+    for (const waiter of probe) if (waiters.delete(waiter)) deliver(waiter);
+    probe.clear();
+    if (!waiters.size) close();
+    else read();
+  }
+  function read() {
+    reading = true;
+    void fetchAccountGuestSessionProjection(
+      config,
+      'read-session',
+      args,
+      controller.signal,
+      () => {
+        // The next probe can include frozen waiters and late arrivals.
+        // A reply already in flight may have been authorized before they joined.
+        probe = new Set(waiters);
+      },
+    ).then(
+      (result) => settle((waiter) => waiter.resolve(result)),
+      (error: unknown) => settle((waiter) => waiter.reject(error)),
+    );
+  }
+  return async (caller) => {
+    let waiter!: Waiter;
+    const pending = new Promise<SessionProjection>((resolve, reject) => {
+      waiter = { resolve, reject };
+    });
+    waiters.add(waiter);
+    const canceled = addAbortListener(caller, () => {
+      if (!waiters.delete(waiter)) return;
+      waiter.reject(caller.reason);
+      probe.delete(waiter);
+      if (!waiters.size) stop(caller.reason);
+    });
+    try {
+      if (!reading) read();
+      const result = await pending;
+      caller.throwIfAborted();
+      return {
+        value: structuredClone(result.value),
+        headers: new Headers(result.headers),
+      };
+    } finally {
+      canceled[Symbol.dispose]();
+    }
+  };
+}
+
+function joinAccountGuestSessionProjection(
+  config: AccountGuestReverse,
+  args: object,
+  caller: AbortSignal,
+  revoked: AbortSignal,
+) {
+  caller.throwIfAborted();
+  revoked.throwIfAborted();
+  const byLifetime =
+    sessionProjectionReads.get(config) ??
+    new WeakMap<AbortSignal, Map<string, SessionProjectionRead>>();
+  sessionProjectionReads.set(config, byLifetime);
+  const pending =
+    byLifetime.get(revoked) ?? new Map<string, SessionProjectionRead>();
+  byLifetime.set(revoked, pending);
+  const key = JSON.stringify(args);
+  const existing = pending.get(key);
+  if (existing) return existing(caller);
+  const read = startSessionProjectionRead(config, args, revoked, () => {
+    if (pending.get(key) === read) pending.delete(key);
+  });
+  pending.set(key, read);
+  return read(caller);
+}
+
 export async function readAccountGuestSessionProjection<T>(
   config: AccountGuestReverse,
   command: 'read-session' | 'read-sessions',
   args: object,
-  signal: AbortSignal,
+  caller: AbortSignal,
   revoked: AbortSignal,
   parse: (value: unknown) => T,
 ): Promise<{ value: T; headers: Headers }> {
-  const active = new AbortController();
-  const onAbort = () => active.abort(signal.reason);
-  const onRevoked = () => active.abort(revoked.reason);
-  signal.addEventListener('abort', onAbort, { once: true });
-  revoked.addEventListener('abort', onRevoked, { once: true });
-  if (signal.aborted) onAbort();
-  if (revoked.aborted) onRevoked();
+  const active = AbortSignal.any([caller, revoked]);
+  const { value, headers } =
+    command === 'read-session'
+      ? await joinAccountGuestSessionProjection(config, args, caller, revoked)
+      : await fetchAccountGuestSessionProjection(config, command, args, active);
+  active.throwIfAborted();
   try {
-    let retried = false;
-    for (;;) {
-      try {
-        active.signal.throwIfAborted();
-        const response = await postAccountGuestControl(
-          config,
-          command,
-          args,
-          active.signal,
-        );
-        active.signal.throwIfAborted();
-        if (command === 'read-session' && isAccountGuestWriteFrozen(response)) {
-          await response.body?.cancel();
-          await waitForAccountGuestControlRetry(active.signal);
-          continue;
-        }
-        if (response.status === 502 && !retried) {
-          await response.body?.cancel();
-          retried = true;
-          continue;
-        }
-        if (!response.ok) throw await accountGuestReadFailure(response);
-        const value: unknown = await response.json();
-        active.signal.throwIfAborted();
-        return { value: parse(value), headers: response.headers };
-      } catch (error) {
-        if (active.signal.aborted) active.signal.throwIfAborted();
-        if (error instanceof AccountGuestReadError) throw error;
-        const transportFailure = accountGuestReadTransportFailed(error);
-        if (!retried && transportFailure) {
-          retried = true;
-          continue;
-        }
-        throw new AccountGuestReadError(
-          transportFailure ? 'UNAVAILABLE' : 'INVALID_RESPONSE',
-          error,
-        );
-      }
-    }
-  } finally {
-    signal.removeEventListener('abort', onAbort);
-    revoked.removeEventListener('abort', onRevoked);
+    return { value: parse(value), headers };
+  } catch (error) {
+    if (error instanceof AccountGuestReadError) throw error;
+    throw new AccountGuestReadError('INVALID_RESPONSE', error);
   }
 }
 
