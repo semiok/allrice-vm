@@ -487,6 +487,53 @@ it('allows a canceled gateway permit to stop waiting while the authority still j
   }
 });
 
+it('joins 13 waiters to one expired proof read and fences preparations across a settled change', async () => {
+  const f = fixture();
+  const watch = await f.open({ modelDelivery: true });
+  let finish!: () => void;
+  f.verify.mockImplementationOnce(
+    () => new Promise<void>((resolve) => (finish = resolve)),
+  );
+  try {
+    const prepared = watch.firstWriteProof();
+    await vi.advanceTimersByTimeAsync(949);
+    expect(prepared()).toMatchObject({
+      ageMs: 949,
+      remainingMs: 1,
+      pending: false,
+    });
+    await vi.advanceTimersByTimeAsync(1);
+    expect(prepared()).toEqual({
+      reason: 'proof_expired',
+      ageMs: 950,
+      remainingMs: 0,
+      pending: true,
+      changePending: false,
+    });
+    const waiting = Array.from({ length: 13 }, () => watch.pending());
+    expect(waiting.every(Boolean)).toBe(true);
+    finish();
+    await Promise.all(waiting);
+    expect(f.verify).toHaveBeenCalledTimes(2);
+    expect(prepared().reason).toBeUndefined();
+    f.invalidate();
+    expect(prepared()).toMatchObject({
+      reason: 'proof_changed',
+      changePending: true,
+    });
+    await watch.pending();
+    expect(prepared()).toMatchObject({
+      reason: 'proof_changed',
+      changePending: false,
+    });
+    expect(watch.firstWriteProof()().reason).toBeUndefined();
+    expect(f.verify).toHaveBeenCalledTimes(3);
+  } finally {
+    finish?.();
+    await watch.close();
+  }
+});
+
 it.each([{ modelDelivery: true }, { workbenchDelivery: true }] as const)(
   'rejects an aged proof and fences a new scope change (%j)',
   async (options) => {

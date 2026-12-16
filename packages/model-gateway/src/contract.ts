@@ -34,6 +34,33 @@ export interface ModelDispatchRetryBudget {
   assertCurrent(): void;
 }
 
+export type ModelFirstWriteProofReason =
+  'proof_pending' | 'proof_expired' | 'proof_changed';
+
+export type ModelFirstWriteReason =
+  | ModelFirstWriteProofReason
+  | 'authority_lease_busy'
+  | 'pool_wait'
+  | 'lock_timeout'
+  | 'statement_timeout'
+  | 'authorization_denied'
+  | 'cancelled';
+
+/** Synchronous projection of the attempt's observed authorization. */
+export type ModelFirstWriteProof = () => {
+  reason?: ModelFirstWriteProofReason;
+  ageMs?: number;
+  remainingMs?: number;
+  pending: boolean;
+  changePending: boolean;
+  poolWaitMs?: number;
+};
+
+type ModelFirstWritePreparation = {
+  assertProofCurrent?(): void;
+  recordPinMs(durationMs: number): void;
+};
+
 /** HOST ONLY. Shapes do not authenticate. The authority must resolve every
  * field from its managed connection/current identity/native descriptor owner. */
 export type ModelCallBinding = ModelRouteKey &
@@ -97,6 +124,7 @@ export interface ModelGatewayAuthority {
     binding: ModelCallBinding,
     signal: AbortSignal,
     send: () => Promise<void>,
+    checkpoint?: ModelFirstWritePreparation,
   ): Promise<void>;
   /** Holds scheduled authority only until the verified first upstream write. */
   withScheduledDispatch?(
@@ -150,6 +178,8 @@ export interface ModelGatewayAuthority {
         readonly coalescePayload?: true;
         /** False holds the first wire body until a fresh delivery proof. */
         canDispatch?(): boolean;
+        /** Join the existing observation outside preparation and SQL locks. */
+        firstWriteProof?(signal: AbortSignal): Promise<ModelFirstWriteProof>;
         /** A budget bounds the retry wait before the first body write. */
         retryBeforeDispatch?(
           error: unknown,

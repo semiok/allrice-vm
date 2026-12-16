@@ -73,6 +73,34 @@ export async function openFollowAuthority(
     );
   }
 
+  // A periodic proof for the same grant can replace our proof during
+  // preparation. A change hint or a replaced listener requires re-preparing
+  // even if its read has already settled by the time the writer checks it.
+  function firstWriteProof() {
+    const observedChange = changeRevision;
+    return () => {
+      signal.throwIfAborted();
+      const remainingMs = validUntil - performance.now();
+      return {
+        reason:
+          changePending || observedChange !== changeRevision
+            ? ('proof_changed' as const)
+            : remainingMs <= 0
+              ? ('proof_expired' as const)
+              : pending || !Number.isFinite(remainingMs)
+                ? ('proof_pending' as const)
+                : undefined,
+        ...(lease &&
+          Number.isFinite(remainingMs) && {
+            ageMs: lease.expiresMs - remainingMs,
+            remainingMs: Math.max(0, remainingMs),
+          }),
+        pending: pending !== undefined,
+        changePending,
+      };
+    };
+  }
+
   function scheduleCheck() {
     if (signal.aborted) return;
     revision++;
@@ -229,6 +257,7 @@ export async function openFollowAuthority(
       signal,
       assertCurrent,
       canDispatch,
+      firstWriteProof,
       deliver,
       /** Synchronous steady state. Join a check only when observation is dirty. */
       pending: (caller?: AbortSignal) =>

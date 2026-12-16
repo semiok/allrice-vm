@@ -41,6 +41,7 @@ import {
   readDEntryNativeExecution,
   readDEntryLoginDispatchDeadline,
   requireCurrentWorkspaceWriteAuthority,
+  readAdmittedSteers,
   withDatabaseShortRead,
 } from '@allrice/database';
 import { EgressError, type ManagedHostService } from '@allrice/egress-gateway';
@@ -94,6 +95,7 @@ import {
   recoverNativeMemoryRun,
 } from '../production-native-execution-evidence.js';
 import { createTurnDelivery } from './delivery.js';
+import { nativeModelPinTiming } from '../../native-web/startup-diagnostic.js';
 import {
   assertAccountExecutionInTransaction,
   assertAccountExecutionProjection,
@@ -183,6 +185,73 @@ const rejectScheduleEgress = (error: unknown): never => {
   throw error;
 };
 
+/** Share the contributing login rows through the socket write. Anchor
+ * deadlines before the SQL round trip, as for the primary login. */
+export async function lockSteerDispatchLogins(
+  tx: BusinessTransaction,
+  personId: string,
+  ids: string[],
+) {
+  const before = performance.now();
+  const rows = await tx<{ remaining_ms: number }[]>`
+    select floor(extract(epoch from (expires_at-clock_timestamp())) * 1000)::float8 as remaining_ms
+    from allrice_sessions
+    where id=any(${ids}::uuid[]) and user_id=${personId} and revoked_at is null
+    order by id for share nowait`;
+  if (rows.length !== ids.length) return reject();
+  const deadline =
+    before + Math.min(...rows.map(({ remaining_ms }) => remaining_ms));
+  const assertCurrent = () => {
+    if (!Number.isFinite(deadline) || performance.now() >= deadline)
+      return reject();
+  };
+  assertCurrent();
+  return assertCurrent;
+}
+
+async function withSteerLoginGuard(
+  entry: NativeTurnCall,
+  tx: BusinessTransaction,
+  active: AbortSignal,
+  assertPrimary: void | (() => void),
+) {
+  const extra = entry.prompts.slice(1);
+  if (!extra.length) return assertPrimary;
+  const source = entry.account?.vocationalSource;
+  const { identity } = entry.scope;
+  if (!source || entry.call.context.sessionId !== source.loginSessionId)
+    return reject();
+  // This is the same exact A4 claim verified by account admission. Take no
+  // wait on an already-held writer transaction, including legacy carriers.
+  const [task] = await tx<{ input: Record<string, unknown> }[]>`
+    select input from allrice_d_entry_task_queue
+    where id=${source.taskId} and claim_id=${source.taskClaimId}
+      and claim_generation=${source.generation} and state='running' and source='prompt'
+      and person_id=${identity.personId} and organization_id=${identity.organizationId}
+      and workspace_id=${identity.workspaceId} and native_session_id=${entry.call.native.rootSessionId}
+      and login_session_id=${source.loginSessionId}
+    for share nowait`;
+  if (!task) return reject();
+  const admitted = readAdmittedSteers(task.input);
+  const ids = new Set([source.loginSessionId]);
+  for (const { requestId, scopeId } of extra) {
+    const match = admitted.find(
+      (row) => row.requestId === requestId && row.scopeId === scopeId,
+    );
+    if (!match) return reject();
+    ids.add(match.loginSessionId);
+  }
+  active.throwIfAborted();
+  if (ids.size === 1) return assertPrimary;
+  const assertSteers = await lockSteerDispatchLogins(tx, identity.personId, [
+    ...ids,
+  ]);
+  return () => {
+    assertPrimary?.();
+    assertSteers();
+  };
+}
+
 export function createProductionNativeModelExecution(
   deliveryStorage?: StoragePort,
   account?: NativeModelAccountAttribution,
@@ -237,9 +306,14 @@ export function createProductionNativeModelExecution(
         if (!installed) return reject();
         await installed.assertCall(call, signal);
       },
-      async withFirstWritePreparation(call, signal, send) {
+      async withFirstWritePreparation(call, signal, send, checkpoint) {
         if (!installed) return reject();
-        return installed.withFirstWritePreparation(call, signal, send);
+        return installed.withFirstWritePreparation(
+          call,
+          signal,
+          send,
+          checkpoint,
+        );
       },
       async withScheduledDispatch(call, signal, dispatch, transaction) {
         if (!installed) return reject();
@@ -1570,6 +1644,7 @@ export function createProductionNativeModelExecution(
         signal: AbortSignal,
         checkpoint?: 'before-wire',
         transaction?: BusinessTransaction,
+        recordPoolWait?: (durationMs: number) => void,
       ) {
         return run(signal, async (active) => {
           const owned = calls.get(call.native.callId);
@@ -1738,22 +1813,43 @@ export function createProductionNativeModelExecution(
                 tx,
               );
             if (transaction) await readLogin(transaction);
-            else await withDatabaseShortRead(active, readLogin, getDatabase());
+            else {
+              const requested = performance.now();
+              await withDatabaseShortRead(
+                active,
+                (tx) => {
+                  recordPoolWait?.(performance.now() - requested);
+                  return readLogin(tx);
+                },
+                getDatabase(),
+              );
+            }
           }
           route.throwIfAborted();
           active.throwIfAborted();
           return { owner: profile.owner, attempt, profile, owned, route };
         });
       }
-      async function assertCall(call: ModelCallBinding, signal: AbortSignal) {
-        const read = () => readAuthorizedCall(call, signal);
+      async function assertCall(
+        call: ModelCallBinding,
+        signal: AbortSignal,
+        recordPoolWait?: (durationMs: number) => void,
+      ) {
+        const read = () =>
+          readAuthorizedCall(
+            call,
+            signal,
+            undefined,
+            undefined,
+            recordPoolWait,
+          );
         if (calls.get(call.native.callId)?.account)
           await awaitAccountAuthorityRead(signal, read);
         else await read();
       }
 
       const withFirstWritePreparation: Installed['withFirstWritePreparation'] =
-        (call, signal, send) =>
+        (call, signal, send, checkpoint) =>
           run(signal, async (active) => {
             const owned = calls.get(call.native.callId);
             const account = owned?.account;
@@ -1864,13 +1960,26 @@ export function createProductionNativeModelExecution(
                 : []),
             ]);
             const current = currentLink.signal;
-            await account.assertAdmission(current);
+            current.throwIfAborted();
+            // The ordinary projection is verified with the exact task and
+            // Host under the observation's admission locks. Reuse that read;
+            // the dispatch transaction still locks its own current grants.
+            if (
+              !checkpoint?.assertProofCurrent ||
+              !account.ordinaryAttemptEvidence ||
+              !owned.executionProjection
+            )
+              await account.assertAdmission(current);
+            checkpoint?.assertProofCurrent?.();
             const write = () => {
               current.throwIfAborted();
               if (calls.get(call.native.callId) !== owned) return reject();
-              return (
-                account.withTeamFirstWrite?.(current, dispatch) ?? dispatch()
-              );
+              checkpoint?.assertProofCurrent?.();
+              const prepare = () =>
+                account.withTeamFirstWrite?.(current, dispatch) ?? dispatch();
+              return checkpoint
+                ? nativeModelPinTiming.run(checkpoint.recordPinMs, prepare)
+                : prepare();
             };
             if (owned.scheduled) {
               if (!account.withPreparedScheduleWrite) return reject();
@@ -3153,8 +3262,9 @@ export function createProductionNativeModelExecution(
         },
         teamModelDispatchGuard(call, signal) {
           const entry = calls.get(call.native.callId);
-          const lock = entry?.account?.lockPluginModelDispatch;
-          if (!lock) return;
+          if (!entry?.account) return;
+          const lock = entry.account.lockPluginModelDispatch;
+          if (!lock && entry.prompts.length < 2) return;
           return async (tx, writer, readLockedPrincipal) => {
             if (
               calls.get(call.native.callId) !== entry ||
@@ -3165,8 +3275,15 @@ export function createProductionNativeModelExecution(
               return reject();
             return withLinkedAbortSignal(
               [signal, writer ?? signal, entry.delivery],
-              (active) =>
-                lock(active, tx as BusinessTransaction, readLockedPrincipal),
+              async (active) => {
+                const transaction = tx as BusinessTransaction;
+                const guard = await lock?.(
+                  active,
+                  transaction,
+                  readLockedPrincipal,
+                );
+                return withSteerLoginGuard(entry, transaction, active, guard);
+              },
             );
           };
         },
@@ -3186,11 +3303,13 @@ export function createProductionNativeModelExecution(
             return reject();
           using currentLink = createLinkedAbortSignal([signal, entry.delivery]);
           const current = currentLink.signal;
-          return await entry.account.lockAdmission(
+          const tx = transaction as BusinessTransaction;
+          const guard = await entry.account.lockAdmission(
             current,
-            transaction as BusinessTransaction,
+            tx,
             readLockedPrincipal,
           );
+          return withSteerLoginGuard(entry, tx, current, guard);
         },
         hasAccountAttribution(call) {
           const entry = calls.get(call.native.callId);

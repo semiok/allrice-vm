@@ -21,6 +21,7 @@ import {
   modelBinding,
 } from './gateway.fixture.ts';
 import { createOwnedModelTransport } from './owned-transport.ts';
+import { ModelGatewayError } from './contract.ts';
 import { observeNativeClose } from './native-close.ts';
 import {
   createMeteredTransport,
@@ -425,12 +426,14 @@ function meteredPost(
       | 'withContextCurrent'
       | 'canDispatchModel'
       | 'observeModelDelivery'
+      | 'firstWriteProof'
       | 'reuseModelDeliveryObservation'
       | 'waitForModelDelivery'
       | 'withFirstWritePreparation'
       | 'requireCompleteBody'
       | 'signal'
       | 'onFirstWriteFailure'
+      | 'onFirstWriteRecovery'
     > &
       Pick<
         Parameters<typeof createMeteredTransport>[0]['provider'],
@@ -755,6 +758,229 @@ it.each([
     }
   },
 );
+
+it.each([
+  'expired before preparation',
+  'changed during preparation',
+  'changed with the grant held',
+  'revoked at the socket',
+] as const)('fences the first write for a proof %s', async (interleave) => {
+  const posts: string[] = [];
+  let bytes = 0;
+  let connections = 0;
+  fixture.onConnect = () => connections++;
+  const server = createServer(async (request, response) => {
+    const chunks = [];
+    for await (const chunk of request) chunks.push(chunk);
+    posts.push(Buffer.concat(chunks).toString());
+    response.end('ok');
+  });
+  server.on('connection', (socket) => {
+    socket.on('data', (value) => (bytes += value.byteLength));
+  });
+  const endpoint = await listen(server);
+  const owner = createOwnedModelTransport('first-write-proof', 1);
+  const release = installScopedFetch();
+  const denied = new ModelGatewayError('AUTHORIZATION_DENIED');
+  const failed = vi.fn();
+  const recovered = vi.fn();
+  let locked = false;
+  let preparing = false;
+  let revision = 0;
+  let preparations = 0;
+  let grants = 0;
+  let loginChecks = 0;
+  const firstWriteProof = vi.fn(async (active: AbortSignal) => {
+    expect(locked).toBe(false);
+    expect(preparing).toBe(false);
+    const observed = revision;
+    const expired =
+      interleave === 'expired before preparation' &&
+      firstWriteProof.mock.calls.length === 1;
+    return () => {
+      active.throwIfAborted();
+      return {
+        reason: expired
+          ? ('proof_expired' as const)
+          : observed !== revision
+            ? ('proof_changed' as const)
+            : undefined,
+        ageMs: expired ? 950 : 20,
+        remainingMs: expired ? 0 : 930,
+        pending: false,
+        changePending: false,
+        poolWaitMs: 5,
+      };
+    };
+  });
+  const call = meteredPost(owner, endpoint, {
+    reuseModelDeliveryObservation: true,
+    waitForModelDelivery: true,
+    firstWriteProof,
+    onFirstWriteFailure: failed,
+    onFirstWriteRecovery: recovered,
+    async withFirstWritePreparation(_active, write, checkpoint) {
+      preparing = true;
+      try {
+        if (++preparations === 1 && interleave === 'changed during preparation')
+          revision++;
+        checkpoint.assertProofCurrent?.();
+        checkpoint.recordPinMs(7);
+        await write();
+      } finally {
+        preparing = false;
+      }
+    },
+    async withContextCurrent(_active, _authority, write) {
+      locked = true;
+      try {
+        if (++grants === 1 && interleave === 'changed with the grant held')
+          revision++;
+        await write(undefined, () => {
+          if (++loginChecks === 2 && interleave === 'revoked at the socket')
+            throw denied;
+        });
+      } finally {
+        locked = false;
+      }
+    },
+  });
+  try {
+    const revoked = interleave === 'revoked at the socket';
+    if (revoked) {
+      await expect(call.post()).rejects.toBe(denied);
+      expect(failed).toHaveBeenCalledExactlyOnceWith(
+        denied,
+        expect.objectContaining({
+          enqueued: true,
+          wroteBody: false,
+          mayHaveDispatched: false,
+        }),
+      );
+      expect(recovered).not.toHaveBeenCalled();
+      expect(bytes).toBe(0);
+      expect(posts).toEqual([]);
+    } else {
+      await expect((await call.post()).text()).resolves.toBe('ok');
+      expect(recovered).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({
+          enqueued: true,
+          wroteBody: true,
+          retry: expect.objectContaining({
+            count: 1,
+            error: expect.objectContaining({
+              code:
+                interleave === 'expired before preparation'
+                  ? 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED'
+                  : 'D_ENTRY_FOLLOW_AUTHORITY_CHANGED',
+            }),
+          }),
+          timing: expect.objectContaining({
+            poolWaitMs: 5,
+            pinMs: interleave === 'changed with the grant held' ? 14 : 7,
+            preparationMs: expect.any(Number),
+            dispatchLockMs: expect.any(Number),
+            enqueueMs: expect.any(Number),
+            wroteBodyMs: expect.any(Number),
+          }),
+        }),
+      );
+      expect(failed).not.toHaveBeenCalled();
+      expect(posts).toEqual(['{}']);
+    }
+    expect(firstWriteProof).toHaveBeenCalledTimes(revoked ? 1 : 2);
+    expect(preparations).toBe(
+      interleave === 'changed during preparation' ||
+        interleave === 'changed with the grant held'
+        ? 2
+        : 1,
+    );
+    expect(grants).toBe(interleave === 'changed with the grant held' ? 2 : 1);
+    expect(connections).toBe(1);
+    expect([...call.store.rows.values()]).toMatchObject([
+      { dispatchObserved: !revoked, outcome: revoked ? 'failed' : 'closed' },
+    ]);
+  } finally {
+    try {
+      await owner.close();
+      await call.drain();
+    } finally {
+      fixture.onConnect = undefined;
+      release();
+      await closeServer(server);
+    }
+  }
+});
+
+it('ends same-attempt recovery when 600 ms proofs and 500 ms preparation repeatedly miss the lease', async () => {
+  const received = vi.fn();
+  const server = createServer((_request, response) => {
+    received();
+    response.end('unexpected');
+  });
+  const endpoint = await listen(server);
+  const owner = createOwnedModelTransport('first-write-stalled-proof', 1);
+  const uninstall = installScopedFetch();
+  let preparations = 0;
+  let bytes = 0;
+  server.on('connection', (socket) => {
+    socket.on('data', (chunk) => (bytes += chunk.byteLength));
+  });
+  const dispatch = vi.fn(
+    async (_active, _authority, write: () => Promise<void>) => write(),
+  );
+  const failed = vi.fn();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const call = meteredPost(owner, endpoint, {
+    reuseModelDeliveryObservation: true,
+    waitForModelDelivery: true,
+    async firstWriteProof(signal) {
+      const start = performance.now();
+      await vi.advanceTimersByTimeAsync(600);
+      signal.throwIfAborted();
+      return () => {
+        const ageMs = performance.now() - start;
+        return {
+          reason: ageMs >= 950 ? ('proof_expired' as const) : undefined,
+          ageMs,
+          remainingMs: Math.max(0, 950 - ageMs),
+          pending: false,
+          changePending: false,
+        };
+      };
+    },
+    async withFirstWritePreparation(_signal, write) {
+      preparations++;
+      await vi.advanceTimersByTimeAsync(500);
+      await write();
+    },
+    withContextCurrent: dispatch,
+    onFirstWriteFailure: failed,
+  });
+  try {
+    await expect(call.post()).rejects.toMatchObject({
+      code: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED',
+    });
+    expect(preparations).toBe(5);
+    expect(performance.now()).toBe(6_100);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(bytes).toBe(0);
+    expect(received).not.toHaveBeenCalled();
+    expect(failed).toHaveBeenCalledOnce();
+    expect([...call.store.rows.values()]).toMatchObject([
+      { dispatchObserved: false, outcome: 'failed' },
+    ]);
+  } finally {
+    vi.useRealTimers();
+    try {
+      await owner.close();
+      await call.drain();
+    } finally {
+      uninstall();
+      await closeServer(server);
+    }
+  }
+});
 
 it('does not retry a partial guarded upload after a successful proof renewal', async () => {
   const received: Buffer[] = [];

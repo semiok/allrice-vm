@@ -27,7 +27,11 @@ export function createTurnDelivery(dependencies: {
   calls: ReadonlyMap<string, NativeTurnCall>;
   host: Pick<TurnHost, 'startup'>;
   run: RunInTurn;
-  assertCall: ModelGatewayAuthority['assertCall'];
+  assertCall(
+    call: NativeTurnCall['call'],
+    signal: AbortSignal,
+    recordPoolWait?: (durationMs: number) => void,
+  ): Promise<void>;
 }): TurnDelivery {
   const { calls, host, run, assertCall } = dependencies;
 
@@ -56,12 +60,18 @@ export function createTurnDelivery(dependencies: {
         observationStop.signal,
       ]);
       entry.deliveryAuthority = run(lifetime.signal, async (active) => {
+        let poolWaitMs: number | undefined;
         const authority = await openAccountStreamAuthority(
           entry.scope.identity,
           account.loginSessionId,
           lifetime.signal,
           // The persisted business check revalidates the exact task, Host and login.
-          (current) => assertCall(call, current),
+          (current) => {
+            poolWaitMs = undefined;
+            return assertCall(call, current, (duration) => {
+              poolWaitMs = (poolWaitMs ?? 0) + duration;
+            });
+          },
           (reason) => deliveryStop.abort(reason),
           { modelDelivery: true },
         );
@@ -72,6 +82,10 @@ export function createTurnDelivery(dependencies: {
         entry.canDispatchDelivery = authority.canDispatch;
         return {
           ...authority,
+          firstWriteProof() {
+            const proof = authority.firstWriteProof();
+            return () => ({ ...proof(), poolWaitMs });
+          },
           async close() {
             try {
               await authority.close();
@@ -87,6 +101,20 @@ export function createTurnDelivery(dependencies: {
       });
     }
     return waitForPromptFact(entry.deliveryAuthority, signal);
+  }
+
+  async function joinAccountObservation(
+    call: NativeTurnCall['call'],
+    entry: NativeTurnCall,
+    signal: AbortSignal,
+  ) {
+    const authority = await readAccountObservation(call, entry, signal);
+    let pending;
+    while ((pending = authority.pending(signal))) await pending;
+    signal.throwIfAborted();
+    entry.delivery?.throwIfAborted();
+    if (calls.get(call.native.callId) !== entry) return reject();
+    return authority;
   }
 
   return {
@@ -148,6 +176,14 @@ export function createTurnDelivery(dependencies: {
         canDispatch() {
           if (calls.get(call.native.callId) !== entry) return reject();
           return entry.canDispatchDelivery?.() ?? false;
+        },
+        async firstWriteProof(active) {
+          const authority = await joinAccountObservation(call, entry, active);
+          const proof = authority.firstWriteProof();
+          return () => {
+            if (calls.get(call.native.callId) !== entry) return reject();
+            return proof();
+          };
         },
         retryBeforeDispatch(error) {
           return error instanceof AccountAuthorityLeaseBusy && error.retryBudget
@@ -211,12 +247,7 @@ export function createTurnDelivery(dependencies: {
       if (entry.account) {
         signal.throwIfAborted();
         if (entry.canDispatchDelivery?.() === true) return;
-        const authority = await readAccountObservation(call, entry, signal);
-        let pending;
-        while ((pending = authority.pending(signal))) await pending;
-        signal.throwIfAborted();
-        entry.delivery.throwIfAborted();
-        if (calls.get(call.native.callId) !== entry) return reject();
+        const authority = await joinAccountObservation(call, entry, signal);
         authority.assertCurrent();
         return;
       }
