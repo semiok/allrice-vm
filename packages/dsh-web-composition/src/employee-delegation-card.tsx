@@ -146,7 +146,13 @@ export function bindEmployeeDelegationCard(
   },
 ) {
   function Receipt({ id, disclosure }: { id: string; disclosure: Disclosure }) {
-    useSyncExternalStore(directory.subscribe, directory.getSnapshot);
+    const snapshot = useSyncExternalStore(
+      directory.subscribe,
+      directory.getSnapshot,
+    );
+    // Older readers publish directory changes as their only read wake-up.
+    // Keep their existing receipt visible while the fresh read is pending.
+    const readerDirectory = read.getSnapshot ? undefined : snapshot;
     const observation = useSyncExternalStore(
       read.subscribe ?? subscribeNothing,
       () => read.getSnapshot?.(id),
@@ -166,6 +172,7 @@ export function bindEmployeeDelegationCard(
       observation: AbortSignal | undefined;
     }>();
     const opening = useRef<AbortController>(undefined);
+    const receiptGeneration = useRef(0);
     const currentReceipt =
       receipt && receipt.observation === observation && !observation?.aborted
         ? receipt
@@ -190,21 +197,24 @@ export function bindEmployeeDelegationCard(
         lifetime,
         ...(observation ? [observation] : []),
       ]);
+      const generation = receiptGeneration.current;
+      const currentAuthority = () =>
+        !active.aborted && generation === receiptGeneration.current;
       let timer: number | undefined;
       let retry = 1500;
       let receiptGrant: AbortSignal | undefined;
       let latest: DEntryDelegationStatus | undefined;
       const off = directory.subscribe(() => {
-        if (active.aborted || receiptGrant || !latest) return;
+        if (!currentAuthority() || receiptGrant || !latest) return;
         receiptGrant = read.holdTarget?.(latest, active);
         if (receiptGrant)
           setReceipt({ status: latest, grant: receiptGrant, observation });
       });
       async function refresh() {
-        if (active.aborted) return;
+        if (!currentAuthority()) return;
         try {
           const current = await read(id, active);
-          if (active.aborted || current.id !== id || receiptGrant?.aborted)
+          if (!currentAuthority() || current.id !== id || receiptGrant?.aborted)
             return;
           latest = current;
           receiptGrant = read.holdTarget?.(current, active) ?? receiptGrant;
@@ -213,7 +223,7 @@ export function bindEmployeeDelegationCard(
           retry = 1500;
           if (terminal.has(current.state)) return;
         } catch (error) {
-          if (active.aborted) return;
+          if (!currentAuthority()) return;
           if (sessionHistoryDenied(error)) {
             latest = undefined;
             setReceipt(undefined);
@@ -231,10 +241,11 @@ export function bindEmployeeDelegationCard(
         stop.abort();
         window.clearTimeout(timer);
       };
-    }, [id, observation]);
+    }, [id, observation, readerDirectory]);
 
     useEffect(() => {
       if (!currentReceipt || visible) return;
+      receiptGeneration.current++;
       setReceipt(undefined);
       setFailure({ kind: 'denied', observation });
     }, [currentReceipt, observation, visible]);
@@ -281,6 +292,7 @@ export function bindEmployeeDelegationCard(
       } catch (error) {
         if (signal.aborted) return;
         if (sessionHistoryDenied(error)) {
+          receiptGeneration.current++;
           setReceipt(undefined);
           setFailure({ kind: 'denied', observation });
         } else setNotice({ value: 'unavailable', observation });
