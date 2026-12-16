@@ -3,7 +3,7 @@ import { once } from 'node:events';
 import { mkdir, readFile } from 'node:fs/promises';
 import { createServer, type Server } from 'node:http';
 import { createRequire } from 'node:module';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { crc32, deflateSync } from 'node:zlib';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
@@ -1019,9 +1019,43 @@ integration(
 
       const require = createRequire(import.meta.url);
       const { build } = createRequire(require.resolve('tsx'))('esbuild');
+      const fixtureEntry = resolve(
+        'apps/web/test/science-review-board-e2e-page.tsx',
+      );
+      const fixtureSource = await readFile(fixtureEntry, 'utf8');
+      // The formal action test drives the same chat tail used by conversation
+      // delivery cards. Other fixture modes keep the single-occurrence action.
+      const actionImport = '  NativeDeliveryVersionAction,';
+      expect(fixtureSource).toContain(actionImport);
       const built = await build({
         absWorkingDir: process.cwd(),
-        entryPoints: ['apps/web/test/science-review-board-e2e-page.tsx'],
+        stdin: {
+          sourcefile: fixtureEntry,
+          resolveDir: dirname(fixtureEntry),
+          loader: 'tsx',
+          contents:
+            fixtureSource.replace(
+              actionImport,
+              '  EmployeeDeliveryGroups,\n  NativeDeliveryVersionAction as SingleDeliveryAction,',
+            ) +
+            `
+            function NativeDeliveryVersionAction(props: React.ComponentProps<typeof SingleDeliveryAction>) {
+              if (location.search !== '?formal-actions') return <SingleDeliveryAction {...props} />;
+              const { ctx, binding, sessionId } = props;
+              const presented = [{ path: readBootstrap().formalPath, seq: 4, index: 0 }];
+              return (
+                <EmployeeDeliveryGroups
+                  ctx={ctx}
+                  binding={binding}
+                  sessionId={sessionId}
+                  turn={{ data: { get: () => ({ presented }) } } as React.ComponentProps<typeof EmployeeDeliveryGroups>['turn']}
+                  seq={5}
+                />
+              );
+            }
+          `,
+        },
+        entryNames: 'science-review-board-e2e-page',
         bundle: true,
         format: 'esm',
         splitting: true,
@@ -1909,7 +1943,7 @@ integration(
         expect(restored.scienceBundle).toBeUndefined();
         await page.getByRole('button', { name: '交付成果' }).waitFor();
         expect(
-          await page.getByRole('button', { name: '去评审板查看' }).count(),
+          await page.getByRole('button', { name: '查看评审板' }).count(),
         ).toBe(0);
         expect(await page.getByText('此版本待核验。').count()).toBe(0);
         const image = page.getByRole('img', { name: /NaCl_XRD（2）\.png/ });
@@ -1992,10 +2026,7 @@ integration(
           await page.getByRole('button', { name: /独立第二版 · v2/ }).waitFor();
 
           await page.getByRole('button', { name: '切换交付卡片' }).click();
-          const details = page.getByRole('button', {
-            name: '查看详情',
-            exact: true,
-          });
+          const details = page.getByRole('button', { name: /^查看详情 / });
           const appearance = (button: Element) => {
             const style = getComputedStyle(button);
             const surface = getComputedStyle(button, '::before');
@@ -2005,6 +2036,7 @@ integration(
                 radius: style.borderRadius,
                 fontSize: style.fontSize,
                 fontWeight: style.fontWeight,
+                lineHeight: style.lineHeight,
                 padding: style.padding,
               },
               text: style.color,
@@ -2017,13 +2049,24 @@ integration(
             height: 28,
             radius: '8px',
             fontSize: '12px',
+            fontWeight: '400',
+            lineHeight: '18px',
             padding: '0px 10px',
           });
+          const cardEntry = page
+            .locator('[data-allrice-delivery-groups]')
+            .getByRole('button', { name: '查看评审板', exact: true });
+          const cardGreen = await cardEntry.evaluate(appearance);
           await details.click();
           const back = page.getByRole('button', { name: '‹ 交付成果' });
-          const entry = page.getByRole('button', { name: '去评审板查看' });
+          const bar = back.locator('..');
+          const entry = bar.getByRole('button', {
+            name: '查看评审板',
+            exact: true,
+          });
           await entry.waitFor();
           const green = await entry.evaluate(appearance);
+          expect(green).toEqual(cardGreen);
           expect(green.geometry).toEqual(neutral.geometry);
           expect(green.text).not.toBe(neutral.text);
           expect(green.border).not.toBe(neutral.border);
@@ -2031,10 +2074,18 @@ integration(
           const assertSameRow = async () => {
             const left = (await back.boundingBox())!;
             const right = (await entry.boundingBox())!;
+            const row = (await bar.boundingBox())!;
             expect(right.x).toBeGreaterThan(left.x + left.width);
             expect(
               Math.abs(left.y + left.height / 2 - right.y - right.height / 2),
             ).toBeLessThanOrEqual(0.5);
+            expect(row.x + row.width - right.x - right.width).toBeCloseTo(
+              12,
+              1,
+            );
+            expect((await entry.evaluate(appearance)).geometry).toEqual(
+              (await cardEntry.evaluate(appearance)).geometry,
+            );
           };
           for (const width of [1440, 390])
             for (const theme of ['light', 'dark'] as const) {
@@ -2071,7 +2122,7 @@ integration(
           const exactRead = page.waitForResponse(
             `**/science/bundles/${rasterSeriesId}?*`,
           );
-          await page.getByRole('button', { name: '去评审板查看' }).click();
+          await entry.click();
           expect((await exactRead).ok()).toBe(true);
           const image = page.getByRole('img', {
             name: /同名旧版 NaCl_XRD.png.*高分辨率静态渲染图/,
@@ -2084,10 +2135,8 @@ integration(
           const toggle = page.getByRole('button', { name: '切换交付卡片' });
           await toggle.click();
           await toggle.click();
-          await page
-            .getByRole('button', { name: '查看详情', exact: true })
-            .click();
-          await page.getByRole('button', { name: '去评审板查看' }).click();
+          await page.getByRole('button', { name: /^查看详情 / }).click();
+          await entry.click();
           await image.waitFor();
           await page
             .getByRole('button', { name: '模拟交付侧栏确认撤权' })
@@ -2136,7 +2185,7 @@ integration(
         await page.getByRole('button', { name: '‹ 交付成果' }).waitFor();
         await page.getByText('ordinary-report.md', { exact: true }).waitFor();
         expect(
-          await page.getByRole('button', { name: '去评审板查看' }).count(),
+          await page.getByRole('button', { name: '查看评审板' }).count(),
         ).toBe(0);
         expect(
           await page.getByRole('region', { name: '科学可视化画布' }).count(),
@@ -2402,6 +2451,16 @@ integration(
           name: '重新核验 10.48550/arXiv.2601.00123',
           exact: true,
         });
+        const recheckBulk = page.getByRole('button', { name: '批量重新核验' });
+        const outline = (button: Element) => ({
+          height: button.getBoundingClientRect().height,
+          border: getComputedStyle(button).borderTopWidth,
+          color: getComputedStyle(button).borderTopColor,
+        });
+        const singleOutline = await recheckSingle.evaluate(outline);
+        expect(singleOutline.height).toBe(28);
+        expect(parseFloat(singleOutline.border)).toBeGreaterThan(0);
+        expect(singleOutline).toEqual(await recheckBulk.evaluate(outline));
         await recheckSingle.click();
         await page
           .getByRole('alert')
@@ -2417,7 +2476,7 @@ integration(
             ['10.48550/arXiv.2601.00123'],
             ['10.48550/arXiv.2601.00123'],
           ]);
-        await page.getByRole('button', { name: '批量重新核验' }).click();
+        await recheckBulk.click();
         await page
           .getByRole('button', { name: '引用已核验 2/2，查看明细' })
           .waitFor();

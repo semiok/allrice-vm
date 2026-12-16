@@ -64,7 +64,7 @@
 .badge {
   position: absolute;
   right: -3px;
-  top: -3px;
+  top: 0;
   min-width: 16px;
   height: 16px;
   padding: 0 4px;

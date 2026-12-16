@@ -212,7 +212,7 @@ export function useVocationalBrandMedia({
   active: boolean;
   refresh: number;
   open(signal: AbortSignal, launcher: HTMLElement): Promise<void>;
-}): VocationalPlugin {
+}): VocationalPlugin & { initialReading: boolean } {
   const clients = useMemo(
     () =>
       new Map(
@@ -658,6 +658,7 @@ export function useVocationalBrandMedia({
       ),
     saving: saving || entryOpening,
     reading: loading,
+    initialReading: active && waitingForFirstRead,
     opening: entryOpening,
     denied: false,
     requiresEmployees: true,
@@ -667,7 +668,7 @@ export function useVocationalBrandMedia({
       </p>
     ),
     feedback:
-      error || recoverable || failed || (active && waitingForFirstRead) ? (
+      error || recoverable || failed ? (
         <>
           {error && <StatusNotice tone="danger">{error}</StatusNotice>}
           {recoverable ? (
@@ -719,9 +720,6 @@ export function useVocationalBrandMedia({
             <Button variant="outline" onClick={reload}>
               重新读取启用状态
             </Button>
-          )}
-          {active && waitingForFirstRead && (
-            <StatusNotice>正在读取启用状态…</StatusNotice>
           )}
         </>
       ) : undefined,
