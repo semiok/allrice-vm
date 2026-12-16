@@ -1006,7 +1006,7 @@ export function bindEmployeeAccountWorkbench(
       async function sendDraft(owner: DraftOwner) {
         const { view } = owner;
         const input = view.snapshot();
-        const text = input.text.trim();
+        const text = input.text.trim() ? input.text : '';
         if (
           draft !== owner ||
           view.signal.aborted ||
@@ -1048,15 +1048,15 @@ export function bindEmployeeAccountWorkbench(
             !owner.releaseComposer
           )
             throw Error('Draft binding unavailable');
+          const authority = port.firstPrompt?.readAuthority(root);
           const signal = AbortSignal.any([
             view.signal,
             rootView.signal,
             attempt.signal,
+            ...(authority ? [authority] : []),
           ]);
-          const authority = port.firstPrompt?.readAuthority(root);
           const readySignal = AbortSignal.any([
             signal,
-            ...(authority ? [authority] : []),
             AbortSignal.timeout(8_000),
           ]);
           const prepareTeam = async () => {
@@ -1147,7 +1147,7 @@ export function bindEmployeeAccountWorkbench(
           )
             throw Error('Draft root changed');
           const ids = attachments.map(({ id }) => id);
-          const title = Array.from(text.replace(/\s+/g, ' '));
+          const title = Array.from(text.trim().replace(/\s+/g, ' '));
           firstMessageTitles.set(
             root,
             title.length > 36
@@ -2314,6 +2314,7 @@ export function bindEmployeeAccountWorkbench(
             }
           }
           if (
+            !localDraft &&
             reason instanceof AccountThreadDataUnavailable &&
             !create &&
             currentIntent() &&

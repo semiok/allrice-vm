@@ -1158,19 +1158,25 @@
   padding: var(--ar-space-2);
   border-radius: var(--dsw-radius-panel);
   border: 1px solid var(--ar-border-subtle);
-  background: var(--dsw-specific-input-major);
+  background: var(--ar-surface);
   box-shadow: var(--dsw-elevation-soft);
 }
 
-.draftCard textarea {
+.draftEditor {
+  display: grid;
+  grid-template-rows: minmax(36px, auto);
+  max-block-size: var(--dsh-composer-text-max-height, 30vh);
+  overflow: auto;
+  padding-inline: var(--ar-space-2);
+}
+
+.draftEditor textarea {
   box-sizing: border-box;
-  width: 100%;
-  block-size: 36px;
-  min-block-size: 36px;
-  max-block-size: 30vh;
-  padding: var(--ar-space-1) var(--ar-space-2) 0;
+  min-inline-size: 0;
+  field-sizing: content;
+  padding: var(--ar-space-1) 0;
   border: 0;
-  resize: vertical;
+  resize: none;
   color: var(--ar-text);
   background: transparent;
   font: var(--ar-font-reading);
@@ -1189,15 +1195,8 @@
   margin-inline-start: auto;
 }
 
-.draftTrailing select {
+.draftModel {
   max-inline-size: min(32cqi, 220px);
-  min-block-size: 28px;
-  padding-inline: var(--ar-space-1);
-  color: var(--ar-text-secondary);
-  background: transparent;
-  border: 0;
-  font: var(--ar-font-reading);
-  text-overflow: ellipsis;
 }
 
 .draftFiles {
@@ -1209,12 +1208,6 @@
 .draftFiles li {
   max-inline-size: 100%;
   overflow-wrap: anywhere;
-}
-
-.draftSend {
-  inline-size: 34px;
-  block-size: 34px;
-  border-radius: var(--dsw-radius-full, 999px);
 }
 
 .draftSidebar {

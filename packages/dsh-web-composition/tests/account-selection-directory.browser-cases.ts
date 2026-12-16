@@ -1325,6 +1325,15 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         exact: true,
       });
       try {
+        const employee = sidebar.getByRole('region', {
+          name: name.b,
+          exact: true,
+        });
+        const heading = employee
+          .getByRole('treeitem')
+          .filter({ hasText: /个工作/ });
+        if ((await heading.getAttribute('aria-expanded')) === 'false')
+          await heading.click();
         const history = await sidebar.getByRole('tree').innerText();
         const local = localSessionDraft(page);
         await timeIdleNewSessionClick(page, plus);

@@ -11,7 +11,17 @@ import {
   IconPlusOutlineRegular,
   IconSendOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
-import { Button, IconButton, StatusNotice } from '@allrice/ui/workbench';
+import {
+  Button,
+  IconButton,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+  StatusNotice,
+} from '@allrice/ui/workbench';
+import { DshTextarea } from '../../../apps/web/components/dsh-textarea';
 import type { DraftGuideInput } from './employee-new-session-guide';
 import { DraftTeamTaskToggle, watchDraftTeamTask } from './employee-ant-collab';
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
@@ -182,28 +192,30 @@ export function EmployeeSessionDraftView({
             if (canSend) send();
           }}
         >
-          <textarea
-            ref={editor}
-            data-composer-input=""
-            aria-label="写下第一条消息"
-            placeholder={`发消息给${draft.name}…`}
-            name="draft"
-            autoComplete="off"
-            rows={1}
-            value={input.text}
-            readOnly={input.busy}
-            onChange={(event) => draft.patch({ text: event.target.value })}
-            onKeyDown={(event) => {
-              if (
-                event.key === 'Enter' &&
-                !event.shiftKey &&
-                !event.nativeEvent.isComposing
-              ) {
-                event.preventDefault();
-                if (canSend) send();
-              }
-            }}
-          />
+          <div className={css.draftEditor}>
+            <DshTextarea
+              ref={editor}
+              data-composer-input=""
+              aria-label="写下第一条消息"
+              placeholder={`发消息给${draft.name}…`}
+              name="draft"
+              autoComplete="off"
+              rows={1}
+              value={input.text}
+              readOnly={input.busy}
+              onChange={(event) => draft.patch({ text: event.target.value })}
+              onKeyDown={(event) => {
+                if (
+                  event.key === 'Enter' &&
+                  !event.shiftKey &&
+                  !event.nativeEvent.isComposing
+                ) {
+                  event.preventDefault();
+                  if (canSend) send();
+                }
+              }}
+            />
+          </div>
           {input.files.length > 0 && (
             <ul className={css.draftFiles}>
               {input.files.map((file, index) => (
@@ -260,25 +272,27 @@ export function EmployeeSessionDraftView({
               />
             )}
             <div className={css.draftTrailing}>
-              <select
-                aria-label="选择模型"
+              <Select
                 value={input.model?.key ?? ''}
                 disabled={input.busy || !input.models.length}
-                onChange={(event) =>
+                onValueChange={(key) =>
                   draft.patch({
-                    model: input.models.find(
-                      ({ key }) => key === event.target.value,
-                    ),
+                    model: input.models.find((model) => model.key === key),
                   })
                 }
               >
-                <option value="">默认模型</option>
-                {input.models.map((model) => (
-                  <option key={model.key} value={model.key}>
-                    {model.label}
-                  </option>
-                ))}
-              </select>
+                <SelectTrigger aria-label="选择模型" className={css.draftModel}>
+                  <SelectValue>{input.model?.label ?? '默认模型'}</SelectValue>
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="">默认模型</SelectItem>
+                  {input.models.map((model) => (
+                    <SelectItem key={model.key} value={model.key}>
+                      {model.label}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
               {input.failure ? (
                 <Button type="submit" size="sm" disabled={!canSend}>
                   {input.failure === 'check' ? '核对状态' : '重试'}
@@ -287,7 +301,6 @@ export function EmployeeSessionDraftView({
                 <IconButton
                   type="submit"
                   aria-label="发送消息"
-                  className={css.draftSend}
                   shape="circle"
                   disabled={!canSend}
                 >
@@ -298,15 +311,17 @@ export function EmployeeSessionDraftView({
           </div>
         </form>
       </div>
-      <IconButton
-        type="button"
-        variant="ghost"
-        aria-label="展开侧边栏"
-        className={css.draftSidebar}
-        onClick={showSidebar}
-      >
-        <IconChevronLeftOutlineRegular size={16} />
-      </IconButton>
+      <div className={css.draftSidebar}>
+        <IconButton
+          type="button"
+          variant="ghost"
+          size="xs"
+          aria-label="展开侧边栏"
+          onClick={showSidebar}
+        >
+          <IconChevronLeftOutlineRegular size={16} />
+        </IconButton>
+      </div>
     </section>
   );
 }
