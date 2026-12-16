@@ -471,9 +471,9 @@ export function EmployeeSidebarView({
                 {rows.map((node) => (
                   <div
                     key={node.id}
-                    aria-busy={archive?.isArchiving(node.id) || undefined}
+                    aria-busy={archive?.isArchiving?.(node.id) || undefined}
                   >
-                    {archive?.isArchiving(node.id) && (
+                    {archive?.isArchiving?.(node.id) && (
                       <span role="status" className={css.empty}>
                         正在归档…
                       </span>

@@ -1,3 +1,94 @@
+import { waitForPrewarmPoll } from './entry-client';
+
+// Both entry surfaces share the same connection timing and response handling.
+// Browser prepare timeout (13s) sits 1s above Next.js proxy observation (12s,
+// covering Worker 8s long-poll + re-auth + RTT) so proxy timeouts surface first.
+export const accountPrepareRequestTimeoutMs = 13_000;
+// Adaptive retry threshold (Opus P1-5): only a 'preparing' reply that actually
+// held the connection >= 5s (genuine Worker 8s long poll) re-polls after 250ms.
+// Immediate replies (< 5s, e.g. newly created attempt, Worker version skew, or
+// transient errors) back off 1s -> 2s -> 3s to avoid 4 req/s polling storms.
+const accountLongPollObservedThresholdMs = 5_000;
+const accountLongPollNextDelayMs = 250;
+const accountShortReplyBackoffMs = [1_000, 2_000, 3_000] as const;
+
+export const accountPreparingText = [
+  '正在启动工作空间…',
+  '准备好后会自动继续。',
+] as const;
+
+export type AccountPreparationPollSample = {
+  pollCount: number;
+  elapsedMs: number;
+  state: string;
+  nextDelayMs?: number;
+};
+
+export async function waitForAccountPreparation<T extends { state: string }>(
+  read: (retry: boolean) => Promise<T | undefined>,
+  signal: AbortSignal,
+  retry: boolean,
+  onPoll?: (sample: AccountPreparationPollSample) => void,
+) {
+  const connectionBudgetMs = 310_000;
+  let deadline = performance.now() + connectionBudgetMs;
+  let backoffIndex = 0;
+  let pollCount = 0;
+  let requestRetry = retry;
+  for (;;) {
+    signal.throwIfAborted();
+    pollCount += 1;
+    const startedAt = performance.now();
+    const next = await read(requestRetry);
+    signal.throwIfAborted();
+    const elapsedMs = Math.max(0, performance.now() - startedAt);
+    requestRetry = false;
+    if (next && next.state !== 'preparing') {
+      onPoll?.({ pollCount, elapsedMs, state: next.state });
+      return next;
+    }
+    // A live Worker can keep an account queued for memory. The deadline
+    // applies to loss of contact, so a confirmed queue state renews it.
+    if (next) deadline = performance.now() + connectionBudgetMs;
+    if (performance.now() >= deadline)
+      throw Error('Account preparation connection unavailable');
+    let delayMs: number;
+    if (next && elapsedMs >= accountLongPollObservedThresholdMs) {
+      delayMs = accountLongPollNextDelayMs;
+      backoffIndex = 0;
+    } else {
+      delayMs =
+        accountShortReplyBackoffMs[
+          Math.min(backoffIndex, accountShortReplyBackoffMs.length - 1)
+        ]!;
+      backoffIndex += 1;
+    }
+    onPoll?.({
+      pollCount,
+      elapsedMs,
+      state: next ? next.state : 'unavailable',
+      nextDelayMs: delayMs,
+    });
+    await waitForPrewarmPoll(delayMs, signal);
+  }
+}
+
+export async function readAccountReply<T>(
+  response: Response,
+  schema: { parse(value: unknown): T },
+  signal: AbortSignal,
+) {
+  let body: string;
+  try {
+    body = await response.text();
+  } catch {
+    signal.throwIfAborted();
+    return;
+  }
+  signal.throwIfAborted();
+  return schema.parse(JSON.parse(body));
+}
+
 type WorkbenchClientTimingPhase =
   | 'workbench-init'
   | 'ws-admitted'

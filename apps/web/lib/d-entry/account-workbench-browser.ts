@@ -66,16 +66,14 @@ import {
   scheduleManagerSignal,
 } from './schedule-directory';
 import statusCss from './account-workbench-status.module.css';
-import { accountPreparingText } from '../../app/chatflow/4.0/employee-entry-status';
-import {
-  accountPrepareRequestTimeoutMs,
-  readAccountReply,
-  waitForAccountPreparation,
-} from '../../app/chatflow/4.0/employee-entry-transition';
 import { createAccountWaitOverlay } from './account-workbench-loading';
 import {
+  accountPreparingText,
+  accountPrepareRequestTimeoutMs,
   createAccountWorkbenchTiming,
   followAccountActionTiming,
+  readAccountReply,
+  waitForAccountPreparation,
 } from './account-workbench-timing';
 import {
   broadcastAuthEpoch,
