@@ -137,6 +137,7 @@ export function createEmployeeSidebarStatus(
     directoryTitle: string,
     liveTitle?: string,
   ) => string | undefined,
+  firstMessageTitle?: (root: AccountWorkbenchRoot) => string | undefined,
 ) {
   let directory: AccountWorkbenchDirectory | null = null;
   let rows: SidebarSession[] = [];
@@ -360,13 +361,24 @@ export function createEmployeeSidebarStatus(
         titleAgreement.set(root, thread.title);
       const manualTitle =
         root && confirmedTitle?.(root, thread.title, liveTitle);
-      const title =
+      const authoritativeTitle =
         manualTitle ??
         (root &&
         (thread.title === dEntryNewSessionTitle ||
           titleAgreement.get(root) === thread.title)
           ? (liveTitle ?? thread.title)
           : thread.title);
+      const pendingTitle =
+        root && id && !prompt?.readAuthority(root).aborted
+          ? firstMessageTitle?.(root)
+          : undefined;
+      const title =
+        pendingTitle &&
+        !manualTitle &&
+        thread.title === dEntryNewSessionTitle &&
+        authoritativeTitle === dEntryNewSessionTitle
+          ? pendingTitle
+          : authoritativeTitle;
       const blank =
         nativeRow?.blank === true &&
         !running &&
@@ -375,6 +387,7 @@ export function createEmployeeSidebarStatus(
         !thread.activeRunIds?.length &&
         !runningSubagentCount &&
         !!root &&
+        !pendingTitle &&
         (!hasDraft || hasDraft(root) === false) &&
         !prompt?.read(root);
       const previous = snapshot.sessions[index];

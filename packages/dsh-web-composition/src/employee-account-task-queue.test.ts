@@ -1,6 +1,8 @@
 import { Context, Service } from '@deepseek-ai/cordis';
 import { describe, expect, it, vi } from 'vitest';
 import { bindCancelledQueuedPromptConvergence } from './employee-account-task-queue';
+import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
+import type { EmployeeAccountSelection } from './employee-account-workbench';
 
 function createHarness(
   remoteResult: (
@@ -145,6 +147,48 @@ function createHarness(
 }
 
 describe('bindCancelledQueuedPromptConvergence', () => {
+  it('reports only the submission ID created by the observed send', async () => {
+    const harness = createHarness(async () => ({ ok: true }));
+    const signal = new AbortController().signal;
+    const report = vi.fn();
+    const tracker = {
+      read: vi
+        .fn()
+        .mockReturnValueOnce({ requestId: 'other', phase: 'checking' }),
+      readAuthority: () => signal,
+    } as unknown as AccountFirstPromptTracker;
+    const selection = {
+      getSnapshot: () => ({
+        root: { target: { nativeSessionId: harness.session.sessionId } },
+      }),
+    } as unknown as EmployeeAccountSelection;
+    const scope = harness.root.plugin((ctx) =>
+      bindCancelledQueuedPromptConvergence(
+        ctx,
+        undefined,
+        { tracker, selection },
+        new WeakMap([[signal, report]]),
+      ),
+    );
+    await scope;
+    try {
+      const send = () =>
+        harness.conversation.sendSession(
+          harness.session,
+          '我的首问',
+          [],
+          'queue',
+          signal,
+        );
+      expect((await send()).kind).toBe('error');
+      expect(report).not.toHaveBeenCalled();
+      expect((await send()).kind).toBe('success');
+      expect(report.mock.calls).toEqual([['req-1']]);
+    } finally {
+      await scope.dispose();
+    }
+  });
+
   it('silently converges ENTRY_TASK_CANCELLED without setting promptError and releases echo and attachments', async () => {
     const harness = createHarness(async () => ({
       ok: false,

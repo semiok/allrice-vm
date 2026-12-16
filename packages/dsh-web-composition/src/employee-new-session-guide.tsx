@@ -58,6 +58,7 @@ import {
   employeePanelsSnapshot,
 } from './employee-panels-model';
 import { vocationalSkillsPanel } from './employee-vocational-skills';
+import type { VocationalSkillScope } from './employee-vocational-skills-http';
 import css from './employee-new-session-guide.module.css';
 
 const cards = {
@@ -122,13 +123,26 @@ type Example = {
   | { kind: GuideItem['id'] | PluginExample }
   | { kind: 'science'; pack: IndustryPackGuide; entry: ScienceGuideEntry }
 );
-type GuideSources = NewSessionGuideSources & {
+type GuideSources = Omit<NewSessionGuideSources, 'watchIndustry'> & {
+  watchIndustry(
+    scope: VocationalSkillScope,
+    signal: AbortSignal,
+    publish: (packs: readonly IndustryPackGuide[]) => void,
+  ): void;
   readonly teamTasks?: Pick<EmployeeTeamTaskDock, 'getSnapshot' | 'subscribe'>;
   catalogScope(
     target: DEntrySelectionInput,
     signal: AbortSignal,
   ): { key: string; signal: AbortSignal } | undefined;
 };
+export interface DraftGuideInput {
+  target: VocationalSkillScope;
+  name: string;
+  signal: AbortSignal;
+  teamAllowed: boolean;
+  current(): boolean;
+  insert(text: string): void;
+}
 const noTeam = () => null;
 const subscribeNoTeam = () => () => {};
 
@@ -254,6 +268,19 @@ export function bindEmployeeNewSessionGuide(
     ),
   );
   return {
+    renderDraft(draft: DraftGuideInput) {
+      return (
+        <NewSessionGuide
+          ctx={ctx}
+          draft={draft}
+          selection={selection}
+          employeeName={employeeName}
+          sources={sources}
+          cache={cache}
+          releasePreload={releasePreload}
+        />
+      );
+    },
     async prepare(
       root: EmployeeAccountActiveRoot['root'],
       signal: AbortSignal,
@@ -328,42 +355,87 @@ function NewSessionGuide({
   releasePreload,
   sessionId,
   inputActions,
-}: InputDock & {
+  draft,
+}: (
+  | ({ root: EmployeeAccountActiveRoot; draft?: undefined } & Pick<
+      InputDock,
+      'sessionId' | 'inputActions'
+    >)
+  | {
+      draft: DraftGuideInput;
+      root?: undefined;
+      sessionId?: undefined;
+      inputActions?: undefined;
+    }
+) & {
   ctx: Context;
-  root: EmployeeAccountActiveRoot;
   selection: EmployeeAccountSelection;
   employeeName: (employeeId: string) => string | undefined;
   sources: GuideSources;
   cache: ReturnType<typeof createGuideCatalogCache>;
   releasePreload(root: AbortSignal): void;
 }) {
-  const name = useSyncExternalStore(selection.subscribe, () =>
-    employeeName(root.root.target.employeeInstanceId),
+  const target = draft?.target ?? root!.root.target;
+  const lifetime = draft?.signal ?? root!.signal;
+  const name = useSyncExternalStore(
+    selection.subscribe,
+    () => draft?.name ?? employeeName(target.employeeInstanceId),
   );
-  const catalogScope = sources.catalogScope(root.root.target, root.signal);
+  const catalogScope = sources.catalogScope(target, lifetime);
   const catalogKey = catalogScope?.key;
   const catalogAuthority = catalogScope?.signal;
   const {
-    industry,
+    industry: boundIndustry,
     brandInstalled,
     brandMedia,
     teamInstalled,
-    subagentInstalled,
-    subagentAllowed,
+    subagentInstalled: boundSubagentInstalled,
+    subagentAllowed: boundSubagentAllowed,
   } = useSyncExternalStore(cache.subscribe, () =>
     cache.get(catalogKey, catalogAuthority),
   );
   useEffect(() => {
-    if (!catalogKey || !catalogAuthority) return;
+    if (!root || !catalogKey || !catalogAuthority) return;
     const stop = cache.watch(catalogKey, catalogAuthority, root.root.target);
     releasePreload(root.root.signal);
     return stop;
   }, [cache, catalogKey, catalogAuthority, releasePreload, root]);
+  const [draftIndustry, setDraftIndustry] = useState<
+    readonly IndustryPackGuide[]
+  >([]);
+  const [draftSubagent, setDraftSubagent] = useState({
+    installed: false,
+    allowed: false,
+  });
+  const draftScope = draft?.target;
+  useEffect(() => {
+    if (!draftScope || lifetime.aborted) return;
+    const view = new AbortController();
+    const signal = AbortSignal.any([view.signal, lifetime]);
+    sources.watchIndustry(draftScope, signal, setDraftIndustry);
+    watchGuidePluginInstallation(
+      subagentPluginClient,
+      draftScope,
+      signal,
+      (installed, allowed) => setDraftSubagent({ installed, allowed }),
+      {
+        current: () => true,
+        subscribe: subscribeNoTeam,
+      },
+    );
+    return () => view.abort();
+  }, [draftScope, lifetime, sources]);
+  const industry = draft ? draftIndustry : boundIndustry;
+  const subagentInstalled = draft
+    ? draftSubagent.installed
+    : boundSubagentInstalled;
+  const subagentAllowed = draft ? draftSubagent.allowed : boundSubagentAllowed;
   const team = useSyncExternalStore(
     sources.teamTasks?.subscribe ?? subscribeNoTeam,
     sources.teamTasks?.getSnapshot ?? noTeam,
   );
-  const teamTasks = team?.root === root && team.granted;
+  const teamTasks =
+    draft?.teamAllowed ?? (!!team && team.root === root && team.granted);
   const [page, setPage] = useState<NewSessionGuidePage>();
   const [detail, setDetail] = useState<Example>();
   const [opening, setOpening] = useState(false);
@@ -388,11 +460,12 @@ function NewSessionGuide({
   }, []);
 
   useEffect(() => {
+    if (!root || !inputActions) return;
     function captureLeavingInput(event: FocusEvent) {
       if (
         event.target instanceof HTMLElement &&
         event.target.isContentEditable &&
-        !root.signal.aborted &&
+        !lifetime.aborted &&
         selection.getSnapshot() === root &&
         ctx.sidebarRight.mounted.getSnapshot() === sessionId
       )
@@ -402,12 +475,13 @@ function NewSessionGuide({
     document.addEventListener('focusout', captureLeavingInput, true);
     return () =>
       document.removeEventListener('focusout', captureLeavingInput, true);
-  }, [ctx, inputActions, root, selection, sessionId]);
+  }, [ctx, inputActions, lifetime, root, selection, sessionId]);
 
   const brand = brandMedia || brandInstalled;
   const subagent = subagentInstalled;
   const teamInstallation =
-    team?.root === root && !team.busy ? team.installed : teamInstalled;
+    draft?.teamAllowed ??
+    (team && team.root === root && !team.busy ? team.installed : teamInstalled);
   const pages = newSessionGuidePages(
     industry,
     Boolean(brand || teamInstallation || subagent),
@@ -455,6 +529,8 @@ function NewSessionGuide({
 
   function current() {
     if (
+      !root ||
+      !sessionId ||
       !alive.current ||
       root.signal.aborted ||
       selection.getSnapshot() !== root ||
@@ -477,7 +553,7 @@ function NewSessionGuide({
       if (
         !removed.isConnected &&
         document.activeElement === document.body &&
-        current()
+        (draft?.current() ?? current())
       )
         (backButton.current ?? buttons.current.get('guide'))?.focus();
     });
@@ -488,21 +564,24 @@ function NewSessionGuide({
       document.activeElement instanceof HTMLElement &&
       document.activeElement.isContentEditable
     )
-      draftSpan.current = inputActions.captureInsertion();
+      draftSpan.current = inputActions?.captureInsertion();
   }
 
   function showPage(next: NewSessionGuidePage) {
-    if (!current()) return;
-    draftSpan.current ??= inputActions.captureInsertion();
+    if (!(draft?.current() ?? current())) return;
+    draftSpan.current ??= inputActions?.captureInsertion();
     setNotice('');
     returnTo.current = { page: next, top: scroll.current?.scrollTop ?? 0 };
     setPage(next);
   }
 
   function showExample(example: Example, launcher: HTMLElement) {
-    if (!current()) return;
-    const span = inputActions.captureInsertion();
-    if (!draftSpan.current || draftSpan.current.draftRev !== span.draftRev)
+    if (!(draft?.current() ?? current())) return;
+    const span = inputActions?.captureInsertion();
+    if (
+      span &&
+      (!draftSpan.current || draftSpan.current.draftRev !== span.draftRev)
+    )
       draftSpan.current = span;
     detailLauncher.current = launcher;
     setNotice('');
@@ -516,6 +595,47 @@ function NewSessionGuide({
 
   async function insertExample(example: Example) {
     if (detailRequest.current) return;
+    if (draft) {
+      if (!draft.current()) return;
+      let text = example.example;
+      if (example.kind === 'science' || example.kind === 'subagent') {
+        const operation = new AbortController();
+        detailRequest.current = operation;
+        setOpening(true);
+        const signal = AbortSignal.any([draft.signal, operation.signal]);
+        try {
+          const confirmed =
+            example.kind === 'science'
+              ? await example.pack.confirmEntry(example.entry.id, signal)
+              : await subagentPluginClient
+                  .request(
+                    { ...draft.target, loginSessionId: sources.loginSessionId },
+                    signal,
+                  )
+                  .then((plugin) =>
+                    canUseGuidePlugin(plugin, draft.target.employeeInstanceId)
+                      ? text
+                      : undefined,
+                  );
+          if (signal.aborted || !draft.current()) return;
+          if (!confirmed) throw Error('Example unavailable');
+          text = confirmed;
+        } catch {
+          if (!signal.aborted && draft.current()) {
+            setDetail(undefined);
+            setNotice('此示例暂时无法带入对话。');
+          }
+          return;
+        } finally {
+          finishDetailRequest(operation);
+        }
+      }
+      draft.insert(text);
+      setDetail(undefined);
+      if (example.kind === 'science') setPage(undefined);
+      return;
+    }
+    if (!root || !inputActions) return;
     const binding = current();
     const span = draftSpan.current;
     let prompt = example.example;
@@ -607,7 +727,7 @@ function NewSessionGuide({
   }
 
   function openGuideItem(id: GuideItem['id']) {
-    if (!current()) return;
+    if (!sessionId || !current()) return;
     if (id === 'skills' || id === 'schedules') {
       setDetail(undefined);
       ctx.layout.selectPanel(
@@ -629,7 +749,7 @@ function NewSessionGuide({
   }
 
   async function openBrandMedia(launcher: HTMLElement) {
-    if (!current() || !brandMedia || opening) return;
+    if (!root || !current() || !brandMedia || opening) return;
     const operation = new AbortController();
     detailRequest.current = operation;
     setOpening(true);
@@ -848,9 +968,9 @@ function NewSessionGuide({
           if (shownDetail) void insertExample(shownDetail);
         }}
         action={
-          shownDetail?.kind === 'brand'
+          !draft && shownDetail?.kind === 'brand'
             ? { label: '打开品牌自媒体', run: openBrandMedia }
-            : actionItem
+            : !draft && actionItem
               ? {
                   label: actionItem.action,
                   run: () => openGuideItem(actionItem.id),

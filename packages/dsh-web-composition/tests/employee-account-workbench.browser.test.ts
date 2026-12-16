@@ -28,12 +28,14 @@ import {
 import { resolveAccountModelRoute } from '../../../apps/worker/src/native-web/account-model-selection';
 import { renderEmployeeInstructions } from '../../../apps/worker/src/native-web/employee-instructions';
 import { createProductionAccountCarrier } from '../../../apps/worker/src/native-web/production-account-carrier';
+import { accountDraftSelection } from '../../../apps/web/lib/d-entry/account-workbench-http';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
   employeeColorPalette,
   OfficialSkillViewSchema,
   accountNativeProfileRestrictions,
   dEntryEmployeeAgentPresetId,
+  dEntryNewSessionTitle,
   readDEntryAdmittedTeamIntent,
 } from '@allrice/contracts';
 import type {
@@ -137,6 +139,7 @@ import {
   exerciseGuideDraft,
   exerciseScienceGuide,
   installGuideBrandMedia,
+  localSessionDraft,
   recordComposerFrames,
   timeIdleNewSessionClick,
   recordGuidePaints,
@@ -241,7 +244,7 @@ declare global {
     __a6Creation?: {
       count: number;
       receipt: PromiseWithResolvers<string>;
-      abandoned?: PromiseWithResolvers<string>;
+      claim?: boolean;
     };
     __a6Observed?: {
       selections: { threadId: string; at: number }[];
@@ -583,7 +586,8 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                 }
                 if (create && window.__a6Creation) {
                   window.__a6Creation.count++;
-                  onCreationClaimed?.(crypto.randomUUID());
+                  if (window.__a6Creation.claim)
+                    onCreationClaimed?.(crypto.randomUUID());
                   return window.__a6Creation.receipt.promise;
                 }
                 throw Error(
@@ -676,109 +680,80 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
               );
             });
           const firstBubble = await bubble(a.nativeSessionId);
-          const rowStyle = (row: ReturnType<typeof page.getByRole>) =>
-            row.evaluate((element) => {
-              const style = getComputedStyle(element);
-              const title = getComputedStyle(element.children[1]!);
-              return [
-                style.height,
-                style.padding,
-                style.borderRadius,
-                style.backgroundColor,
-                title.fontSize,
-                title.fontWeight,
-                title.lineHeight,
-              ];
-            });
-          const selectedStyle = await rowStyle(
-            page.locator('[data-row-key^="session:"][aria-selected="true"]'),
-          );
           const newConversation = page.getByRole('button', {
             name: '和 产品策划 开新会话',
           });
+          const originalDraft = '已有会话 A 的草稿';
+          await editor(a.nativeSessionId).fill(originalDraft);
           await page.evaluate(() => {
             window.__a6Creation = {
               count: 0,
               receipt: Promise.withResolvers<string>(),
             };
           });
-          await newConversation.click();
-          await expect
-            .poll(() =>
-              editor(a.nativeSessionId).evaluate(
-                (node) => document.activeElement === node,
-              ),
-            )
-            .toBe(true);
+          const beforeDraft = await page
+            .getByRole('tree', { name: '员工与工作' })
+            .innerText();
+          const oldBlankRows = page.getByRole('treeitem', {
+            name: /^新建对话|^新会话/,
+          });
+          const oldBlankCount = await oldBlankRows.count();
+          await timeIdleNewSessionClick(page, newConversation);
+          const local = localSessionDraft(page);
+          const draftBox = local.getByRole('textbox');
           expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(0);
+          expect(
+            await page.getByRole('tree', { name: '员工与工作' }).innerText(),
+          ).toBe(beforeDraft);
+          await draftBox.fill('这条首问留在本地草稿');
+          const draftSend = local.getByRole('button', { name: '发送消息' });
+          // Two synchronous gestures share a single creation, even before React paints busy.
+          await draftSend.evaluate((button: HTMLButtonElement) => {
+            button.click();
+            button.click();
+          });
+          await expect
+            .poll(() => page.evaluate(() => window.__a6Creation!.count))
+            .toBe(1);
+          await page.evaluate(() => {
+            window.__a6Creation!.receipt.reject(
+              Error('explicit local creation failure'),
+            );
+            window.__a6Creation!.receipt = Promise.withResolvers<string>();
+            window.__a6Creation!.claim = true;
+          });
+          await local
+            .getByRole('alert')
+            .getByText('暂时无法创建会话。可以重试。')
+            .waitFor();
+          expect(await draftBox.inputValue()).toBe('这条首问留在本地草稿');
+          await local
+            .getByRole('button', { name: '重试', exact: true })
+            .click();
+          await expect
+            .poll(() => page.evaluate(() => window.__a6Creation!.count))
+            .toBe(2);
+          expect(await oldBlankRows.count()).toBe(oldBlankCount);
           await selectThread('b');
           await editor(b.nativeSessionId).waitFor();
           await editor(b.nativeSessionId).fill(
             '用草稿保留尚未开始的员工 B 会话',
           );
           await newConversation.click();
-          const pendingWelcome = page.getByRole('region', {
-            name: '新建对话',
-            exact: true,
-          });
-          await pendingWelcome
-            .getByRole('status', { name: '正在创建会话' })
-            .waitFor();
-          expect(await pendingWelcome.getByRole('textbox').count()).toBe(0);
-          const placeholder = page.getByRole('treeitem', {
-            name: /^新建对话/,
-            selected: true,
-          });
-          await placeholder.waitFor();
-          expect(await rowStyle(placeholder)).toEqual(selectedStyle);
-          await placeholder.getByText('刚刚', { exact: true }).waitFor();
-          await page.emulateMedia({ reducedMotion: 'reduce' });
-          expect(
-            await pendingWelcome
-              .locator('[data-guide-page="industry"] > span')
-              .first()
-              .evaluate((element) => getComputedStyle(element).animationName),
-          ).toBe('none');
-          await page.emulateMedia({ reducedMotion: 'no-preference' });
-          await newConversation.click();
-          expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(1);
-          await page.evaluate(async () => {
-            const creation = window.__a6Creation!;
-            creation.receipt.resolve('thread-a');
-            await creation.receipt.promise;
-            creation.receipt = Promise.withResolvers<string>();
-          });
-          await pendingWelcome.waitFor({ state: 'hidden' });
-          await selectThread('b');
-          await editor(b.nativeSessionId).waitFor();
-          await newConversation.click();
-          expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(2);
+          await draftBox.waitFor();
           await page.evaluate(() => {
-            window.__a6Observed!.cancelNavigation();
-            const creation = window.__a6Creation!;
-            creation.abandoned = creation.receipt;
-            creation.receipt = Promise.withResolvers<string>();
+            window.__a6Creation!.receipt.resolve('reference-a');
+            delete window.__a6Creation;
           });
-          await newConversation.click();
-          expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(3);
-          await page.evaluate(async () => {
-            const creation = window.__a6Creation!;
-            creation.abandoned!.resolve('reference-a');
-            await creation.abandoned!.promise;
-          });
-          const pendingComposer = page.locator(
-            `[data-conversation-session="${a.nativeSessionId}"] [data-composer-input]`,
-          );
-          await pendingWelcome.waitFor();
-          expect(await pendingComposer.isVisible()).toBe(false);
+          expect(await draftBox.inputValue()).toBe('');
           expect(await editor(a.referenceNativeSessionId).isVisible()).toBe(
             false,
           );
-          await page.evaluate(() => {
-            window.__a6Creation!.receipt.resolve('thread-a');
-            delete window.__a6Creation;
-          });
+          await selectThread('a');
           await editor(a.nativeSessionId).waitFor();
+          expect(await editor(a.nativeSessionId).textContent()).toBe(
+            originalDraft,
+          );
           await editor(a.nativeSessionId).fill(
             '用草稿保留尚未开始的员工 A 会话',
           );
@@ -3705,7 +3680,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 {
                   workspaceId,
                   employeeInstanceId: target.employeeInstanceId,
-                  title: '新会话',
+                  title: dEntryNewSessionTitle,
                 },
                 { executionGeneration: '4.0', sessionId: operationId },
               );
@@ -3735,7 +3710,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               directory.workspace.sessions.push({
                 ...previous,
                 id: threadId,
-                title: '新会话',
+                title: dEntryNewSessionTitle,
               });
               directory.roots.push(root);
               directory.revision++;
@@ -4237,7 +4212,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const fields = JSON.parse(
                   Buffer.concat(input).toString('utf8'),
                 );
-                const result = await workerPost(operation, fields, session);
+                const forwarded =
+                  operation === 'select'
+                    ? accountDraftSelection(fields, request.headers.cookie)
+                    : fields;
+                const result = await workerPost(operation, forwarded, session);
                 const bytes = Buffer.from(await result.arrayBuffer());
                 const contentType =
                   result.headers.get('content-type') ??
@@ -11270,17 +11249,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
           let created: (typeof explicitCreates)[number];
           try {
+            // Automation still opens a real blank conversation explicitly.
+            // Keep the existing slow receipt, catalog and native mount assertions
+            // on that entry point independently of the local sidebar draft.
+            await sidebar
+              .getByRole('button', { name: '自动化任务', exact: true })
+              .click();
             await page
-              .getByRole('button', { name: /和 产品策划 开新会话/ })
+              .getByTestId('task-manager-page')
+              .getByRole('button', {
+                name: /^新建(?:自动化任务)?$/,
+              })
+              .filter({ visible: true })
+              .first()
+              .click();
+            await page
+              .getByRole('dialog', { name: '选择员工' })
+              .getByRole('button', { name: '产品策划', exact: true })
               .click();
             const receiptRevision = await waitForAccountFixture(
               'new-session creation',
               creationPersisted.promise,
             );
-            for (let click = 1; click < 10; click++)
-              await page
-                .getByRole('button', { name: /和 产品策划 开新会话/ })
-                .click();
             expect(explicitCreates).toHaveLength(1);
             created = explicitCreates[0]!;
             holdTeamRenewal = {
@@ -11415,21 +11405,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             unlistedThread = undefined;
             directory.revision++;
             await publishFixtureDirectory(browserDirectory());
-            const readyWidth = (await guide
-              .locator('[data-guide-pages]')
-              .boundingBox())!.width;
-            expect(Math.abs(readyWidth - pendingWidth)).toBeLessThanOrEqual(
-              0.5,
-            );
-            await page.setViewportSize(compactViewport);
-            await expect
-              .poll(async () => {
-                const width = (await guide
-                  .locator('[data-guide-pages]')
-                  .boundingBox())!.width;
-                return Math.abs(width - compactPendingWidth);
-              })
-              .toBeLessThanOrEqual(0.5);
             await page.evaluate(
               ({ key, previous }) => {
                 if (previous === null) localStorage.removeItem(key);
@@ -11438,51 +11413,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               { key: widthPreference, previous: originalWidthPreference },
             );
             await page.setViewportSize(originalViewport);
-            const plus = page.getByRole('button', {
-              name: /和 产品策划 开新会话/,
-            });
-            const openingDraft = '会话就绪后写下这条草稿';
-            const pendingIntentReads = await page.evaluateHandle((threadId) => {
-              const port = window.__ALLRICE_ACCOUNT_WORKBENCH__!;
-              const original = port.blankCreationIntent!;
-              const hold = Promise.withResolvers<void>();
-              let reads = 0;
-              port.blankCreationIntent = async (root) => {
-                const phase = await original.call(port, root);
-                if (root.target.threadId === threadId) {
-                  reads++;
-                  await hold.promise;
-                  // The entry route can prepare an empty native root before it
-                  // has a browser-side creation intent.
-                  return undefined;
-                }
-                return phase;
-              };
-              return {
-                reads: () => reads,
-                release() {
-                  port.blankCreationIntent = original;
-                  hold.resolve();
-                },
-              };
-            }, created.threadId);
-            try {
-              await plus.click();
-              await plus.click();
-              await expect
-                .poll(() => pendingIntentReads.evaluate((gate) => gate.reads()))
-                .toBe(2);
-              await editor(created).fill(openingDraft);
-            } finally {
-              await pendingIntentReads.evaluate((gate) => gate.release());
-              await pendingIntentReads.dispose();
-            }
-            await waitForThreadAddress(created.threadId);
-            await expect
-              .poll(() => editor(created).textContent())
-              .toBe(openingDraft);
-            await clearGuideDraft(editor(created));
-            expect(explicitCreates).toHaveLength(1);
             // The sibling root's ON state must not leak into the first paint.
             await composerTeam
               .and(page.locator('[aria-checked="false"]:disabled'))
@@ -11596,6 +11526,33 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             JSON.stringify(selectionEvents),
           );
           await closeTeamGuide();
+          // The local guide and input stay on the same column at a compact width.
+          await page.setViewportSize(compactViewport);
+          await page.locator('[data-sidebar-collapsed]').first().waitFor();
+          await page
+            .getByRole('button', { name: '展开侧边栏', exact: true })
+            .click();
+          const plus = page.getByRole('button', {
+            name: /和 产品策划 开新会话/,
+          });
+          await plus.waitFor();
+          const openingDraft = '会话就绪后写下这条草稿';
+          await editor(created).fill(openingDraft);
+          await timeIdleNewSessionClick(page, plus);
+          const local = localSessionDraft(page);
+          const localCards = (await local
+            .locator('[data-guide-pages]')
+            .boundingBox())!;
+          const localComposer = (await local.locator('form').boundingBox())!;
+          expect(localCards.x).toBeCloseTo(localComposer.x, 0);
+          expect(localCards.width).toBeCloseTo(localComposer.width, 0);
+          expect(await local.getByRole('textbox').inputValue()).toBe('');
+          expect(explicitCreates).toHaveLength(1);
+          await sessionRow(created.threadId).click();
+          await editor(created).waitFor();
+          expect(await editor(created).textContent()).toBe(openingDraft);
+          await clearGuideDraft(editor(created));
+          await page.setViewportSize(originalViewport);
           await composerTeamState(false).waitFor();
           expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
             true,
@@ -11742,6 +11699,122 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /选择模型，当前.*Codex OAuth.*High/,
           });
           await selectedModel.waitFor();
+          async function readFixtureTeamIntent(
+            binding: Awaited<ReturnType<typeof authorizeFixturePrompt>>,
+          ) {
+            const rootSessionId = binding.nativeSessionId;
+            const epoch = await db.begin((tx) =>
+              readTeamTaskPluginGrant(tx, binding),
+            );
+            const saved =
+              epoch && antEpochs.get(rootSessionId) === epoch
+                ? antPreferences.get(rootSessionId)
+                : undefined;
+            return saved?.enabled && epoch
+              ? {
+                  rootSessionId,
+                  enabled: true as const,
+                  preferenceRevision: saved.revision,
+                  grantEpoch: epoch,
+                }
+              : {
+                  rootSessionId,
+                  enabled: false as const,
+                  preferenceRevision: saved?.revision ?? 0,
+                };
+          }
+
+          function startDraftPromptRuntime() {
+            const accepted = new Map<
+              string,
+              Extract<DEntryTaskInboxReceipt, { kind: 'accepted' }>
+            >();
+            const next = createAccountTaskRuntime({
+              host: hostKey,
+              lifetime: active,
+              store: accountStore,
+              authorizePrompt: authorizeFixturePrompt,
+              readTeamIntent: readFixtureTeamIntent,
+              businessProof: {
+                assertSource: unexpected,
+                assertBuiltinModule: unexpected,
+                assertScheduleAdmission: unexpected,
+              },
+              ports: {
+                sessionAuthority: {
+                  async dispatch(login, _host, _target, id, signal, send) {
+                    const { preset } = await authorizeFixturePrompt(login, id);
+                    return send(id, signal, {
+                      current: preset,
+                      currentContext: async () => login,
+                    });
+                  },
+                },
+                sessionNative: {
+                  ensurePreset: unexpected,
+                  create: unexpected,
+                  inspect: unexpected,
+                  selectBlankPreset: unexpected,
+                },
+                recoveryAuthority: { withCurrent: unexpected },
+                nativeInbox: {
+                  async send(task, signal) {
+                    await expect(
+                      guestRpc('session/prompt', {
+                        request: task.input.request,
+                      }),
+                    ).resolves.toEqual({ accepted: true });
+                    signal.throwIfAborted();
+                    const id = task.attempt!.attemptId;
+                    const receipt = {
+                      kind: 'accepted' as const,
+                      executionId: task.id,
+                      attemptId: id,
+                      receiptId: id,
+                      messageId: id,
+                      cursor: 1,
+                    };
+                    accepted.set(task.id, receipt);
+                    return receipt;
+                  },
+                  async observe(task) {
+                    const receipt = accepted.get(task.id);
+                    if (!receipt) return { kind: 'unknown' };
+                    // This fixture owns the queue lifecycle after genuine Guest intake.
+                    return {
+                      ...receipt,
+                      kind: 'succeeded',
+                      acceptance: receipt,
+                      terminalTurn: 1,
+                    };
+                  },
+                  resume: unexpected,
+                },
+              },
+            });
+            taskForBrowserRpc = taskRuntime = next;
+            return next;
+          }
+
+          async function expectDraftTeamMode(
+            nativeSessionId: string,
+            enabled: boolean,
+          ) {
+            await expect
+              .poll(async () => {
+                const rows = await db<{ input: Record<string, unknown> }[]>`
+                select input from allrice_d_entry_task_queue
+                where native_session_id=${nativeSessionId}
+                  and employee_instance_id=${employeeInstanceId}
+                  and login_session_id=${login.id}`;
+                return rows.map(
+                  ({ input }) =>
+                    readDEntryAdmittedTeamIntent(input, nativeSessionId)
+                      ?.enabled,
+                );
+              })
+              .toEqual([enabled]);
+          }
           // A rejected submission keeps its original draft. An explicit plus
           // starts another conversation even if native history is still blank.
           const rejectedQuestion = '请保留这条明确未接收的首问。';
@@ -11749,11 +11822,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const rejectFirstPrompt = async (route: Route) => {
             const data = route.request().postDataJSON();
             if (data?.endpoint !== 'session/prompt') return route.fallback();
-            expect(data.timingId).toBe(creationIntent?.timingId);
             const { rpcId, payload } = JSON.parse(data.envelope);
             const request = payload.args.request;
+            if (request.sessionId !== created.nativeSessionId)
+              return route.fallback();
+            expect(data.timingId).toBe(creationIntent?.timingId);
             rejectedRequestId = request.requestId;
-            expect(request.sessionId).toBe(created.nativeSessionId);
             await route.fulfill({
               json: {
                 type: 'server-response',
@@ -11809,39 +11883,116 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             };
             await page.route(selectUrl, failOpen);
             try {
-              await plus.click();
-              await sidebar
-                .getByText('暂时无法打开会话。', { exact: true })
-                .waitFor();
+              const local = localSessionDraft(page);
+              const text =
+                '请按资料原有次序核对这份清单并列出待复核项目，保留每条出处和原始措辞以供同事确认';
+              await timeIdleNewSessionClick(page, plus);
+              expect(explicitCreates).toHaveLength(1);
+              const localTeam = local.getByRole('switch', {
+                name: '当前会话的团队任务',
+              });
+              await localTeam.waitFor();
+              expect(await localTeam.getAttribute('aria-checked')).toBe('true');
+              // The held history fixture has no authorized current catalog
+              // to lend to this draft. It can still send with the default.
+              await expect
+                .poll(() =>
+                  local.getByLabel('选择模型', { exact: true }).isDisabled(),
+                )
+                .toBe(true);
+              await local.getByRole('textbox').fill(text);
+              await local.getByRole('button', { name: '发送消息' }).click();
+              const recheck = local.getByRole('button', {
+                name: '核对状态',
+                exact: true,
+              });
+              await recheck.waitFor();
               const [failedId] = creationAttempts;
               expect(failedId).toEqual(expect.any(String));
               expect(creationAttempts).toEqual([failedId, failedId]);
               expect(failedId).not.toBe(created.threadId);
               expect(explicitCreates).toHaveLength(2);
-              const start = performance.now();
-              await plus.click();
-              await expect.poll(() => explicitCreates.length).toBe(2);
+              expect(await sessionRow(failedId!).count()).toBe(0);
+              expect(await local.getByRole('textbox').inputValue()).toBe(text);
+
+              const promptArrived = Promise.withResolvers<void>();
+              const releasePrompt = Promise.withResolvers<void>();
+              let nativePrompts = 0;
               const recovered = explicitCreates[1]!;
-              await waitForThreadAddress(recovered.threadId);
-              await editor(recovered).waitFor();
-              console.info(
-                'PR-10B new conversation after failed open (ms)',
-                Math.round(performance.now() - start),
-              );
-              expect(recovered.threadId).toBe(failedId);
-              expect(creationAttempts).toEqual([failedId, failedId, failedId]);
-              expect(recovered.employeeInstanceId).toBe(
-                created.employeeInstanceId,
-              );
-              await plus.click();
-              await expect
-                .poll(() =>
-                  editor(recovered).evaluate(
-                    (node) => document.activeElement === node,
-                  ),
-                )
-                .toBe(true);
-              expect(explicitCreates).toHaveLength(2);
+              await taskQueue.configureAccount(viewerId, 2);
+              const draftRuntime = startDraftPromptRuntime();
+              const holdFirst = async (route: Route) => {
+                const body = route.request().postDataJSON();
+                if (body.endpoint !== 'session/prompt' || body.promptReceipt)
+                  return route.fallback();
+                const { request } = JSON.parse(body.envelope).payload.args;
+                if (request.sessionId !== recovered.nativeSessionId)
+                  return route.fallback();
+                nativePrompts++;
+                expect(request.content).toEqual([{ type: 'text', text }]);
+                expect(
+                  antPreferences.get(recovered.nativeSessionId)?.enabled,
+                ).toBe(true);
+                expect(
+                  antPreferences.get(created.nativeSessionId)?.enabled,
+                ).toBe(true);
+                promptArrived.resolve();
+                await releasePrompt.promise;
+                return route.fallback();
+              };
+              await page.route(teamRpcUrl, holdFirst);
+              try {
+                await local
+                  .getByRole('button', { name: '核对状态', exact: true })
+                  .click();
+                await waitForAccountFixture(
+                  'draft first prompt handed to the new native root',
+                  promptArrived.promise,
+                );
+                expect(recovered.threadId).toBe(failedId);
+                expect(creationAttempts).toEqual([failedId, failedId]);
+                expect(recovered.employeeInstanceId).toBe(
+                  created.employeeInstanceId,
+                );
+                const recoveredRow = sessionRow(recovered.threadId);
+                const expectedTitle =
+                  Array.from(text).slice(0, 36).join('') + '…';
+                await expect
+                  .poll(async () =>
+                    (await recoveredRow.count())
+                      ? (await recoveredRow.innerText()).split('\n')[0]
+                      : '',
+                  )
+                  .toBe(expectedTitle);
+                await waitForThreadAddress(recovered.threadId);
+                expect(nativePrompts).toBe(1);
+                releasePrompt.resolve();
+                await expectDraftTeamMode(recovered.nativeSessionId, true);
+                await page
+                  .locator(
+                    `[data-conversation-session="${recovered.nativeSessionId}"]`,
+                  )
+                  .getByText(text, { exact: true })
+                  .first()
+                  .waitFor();
+                expect(
+                  await page.getByText('消息已接收。', { exact: true }).count(),
+                ).toBe(0);
+                const nativeEditor = editor(recovered);
+                await expect.poll(() => nativeEditor.isEditable()).toBe(true);
+                await nativeEditor.focus();
+                const renamed = '已核对的清单';
+                await renameAccountSessionFromConversation(page, renamed);
+                await recoveredRow
+                  .getByText(renamed, { exact: true })
+                  .waitFor();
+                expect(nativePrompts).toBe(1);
+                expect(explicitCreates).toHaveLength(2);
+              } finally {
+                releasePrompt.resolve();
+                await page.unroute(teamRpcUrl, holdFirst);
+                await draftRuntime.close();
+              }
             } finally {
               await page.unroute(selectUrl, failOpen);
             }
@@ -12262,28 +12413,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             lifetime: active,
             store: accountStore,
             authorizePrompt: authorizeFixturePrompt,
-            async readTeamIntent(binding) {
-              const rootSessionId = binding.nativeSessionId;
-              const epoch = await db.begin((tx) =>
-                readTeamTaskPluginGrant(tx, binding),
-              );
-              const saved =
-                epoch && antEpochs.get(rootSessionId) === epoch
-                  ? antPreferences.get(rootSessionId)
-                  : undefined;
-              return saved?.enabled && epoch
-                ? {
-                    rootSessionId,
-                    enabled: true,
-                    preferenceRevision: saved.revision,
-                    grantEpoch: epoch,
-                  }
-                : {
-                    rootSessionId,
-                    enabled: false,
-                    preferenceRevision: saved?.revision ?? 0,
-                  };
-            },
+            readTeamIntent: readFixtureTeamIntent,
             businessProof: {
               assertSource: unexpected,
               assertBuiltinModule: unexpected,
@@ -12468,8 +12598,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await taskForBrowserRpc.close();
           }
           phase = 'warm-idle-new-session';
-          // Each completed conversation gives the plus action an idle,
-          // historical anchor and a new creation intent of its own.
+          // Exercise the local draft from several idle historical roots.
           const measureDistribution =
             process.env.ALLRICE_RUN_IDLE_OPEN_SAMPLES === '1';
           const warmRoots = [...cohortRoots.values()];
@@ -12489,13 +12618,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await timeIdleNewSessionClick(
                 page,
                 page.getByRole('button', { name: /和 产品策划 开新会话/ }),
-                prior.nativeSessionId,
               ),
             );
-            expect(explicitCreates).toHaveLength(createdBeforeClick + 1);
-            // Let the new root finish its background Team read before
-            // establishing the next warm idle starting point.
-            await composerTeamState(false).waitFor();
+            expect(explicitCreates).toHaveLength(createdBeforeClick);
           }
           const sorted = durations.toSorted((a, b) => a - b);
           const p50 = sorted[Math.ceil(sorted.length * 0.5) - 1]!;
@@ -12506,9 +12631,81 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             p95,
           });
           if (measureDistribution) {
-            expect(p50).toBeLessThan(1_000);
-            expect(p95).toBeLessThan(1_500);
+            expect(p50).toBeLessThan(200);
+            expect(p95).toBeLessThan(200);
           }
+          phase = 'draft-team-disabled';
+          const offDraft = localSessionDraft(page);
+          const offSwitch = offDraft.getByRole('switch', {
+            name: '当前会话的团队任务',
+          });
+          await offSwitch.waitFor();
+          expect(await offSwitch.getAttribute('aria-checked')).toBe('true');
+          await offSwitch.click();
+          expect(await offSwitch.getAttribute('aria-checked')).toBe('false');
+          const offText = '请单独整理这份资料，保留每条记录的来源。';
+          await offDraft.getByRole('textbox').fill(offText);
+          const offRuntime = startDraftPromptRuntime();
+          const creationsBeforeOff = explicitCreates.length;
+          const replayAttempts: string[] = [];
+          const denyFirst = async (route: Route) => {
+            const data = route.request().postDataJSON();
+            if (isCreation(route.request())) {
+              replayAttempts.push(data.operationId);
+              if (replayAttempts.length === 1)
+                return route.fulfill({ status: 403 });
+            }
+            if (
+              replayAttempts.length === 1 &&
+              data.selection.threadId === replayAttempts[0]
+            ) {
+              const { cookie } = await route.request().allHeaders();
+              if (
+                !cookie?.includes(
+                  `allrice-draft-replay-${data.selection.threadId}=`,
+                )
+              )
+                return route.fulfill({ status: 404 });
+              replayAttempts.push(data.selection.threadId);
+            }
+            return route.fallback();
+          };
+          await page.route(selectUrl, denyFirst);
+          try {
+            await offDraft.getByRole('button', { name: '发送消息' }).click();
+            await offDraft.getByRole('button', { name: '核对状态' }).click();
+            const replay = offDraft.getByRole('button', { name: '重试原请求' });
+            await replay.waitFor();
+            expect(await offDraft.getByRole('textbox').inputValue()).toBe(
+              offText,
+            );
+            expect(await offSwitch.getAttribute('aria-checked')).toBe('false');
+            expect(explicitCreates).toHaveLength(creationsBeforeOff);
+            expect(replayAttempts).toHaveLength(1);
+            await replay.click();
+            await expect.poll(() => replayAttempts.length).toBe(2);
+            await expect
+              .poll(() => explicitCreates.length)
+              .toBe(creationsBeforeOff + 1);
+          } finally {
+            await page.unroute(selectUrl, denyFirst);
+          }
+          await expect
+            .poll(() => explicitCreates.length)
+            .toBe(creationsBeforeOff + 1);
+          const offRoot = explicitCreates.at(-1)!;
+          expect(replayAttempts).toEqual([offRoot.threadId, offRoot.threadId]);
+          await waitForThreadAddress(offRoot.threadId);
+          await expectDraftTeamMode(offRoot.nativeSessionId, false);
+          await page
+            .locator(`[data-conversation-session="${offRoot.nativeSessionId}"]`)
+            .getByText(offText, { exact: true })
+            .first()
+            .waitFor();
+          expect(
+            antPreferences.get(offRoot.nativeSessionId)?.enabled ?? false,
+          ).toBe(false);
+          await offRuntime.close();
           await navigateTo(createdUrl);
           await createdEditor.waitFor();
           await teamReady.waitFor();

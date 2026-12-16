@@ -1,13 +1,21 @@
 import { useSyncExternalStore } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import { Switch, Toast } from '@deepseek-ai/dsh-client-ui-primitives';
+import type { AccountAntCollabViewState } from '@allrice/contracts';
 import styles from './employee-ant-collab.module.css';
 import {
   requestTeamTaskPlugin,
+  teamTaskPluginClient,
   watchTeamTaskPluginChanges,
 } from './employee-team-task-plugin-http';
-import { VocationalSkillRequestError } from './employee-vocational-skills-http';
-import type { NewSessionGuideSources } from './employee-new-session-guide-catalog';
+import {
+  VocationalSkillRequestError,
+  type VocationalSkillScope,
+} from './employee-vocational-skills-http';
+import {
+  watchGuidePluginInstallation,
+  type NewSessionGuideSources,
+} from './employee-new-session-guide-catalog';
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
@@ -20,6 +28,23 @@ const teamGrantRefreshMs = 2_000;
 const teamGrantResponseMs = 8_000;
 const teamAvailabilityRefreshMs = 10_000;
 const maxReceiptReadFailures = 3;
+
+export function watchDraftTeamTask(
+  scope: VocationalSkillScope,
+  lifetime: AbortSignal,
+  report: (allowed: boolean) => void,
+) {
+  watchGuidePluginInstallation(
+    teamTaskPluginClient,
+    scope,
+    lifetime,
+    (_, allowed) => report(allowed),
+    {
+      current: () => true,
+      subscribe: () => () => {},
+    },
+  );
+}
 
 function teamTaskDenied(error: unknown) {
   return (
@@ -39,12 +64,18 @@ export interface EmployeeTeamTaskDock {
     enabled: boolean | undefined;
     busy: boolean;
     preferenceVersion: number;
+    preference?: AccountAntCollabViewState;
   };
   subscribe(listener: () => void): () => void;
+  readPreference(
+    owns: EmployeeAccountActiveRoot,
+    caller: AbortSignal,
+  ): Promise<AccountAntCollabViewState | undefined>;
   setEnabled(
     owns: EmployeeAccountActiveRoot,
     enabled: boolean,
     caller?: AbortSignal,
+    expected?: Pick<AccountAntCollabViewState, 'grantEpoch' | 'revision'>,
   ): Promise<boolean>;
   retry(owns: EmployeeAccountActiveRoot): void;
 }
@@ -114,6 +145,7 @@ export function bindEmployeeAntCollab(
     root: current,
     installed,
     enabled: state?.enabled,
+    preference: state,
     busy: busy || !!selectedIntent(),
     granted,
     historyGrant,
@@ -512,13 +544,17 @@ export function bindEmployeeAntCollab(
     owns: EmployeeAccountActiveRoot,
     enabled: boolean,
     caller?: AbortSignal,
+    expected?: Pick<Preference, 'grantEpoch' | 'revision'>,
   ) {
     if (
       !ownsCurrent(owns) ||
       !granted ||
       snapshot.busy ||
       !state ||
-      caller?.aborted
+      caller?.aborted ||
+      (expected &&
+        (state.grantEpoch !== expected.grantEpoch ||
+          state.revision !== expected.revision))
     )
       return false;
     if (state.enabled !== enabled) await load(enabled, caller);
@@ -751,6 +787,42 @@ export function bindEmployeeAntCollab(
   return {
     subscribe,
     getSnapshot: () => snapshot,
+    async readPreference(owns, caller) {
+      if (
+        !ownsCurrent(owns) ||
+        !granted ||
+        !read ||
+        caller.aborted ||
+        snapshot.busy
+      )
+        return;
+      const owner = read;
+      const version = preferenceVersion;
+      const previous = state;
+      const signal = AbortSignal.any([
+        owns.signal,
+        owner.signal,
+        caller,
+        AbortSignal.timeout(teamGrantResponseMs),
+      ]);
+      const next = await readOrWrite(owns.root.target, undefined, signal);
+      if (
+        !signal.aborted &&
+        ownsCurrent(owns) &&
+        granted &&
+        !snapshot.busy &&
+        read === owner &&
+        version === preferenceVersion &&
+        (!state ||
+          (state.grantEpoch === next.grantEpoch &&
+            state.revision <= next.revision)) &&
+        (state === previous ||
+          (state?.revision === next.revision &&
+            state.grantEpoch === next.grantEpoch &&
+            state.enabled === next.enabled))
+      )
+        return next;
+    },
     setEnabled,
     retry(owns) {
       if (ownsCurrent(owns)) void load();

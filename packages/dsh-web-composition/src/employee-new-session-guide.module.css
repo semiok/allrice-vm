@@ -1083,13 +1083,15 @@
   }
 }
 
-.pendingShell {
+.pendingShell,
+.draftShell {
   container-type: inline-size;
 }
 
-/* Keep the pending column on the native Conversation width contract even
+/* Keep the guide on the native Conversation width contract even
    when the workspace panel temporarily owns the main seat. */
-.pendingShell .column {
+.pendingShell .column,
+.draftShell .column {
   --dsh-composer-card-max-width: calc(
     var(--dsh-chat-user-width, clamp(680px, 64cqi, 920px)) + 32px
   );
@@ -1132,4 +1134,91 @@
   block-size: 88px;
   border-radius: var(--dsw-radius-xl);
   background: var(--ar-surface-hover);
+}
+
+.draftShell > .shell {
+  overflow: hidden;
+}
+
+.draftDock {
+  flex: none;
+  padding-block: 0 var(--ar-space-6);
+}
+
+.draftCard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ar-space-3);
+  padding: var(--ar-space-2);
+  border-radius: var(--dsw-radius-panel);
+  border: 1px solid var(--ar-border-subtle);
+  background: var(--ar-surface);
+  box-shadow: var(--dsw-elevation-soft);
+}
+
+.draftEditor {
+  display: grid;
+  grid-template-rows: minmax(36px, auto);
+  max-block-size: var(--dsh-composer-text-max-height, 30vh);
+  overflow: auto;
+  padding-inline: var(--ar-space-2);
+}
+
+.draftEditor textarea {
+  box-sizing: border-box;
+  min-inline-size: 0;
+  field-sizing: content;
+  padding-inline: 0;
+  border: 0;
+  resize: none;
+  color: var(--ar-text);
+  background: transparent;
+  font: var(--ar-font-label);
+}
+
+.draftControls,
+.draftTrailing,
+.draftFiles {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ar-space-1);
+}
+
+.draftTrailing {
+  margin-inline-start: auto;
+}
+
+.draftTeam {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ar-space-2);
+  padding-inline: var(--ar-space-2);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--ar-font-label);
+  white-space: nowrap;
+}
+
+.draftModel {
+  max-inline-size: min(32cqi, 220px);
+}
+
+.draftFiles {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.draftFiles li {
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+}
+
+@media (width < 768px) {
+  .draftDock {
+    /* Leave the existing fixed panel menu below the composer. */
+    padding-block-end: calc(
+      var(--ar-space-10) + var(--ar-space-4) + env(safe-area-inset-bottom)
+    );
+  }
 }

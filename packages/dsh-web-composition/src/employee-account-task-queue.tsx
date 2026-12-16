@@ -10,6 +10,7 @@ import {
   useEffect,
   useLayoutEffect,
   useRef,
+  useState,
   useSyncExternalStore,
 } from 'react';
 import { NativeTaskQueueStatus } from '../../../apps/web/app/chatflow/4.0/native-task-queue-status';
@@ -17,6 +18,7 @@ import { useNativeTaskQueue } from '../../../apps/web/lib/d-entry/use-native-tas
 import type { EmployeeAccountSelection } from './employee-account-workbench';
 import type { AccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench';
 import {
+  accountFirstPromptCheckingNoticeDelayMs,
   accountFirstPromptDisplayPhase,
   type AccountFirstPromptTracker,
 } from '../../../apps/web/lib/d-entry/account-first-prompt';
@@ -112,6 +114,7 @@ export function bindCancelledQueuedPromptConvergence(
     selection: EmployeeAccountSelection;
     queueReady?: WeakSet<AccountWorkbenchRoot>;
   },
+  submissionObservers?: WeakMap<AbortSignal, (requestId: string) => void>,
 ) {
   ctx.inject(['conversation', 'remote.session'], (scope) => {
     const conversation = scope.get('conversation') as
@@ -215,6 +218,7 @@ export function bindCancelledQueuedPromptConvergence(
                 handle.abandon();
                 throw Error('正在核对首条消息，请稍候。');
               }
+              if (signal) submissionObservers?.get(signal)?.(handle.requestId);
               activeSendRequests.add(handle.requestId);
               const snapshot =
                 typeof target.getSnapshot === 'function'
@@ -376,10 +380,13 @@ export function bindEmployeeAccountTaskQueue(
 ) {
   const refreshers = new Map<string, SessionTaskQueueRefreshHandle>();
   const queueReady = new WeakSet<AccountWorkbenchRoot>();
+  const queueReadyListeners = new Set<() => void>();
+  const submissionObservers = new WeakMap<AbortSignal, (id: string) => void>();
   bindCancelledQueuedPromptConvergence(
     ctx,
     refreshers,
     firstPrompt && { tracker: firstPrompt, selection, queueReady },
+    submissionObservers,
   );
   const publishIdleQueue = bindEmployeeTurnContinuation(ctx, selection, (id) =>
     refreshers.get(id)?.refreshNow(),
@@ -452,7 +459,10 @@ export function bindEmployeeAccountTaskQueue(
       )
         return;
       if (durablePrompt) firstPrompt?.restore(active.root, durablePrompt);
-      queueReady.add(active.root);
+      if (!queueReady.has(active.root)) {
+        queueReady.add(active.root);
+        queueReadyListeners.forEach((listener) => listener());
+      }
     }, [active, firstPrompt, durablePrompt, queue.view]);
     const requestId = localPrompt?.requestId ?? durablePrompt?.requestId;
     const receipt =
@@ -485,6 +495,29 @@ export function bindEmployeeAccountTaskQueue(
       localPrompt ?? undefined,
       receipt,
     );
+    const promptScope = active?.signal;
+    const checkingNoticeAt = localPrompt?.checkingNoticeAt;
+    const [visibleCheck, setVisibleCheck] = useState<{
+      requestId: string;
+      scope: AbortSignal;
+      noticeAt: number | undefined;
+    }>();
+    useEffect(() => {
+      if (phase !== 'checking' || !requestId || !promptScope) return;
+      const remaining =
+        checkingNoticeAt === undefined
+          ? accountFirstPromptCheckingNoticeDelayMs
+          : Math.max(0, Math.ceil(checkingNoticeAt - performance.now()));
+      const timer = setTimeout(() => {
+        if (!promptScope.aborted)
+          setVisibleCheck({
+            requestId,
+            scope: promptScope,
+            noticeAt: checkingNoticeAt,
+          });
+      }, remaining);
+      return () => clearTimeout(timer);
+    }, [phase, requestId, promptScope, checkingNoticeAt]);
     useEffect(() => {
       if (!active || !firstPrompt || !localPrompt || !received) return;
       if (localPrompt.phase !== 'failed')
@@ -614,33 +647,38 @@ export function bindEmployeeAccountTaskQueue(
       [renderFactorySlot],
     );
 
+    const showChecking =
+      phase === 'checking' &&
+      visibleCheck &&
+      requestId === visibleCheck.requestId &&
+      promptScope === visibleCheck.scope &&
+      checkingNoticeAt === visibleCheck.noticeAt &&
+      !visibleCheck.scope.aborted;
+    const showFailure =
+      (phase === 'rejected' && !received) ||
+      (phase === 'failed' && nativePrompt !== 'failed');
+    const showOptimisticPrompt =
+      (phase === 'checking' || phase === 'accepted' || phase === 'failed') &&
+      !received &&
+      !pendingSubmissions.some((row) => row.requestId === requestId);
+
     return target ? (
       <>
-        {!received && phase === 'rejected' && (
+        {phase && (showOptimisticPrompt || showFailure || showChecking) && (
           <FirstPromptDisplay phase={phase}>
-            <StatusNotice className={css.promptNotice} tone="danger">
-              首条消息未接收。若原消息带有附件，请重新添加后发送。
-            </StatusNotice>
-          </FirstPromptDisplay>
-        )}
-        {(phase === 'checking' ||
-          (phase === 'failed' && nativePrompt !== 'failed') ||
-          (!received && phase === 'accepted')) && (
-          <FirstPromptDisplay phase={phase}>
-            {!received &&
-              !pendingSubmissions.some(
-                (row) => row.requestId === requestId,
-              ) && <p data-role="user">{promptText || '含附件的消息'}</p>}
-            <StatusNotice
-              className={css.promptNotice}
-              tone={phase === 'failed' ? 'danger' : 'neutral'}
-            >
-              {phase === 'failed'
-                ? '首条消息处理失败。'
-                : phase === 'checking'
-                  ? '正在核对首条消息…'
-                  : '消息已接收。'}
-              {phase === 'checking' && (
+            {showOptimisticPrompt && (
+              <p data-role="user">{promptText || '含附件的消息'}</p>
+            )}
+            {showFailure && (
+              <StatusNotice className={css.promptNotice} tone="danger">
+                {phase === 'rejected'
+                  ? '首条消息未接收。若原消息带有附件，请重新添加后发送。'
+                  : '首条消息处理失败。'}
+              </StatusNotice>
+            )}
+            {showChecking && (
+              <StatusNotice className={css.promptNotice} tone="neutral">
+                正在核对首条消息…
                 <Button
                   variant="outline"
                   size="sm"
@@ -652,8 +690,8 @@ export function bindEmployeeAccountTaskQueue(
                 >
                   核对状态
                 </Button>
-              )}
-            </StatusNotice>
+              </StatusNotice>
+            )}
           </FirstPromptDisplay>
         )}
         <NativeTaskQueueStatus
@@ -720,4 +758,16 @@ export function bindEmployeeAccountTaskQueue(
       Queue,
     ),
   );
+  return {
+    observeSubmission(signal: AbortSignal, report: (id: string) => void) {
+      submissionObservers.set(signal, report);
+    },
+    ready(root: AccountWorkbenchRoot) {
+      return !firstPrompt || queueReady.has(root);
+    },
+    subscribe(listener: () => void) {
+      queueReadyListeners.add(listener);
+      return () => queueReadyListeners.delete(listener);
+    },
+  };
 }

@@ -1,8 +1,51 @@
+import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
-import { describe, expect, it } from 'vitest';
-import type { chromium as Chromium } from '../../../../worker/node_modules/playwright-core/index.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type {
+  Browser,
+  chromium as Chromium,
+} from '../../../../worker/node_modules/playwright-core/index.js';
 import { appearanceScript } from '../../../lib/theme/theme-script';
+import { GET as account } from './account/route';
+import EmployeeNativeEntryPage from './page';
+
+const { coldContext, coldSelection } = vi.hoisted(() => {
+  const selection = {
+    workspaceId: '11111111-1111-4111-8111-111111111111',
+    employeeInstanceId: '22222222-2222-4222-8222-222222222222',
+    threadId: '33333333-3333-4333-8333-333333333333',
+  };
+  return {
+    coldSelection: selection,
+    coldContext: {
+      actor: { type: 'user', id: '44444444-4444-4444-8444-444444444444' },
+      organizationId: '55555555-5555-4555-8555-555555555555',
+      sessionId: '66666666-6666-4666-8666-666666666666',
+      workspaceId: selection.workspaceId,
+    },
+  };
+});
+vi.mock('next/headers', () => ({
+  headers: async () => new Headers(),
+  cookies: async () => ({ get: () => ({ value: 'fixture-login' }) }),
+}));
+vi.mock('../../../lib/identity/session', async (original) => ({
+  ...(await original<object>()),
+  getRequestContext: async () => coldContext,
+  requireRequestContext: async () => coldContext,
+}));
+vi.mock('../../../lib/d-entry/entry-threads', async (original) => ({
+  ...(await original<object>()),
+  findDEntryEmployee: async () => coldSelection,
+}));
+vi.mock('../../../lib/d-entry/released-profile-assets', () => ({
+  readStartupProfileAssetUrls: async () => [],
+}));
+vi.mock('../../../lib/d-entry/native-worker', async (original) => ({
+  ...(await original<object>()),
+  requestAccountWorkbench: async () => Response.json({ state: 'preparing' }),
+}));
 
 const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
@@ -10,7 +53,11 @@ const suite =
     : describe.skip;
 
 suite('4.1 single-document workbench entry', () => {
-  it('keeps the waiting dialog centered when the page reserves a scrollbar gutter', async () => {
+  let browser: Browser;
+  let entryScript: string;
+  let entryStyles: string;
+
+  beforeAll(async () => {
     const require = createRequire(import.meta.url);
     const { build } = createRequire(require.resolve('tsx'))('esbuild');
     const {
@@ -31,6 +78,8 @@ suite('4.1 single-document workbench entry', () => {
           const path = location.pathname;
           if (path === '/onboarding') {
             createRoot(root).render(<EmployeeAccountInitialSetup organizationId="org" workspaceId="11111111-1111-4111-8111-111111111111" sessionId="login" startupAssets={[]} />);
+          } else if (window.coldOpening) {
+            createRoot(root).render(<EmployeeAccountOpening {...window.coldOpening} />);
           } else if (path === '/empty') {
             createRoot(root).render(<EmployeeFirstStart organizationId="org" workspaceId="workspace" viewerId="viewer" />);
           } else if (path === '/portal' || path === '/creating' || path === '/failed') {
@@ -59,17 +108,22 @@ suite('4.1 single-document workbench entry', () => {
       define: { 'process.env.NODE_ENV': '"production"' },
       loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
     });
-    const script = outputFiles.find(({ path }) => path.endsWith('.js'))!;
-    const styles = outputFiles.find(({ path }) => path.endsWith('.css'))!;
+    entryScript = outputFiles.find(({ path }) => path.endsWith('.js'))!.text;
+    entryStyles = outputFiles.find(({ path }) => path.endsWith('.css'))!.text;
     const { chromium }: { chromium: typeof Chromium } = createRequire(
       new URL('../../../../worker/package.json', import.meta.url),
     )('playwright-core');
-    const browser = await chromium.launch({
+    browser = await chromium.launch({
       executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
       ignoreDefaultArgs: ['--hide-scrollbars'],
     });
-    try {
-      for (const width of [1440, 390]) {
+  }, 30_000);
+
+  afterAll(() => browser?.close());
+
+  describe('first-entry layout and recovery', () => {
+    describe.each([1440, 390])('%i px viewport', (width) => {
+      it('keeps the waiting dialog centered when the page reserves a scrollbar gutter', async () => {
         const page = await browser.newPage({
           viewport: { width, height: 800 },
           colorScheme: 'light',
@@ -217,12 +271,12 @@ suite('4.1 single-document workbench entry', () => {
             if (path === '/entry.js')
               return route.fulfill({
                 contentType: 'text/javascript',
-                body: script.text,
+                body: entryScript,
               });
             if (path === '/entry.css')
               return route.fulfill({
                 contentType: 'text/css',
-                body: styles.text,
+                body: entryStyles,
               });
             return route.fulfill({
               contentType: 'text/html; charset=utf-8',
@@ -462,9 +516,98 @@ suite('4.1 single-document workbench entry', () => {
         } finally {
           await page.close();
         }
+      }, 30_000);
+    });
+  });
+
+  describe('bare account URL', () => {
+    it('recovers through discovery and preparation', async () => {
+      const page = await browser.newPage();
+      let origin: string;
+      let ready = false;
+      let bareRedirect: string | null = null;
+      let prepareCalls = 0;
+      const target =
+        '/chatflow/4.0/account?' + new URLSearchParams(coldSelection);
+      const server = createServer((incoming, outgoing) => {
+        void (async () => {
+          const url = new URL(incoming.url ?? '/', origin);
+          if (url.pathname === '/chatflow/4.0/account') {
+            if (!url.search) {
+              const response = await account(new Request(url));
+              bareRedirect = response.headers.get('location');
+              outgoing.writeHead(
+                response.status,
+                Object.fromEntries(response.headers),
+              );
+              return outgoing.end(await response.text());
+            }
+            expect(url.pathname + url.search).toBe(target);
+            expect(ready).toBe(true);
+            outgoing.setHeader('content-type', 'text/html; charset=utf-8');
+            return outgoing.end('<!doctype html><h1>员工工作台</h1>');
+          }
+          if (url.pathname === '/chatflow/4.0') {
+            expect(url.search).toBe('');
+            const opening = await EmployeeNativeEntryPage({
+              searchParams: Promise.resolve({}),
+            });
+            expect(opening.props).toMatchObject({ href: target });
+            outgoing.setHeader('content-type', 'text/html; charset=utf-8');
+            return outgoing.end(`<!doctype html><link rel="stylesheet" href="/entry.css"><div id="root"></div>
+              <script>window.coldOpening = ${JSON.stringify(opening.props)};</script><script type="module" src="/entry.js"></script>`);
+          }
+          if (url.pathname === '/api/v1/d-entry/account/prepare') {
+            const body = [];
+            for await (const bytes of incoming) body.push(bytes);
+            expect(JSON.parse(Buffer.concat(body).toString())).toEqual({
+              selection: coldSelection,
+            });
+            expect(incoming.headers['x-allrice-expected-session-id']).toBe(
+              coldContext.sessionId,
+            );
+            prepareCalls++;
+            outgoing.writeHead(200, { 'content-type': 'application/json' });
+            return outgoing.end(
+              JSON.stringify({ state: ready ? 'ready' : 'preparing' }),
+            );
+          }
+          if (url.pathname === '/entry.js' || url.pathname === '/entry.css') {
+            const loadScript = url.pathname.endsWith('.js');
+            outgoing.setHeader(
+              'content-type',
+              loadScript ? 'text/javascript' : 'text/css',
+            );
+            return outgoing.end(loadScript ? entryScript : entryStyles);
+          }
+          outgoing.writeHead(404).end();
+        })().catch((error: unknown) => {
+          outgoing.writeHead(500).end(String(error));
+        });
+      });
+      try {
+        await new Promise<void>((resolve) =>
+          server.listen(0, '127.0.0.1', resolve),
+        );
+        const address = server.address();
+        if (!address || typeof address === 'string')
+          throw Error('Cold entry fixture failed to listen');
+        origin = `http://127.0.0.1:${address.port}`;
+        await page.goto(origin + '/chatflow/4.0/account');
+        expect(bareRedirect).toBe('/chatflow/4.0');
+        await page
+          .getByRole('heading', { name: '正在启动工作空间…' })
+          .waitFor();
+        await expect.poll(() => prepareCalls).toBeGreaterThan(0);
+        expect(page.url()).toBe(origin + '/chatflow/4.0');
+        ready = true;
+        await page.getByRole('heading', { name: '员工工作台' }).waitFor();
+        expect(page.url()).toBe(origin + target);
+        expect(await page.getByRole('alert').count()).toBe(0);
+      } finally {
+        await page.close();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
       }
-    } finally {
-      await browser.close();
-    }
-  }, 30_000);
+    }, 30_000);
+  });
 });
