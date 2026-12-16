@@ -33,40 +33,15 @@ export function watchDraftTeamTask(
   lifetime: AbortSignal,
   report: (allowed: boolean) => void,
 ) {
-  const view = new AbortController();
   watchGuidePluginInstallation(
     teamTaskPluginClient,
     scope,
-    AbortSignal.any([lifetime, view.signal]),
+    lifetime,
     (_, allowed) => report(allowed),
     {
       current: () => true,
       subscribe: () => () => {},
     },
-  );
-  return () => view.abort();
-}
-
-export function DraftTeamTaskToggle({
-  enabled,
-  disabled,
-  change,
-}: {
-  enabled: boolean;
-  disabled: boolean;
-  change(value: boolean): void;
-}) {
-  return (
-    <label className={styles.toggle}>
-      <span>团队任务</span>
-      <Switch
-        label="当前会话的团队任务"
-        className={styles.switch}
-        checked={enabled}
-        disabled={disabled}
-        onChange={() => change(!enabled)}
-      />
-    </label>
   );
 }
 

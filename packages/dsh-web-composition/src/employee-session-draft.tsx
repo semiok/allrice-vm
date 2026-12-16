@@ -1,5 +1,4 @@
 import {
-  useEffect,
   useLayoutEffect,
   useRef,
   useSyncExternalStore,
@@ -8,8 +7,9 @@ import {
 } from 'react';
 import {
   IconChevronLeftOutlineRegular,
-  IconPlusOutlineRegular,
+  IconPaperclipOutlineRegular,
   IconSendOutlineRegular,
+  Switch,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   Button,
@@ -23,7 +23,6 @@ import {
 } from '@allrice/ui/workbench';
 import { DshTextarea } from '../../../apps/web/components/dsh-textarea';
 import type { DraftGuideInput } from './employee-new-session-guide';
-import { DraftTeamTaskToggle, watchDraftTeamTask } from './employee-ant-collab';
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
 import css from './employee-new-session-guide.module.css';
 
@@ -126,30 +125,22 @@ export class EmployeeSessionDraft {
 
 export function EmployeeSessionDraftView({
   draft,
-  teamAvailable,
   renderGuide,
   send,
   showSidebar,
 }: {
   draft: EmployeeSessionDraft;
-  teamAvailable: boolean;
   renderGuide(input: DraftGuideInput): ReactNode;
   send(): void;
   showSidebar(): void;
 }) {
   const input = useSyncExternalStore(draft.subscribe, draft.snapshot);
-  const editor = useRef<HTMLTextAreaElement>(null);
+  const field = useRef<HTMLDivElement>(null);
   const attachments = useRef<HTMLInputElement>(null);
   useLayoutEffect(() => {
-    if (!draft.signal.aborted) editor.current?.focus({ preventScroll: true });
+    if (!draft.signal.aborted)
+      field.current?.querySelector('textarea')?.focus({ preventScroll: true });
   }, [draft]);
-
-  useEffect(() => {
-    if (!teamAvailable) return;
-    return watchDraftTeamTask(draft.scope, draft.signal, (teamAllowed) =>
-      draft.patch({ teamAllowed }),
-    );
-  }, [draft, teamAvailable]);
 
   const editable = () => !draft.signal.aborted && !draft.snapshot().busy;
   const canSend =
@@ -171,7 +162,9 @@ export function EmployeeSessionDraftView({
           if (!editable()) return;
           const previous = draft.snapshot().text;
           draft.patch({ text: previous ? previous + '\n' + text : text });
-          editor.current?.focus({ preventScroll: true });
+          field.current
+            ?.querySelector('textarea')
+            ?.focus({ preventScroll: true });
         },
       })}
       <div className={`${css.column} ${css.draftDock}`}>
@@ -192,9 +185,8 @@ export function EmployeeSessionDraftView({
             if (canSend) send();
           }}
         >
-          <div className={css.draftEditor}>
+          <div className={css.draftEditor} ref={field}>
             <DshTextarea
-              ref={editor}
               data-composer-input=""
               aria-label="写下第一条消息"
               placeholder={`发消息给${draft.name}…`}
@@ -262,14 +254,20 @@ export function EmployeeSessionDraftView({
               disabled={input.busy}
               onClick={() => attachments.current?.click()}
             >
-              <IconPlusOutlineRegular size={16} />
+              <IconPaperclipOutlineRegular size={16} />
             </IconButton>
             {input.teamAllowed && (
-              <DraftTeamTaskToggle
-                enabled={input.teamEnabled !== false}
-                disabled={input.busy}
-                change={(teamEnabled) => draft.patch({ teamEnabled })}
-              />
+              <label className={css.draftTeam}>
+                <span>团队任务</span>
+                <Switch
+                  label="当前会话的团队任务"
+                  checked={input.teamEnabled !== false}
+                  disabled={input.busy}
+                  onChange={() =>
+                    draft.patch({ teamEnabled: input.teamEnabled === false })
+                  }
+                />
+              </label>
             )}
             <div className={css.draftTrailing}>
               <Select

@@ -1083,13 +1083,15 @@
   }
 }
 
-.pendingShell {
+.pendingShell,
+.draftShell {
   container-type: inline-size;
 }
 
-/* Keep the pending column on the native Conversation width contract even
+/* Keep the guide on the native Conversation width contract even
    when the workspace panel temporarily owns the main seat. */
-.pendingShell .column {
+.pendingShell .column,
+.draftShell .column {
   --dsh-composer-card-max-width: calc(
     var(--dsh-chat-user-width, clamp(680px, 64cqi, 920px)) + 32px
   );
@@ -1132,14 +1134,6 @@
   block-size: 88px;
   border-radius: var(--dsw-radius-xl);
   background: var(--ar-surface-hover);
-}
-
-.draftShell {
-  container-type: inline-size;
-  --dsh-composer-card-max-width: min(
-    var(--dsh-chat-user-width, 800px),
-    max(640px, 100cqi - 176px)
-  );
 }
 
 .draftShell > .shell {
@@ -1193,6 +1187,16 @@
 
 .draftTrailing {
   margin-inline-start: auto;
+}
+
+.draftTeam {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--ar-space-2);
+  padding-inline: var(--ar-space-2);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--ar-font-label);
+  white-space: nowrap;
 }
 
 .draftModel {

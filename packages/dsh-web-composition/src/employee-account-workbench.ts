@@ -3,7 +3,10 @@ import {
   bindEmployeeDetailPlugins,
   type EmployeePluginSelectionAdmission,
 } from './employee-detail-plugins';
-import { bindEmployeeAntCollab } from './employee-ant-collab.js';
+import {
+  bindEmployeeAntCollab,
+  watchDraftTeamTask,
+} from './employee-ant-collab.js';
 import { createElement, useSyncExternalStore, type ReactNode } from 'react';
 import {
   Button,
@@ -874,7 +877,6 @@ export function bindEmployeeAccountWorkbench(
         return createElement(EmployeeSessionDraftView, {
           key: owner.view.key,
           draft: owner.view,
-          teamAvailable: !!teamDock,
           renderGuide: (input) => guideCatalog?.renderDraft(input),
           send: () => void sendDraft(owner),
           showSidebar: () => native.layout.toggleSidebar(),
@@ -905,6 +907,12 @@ export function bindEmployeeAccountWorkbench(
         const { workspaceId } = workspace;
         const employee = employeeChoice(workspace, employeeInstanceId);
         if (!employee) return;
+        if (
+          draft?.view.scope.workspaceId === workspaceId &&
+          draft.view.scope.employeeInstanceId === employeeInstanceId &&
+          !draft.view.signal.aborted
+        )
+          return;
         const column = readConversationColumn();
         closeDraft();
         request?.controller.abort();
@@ -949,6 +957,10 @@ export function bindEmployeeAccountWorkbench(
         );
         native.layout.selectPanel(draftPanel);
         publish();
+        if (teamDock)
+          watchDraftTeamTask(view.scope, signal, (teamAllowed) =>
+            view.patch({ teamAllowed }),
+          );
         // Catalog metadata is scoped by the Host to its current root. Only
         // borrow it for the same employee version and recheck on the new root.
         const source = activeRoot();
@@ -1147,6 +1159,7 @@ export function bindEmployeeAccountWorkbench(
           )
             throw Error('Draft root changed');
           const ids = attachments.map(({ id }) => id);
+          const tracker = port.firstPrompt;
           const title = Array.from(text.trim().replace(/\s+/g, ' '));
           firstMessageTitles.set(
             root,
@@ -1163,11 +1176,17 @@ export function bindEmployeeAccountWorkbench(
             .catch((error: unknown) => {
               // A throw after submission may hide native intake. The original
               // tracker stays with this root and owns reconciliation.
-              const tracker = port.firstPrompt;
               if (!tracker || tracker.wasAccepted(root) || tracker.read(root))
                 return { kind: 'error' } as const;
               throw error;
             });
+          if (
+            outcome.kind === 'error' &&
+            tracker &&
+            !tracker.wasAccepted(root) &&
+            !tracker.read(root)
+          )
+            throw Error('Draft prompt unavailable');
           if (
             outcome.kind === 'error' &&
             !signal.aborted &&
@@ -1196,6 +1215,10 @@ export function bindEmployeeAccountWorkbench(
             if (owner.opening && getSelected()?.root !== owner.opening) {
               closeDraft();
               return;
+            }
+            if (owner.opening && firstMessageTitles.delete(owner.opening)) {
+              stagingThreads.add(owner.opening.target.threadId);
+              publish();
             }
             view.patch({
               busy: false,

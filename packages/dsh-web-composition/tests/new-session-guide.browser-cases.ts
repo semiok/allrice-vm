@@ -64,16 +64,27 @@ export async function timeIdleNewSessionClick(page: Page, plus: Locator) {
             document.activeElement !== textbox
           )
             return;
-          observer.disconnect();
+          dispose();
           measured.resolve(performance.now() - clickedAt);
         };
         const observer = new MutationObserver(measure);
+        function dispose() {
+          observer.disconnect();
+          document.removeEventListener('focusin', measure);
+          clearTimeout(timeout);
+        }
+        const timeout = setTimeout(() => {
+          dispose();
+          const textbox = editor();
+          measured.reject(
+            Error(
+              `Draft did not receive focus (editor=${!!textbox}, readOnly=${textbox?.readOnly}, focus=${document.activeElement?.tagName}).`,
+            ),
+          );
+        }, 1_000);
+        document.addEventListener('focusin', measure);
         observer.observe(document.body, { subtree: true, childList: true });
         requestAnimationFrame(measure);
-        setTimeout(() => {
-          observer.disconnect();
-          measured.resolve(Infinity);
-        }, 1_000);
       },
       { once: true, capture: true },
     );
