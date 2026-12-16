@@ -34,6 +34,7 @@ type NativeRoot = {
 
 type Trace = {
   events: string[];
+  rosterSettled(): number;
   attachments(): unknown;
 
   setTheme(value: 'light' | 'dark'): void;
@@ -218,11 +219,13 @@ async function accountBrowserBundle() {
           const mux = new URL('api/remote.mux', document.baseURI);
           mux.protocol = mux.protocol === 'https:' ? 'wss:' : 'ws:';
           profileTransport.transport.createWebSocket(mux.href);
+          let rosterSettled = 0;
           let granted = true;
           let grantEpoch = bootstrap.accountId;
           let teamState = { enabled: true, revision: 1 };
           window.__delegationNavigation = {
             target, workbench, events, directoryListeners, roster: board,
+            rosterSettled: () => rosterSettled,
             setTeamGrant(enabled) {
               granted = enabled;
               window.dispatchEvent(new Event('focus'));
@@ -235,6 +238,13 @@ async function accountBrowserBundle() {
           // The fixture explicitly reads team state on the native selection event.
           window.__ALLRICE_ACCOUNT_WORKBENCH__ = {
             ...workbench,
+            async readDelegationTeam(...args) {
+              try {
+                return await workbench.readDelegationTeam(...args);
+              } finally {
+                rosterSettled++;
+              }
+            },
             subscribeDirectory(listener) {
               const off = workbench.subscribeDirectory(listener);
               directoryListeners.add(listener);
@@ -1428,6 +1438,11 @@ suite(
       },
       {
         label:
+          'cancels a pending card open when the individual delegation is withdrawn',
+        modes: ['cardRevoked'] as const,
+      },
+      {
+        label:
           'restores colleague history and draft after switching the main session, subject to current team authority',
         modes: ['teamRestore'] as const,
       },
@@ -1514,8 +1529,11 @@ suite(
 
             for (const mode of modes) {
               const restoring = mode === 'teamRestore';
+              const revokedCard = mode === 'cardRevoked';
               const viaCard =
-                mode === 'cardDrawer' || mode === 'cardWorkspaceFallback';
+                mode === 'cardDrawer' ||
+                mode === 'cardWorkspaceFallback' ||
+                revokedCard;
               const teamFixture =
                 restoring || mode === 'teamSidebar' || mode === 'teamPromotion';
               const roster = teamFixture || viaCard;
@@ -1565,6 +1583,7 @@ suite(
               });
               const release = Promise.withResolvers<void>();
               const catalog = Promise.withResolvers<void>();
+              const releaseRoster = Promise.withResolvers<void>();
               let waitForCatalog = false;
               let catalogReads = 0;
               let teamEnabled = true;
@@ -1708,6 +1727,7 @@ suite(
                       ).toBe('1');
                       const removeColleague = reads.removeColleague;
                       if (viaCard) reads.sources.push(request.threadId);
+                      if (revokedCard) await releaseRoster.promise;
                       if (restoring) {
                         expect(serverThread).toBe(first.threadId);
                         reads.sources.push(request.threadId);
@@ -1757,13 +1777,17 @@ suite(
                       statusIds: [delegationId],
                     });
                     delegationRequests++;
+                    if (revokedCard && reads.sources.length) {
+                      await route.fulfill({ json: { statuses: [] } });
+                      return;
+                    }
                     await route.fulfill({
                       json: {
                         statuses: [
                           {
                             ...selection,
                             id: delegationId,
-                            state: 'succeeded',
+                            state: revokedCard ? 'running' : 'succeeded',
                             result: receiptMarkdown,
                           },
                         ],
@@ -1956,7 +1980,11 @@ suite(
                   expect(teamStatuses).toEqual([]);
                   continue;
                 }
-                if (mode === 'coldRootKnown' || mode === 'cardDrawer') {
+                if (
+                  mode === 'coldRootKnown' ||
+                  mode === 'cardDrawer' ||
+                  revokedCard
+                ) {
                   const send = page.getByRole('button', {
                     name: '发送消息',
                     exact: true,
@@ -1985,7 +2013,35 @@ suite(
                   await page
                     .getByRole('button', { name: '智能体团队', exact: true })
                     .waitFor();
-                  if (mode === 'cardDrawer') {
+                  if (revokedCard) {
+                    const main = page.url();
+                    await link.click();
+                    await expect
+                      .poll(() => reads.sources)
+                      .toEqual([first.threadId]);
+                    await page
+                      .getByText('暂时无法查看委派', { exact: true })
+                      .waitFor();
+                    releaseRoster.resolve();
+                    await page.waitForFunction(
+                      () => window.__delegationNavigation.rosterSettled() === 1,
+                    );
+                    await page.evaluate(
+                      () =>
+                        new Promise<void>((done) =>
+                          requestAnimationFrame(() =>
+                            requestAnimationFrame(() => done()),
+                          ),
+                        ),
+                    );
+                    expect(
+                      await page.getByRole('tab', { name: '数据分析' }).count(),
+                    ).toBe(0);
+                    expect(
+                      await page.locator('[data-team-conversation]').count(),
+                    ).toBe(0);
+                    expect(page.url()).toBe(main);
+                  } else if (mode === 'cardDrawer') {
                     await writeFile(
                       join(host.root, 'fixture-plugin/release-b'),
                       '',
@@ -2207,6 +2263,7 @@ suite(
                     JSON.stringify({ trace, teamStatuses, waiters: noWaiters }),
                 );
               } finally {
+                releaseRoster.resolve();
                 release.resolve();
                 catalog.resolve();
                 await page.context().close();

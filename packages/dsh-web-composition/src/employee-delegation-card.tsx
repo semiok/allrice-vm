@@ -143,7 +143,13 @@ export function bindEmployeeDelegationCard(
       };
     }, [id, observation, snapshot]);
 
-    useEffect(() => () => opening.current?.abort(), []);
+    useEffect(
+      () => () => {
+        opening.current?.abort();
+        opening.current = undefined;
+      },
+      [],
+    );
 
     async function openConversation(followWorkspace = false) {
       if (!visible || opening.current) return;
@@ -154,9 +160,17 @@ export function bindEmployeeDelegationCard(
         lifetime,
         ...(observation ? [observation] : []),
       ]);
+      // An individual withdrawal can replace the snapshot while the original
+      // observation signal still represents other authorized delegations.
+      const cancelIfWithdrawn = () => {
+        if (read.getSnapshot?.(id) !== observation) stop.abort();
+      };
+      const unsubscribe = read.subscribe?.(cancelIfWithdrawn);
       setPending(true);
       setNotice(undefined);
       try {
+        cancelIfWithdrawn();
+        signal.throwIfAborted();
         const value = await open(visible, signal, followWorkspace);
         if (value && !signal.aborted)
           setNotice({ value, snapshot: directory.getSnapshot(), observation });
@@ -166,8 +180,11 @@ export function bindEmployeeDelegationCard(
           setFailed(true);
         }
       } finally {
-        opening.current = undefined;
-        if (!stop.signal.aborted) setPending(false);
+        unsubscribe?.();
+        if (opening.current === stop) {
+          opening.current = undefined;
+          setPending(false);
+        }
       }
     }
 
