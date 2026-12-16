@@ -548,7 +548,9 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                 if (id !== '55555555-5555-4555-8555-555555555555')
                   throw Error('Unexpected native delegation receipt');
                 if (delegationStage === 3)
-                  throw Error('Recipient authority withdrawn');
+                  throw Object.assign(Error('Recipient authority withdrawn'), {
+                    name: 'DelegationStatusUnavailable',
+                  });
                 return {
                   id,
                   workspaceId,
@@ -1132,7 +1134,9 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           const receiptBody = page.getByText('同事完成了独立会话中的任务', {
             exact: true,
           });
-          const receiptToggle = page.getByText('查看任务回执', { exact: true });
+          const receiptToggle = page.getByRole('button', {
+            name: /^数据分析 · 团队任务/,
+          });
           const openDelegation = page.getByRole('button', {
             name: '打开数据分析的会话',
             exact: true,
@@ -1141,7 +1145,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await receiptBody.waitFor();
           await page.evaluate(() => window.__a6AdvanceDelegation());
           await openDelegation.click();
-          await page.getByText('暂时无法查看委派', { exact: true }).waitFor();
+          await page.getByText('已失去委派访问权限', { exact: true }).waitFor();
           await receiptBody.waitFor({ state: 'hidden' });
           await page.evaluate(() => {
             window.__a6AdvanceDelegation();
@@ -2185,7 +2189,9 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         await page
           .getByRole('button', { name: '打开运营助理的会话', exact: true })
           .waitFor();
-        await page.getByText('查看任务回执', { exact: true }).click();
+        await page
+          .getByRole('button', { name: /^运营助理 · 团队任务/ })
+          .click();
         await page.getByText('同事已完成独立复核。', { exact: true }).waitFor();
         const upgradeTurn = completedTurns.nth(turnsBeforeDelegating - 1);
         if ((await upgradeTurn.getAttribute('aria-expanded')) === 'false')
@@ -3565,7 +3571,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let fixtureHostThread = directory.roots[0]!.threadId;
           const focusFixtureRoot = (root: (typeof directory.roots)[number]) => {
             fixtureHostThread = root.threadId;
-            modelCarrier!.setSelection?.(root);
+            modelCarrier!.setSelection?.(root, directory.revision);
           };
           let benchmarkDocument: DEntryAccountDocument | undefined;
           let fixtureMuxSignal: AbortSignal | undefined;
@@ -4381,6 +4387,35 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           const editor = (native: { nativeSessionId: string }) =>
             composer(native).and(page.locator('[contenteditable="true"]'));
+          async function waitForFocusedRoot(root: {
+            threadId: string;
+            nativeSessionId: string;
+          }) {
+            // A remounted editor can be visible before the Host acknowledges
+            // the selection. Check both sides before acting on that root.
+            await page.waitForFunction(
+              ({ threadId, nativeSessionId }) => {
+                const selected = window.__a6Observed?.inspect() as
+                  { active?: string; account?: string } | undefined;
+                const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+                const bound = port
+                  ?.getDirectory()
+                  ?.roots.find((root) => root.target.threadId === threadId);
+                return (
+                  selected?.active === nativeSessionId &&
+                  selected.account === threadId &&
+                  bound?.target.nativeSessionId === nativeSessionId &&
+                  !bound.signal.aborted &&
+                  port?.isHostSelectionCurrent?.(bound.target) === true
+                );
+              },
+              {
+                threadId: root.threadId,
+                nativeSessionId: root.nativeSessionId,
+              },
+              { timeout: 7_000 },
+            );
+          }
           const employeeHeader = (name: RegExp) =>
             page.getByRole('treeitem', { name });
           const sessionRow = (id: string) =>
@@ -7895,36 +7930,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   where organization_id=${organizationId} and workspace_id=${workspaceId}
                     and owner_id=${viewerId} and instance_id=${pendingB.employeeInstanceId}
                     and module_id=${brandMediaRelease.moduleId} returning revision`;
-              async function waitForFocusedRoot(root: {
-                threadId: string;
-                nativeSessionId: string;
-              }) {
-                // A remounted editor can be visible before the Host has
-                // acknowledged the previous restoration. Start each case
-                // with the same committed browser and Host selection.
-                await page.waitForFunction(
-                  ({ threadId, nativeSessionId }) => {
-                    const selected = window.__a6Observed?.inspect() as
-                      { active?: string; account?: string } | undefined;
-                    const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
-                    const bound = port
-                      ?.getDirectory()
-                      ?.roots.find((root) => root.target.threadId === threadId);
-                    return (
-                      selected?.active === nativeSessionId &&
-                      selected.account === threadId &&
-                      bound &&
-                      !bound.signal.aborted &&
-                      port?.isHostSelectionCurrent?.(bound.target) === true
-                    );
-                  },
-                  {
-                    threadId: root.threadId,
-                    nativeSessionId: root.nativeSessionId,
-                  },
-                  { timeout: 7_000 },
-                );
-              }
               for (const invalidate of [
                 'silent-revoke',
                 'replace-grant-before-commit',
@@ -8482,6 +8487,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                             threadId,
                             nativeSessionId: roots[0]!.nativeSessionId,
                           }),
+                          expect.any(Number),
                         );
                       } else {
                         await page
@@ -8789,6 +8795,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         expect.objectContaining({
                           threadId: pendingB.threadId,
                         }),
+                        expect.any(Number),
                       );
                     } finally {
                       await held.release();
@@ -11904,6 +11911,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 threadId: pendingB.threadId,
                 nativeSessionId: pendingB.nativeSessionId,
               }),
+              expect.any(Number),
             );
             const finalSelection = page.waitForResponse(
               (reply) =>
@@ -11934,6 +11942,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 threadId,
                 nativeSessionId: roots[0]!.nativeSessionId,
               }),
+              expect.any(Number),
             );
           } finally {
             releaseTarget.resolve();
@@ -12316,6 +12325,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               next.searchParams.set('threadId', root.threadId);
               await navigateTo(next.href);
               await editor(root).waitFor();
+              await waitForFocusedRoot(root);
+              // The new root's Team read settles after the transport opens
+              // the prompt admission gate for this selection.
+              await composerTeamState(false).waitFor();
               if (label === 'D1' || label === 'D9')
                 await clickComposerAndWaitForSave(true);
               const result = await page.evaluate(
@@ -12351,7 +12364,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       },
                     }),
                   });
-                  return (await reply.json()).result;
+                  const body = await reply.text();
+                  if (!reply.ok)
+                    throw Error(
+                      `Fixture ${label} prompt failed (${reply.status}): ${body}`,
+                    );
+                  return JSON.parse(body).result;
                 },
                 { sessionId: root.nativeSessionId, label },
               );
@@ -12415,16 +12433,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const address = new URL(createdUrl);
             address.searchParams.set('threadId', prior.threadId);
             await navigateTo(address.href);
-            await page.waitForFunction(
-              ([id, nativeId]) => {
-                const selected = window.__a6Observed?.inspect() as
-                  { account?: string; active?: string } | undefined;
-                return (
-                  selected?.account === id && selected?.active === nativeId
-                );
-              },
-              [prior.threadId, prior.nativeSessionId],
-            );
+            await waitForFocusedRoot(prior);
             await editor(prior).waitFor();
             await teamReady.waitFor();
             const createdBeforeClick = explicitCreates.length;

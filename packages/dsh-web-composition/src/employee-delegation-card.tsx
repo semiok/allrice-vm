@@ -1,5 +1,12 @@
 import type { Context } from '@deepseek-ai/cordis';
-import { Button, Tag } from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  Button,
+  DisclosureRow,
+  StateDot,
+  Tag,
+  TextShimmer,
+  type StateDotState,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client';
 import {
   DEntryDelegationToolName,
@@ -15,19 +22,20 @@ import {
 } from 'react';
 import { AssistantMarkdown } from '../../../apps/web/app/chatflow/assistant-markdown';
 import { EmployeeDelegationReadOnly } from './employee-delegation-sidebar';
+import { sessionHistoryDenied } from './employee-sidebar-history';
 import css from './employee-delegation-card.module.css';
 
 const labels = {
-  queued: '已受理，排队中',
-  reserved: '正在准备',
-  dispatching: '正在交给同事',
-  running: '同事处理中',
-  recovering: '正在恢复',
-  uncertain: '结果待核对',
-  succeeded: '已完成',
-  failed: '未完成',
-  cancelled: '已取消',
-} as const;
+  queued: ['已受理，排队中', 'idle'],
+  reserved: ['正在准备', 'ongoing'],
+  dispatching: ['正在交给同事', 'ongoing'],
+  running: ['同事处理中', 'ongoing'],
+  recovering: ['正在恢复', 'ongoing'],
+  uncertain: ['结果待核对', 'warning'],
+  succeeded: ['已完成', 'done'],
+  failed: ['未完成', 'error'],
+  cancelled: ['已取消', 'idle'],
+} satisfies Record<DEntryDelegationStatus['state'], [string, StateDotState]>;
 const definiteRefusals = new Set([
   'Error: tool call aborted before dispatch',
   'Error: D_ENTRY_DELEGATION_AUTHORITY_DENIED',
@@ -47,6 +55,15 @@ type DelegationReader = ((
 };
 
 type ConversationNotice = 'workspace' | 'unavailable';
+type Disclosure = ReturnType<ToolCallViewProps['useDisclosure']>;
+
+function ReceiptStatus({ label }: { label: string }) {
+  return (
+    <Tag className={css.status}>
+      <TextShimmer>{label}</TextShimmer>
+    </Tag>
+  );
+}
 
 export function bindEmployeeDelegationCard(
   ctx: Context,
@@ -64,7 +81,7 @@ export function bindEmployeeDelegationCard(
     employeeName(target: DEntryDelegationStatus): string | undefined;
   },
 ) {
-  function Receipt({ id }: { id: string }) {
+  function Receipt({ id, disclosure }: { id: string; disclosure: Disclosure }) {
     const snapshot = useSyncExternalStore(
       directory.subscribe,
       directory.getSnapshot,
@@ -78,7 +95,7 @@ export function bindEmployeeDelegationCard(
       snapshot: unknown;
       observation: AbortSignal | undefined;
     }>();
-    const [failed, setFailed] = useState(false);
+    const [failure, setFailure] = useState<'denied' | 'temporary'>();
     const [pending, setPending] = useState(false);
     const [notice, setNotice] = useState<{
       value: ConversationNotice;
@@ -86,19 +103,22 @@ export function bindEmployeeDelegationCard(
       observation: AbortSignal | undefined;
     }>();
     const opening = useRef<AbortController>(undefined);
-    const visible =
-      receipt?.snapshot === snapshot &&
-      receipt?.observation === observation &&
+    const currentReceipt =
       receipt &&
-      !observation?.aborted &&
-      directory.canShow(receipt.status)
+      receipt.snapshot === snapshot &&
+      receipt.observation === observation &&
+      !observation?.aborted
         ? receipt.status
+        : undefined;
+    const visible =
+      currentReceipt && directory.canShow(currentReceipt)
+        ? currentReceipt
         : undefined;
 
     useEffect(() => {
       if (observation?.aborted) {
         setReceipt(undefined);
-        setFailed(true);
+        setFailure('denied');
         return;
       }
       const stop = new AbortController();
@@ -120,18 +140,17 @@ export function bindEmployeeDelegationCard(
           )
             return;
           setReceipt({ status: current, snapshot, observation });
-          setFailed(false);
+          setFailure(undefined);
           retry = 1500;
           if (terminal.has(current.state)) return;
         } catch (error) {
           if (active.aborted) return;
-          setReceipt(undefined);
-          setFailed(true);
-          if (
-            error instanceof Error &&
-            error.name === 'DelegationStatusUnavailable'
-          )
+          if (sessionHistoryDenied(error)) {
+            setReceipt(undefined);
+            setFailure('denied');
             return;
+          }
+          setFailure('temporary');
           retry = Math.min(retry * 2, 15_000);
         }
         timer = window.setTimeout(refresh, retry);
@@ -155,17 +174,15 @@ export function bindEmployeeDelegationCard(
       if (!visible || opening.current) return;
       const stop = new AbortController();
       opening.current = stop;
-      const signal = AbortSignal.any([
-        stop.signal,
-        lifetime,
-        ...(observation ? [observation] : []),
-      ]);
-      // An individual withdrawal can replace the snapshot while the original
-      // observation signal still represents other authorized delegations.
+      const signal = AbortSignal.any([stop.signal, lifetime]);
+      // The Workbench fences the exact selection. A successful roster read
+      // can itself publish a newer directory for that same selection.
       const cancelIfWithdrawn = () => {
-        if (read.getSnapshot?.(id) !== observation) stop.abort();
+        if (read.getSnapshot?.(id)?.aborted || !directory.canShow(visible))
+          stop.abort();
       };
       const unsubscribe = read.subscribe?.(cancelIfWithdrawn);
+      const unsubscribeDirectory = directory.subscribe(cancelIfWithdrawn);
       setPending(true);
       setNotice(undefined);
       try {
@@ -173,14 +190,21 @@ export function bindEmployeeDelegationCard(
         signal.throwIfAborted();
         const value = await open(visible, signal, followWorkspace);
         if (value && !signal.aborted)
-          setNotice({ value, snapshot: directory.getSnapshot(), observation });
-      } catch {
-        if (!signal.aborted && snapshot === directory.getSnapshot()) {
+          setNotice({
+            value,
+            snapshot: directory.getSnapshot(),
+            observation: read.getSnapshot?.(id),
+          });
+      } catch (error) {
+        if (signal.aborted) return;
+        if (sessionHistoryDenied(error)) {
           setReceipt(undefined);
-          setFailed(true);
-        }
+          setFailure('denied');
+        } else if (snapshot === directory.getSnapshot())
+          setNotice({ value: 'unavailable', snapshot, observation });
       } finally {
         unsubscribe?.();
+        unsubscribeDirectory();
         if (opening.current === stop) {
           opening.current = undefined;
           setPending(false);
@@ -195,44 +219,66 @@ export function bindEmployeeDelegationCard(
       notice?.observation === observation
         ? notice?.value
         : undefined;
-    const state = visible?.state;
+    const [label, dot] =
+      observation?.aborted ||
+      failure === 'denied' ||
+      (currentReceipt && !visible)
+        ? (['已失去委派访问权限', 'warning'] as const)
+        : failure === 'temporary'
+          ? (['暂时无法查看委派', 'warning'] as const)
+          : labels[visible?.state ?? 'queued'];
+    const expandable = !!visible?.result;
     return (
-      <div className={css.card}>
-        <div className={css.heading}>
-          {name && <strong>{name}</strong>}
-          <Tag>
-            {failed || observation?.aborted || (receipt && !visible)
-              ? '暂时无法查看委派'
-              : labels[state ?? 'queued']}
-          </Tag>
-        </div>
-        {visible?.result && (
-          <details className={css.receipt}>
-            <summary>查看任务回执</summary>
+      <div className={css.receipt} data-delegation-receipt={id}>
+        <DisclosureRow
+          icon={<StateDot state={dot} />}
+          title={name ? `${name} · 团队任务` : '团队任务'}
+          open={expandable && disclosure.expanded}
+          expandable={expandable}
+          onToggle={disclosure.toggle}
+          running={dot === 'ongoing'}
+          expandOnRowClick
+          keepContentWhenOpen
+          titleClassName={css.title}
+          contentLayoutClassName={css.heading}
+          collapsedContent={<ReceiptStatus label={label} />}
+          headerAccessory={
+            visible && (
+              <Button
+                type="button"
+                className={css.openButton}
+                size="sm"
+                aria-label={name ? `打开${name}的会话` : '打开同事的会话'}
+                disabled={pending}
+                onClick={() => void openConversation()}
+              >
+                查看会话
+              </Button>
+            )
+          }
+        >
+          {visible?.result && (
             <div className={css.markdown}>
               <AssistantMarkdown
                 text={visible.result}
                 allowRemoteImages={false}
               />
             </div>
-          </details>
-        )}
-        {visible && (
-          <div className={css.actions}>
-            <Button
-              size="sm"
-              variant="outline"
-              disabled={pending}
-              onClick={() => void openConversation()}
-            >
-              <span className={css.actionLabel}>
-                {name ? `打开${name}的会话` : '打开同事的会话'}
-              </span>
-            </Button>
+          )}
+        </DisclosureRow>
+        {feedback && (
+          <div className={css.notice} role="status">
+            <span>
+              {feedback === 'workspace'
+                ? '当前工作区无法在右侧打开这段会话。'
+                : '暂时无法在右侧打开这段会话。'}
+            </span>
             {feedback === 'workspace' && (
               <Button
+                type="button"
                 size="sm"
                 variant="outline"
+                disabled={pending}
                 onClick={() => void openConversation(true)}
               >
                 前往同事所在工作区
@@ -240,20 +286,26 @@ export function bindEmployeeDelegationCard(
             )}
           </div>
         )}
-        {feedback && (
-          <p className={css.notice} role="status">
-            {feedback === 'workspace'
-              ? '当前工作区无法在右侧打开这段会话。'
-              : '暂时无法在右侧打开这段会话。'}
-          </p>
-        )}
       </div>
     );
   }
   function Card(props: ToolCallViewProps) {
     const readOnly = useContext(EmployeeDelegationReadOnly);
+    const disclosure = props.useDisclosure();
     const { phase, block } = props;
-    if (phase !== 'result') return <Tag>正在受理</Tag>;
+    const status = (label: string, dot: StateDotState) => (
+      <DisclosureRow
+        icon={<StateDot state={dot} />}
+        title="团队任务"
+        open={false}
+        expandable={false}
+        onToggle={disclosure.toggle}
+        running={dot === 'ongoing'}
+        contentLayoutClassName={css.heading}
+        collapsedContent={<ReceiptStatus label={label} />}
+      />
+    );
+    if (phase !== 'result') return status('正在受理', 'ongoing');
     const meta = block.meta;
     const id = UuidSchema.safeParse(
       meta && typeof meta === 'object' && 'delegationId' in meta
@@ -262,9 +314,13 @@ export function bindEmployeeDelegationCard(
     );
     if (id.success && !block.isError)
       return readOnly ? (
-        <Tag>已受理</Tag>
+        status('已受理', 'done')
       ) : (
-        <Receipt key={id.data.toLowerCase()} id={id.data.toLowerCase()} />
+        <Receipt
+          key={id.data.toLowerCase()}
+          id={id.data.toLowerCase()}
+          disclosure={disclosure}
+        />
       );
     if (
       meta &&
@@ -272,9 +328,9 @@ export function bindEmployeeDelegationCard(
       'state' in meta &&
       meta.state === 'uncertain'
     )
-      return <Tag>委派受理待核对</Tag>;
+      return status('委派受理待核对', 'warning');
     if (block.isError && block.args.text('operation') === 'list')
-      return <Tag>暂时无法查询同事名单</Tag>;
+      return status('暂时无法查询同事名单', 'error');
     if (
       block.isError &&
       block.args.text('operation') === 'delegate' &&
@@ -282,8 +338,10 @@ export function bindEmployeeDelegationCard(
         (part) => part.type === 'text' && definiteRefusals.has(part.text),
       )
     )
-      return <Tag>委派受理待核对</Tag>;
-    return <Tag>{block.isError ? '委派未受理' : '已查询可委派的同事'}</Tag>;
+      return status('委派受理待核对', 'warning');
+    return block.isError
+      ? status('委派未受理', 'error')
+      : status('已查询可委派的同事', 'done');
   }
 
   ctx.slots.inject('tool.call.toolview', () =>

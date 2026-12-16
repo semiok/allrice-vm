@@ -736,6 +736,8 @@ export function createProductionAccountCarrier(
     const scheduleObservers = new Set<() => void>();
     let publishedRoots = new Map<string, AccountRoot>();
     let publishedRevision = -1;
+    let publicationVersion = 0;
+    let notifiedPublicationVersion = -1;
     let publishedCursor: string | null | undefined;
     let selectionDirectoryRevision = -1;
     const modelOwner = native.host.generation;
@@ -794,6 +796,7 @@ export function createProductionAccountCarrier(
       context: RequestContext,
       caller: AbortSignal,
       nativeSessionIds?: readonly string[],
+      anchor = selection,
     ) {
       return awaitAccountAuthorityRead(caller, (signal) =>
         withDatabaseShortRead(
@@ -802,7 +805,7 @@ export function createProductionAccountCarrier(
             await native.assertCurrent(context, active, tx);
             const value = await readDEntryAccountDirectory(
               context,
-              selection,
+              anchor,
               native.host.vmId,
               active,
               { allowArchivedAnchor: true, transaction: tx, nativeSessionIds },
@@ -822,6 +825,7 @@ export function createProductionAccountCarrier(
       signal: AbortSignal,
       options?: { observe: true },
       nativeSessionIds?: readonly string[],
+      anchor = selection,
     ) {
       let visible: Awaited<ReturnType<typeof directory>> | undefined;
       // Open and refresh already prove the browser and exact carrier. Keep
@@ -832,7 +836,7 @@ export function createProductionAccountCarrier(
         async (login, tx, active) => {
           visible = await readDEntryAccountDirectory(
             login,
-            selection,
+            anchor,
             native.host.vmId,
             active,
             { allowArchivedAnchor: true, transaction: tx, nativeSessionIds },
@@ -844,7 +848,8 @@ export function createProductionAccountCarrier(
       return {
         context,
         visible:
-          visible ?? (await directory(context, signal, nativeSessionIds)),
+          visible ??
+          (await directory(context, signal, nativeSessionIds, anchor)),
       };
     }
 
@@ -1787,21 +1792,22 @@ export function createProductionAccountCarrier(
       return opening;
     }
 
+    type TitleReader = {
+      context: RequestContext;
+      scope: DEntryPrincipalControlScope;
+      scopeId: string;
+      signal: AbortSignal;
+    };
+    type TitleRequests = Map<TitleReader, () => void>;
+    const pendingTitles = new Map<string, TitleRequests>();
+    let titleDrain: Promise<void> | undefined;
+
     async function synchronizeTitle(
-      context: RequestContext,
-      current: Awaited<ReturnType<typeof directory>>,
-      scope: DEntryPrincipalControlScope,
-      scopeId: string,
-      nativeSessionId: string,
-      signal: AbortSignal,
+      { context, scope, scopeId, signal }: TitleReader,
+      root: AccountRoot,
+      storedTitle: string,
     ) {
-      const root = current.roots.find(
-        (candidate) => candidate.nativeSessionId === nativeSessionId,
-      );
-      const thread =
-        root &&
-        current.workspace.sessions.find(({ id }) => id === root.threadId);
-      if (!root || !thread) return;
+      signal.throwIfAborted();
       const readTitle = async (active: AbortSignal) => {
         const native = await scope.invokePage(
           {
@@ -1819,7 +1825,7 @@ export function createProductionAccountCarrier(
         return typeof title === 'string' && title.trim() ? title : undefined;
       };
       const observed = await readTitle(signal);
-      if (!observed || observed === thread.title) return;
+      if (!observed || observed === storedTitle) return;
       await writeDEntryAccountSessionMetadata(
         context,
         root,
@@ -1835,6 +1841,111 @@ export function createProductionAccountCarrier(
         },
         native.jobId,
       );
+    }
+
+    function warnTitleFailure(error: unknown, signal: AbortSignal) {
+      if (
+        !signal.aborted &&
+        !(
+          error instanceof DataAccessError &&
+          error.code === 'authorization_denied'
+        )
+      )
+        console.warn('[d-entry] account title projection unavailable');
+    }
+
+    function finishTitle(id: string, requests: TitleRequests, retry: boolean) {
+      let pending = pendingTitles.get(id);
+      for (const [reader, done] of requests) {
+        if (retry && !reader.signal.aborted && !pending?.has(reader)) {
+          if (!pending) pendingTitles.set(id, (pending = new Map()));
+          pending.set(reader, done);
+        } else done();
+      }
+    }
+
+    async function drainTitles() {
+      while (pendingTitles.size) {
+        const batch = new Map<TitleReader, Map<string, TitleRequests>>();
+        for (const [id, requests] of pendingTitles) {
+          const reader = [...requests.keys()].find(
+            (reader) => !reader.signal.aborted,
+          );
+          if (!reader) {
+            finishTitle(id, requests, false);
+            continue;
+          }
+          let group = batch.get(reader);
+          if (!group) batch.set(reader, (group = new Map()));
+          group.set(id, requests);
+        }
+        pendingTitles.clear();
+        for (const [reader, group] of batch) {
+          const { context, signal } = reader;
+          try {
+            if (signal.aborted) continue;
+            const visible = await directory(context, signal, [...group.keys()]);
+            const titles = new Map(
+              visible.workspace.sessions.map(({ id, title }) => [id, title]),
+            );
+            for (const root of visible.roots) {
+              const id = root.nativeSessionId;
+              const stored = titles.get(root.threadId);
+              if (stored === undefined || pendingTitles.has(id)) continue;
+              try {
+                await synchronizeTitle(reader, root, stored);
+              } catch (error) {
+                warnTitleFailure(error, signal);
+              }
+            }
+          } catch (error) {
+            warnTitleFailure(error, signal);
+          } finally {
+            for (const [id, requests] of group)
+              finishTitle(
+                id,
+                requests,
+                signal.aborted || pendingTitles.has(id),
+              );
+          }
+        }
+      }
+    }
+
+    function startTitleDrain() {
+      if (titleDrain || !pendingTitles.size) return;
+      titleDrain = own(
+        Promise.resolve()
+          .then(drainTitles)
+          .finally(() => {
+            titleDrain = undefined;
+            startTitleDrain();
+          }),
+      );
+    }
+
+    function queueTitles(
+      reader: TitleReader,
+      ids: readonly string[],
+      joined: Set<Promise<void>>,
+    ) {
+      for (const id of ids) {
+        let readers = pendingTitles.get(id);
+        if (!readers) pendingTitles.set(id, (readers = new Map()));
+        if (readers.has(reader)) continue;
+        // A closing follow must not discard the control stream's wakeup for
+        // the same native root. Either live reader can fetch the current title.
+        let done!: () => void;
+        const promise = new Promise<void>((resolve) => {
+          done = resolve;
+        });
+        joined.add(promise);
+        readers.set(reader, done);
+        void promise.then(() => joined.delete(promise));
+      }
+      // The drain serializes native title reads and writes in the background.
+      // Stream frames never await it. A normal EOF joins just its own jobs.
+      startTitleDrain();
     }
 
     const invocation = (
@@ -2427,19 +2538,29 @@ export function createProductionAccountCarrier(
           })(),
         ),
       setSelection(next, directoryRevision = publishedRevision) {
+        const same =
+          sameActivityParent(selection, next) &&
+          selection.workspaceId === next.workspaceId &&
+          selection.organizationId === next.organizationId &&
+          selection.personId === next.personId &&
+          selection.vmId === next.vmId;
+        const changed =
+          !same ||
+          selectionDirectoryRevision !== directoryRevision ||
+          notifiedPublicationVersion !== publicationVersion;
         const catalogChanged = Boolean(
-          native.adapter?.accountModelSelection &&
-          selection.nativeSessionId !== next.nativeSessionId,
+          native.adapter?.accountModelSelection && !same,
         );
-        if (selection.nativeSessionId !== next.nativeSessionId) {
+        if (!same) {
           goalSelection.abort(denied());
           goalSelection = new AbortController();
           teamCatalog = undefined;
+          selection = next;
         }
-        selection = next;
         selectionDirectoryRevision = directoryRevision;
+        notifiedPublicationVersion = publicationVersion;
         for (const notify of selectionObservers) notify(catalogChanged);
-        publishModelChange(next.nativeSessionId, false);
+        if (changed) publishModelChange(next.nativeSessionId, false);
       },
       publishedDirectoryRootIds() {
         return [...publishedRoots.keys()];
@@ -2450,12 +2571,14 @@ export function createProductionAccountCarrier(
           // A delayed page must not resurrect roots after a refresh/select.
           if (revision !== publishedRevision || cursor !== publishedCursor)
             return;
+          publicationVersion++;
           for (const root of roots)
             publishedRoots.set(root.nativeSessionId, root);
           publishedCursor = nextCursor;
           return;
         }
         if (revision <= publishedRevision) return;
+        publicationVersion++;
         publishedRevision = revision;
         publishedCursor = nextCursor;
         const previous = publishedRoots;
@@ -3658,6 +3781,51 @@ export function createProductionAccountCarrier(
               stop.signal,
             ]);
             const signal = signalLink.signal;
+            let catalogView:
+              | {
+                  root: AccountRoot;
+                  focus: AbortSignal;
+                  revision: number;
+                  version: number;
+                  read(): ReturnType<typeof muxDirectory>;
+                }
+              | undefined;
+            function selectionCatalog() {
+              const root = selection;
+              const focus = goalSelection.signal;
+              const revision = selectionDirectoryRevision;
+              const version = publicationVersion;
+              if (
+                catalogView?.focus === focus &&
+                catalogView.revision === revision &&
+                catalogView.version === version
+              )
+                return catalogView;
+              const ids = [
+                ...new Set([root.nativeSessionId, ...publishedRoots.keys()]),
+              ];
+              let reading: ReturnType<typeof muxDirectory> | undefined;
+              return (catalogView = {
+                root,
+                focus,
+                revision,
+                version,
+                // Both native streams share the SQL snapshot for this focus.
+                // Each projected frame still goes through its live send gate.
+                read: () =>
+                  (reading ??= withLinkedAbortSignal(
+                    [signal, focus],
+                    (active) =>
+                      muxDirectory(
+                        socket,
+                        active,
+                        { observe: true },
+                        ids,
+                        root,
+                      ),
+                  )),
+              });
+            }
             type Stream = {
               stop: AbortController;
               cancel: AbortController;
@@ -4612,6 +4780,18 @@ export function createProductionAccountCarrier(
                           : []),
                       ]);
                       const delivery = deliveryLink.signal;
+                      const titleStop = new AbortController();
+                      using titleScope = {
+                        signal: AbortSignal.any([delivery, titleStop.signal]),
+                        [Symbol.dispose]: () => titleStop.abort(),
+                      };
+                      const titleReader = {
+                        context,
+                        scope,
+                        scopeId,
+                        signal: titleScope.signal,
+                      };
+                      const titleJoins = new Set<Promise<void>>();
                       let eventsSent = Promise.resolve();
                       let liveStatus:
                         | {
@@ -4660,11 +4840,7 @@ export function createProductionAccountCarrier(
                           .catch(async (error: unknown) => {
                             if (active.aborted) return;
                             try {
-                              await send({
-                                type: 'error',
-                                streamId,
-                                error: pageRemoteFailure(error),
-                              });
+                              await sendFailure(error, true);
                             } finally {
                               streamStop.abort(error);
                             }
@@ -4799,41 +4975,50 @@ export function createProductionAccountCarrier(
                       };
                       const notifyModel = (id = selection.nativeSessionId) =>
                         queueRefresh(() => publishModels(id));
+                      let queuedCatalog:
+                        ReturnType<typeof selectionCatalog> | undefined;
+                      let deliveredCatalog:
+                        ReturnType<typeof selectionCatalog> | undefined;
                       const notify = (
                         catalogChanged: boolean,
                         catalogOnly = false,
                       ) => {
                         if (catalogOnly && endpoint !== '$events') return;
-                        const expected = selection;
+                        const catalog = selectionCatalog();
+                        const expected = catalog.root;
+                        const refreshCatalog =
+                          !catalogOnly &&
+                          deliveredCatalog !== catalog &&
+                          queuedCatalog !== catalog;
+                        if (refreshCatalog) queuedCatalog = catalog;
+                        if (!refreshCatalog && !catalogChanged) return;
+                        const currentFocus = () =>
+                          !catalog.focus.aborted && !active.aborted;
                         const run = async () => {
-                          if (selection !== expected || active.aborted) return;
-                          const { context, visible: current } =
-                            await muxDirectory(
-                              socket,
-                              active,
-                              {
-                                observe: true,
-                              },
-                              endpoint === '$events'
-                                ? [expected.nativeSessionId]
-                                : [
-                                    expected.nativeSessionId,
-                                    ...publishedRoots.keys(),
-                                  ],
-                            );
+                          if (refreshCatalog && queuedCatalog === catalog)
+                            queuedCatalog = undefined;
+                          const refresh =
+                            refreshCatalog && deliveredCatalog !== catalog;
+                          if (!refresh && !catalogChanged) return;
+                          if (!currentFocus()) return;
+                          const view = await catalog
+                            .read()
+                            .catch((error: unknown) => {
+                              if (currentFocus()) throw error;
+                            });
+                          if (!view || !currentFocus()) return;
+                          const { context, visible: current } = view;
                           const publish = async (
                             render: () => JsonValue | undefined,
                             sources = [rootSource(expected)],
                           ) => {
-                            if (selection !== expected || active.aborted)
-                              return;
+                            if (!currentFocus()) return;
                             // Recheck the selected root after the native read.
                             await pin(context, expected, active);
-                            if (selection !== expected) return;
+                            if (!currentFocus()) return;
                             if (endpoint === '$events') {
                               await sendEvent(
-                                () =>
-                                  selection === expected ? render() : undefined,
+                                () => (currentFocus() ? render() : undefined),
                                 sources,
                               );
                             } else {
@@ -4856,7 +5041,7 @@ export function createProductionAccountCarrier(
                               )
                             )
                               return;
-                            if (!catalogOnly) {
+                            if (refresh) {
                               const catalogAtRead = liveCatalogChange;
                               const { value } = await scope.invokePage(
                                 {
@@ -4891,34 +5076,35 @@ export function createProductionAccountCarrier(
                                   (row) =>
                                     row.sessionId === expected.nativeSessionId,
                                 );
-                              if (!row) throw denied();
-                              await publish(() => {
-                                if (
-                                  liveCatalogChange !== catalogAtRead &&
-                                  liveCatalogChange?.root === expected
-                                )
-                                  return;
-                                const status =
-                                  liveStatus?.root === expected
-                                    ? liveStatus
-                                    : undefined;
-                                return {
-                                  type: 'emit',
-                                  event: 'api-session/added',
-                                  args: [
-                                    status
-                                      ? {
-                                          ...row,
-                                          running: status.running,
-                                          agentAvailable: true,
-                                          blank:
-                                            !status.started &&
-                                            row.blank === true,
-                                        }
-                                      : row,
-                                  ],
-                                };
-                              });
+                              if (row)
+                                await publish(() => {
+                                  if (
+                                    liveCatalogChange !== catalogAtRead &&
+                                    liveCatalogChange?.root === expected
+                                  )
+                                    return;
+                                  const status =
+                                    liveStatus?.root === expected
+                                      ? liveStatus
+                                      : undefined;
+                                  deliveredCatalog = catalog;
+                                  return {
+                                    type: 'emit',
+                                    event: 'api-session/added',
+                                    args: [
+                                      status
+                                        ? {
+                                            ...row,
+                                            running: status.running,
+                                            agentAvailable: true,
+                                            blank:
+                                              !status.started &&
+                                              row.blank === true,
+                                          }
+                                        : row,
+                                    ],
+                                  };
+                                });
                             }
                             // rc.2 caches the catalog per Host generation. Its
                             // standard adapter event refreshes a changed view.
@@ -4928,7 +5114,7 @@ export function createProductionAccountCarrier(
                                 event: 'llm/adapters-updated',
                                 args: [],
                               }));
-                          } else {
+                          } else if (refresh) {
                             const view = scope.streamPage(
                               {
                                 kind: 'page',
@@ -4961,7 +5147,7 @@ export function createProductionAccountCarrier(
                                     row.workspaceId ===
                                     expected.nativeWorkspaceId,
                                 );
-                              if (!workspace) throw denied();
+                              if (!workspace) break;
                               const frame = {
                                 type: 'upsert',
                                 workspace,
@@ -4973,6 +5159,15 @@ export function createProductionAccountCarrier(
                                   current.roots,
                                 ),
                               );
+                              // The authorized Workspace can arrive before
+                              // it contains the new root. A later focus receipt
+                              // can retry that native pull using the same SQL view.
+                              if (
+                                ids
+                                  .parse(workspace.sessionIds)
+                                  .includes(expected.nativeSessionId)
+                              )
+                                deliveredCatalog = catalog;
                               break;
                             }
                           }
@@ -5350,34 +5545,8 @@ export function createProductionAccountCarrier(
                                     (id) => id !== undefined,
                                   )
                                 : controlTitleTargets(value);
-                              if (titles.length) {
-                                const facts = await directory(
-                                  current,
-                                  active,
-                                  titles,
-                                );
-                                for (const id of titles) {
-                                  try {
-                                    await synchronizeTitle(
-                                      current,
-                                      facts,
-                                      scope,
-                                      scopeId,
-                                      id,
-                                      active,
-                                    );
-                                  } catch (error) {
-                                    active.throwIfAborted();
-                                    if (
-                                      !(error instanceof DataAccessError) ||
-                                      error.code !== 'authorization_denied'
-                                    )
-                                      console.warn(
-                                        '[d-entry] account title projection unavailable',
-                                      );
-                                  }
-                                }
-                              }
+                              if (titles.length)
+                                queueTitles(titleReader, titles, titleJoins);
                             }
                           }
                         }
@@ -5407,6 +5576,13 @@ export function createProductionAccountCarrier(
                           ? []
                           : source,
                       );
+                      if (titleJoins.size && !delivery.aborted)
+                        await waitForDEntryAccountRead(
+                          Promise.all(titleJoins),
+                          delivery,
+                        ).catch((error: unknown) => {
+                          if (!delivery.aborted) throw error;
+                        });
                     },
                     socket.publication,
                   ).finally(() => (authority ? authority.close() : undefined));

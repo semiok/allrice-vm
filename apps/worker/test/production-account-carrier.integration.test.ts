@@ -978,6 +978,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     const stop = new AbortController();
     const firstPrompt = deferred<void>();
     const releaseList = deferred<void>();
+    const titleReadStarted = deferred<void>();
+    const releaseTitleRead = deferred<void>();
     const revokedPrompt = deferred<void>();
     const releaseRevokedFrame = deferred<void>();
     const afterArchive = deferred<void>();
@@ -991,6 +993,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await accountResource(db);
       const initial = await createRoot();
       const nativeTitle = '整理本周交付清单';
+      const titleReads: string[] = [];
       const foreignId = randomUUID();
       const hosts = createDEntryAccountHostStore(db);
       let selected = initial;
@@ -1008,7 +1011,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         sessionId,
         key: 'title',
         seq,
-        value: nativeTitle,
+        value: '控制帧中的标题提示',
       });
       const workspace = {
         workspaceId: initial.nativeWorkspaceId,
@@ -1100,8 +1103,28 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   await firstPrompt.promise;
                   yield {
                     scopeId,
+                    value: {
+                      type: 'baseline',
+                      value: {
+                        projections: Object.fromEntries(
+                          [initial, selected].map(({ nativeSessionId }) => [
+                            nativeSessionId,
+                            {
+                              kind: 'sequenced',
+                              asOfSeq: 0,
+                              values: { title: '基线标题提示' },
+                            },
+                          ]),
+                        ),
+                      },
+                    },
+                  };
+                  await titleReadStarted.promise;
+                  yield {
+                    scopeId,
                     value: title(selected.nativeSessionId, 1),
                   };
+                  yield { scopeId, value: title(selected.nativeSessionId, 2) };
                   await afterArchive.promise;
                   yield { scopeId, value: title(initial.nativeSessionId, 2) };
                   await afterDirectory.promise;
@@ -1135,15 +1158,29 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       }
                       return snapshot;
                     }
-                    case 'session/projections':
+                    case 'session/projections': {
+                      const {
+                        request: { sessionId },
+                      } = args as { request: { sessionId: string } };
+                      titleReads.push(sessionId);
+                      if (titleReads.length === 1) {
+                        titleReadStarted.resolve();
+                        await releaseTitleRead.promise;
+                      }
                       return {
                         value: {
                           kind: 'sequenced',
-                          asOfSeq: 1,
-                          values: { title: nativeTitle },
+                          asOfSeq: 2,
+                          values: {
+                            title:
+                              sessionId === initial.nativeSessionId
+                                ? '新建对话'
+                                : nativeTitle,
+                          },
                         },
                         attachments: [],
                       };
+                    }
                     default:
                       throw Error('Unexpected fixture RPC ' + endpoint);
                   }
@@ -1315,6 +1352,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           value: title(selected.nativeSessionId, 1),
         });
       await expect
+        .poll(() => frames)
+        .toContainEqual({
+          type: 'item',
+          streamId: 'session/control',
+          value: title(selected.nativeSessionId, 2),
+        });
+      expect(titleReads).toHaveLength(1);
+      releaseTitleRead.resolve();
+      await expect
         .poll(async () => {
           const [session] =
             await db`select title from allrice_chat_sessions where id=${selected.threadId}`;
@@ -1324,6 +1370,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
         })
         .toEqual({ title: nativeTitle, streamErrors: [] });
+      await expect
+        .poll(() => titleReads.filter((id) => id === initial.nativeSessionId))
+        .toHaveLength(1);
+      expect(
+        titleReads.filter((id) => id === selected.nativeSessionId).length,
+      ).toBeLessThanOrEqual(3);
       const list = await carrier.rpc(
         context,
         {
@@ -1424,6 +1476,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       stop.abort();
       firstPrompt.resolve();
       releaseList.resolve();
+      titleReadStarted.resolve();
+      releaseTitleRead.resolve();
       revokedPrompt.resolve();
       releaseRevokedFrame.resolve();
       afterArchive.resolve();

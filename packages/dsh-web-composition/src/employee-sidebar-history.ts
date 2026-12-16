@@ -16,8 +16,27 @@ export function sessionHistoryDenied(error: unknown) {
 
 export const sidebarRetryDelay = [400, 1000, 2000] as const;
 
+export function waitForSidebarRead<T>(read: Promise<T>, signal: AbortSignal) {
+  return new Promise<T>((resolve, reject) => {
+    const abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener('abort', abort, { once: true });
+    void read.then(
+      (value) => {
+        signal.removeEventListener('abort', abort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener('abort', abort);
+        reject(error);
+      },
+    );
+  });
+}
+
 type History<T> = {
   target: T;
+  authority: AbortSignal;
   signal: AbortSignal;
 } & (
   | { phase: 'recovering' | 'denied' }
@@ -34,13 +53,20 @@ export function useSidebarHistory<T>(
     target: T,
     signal: AbortSignal,
     recovering: boolean,
-  ) => Promise<SessionReference>,
-  onDenied?: (target: T) => void,
-  watchAuthority?: (
-    target: T,
-    signal: AbortSignal,
-    withdraw: () => void,
-  ) => void,
+  ) => Promise<SessionReference | undefined>,
+  {
+    onDenied,
+    watchAuthority,
+    retryDelays = sidebarRetryDelay,
+  }: {
+    onDenied?: (target: T) => void;
+    watchAuthority?: (
+      target: T,
+      signal: AbortSignal,
+      withdraw: () => void,
+    ) => void;
+    retryDelays?: readonly number[];
+  },
 ) {
   const [history, setHistory] = useState<History<T>>();
   const [revision, setRevision] = useState(0);
@@ -57,13 +83,13 @@ export function useSidebarHistory<T>(
       if (signal.aborted) return;
       attemptStop?.abort();
       if (sessionHistoryDenied(error)) {
-        setHistory({ target: target!, signal, phase: 'denied' });
+        setHistory({ target: target!, authority, signal, phase: 'denied' });
         onDenied?.(target!);
         measure('failed');
         return;
       }
-      setHistory({ target: target!, signal, phase: 'recovering' });
-      const delay = sidebarRetryDelay[attempt++];
+      setHistory({ target: target!, authority, signal, phase: 'recovering' });
+      const delay = retryDelays[attempt++];
       if (delay !== undefined) timer = setTimeout(() => void read(), delay);
       else measure('failed');
     }
@@ -83,6 +109,19 @@ export function useSidebarHistory<T>(
           joined,
           attempt > 0 || revision > 0,
         );
+        joined.throwIfAborted();
+        if (!reference) {
+          // The refresh settled without this target. A new attempt belongs to
+          // the retry action, rather than another wait on the same catalog.
+          setHistory({
+            target: target!,
+            authority,
+            signal,
+            phase: 'recovering',
+          });
+          measure('failed');
+          return;
+        }
         const binding = await reference.ready;
         joined.throwIfAborted();
         const { session } = binding;
@@ -101,7 +140,13 @@ export function useSidebarHistory<T>(
           failed(new DOMException('History withdrawn', 'NotAllowedError')),
         );
         if (joined.aborted) return;
-        setHistory({ target: target!, signal, phase: 'open', reference });
+        setHistory({
+          target: target!,
+          authority,
+          signal,
+          phase: 'open',
+          reference,
+        });
         measure('native-open');
       } catch (error) {
         if (!joined.aborted) failed(error);
@@ -113,11 +158,21 @@ export function useSidebarHistory<T>(
     const clear = () => clearTimeout(timer);
     signal.addEventListener('abort', clear, { once: true });
     return () => lifetime.abort();
-  }, [target, authority, open, onDenied, watchAuthority, revision]);
+  }, [
+    target,
+    authority,
+    open,
+    onDenied,
+    watchAuthority,
+    retryDelays,
+    revision,
+  ]);
 
   return {
     history:
-      history?.target === target && !history?.signal.aborted
+      history?.target === target &&
+      history?.authority === authority &&
+      !history.signal.aborted
         ? history
         : undefined,
     retry: () => setRevision((value) => value + 1),
