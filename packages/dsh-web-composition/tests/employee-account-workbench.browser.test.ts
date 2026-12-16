@@ -11520,8 +11520,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             JSON.stringify(selectionEvents),
           );
           await closeTeamGuide();
-          // Compare the native and local guide with the same viewport and sidebar.
-          const nativeCards = guide.locator('[data-guide-pages]');
+          // The local guide and input stay on the same column at a compact width.
           await page.setViewportSize(compactViewport);
           await page.locator('[data-sidebar-collapsed]').first().waitFor();
           await page
@@ -11531,19 +11530,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /和 产品策划 开新会话/,
           });
           await plus.waitFor();
-          const compactReadyWidth = (await nativeCards.boundingBox())!.width;
           const openingDraft = '会话就绪后写下这条草稿';
           await editor(created).fill(openingDraft);
           await timeIdleNewSessionClick(page, plus);
           const local = localSessionDraft(page);
-          const localCards = local.locator('[data-guide-pages]');
-          await expect
-            .poll(async () =>
-              Math.abs(
-                (await localCards.boundingBox())!.width - compactReadyWidth,
-              ),
-            )
-            .toBeLessThanOrEqual(0.5);
+          const localCards = (await local
+            .locator('[data-guide-pages]')
+            .boundingBox())!;
+          const localComposer = (await local.locator('form').boundingBox())!;
+          expect(localCards.x).toBeCloseTo(localComposer.x, 0);
+          expect(localCards.width).toBeCloseTo(localComposer.width, 0);
           expect(await local.getByRole('textbox').inputValue()).toBe('');
           expect(explicitCreates).toHaveLength(1);
           await sessionRow(created.threadId).click();
