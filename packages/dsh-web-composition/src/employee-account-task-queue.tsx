@@ -378,6 +378,7 @@ export function bindEmployeeAccountTaskQueue(
 ) {
   const refreshers = new Map<string, SessionTaskQueueRefreshHandle>();
   const queueReady = new WeakSet<AccountWorkbenchRoot>();
+  const queueReadyListeners = new Set<() => void>();
   bindCancelledQueuedPromptConvergence(
     ctx,
     refreshers,
@@ -454,7 +455,10 @@ export function bindEmployeeAccountTaskQueue(
       )
         return;
       if (durablePrompt) firstPrompt?.restore(active.root, durablePrompt);
-      queueReady.add(active.root);
+      if (!queueReady.has(active.root)) {
+        queueReady.add(active.root);
+        queueReadyListeners.forEach((listener) => listener());
+      }
     }, [active, firstPrompt, durablePrompt, queue.view]);
     const requestId = localPrompt?.requestId ?? durablePrompt?.requestId;
     const receipt =
@@ -750,4 +754,13 @@ export function bindEmployeeAccountTaskQueue(
       Queue,
     ),
   );
+  return {
+    ready(root: AccountWorkbenchRoot) {
+      return !firstPrompt || queueReady.has(root);
+    },
+    subscribe(listener: () => void) {
+      queueReadyListeners.add(listener);
+      return () => queueReadyListeners.delete(listener);
+    },
+  };
 }

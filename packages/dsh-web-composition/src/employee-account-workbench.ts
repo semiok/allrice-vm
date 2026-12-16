@@ -16,6 +16,7 @@ import {
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { Context } from '@deepseek-ai/cordis';
 import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client';
+import type { ConversationController } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import {
@@ -75,6 +76,12 @@ import {
 } from './employee-account-navigation-panels';
 import { bindEmployeeAutomations } from './employee-automations';
 import { bindEmployeeNewSessionGuide } from './employee-new-session-guide';
+import {
+  EmployeeSessionDraft,
+  EmployeeSessionDraftView,
+  waitForDraftSnapshot,
+  type DraftModel,
+} from './employee-session-draft';
 import { watchGuideIndustry } from './employee-new-session-guide-catalog';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
 import { bindEmployeeDelegationCard } from './employee-delegation-card';
@@ -344,6 +351,21 @@ export function bindEmployeeAccountWorkbench(
         NonNullable<ReturnType<Context['sessions']['binding']>>
       >();
       const watchedRoots = new WeakSet<AccountWorkbenchRoot>();
+      type DraftOwner = {
+        view: EmployeeSessionDraft;
+        stop: AbortController;
+        threadId?: string;
+        receivedCreation?: true;
+        opening?: AccountWorkbenchRoot;
+        revealing?: boolean;
+        releaseComposer?: () => void;
+      };
+      let draft: DraftOwner | undefined;
+      let draftGeneration = 0;
+      let taskQueue:
+        ReturnType<typeof bindEmployeeAccountTaskQueue> | undefined;
+      const stagingThreads = new Set<string>();
+      const firstMessageTitles = new WeakMap<AccountWorkbenchRoot, string>();
       let teamSidebar:
         ReturnType<typeof bindEmployeeDelegationSidebar> | undefined;
       let request:
@@ -354,6 +376,7 @@ export function bindEmployeeAccountWorkbench(
             creating?: DEntrySelectionInput;
             creatingThreadId?: string;
             creationReceipt?: Promise<string | undefined>;
+            localDraft?: DraftOwner;
             draft: string;
             measure: ReturnType<typeof beginAccountViewTiming>;
           }
@@ -411,6 +434,7 @@ export function bindEmployeeAccountWorkbench(
           scheduled.has(root.target.nativeSessionId) ||
           observedDrafts.get(root),
         port.confirmedSidebarTitle,
+        (root) => firstMessageTitles.get(root),
       );
       const keepalive = bindEmployeeSessionKeepalive(
         native,
@@ -758,10 +782,15 @@ export function bindEmployeeAccountWorkbench(
 
       function publish() {
         const workspace = port.getDirectory()?.workspace;
-        const { sessions, nativeSessionIds } = sidebarStatus.getSnapshot();
-        const creating = request?.signal.aborted
-          ? undefined
-          : request?.creating;
+        const sidebar = sidebarStatus.getSnapshot();
+        const { nativeSessionIds } = sidebar;
+        const sessions = stagingThreads.size
+          ? sidebar.sessions.filter(({ id }) => !stagingThreads.has(id))
+          : sidebar.sessions;
+        const creating =
+          request?.signal.aborted || request?.localDraft
+            ? undefined
+            : request?.creating;
         const creatingThreadId = creating && request?.creatingThreadId;
         const activeId = creating
           ? (sessions.find(({ id }) => id === creatingThreadId)?.id ?? '')
@@ -810,24 +839,7 @@ export function bindEmployeeAccountWorkbench(
                     if (thread) choose(employeeInstanceId, thread.id, false);
                   },
                   onNewSession(employeeInstanceId) {
-                    void choose(employeeInstanceId, undefined, true)?.then(
-                      (view) => {
-                        if (!view) return;
-                        requestAnimationFrame(() => {
-                          if (
-                            getSelected() !== view ||
-                            native.layout.panelInfo.getSnapshot()
-                              .activePanelId !== null
-                          )
-                            return;
-                          const id = view.root.target
-                            .nativeSessionId as SessionReference['sessionId'];
-                          const binding = native.sessions.binding(id);
-                          if (binding)
-                            native.conversation.input.for(binding.ctx).focus();
-                        });
-                      },
-                    );
+                    startDraft(employeeInstanceId);
                   },
                 },
               };
@@ -854,7 +866,356 @@ export function bindEmployeeAccountWorkbench(
 
       const unavailable = 'allrice-account-thread-unavailable' as MainPanelId;
       const pendingWelcome = 'allrice-new-session-pending' as MainPanelId;
+      const draftPanel = 'allrice-new-session-draft' as MainPanelId;
       const retryPanel = 'allrice-session-history-retry' as MainPanelId;
+      function DraftPanel() {
+        const owner = useSyncExternalStore(subscribe, () => draft);
+        if (!owner || owner.view.signal.aborted) return null;
+        return createElement(EmployeeSessionDraftView, {
+          key: owner.view.key,
+          draft: owner.view,
+          teamAvailable: !!teamDock,
+          renderGuide: (input) => guideCatalog?.renderDraft(input),
+          send: () => void sendDraft(owner),
+          showSidebar: () => native.layout.toggleSidebar(),
+        });
+      }
+      native.slots.inject('main', () =>
+        native.slots.register({ name: 'main', key: draftPanel }, DraftPanel),
+      );
+
+      function closeDraft() {
+        const current = draft;
+        if (!current) return;
+        draft = undefined;
+        current.stop.abort();
+        publish();
+      }
+
+      function startDraft(employeeInstanceId: string) {
+        const workspace = port.getDirectory()?.workspace;
+        const { organizationId, personId } = port.principal;
+        if (
+          !workspace ||
+          workspace.organizationId !== organizationId ||
+          workspace.viewerId !== personId ||
+          active.aborted
+        )
+          return;
+        const { workspaceId } = workspace;
+        const employee = employeeChoice(workspace, employeeInstanceId);
+        if (!employee) return;
+        const column = readConversationColumn();
+        closeDraft();
+        request?.controller.abort();
+        expired = retryView = null;
+        error = undefined;
+        const stop = new AbortController();
+        const signal = AbortSignal.any([
+          stop.signal,
+          combinedLifetimeAuthority(
+            employeeLifetimeSignal(workspaceId, employeeInstanceId),
+            effectiveReadAuthority(),
+          ),
+        ]);
+        if (signal.aborted) return;
+        const view = new EmployeeSessionDraft(
+          ++draftGeneration,
+          {
+            organizationId,
+            personId,
+            workspaceId,
+            employeeInstanceId,
+            loginSessionId: port.loginSessionId,
+          },
+          employee.currentVersion.manifest.name,
+          signal,
+          column,
+        );
+        const owner = { view, stop };
+        draft = owner;
+        signal.addEventListener(
+          'abort',
+          () => {
+            if (draft !== owner) return;
+            closeDraft();
+            if (
+              !active.aborted &&
+              native.layout.panelInfo.getSnapshot().activePanelId === draftPanel
+            )
+              native.layout.selectPanel(null);
+          },
+          { once: true },
+        );
+        native.layout.selectPanel(draftPanel);
+        publish();
+        // Catalog metadata is scoped by the Host to its current root. Only
+        // borrow it for the same employee version and recheck on the new root.
+        const source = activeRoot();
+        if (
+          source?.target.employeeInstanceId !== employeeInstanceId ||
+          !port.isHostSelectionCurrent?.(source.target) ||
+          workspace.sessions.find(({ id }) => id === source.target.threadId)
+            ?.employeeVersionId !== employee.currentVersion.id
+        )
+          return;
+        void readDraftModels(signal)
+          .then((models) => {
+            if (
+              !signal.aborted &&
+              activeRoot() === source &&
+              port.isHostSelectionCurrent?.(source.target)
+            )
+              view.patch({ models });
+          })
+          .catch(() => {});
+      }
+
+      async function readDraftModels(
+        signal: AbortSignal,
+      ): Promise<DraftModel[]> {
+        signal.throwIfAborted();
+        const result = await native.remote.session.modelCatalog();
+        if (!result.ok || signal.aborted) return [];
+        return result.value.groups.flatMap((group) =>
+          group.models.map((model) => ({
+            key: JSON.stringify([group.id, model.id]),
+            label: model.name,
+            provider: group.id,
+            model: model.id,
+            reasoningEffort: model.reasoning?.defaultEffort,
+          })),
+        );
+      }
+
+      function protectDraftComposer(
+        owner: DraftOwner,
+        id: SessionReference['sessionId'],
+      ) {
+        const { blocks } = native.conversation;
+        const store = blocks.storeFor(id);
+        if (store.getSnapshot()) return false;
+        const notice = { reason: '正在准备首条消息…' };
+        blocks.set(id, notice);
+        owner.releaseComposer = () => {
+          if (store.getSnapshot() === notice) blocks.set(id, undefined);
+        };
+        return true;
+      }
+
+      async function sendDraft(owner: DraftOwner) {
+        const { view } = owner;
+        const input = view.snapshot();
+        const text = input.text.trim();
+        if (
+          draft !== owner ||
+          view.signal.aborted ||
+          input.busy ||
+          (!text && !input.files.length)
+        )
+          return;
+        view.patch({ busy: true, failure: undefined });
+        const conversation = native.get(
+          'conversation',
+        ) as ConversationController;
+        const attempt = new AbortController();
+        let attachments: ReturnType<ConversationController['createDrafts']> =
+          [];
+        try {
+          const create = !owner.threadId;
+          const rootView = await select(
+            {
+              workspaceId: view.scope.workspaceId,
+              employeeInstanceId: view.scope.employeeInstanceId,
+              threadId: owner.threadId,
+            },
+            create,
+            'user',
+            view.signal,
+            { localDraft: owner },
+          );
+          view.signal.throwIfAborted();
+          if (!rootView || getSelected() !== rootView)
+            throw Error('Draft root unavailable');
+          const { root } = rootView;
+          owner.receivedCreation = true;
+          const id = root.target
+            .nativeSessionId as SessionReference['sessionId'];
+          const binding = native.sessions.binding(id);
+          if (
+            !binding ||
+            !binding.session.getSnapshot().blank ||
+            !owner.releaseComposer
+          )
+            throw Error('Draft binding unavailable');
+          const signal = AbortSignal.any([
+            view.signal,
+            rootView.signal,
+            attempt.signal,
+          ]);
+          const authority = port.firstPrompt?.readAuthority(root);
+          const readySignal = AbortSignal.any([
+            signal,
+            ...(authority ? [authority] : []),
+            AbortSignal.timeout(8_000),
+          ]);
+          const prepareTeam = async () => {
+            if (!teamDock) return;
+            const previous = teamDock.getSnapshot();
+            if (
+              previous.root === rootView &&
+              !previous.busy &&
+              previous.historyGrant === undefined
+            )
+              teamDock.retry(rootView);
+            const preference = await waitForDraftSnapshot(
+              () => {
+                const current = teamDock.getSnapshot();
+                if (current.root === rootView && !current.busy) return current;
+              },
+              teamDock.subscribe,
+              readySignal,
+            );
+            if (!preference.granted && preference.historyGrant === false)
+              return;
+            if (
+              !(await teamDock.setEnabled(
+                rootView,
+                input.teamEnabled !== false,
+                signal,
+              ))
+            )
+              throw Error('Draft team preference unavailable');
+          };
+          const prepareModel = async () => {
+            if (!input.model) return;
+            const options = await readDraftModels(readySignal);
+            const selectedModel = options.find(
+              (choice) => choice.key === input.model?.key,
+            );
+            if (!selectedModel || !port.isHostSelectionCurrent?.(root.target))
+              throw Error('Draft model unavailable');
+            const { provider, model, reasoningEffort } = selectedModel;
+            readySignal.throwIfAborted();
+            const chosen = await native.remote.session.selectModel({
+              sessionId: id,
+              provider,
+              model,
+              reasoningEffort,
+            });
+            if (
+              !chosen.ok ||
+              chosen.value.selected.provider !== provider ||
+              chosen.value.selected.model !== model
+            )
+              throw Error('Draft model unavailable');
+          };
+          attachments = conversation.createDrafts(id, input.files);
+          const files = attachments.filter(({ kind }) => kind === 'file');
+          await Promise.all([
+            prepareTeam(),
+            prepareModel(),
+            taskQueue &&
+              waitForDraftSnapshot(
+                () => (taskQueue!.ready(root) ? true : undefined),
+                taskQueue.subscribe,
+                readySignal,
+              ),
+            files.length &&
+              waitForDraftSnapshot(
+                () => {
+                  const uploads = conversation.fileUploads.getSnapshot();
+                  if (files.some(({ id }) => uploads[id]?.status === 'error'))
+                    return false;
+                  if (files.every(({ id }) => uploads[id]?.status === 'ready'))
+                    return true;
+                },
+                conversation.fileUploads.subscribe,
+                signal,
+              ).then((ok) => {
+                if (!ok) throw Error('Draft attachment upload failed');
+              }),
+          ]);
+          signal.throwIfAborted();
+          authority?.throwIfAborted();
+          if (
+            getSelected() !== rootView ||
+            rootFor(root.target) !== root ||
+            port.isHostSelectionCurrent?.(root.target) === false ||
+            native.sessions.binding(id) !== binding ||
+            !binding.session.getSnapshot().blank
+          )
+            throw Error('Draft root changed');
+          const ids = attachments.map(({ id }) => id);
+          const title = Array.from(text.replace(/\s+/g, ' '));
+          firstMessageTitles.set(
+            root,
+            title.length > 36
+              ? title.slice(0, 36).join('') + '…'
+              : title.join('') || '含附件的消息',
+          );
+          stagingThreads.delete(root.target.threadId);
+          publish();
+          // Use the same public admission as the mounted DSH Composer. Its
+          // account wrapper owns optimistic echo, request ID and readback.
+          const outcome = await conversation
+            .sendSession(binding.session, text, ids, 'queue', signal)
+            .catch((error: unknown) => {
+              // A throw after submission may hide native intake. The original
+              // tracker stays with this root and owns reconciliation.
+              const tracker = port.firstPrompt;
+              if (!tracker || tracker.wasAccepted(root) || tracker.read(root))
+                return { kind: 'error' } as const;
+              throw error;
+            });
+          if (
+            outcome.kind === 'error' &&
+            !signal.aborted &&
+            getSelected() === rootView &&
+            (!port.firstPrompt ||
+              port.firstPrompt.read(root)?.phase === 'rejected')
+          ) {
+            const result = native.conversation.input.requestDraftInitialization(
+              binding,
+              { prompt: text },
+            );
+            const composer = native.conversation.input.for(binding.ctx);
+            if (
+              (result === 'applied' ||
+                (result === 'preserved' &&
+                  composer.state.getSnapshot().draft === text)) &&
+              ids.length &&
+              composer.addAttachments(ids)
+            )
+              attachments = [];
+            composer.focus();
+          }
+          if (draft === owner) closeDraft();
+        } catch {
+          if (!view.signal.aborted && draft === owner) {
+            if (owner.opening && getSelected()?.root !== owner.opening) {
+              closeDraft();
+              return;
+            }
+            view.patch({
+              busy: false,
+              failure: owner.receivedCreation
+                ? 'prepare'
+                : owner.threadId
+                  ? 'check'
+                  : 'create',
+            });
+            native.layout.selectPanel(draftPanel);
+          }
+        } finally {
+          attempt.abort();
+          if (attachments.length)
+            conversation.releaseDraftAttachments(attachments);
+          owner.releaseComposer?.();
+          owner.releaseComposer = undefined;
+        }
+      }
+
       function RetrySessionPanel() {
         const retry = useSyncExternalStore(subscribe, () => retryView);
         if (!retry || retry.root.signal.aborted)
@@ -1433,6 +1794,7 @@ export function bindEmployeeAccountWorkbench(
           restoreAddress?: string;
           draft?: string;
           created?: boolean;
+          localDraft?: DraftOwner;
           blank?: { phase: BlankCreationPhase | undefined };
           brandMedia?: {
             calendar: BrandMediaCalendar;
@@ -1442,6 +1804,9 @@ export function bindEmployeeAccountWorkbench(
         } = {},
       ): Promise<EmployeeAccountActiveRoot | null> | undefined {
         if (active.aborted || caller?.aborted) return;
+        const localDraft = options.localDraft;
+        if (localDraft && draft !== localDraft) return;
+        if (!localDraft) closeDraft();
         if (
           create &&
           !options.draft &&
@@ -1451,7 +1816,7 @@ export function bindEmployeeAccountWorkbench(
           !request.signal.aborted
         )
           return;
-        const independent = Boolean(options.draft);
+        const independent = Boolean(options.draft || localDraft);
         let historicalThreadId: string | undefined;
         if (create && source === 'user' && !independent) {
           const view = getSelected();
@@ -1548,7 +1913,7 @@ export function bindEmployeeAccountWorkbench(
         }
         const { admission, expectedRoot, restoreAddress, brandMedia } = options;
         const initial = source === 'initial';
-        const preparingNew = create || options.created === true;
+        const preparingNew = create || options.created === true || !!localDraft;
         const order = ++selectionOrder;
         const replacedPreview = request?.preview && !request.signal.aborted;
         request?.controller.abort();
@@ -1562,7 +1927,10 @@ export function bindEmployeeAccountWorkbench(
           selection.threadId
             ? selection
             : undefined;
-        const panel = preparingNew && source === 'user' ? pendingWelcome : null;
+        const panel =
+          preparingNew && source === 'user' && !localDraft
+            ? pendingWelcome
+            : null;
         if (panel) pendingColumn = readConversationColumn();
         const shown = native.layout.panelInfo.getSnapshot().activePanelId;
         if (panel) {
@@ -1597,6 +1965,7 @@ export function bindEmployeeAccountWorkbench(
           controller: current,
           signal,
           draft: options.draft ?? '',
+          localDraft,
           measure: beginAccountViewTiming(
             create ? 'create' : initial ? 'initial' : 'switch',
           ),
@@ -1810,7 +2179,14 @@ export function bindEmployeeAccountWorkbench(
             if (preparation?.root !== root) return 'unavailable';
             if (!preparation.opened) return 'opening';
           }
+          if (
+            localDraft &&
+            !localDraft.releaseComposer &&
+            !protectDraftComposer(localDraft, id)
+          )
+            return 'unavailable';
           committing = true;
+          if (localDraft) localDraft.revealing = true;
           try {
             const outcome = commit(
               root,
@@ -1846,11 +2222,13 @@ export function bindEmployeeAccountWorkbench(
                 currentIntent() && request?.controller === current
                   ? getSelected()
                   : null;
+              if (localDraft && currentView) localDraft.opening = root;
               finish(currentView);
               current.abort();
             }
             return outcome;
           } finally {
+            if (localDraft) localDraft.revealing = false;
             committing = false;
             if (signal.aborted) cancel();
           }
@@ -1924,7 +2302,7 @@ export function bindEmployeeAccountWorkbench(
             reason.name === 'TimeoutError' &&
             source !== 'plugin' &&
             rootFor(root.target) === root;
-          if (!recover && (create || options.created) && root)
+          if (!localDraft && !recover && (create || options.created) && root)
             port.retireBlankCreation?.(root);
           if (denied && root) {
             keepalive.withdraw(root);
@@ -1953,8 +2331,9 @@ export function bindEmployeeAccountWorkbench(
             withdrawCurrent();
             return;
           }
-          error = denied ? '当前会话不可用。' : '暂时无法打开会话。';
-          if (recover) {
+          if (!localDraft)
+            error = denied ? '当前会话不可用。' : '暂时无法打开会话。';
+          if (recover && !localDraft) {
             const created = create || options.created;
             const next = {
               root,
@@ -2011,7 +2390,8 @@ export function bindEmployeeAccountWorkbench(
               void confirmation.then(release, release);
             } else releaseComposer();
           }
-          if (recover && currentIntent()) native.layout.selectPanel(retryPanel);
+          if (recover && !localDraft && currentIntent())
+            native.layout.selectPanel(retryPanel);
           publish();
         };
         function waitForCatalog() {
@@ -2057,6 +2437,10 @@ export function bindEmployeeAccountWorkbench(
           const revoked = () => {
             if (signal.aborted || !currentIntent()) return;
             keepalive.withdraw(admitted);
+            if (localDraft)
+              return failed(
+                new DOMException('Session unavailable', 'NotAllowedError'),
+              );
             // A replacement grant invalidates this acknowledgement. The
             // previous authorized view still owns the focus and URL.
             const replacement = rootFor(admitted.target);
@@ -2161,6 +2545,10 @@ export function bindEmployeeAccountWorkbench(
                     onCreationClaimed(threadId) {
                       if (request?.controller !== current || signal.aborted)
                         return;
+                      if (localDraft) {
+                        localDraft.threadId = threadId;
+                        stagingThreads.add(threadId);
+                      }
                       request.creatingThreadId = threadId;
                       publish();
                     },
@@ -2172,6 +2560,13 @@ export function bindEmployeeAccountWorkbench(
                 typeof receipt === 'string' ? receipt : receipt.root.threadId;
               resolveCreation?.(threadId);
               if (signal.aborted) return;
+              if (localDraft) {
+                if (localDraft.threadId && localDraft.threadId !== threadId)
+                  return failed();
+                localDraft.threadId = threadId;
+                localDraft.receivedCreation = true;
+                stagingThreads.add(threadId);
+              }
               if (
                 create &&
                 request?.controller === current &&
@@ -2223,6 +2618,7 @@ export function bindEmployeeAccountWorkbench(
         brandMedia?: { calendar: BrandMediaCalendar },
       ) {
         signal.throwIfAborted();
+        closeDraft();
         const brandAuthority = brandMedia && port.brandMediaReadAuthority?.();
         const restoreAddress =
           brandMedia && typeof location !== 'undefined'
@@ -2508,11 +2904,26 @@ export function bindEmployeeAccountWorkbench(
       );
       syncScheduleSource();
       const offPrompt = port.firstPrompt?.subscribe(publish);
-      const offMounted = nativeSelection.subscribe(notify);
+      const offMounted = nativeSelection.subscribe(() => {
+        if (
+          !committingSelection &&
+          draft?.opening &&
+          nativeSelection.selected() !== draft.opening.target.nativeSessionId
+        )
+          closeDraft();
+        else notify();
+      });
       const offFailedFocus = port.subscribeFocusFailure?.((root) => {
         if (activeRoot() === root) withdrawCurrent(true, false);
       });
       const offPanel = native.layout.panelInfo.subscribe(() => {
+        const panel = native.layout.panelInfo.getSnapshot().activePanelId;
+        if (
+          draft &&
+          panel !== draftPanel &&
+          !(panel === null && draft.revealing)
+        )
+          closeDraft();
         if (
           !active.aborted &&
           withdrawn &&
@@ -2840,6 +3251,8 @@ export function bindEmployeeAccountWorkbench(
                     publish,
                     {
                       current: () =>
+                        draft?.view.scope.employeeInstanceId ===
+                          scope.employeeInstanceId ||
                         selection.getSnapshot()?.root.target
                           .employeeInstanceId === scope.employeeInstanceId ||
                         (request?.signal.aborted === false &&
@@ -2908,7 +3321,7 @@ export function bindEmployeeAccountWorkbench(
               if (boundary?.type === 'turn/start') return boundary.seq;
             }),
           );
-        bindEmployeeAccountTaskQueue(
+        taskQueue = bindEmployeeAccountTaskQueue(
           native,
           port.loginSessionId,
           selection,

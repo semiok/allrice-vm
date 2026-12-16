@@ -1133,3 +1133,104 @@
   border-radius: var(--dsw-radius-xl);
   background: var(--ar-surface-hover);
 }
+
+.draftShell {
+  container-type: inline-size;
+  --dsh-composer-card-max-width: min(
+    var(--dsh-chat-user-width, 800px),
+    max(640px, 100cqi - 176px)
+  );
+}
+
+.draftShell > .shell {
+  overflow: hidden;
+}
+
+.draftDock {
+  flex: none;
+  padding-block: 0 var(--ar-space-6);
+}
+
+.draftCard {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ar-space-3);
+  padding: var(--ar-space-2);
+  border-radius: var(--dsw-radius-panel);
+  border: 1px solid var(--ar-border-subtle);
+  background: var(--dsw-specific-input-major);
+  box-shadow: var(--dsw-elevation-soft);
+}
+
+.draftCard textarea {
+  box-sizing: border-box;
+  width: 100%;
+  block-size: 36px;
+  min-block-size: 36px;
+  max-block-size: 30vh;
+  padding: var(--ar-space-1) var(--ar-space-2) 0;
+  border: 0;
+  resize: vertical;
+  color: var(--ar-text);
+  background: transparent;
+  font: var(--ar-font-reading);
+}
+
+.draftControls,
+.draftTrailing,
+.draftFiles {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--ar-space-1);
+}
+
+.draftTrailing {
+  margin-inline-start: auto;
+}
+
+.draftTrailing select {
+  max-inline-size: min(32cqi, 220px);
+  min-block-size: 28px;
+  padding-inline: var(--ar-space-1);
+  color: var(--ar-text-secondary);
+  background: transparent;
+  border: 0;
+  font: var(--ar-font-reading);
+  text-overflow: ellipsis;
+}
+
+.draftFiles {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.draftFiles li {
+  max-inline-size: 100%;
+  overflow-wrap: anywhere;
+}
+
+.draftSend {
+  inline-size: 34px;
+  block-size: 34px;
+  border-radius: var(--dsw-radius-full, 999px);
+}
+
+.draftSidebar {
+  display: none;
+}
+
+@media (width < 768px) {
+  .draftDock {
+    padding-block-end: 0;
+  }
+
+  :global([data-sidebar-collapsed]) .draftSidebar {
+    display: inline-flex;
+    block-size: 30px;
+    align-self: flex-start;
+    margin-inline-start: var(--ar-space-3);
+    margin-block-end: env(safe-area-inset-bottom);
+  }
+}

@@ -5,7 +5,7 @@ import {
   materialsSciencePackRelease,
 } from '@allrice/contracts';
 import { join } from 'node:path';
-import type { ConsoleMessage, Locator, Page, Route } from 'playwright-core';
+import type { Locator, Page, Route } from 'playwright-core';
 import { expect } from 'vitest';
 import { createBrowserArtifacts } from './browser-artifacts';
 import { industryPackChangedEvent } from '../src/employee-science-pack-http';
@@ -40,56 +40,55 @@ export function composerBottom(page: Page) {
     .evaluate((card) => card.getBoundingClientRect().bottom);
 }
 
-export async function timeIdleNewSessionClick(
-  page: Page,
-  plus: Locator,
-  previousSession: string,
-) {
-  const sample = Promise.withResolvers<number>();
-  const timings: unknown[] = [];
-  let timingId: string | undefined;
-  const prefix = '[d-entry.client-timing] ';
-  const receive = (message: ConsoleMessage) => {
-    if (!message.text().startsWith(prefix)) return;
-    const frame = JSON.parse(message.text().slice(prefix.length));
-    if (frame.phase === 'selection' || frame.phase === 'action')
-      timings.push(frame);
-    if (frame.phase !== 'action' || frame.stage !== 'browser') return;
-    if (frame.checkpoint === 'click') timingId = frame.timingId;
-    if (
-      frame.checkpoint === 'editable' &&
-      timingId &&
-      frame.timingId === timingId
-    )
-      sample.resolve(frame.elapsedMs);
-  };
-  page.on('console', receive);
-  const timeout = setTimeout(
-    () =>
-      sample.reject(
-        Error(
-          `New Session editable timing was not published ${JSON.stringify(timings)}`,
-        ),
-      ),
-    5_000,
-  );
-  void sample.promise.catch(() => {});
+export const localSessionDraft = (page: Page) =>
+  page
+    .getByRole('region', { name: '新建对话', exact: true })
+    .and(page.locator('[data-allrice-session-draft]'));
+
+export async function timeIdleNewSessionClick(page: Page, plus: Locator) {
+  const measurement = await plus.evaluateHandle((button) => {
+    const measured = Promise.withResolvers<number>();
+    button.addEventListener(
+      'click',
+      () => {
+        const clickedAt = performance.now();
+        const editor = () =>
+          document.querySelector<HTMLTextAreaElement>(
+            '[data-allrice-session-draft] textarea',
+          );
+        const measure = () => {
+          const textbox = editor();
+          if (
+            !textbox ||
+            textbox.readOnly ||
+            document.activeElement !== textbox
+          )
+            return;
+          observer.disconnect();
+          measured.resolve(performance.now() - clickedAt);
+        };
+        const observer = new MutationObserver(measure);
+        observer.observe(document.body, { subtree: true, childList: true });
+        requestAnimationFrame(measure);
+        setTimeout(() => {
+          observer.disconnect();
+          measured.resolve(Infinity);
+        }, 1_000);
+      },
+      { once: true, capture: true },
+    );
+    return { ready: () => measured.promise };
+  });
   try {
     await plus.click();
-    const elapsed = await sample.promise;
-    const editor = page
-      .locator(
-        `[data-conversation-session]:not([data-conversation-session="${previousSession}"]) [data-composer-input][contenteditable="true"]`,
-      )
-      .filter({ visible: true });
-    expect(await editor.count()).toBe(1);
-    expect(await editor.isEditable()).toBe(true);
-    expect(timingId).toMatch(/^[\da-f-]{36}$/i);
-    expect(elapsed).toBeGreaterThan(0);
+    const elapsed = await measurement.evaluate((value) => value.ready());
+    expect(elapsed).toBeLessThan(200);
+    expect(
+      await localSessionDraft(page).getByRole('textbox').isEditable(),
+    ).toBe(true);
     return elapsed;
   } finally {
-    clearTimeout(timeout);
-    page.off('console', receive);
+    await measurement.dispose();
   }
 }
 

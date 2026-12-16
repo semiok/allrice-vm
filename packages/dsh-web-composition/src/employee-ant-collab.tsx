@@ -4,10 +4,17 @@ import { Switch, Toast } from '@deepseek-ai/dsh-client-ui-primitives';
 import styles from './employee-ant-collab.module.css';
 import {
   requestTeamTaskPlugin,
+  teamTaskPluginClient,
   watchTeamTaskPluginChanges,
 } from './employee-team-task-plugin-http';
-import { VocationalSkillRequestError } from './employee-vocational-skills-http';
-import type { NewSessionGuideSources } from './employee-new-session-guide-catalog';
+import {
+  VocationalSkillRequestError,
+  type VocationalSkillScope,
+} from './employee-vocational-skills-http';
+import {
+  watchGuidePluginInstallation,
+  type NewSessionGuideSources,
+} from './employee-new-session-guide-catalog';
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
@@ -20,6 +27,48 @@ const teamGrantRefreshMs = 2_000;
 const teamGrantResponseMs = 8_000;
 const teamAvailabilityRefreshMs = 10_000;
 const maxReceiptReadFailures = 3;
+
+export function watchDraftTeamTask(
+  scope: VocationalSkillScope,
+  lifetime: AbortSignal,
+  report: (allowed: boolean) => void,
+) {
+  const view = new AbortController();
+  watchGuidePluginInstallation(
+    teamTaskPluginClient,
+    scope,
+    AbortSignal.any([lifetime, view.signal]),
+    (_, allowed) => report(allowed),
+    {
+      current: () => true,
+      subscribe: () => () => {},
+    },
+  );
+  return () => view.abort();
+}
+
+export function DraftTeamTaskToggle({
+  enabled,
+  disabled,
+  change,
+}: {
+  enabled: boolean;
+  disabled: boolean;
+  change(value: boolean): void;
+}) {
+  return (
+    <label className={styles.toggle}>
+      <span>团队任务</span>
+      <Switch
+        label="当前会话的团队任务"
+        className={styles.switch}
+        checked={enabled}
+        disabled={disabled}
+        onChange={() => change(!enabled)}
+      />
+    </label>
+  );
+}
 
 function teamTaskDenied(error: unknown) {
   return (

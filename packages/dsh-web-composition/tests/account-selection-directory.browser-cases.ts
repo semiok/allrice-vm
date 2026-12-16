@@ -16,6 +16,10 @@ import {
   type AccountDirectory,
 } from '../../../apps/web/lib/d-entry/account-workbench-wire';
 import { createBrowserArtifacts } from './browser-artifacts';
+import {
+  localSessionDraft,
+  timeIdleNewSessionClick,
+} from './new-session-guide.browser-cases';
 import { observeBrandInventory } from './fixtures/account-fixture-wait';
 import { startInstalledProfile } from './installed-profile';
 import { buildF0BrowserFixture } from './fixtures/account-selection-directory-browser';
@@ -954,7 +958,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       }
     }, 40_000);
 
-    it('replaces a superseded cold selection with the pending new session', async () => {
+    it('replaces a superseded cold selection with an entirely local draft', async () => {
       const { page, first, next, calls, interceptSelect } = await open();
       page.setDefaultTimeout(5_000);
       const release = Promise.withResolvers<void>();
@@ -980,28 +984,19 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           .getByText('载入历史…', { exact: true });
         expect(await row.getAttribute('aria-selected')).toBe('false');
         expect(await loading.count()).toBe(0);
+        const blankRows = sidebar.getByRole('treeitem', {
+          name: '新会话',
+          exact: true,
+        });
+        const existingBlankRows = await blankRows.count();
         await sidebar
           .getByRole('button', {
             name: '和 ' + name.a + ' 开新会话',
           })
           .click();
-        await expect
-          .poll(() => calls.slice(before))
-          .toContainEqual({
-            workspaceId: first.selection.workspaceId,
-            employeeInstanceId: first.selection.employeeInstanceId,
-          });
-        await page.locator('[data-allrice-new-session-pending]').waitFor();
-        await sidebar
-          .getByRole('treeitem', {
-            name: '新会话',
-            exact: true,
-            selected: true,
-          })
-          .waitFor()
-          .catch(async (cause: unknown) => {
-            throw Error(await sidebar.ariaSnapshot(), { cause });
-          });
+        await localSessionDraft(page).getByRole('textbox').waitFor();
+        expect(calls.slice(before)).toEqual([next.selection]);
+        expect(await blankRows.count()).toBe(existingBlankRows);
         await loading.waitFor({ state: 'hidden' });
         expect(await row.getAttribute('aria-selected')).toBe('false');
         expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
@@ -1230,6 +1225,10 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             exact: true,
           })
           .click();
+        const local = localSessionDraft(page);
+        await local.getByRole('textbox').fill('核对数据分析的第一条消息');
+        expect(calls).toEqual([]);
+        await local.getByRole('button', { name: '发送消息' }).click();
         await page.waitForFunction(
           (nativeId) => window.__f0.selection().native === nativeId,
           next.root.nativeSessionId,
@@ -1289,9 +1288,16 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             exact: true,
           })
           .click();
-        const retry = page.getByRole('button', { name: '重试', exact: true });
+        const local = localSessionDraft(page);
+        await local.getByRole('textbox').fill('绑定后再发送这条消息');
+        expect(creates).toBe(0);
+        await local.getByRole('button', { name: '发送消息' }).click();
+        const retry = local.getByRole('button', { name: '重试', exact: true });
         await retry.waitFor({ timeout: 7_000 });
         await expect.poll(() => calls.slice(1)).toContainEqual(first.selection);
+        expect(await local.getByRole('textbox').inputValue()).toBe(
+          '绑定后再发送这条消息',
+        );
         await retry.click();
         await page
           .locator(
@@ -1311,91 +1317,45 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       }
     }, 30_000);
 
-    it('hides a departed native blank, reuses its UUID from another anchor and paints the mobile entry outside the header', async () => {
-      const { page, bootstrap, first, next, third, interceptSelect } =
-        await open(undefined, true);
-      const made: string[] = [];
+    it('keeps the draft outside history and preserves the mobile composer geometry', async () => {
+      const { page, third, calls } = await open(undefined, true);
       const sidebar = page.locator('#chat-sidebar');
       const plus = sidebar.getByRole('button', {
         name: '和 ' + name.b + ' 开新会话',
         exact: true,
       });
-      const row = (thread: string) =>
-        sidebar.locator(`[data-row-key="session:${thread}"]`);
-      let directory = bootstrap.directory;
       try {
-        interceptSelect(async (route) => {
-          const { operationId, selection } = route.request().postDataJSON();
-          if (operationId) {
-            made.push(operationId);
-            directory = {
-              ...directory,
-              roots: [
-                first.root,
-                third.root,
-                { ...next.root, threadId: operationId },
-              ],
-              workspace: {
-                ...directory.workspace,
-                sessions: [
-                  first.session,
-                  third.session,
-                  {
-                    ...next.session,
-                    id: operationId,
-                    title: '新建对话',
-                  },
-                ],
-              },
-            };
-          }
-          directory = { ...directory, revision: directory.revision + 1 };
-          await route.fulfill({
-            json: { threadId: operationId ?? selection.threadId, directory },
-          });
-        });
-        // The native focus attestation of the initial history is complete.
-        await plus.click();
-        await expect.poll(() => made.length).toBe(1);
-        const id = made[0]!;
-        const hero = page.locator(
-          `[data-conversation-session="${next.root.nativeSessionId}"][data-content-phase="hero"]`,
-        );
-        await hero
-          .locator('[data-composer-input][contenteditable="true"]')
-          .waitFor();
-        await row(id).waitFor();
-        const header = page.locator(
-          '[data-phase="hero"] header[data-window-drag]',
-        );
-        await header.waitFor({ state: 'hidden' });
+        const history = await sidebar.getByRole('tree').innerText();
+        const local = localSessionDraft(page);
+        await timeIdleNewSessionClick(page, plus);
+        const editor = local.getByRole('textbox');
         expect(
-          await header.evaluate((node) => node.getBoundingClientRect().height),
-        ).toBe(0);
-        expect(
-          await hero
-            .locator('[data-composer-input]')
-            .evaluate((node) => node.getBoundingClientRect().height),
+          await editor.evaluate((node) => node.getBoundingClientRect().height),
         ).toBeCloseTo(36, 0);
+        expect(
+          await page.locator('header[data-window-drag]:visible').count(),
+        ).toBe(0);
+        expect(await sidebar.getByRole('tree').innerText()).toBe(history);
+        expect(calls).toEqual([]);
+        await editor.fill('这段文字只存在于切走前的草稿。');
         const group = sidebar.getByRole('region', {
           name: name.c,
           exact: true,
         });
         await group.getByText(name.c, { exact: true }).click();
-        await row(third.root.threadId).click();
+        await sidebar
+          .locator(`[data-row-key="session:${third.root.threadId}"]`)
+          .click();
         await page.waitForFunction(
           (thread) => window.__f0.selection().thread === thread,
           third.root.threadId,
         );
-        await row(id).waitFor({ state: 'detached' });
-        await plus.click();
-        await hero.waitFor();
-        await expect.poll(() => made).toEqual([id, id]);
-        await row(id).waitFor();
-        expect(await row(id).getAttribute('aria-selected')).toBe('true');
+        await timeIdleNewSessionClick(page, plus);
+        expect(await editor.inputValue()).toBe('');
+        expect(calls).toEqual([third.selection]);
         const viewport = { width: 390, height: 844 };
         await page.setViewportSize(viewport);
-        const mobile = page.getByRole('button', {
+        const mobile = local.getByRole('button', {
           name: '展开侧边栏',
           exact: true,
         });
@@ -1405,29 +1365,22 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             (element) => element.closest('header') === null,
           ),
         ).toBe(true);
-        const composerBottom = await hero
-          .locator('[data-composer-card]')
-          .evaluate((card) => card.getBoundingClientRect().bottom);
-        expect(viewport.height - composerBottom).toBeCloseTo(30, 0);
+        const composer = local.locator('form');
+        const bottom = () =>
+          composer.evaluate((node) => node.getBoundingClientRect().bottom);
+        expect(viewport.height - (await bottom())).toBeCloseTo(30, 0);
         expect((await mobile.boundingBox())!.y).toBeGreaterThanOrEqual(
-          composerBottom,
+          await bottom(),
         );
-        await hero.evaluate((content) => {
-          content.style.setProperty(
-            '--dsh-content-font-delta-secondary',
-            '-4px',
-          );
-        });
-        const smallFontComposerBottom = await hero
-          .locator('[data-composer-card]')
-          .evaluate((card) => card.getBoundingClientRect().bottom);
-        expect(viewport.height - smallFontComposerBottom).toBeCloseTo(30, 0);
-        expect((await mobile.boundingBox())!.y).toBeGreaterThanOrEqual(
-          smallFontComposerBottom,
+        await local.evaluate((node) =>
+          node.style.setProperty('--dsh-content-font-delta-secondary', '-4px'),
         );
+        expect(viewport.height - (await bottom())).toBeCloseTo(30, 0);
         await mobile.click();
         await sidebar.getByRole('button', { name: '收起侧边栏' }).waitFor();
-        await header.waitFor({ state: 'hidden' });
+        expect(
+          await page.locator('header[data-window-drag]:visible').count(),
+        ).toBe(0);
       } finally {
         await page.close();
       }
