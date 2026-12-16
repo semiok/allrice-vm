@@ -194,6 +194,7 @@ const localDiagnosticCodes = new Set([
   'DATABASE_SHORT_READ_WAIT_TIMEOUT',
   'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE',
   'D_ENTRY_ACCOUNT_HOST_FENCE',
+  'D_ENTRY_ACCOUNT_MODEL_POLICY_BUSY',
   'D_ENTRY_AUTHORITY_CLOSED',
   'D_ENTRY_AUTHORITY_DISCONNECTED',
   'D_ENTRY_AUTHORITY_FENCE_TIMEOUT',
@@ -342,6 +343,7 @@ function firstWriteReason(error: unknown): ModelFirstWriteReason | undefined {
     case 'D_ENTRY_FOLLOW_AUTHORITY_CHANGED':
       return 'proof_changed';
     case 'LEASE_CONFLICT':
+    case 'D_ENTRY_ACCOUNT_MODEL_POLICY_BUSY':
       return 'authority_lease_busy';
     case '53300':
     case 'DATABASE_SHORT_READ_CAPACITY_UNAVAILABLE':
@@ -558,6 +560,7 @@ export function createModelTurnHandler(
     const assertDelivery = async (
       active: AbortSignal,
       observingFrames = true,
+      report = true,
     ) => {
       try {
         active.throwIfAborted();
@@ -571,7 +574,8 @@ export function createModelTurnHandler(
           active.throwIfAborted();
         } else await assertCurrent(active);
       } catch (error) {
-        if (!joinedDelivery) reportFailure('delivery-authorization', error);
+        if (report && !joinedDelivery)
+          reportFailure('delivery-authorization', error);
         throw error;
       }
     };
@@ -789,7 +793,10 @@ export function createModelTurnHandler(
                   'dispatch-authorization',
                   error,
                   {
-                    phase: 'first-write',
+                    phase:
+                      evidence.stage === 'pre-connect-observation'
+                        ? 'pre-connect'
+                        : 'first-write',
                     ...('cancellation' in evidence && {
                       cancellation: evidence.cancellation,
                     }),
@@ -809,7 +816,7 @@ export function createModelTurnHandler(
               // Observe at a real capacity wait or before connecting.
               // Neither should charge the lease for native preparation.
               observeModelDelivery: ownedDelivery
-                ? (active) => assertDelivery(active)
+                ? (active) => assertDelivery(active, true, false)
                 : undefined,
               canDispatchModel: ownedDelivery?.canDispatch?.bind(ownedDelivery),
               firstWriteProof:

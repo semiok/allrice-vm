@@ -768,6 +768,7 @@ it.each([
   const posts: string[] = [];
   let bytes = 0;
   let connections = 0;
+  fixture.onConnect = () => connections++;
   const server = createServer(async (request, response) => {
     const chunks = [];
     for await (const chunk of request) chunks.push(chunk);
@@ -775,7 +776,6 @@ it.each([
     response.end('ok');
   });
   server.on('connection', (socket) => {
-    connections++;
     socket.on('data', (value) => (bytes += value.byteLength));
   });
   const endpoint = await listen(server);
@@ -905,7 +905,78 @@ it.each([
       await owner.close();
       await call.drain();
     } finally {
+      fixture.onConnect = undefined;
       release();
+      await closeServer(server);
+    }
+  }
+});
+
+it('ends same-attempt recovery when 600 ms proofs and 500 ms preparation repeatedly miss the lease', async () => {
+  const received = vi.fn();
+  const server = createServer((_request, response) => {
+    received();
+    response.end('unexpected');
+  });
+  const endpoint = await listen(server);
+  const owner = createOwnedModelTransport('first-write-stalled-proof', 1);
+  const uninstall = installScopedFetch();
+  let preparations = 0;
+  let bytes = 0;
+  server.on('connection', (socket) => {
+    socket.on('data', (chunk) => (bytes += chunk.byteLength));
+  });
+  const dispatch = vi.fn(
+    async (_active, _authority, write: () => Promise<void>) => write(),
+  );
+  const failed = vi.fn();
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+  const call = meteredPost(owner, endpoint, {
+    reuseModelDeliveryObservation: true,
+    waitForModelDelivery: true,
+    async firstWriteProof(signal) {
+      const start = performance.now();
+      await vi.advanceTimersByTimeAsync(600);
+      signal.throwIfAborted();
+      return () => {
+        const ageMs = performance.now() - start;
+        return {
+          reason: ageMs >= 950 ? ('proof_expired' as const) : undefined,
+          ageMs,
+          remainingMs: Math.max(0, 950 - ageMs),
+          pending: false,
+          changePending: false,
+        };
+      };
+    },
+    async withFirstWritePreparation(_signal, write) {
+      preparations++;
+      await vi.advanceTimersByTimeAsync(500);
+      await write();
+    },
+    withContextCurrent: dispatch,
+    onFirstWriteFailure: failed,
+  });
+  try {
+    await expect(call.post()).rejects.toMatchObject({
+      code: 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED',
+    });
+    expect(preparations).toBe(5);
+    expect(performance.now()).toBe(6_100);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(bytes).toBe(0);
+    expect(received).not.toHaveBeenCalled();
+    expect(failed).toHaveBeenCalledOnce();
+    expect([...call.store.rows.values()]).toMatchObject([
+      { dispatchObserved: false, outcome: 'failed' },
+    ]);
+  } finally {
+    vi.useRealTimers();
+    try {
+      await owner.close();
+      await call.drain();
+    } finally {
+      uninstall();
       await closeServer(server);
     }
   }

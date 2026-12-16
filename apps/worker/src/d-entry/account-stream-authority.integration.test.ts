@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { createServer } from 'node:http';
 import {
   authenticateSession,
   closeDEntryAuthorityFeeds,
@@ -12,8 +13,14 @@ import {
   publishDEntryAccountSocketOutput,
   revokeSession,
   requireEmployeePanelsAccess,
+  requireCurrentWorkspaceWriteAuthority,
   subscribeDEntryScopedChanges,
+  withDEntryAccountFirstModelDispatch,
 } from '@allrice/database';
+import {
+  createOwnedModelTransport,
+  createPostgresModelGatewayStore,
+} from '@allrice/model-gateway';
 import {
   changeTeamTaskPlugin,
   readTeamTaskPluginGrant,
@@ -23,6 +30,19 @@ import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { withLegacy3xRolloutPolicy } from '../../../../packages/database/src/d-entry-release-policy.fixture.ts';
+import {
+  closeServer,
+  deferred,
+  listen,
+  modelBinding,
+} from '../../../../packages/model-gateway/src/gateway.fixture.ts';
+import {
+  createMeteredTransport,
+  installScopedFetch,
+} from '../../../../packages/model-gateway/src/transport.ts';
+import { withNativeModelWritePin } from '../native-web/owner.js';
+import { waitForPromptFact } from '../native-web/prompt-observation.js';
+import { lockSteerDispatchLogins } from '../person-vm/native-model-turn/execution.js';
 import { openAccountStreamAuthority } from './account-stream-authority.js';
 
 const suite =
@@ -264,6 +284,317 @@ suite('account stream authority on committed PostgreSQL changes', () => {
       }
     },
   );
+
+  it.each(['renew', 'revoke'] as const)(
+    'joins the real first-write grant, socket and durable receipt on %s',
+    async (mode) => {
+      const { db } = fixture;
+      const f = await createRunAuthorityFixture(db, {
+        configure: false,
+        executionGeneration: '4.0',
+      });
+      const scope = { organizationId: f.org, workspaceId: f.workspace };
+      const logins = await Promise.all(
+        Array.from({ length: mode === 'renew' ? 13 : 1 }, () =>
+          createSession(f.user),
+        ),
+      );
+      const contexts = await Promise.all(
+        logins.map(async ({ token }) => {
+          const context = await authenticateSession(token, scope);
+          if (!context?.sessionId) throw Error('missing fixture login');
+          return context;
+        }),
+      );
+      const employee = await withLegacy3xRolloutPolicy(db, () =>
+        createEmployeeInstance(contexts[0]!, {
+          assignmentId: f.assignment,
+          workspaceId: f.workspace,
+          requestId: randomUUID(),
+          profile: { name: 'First write fixture' },
+        }),
+      );
+      await db`update allrice_chat_sessions
+        set employee_instance_id=${employee.id}, visibility='private'
+        where id=${f.session}`;
+      const target = {
+        ...scope,
+        personId: f.user,
+        employeeInstanceId: employee.id,
+        threadId: f.session,
+      };
+      const vm = {
+        ...scope,
+        personId: f.user,
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        leaseEpoch: 1,
+      };
+      await db`insert into person_virtual_machines
+        (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,verified_web_slot_capacity,egress_receipt)
+        values (${f.user},${vm.vmId},${f.org},'running','warm',true,${vm.instanceId},1,20,'{}')`;
+      const entered = deferred();
+      const continueWrite = deferred();
+      const renewalStarted = deferred();
+      const retryJoined = deferred();
+      const continueRead = deferred();
+      const stop = new AbortController();
+      const signal = AbortSignal.any([
+        stop.signal,
+        AbortSignal.timeout(15_000),
+      ]);
+      const bodies: string[] = [];
+      let bytes = 0;
+      const server = createServer(async (request, response) => {
+        const chunks = [];
+        for await (const chunk of request) chunks.push(chunk);
+        bodies.push(Buffer.concat(chunks).toString());
+        response.end('ok');
+      });
+      server.on('connection', (socket) => {
+        socket.on('data', (chunk) => (bytes += chunk.byteLength));
+      });
+      const endpoint = await listen(server);
+      const releaseFetch = installScopedFetch();
+      const bodyFor = (index: number) =>
+        JSON.stringify({
+          messages: [{ role: 'user', content: String(index) }],
+        });
+      const transport = createOwnedModelTransport('first-write-pg');
+      const store = createPostgresModelGatewayStore(db);
+      let startRenewal = false;
+      const watches: Awaited<ReturnType<typeof openAccountStreamAuthority>>[] =
+        [];
+      const meters: ReturnType<typeof createMeteredTransport>[] = [];
+      const posts: Promise<unknown>[] = [];
+      try {
+        const calls = await Promise.all(
+          contexts.map(async (context, index) => {
+            const prototype = modelBinding();
+            const binding = {
+              ...prototype,
+              context,
+              vm,
+              employeeInstanceId: employee.id,
+              employeeRelease: f.version,
+              allriceThreadRef: f.session,
+              native: {
+                ...prototype.native,
+                attemptId: randomUUID(),
+                attemptKind: 'assistant' as const,
+                attemptTurn: 1,
+                attemptCursor: 1,
+              },
+            };
+            await store.reserveNativeCall!(binding);
+            const callId = await store.claimCall(
+              binding,
+              'synthetic-first-write',
+            );
+            const verify = async (active: AbortSignal) => {
+              await requireCurrentWorkspaceWriteAuthority(context, f.workspace);
+              if (index === 0 && startRenewal) {
+                renewalStarted.resolve();
+                await waitForPromptFact(continueRead.promise, active);
+              }
+              active.throwIfAborted();
+            };
+            const watch = await openAccountStreamAuthority(
+              { ...target, employeeRevision: 1, employeeVersionId: f.version },
+              context.sessionId,
+              signal,
+              verify,
+              undefined,
+              { modelDelivery: true },
+            );
+            watches.push(watch);
+            let pinned = false;
+            let preparing = 0;
+            let locked = false;
+            const meter = createMeteredTransport({
+              binding,
+              callId,
+              ownerId: randomUUID(),
+              store,
+              signal: watch.signal,
+              assertCurrent: verify,
+              async activate() {},
+              provider: {
+                classify: () => ({
+                  kind: 'model',
+                  protocol: 'openai-chat-completions',
+                }),
+                async *stream() {},
+                fetchOwned: transport.fetchOwned,
+                requireTransportProof: true,
+              },
+              reuseModelDeliveryObservation: true,
+              waitForModelDelivery: true,
+              canDispatchModel: watch.canDispatch,
+              async firstWriteProof(active) {
+                expect(pinned).toBe(false);
+                expect(locked).toBe(false);
+                if (index === 0 && preparing > 0) retryJoined.resolve();
+                await watch.pending(active);
+                return watch.firstWriteProof();
+              },
+              async withFirstWritePreparation(active, send) {
+                preparing++;
+                await withNativeModelWritePin({
+                  signal: active,
+                  purpose: 'assistant',
+                  nativeAttemptId: binding.native.attemptId,
+                  async begin() {
+                    expect(pinned).toBe(false);
+                    pinned = true;
+                    return 'true';
+                  },
+                  async write() {
+                    if (mode === 'revoke') {
+                      entered.resolve();
+                      await waitForPromptFact(continueWrite.promise, active);
+                    }
+                    await send();
+                  },
+                  async release() {
+                    expect(locked).toBe(false);
+                    pinned = false;
+                  },
+                });
+              },
+              async withContextCurrent(active, _authority, write) {
+                locked = true;
+                try {
+                  await withDEntryAccountFirstModelDispatch(
+                    context,
+                    target,
+                    active,
+                    async (guard, writer) => {
+                      if (mode === 'renew' && index === 0 && preparing === 1) {
+                        entered.resolve();
+                        await waitForPromptFact(continueWrite.promise, active);
+                      }
+                      await write(undefined, guard, writer);
+                    },
+                  );
+                } finally {
+                  locked = false;
+                }
+              },
+            });
+            meters.push(meter);
+            return {
+              id: callId,
+              post: () => {
+                const sent = meter.run(async () => {
+                  const response = await fetch(endpoint, {
+                    method: 'POST',
+                    headers: { 'content-type': 'application/json' },
+                    body: bodyFor(index),
+                  });
+                  return response.text();
+                });
+                posts.push(sent);
+                void sent.catch(() => {});
+                return sent;
+              },
+            };
+          }),
+        );
+        const lead = calls[0]!.post();
+        await Promise.race([entered.promise, lead]);
+        if (mode === 'revoke') {
+          await revokeSession(logins[0]!.token);
+          await vi.waitFor(() => expect(watches[0]!.signal.aborted).toBe(true));
+          continueWrite.resolve();
+          await expect(lead).rejects.toMatchObject({
+            code: 'authorization_denied',
+          });
+          expect(bytes).toBe(0);
+          expect(bodies).toEqual([]);
+        } else {
+          await expect(
+            db`select id from allrice_sessions where id=${contexts[0]!.sessionId!} for update nowait`,
+          ).rejects.toMatchObject({ code: '55P03' });
+          startRenewal = true;
+          await db`update person_virtual_machines set admission_state=admission_state || ${db.json(
+            {
+              binding: { vmId: vm.vmId, instanceId: vm.instanceId },
+            },
+          )}
+            where person_id=${f.user}`;
+          await waitForPromptFact(renewalStarted.promise, signal);
+          expect(bytes).toBe(0);
+          continueWrite.resolve();
+          await waitForPromptFact(retryJoined.promise, signal);
+          // The same login was locked during the first writer. Its grant
+          // transaction must be gone while the shared renewal is still held.
+          await db`select id from allrice_sessions where id=${contexts[0]!.sessionId!} for update nowait`;
+          continueRead.resolve();
+          await expect(
+            Promise.all([lead, ...calls.slice(1).map((call) => call.post())]),
+          ).resolves.toEqual(Array.from({ length: 13 }, () => 'ok'));
+          expect(bodies.sort()).toEqual(
+            Array.from({ length: 13 }, (_, index) => bodyFor(index)).sort(),
+          );
+        }
+        for (const call of calls) {
+          expect(await store.attempts(call.id)).toMatchObject([
+            {
+              dispatchObserved: mode === 'renew',
+              outcome: mode === 'renew' ? 'closed' : 'canceled',
+            },
+          ]);
+        }
+      } finally {
+        stop.abort();
+        continueWrite.resolve();
+        continueRead.resolve();
+        await Promise.allSettled(posts);
+        await Promise.allSettled(meters.map((meter) => meter.drain()));
+        await Promise.all(watches.map((watch) => watch.close()));
+        try {
+          await transport.close();
+        } finally {
+          releaseFetch();
+          await closeServer(server);
+        }
+      }
+    },
+    25_000,
+  );
+
+  it('locks every contributing login and uses the earliest expiry at the write edge', async () => {
+    const { db } = fixture;
+    const f = await createRunAuthorityFixture(db, { configure: false });
+    const primary = await createSession(f.user);
+    const steer = await createSession(f.user);
+    await db`update allrice_sessions set expires_at=clock_timestamp()+interval '1 minute' where id=${steer.id}`;
+    await db.begin(async (tx) => {
+      const guard = await lockSteerDispatchLogins(tx, f.user, [
+        primary.id,
+        steer.id,
+      ]);
+      expect(guard).not.toThrow();
+      await expect(
+        db`select id from allrice_sessions where id=${steer.id} for update nowait`,
+      ).rejects.toMatchObject({ code: '55P03' });
+      const clock = vi
+        .spyOn(performance, 'now')
+        .mockReturnValue(performance.now() + 61_000);
+      try {
+        expect(guard).toThrow('AUTHORIZATION_DENIED');
+      } finally {
+        clock.mockRestore();
+      }
+    });
+    await revokeSession(steer.token);
+    await expect(
+      db.begin((tx) =>
+        lockSteerDispatchLogins(tx, f.user, [primary.id, steer.id]),
+      ),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+  });
 
   it.each([
     'source session',

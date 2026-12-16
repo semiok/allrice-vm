@@ -353,6 +353,7 @@ async function fetchWithRequestWrite(
 }
 
 type FirstWriteStage =
+  | 'pre-connect-observation'
   | 'body-read'
   | 'socket-connect'
   | 'headers-ready'
@@ -413,6 +414,11 @@ class FirstWriteProofUnavailable extends Error {
     this.code = code;
   }
 }
+
+// Match the account authority read budget, across all proof-only retries of
+// this one metered attempt. A short-lived proof can repeatedly outlast only
+// part of preparation even when both operations are succeeding.
+const firstWriteProofRecoveryMs = 5_000;
 
 export function createMeteredTransport(options: {
   binding: ModelCallBinding;
@@ -622,6 +628,7 @@ export function createMeteredTransport(options: {
       let completed: Promise<void> | undefined;
       let forwardReconnectAbort: Disposable | undefined;
       let wireLifetime: LinkedAbortSignal | undefined;
+      let proofRecovery: LinkedAbortSignal | undefined;
       const finish = (outcome: ModelAttemptReceipt['outcome']) =>
         (completed ??= (async () => {
           try {
@@ -805,7 +812,7 @@ export function createMeteredTransport(options: {
             ? codexBearerDeadline(request)
             : undefined;
         const trace: FirstWriteTrace = (firstWrite = {
-          stage: 'authority',
+          stage: 'pre-connect-observation',
           preparationEntered: false,
           enqueued: false,
           timing: {},
@@ -824,6 +831,14 @@ export function createMeteredTransport(options: {
             error,
             proof: trace.proof,
           };
+          if (
+            error instanceof FirstWriteProofUnavailable &&
+            options.firstWriteProof
+          )
+            proofRecovery ??= createLinkedAbortSignal([requestSignal], {
+              timeoutMs: firstWriteProofRecoveryMs,
+              timeoutReason: error,
+            });
         };
         // Preparation and intent are complete. Observe revocation while connecting.
         dispatchPhase = 'pre-connect';
@@ -1016,6 +1031,7 @@ export function createMeteredTransport(options: {
               const assertWritable = (active: AbortSignal) => {
                 active.throwIfAborted();
                 wireSignal.throwIfAborted();
+                if (!wire.wroteBody) proofRecovery?.signal.throwIfAborted();
                 if (observedProof) {
                   const proof = observedProof();
                   trace.proof = proof;
@@ -1023,7 +1039,8 @@ export function createMeteredTransport(options: {
                     trace.timing.poolWaitMs = proof.poolWaitMs;
                   if (proof.reason)
                     throw new FirstWriteProofUnavailable(proof.reason);
-                } else if (options.canDispatchModel?.() === false) {
+                }
+                if (options.canDispatchModel?.() === false) {
                   throw new FirstWriteProofUnavailable('proof_pending');
                 }
               };
@@ -1184,6 +1201,7 @@ export function createMeteredTransport(options: {
               let reuseSettledProof = false;
               for (let retried = false; ; retried = true) {
                 wireSignal.throwIfAborted();
+                proofRecovery?.signal.throwIfAborted();
                 retryBudget?.assertCurrent();
                 const observeDelivery = options.observeModelDelivery;
                 const observeProof =
@@ -1194,10 +1212,13 @@ export function createMeteredTransport(options: {
                     (options.waitForModelDelivery && observeDelivery));
                 if (observeProof) {
                   const began = performance.now();
+                  const checking = proofRecovery
+                    ? AbortSignal.any([wireSignal, proofRecovery.signal])
+                    : wireSignal;
                   try {
                     observedProof = await waitForWire(
-                      observeProof(wireSignal),
-                      wireSignal,
+                      observeProof(checking),
+                      checking,
                     );
                   } finally {
                     addTime('proofWaitMs', began);
@@ -1251,6 +1272,7 @@ export function createMeteredTransport(options: {
                     authorized ||
                     wire.mayHaveDispatched ||
                     wireMayHaveQueued ||
+                    proofRecovery?.signal.aborted ||
                     (retried && !options.waitForModelDelivery)
                   )
                     throw error;
@@ -1304,6 +1326,7 @@ export function createMeteredTransport(options: {
               if (
                 !retriedWire &&
                 !requestSignal.aborted &&
+                !proofRecovery?.signal.aborted &&
                 !dispatched &&
                 !wireMayHaveQueued &&
                 !trace.cleanup.length &&
@@ -1363,6 +1386,7 @@ export function createMeteredTransport(options: {
             break;
           }
         } else {
+          trace.stage = 'authority';
           if (goalWrite || scheduledWrite)
             throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
           requestSignal.throwIfAborted();
@@ -1381,6 +1405,7 @@ export function createMeteredTransport(options: {
             throw error;
           }
         }
+        proofRecovery?.dispose();
         if (trace.retry) options.onFirstWriteRecovery?.(writeEvidence(trace));
         firstWrite = undefined;
         status = response.status;
@@ -1543,6 +1568,7 @@ export function createMeteredTransport(options: {
           headers,
         });
       } catch (error) {
+        proofRecovery?.dispose();
         if (firstWrite && options.onFirstWriteFailure) {
           const { cleanup } = firstWrite;
           const closeFailure = firstWrite.owned?.closeFailure;

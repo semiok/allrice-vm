@@ -166,6 +166,8 @@ export function accountControlDiagnostic(error: unknown, signal?: AbortSignal) {
       const follow =
         followFailureCode(code) ?? followFailureCode(reason.message);
       if (follow) return { errorType: 'Error', errorCode: follow };
+      if (reason.message === 'D_ENTRY_ACCOUNT_MODEL_POLICY_BUSY')
+        return { errorType: 'Error', errorCode: reason.message };
       if (code === 'authorization_denied')
         return { errorType: 'Error', errorCode: 'AUTHORIZATION_DENIED' };
       if (
@@ -204,6 +206,7 @@ export function nativeFirstWriteDiagnostic(
       if (follow) return followFailureReasons[follow];
       if (
         code === 'LEASE_CONFLICT' ||
+        message === 'D_ENTRY_ACCOUNT_MODEL_POLICY_BUSY' ||
         current instanceof AccountAuthorityLeaseBusy ||
         current instanceof DEntryAccountHostLeaseBusy
       )

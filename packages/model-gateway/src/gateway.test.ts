@@ -575,6 +575,11 @@ it.each([
         openDelivery: () => ({
           signal: new AbortController().signal,
           canDispatch: () => followCurrent,
+          ...(renewAfterHeaders && {
+            async firstWriteProof() {
+              return () => ({ pending: false, changePending: false });
+            },
+          }),
           async close() {},
         }),
         async assertDeliveryObserved(_binding, signal) {

@@ -33,6 +33,7 @@ it.each([
   [Error('D_ENTRY_FOLLOW_AUTHORITY_EXPIRED'), 'proof_expired'],
   [Error('D_ENTRY_FOLLOW_AUTHORITY_CHANGED'), 'proof_changed'],
   [new AccountAuthorityLeaseBusy(), 'authority_lease_busy'],
+  [Error('D_ENTRY_ACCOUNT_MODEL_POLICY_BUSY'), 'authority_lease_busy'],
   [
     Object.assign(Error('private checkout'), {
       code: 'DATABASE_SHORT_READ_WAIT_TIMEOUT',
