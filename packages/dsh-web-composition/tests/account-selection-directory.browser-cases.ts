@@ -1393,7 +1393,8 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await expect.poll(() => made).toEqual([id, id]);
         await row(id).waitFor();
         expect(await row(id).getAttribute('aria-selected')).toBe('true');
-        await page.setViewportSize({ width: 390, height: 844 });
+        const viewport = { width: 390, height: 844 };
+        await page.setViewportSize(viewport);
         const mobile = page.getByRole('button', {
           name: '展开侧边栏',
           exact: true,
@@ -1404,10 +1405,25 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             (element) => element.closest('header') === null,
           ),
         ).toBe(true);
+        const composerBottom = await hero
+          .locator('[data-composer-card]')
+          .evaluate((card) => card.getBoundingClientRect().bottom);
+        expect(viewport.height - composerBottom).toBeCloseTo(30, 0);
         expect((await mobile.boundingBox())!.y).toBeGreaterThanOrEqual(
-          await hero
-            .locator('[data-composer-card]')
-            .evaluate((card) => card.getBoundingClientRect().bottom),
+          composerBottom,
+        );
+        await hero.evaluate((content) => {
+          content.style.setProperty(
+            '--dsh-content-font-delta-secondary',
+            '-4px',
+          );
+        });
+        const smallFontComposerBottom = await hero
+          .locator('[data-composer-card]')
+          .evaluate((card) => card.getBoundingClientRect().bottom);
+        expect(viewport.height - smallFontComposerBottom).toBeCloseTo(30, 0);
+        expect((await mobile.boundingBox())!.y).toBeGreaterThanOrEqual(
+          smallFontComposerBottom,
         );
         await mobile.click();
         await sidebar.getByRole('button', { name: '收起侧边栏' }).waitFor();

@@ -51,9 +51,9 @@
     :has(> [data-slot='conversation.composer.dock']:only-child:empty)
   ) {
   box-sizing: border-box;
-  min-block-size: calc(
-    var(--ar-conversation-dock-height, 26px) +
-      var(--dsh-content-font-delta-secondary, 0px)
+  min-block-size: var(
+    --ar-conversation-dock-height,
+    calc(26px + var(--dsh-content-font-delta-secondary, 0px))
   );
 }
 
@@ -83,20 +83,27 @@
 }
 
 @media (width < 768px) {
-  .allrice-account-workbench {
-    /* The native small button is 28px with 1px borders on its housing. */
-    --ar-conversation-dock-height: 30px;
+  /* Use the hero's existing bottom clearance for the 28px button and its border. */
+  .allrice-account-workbench
+    [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero'] {
+    --ar-conversation-dock-height: calc(
+      30px + max(0px, var(--dsh-content-font-delta-secondary, 0px))
+    );
   }
 
   .allrice-account-workbench
-    [data-conversation-content][data-conversation-region='chat']
+    [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
+    [data-composer-seat]
+    :has(> [data-slot='conversation.composer.bar']) {
+    padding-block-end: 0;
+  }
+
+  .allrice-account-workbench
+    [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
     [data-slot='conversation.composer.bar']
     [data-composer-dock] {
     box-sizing: border-box;
-    min-block-size: calc(
-      var(--ar-conversation-dock-height) +
-        var(--dsh-content-font-delta-secondary, 0px)
-    );
+    min-block-size: var(--ar-conversation-dock-height);
   }
 
   .allrice-account-workbench
