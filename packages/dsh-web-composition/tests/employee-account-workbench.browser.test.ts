@@ -28,6 +28,7 @@ import {
 import { resolveAccountModelRoute } from '../../../apps/worker/src/native-web/account-model-selection';
 import { renderEmployeeInstructions } from '../../../apps/worker/src/native-web/employee-instructions';
 import { createProductionAccountCarrier } from '../../../apps/worker/src/native-web/production-account-carrier';
+import { controlAccountWorkbench } from '../../../apps/web/lib/d-entry/account-workbench-http';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
   employeeColorPalette,
@@ -4211,7 +4212,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const fields = JSON.parse(
                   Buffer.concat(input).toString('utf8'),
                 );
-                const result = await workerPost(operation, fields, session);
+                const replay =
+                  operation === 'select' &&
+                  request.headers.cookie?.includes(
+                    `allrice-draft-replay-${fields.selection?.threadId}=`,
+                  );
+                let result: Response;
+                if (replay) {
+                  // The other fixture routes use a thin gateway. Exercise the
+                  // production replay translation and its auth checks directly.
+                  const headers = new Headers();
+                  for (const [name, values] of Object.entries(
+                    request.headersDistinct,
+                  ))
+                    for (const value of values ?? [])
+                      headers.append(name, value);
+                  result = await accountCookie.run(session, () =>
+                    controlAccountWorkbench(
+                      new Request(url, {
+                        method: 'POST',
+                        headers,
+                        body: Buffer.concat(input).toString('utf8'),
+                      }),
+                      operation,
+                    ),
+                  );
+                } else {
+                  result = await workerPost(operation, fields, session);
+                }
                 const bytes = Buffer.from(await result.arrayBuffer());
                 const contentType =
                   result.headers.get('content-type') ??
