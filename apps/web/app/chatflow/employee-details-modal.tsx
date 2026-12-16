@@ -155,6 +155,77 @@ export function EmployeeDetailsModal({
     }
     previousSubview.current = subview;
   }, [subview]);
+  const content = (
+    <>
+      <DialogHeader
+        className={
+          fixedList
+            ? `${css.dialogHeader} ${css.fixedListHeader}`
+            : css.dialogHeader
+        }
+      >
+        {subview && !subview.backIconLabel ? (
+          <Button
+            ref={subviewBack}
+            type="button"
+            variant="ghost"
+            aria-label="返回员工详情"
+            startIcon={<IconChevronLeftOutlineRegular size={16} />}
+            onClick={() => subview.onBack()}
+          >
+            返回
+          </Button>
+        ) : subview || onBack ? (
+          <IconButton
+            ref={subview ? subviewBack : dismiss}
+            aria-label={subview?.backIconLabel ?? '返回员工详情'}
+            disabled={closeDisabled}
+            onClick={subview ? () => subview.onBack() : onBack}
+          >
+            <IconChevronLeftOutlineRegular size={16} />
+          </IconButton>
+        ) : null}
+        <DialogTitle className={css.dialogTitle}>
+          {subview?.title ?? title}
+        </DialogTitle>
+        {!onBack && (
+          <IconButton
+            ref={dismiss}
+            aria-label="关闭"
+            disabled={closeDisabled}
+            onClick={subview?.onDismiss ?? onClose}
+          >
+            <IconCloseOutlineRegular size={16} />
+          </IconButton>
+        )}
+      </DialogHeader>
+      {form ? (
+        children
+      ) : (
+        <DialogBody
+          className={
+            fixedList
+              ? `${css.dialogBody} ${css.fixedListBody}`
+              : css.dialogBody
+          }
+        >
+          <SubviewContext.Provider value={subviewHost}>
+            <div
+              hidden={!!subview}
+              style={subview ? undefined : { display: 'contents' }}
+            >
+              {children}
+            </div>
+            <div
+              ref={setOutlet}
+              hidden={!subview}
+              className={fixedList ? css.fixedListOutlet : undefined}
+            />
+          </SubviewContext.Provider>
+        </DialogBody>
+      )}
+    </>
+  );
   return (
     <>
       <div ref={portal} />
@@ -183,75 +254,15 @@ export function EmployeeDetailsModal({
               : dismiss.current) ?? true
           }
         >
-          <div className={fixedList ? memoryCss.listFrame : css.dialogContents}>
-            <DialogHeader
-              className={
-                fixedList
-                  ? `${css.dialogHeader} ${css.fixedListHeader}`
-                  : css.dialogHeader
-              }
+          {editing || form ? (
+            content
+          ) : (
+            <div
+              className={fixedList ? memoryCss.listFrame : css.dialogContents}
             >
-              {subview && !subview.backIconLabel ? (
-                <Button
-                  ref={subviewBack}
-                  type="button"
-                  variant="ghost"
-                  aria-label="返回员工详情"
-                  startIcon={<IconChevronLeftOutlineRegular size={16} />}
-                  onClick={() => subview.onBack()}
-                >
-                  返回
-                </Button>
-              ) : subview || onBack ? (
-                <IconButton
-                  ref={subview ? subviewBack : dismiss}
-                  aria-label={subview?.backIconLabel ?? '返回员工详情'}
-                  disabled={closeDisabled}
-                  onClick={subview ? () => subview.onBack() : onBack}
-                >
-                  <IconChevronLeftOutlineRegular size={16} />
-                </IconButton>
-              ) : null}
-              <DialogTitle className={css.dialogTitle}>
-                {subview?.title ?? title}
-              </DialogTitle>
-              {!onBack && (
-                <IconButton
-                  ref={dismiss}
-                  aria-label="关闭"
-                  disabled={closeDisabled}
-                  onClick={subview?.onDismiss ?? onClose}
-                >
-                  <IconCloseOutlineRegular size={16} />
-                </IconButton>
-              )}
-            </DialogHeader>
-            {form ? (
-              children
-            ) : (
-              <DialogBody
-                className={
-                  fixedList
-                    ? `${css.dialogBody} ${css.fixedListBody}`
-                    : css.dialogBody
-                }
-              >
-                <SubviewContext.Provider value={subviewHost}>
-                  <div
-                    hidden={!!subview}
-                    style={subview ? undefined : { display: 'contents' }}
-                  >
-                    {children}
-                  </div>
-                  <div
-                    ref={setOutlet}
-                    hidden={!subview}
-                    className={fixedList ? css.fixedListOutlet : undefined}
-                  />
-                </SubviewContext.Provider>
-              </DialogBody>
-            )}
-          </div>
+              {content}
+            </div>
+          )}
         </DialogContent>
       </Dialog>
     </>
