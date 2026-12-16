@@ -16,7 +16,7 @@ services:
     pids_limit: 128
     restart: unless-stopped
   postgres:
-    image: pgvector/pgvector:pg17
+    image: mirror.gcr.io/pgvector/pgvector:pg17
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-allrice}
       POSTGRES_USER: ${POSTGRES_USER:-allrice}
