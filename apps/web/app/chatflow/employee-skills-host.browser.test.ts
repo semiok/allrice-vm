@@ -4,6 +4,7 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  brandMediaModule,
   PersonalSkillConfirmRequestSchema,
   PersonalSkillPreviewRequestSchema,
   PersonalSkillRemoveRequestSchema,
@@ -63,8 +64,7 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
   beforeAll(async () => {
     const require = createRequire(import.meta.url);
     const { build } = createRequire(require.resolve('tsx'))('esbuild');
-    const result = await build({
-      entryPoints: ['apps/web/test/employee-skills-host-page.tsx'],
+    const browserOptions = {
       bundle: true,
       format: 'esm',
       platform: 'browser',
@@ -73,16 +73,86 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
       jsx: 'automatic',
       loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
       define: { 'process.env.NODE_ENV': '"development"', 'process.env': '{}' },
-    });
+    };
+    const [skills, vocational] = await Promise.all([
+      build({
+        ...browserOptions,
+        entryPoints: ['apps/web/test/employee-skills-host-page.tsx'],
+      }),
+      build({
+        ...browserOptions,
+        entryNames: 'vocational-host',
+        stdin: {
+          sourcefile: 'vocational-host.tsx',
+          resolveDir: resolve('apps/web/test'),
+          loader: 'tsx',
+          contents: `
+            import { createRoot } from 'react-dom/client';
+            import { bindEmployeeVocationalSkills } from '../../../packages/dsh-web-composition/src/employee-vocational-skills';
+            import { useThemeSync } from '../components/theme/theme-controller';
+            import { setAppearance } from '../lib/theme/appearance';
+            import { skillTestId, skillTestScope } from './employee-skills-host-data';
+            import '../app/dsh-upstream/design-platform.css';
+            import '../app/dsh-upstream/base.css';
+            import '@allrice/ui/styles.css';
+            import '@allrice/ui/tokens.css';
+
+            const organizationId = skillTestId(3);
+            const personId = skillTestId(5);
+            const { workspaceId, instanceId: employeeInstanceId } = skillTestScope;
+            const directory = {
+              workspace: {
+                organizationId, viewerId: personId, workspaceId, sessions: [],
+                employees: [{
+                  id: skillTestId(9), instanceId: employeeInstanceId, isDefault: true,
+                  currentVersion: { id: skillTestId(10), manifest: { name: 'Rice' } },
+                }],
+              },
+            };
+            const subscribe = () => () => {};
+            let Panel;
+            bindEmployeeVocationalSkills(
+              {
+                slots: {
+                  inject(name, register) { return name === 'main' ? register() : () => {}; },
+                  register(_options, component) { Panel = component; return () => {}; },
+                },
+                layout: { selectPanel() {} },
+              },
+              {
+                signal: new AbortController().signal, loginSessionId: skillTestId(100),
+                principal: { organizationId, personId },
+                initial: { workspaceId, employeeInstanceId },
+                getDirectory: () => directory,
+                subscribeDirectory: subscribe,
+              },
+              { getSnapshot: () => null, subscribe },
+            );
+            setAppearance(location.search.includes('theme=dark') ? 'dark' : 'light');
+            function Fixture() {
+              useThemeSync('/chatflow');
+              return <Panel />;
+            }
+            createRoot(document.getElementById('root')).render(<Fixture />);
+          `,
+        },
+      }),
+    ]);
     const assets = new Map<string, Uint8Array>(
-      result.outputFiles.map((file: { path: string; contents: Uint8Array }) => [
-        file.path.slice(file.path.lastIndexOf('/')),
-        file.contents,
-      ]),
+      [...skills.outputFiles, ...vocational.outputFiles].map(
+        (file: { path: string; contents: Uint8Array }) => [
+          file.path.slice(file.path.lastIndexOf('/')),
+          file.contents,
+        ],
+      ),
     );
     server = createServer((request, response) => {
       const path = new URL(request.url!, 'http://localhost').pathname,
         asset = assets.get(path);
+      const entry =
+        path === '/vocational'
+          ? 'vocational-host'
+          : 'employee-skills-host-page';
       response.setHeader(
         'content-type',
         asset
@@ -93,7 +163,7 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
       );
       response.end(
         asset ??
-          '<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/employee-skills-host-page.css"></head><body><div id="root"></div><script type="module" src="/employee-skills-host-page.js"></script></body></html>',
+          `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/${entry}.css"></head><body><div id="root"></div><script type="module" src="/${entry}.js"></script></body></html>`,
       );
     });
     await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
@@ -119,6 +189,113 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
     server?.closeAllConnections();
     if (server) await new Promise<void>((done) => server.close(() => done()));
   });
+
+  it.each(
+    [1440, 390].flatMap((width) =>
+      (['light', 'dark'] as const).map((theme) => ({ width, theme })),
+    ),
+  )(
+    'shows one first-read notice for the three plugins at $width px ($theme)',
+    async ({ width, theme }) => {
+      const page = await browser.newPage({
+        viewport: { width, height: width === 390 ? 844 : 900 },
+        colorScheme: theme,
+      });
+      const firstTeam = deferred();
+      const brandRead = deferred();
+      const subagentRead = deferred();
+      let teamReads = 0;
+      const installed = {
+        installed: true,
+        revision: 1,
+        enabledEmployeeIds: [],
+      };
+      await page.route(
+        '**/api/v1/d-entry/panels/*/vocational-skills?*',
+        (route) =>
+          route.request().method() === 'HEAD'
+            ? route.fulfill({ status: 204 })
+            : route.fulfill({
+                json: {
+                  employee: skillTestCatalog(skillTestId(7)),
+                  library: [],
+                  official: [],
+                },
+              }),
+      );
+      await page.route('**/api/v1/me/industry-packs?*', (route) =>
+        route.fulfill({ json: { packs: [] } }),
+      );
+      await page.route('**/team-task-plugin?*', async (route) => {
+        if (++teamReads === 1) {
+          await firstTeam.promise;
+          return route.fulfill({ status: 503, json: {} });
+        }
+        return route.fulfill({ json: installed });
+      });
+      await page.route('**/subagent-plugin?*', async (route) => {
+        await subagentRead.promise;
+        return route.fulfill({ json: installed });
+      });
+      await page.route('**/modules?*view=vocational*', async (route) => {
+        await brandRead.promise;
+        return route.fulfill({
+          json: {
+            bindings: [
+              {
+                instanceId: skillTestId(7),
+                entry: {
+                  descriptor: brandMediaModule,
+                  binding: null,
+                  available: true,
+                  enabled: false,
+                },
+              },
+            ],
+          },
+        });
+      });
+
+      try {
+        await page.goto(`${origin}/vocational?theme=${theme}`);
+        const loading = page.getByText('正在读取插件状态…', { exact: true });
+        await page.getByRole('tab', { name: /^应用插件/ }).click();
+        await loading.waitFor();
+        expect(await loading.count()).toBe(1);
+        expect(await page.getByText(/正在读取(安装|启用)状态/).count()).toBe(0);
+        await page.screenshot({
+          path: resolve(evidence, `plugin-loading-${width}-${theme}.png`),
+          animations: 'disabled',
+        });
+        firstTeam.resolve();
+        const team = page.getByRole('region', {
+          name: '团队任务状态',
+          exact: true,
+        });
+        await team
+          .getByText('暂时无法读取团队任务状态。', { exact: true })
+          .waitFor();
+        expect(await loading.count()).toBe(1);
+        await team.getByRole('button', { name: '重试', exact: true }).click();
+        await team.waitFor({ state: 'hidden' });
+        expect(teamReads).toBe(2);
+        expect(await loading.count()).toBe(1);
+        brandRead.resolve();
+        subagentRead.resolve();
+        await loading.waitFor({ state: 'hidden' });
+        await page
+          .getByRole('heading', { name: '品牌自媒体', exact: true })
+          .waitFor();
+        await page.getByRole('tab', { name: /^通用技能/ }).click();
+        expect(await loading.count()).toBe(0);
+      } finally {
+        firstTeam.resolve();
+        brandRead.resolve();
+        subagentRead.resolve();
+        await page.close();
+      }
+    },
+  );
 
   async function fixture(
     options: {

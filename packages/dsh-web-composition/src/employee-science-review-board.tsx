@@ -1745,7 +1745,7 @@ function L1CitationPopover({
             {allowRetry && recheck && href && entryIndex !== undefined && (
               <Button
                 size="sm"
-                variant="ghost"
+                variant="outline"
                 disabled={pending.length > 0}
                 aria-label={'重新核验 ' + item.doi}
                 onClick={() => void retry([{ entryIndex, doi: item.doi }])}

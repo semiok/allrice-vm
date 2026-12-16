@@ -2449,46 +2449,114 @@ export function bindEmployeeAccountWorkbench(
       });
       bindEmployeeChildHistory(native, selection);
       native.provide('allriceWorkbenchQueries', queryHub);
-      function openDelegation({
-        workspaceId,
-        employeeInstanceId,
-        threadId,
-      }: DEntrySelectionInput & { threadId: string }) {
-        const target = { workspaceId, employeeInstanceId, threadId };
-        if (port.getDirectory()?.workspace.workspaceId === workspaceId)
-          select(target, false);
-        else location.assign('/chatflow/4.0?' + new URLSearchParams(target));
-      }
-      if (port.readDelegation) {
-        const seenDelegationThreads = new Set<string>();
-        bindEmployeeDelegationCard(
-          native,
-          port.readDelegation,
-          openDelegation,
-          active,
-          {
-            subscribe: port.subscribeDirectory,
-            getSnapshot: port.getDirectory,
-            canShow(target) {
-              const workspace = port.getDirectory()?.workspace;
-              if (workspace?.workspaceId !== target.workspaceId) return true;
-              if (!employeeChoice(workspace, target.employeeInstanceId))
-                return false;
-              if (workspace.sessions.some(({ id }) => id === target.threadId)) {
-                seenDelegationThreads.add(target.threadId);
-                return true;
-              }
-              return !seenDelegationThreads.has(target.threadId);
-            },
-          },
-        );
-      }
       const employeeFor = (id: string) => {
         const workspace = port.getDirectory()?.workspace;
         return workspace ? employeeChoice(workspace, id) : undefined;
       };
       const employeeName = (id: string) =>
         employeeFor(id)?.currentVersion.manifest.name;
+      const readDelegation = port.readDelegation;
+      if (readDelegation) {
+        const seenDelegationThreads = new Set<string>();
+        function canShowDelegation(target: DEntryDelegationStatus) {
+          const workspace = port.getDirectory()?.workspace;
+          if (workspace?.workspaceId !== target.workspaceId) return true;
+          if (!employeeChoice(workspace, target.employeeInstanceId))
+            return false;
+          if (workspace.sessions.some(({ id }) => id === target.threadId)) {
+            seenDelegationThreads.add(target.threadId);
+            return true;
+          }
+          return !seenDelegationThreads.has(target.threadId);
+        }
+        bindEmployeeDelegationCard(
+          native,
+          readDelegation,
+          async (receipt, caller, followWorkspace) => {
+            const source = getSelected();
+            if (!source) return;
+            const signal = AbortSignal.any([caller, source.signal]);
+            const current = () => !signal.aborted && getSelected() === source;
+            const target = await readDelegation(receipt.id, signal);
+            if (!current()) return;
+            const { id, workspaceId, employeeInstanceId, threadId } = target;
+            if (
+              id !== receipt.id ||
+              workspaceId !== receipt.workspaceId ||
+              employeeInstanceId !== receipt.employeeInstanceId ||
+              threadId !== receipt.threadId ||
+              !canShowDelegation(target)
+            )
+              throw Error('Delegation unavailable');
+
+            const root = source.root.target;
+            const crossWorkspace = workspaceId !== root.workspaceId;
+            if (followWorkspace) {
+              if (crossWorkspace) {
+                const query = new URLSearchParams({
+                  workspaceId,
+                  employeeInstanceId,
+                  threadId,
+                });
+                location.assign('/chatflow/4.0?' + query);
+              }
+              return;
+            }
+
+            const sidebar = teamSidebar;
+            if (sidebar) {
+              const generation = sidebar.grantGeneration(source);
+              const team = await sidebar
+                .readTeam(source, signal)
+                .catch(() => undefined);
+              if (!current() || sidebar.grantGeneration(source) !== generation)
+                return;
+              if (!canShowDelegation(target))
+                throw Error('Delegation unavailable');
+              const roster = team ? [team.lead, ...team.tasks] : [];
+              const sourceIsMember = roster.some(
+                (member) =>
+                  member.threadId === root.threadId &&
+                  member.workspaceId === root.workspaceId &&
+                  member.employeeInstanceId === root.employeeInstanceId &&
+                  member.nativeSessionId === root.nativeSessionId,
+              );
+              const member =
+                sourceIsMember &&
+                roster.find(
+                  (row) =>
+                    row.threadId === threadId &&
+                    row.workspaceId === workspaceId &&
+                    row.employeeInstanceId === employeeInstanceId &&
+                    row.nativeSessionId !== root.nativeSessionId,
+                );
+              if (
+                member &&
+                native.sidebarRight.mounted.getSnapshot() ===
+                  root.nativeSessionId &&
+                sidebar.canOpen(member)
+              ) {
+                sidebar.open(member);
+                return;
+              }
+            }
+            return crossWorkspace ? 'workspace' : 'unavailable';
+          },
+          active,
+          {
+            subscribe: port.subscribeDirectory,
+            getSnapshot: port.getDirectory,
+            canShow: canShowDelegation,
+            employeeName(target) {
+              if (
+                port.getDirectory()?.workspace.workspaceId ===
+                target.workspaceId
+              )
+                return employeeName(target.employeeInstanceId);
+            },
+          },
+        );
+      }
       const antCollab = port.antCollab;
       const teamDock = antCollab
         ? bindEmployeeAntCollab(

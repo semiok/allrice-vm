@@ -80,6 +80,9 @@
   font-weight: 600;
   font-variant-numeric: tabular-nums;
 }
+.files .badge {
+  top: 0;
+}
 .neutralBadge {
   background: #e4e4e7;
   color: #52525b;

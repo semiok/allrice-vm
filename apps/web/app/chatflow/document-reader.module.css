@@ -93,7 +93,7 @@
   background: var(--dsw-alias-bg-base);
 }
 .backBar:has(> :nth-child(2)) {
-  padding-inline-end: var(--ar-space-2);
+  padding-inline-end: var(--ar-space-3);
 }
 .backBar > button[data-slot='workbench-button']:first-child {
   /* The chevron artwork has 4px more left whitespace than the file glyph. */

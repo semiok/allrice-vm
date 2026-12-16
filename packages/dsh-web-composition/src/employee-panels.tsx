@@ -632,7 +632,7 @@ function EmployeeScienceReviewEntry({
   if (!pack.useEnabled(sessionId, visible)) return null;
   return destination ? (
     <DeliveryFileAction
-      label="去评审板查看"
+      label="查看评审板"
       tone="success"
       className={css.deliveryReviewAction}
       onOpen={open}
@@ -835,7 +835,7 @@ export function groupedDeliveryFiles(
     .sort((a, b) => a.rank - b.rank);
 }
 
-function EmployeeDeliveryGroups({
+export function EmployeeDeliveryGroups({
   ctx,
   binding,
   sessionId,

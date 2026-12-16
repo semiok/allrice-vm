@@ -1,3 +1,11 @@
+.listFrame {
+  display: flex;
+  flex-direction: column;
+  min-block-size: 0;
+  /* The shared dialog adds a 1px border at each end of the list frame. */
+  block-size: calc(min(560px, 75dvh) - 2px);
+}
+
 .page {
   display: flex;
   flex-direction: column;

@@ -16,6 +16,10 @@ import { processSession } from './native-history.mjs';
 const delegationId = '55555555-5555-4555-8555-555555555555';
 const secondDelegationId = '66666666-6666-4666-8666-666666666666';
 const resultText = '同事已交付独立复核结果';
+const receiptMarkdown =
+  '# ' +
+  resultText +
+  '\n\n**已核对报告数字**\n\n![同事截图](https://receipt.example.test/image.png)';
 const settledReceiptText = '同事已受理这项委派。';
 const noWaiters = { sessions: 0, workspaces: 0, directory: 0 };
 const waiting = { sessions: 1, workspaces: 1, directory: 1 };
@@ -30,6 +34,7 @@ type NativeRoot = {
 
 type Trace = {
   events: string[];
+  rosterSettled(): number;
   attachments(): unknown;
 
   setTheme(value: 'light' | 'dark'): void;
@@ -214,11 +219,13 @@ async function accountBrowserBundle() {
           const mux = new URL('api/remote.mux', document.baseURI);
           mux.protocol = mux.protocol === 'https:' ? 'wss:' : 'ws:';
           profileTransport.transport.createWebSocket(mux.href);
+          let rosterSettled = 0;
           let granted = true;
           let grantEpoch = bootstrap.accountId;
           let teamState = { enabled: true, revision: 1 };
           window.__delegationNavigation = {
             target, workbench, events, directoryListeners, roster: board,
+            rosterSettled: () => rosterSettled,
             setTeamGrant(enabled) {
               granted = enabled;
               window.dispatchEvent(new Event('focus'));
@@ -231,6 +238,13 @@ async function accountBrowserBundle() {
           // The fixture explicitly reads team state on the native selection event.
           window.__ALLRICE_ACCOUNT_WORKBENCH__ = {
             ...workbench,
+            async readDelegationTeam(...args) {
+              try {
+                return await workbench.readDelegationTeam(...args);
+              } finally {
+                rosterSettled++;
+              }
+            },
             subscribeDirectory(listener) {
               const off = workbench.subscribeDirectory(listener);
               directoryListeners.add(listener);
@@ -625,7 +639,7 @@ async function assertTeamSidebar(
     expect(
       await pane
         .locator('button')
-        .filter({ hasText: '打开同事的会话' })
+        .filter({ hasText: /打开.*的会话/ })
         .count(),
     ).toBe(0);
     await tab('实验助理').waitFor();
@@ -784,23 +798,149 @@ async function assertTeamSidebar(
     console.info('Team popover and member sidebar screenshots:', output);
 }
 
-async function delegationLink(page: Page) {
-  const result = page.getByText(resultText, { exact: true });
-  await result.waitFor({ state: 'attached' });
-  const turnId = await result.evaluate((node) =>
+async function delegationLink(page: Page, name = '打开数据分析的会话') {
+  const action = page.locator('button').filter({ hasText: name });
+  await action.waitFor({ state: 'attached' });
+  const turnId = await action.evaluate((node) =>
     node.closest('[data-chat-turn]')?.getAttribute('data-chat-turn'),
   );
   expect(turnId).toBeTruthy();
   const turn = page.locator(`button[data-turn-process="${turnId}"]`);
   if ((await turn.getAttribute('aria-expanded')) === 'false')
     await turn.click();
-  const step = page.locator('[data-step-process]').filter({ has: result });
-  if ((await step.count()) && !(await result.isVisible())) {
+  const step = page.locator('[data-step-process]').filter({ has: action });
+  if ((await step.count()) && !(await action.isVisible())) {
     const group = step.getByRole('button').first();
     if ((await group.getAttribute('aria-expanded')) === 'false')
       await group.click();
   }
-  return page.getByRole('button', { name: '打开同事的会话', exact: true });
+  return page.getByRole('button', { name, exact: true });
+}
+
+async function assertDelegationCard(
+  page: Page,
+  editor: Locator,
+  link: Locator,
+  reads: TeamReads,
+) {
+  const mainUrl = page.url();
+  const draft = '核对任务回执后继续这条草稿。';
+  await editor.fill(draft);
+  const output =
+    process.env.ALLRICE_RUN_TEAM_TASK_SCREENSHOTS === '1'
+      ? await createBrowserArtifacts()
+      : undefined;
+  const summary = page.getByText('查看任务回执', { exact: true });
+  const receipt = summary.locator('..');
+  const heading = receipt.getByRole('heading', {
+    name: resultText,
+    exact: true,
+  });
+  const pane = page.locator('[data-team-conversation]:visible');
+  const tab = page.getByRole('tab', { name: '数据分析' });
+  const scroll = link.locator(
+    'xpath=ancestor::*[@data-conversation-scroll][1]',
+  );
+  await scroll.evaluate((node) => {
+    // Make the short history scrollable on desktop too.
+    const spacer = document.createElement('div');
+    spacer.style.cssText = 'height: 900px; flex: none;';
+    node.prepend(spacer);
+  });
+  const scrollPosition = () => scroll.evaluate((node) => node.scrollTop);
+  let imageReads = 0;
+  await page.route('https://receipt.example.test/**', (route) => {
+    imageReads++;
+    return route.abort();
+  });
+
+  for (const width of [1440, 390]) {
+    await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+    for (const theme of ['light', 'dark'] as const) {
+      await page.emulateMedia({ colorScheme: theme, reducedMotion: 'reduce' });
+      await page.evaluate(
+        (theme) => window.__delegationNavigation.setTheme(theme),
+        theme,
+      );
+      await page.waitForFunction(
+        (dark) => document.body.hasAttribute('data-ds-dark-theme') === dark,
+        theme === 'dark',
+      );
+      await summary.waitFor();
+      expect(await receipt.getAttribute('open')).toBeNull();
+      expect(await heading.count()).toBe(0);
+      await summary.press('Enter');
+      await heading.waitFor();
+      await receipt
+        .locator('strong')
+        .getByText('已核对报告数字', { exact: true })
+        .waitFor();
+      expect(await receipt.locator('img').count()).toBe(0);
+      expect(
+        await page
+          .getByText('数据分析', { exact: true })
+          .filter({ visible: true })
+          .count(),
+      ).toBeGreaterThan(0);
+      expect(
+        await page
+          .getByText('已完成', { exact: true })
+          .filter({ visible: true })
+          .count(),
+      ).toBeGreaterThan(0);
+      await link.evaluate((node) =>
+        node.scrollIntoView({ block: 'center', behavior: 'instant' }),
+      );
+      if (output)
+        await page.screenshot({
+          path: join(output, `task-receipt-${width}-${theme}.png`),
+          animations: 'disabled',
+        });
+      const top = await scrollPosition();
+      expect(top).toBeGreaterThan(0);
+      await link.click();
+      await pane
+        .getByText('A6-b-start A6-b-complete', { exact: true })
+        .waitFor()
+        .catch(async (cause: unknown) => {
+          throw Error(
+            `${width}px ${theme} · ${await page.locator('body').ariaSnapshot()}`,
+            { cause },
+          );
+        });
+      await pane.getByRole('status').filter({ hasText: '只读会话' }).waitFor();
+      expect(await pane.locator('[data-composer-input]:visible').count()).toBe(
+        0,
+      );
+      expect(page.url()).toBe(mainUrl);
+      if (output)
+        await page.screenshot({
+          path: join(output, `task-drawer-${width}-${theme}.png`),
+          animations: 'disabled',
+        });
+      await tab.click();
+      await tab.getByRole('button', { name: '关闭', exact: true }).click();
+      await pane.waitFor({ state: 'hidden' });
+      await editor.waitFor();
+      expect(await editor.textContent()).toBe(draft);
+      expect(await scrollPosition()).toBeCloseTo(top, 0);
+      await summary.press('Enter');
+      await heading.waitFor({ state: 'hidden' });
+    }
+  }
+  expect(imageReads).toBe(0);
+
+  reads.removeColleague = true;
+  await link.click();
+  await page
+    .getByText('暂时无法在右侧打开这段会话。', { exact: true })
+    .waitFor();
+  expect(await pane.count()).toBe(0);
+  expect(page.url()).toBe(mainUrl);
+  expect(await editor.textContent()).toBe(draft);
+  expect(
+    await page.getByRole('button', { name: '前往同事所在工作区' }).count(),
+  ).toBe(0);
 }
 
 type TeamReads = {
@@ -1293,6 +1433,16 @@ suite(
       },
       {
         label:
+          'opens task receipts in the native read-only drawer and requires an explicit cross-workspace jump',
+        modes: ['cardDrawer', 'cardWorkspaceFallback'] as const,
+      },
+      {
+        label:
+          'cancels a pending card open when the individual delegation is withdrawn',
+        modes: ['cardRevoked'] as const,
+      },
+      {
+        label:
           'restores colleague history and draft after switching the main session, subject to current team authority',
         modes: ['teamRestore'] as const,
       },
@@ -1379,10 +1529,16 @@ suite(
 
             for (const mode of modes) {
               const restoring = mode === 'teamRestore';
-              const roster =
+              const revokedCard = mode === 'cardRevoked';
+              const viaCard =
+                mode === 'cardDrawer' ||
+                mode === 'cardWorkspaceFallback' ||
+                revokedCard;
+              const teamFixture =
                 restoring || mode === 'teamSidebar' || mode === 'teamPromotion';
+              const roster = teamFixture || viaCard;
               const fixture = accountFixture(
-                roster
+                teamFixture
                   ? [
                       teamLead,
                       roots[1]!,
@@ -1395,7 +1551,7 @@ suite(
                       },
                     ]
                   : roots,
-                roster,
+                teamFixture || mode === 'cardWorkspaceFallback',
               );
               const unrelated = {
                 ...fixture.first,
@@ -1412,7 +1568,7 @@ suite(
                   title: '整理内部资料',
                 });
               }
-              if (mode === 'teamPromotion') {
+              if (mode === 'teamPromotion' || !roster) {
                 const colleague = fixture.colleague;
                 fixture.bootstrap.directory.workspace.sessions =
                   fixture.bootstrap.directory.workspace.sessions.map((row) =>
@@ -1427,6 +1583,7 @@ suite(
               });
               const release = Promise.withResolvers<void>();
               const catalog = Promise.withResolvers<void>();
+              const releaseRoster = Promise.withResolvers<void>();
               let waitForCatalog = false;
               let catalogReads = 0;
               let teamEnabled = true;
@@ -1447,7 +1604,10 @@ suite(
               try {
                 page.setDefaultTimeout(7000);
                 const { bootstrap, first, colleagues } = fixture;
-                const target = fixture.colleague;
+                const target =
+                  mode === 'cardWorkspaceFallback'
+                    ? fixture.secondColleague
+                    : fixture.colleague;
                 const selection = fixture.selection(target);
                 let accountPeer:
                   { connectionId: string; sequence: number } | undefined;
@@ -1566,6 +1726,8 @@ suite(
                         ),
                       ).toBe('1');
                       const removeColleague = reads.removeColleague;
+                      if (viaCard) reads.sources.push(request.threadId);
+                      if (revokedCard) await releaseRoster.promise;
                       if (restoring) {
                         expect(serverThread).toBe(first.threadId);
                         reads.sources.push(request.threadId);
@@ -1589,7 +1751,9 @@ suite(
                             ...(!removeColleague
                               ? [{ ...colleagues[0], state: 'running' }]
                               : []),
-                            colleagues[1],
+                            ...(mode === 'cardWorkspaceFallback'
+                              ? []
+                              : [colleagues[1]]),
                             ...(mismatchedRow
                               ? [
                                   {
@@ -1608,19 +1772,23 @@ suite(
                     }
                     expect(request).toEqual({
                       accountId: bootstrap.accountId,
-                      workspaceId: target.workspaceId,
+                      workspaceId: first.workspaceId,
                       threadId: first.threadId,
                       statusIds: [delegationId],
                     });
                     delegationRequests++;
+                    if (revokedCard && reads.sources.length) {
+                      await route.fulfill({ json: { statuses: [] } });
+                      return;
+                    }
                     await route.fulfill({
                       json: {
                         statuses: [
                           {
                             ...selection,
                             id: delegationId,
-                            state: 'succeeded',
-                            result: resultText,
+                            state: revokedCard ? 'running' : 'succeeded',
+                            result: receiptMarkdown,
                           },
                         ],
                       },
@@ -1776,7 +1944,7 @@ suite(
                   await expect.poll(() => reply.count()).toBe(2);
                   continue;
                 }
-                if (roster) {
+                if (teamFixture) {
                   expect(
                     await page.evaluate(
                       () =>
@@ -1812,7 +1980,11 @@ suite(
                   expect(teamStatuses).toEqual([]);
                   continue;
                 }
-                if (mode === 'coldRootKnown') {
+                if (
+                  mode === 'coldRootKnown' ||
+                  mode === 'cardDrawer' ||
+                  revokedCard
+                ) {
                   const send = page.getByRole('button', {
                     name: '发送消息',
                     exact: true,
@@ -1826,14 +1998,110 @@ suite(
                   await firstComposer.fill('把这一项委派给同事');
                   await send.click();
                 }
-                const link = await delegationLink(page).catch(
-                  async (cause: unknown) => {
-                    throw new Error(
-                      `${mode} could not load the delegation card\n${await page.locator('body').ariaSnapshot()}`,
-                      { cause },
+                const link = await delegationLink(
+                  page,
+                  mode === 'cardWorkspaceFallback'
+                    ? '打开同事的会话'
+                    : undefined,
+                ).catch(async (cause: unknown) => {
+                  throw new Error(
+                    `${mode} could not load the delegation card\n${await page.locator('body').ariaSnapshot()}`,
+                    { cause },
+                  );
+                });
+                if (viaCard) {
+                  await page
+                    .getByRole('button', { name: '智能体团队', exact: true })
+                    .waitFor();
+                  if (revokedCard) {
+                    const main = page.url();
+                    await link.click();
+                    await expect
+                      .poll(() => reads.sources)
+                      .toEqual([first.threadId]);
+                    await page
+                      .getByText('暂时无法查看委派', { exact: true })
+                      .waitFor();
+                    releaseRoster.resolve();
+                    await page.waitForFunction(
+                      () => window.__delegationNavigation.rosterSettled() === 1,
                     );
-                  },
-                );
+                    await page.evaluate(
+                      () =>
+                        new Promise<void>((done) =>
+                          requestAnimationFrame(() =>
+                            requestAnimationFrame(() => done()),
+                          ),
+                        ),
+                    );
+                    expect(
+                      await page.getByRole('tab', { name: '数据分析' }).count(),
+                    ).toBe(0);
+                    expect(
+                      await page.locator('[data-team-conversation]').count(),
+                    ).toBe(0);
+                    expect(page.url()).toBe(main);
+                  } else if (mode === 'cardDrawer') {
+                    await writeFile(
+                      join(host.root, 'fixture-plugin/release-b'),
+                      '',
+                    );
+                    await assertDelegationCard(
+                      page,
+                      firstComposer,
+                      link,
+                      reads,
+                    );
+                  } else {
+                    const main = page.url();
+                    await firstComposer.fill('继续保留主会话草稿');
+                    await link.click();
+                    await page
+                      .getByText('当前工作区无法在右侧打开这段会话。', {
+                        exact: true,
+                      })
+                      .waitFor();
+                    expect(page.url()).toBe(main);
+                    expect(await firstComposer.textContent()).toBe(
+                      '继续保留主会话草稿',
+                    );
+                    expect(
+                      await page
+                        .locator('[data-team-conversation]:visible')
+                        .count(),
+                    ).toBe(0);
+                    const beforeJump = delegationRequests;
+                    await page.route('**/chatflow/4.0?*', (route) =>
+                      route.fulfill({
+                        contentType: 'text/html',
+                        body: '<title>目标工作区</title>',
+                      }),
+                    );
+                    await Promise.all([
+                      page.waitForURL(
+                        (url) =>
+                          url.pathname === '/chatflow/4.0' &&
+                          url.searchParams.get('workspaceId') ===
+                            target.workspaceId,
+                      ),
+                      page
+                        .getByRole('button', { name: '前往同事所在工作区' })
+                        .click(),
+                    ]);
+                    expect(
+                      Object.fromEntries(new URL(page.url()).searchParams),
+                    ).toEqual(selection);
+                    expect(delegationRequests).toBe(beforeJump + 1);
+                  }
+                  expect(reads.sources.length).toBeGreaterThan(0);
+                  expect(new Set(reads.sources)).toEqual(
+                    new Set([first.threadId]),
+                  );
+                  expect(selects).toEqual([]);
+                  expect(teamStatuses).toEqual([]);
+                  expect(pageErrors).toEqual([]);
+                  continue;
+                }
                 if (mode === 'coldRootKnown') {
                   const afterTerminal = delegationRequests;
                   // Observe two of the former recheck intervals in the real card.
@@ -1864,7 +2132,23 @@ suite(
                   selected: first.threadId,
                   waiters: noWaiters,
                 });
-                await link.click();
+                if (mode === 'warmRootKnown') {
+                  await link.click();
+                  await page
+                    .getByText('暂时无法在右侧打开这段会话。', { exact: true })
+                    .waitFor();
+                  expect(selects).toEqual([]);
+                }
+                // Explicit navigation in the native tree still exercises the
+                // account selection path, including its cold catalogue fences.
+                const targetThread = page.locator(
+                  `[data-row-key="session:${target.threadId}"]`,
+                );
+                if (!(await targetThread.isVisible()))
+                  await page
+                    .getByRole('treeitem', { name: /数据分析.*个工作/ })
+                    .click();
+                await targetThread.click();
                 try {
                   await expect
                     .poll(() => selects.length, { timeout: 5000 })
@@ -1979,6 +2263,7 @@ suite(
                     JSON.stringify({ trace, teamStatuses, waiters: noWaiters }),
                 );
               } finally {
+                releaseRoster.resolve();
                 release.resolve();
                 catalog.resolve();
                 await page.context().close();

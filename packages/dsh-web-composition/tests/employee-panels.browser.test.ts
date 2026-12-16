@@ -774,6 +774,44 @@ suite('installed native employee panels with synthetic business owner', () => {
     }
   });
 
+  it('keeps the folder count badge inside the visible toolbar at both widths and themes', async () => {
+    const entry = page
+      .getByLabel('工作台入口')
+      .getByRole('button', { name: '交付成果，5 项新增', exact: true });
+    const badge = entry.getByText('5', { exact: true });
+    await badge.waitFor();
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+      for (const theme of ['light', 'dark']) {
+        await command('setTheme', theme);
+        await settle(page);
+        for (const count of ['38', '99+']) {
+          const box = await badge.evaluate((node, label) => {
+            // The installed fixture owns the live count of five. Probe the
+            // same badge with the two wider labels without changing its owner.
+            const original = node.textContent;
+            try {
+              node.textContent = label;
+              const bounds = node.getBoundingClientRect();
+              const button = node.closest('button')!.getBoundingClientRect();
+              return {
+                top: bounds.top - button.top,
+                topVisible:
+                  document.elementFromPoint(
+                    bounds.x + bounds.width / 2,
+                    bounds.y + 1,
+                  ) === node,
+              };
+            } finally {
+              node.textContent = original;
+            }
+          }, count);
+          expect(box).toEqual({ top: 0, topVisible: true });
+        }
+      }
+    }
+  });
+
   it('uses two workbench entries and native tabs/close without a badge for an unknown unread count', async () => {
     const entries = page.locator('[aria-label="工作台入口"]');
     expect(await entries.getByRole('button').count()).toBe(2);

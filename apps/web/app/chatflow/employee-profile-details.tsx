@@ -122,41 +122,22 @@ export function EmployeeProfileSkeletonBlock({
 export function EmployeeProfileSkeleton() {
   return (
     <div
-      className={`${css.details} ${css.skeleton}`}
+      className={css.skeleton}
       role="status"
       aria-label="正在加载员工详情"
       aria-busy="true"
     >
-      <div className={css.intro} aria-hidden="true">
-        <div className={css.identity}>
-          <EmployeeProfileSkeletonBlock className={css.skeletonAvatar} />
-          <div className={css.identityText}>
-            <EmployeeProfileSkeletonBlock className={css.skeletonName} />
-            <EmployeeProfileSkeletonBlock className={css.skeletonMission} />
-          </div>
-        </div>
-        <div className={css.skeletonPersona}>
-          <EmployeeProfileSkeletonBlock />
-          <EmployeeProfileSkeletonBlock />
-        </div>
+      <div className={css.skeletonIdentity} aria-hidden="true">
+        <EmployeeProfileSkeletonBlock className={css.skeletonAvatar} />
+        <EmployeeProfileSkeletonBlock className={css.skeletonName} />
       </div>
-      <div className={css.workArea} aria-hidden="true">
-        <div className={css.sceneRail}>
-          <EmployeeProfileSkeletonBlock className={css.skeletonName} />
-          <EmployeeProfileSkeletonBlock className={css.skeletonScene} />
-        </div>
-        <div className={css.workMain}>
-          <div className={css.skeletonTabs}>
-            {Array.from({ length: 3 }, (_, index) => (
-              <EmployeeProfileSkeletonBlock key={index} />
-            ))}
+      <div className={css.skeletonFields} aria-hidden="true">
+        {[0, 1, 2].map((field) => (
+          <div key={field} className={css.skeletonField}>
+            <EmployeeProfileSkeletonBlock className={css.skeletonLabel} />
+            <EmployeeProfileSkeletonBlock className={css.skeletonValue} />
           </div>
-          <div className={css.skeletonLines}>
-            {Array.from({ length: 6 }, (_, index) => (
-              <EmployeeProfileSkeletonBlock key={index} />
-            ))}
-          </div>
-        </div>
+        ))}
       </div>
     </div>
   );

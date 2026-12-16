@@ -6,8 +6,16 @@ import {
   UuidSchema,
   type DEntryDelegationStatus,
 } from '@allrice/contracts';
-import { useContext, useEffect, useState, useSyncExternalStore } from 'react';
+import {
+  useContext,
+  useEffect,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
+import { AssistantMarkdown } from '../../../apps/web/app/chatflow/assistant-markdown';
 import { EmployeeDelegationReadOnly } from './employee-delegation-sidebar';
+import css from './employee-delegation-card.module.css';
 
 const labels = {
   queued: '已受理，排队中',
@@ -38,15 +46,22 @@ type DelegationReader = ((
   getSnapshot?: (id: string) => AbortSignal;
 };
 
+type ConversationNotice = 'workspace' | 'unavailable';
+
 export function bindEmployeeDelegationCard(
   ctx: Context,
   read: DelegationReader,
-  open: (target: DEntryDelegationStatus) => void,
+  open: (
+    target: DEntryDelegationStatus,
+    signal: AbortSignal,
+    followWorkspace: boolean,
+  ) => Promise<ConversationNotice | undefined>,
   lifetime: AbortSignal,
   directory: {
     subscribe(listener: () => void): () => void;
     getSnapshot(): unknown;
     canShow(target: DEntryDelegationStatus): boolean;
+    employeeName(target: DEntryDelegationStatus): string | undefined;
   },
 ) {
   function Receipt({ id }: { id: string }) {
@@ -64,6 +79,13 @@ export function bindEmployeeDelegationCard(
       observation: AbortSignal | undefined;
     }>();
     const [failed, setFailed] = useState(false);
+    const [pending, setPending] = useState(false);
+    const [notice, setNotice] = useState<{
+      value: ConversationNotice;
+      snapshot: unknown;
+      observation: AbortSignal | undefined;
+    }>();
+    const opening = useRef<AbortController>(undefined);
     const visible =
       receipt?.snapshot === snapshot &&
       receipt?.observation === observation &&
@@ -120,40 +142,110 @@ export function bindEmployeeDelegationCard(
         window.clearTimeout(timer);
       };
     }, [id, observation, snapshot]);
+
+    useEffect(
+      () => () => {
+        opening.current?.abort();
+        opening.current = undefined;
+      },
+      [],
+    );
+
+    async function openConversation(followWorkspace = false) {
+      if (!visible || opening.current) return;
+      const stop = new AbortController();
+      opening.current = stop;
+      const signal = AbortSignal.any([
+        stop.signal,
+        lifetime,
+        ...(observation ? [observation] : []),
+      ]);
+      // An individual withdrawal can replace the snapshot while the original
+      // observation signal still represents other authorized delegations.
+      const cancelIfWithdrawn = () => {
+        if (read.getSnapshot?.(id) !== observation) stop.abort();
+      };
+      const unsubscribe = read.subscribe?.(cancelIfWithdrawn);
+      setPending(true);
+      setNotice(undefined);
+      try {
+        cancelIfWithdrawn();
+        signal.throwIfAborted();
+        const value = await open(visible, signal, followWorkspace);
+        if (value && !signal.aborted)
+          setNotice({ value, snapshot: directory.getSnapshot(), observation });
+      } catch {
+        if (!signal.aborted && snapshot === directory.getSnapshot()) {
+          setReceipt(undefined);
+          setFailed(true);
+        }
+      } finally {
+        unsubscribe?.();
+        if (opening.current === stop) {
+          opening.current = undefined;
+          setPending(false);
+        }
+      }
+    }
+
+    const name = visible && directory.employeeName(visible)?.trim();
+    const feedback =
+      visible &&
+      notice?.snapshot === snapshot &&
+      notice?.observation === observation
+        ? notice?.value
+        : undefined;
+    const state = visible?.state;
     return (
-      <div>
-        <Tag>
-          {failed || observation?.aborted || (receipt && !visible)
-            ? '暂时无法查看委派'
-            : labels[visible?.state ?? 'queued']}
-        </Tag>
-        {visible?.result && <p>{visible.result}</p>}
+      <div className={css.card}>
+        <div className={css.heading}>
+          {name && <strong>{name}</strong>}
+          <Tag>
+            {failed || observation?.aborted || (receipt && !visible)
+              ? '暂时无法查看委派'
+              : labels[state ?? 'queued']}
+          </Tag>
+        </div>
+        {visible?.result && (
+          <details className={css.receipt}>
+            <summary>查看任务回执</summary>
+            <div className={css.markdown}>
+              <AssistantMarkdown
+                text={visible.result}
+                allowRemoteImages={false}
+              />
+            </div>
+          </details>
+        )}
         {visible && (
-          <Button
-            size="sm"
-            onClick={async () => {
-              const active = observation
-                ? AbortSignal.any([lifetime, observation])
-                : lifetime;
-              try {
-                const target = await read(id, active);
-                if (
-                  snapshot === directory.getSnapshot() &&
-                  !active.aborted &&
-                  target.id === id &&
-                  directory.canShow(target)
-                )
-                  open(target);
-              } catch {
-                if (!active.aborted && snapshot === directory.getSnapshot()) {
-                  setReceipt(undefined);
-                  setFailed(true);
-                }
-              }
-            }}
-          >
-            打开同事的会话
-          </Button>
+          <div className={css.actions}>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={pending}
+              onClick={() => void openConversation()}
+            >
+              <span className={css.actionLabel}>
+                {name ? `打开${name}的会话` : '打开同事的会话'}
+              </span>
+            </Button>
+            {feedback === 'workspace' && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => void openConversation(true)}
+              >
+                前往同事所在工作区
+              </Button>
+            )}
+          </div>
+        )}
+        {feedback && (
+          <p className={css.notice} role="status">
+            {feedback === 'workspace'
+              ? '当前工作区无法在右侧打开这段会话。'
+              : '暂时无法在右侧打开这段会话。'}
+          </p>
         )}
       </div>
     );
