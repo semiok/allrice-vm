@@ -1486,18 +1486,27 @@ export function installAccountEmployeeToolGuard(
       return null;
     return { agent, definition, ant: true, subagent: false };
   }
-  function protectedTool(exec: ToolExecution) {
-    return (
-      isSubagentTool(exec.name) ||
-      isAccountAntCollabTool(exec.name) ||
-      requiresHumanAccountInput(exec.name) ||
-      options?.brandMedia?.requiresGrant(exec.name, exec.arguments)
-    );
+  function noteGuardDenial(exec: ToolExecution) {
+    const { agent, name, signal } = exec;
+    if (
+      requiresHumanAccountInput(name) ||
+      options?.brandMedia?.requiresGrant(name, exec.arguments)
+    ) {
+      failures?.noteDenied(exec);
+    } else if (isSubagentTool(name) || isAccountAntCollabTool(name)) {
+      failures?.noteDenied(exec, {
+        allowCatalogRefusal: Boolean(
+          agent &&
+          toolVisibility(agent).human &&
+          !options?.brandMedia?.hasProtectedContext(agent, signal),
+        ),
+      });
+    }
   }
   ctx.tools.guard((exec) => {
     const { agent, name } = exec;
     if (approved(agent, name)) return;
-    if (protectedTool(exec)) failures?.noteDenied(exec);
+    noteGuardDenial(exec);
     if (name === DEntryDelegationToolName)
       ctx.logger.warn('Account delegation refused', {
         stage: 'tool-guard',
@@ -2792,7 +2801,7 @@ export function installAccountEmployeeToolGuard(
 
   ctx.on('tools/execute', async (exec, next) => {
     const rejectBeforeDispatch = () => {
-      if (protectedTool(exec)) failures?.noteDenied(exec);
+      noteGuardDenial(exec);
       throw Error(unavailable);
     };
     const access = approved(exec.agent, exec.name);
@@ -2807,8 +2816,10 @@ export function installAccountEmployeeToolGuard(
         options.brandMedia?.hasProtectedContext(access.agent, previous)) ||
       (canTransferProtectedReply(exec.name) &&
         options.brandMedia?.blocksProtectedTransfer(access.agent, previous))
-    )
-      return rejectBeforeDispatch();
+    ) {
+      failures?.noteDenied(exec);
+      throw Error(unavailable);
+    }
     const subagent = access.subagent && subagentDispatches.get(previous);
     if (
       access.subagent &&
@@ -3030,7 +3041,7 @@ export function installAccountEmployeeToolGuard(
                 previous,
                 active,
                 dispatch,
-                () => failures?.noteDenied(exec, previous),
+                () => failures?.noteDenied(exec, { signal: previous }),
               )
             : access.ant
               ? await options.antCollab!.executeTool(

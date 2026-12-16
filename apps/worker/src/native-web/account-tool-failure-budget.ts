@@ -19,13 +19,16 @@ export const accountCapabilityCorrection =
   '当前任务无法使用该能力。请改用本轮可用工具完成任务，或说明缺少的条件。';
 const noProgressCode = 'ACCOUNT_STEP_NO_PROGRESS';
 const noProgressSteps = 12;
+const listAgentsArguments =
+  /^\s*\{\s*(?:"scope"\s*:\s*"(?:children|descendants)"\s*)?\}\s*$/u;
 
 type Call = {
   seq: SessionSeq;
   name: string;
   argumentsDigest: string;
+  publicCatalogArguments: boolean;
   denied?: true;
-  result?: { seq: SessionSeq; failure?: string };
+  result?: { seq: SessionSeq; messageId: string; failure?: string };
 };
 type Step = {
   number: number;
@@ -167,6 +170,9 @@ export function installAccountToolFailureBudget(
               seq: event.seq,
               name: event.data.name,
               argumentsDigest: argumentsDigest(event.data.arguments),
+              publicCatalogArguments:
+                event.data.name === 'list_agents' &&
+                listAgentsArguments.test(event.data.arguments),
             });
           break;
         case 'tool/result': {
@@ -181,6 +187,7 @@ export function installAccountToolFailureBudget(
             break;
           call.result = {
             seq: event.seq,
+            messageId: message.id,
             ...(message.isError &&
               error?.code !== unknownCode &&
               error?.code !== 'ABORTED_BEFORE_DISPATCH' && {
@@ -329,7 +336,10 @@ export function installAccountToolFailureBudget(
   );
   return {
     noteOutcome,
-    noteDenied(exec: ToolExecution, signal = exec.signal) {
+    noteDenied(
+      exec: ToolExecution,
+      { signal = exec.signal, allowCatalogRefusal = false } = {},
+    ) {
       if (!exec.agent || exec.parent) return;
       const step = turns.get(exec.agent.session)?.step;
       const call = step?.calls.get(exec.callId);
@@ -340,14 +350,17 @@ export function installAccountToolFailureBudget(
         !call.denied &&
         step.assistant
       ) {
-        // The guard runs between native call and result. Persist only the
-        // occurrence so later turns can crop it even after a new grant.
-        appendHistory?.(exec.agent.session, {
-          version: 1,
-          phase: 'tool-denial',
-          assistantSeq: step.assistant.seq,
-          callSeq: call.seq,
-        });
+        // The existing scoped history projection may retain the fixed
+        // list_agents refusal with its argument-free or enum-only call.
+        if (!allowCatalogRefusal || !call.publicCatalogArguments)
+          // Persist only the protected occurrence so a later grant cannot
+          // make its arguments or result visible.
+          appendHistory?.(exec.agent.session, {
+            version: 1,
+            phase: 'tool-denial',
+            assistantSeq: step.assistant.seq,
+            callSeq: call.seq,
+          });
         call.denied = true;
       }
     },
@@ -372,10 +385,11 @@ export function installAccountToolFailureBudget(
         if (
           isDeepStrictEqual(prior.authority, authority) &&
           [...prior.calls.values()].some(
-            (call) =>
-              call.denied &&
-              call.result?.failure !== undefined &&
-              agent.session.surface.nodes.includes(call.result.seq),
+            ({ denied, result }) =>
+              denied &&
+              result?.failure !== undefined &&
+              agent.session.surface.nodes.includes(result.seq) &&
+              !request.messages.some(({ id }) => id === result.messageId),
           )
         )
           outbound = {
