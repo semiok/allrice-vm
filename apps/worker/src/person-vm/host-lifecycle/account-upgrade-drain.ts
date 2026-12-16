@@ -8,6 +8,7 @@ import {
 import {
   assertDEntryCutoverAdmission,
   readDEntryUpgradeQueue,
+  readDEntryUpgradeQueueBlockers,
   readDEntryUpgradePredecessor,
   readDEntryUpgradeBatch,
   getDatabase,
@@ -73,11 +74,14 @@ export const accountUpgradeAdmission = {
 
 const unknown = () => new PersonVmError('ACTIVITY_UNKNOWN');
 
-export function readAccountUpgradeBlockers(
+type DrainEvidence = { owner?: string; joined?: boolean };
+
+function readAccountUpgradeSnapshot<T>(
   database: ReturnType<typeof getDatabase>,
   host: DEntryAccountHostKey,
   signal: AbortSignal,
-  evidence: { owner?: string; joined?: boolean } = {},
+  evidence: DrainEvidence,
+  readQueue: (tx: BusinessTransaction) => Promise<T>,
 ) {
   return withAccountUpgradeDatabase(database, signal, (sql) =>
     sql.begin('isolation level repeatable read read only', async (tx) => {
@@ -89,10 +93,38 @@ export function readAccountUpgradeBlockers(
             and lease_owner=${evidence.owner} and lease_expires_at>clock_timestamp()`;
         if (!lease) throw unknown();
       }
-      const queue = await readDEntryUpgradeQueue(tx, host, evidence.joined);
+      const queue = await readQueue(tx);
       const writes = await hasUnfinishedDEntryA2Writes(host, tx);
       const tools = await hasUnfinishedDEntryHostToolOperations(host, tx);
       return { ...queue, writes, tools };
+    }),
+  );
+}
+
+/** The maintenance snapshot includes retained items and pending team returns. */
+export function readAccountUpgradeBlockers(
+  database: ReturnType<typeof getDatabase>,
+  host: DEntryAccountHostKey,
+  signal: AbortSignal,
+  evidence: DrainEvidence = {},
+) {
+  return readAccountUpgradeSnapshot(database, host, signal, evidence, (tx) =>
+    readDEntryUpgradeQueue(tx, host, evidence.joined),
+  );
+}
+
+function readAccountDrainBlockers(
+  host: DEntryAccountHostKey,
+  signal: AbortSignal,
+  evidence: DrainEvidence,
+) {
+  return readAccountUpgradeSnapshot(
+    getDatabase(),
+    host,
+    signal,
+    evidence,
+    async (tx) => ({
+      tasks: await readDEntryUpgradeQueueBlockers(tx, host, evidence.joined),
     }),
   );
 }
@@ -134,7 +166,7 @@ export async function verifyAccountPermitRecovery(input: {
 
   assertQueueCanDrain(
     {
-      ...(await readDEntryUpgradeQueue(tx, host, true)),
+      tasks: await readDEntryUpgradeQueueBlockers(tx, host, true),
       writes: writeBlocker === 'active',
       tools: await hasUnfinishedDEntryHostToolOperations(host, tx),
     },
@@ -153,7 +185,7 @@ export async function verifyAccountPermitRecovery(input: {
 }
 
 function assertQueueCanDrain(
-  activity: Awaited<ReturnType<typeof readAccountUpgradeBlockers>>,
+  activity: Awaited<ReturnType<typeof readAccountDrainBlockers>>,
   phase: 'CURRENT_ACTIVE' | 'PREDECESSOR_ACTIVE' = 'CURRENT_ACTIVE',
 ) {
   if (activity.tasks.some(({ disposition }) => disposition === 'unconfirmed'))
@@ -238,7 +270,7 @@ export function createAccountUpgradeActivity(input: {
           );
           if (job.state !== 'exited' || !joined) throw unknown();
           assertQueueCanDrain(
-            await readAccountUpgradeBlockers(getDatabase(), host, signal, {
+            await readAccountDrainBlockers(host, signal, {
               owner,
               joined: true,
             }),
@@ -288,7 +320,7 @@ export function createAccountUpgradeActivity(input: {
 
         const owner = physical.leaseOwner;
         assertQueueCanDrain(
-          await readAccountUpgradeBlockers(getDatabase(), host, signal, {
+          await readAccountDrainBlockers(host, signal, {
             owner,
           }),
         );

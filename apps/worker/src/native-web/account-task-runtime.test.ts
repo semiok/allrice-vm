@@ -96,9 +96,21 @@ it('returns a committed pending ticket in five seconds and polls it without anot
     const pending = await submitted;
     expect(pending.status).toBe(202);
     expect(await pending.json()).toEqual({ taskId, requestId });
+    expect(readPromptAcceptance).toHaveBeenCalledExactlyOnceWith(
+      context,
+      expect.objectContaining({ nativeSessionId }),
+      taskId,
+      requestId,
+      expect.any(AbortSignal),
+    );
     readPromptAcceptance.mockResolvedValue({
       state: 'running',
       nativeAccepted: true,
+      taskId,
+    });
+    readPromptAcceptance.mockResolvedValueOnce({
+      state: 'queued',
+      nativeAccepted: false,
       taskId,
     });
     const discovered = await runtime.prompt(
@@ -110,10 +122,19 @@ it('returns a committed pending ticket in five seconds and polls it without anot
     expect(await discovered.json()).toMatchObject({
       result: { value: { accepted: true } },
     });
-    expect(readPromptAcceptance).toHaveBeenLastCalledWith(
+    expect(readPromptAcceptance).toHaveBeenNthCalledWith(
+      2,
       context,
       expect.objectContaining({ nativeSessionId }),
       undefined,
+      requestId,
+      expect.any(AbortSignal),
+    );
+    expect(readPromptAcceptance).toHaveBeenNthCalledWith(
+      3,
+      context,
+      expect.objectContaining({ nativeSessionId }),
+      taskId,
       requestId,
       expect.any(AbortSignal),
     );

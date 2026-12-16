@@ -522,18 +522,19 @@ export function createEmployeeSessionAuthority(
             active: AbortSignal,
             tx: EmployeeInboxTransaction,
           ) => Promise<T>,
-          offer?: 'exact-job',
+          offer?: 'exact-job' | 'prepare-exact-job',
         ) {
-          // Inspect the real Guest before locking PG. The immutable placement
-          // is rechecked on the single locked transaction below.
-          await gate.assertPreset(
-            binding,
-            AbortSignal.any([
-              signal,
-              AbortSignal.timeout(nativePromptPreparationMs),
-            ]),
-            inboxGuest?.assertAttached,
-          );
+          // Model preparation can reuse the exact job's observation above.
+          // Writes to the Guest still take a fresh native preset observation.
+          if (offer !== 'prepare-exact-job')
+            await gate.assertPreset(
+              binding,
+              AbortSignal.any([
+                signal,
+                AbortSignal.timeout(nativePromptPreparationMs),
+              ]),
+              inboxGuest?.assertAttached,
+            );
           return withAuthority(
             context,
             host,
@@ -568,7 +569,7 @@ export function createEmployeeSessionAuthority(
               return send(active, tx);
             },
             false,
-            offer,
+            offer && 'exact-job',
           );
         },
       };
