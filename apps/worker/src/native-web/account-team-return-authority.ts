@@ -11,11 +11,11 @@ import {
   assertDEntryTeamReturnDisclosures,
   DataAccessError,
   DEntryA2WriteFrozenError,
-  EmployeeInstanceError,
-  dEntryTeamReturnContext,
   dEntryTeamReturnRequestId,
   readDEntryOrganizationRelease,
-  readDEntryLoginDispatchDeadline,
+  readContentPrincipal,
+  readDEntryActiveDelegationSessions,
+  readDEntryDelegationRoots,
   readDEntryTeamReturns,
   type DEntryTaskClaim,
   type DEntryTeamReturn,
@@ -378,128 +378,351 @@ export function accountTeamReturnHistoryProof(
   };
 }
 
-/** Revalidate the members actually sealed on one accepted historical report
- * under the caller's first-write transaction, without reading other results.
- * When `currentLoginSessionId` is supplied (same authenticated user on a fresh
- * login session after logout/expiry), live authority checks validate that
- * current login session while historical provenance still binds report, lead,
- * and members to their original `receipt.loginSessionId`. */
+type HistoricalMember = Omit<
+  DEntryTeamReturn['members'][number],
+  'description'
+>;
+type HistoryAuthority = { deadline: number; loginSessionId: string };
+const historyDenied = (): never => {
+  throw new DataAccessError('authorization_denied');
+};
+const disclosedMemberIds = z.array(z.uuid());
+
+async function readHistoricalReturns(
+  tx: EmployeeInboxTransaction,
+  host: DEntryAccountHostKey,
+  root: DEntryEmployeeSessionBinding,
+  epoch: string,
+  reports: readonly TeamHistoryReturn[],
+  signal: AbortSignal,
+) {
+  if (!reports.length) return [];
+  const runIds = [...new Set(reports.map(({ runId }) => runId))];
+  const requests = new Map(
+    runIds.map((id) => [id, dEntryTeamReturnRequestId(id)]),
+  );
+  signal.throwIfAborted();
+  // Lead and receipt rows share the queue table. Pin both in primary-key
+  // order, then pair only rows from the same original authenticated login.
+  const rows = await tx<
+    {
+      id: string;
+      source: 'prompt' | 'delegation';
+      requestId: string;
+      loginSessionId: string | null;
+      authorization: unknown;
+      disclosed: unknown;
+    }[]
+  >`
+    select q.id, q.source, q.request_id as "requestId", q.login_session_id as "loginSessionId",
+      q.input->'teamReturnAuthorization' as authorization,
+      q.input->'teamReturnDisclosedMemberIds' as disclosed
+    from allrice_d_entry_task_queue q
+    where q.person_id=${host.personId} and q.organization_id=${host.organizationId}
+      and q.vm_id=${host.vmId} and q.workspace_id=${root.workspaceId}
+      and q.employee_instance_id=${root.employeeInstanceId}
+      and q.thread_id=${root.threadId} and q.native_session_id=${root.nativeSessionId}
+      and q.native_message_id is not null
+      and (
+        (q.id=any(${runIds}::uuid[]) and q.source='prompt'
+          and q.state in ('succeeded','failed')
+          and q.input->>'teamReturnDismissed' is distinct from 'true')
+        or (q.request_id=any(${[...requests.values()]}::text[]) and q.source='delegation'
+          and q.input->>'teamReturnToLead'='true')
+      )
+    order by q.id for share of q nowait`;
+  signal.throwIfAborted();
+  const leads = new Map<string, (typeof rows)[number]>();
+  const receipts = new Map<string, (typeof rows)[number]>();
+  for (const row of rows) {
+    if (row.source === 'prompt') leads.set(row.id, row);
+    else receipts.set(row.requestId, row);
+  }
+  const sealed = reports.flatMap((report) => {
+    const lead = leads.get(report.runId);
+    const receipt = receipts.get(requests.get(report.runId)!);
+    if (
+      !receipt?.loginSessionId ||
+      lead?.loginSessionId !== receipt.loginSessionId
+    )
+      return [];
+    const authorization = DEntryTeamReturnAuthorizationSchema.safeParse(
+      receipt.authorization,
+    );
+    const disclosed = disclosedMemberIds.safeParse(receipt.disclosed);
+    const supplied = new Set(report.memberIds);
+    if (
+      !authorization.success ||
+      !disclosed.success ||
+      authorization.data.grantEpoch !== epoch ||
+      authorization.data.preferenceRevision !== report.preferenceRevision ||
+      supplied.size !== report.memberIds.length ||
+      supplied.size !== disclosed.data.length ||
+      new Set(disclosed.data).size !== supplied.size ||
+      disclosed.data.some((id) => !supplied.has(id))
+    )
+      return [];
+    return [
+      {
+        report,
+        authorization: authorization.data,
+        loginSessionId: receipt.loginSessionId,
+      },
+    ];
+  });
+  const memberIds = [
+    ...new Set(sealed.flatMap(({ report }) => report.memberIds)),
+  ];
+  // Member receipts are terminal. Pin their mutable roster and root rows
+  // below; member provenance still uses the lead's original login.
+  const members = memberIds.length
+    ? await tx<
+        (HistoricalMember & { runId: string; loginSessionId: string })[]
+      >`
+      select id, workspace_id as "workspaceId", employee_instance_id as "employeeInstanceId",
+        thread_id as "threadId", native_session_id as "nativeSessionId", state,
+        login_session_id as "loginSessionId", input->'delegation'->>'runId' as "runId",
+        input->'teamReturnAuthorization' as authorization
+      from allrice_d_entry_task_queue
+      where id=any(${memberIds}::uuid[]) and person_id=${host.personId}
+        and organization_id=${host.organizationId} and vm_id=${host.vmId}
+        and source='delegation' and state in ('succeeded','failed','cancelled')
+        and input->'delegation'->>'nativeSessionId'=${root.nativeSessionId}`
+    : [];
+  signal.throwIfAborted();
+  const byId = new Map(members.map((member) => [member.id, member]));
+  return sealed.flatMap(({ report, authorization, loginSessionId }) => {
+    const selected: HistoricalMember[] = [];
+    for (const id of report.memberIds) {
+      const member = byId.get(id);
+      if (
+        !member ||
+        member.runId !== report.runId ||
+        member.loginSessionId !== loginSessionId ||
+        !isDeepStrictEqual(member.authorization, authorization)
+      )
+        return [];
+      selected.push(member);
+    }
+    return [{ report, loginSessionId, members: selected }];
+  });
+}
+
+async function lockHistoricalLoginDeadlines(
+  tx: EmployeeInboxTransaction,
+  personId: string,
+  ids: readonly string[],
+) {
+  if (!ids.length) return new Map<string, number>();
+  // Use the same conservative monotonic anchor as first model dispatch.
+  const start = performance.now();
+  const rows = await tx<{ id: string; remainingMs: number }[]>`
+    select id, floor(extract(epoch from (expires_at - clock_timestamp())) * 1000)::float8 as "remainingMs"
+    from allrice_sessions
+    where id=any(${[...new Set(ids)]}::uuid[]) and user_id=${personId} and revoked_at is null
+    order by id for share`;
+  const now = performance.now();
+  return new Map(
+    rows.flatMap(({ id, remainingMs }) => {
+      const deadline = start + remainingMs;
+      return Number.isFinite(deadline) && now < deadline
+        ? [[id, deadline] as const]
+        : [];
+    }),
+  );
+}
+
+async function lockHistoricalDisclosures(
+  tx: EmployeeInboxTransaction,
+  host: DEntryAccountHostKey,
+  root: DEntryEmployeeSessionBinding,
+  members: readonly HistoricalMember[],
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const decisions = new Map<string, 'allowed' | 'frozen'>();
+  if (!members.length) return decisions;
+  // Only the login varies across reports. Its live row is pinned separately.
+  const principal = await readContentPrincipal(
+    {
+      actor: { type: 'user', id: host.personId },
+      organizationId: host.organizationId,
+      workspaceId: root.workspaceId,
+    },
+    tx,
+    true,
+  );
+  if (!principal?.writable) return decisions;
+
+  const workspaces = [
+    ...new Set(members.map(({ workspaceId }) => workspaceId)),
+  ];
+  await tx`select id from allrice_memberships where organization_id=${host.organizationId}
+    and user_id=${host.personId} and active
+    and (workspace_id is null or workspace_id=any(${workspaces}::uuid[]))
+    order by id for share nowait`;
+  const nativeIds = [
+    ...new Set(members.map(({ nativeSessionId }) => nativeSessionId)),
+  ];
+  const roots = await readDEntryDelegationRoots(
+    tx,
+    host,
+    nativeIds,
+    'team',
+    true,
+  );
+  const { allowedIds, frozenIds } = await readDEntryActiveDelegationSessions(
+    tx,
+    host,
+    nativeIds,
+    signal,
+  );
+  const allowed = new Set(allowedIds);
+  const frozen = new Set(frozenIds);
+  for (const member of members) {
+    const bound = roots.get(member.nativeSessionId);
+    if (
+      bound?.threadId !== member.threadId ||
+      bound.workspaceId !== member.workspaceId ||
+      bound.employeeInstanceId !== member.employeeInstanceId
+    )
+      continue;
+    if (allowed.has(member.nativeSessionId))
+      decisions.set(member.id, 'allowed');
+    else if (frozen.has(member.nativeSessionId))
+      decisions.set(member.id, 'frozen');
+  }
+  return decisions;
+}
+
+async function pinHistoricalAuthority(
+  tx: EmployeeInboxTransaction,
+  host: DEntryAccountHostKey,
+  root: DEntryEmployeeSessionBinding,
+  epoch: string,
+  reports: readonly TeamHistoryReturn[],
+  subjectIds: readonly string[],
+  signal: AbortSignal,
+  currentLoginSessionId: string | undefined,
+  deny: () => never,
+) {
+  signal.throwIfAborted();
+  let currentLoginDeadline: number | undefined;
+  if (reports.length && currentLoginSessionId) {
+    const deadlines = await lockHistoricalLoginDeadlines(tx, host.personId, [
+      currentLoginSessionId,
+    ]);
+    currentLoginDeadline = deadlines.get(currentLoginSessionId);
+    // A revoked caller cannot revoke otherwise sound historical provenance.
+    if (currentLoginDeadline === undefined) return deny();
+  }
+  const proven = await readHistoricalReturns(
+    tx,
+    host,
+    root,
+    epoch,
+    reports,
+    signal,
+  );
+  const roster = await lockCurrentTeamEmployees(
+    tx,
+    host,
+    [
+      ...subjectIds.filter((id) => id !== root.employeeInstanceId),
+      ...proven.flatMap(({ members }) =>
+        members.map(({ employeeInstanceId }) => employeeInstanceId),
+      ),
+    ],
+    signal,
+    true,
+  );
+  const subjects = subjectIds.flatMap((id) => {
+    const workspaceId = id !== root.employeeInstanceId && roster.get(id);
+    return workspaceId ? [{ id, workspaceId }] : [];
+  });
+  const frozenSubject = await hasFrozenRosterSubject(tx, root, subjects);
+
+  const eligible = proven.filter(({ members }) =>
+    members.every(
+      ({ employeeInstanceId, workspaceId }) =>
+        roster.get(employeeInstanceId) === workspaceId,
+    ),
+  );
+  const deadlines =
+    currentLoginDeadline === undefined
+      ? await lockHistoricalLoginDeadlines(
+          tx,
+          host.personId,
+          eligible.map(({ loginSessionId }) => loginSessionId),
+        )
+      : undefined;
+  const candidates = eligible.flatMap((item) => {
+    const deadline =
+      currentLoginDeadline ?? deadlines?.get(item.loginSessionId);
+    return deadline === undefined
+      ? []
+      : [
+          {
+            ...item,
+            deadline,
+            loginSessionId: currentLoginSessionId ?? item.loginSessionId,
+          },
+        ];
+  });
+  const decisions = await lockHistoricalDisclosures(
+    tx,
+    host,
+    root,
+    candidates.flatMap(({ members }) => members),
+    signal,
+  );
+  const authorized = new Map<TeamHistoryReturn, HistoryAuthority>();
+  const frozen = new Set<TeamHistoryReturn>();
+  for (const { report, members, deadline, loginSessionId } of candidates) {
+    const verdicts = members.map(({ id }) => decisions.get(id));
+    if (verdicts.includes(undefined)) continue;
+    if (verdicts.includes('frozen')) frozen.add(report);
+    else authorized.set(report, { deadline, loginSessionId });
+  }
+  signal.throwIfAborted();
+  return { currentLoginDeadline, authorized, frozen, frozenSubject, subjects };
+}
+
+/** Revalidate one sealed report through the same transaction and lock order
+ * as model-history egress. A fresh login changes live authority only. */
 export async function assertHistoricalAccountTeamReturn(
   tx: EmployeeInboxTransaction,
   host: DEntryAccountHostKey,
   root: DEntryEmployeeSessionBinding,
   epoch: string,
-  { runId, preferenceRevision, memberIds }: TeamHistoryReturn,
+  report: TeamHistoryReturn,
   signal: AbortSignal,
   currentLoginSessionId?: string,
-  precheckedLoginDeadline?: number,
 ) {
-  const denied = () => new DataAccessError('authorization_denied');
-  const [receipt] = await tx<
-    {
-      loginSessionId: string;
-      authorization: unknown;
-      disclosed: unknown;
-    }[]
-  >`
-    select report.login_session_id as "loginSessionId",
-      report.input->'teamReturnAuthorization' as authorization,
-      report.input->'teamReturnDisclosedMemberIds' as disclosed
-    from allrice_d_entry_task_queue report
-    join allrice_d_entry_task_queue lead on lead.id=${runId}
-      and lead.person_id=report.person_id and lead.organization_id=report.organization_id
-      and lead.vm_id=report.vm_id and lead.login_session_id=report.login_session_id
-      and lead.workspace_id=report.workspace_id and lead.employee_instance_id=report.employee_instance_id
-      and lead.thread_id=report.thread_id and lead.native_session_id=report.native_session_id
-    where report.person_id=${host.personId} and report.organization_id=${host.organizationId}
-      and report.vm_id=${host.vmId} and report.workspace_id=${root.workspaceId}
-      and report.employee_instance_id=${root.employeeInstanceId}
-      and report.thread_id=${root.threadId} and report.native_session_id=${root.nativeSessionId}
-      and report.request_id=${dEntryTeamReturnRequestId(runId)}
-      and report.source='delegation' and report.input->>'teamReturnToLead'='true'
-      and report.native_message_id is not null
-      and lead.source='prompt' and lead.native_message_id is not null
-      and lead.state in ('succeeded','failed') and lead.input->>'teamReturnDismissed' is distinct from 'true'
-    for share of report,lead nowait`;
-  const authorization = DEntryTeamReturnAuthorizationSchema.safeParse(
-    receipt?.authorization,
-  );
-  const disclosed = z.array(z.uuid()).safeParse(receipt?.disclosed);
-  const supplied = new Set(memberIds);
-  if (
-    !receipt ||
-    !authorization.success ||
-    !disclosed.success ||
-    authorization.data.grantEpoch !== epoch ||
-    authorization.data.preferenceRevision !== preferenceRevision ||
-    supplied.size !== disclosed.data.length ||
-    disclosed.data.some((id) => !supplied.has(id))
-  )
-    throw denied();
-  signal.throwIfAborted();
-  const members = memberIds.length
-    ? await tx<Omit<DEntryTeamReturn['members'][number], 'description'>[]>`
-    select id, workspace_id as "workspaceId", employee_instance_id as "employeeInstanceId",
-      thread_id as "threadId", native_session_id as "nativeSessionId", state,
-      input->'teamReturnAuthorization' as authorization
-    from allrice_d_entry_task_queue
-    where id=any(${memberIds}::uuid[]) and person_id=${host.personId}
-      and organization_id=${host.organizationId} and vm_id=${host.vmId}
-      and login_session_id=${receipt.loginSessionId}
-      and source='delegation' and state in ('succeeded','failed','cancelled')
-      and input->'delegation'->>'runId'=${runId}
-      and input->'delegation'->>'nativeSessionId'=${root.nativeSessionId}
-    order by employee_instance_id, id`
-    : [];
-  // Pin the roster, deployments and membership in one sorted batch before
-  // checking A2 freezes. Their revocation writers acquire those rows first.
-  if (members.length !== memberIds.length) throw denied();
-  const lockedEmployees = await lockCurrentTeamEmployees(
+  const { authorized, frozen } = await pinHistoricalAuthority(
     tx,
     host,
-    members.map((member) => member.employeeInstanceId),
+    root,
+    epoch,
+    [report],
+    [],
     signal,
-    false,
+    currentLoginSessionId,
+    historyDenied,
   );
-  for (const member of members) {
-    if (lockedEmployees.get(member.employeeInstanceId) !== member.workspaceId)
-      throw denied();
-  }
-  const effectiveLoginSessionId =
-    currentLoginSessionId ?? receipt.loginSessionId;
-  const delivery: DEntryTeamReturn = {
-    runId,
-    workspaceId: root.workspaceId,
-    employeeInstanceId: root.employeeInstanceId,
-    threadId: root.threadId,
-    nativeSessionId: root.nativeSessionId,
-    loginSessionId: effectiveLoginSessionId,
-    authorization: authorization.data,
-    members: members.map((member) => ({ ...member, description: null })),
-  };
-  const deadline =
-    currentLoginSessionId !== undefined && precheckedLoginDeadline !== undefined
-      ? precheckedLoginDeadline
-      : await readDEntryLoginDispatchDeadline(
-          tx,
-          dEntryTeamReturnContext(host, delivery),
-        );
-  await assertDEntryTeamReturnDisclosures(
-    tx,
-    host,
-    delivery,
-    memberIds,
-    signal,
-  );
-  return { deadline, loginSessionId: effectiveLoginSessionId };
+  if (frozen.has(report)) throw new DEntryA2WriteFrozenError();
+  const authority = authorized.get(report);
+  if (!authority || performance.now() >= authority.deadline)
+    return historyDenied();
+  return authority;
 }
 
-async function assertRosterSubjectsWriteOpen(
+async function hasFrozenRosterSubject(
   tx: EmployeeInboxTransaction,
   root: DEntryEmployeeSessionBinding,
   subjects: readonly { id: string; workspaceId: string }[],
 ) {
-  if (subjects.length === 0) return;
+  if (subjects.length === 0) return false;
   const ids = subjects.map(({ id }) => id);
   const workspaceIds = subjects.map(({ workspaceId }) => workspaceId);
   // The dispatch roster read already pins all three revocation writers.
@@ -531,7 +754,7 @@ async function assertRosterSubjectsWriteOpen(
         )
       )
     limit 1`;
-  if (frozen) throw new DEntryA2WriteFrozenError();
+  return Boolean(frozen);
 }
 
 async function boundHistoryTransaction(
@@ -580,9 +803,7 @@ export async function lockAccountTeamHistory(
     exclude,
     transactionLoginId,
     currentLoginSessionId,
-    deny = (): never => {
-      throw new DataAccessError('authorization_denied');
-    },
+    deny = historyDenied,
   }: {
     exclude?: (kind: 'subjects' | 'returns', id: string) => void;
     transactionLoginId?: string;
@@ -597,91 +818,38 @@ export async function lockAccountTeamHistory(
     rejected = true;
   }
   const uniqueSubjects = [...new Set(history.subjects)].sort();
-  if (uniqueSubjects.length > 0) {
-    const candidateIds = uniqueSubjects.filter(
-      (id) => id !== root.employeeInstanceId,
-    );
-    const lockedSubjects = await lockCurrentTeamEmployees(
+  const reports = history.returns ?? [];
+  const { authorized, currentLoginDeadline, frozen, frozenSubject, subjects } =
+    await pinHistoricalAuthority(
       tx,
       host,
-      candidateIds,
+      root,
+      epoch,
+      reports,
+      uniqueSubjects,
       signal,
-      true,
+      currentLoginSessionId,
+      deny,
     );
-    const activeSubjects: { id: string; workspaceId: string }[] = [];
-    for (const id of uniqueSubjects) {
-      signal.throwIfAborted();
-      const workspaceId =
-        id !== root.employeeInstanceId ? lockedSubjects.get(id) : undefined;
-      if (workspaceId) activeSubjects.push({ id, workspaceId });
-      else recordRevocation('subjects', id);
-    }
-    if (activeSubjects.length > 0)
-      await assertRosterSubjectsWriteOpen(tx, root, activeSubjects);
-  }
+  const activeSubjects = new Set(subjects.map(({ id }) => id));
+  for (const id of uniqueSubjects)
+    if (!activeSubjects.has(id)) recordRevocation('subjects', id);
+
   const deadlines: { runId: string; deadline: number }[] = [];
   const historyLogins = new Set<string>();
-  const returns = history.returns ?? [];
-  let currentLoginDeadline: number | undefined;
-  if (returns.length > 0 && currentLoginSessionId) {
-    try {
-      currentLoginDeadline = await readDEntryLoginDispatchDeadline(
-        tx,
-        dEntryTeamReturnContext(host, {
-          runId: returns[0]!.runId,
-          workspaceId: root.workspaceId,
-          employeeInstanceId: root.employeeInstanceId,
-          threadId: root.threadId,
-          nativeSessionId: root.nativeSessionId,
-          loginSessionId: currentLoginSessionId,
-          authorization: {
-            grantEpoch: epoch,
-            preferenceRevision: returns[0]!.preferenceRevision,
-          },
-          members: [],
-        }),
-      );
-    } catch (error) {
-      if (
-        error instanceof DataAccessError &&
-        !(error instanceof DEntryA2WriteFrozenError)
-      )
-        return deny();
-      throw error;
-    }
-    historyLogins.add(currentLoginSessionId);
-  }
-  for (const report of returns) {
-    signal.throwIfAborted();
-    try {
-      const { deadline, loginSessionId } =
-        await assertHistoricalAccountTeamReturn(
-          tx,
-          host,
-          root,
-          epoch,
-          report,
-          signal,
-          currentLoginSessionId,
-          currentLoginDeadline,
-        );
+  for (const report of reports) {
+    if (frozen.has(report)) continue;
+    const authority = authorized.get(report);
+    if (!authority) recordRevocation('returns', report.runId);
+    else {
       if (currentLoginDeadline === undefined)
-        deadlines.push({ runId: report.runId, deadline });
-      historyLogins.add(loginSessionId);
-    } catch (error) {
-      if (
-        (error instanceof DataAccessError &&
-          !(error instanceof DEntryA2WriteFrozenError) &&
-          (error.code === 'authorization_denied' ||
-            error.code === 'not_found')) ||
-        (error instanceof EmployeeInstanceError &&
-          error.code === 'instance_archived')
-      )
-        recordRevocation('returns', report.runId);
-      else throw error;
+        deadlines.push({ runId: report.runId, deadline: authority.deadline });
+      historyLogins.add(authority.loginSessionId);
     }
   }
   signal.throwIfAborted();
+  // Retry temporary freezes while publishing confirmed exclusions from other runs.
+  if (frozenSubject || frozen.size) throw new DEntryA2WriteFrozenError();
   if (rejected) return deny();
   if (transactionLoginId) {
     historyLogins.add(transactionLoginId);

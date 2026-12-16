@@ -437,7 +437,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const deliveries = new Map<string, Delivery>();
       type NativeCall = { name: string; args: unknown };
       function expectSkillRepeatReminder(messages: unknown) {
-        expect(messages).toContainEqual(
+        const history = z
+          .array(z.object({ role: z.string(), source: z.unknown() }))
+          .parse(messages);
+        const lastResult = history.findLastIndex(({ role }) => role === 'tool');
+        expect(lastResult).toBeGreaterThanOrEqual(0);
+        expect(history.slice(lastResult + 1)).toContainEqual(
           expect.objectContaining({
             role: 'user',
             source: {
@@ -462,7 +467,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         messageId?: string;
         delegated?: true;
         runtimeDispatch?: true;
-        stopSkillLoopAfter?: number;
+        expectedModelFrames?: number;
         beforeTool?: () => Promise<void>;
         beforeReference?: (frames: number) => Promise<void>;
         issuerRevoked?: true;
@@ -1602,7 +1607,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           | 'nativeCalls'
           | 'reply'
           | 'runtimeDispatch'
-          | 'stopSkillLoopAfter'
+          | 'expectedModelFrames'
         >,
         active: AbortSignal,
         report?: Awaited<ReturnType<typeof prepareAccountTeamReturn>>,
@@ -1715,7 +1720,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ]),
         ).resolves.toBe('ended');
         const expectedFrames =
-          turn.stopSkillLoopAfter ??
+          turn.expectedModelFrames ??
           (turn.expected ? 2 : turn.nativeCalls.length + 1);
         if (
           delayedGrant ||
@@ -1821,7 +1826,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           moreCalls?: NativeCall[];
           prompt?: string;
           reply?: Turn['reply'];
-          stopSkillLoopAfter?: number;
           queuedTicketId?: string;
           afterClaim?: () => Promise<void>;
         },
@@ -1887,19 +1891,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               : [],
             beforeTool: options?.beforeTool,
             reply: options?.reply,
-            stopSkillLoopAfter: options?.stopSkillLoopAfter,
           },
           signal,
         );
         const terminal = await finishTurn(active);
         if (upgradeGrantTimeout) expect(terminal.reason).toBe('completed');
         expect(
-          await queue.terminal(
-            host,
-            armed,
-            options?.stopSkillLoopAfter ? 'failed' : 'succeeded',
-            randomUUID(),
-          ),
+          await queue.terminal(host, armed, 'succeeded', randomUUID()),
         ).toBe(true);
         return {
           callId: active.turn.callId,
@@ -3078,7 +3076,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expected: false,
             upstreamUnavailable: false,
             runtimeDispatch: true,
-            stopSkillLoopAfter: index,
+            expectedModelFrames: index,
             nativeCalls: index
               ? [{ name: 'skill', args: { name: market.name } }]
               : [],
@@ -3302,9 +3300,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         args: { name: 'missing-hf1-skill' },
       };
       let queuedAfterFailure: string | undefined;
-      const stopped = await prompt(false, false, missingSkill, {
+      const recovered = await prompt(false, false, missingSkill, {
         moreCalls: [missingSkill, missingSkill],
-        stopSkillLoopAfter: 2,
+        reply(messages) {
+          expectSkillRepeatReminder(messages);
+          return '已继续核对当前任务。';
+        },
         async afterClaim() {
           const requestId = randomUUID();
           const ticket = await queue.enqueuePrompt(
@@ -3329,15 +3330,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await queue.reserve(host)).toBeNull();
         },
       });
-      expect(stopped.results).toEqual([
-        {
+      expect(recovered.results).toEqual(
+        Array.from({ length: 3 }, () => ({
           isError: true,
           text: expect.stringContaining('unknown or no longer available'),
-        },
-      ]);
-      expect(stopped.terminal.reason).toBe('aborted');
-      if (!queuedAfterFailure)
-        throw Error('Expected a second A4 task before skill cancellation');
+        })),
+      );
+      expect(recovered.terminal.reason).toBe('completed');
+      if (!queuedAfterFailure) throw Error('Missing queued A4 follow-up');
       reads.length = 0;
       const loadSkill = { name: 'skill', args: { name } };
       churnVmPermitDuringBody = true;
@@ -3361,18 +3361,27 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       ]);
       const continued = await prompt(false, false, loadSkill, {
         moreCalls: [loadSkill, loadSkill, loadSkill, loadSkill],
+        reply(messages) {
+          expect(messages).toContainEqual(
+            expect.objectContaining({
+              role: 'tool',
+              toolCallId: load.callId,
+              isError: false,
+              content: expect.arrayContaining([
+                expect.objectContaining({
+                  type: 'text',
+                  text: expect.stringContaining(marker),
+                }),
+              ]),
+            }),
+          );
+          return '已按上下文中的技能完成核对。';
+        },
       });
       expect(continued.terminal.reason).toBe('completed');
-      expect(continued.result).toMatchObject({
-        isError: false,
-        text: expect.stringContaining(marker),
-      });
-      expect(continued.results.slice(1)).toEqual([
-        repeatedSkillResult,
-        repeatedSkillResult,
-        repeatedSkillResult,
-        repeatedSkillResult,
-      ]);
+      expect(continued.results).toEqual(
+        Array.from({ length: 5 }, () => repeatedSkillResult),
+      );
       // Seed a separate Skill so its body marker can only enter the model
       // transcript through the loader, rather than a draft authoring call.
       const privateBody = `授权内容 ${randomUUID()}`;

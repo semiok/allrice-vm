@@ -59,8 +59,20 @@ type Load = {
   name: string;
   revision: string;
   digest: string;
+  local?: true;
 };
-type Resource = Omit<Load, 'phase'> & { phase: 'resource'; rejected?: true };
+export type SkillLoadProof = Pick<
+  Load,
+  'name' | 'revision' | 'digest' | 'local'
+>;
+type SkillLoadReceipt = SkillLoadProof & {
+  assistantId: string;
+  callId: string;
+};
+type Resource = Omit<Load, 'phase' | 'local'> & {
+  phase: 'resource';
+  rejected?: true;
+};
 type Catalog = Pick<Load, 'version' | 'callId' | 'digest'> & {
   phase: 'catalog';
   replaySession?: Session['id'];
@@ -295,7 +307,29 @@ function mergeSources(sources: Iterable<readonly string[]>) {
 /** Attribute retained tool results and model-derived messages against the
  * native journal. Earlier sessions without a dispatch proof conservatively
  * inherit any managed Skill instructions they may have seen. */
+const skillHistorySnapshots = new WeakMap<
+  readonly SessionEvent[],
+  {
+    sessionId: Session['id'] | undefined;
+    history: ReturnType<typeof indexSkillHistory>;
+  }
+>();
+
 export function readSkillHistory(
+  events: readonly SessionEvent[],
+  sessionId?: Session['id'],
+) {
+  const cached = skillHistorySnapshots.get(events);
+  if (cached && cached.sessionId === sessionId) return cached.history;
+  const history = indexSkillHistory(events, sessionId);
+  // Native full snapshots are deeply immutable and change identity on append,
+  // including compaction and prune events. Mutable inspection copies are read anew.
+  if (Object.isFrozen(events))
+    skillHistorySnapshots.set(events, { sessionId, history });
+  return history;
+}
+
+function indexSkillHistory(
   events: readonly SessionEvent[],
   sessionId?: Session['id'],
 ) {
@@ -306,6 +340,7 @@ export function readSkillHistory(
     { id: string; callId: string; lineage: Lineage }
   >();
   const loads = new Map<string, Load | Resource>();
+  const skillLoads = new Map<string, SkillLoadReceipt>();
   const catalogReceipts = new Map<string, Catalog>();
   const replayableSchedules = new Map<
     string,
@@ -317,7 +352,13 @@ export function readSkillHistory(
   >();
   const nativeCalls = new Map<
     string,
-    { name: string; arguments: string; assistantId: string }
+    {
+      name: string;
+      arguments: string;
+      assistantId: string;
+      turn: number;
+      step: number;
+    }
   >();
   const schedules = new Map<
     string,
@@ -467,6 +508,8 @@ export function readSkillHistory(
             nativeCalls.set(block.id, {
               ...block,
               assistantId: event.data.message.id,
+              turn: event.data.turn,
+              step: event.data.step,
             });
             if (block.name === 'subagent') {
               try {
@@ -499,6 +542,7 @@ export function readSkillHistory(
           event.sourceEventSeqs[0] === op.startSeq
             ? toolResults.get(op.startSeq)
             : undefined;
+        skillLoads.delete(message.id);
         if (
           previous &&
           previous.id === message.id &&
@@ -552,6 +596,27 @@ export function readSkillHistory(
           executed.data.arguments === nativeCall.arguments &&
           executed.data.step === event.data.step &&
           executed.data.turn === event.data.turn;
+        if (
+          exactCall &&
+          nativeCall.name === 'skill' &&
+          nativeCall.turn === event.data.turn &&
+          nativeCall.step === event.data.step &&
+          !message.isError &&
+          load?.phase === 'load' &&
+          skillCallName(nativeCall.arguments) === load.name &&
+          (load.local === true
+            ? !name && load.digest === skillContentDigest(message.content)
+            : Boolean(revision))
+        ) {
+          skillLoads.set(message.id, {
+            assistantId: nativeCall.assistantId,
+            callId: load.callId,
+            name: load.name,
+            revision: load.revision,
+            digest: load.digest,
+            ...(load.local === true && { local: true }),
+          });
+        }
         const correction =
           exactCall &&
           message.isError &&
@@ -717,6 +782,7 @@ export function readSkillHistory(
     labels,
     catalogCorrections,
     replayableSchedules,
+    skillLoads,
   };
 }
 
@@ -751,6 +817,14 @@ function messageSources(
   return noSources;
 }
 
+function skillCallName(args: string) {
+  try {
+    return jsonObject(args)?.name;
+  } catch {
+    return undefined;
+  }
+}
+
 export function projectSkillHistory(
   request: GenerateOptions,
   history: ReturnType<typeof readSkillHistory>,
@@ -759,6 +833,19 @@ export function projectSkillHistory(
   admission?: SkillInputAdmission,
 ) {
   const sourcesFor = (message: Message) => messageSources(message, history);
+  const sources = new Set<string>();
+  const skillLoads = new Map<string, SkillLoadReceipt>();
+  if (
+    !history.inherited.size &&
+    !history.catalogCorrections.size &&
+    !history.skillLoads.size &&
+    !request.messages.some(
+      (message) =>
+        (message.role === 'user' && message.source?.kind === 'skill-catalog') ||
+        sourcesFor(message).length,
+    )
+  )
+    return { request, sources, skillLoads };
   function admissionsFor(message: Message): AdmittedLineage | undefined {
     if (!message.id || !admission?.ids.size) return;
     if (message.role === 'user' && admission.messages.has(message))
@@ -787,7 +874,11 @@ export function projectSkillHistory(
   }
   // A provider can reuse a call ID on a later assistant message. Pair each
   // result with its preceding occurrence before dropping either side.
-  type Pair = { blocked: boolean; scheduleList?: Message };
+  type Pair = {
+    blocked: boolean;
+    scheduleList?: Message;
+    skill?: { assistantId: string; arguments: string };
+  };
   const pending = new Map<string, Pair>();
   const calls = new Map<Message, Map<string, Pair>>();
   const results = new Map<Message, Pair>();
@@ -801,6 +892,8 @@ export function projectSkillHistory(
       for (const block of message.content) {
         if (block.type !== 'tool-call') continue;
         const pair: Pair = { blocked: !visible(message) };
+        if (block.name === 'skill' && history.skillLoads.size)
+          pair.skill = { assistantId: message.id, arguments: block.arguments };
         if (
           canReplaySchedule &&
           message.source?.kind === 'model' &&
@@ -817,6 +910,14 @@ export function projectSkillHistory(
       const pair = pending.get(message.toolCallId);
       if (!pair) continue;
       pair.blocked ||= !visible(message);
+      const skillLoad = message.id && history.skillLoads.get(message.id);
+      if (
+        skillLoad &&
+        (skillLoad.callId !== message.toolCallId ||
+          skillLoad.assistantId !== pair.skill?.assistantId ||
+          skillCallName(pair.skill.arguments) !== skillLoad.name)
+      )
+        pair.blocked = true;
       const receipt = message.id && history.replayableSchedules.get(message.id);
       if (
         pair.blocked &&
@@ -834,15 +935,14 @@ export function projectSkillHistory(
       pending.delete(message.toolCallId);
     }
   }
-  const sources = new Set<string>();
   const admittedInputSources = new Set<string>();
   const usedAdmissions = new Set<string>();
-  const messages: Message[] = [];
-  let projected = false;
-  for (const message of request.messages) {
+  let messages: Message[] | undefined;
+  for (const [index, message] of request.messages.entries()) {
     if (replayable.has(message)) {
       // Replay only the empty read call and its exact sanitized result. Old
       // provider reasoning and the enclosing prompt still need their grants.
+      messages ??= request.messages.slice(0, index);
       const block = message.content[0];
       if (message.role === 'assistant' && block?.type === 'tool-call') {
         messages.push({
@@ -872,24 +972,41 @@ export function projectSkillHistory(
           isError: false,
         });
       }
-      projected = true;
       continue;
     }
     const catalog = catalogOf(message);
     if (catalog) {
       const safe = trimCatalog(catalog, allowed);
-      if (safe !== message) projected = true;
+      if (safe !== message) messages ??= request.messages.slice(0, index);
       if (safe) {
-        messages.push(safe);
+        messages?.push(safe);
         for (const pin of catalog.pins)
           if (pin && allowed.has(pin)) sources.add(pin);
       }
       continue;
     }
-    if (!visible(message) || results.get(message)?.blocked) {
-      projected = true;
+    const pair = results.get(message);
+    const receipt =
+      message.role === 'tool' && message.id
+        ? history.skillLoads.get(message.id)
+        : undefined;
+    if (!visible(message) || pair?.blocked || (receipt && !pair)) {
+      messages ??= request.messages.slice(0, index);
       continue;
     }
+    if (
+      receipt &&
+      message.role === 'tool' &&
+      message.id &&
+      !message.isError &&
+      // The Host may rewrite file locators before sending provider bytes.
+      !message.content.some(
+        (block) =>
+          block.type === 'text' && block.text.includes('[allrice-file:v1:'),
+      ) &&
+      skillContentDigest(message.content) === receipt.digest
+    )
+      skillLoads.set(message.id, receipt);
     if (
       message.role === 'assistant' &&
       message.content.some(
@@ -898,7 +1015,7 @@ export function projectSkillHistory(
           calls.get(message)?.get(block.id)?.blocked,
       )
     ) {
-      projected = true;
+      messages ??= request.messages.slice(0, index);
       const content = message.content.filter(
         (block) =>
           block.type !== 'tool-call' ||
@@ -909,7 +1026,7 @@ export function projectSkillHistory(
     } else {
       const correction = correctionFor(message);
       if (correction && message.role === 'tool') {
-        projected = true;
+        messages ??= request.messages.slice(0, index);
         messages.push({
           ...message,
           isError: true,
@@ -922,7 +1039,7 @@ export function projectSkillHistory(
             },
           ],
         });
-      } else messages.push(message);
+      } else messages?.push(message);
     }
     const admitted = admissionsFor(message);
     for (const source of sourcesFor(message)) {
@@ -940,7 +1057,7 @@ export function projectSkillHistory(
   if (
     append &&
     boundary &&
-    (projected ||
+    (messages ||
       sources.size ||
       admittedInputSources.size ||
       history.inherited.size)
@@ -963,8 +1080,9 @@ export function projectSkillHistory(
         }),
     });
   return {
-    request: projected ? { ...request, messages } : request,
+    request: messages ? { ...request, messages } : request,
     sources,
+    skillLoads,
   };
 }
 

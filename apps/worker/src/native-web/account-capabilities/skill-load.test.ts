@@ -20,7 +20,7 @@ const missing: ToolExecutionResult = {
   content: [{ type: 'text', text: 'Unknown skill' }],
 };
 
-it('serializes ten calls by normalized name and counts rejected authority reads', async () => {
+it('serializes same-skill calls and returns each authority failure', async () => {
   const ctx = new Context();
   const guard = installSkillLoadGuard(ctx, () => '');
   const agent = { session: {}, cancel: vi.fn() } as unknown as Agent;
@@ -61,28 +61,14 @@ it('serializes ten calls by normalized name and counts rejected authority reads'
   expect(authorize).toHaveBeenCalledOnce();
   gate.resolve();
   const results = await calls;
-  expect(results.slice(0, 3)).toEqual(
-    Array.from({ length: 3 }, () => ({ status: 'rejected', reason: failure })),
+  expect(results).toEqual(
+    Array.from({ length: 10 }, () => ({ status: 'rejected', reason: failure })),
   );
-  expect(results.slice(3)).toEqual(
-    Array.from({ length: 7 }, () => ({
-      status: 'fulfilled',
-      value: expect.objectContaining({
-        error: {
-          message: expect.any(String),
-          info: { name: 'SkillLoadError', code: 'SKILL_LOAD_LIMIT' },
-        },
-      }),
-    })),
-  );
-  expect(authorize).toHaveBeenCalledTimes(3);
-  expect(agent.cancel).toHaveBeenCalledExactlyOnceWith(
-    { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
-    { keepInbox: true },
-  );
+  expect(authorize).toHaveBeenCalledTimes(10);
+  expect(agent.cancel).not.toHaveBeenCalled();
 });
 
-it('retains distinct failed load attempts across compaction and stops only the current Agent', async () => {
+it('deduplicates the same native call across compaction and returns distinct misses', async () => {
   const ctx = new Context();
   const snapshot = vi.fn(async () => ({ complete: true, skills: [] }));
   ctx.provide('skills', { snapshot } as unknown as typeof ctx.skills);
@@ -127,33 +113,30 @@ it('retains distinct failed load attempts across compaction and stops only the c
     missing,
   );
   await expect(load(owner, 'first')).resolves.toEqual(missing);
-  await expect(load(owner, 'first')).resolves.toEqual(missing);
+  await expect(load(owner, 'first')).resolves.toMatchObject({
+    error: { info: { code: 'SKILL_CALL_REPLAY' } },
+  });
+  expect(next).toHaveBeenCalledTimes(2);
   expect(owner.cancel).not.toHaveBeenCalled();
   event(owner, 'compaction/start');
   event(owner, 'compaction/prune');
   event(owner, 'compaction/end');
   await expect(load(other, 'second')).resolves.toEqual(missing);
-  await expect(load(owner, 'second')).resolves.toMatchObject({
-    error: { info: { code: 'SKILL_LOAD_LIMIT' } },
+  await expect(load(owner, 'second')).resolves.toEqual(missing);
+  await expect(load(owner, 'first')).resolves.toMatchObject({
+    error: { info: { code: 'SKILL_CALL_REPLAY' } },
   });
+  await expect(load(owner, 'third')).resolves.toEqual(missing);
+  expect(next).toHaveBeenCalledTimes(5);
   expect(other.cancel).not.toHaveBeenCalled();
-  expect(owner.cancel).toHaveBeenCalledExactlyOnceWith(
-    { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
-    { keepInbox: true },
-  );
-  const count = next.mock.calls.length;
-  await expect(load(owner, 'third')).resolves.toMatchObject({
-    error: { info: { code: 'SKILL_LOAD_LIMIT' } },
-  });
-  expect(next).toHaveBeenCalledTimes(count);
   event(owner, 'turn/end');
   event(owner, 'turn/start', 2);
   await expect(load(owner, 'new-turn')).resolves.toEqual(missing);
-  expect(owner.cancel).toHaveBeenCalledOnce();
+  expect(owner.cancel).not.toHaveBeenCalled();
 });
 
 it.each([true, false])(
-  'restarts the failure count when an invocable revision appears (body available %s)',
+  'continues through skill availability changes (body available %s)',
   async (bodyAvailable) => {
     const ctx = new Context();
     const signal = new AbortController().signal;
@@ -216,14 +199,12 @@ it.each([true, false])(
     present = false;
     await expect(load('first-new-missing', missing)).resolves.toEqual(missing);
     expect(agent.cancel).not.toHaveBeenCalled();
-    await expect(load('second-new-missing', missing)).resolves.toMatchObject({
-      error: { info: { code: 'SKILL_LOAD_LIMIT' } },
-    });
-    expect(agent.cancel).toHaveBeenCalledOnce();
+    await expect(load('second-new-missing', missing)).resolves.toEqual(missing);
+    expect(agent.cancel).not.toHaveBeenCalled();
   },
 );
 
-it('counts user-only failures against their exact current skill revision', async () => {
+it('keeps user-only skill calls rejected across revision changes', async () => {
   const ctx = new Context();
   const signal = new AbortController().signal;
   let version = '1';
@@ -267,10 +248,8 @@ it('counts user-only failures against their exact current skill revision', async
   version = '2';
   await expect(load('first-new-version')).resolves.toEqual(missing);
   expect(agent.cancel).not.toHaveBeenCalled();
-  await expect(load('second-new-version')).resolves.toMatchObject({
-    error: { info: { code: 'SKILL_LOAD_LIMIT' } },
-  });
-  expect(agent.cancel).toHaveBeenCalledOnce();
+  await expect(load('second-new-version')).resolves.toEqual(missing);
+  expect(agent.cancel).not.toHaveBeenCalled();
 });
 
 it('reacquires a lost read-only skill proof once without dropping protected history', async () => {

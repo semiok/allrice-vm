@@ -1,4 +1,4 @@
-import { installAccountToolFailureBudget } from './account-tool-failure-budget.js';
+import { installAccountUnknownToolOutcomeGuard } from './account-tool-failure-budget.js';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import {
   isAccountAntCollabTool,
@@ -1397,7 +1397,7 @@ export function installAccountEmployeeToolGuard(
     writes?: AccountEmployeeWriteObservation;
   } & AssemblyReads,
 ) {
-  if (options) installAccountToolFailureBudget(ctx);
+  const noteToolOutcome = options && installAccountUnknownToolOutcomeGuard(ctx);
   const writes = options?.writes;
   const scheduleDefinition =
     options && writes?.registerSchedule && writes.discard
@@ -2736,8 +2736,7 @@ export function installAccountEmployeeToolGuard(
       (exec, next) => {
         if (exec.name !== 'skill') return next();
         const assistant = exec.agent && assistants.get(exec.agent.session);
-        // The Guest depends on the principal service. Prepend the budget to
-        // that service's discovery hook, including its initial scope read.
+        // Serialize before the principal discovery hook and its initial scope read.
         return skillLoads.execute(
           exec,
           exec.signal,
@@ -2896,8 +2895,6 @@ export function installAccountEmployeeToolGuard(
         if (vocational) {
           options.brandMedia?.assertVocationalAllowed(access.agent, previous);
           await options.vocational!.refresh(access.agent, readSignal);
-          if (approved(exec.agent, exec.name)?.definition !== access.definition)
-            throw Error(unavailable);
         }
       };
       const assertCurrent = async (readSignal: AbortSignal) => {
@@ -2912,7 +2909,7 @@ export function installAccountEmployeeToolGuard(
         if (approved(exec.agent, exec.name)?.definition !== access.definition)
           throw Error(unavailable);
       };
-      const dispatch = () => {
+      const dispatch = async () => {
         exec.signal.throwIfAborted();
         active.throwIfAborted();
         // DSH passes an absolute path to ShellExecutor after resolving the
@@ -2946,11 +2943,21 @@ export function installAccountEmployeeToolGuard(
           if ('timeoutMs' in args)
             assertShellTimeout(args.timeoutMs, options.shellInputError);
         }
-        return load ? load(next) : next();
+        const result = await (load ? load(next) : next());
+        // A delivery-time denial can hide the result from the model but
+        // cannot turn an uncertain side effect into a safe retry.
+        noteToolOutcome?.(exec, result);
+        return result;
       };
-      if (vocational || epoch) await assertCurrent(read);
-      else if (access.ant && usesToolLease(access.agent))
-        await assertCapability(read);
+      if (vocational || epoch || (access.ant && usesToolLease(access.agent))) {
+        // This capability check and dispatch share the read above. Supervision
+        // and delivery still resolve a fresh binding.
+        await assertCapability(AbortSignal.any([read, revoked]));
+        read.throwIfAborted();
+        active.throwIfAborted();
+        if (approved(exec.agent, exec.name)?.definition !== access.definition)
+          throw Error(unavailable);
+      }
       if (observed) {
         if (performance.now() >= checkedAt + authorityLeaseMs)
           throw Error(unavailable);
