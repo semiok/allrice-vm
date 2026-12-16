@@ -417,8 +417,14 @@ export function createAccountBrandMedia(
         (name === 'skill' && hasSkillName(args, skillName))
       );
     },
-    hasDispatchGrant(agent: Agent, signal: AbortSignal) {
-      return !signal.aborted && permitted.get(signal)?.agent === agent;
+    hasDispatchGrant(agent: Agent, signal: AbortSignal, name: string) {
+      return (
+        !signal.aborted &&
+        permitted.get(signal)?.agent === agent &&
+        (isAiRoot(agent)
+          ? name === writeTool?.name && aiApprovals.has(signal)
+          : name === readTool.name || name === 'skill')
+      );
     },
     searchGrant(agent: Agent, input: string | undefined) {
       const turn = turns.get(agent);
@@ -894,7 +900,7 @@ export function projectAccountBrandMediaRequest(
   request: GenerateOptions,
   allowed: boolean,
   join: typeof joinContextSections,
-  { readTool, toolNames, skillName }: AccountBrandMediaDescriptor,
+  { readTool, writeTool, toolNames, skillName }: AccountBrandMediaDescriptor,
   currentInput = -1,
   hideTransferTools = false,
   projection: {
@@ -970,8 +976,18 @@ export function projectAccountBrandMediaRequest(
         const afterBrandCall = !projected && brandHistory;
         brandHistory =
           !projected && (afterBrandCall || calls.some(isBrandCall));
-        if (allowHistory) return [message];
         const ordinary = calls.filter((call) => {
+          if (allowHistory) {
+            if (
+              !isBrandCall(call) ||
+              (projection.hideReader
+                ? call.name === writeTool?.name
+                : call.name === readTool.name || call.name === 'skill')
+            )
+              return true;
+            revokedCalls.add(call.id);
+            return false;
+          }
           // Any later model step can carry a prior result into a tool.
           // Preserve independent calls in the first assistant frame.
           if (
@@ -995,6 +1011,7 @@ export function projectAccountBrandMediaRequest(
         for (const { name } of ordinary) redactedRepeatedTools.delete(name);
         for (const { id, name } of calls)
           if (revokedCalls.has(id)) redactedRepeatedTools.add(name);
+        if (allowHistory && !revokedCalls.size) return [message];
         if (authorizedReply) {
           const content = message.content.filter(
             (block) =>

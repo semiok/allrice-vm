@@ -79,6 +79,7 @@ import {
   brandMediaHistoryGrants,
   projectedBrandRequests,
   readAccountToolDisclosure,
+  redactAccountToolDenials,
   repeatedAccountTool,
   requiresHumanAccountInput,
   type AccountToolDisclosure,
@@ -1483,8 +1484,18 @@ export function installAccountEmployeeToolGuard(
       return null;
     return { agent, definition, ant: true, subagent: false };
   }
-  ctx.tools.guard(({ agent, name }) => {
+  function protectedTool(exec: ToolExecution) {
+    return (
+      isSubagentTool(exec.name) ||
+      isAccountAntCollabTool(exec.name) ||
+      requiresHumanAccountInput(exec.name) ||
+      options?.brandMedia?.requiresGrant(exec.name, exec.arguments)
+    );
+  }
+  ctx.tools.guard((exec) => {
+    const { agent, name } = exec;
     if (approved(agent, name)) return;
+    if (protectedTool(exec)) failures?.noteDenied(exec);
     if (name === DEntryDelegationToolName)
       ctx.logger.warn('Account delegation refused', {
         stage: 'tool-guard',
@@ -1503,7 +1514,7 @@ export function installAccountEmployeeToolGuard(
           (requiresHumanAccountInput(exec.name) &&
             !toolVisibility(agent).human) ||
           (options.brandMedia?.requiresGrant(exec.name, exec.arguments) &&
-            !options.brandMedia.hasDispatchGrant(agent, exec.signal))
+            !options.brandMedia.hasDispatchGrant(agent, exec.signal, exec.name))
         )
       )
         return next();
@@ -2778,8 +2789,12 @@ export function installAccountEmployeeToolGuard(
     );
 
   ctx.on('tools/execute', async (exec, next) => {
+    const rejectBeforeDispatch = () => {
+      if (protectedTool(exec)) failures?.noteDenied(exec);
+      throw Error(unavailable);
+    };
     const access = approved(exec.agent, exec.name);
-    if (!access) throw Error(unavailable);
+    if (!access) return rejectBeforeDispatch();
     const load = skillDispatches.get(exec);
     if (exec.name === 'skill' && skillLoads && !load) throw Error(unavailable);
     const previous = exec.signal;
@@ -2791,7 +2806,7 @@ export function installAccountEmployeeToolGuard(
       (canTransferProtectedReply(exec.name) &&
         options.brandMedia?.blocksProtectedTransfer(access.agent, previous))
     )
-      throw Error(unavailable);
+      return rejectBeforeDispatch();
     const subagent = access.subagent && subagentDispatches.get(previous);
     if (
       access.subagent &&
@@ -2803,7 +2818,7 @@ export function installAccountEmployeeToolGuard(
             matchesSchema(schema, access.definition),
         ))
     )
-      throw Error(unavailable);
+      return rejectBeforeDispatch();
     if (access.ant) {
       const mount = options.antCollab?.mountGrant(access.agent);
       if (
@@ -2811,7 +2826,7 @@ export function installAccountEmployeeToolGuard(
         (!mount ||
           !options.antCollab.permitsTurnTools(access.agent, mount.epoch))
       )
-        throw Error(unavailable);
+        return rejectBeforeDispatch();
       // The rc.2 loop hands this step's signal to its queued tool calls.
       // A later explicit opt-in must not authorize a prior model's tools.
       const assembled = assemblies.get(previous);
@@ -2819,7 +2834,7 @@ export function installAccountEmployeeToolGuard(
         assembled?.agent !== access.agent ||
         assembled.definitions.get(exec.name) !== access.definition
       )
-        throw Error(unavailable);
+        return rejectBeforeDispatch();
       if (readToolLease) {
         const offered = offeredTeamTools.get(previous);
         if (
@@ -2834,7 +2849,7 @@ export function installAccountEmployeeToolGuard(
               matchesSchema(schema, access.definition),
           )
         )
-          throw Error(unavailable);
+          return rejectBeforeDispatch();
       }
     }
     const authority = options.subagents?.authority;
@@ -3171,6 +3186,20 @@ export function installAccountEmployeeToolGuard(
         (turn !== 'human' || request.purpose === 'session-title'));
     const original = request;
     const signal = request.signal ?? options.lifetime;
+    const session = agent?.session;
+    const events =
+      session?.snapshotEvents?.() ??
+      (request.sessionId &&
+      request.messages.some(
+        ({ role }) => role === 'assistant' || role === 'tool',
+      )
+        ? (
+            await ctx
+              .get('sessionController')
+              ?.inspect(request.sessionId, signal)
+          )?.events
+        : undefined);
+    if (events) request = redactAccountToolDenials(request, events);
     const readTeamReturn = options.teamReturnHistory;
     const teamReturn =
       !special && !request.purpose && agent
@@ -3184,8 +3213,7 @@ export function installAccountEmployeeToolGuard(
       filterDerivedHistory &&
       request.sessionId &&
       request.purpose !== 'session-title' &&
-      (await ctx.get('sessionController')?.inspect(request.sessionId, signal))
-        ?.events;
+      events;
     if (strip) {
       request = withoutHumanAccountTools(
         request,
@@ -3323,7 +3351,6 @@ export function installAccountEmployeeToolGuard(
           ? { ...active, lease: undefined }
           : undefined;
     }
-    const session = agent?.session;
     let history =
       readTeamHistory && request.sessionId
         ? await readTeamHistory(request.sessionId, session, signal)

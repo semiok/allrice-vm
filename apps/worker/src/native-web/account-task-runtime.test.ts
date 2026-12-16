@@ -67,6 +67,26 @@ it('requires durable proof or the original inbox reply after an insertion notifi
   await expect(pending).rejects.toBe(failure);
 });
 
+it('joins the original write transaction before probing or accepting a native reply', async () => {
+  const joined = deferredPromptFact<void>();
+  const read = vi.fn(async () => ({ cursor: 4 }));
+  const pending = waitForAccountInboxReply(
+    Promise.resolve(),
+    joined.promise,
+    () => true,
+    read,
+    AbortSignal.timeout(1_000),
+  );
+  const ended = vi.fn();
+  void pending.then(ended, ended);
+  await Promise.resolve();
+  await Promise.resolve();
+  expect(read).not.toHaveBeenCalled();
+  expect(ended).not.toHaveBeenCalled();
+  joined.resolve();
+  await expect(pending).resolves.toBeUndefined();
+});
+
 it('returns a committed pending ticket in five seconds and polls it without another intake', async () => {
   vi.useFakeTimers();
   const host = {

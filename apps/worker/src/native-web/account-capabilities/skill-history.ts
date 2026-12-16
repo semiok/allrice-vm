@@ -864,15 +864,6 @@ export function projectSkillHistory(
     )
   )
     return { request, sources, skillLoads, withheldSkills };
-  for (const message of request.messages) {
-    const catalog = catalogOf(message);
-    catalog?.source.entries.forEach(({ name }, index) => {
-      const pin = catalog.pins[index];
-      if (pin === null || (pin && allowed.has(pin)))
-        withheldSkills.delete(name);
-      else if (pin && pin !== unknownSource) withheldSkills.add(name);
-    });
-  }
   function admissionsFor(message: Message): AdmittedLineage | undefined {
     if (!message.id || !admission?.ids.size) return;
     if (message.role === 'user' && admission.messages.has(message))
@@ -914,6 +905,13 @@ export function projectSkillHistory(
     !request.purpose &&
     request.tools?.some(({ name }) => name === 'schedule_list');
   for (const message of request.messages) {
+    const catalog = catalogOf(message);
+    catalog?.source.entries.forEach(({ name }, index) => {
+      const pin = catalog.pins[index];
+      if (pin === null || (pin && allowed.has(pin)))
+        withheldSkills.delete(name);
+      else if (pin && pin !== unknownSource) withheldSkills.add(name);
+    });
     if (message.role === 'assistant') {
       const current = new Map<string, Pair>();
       for (const block of message.content) {

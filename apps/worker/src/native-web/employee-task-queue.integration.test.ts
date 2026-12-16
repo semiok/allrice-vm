@@ -205,7 +205,10 @@ import {
   FixtureAdmission,
   gatewayFixture,
   listen,
+  modelBinding,
 } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
+import { installAccountEmployeeToolGuard } from './account-employee-tool-guard.js';
+import { accountCapabilityCorrection } from './account-tool-failure-budget.js';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { LocalStorageAdapter } from '@allrice/storage';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
@@ -2480,20 +2483,95 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const f = await setup({ productionFence: true });
       let host = f.initial;
       const { db } = isolated;
-      const execution = await f.prompt(f.a);
-      const id = SessionId(f.a.nativeSessionId);
+      const highWatermark = scenario === '12-step no progress';
+      let recipient = f.a;
+      async function enqueueRecipient() {
+        const issuer = await f.prompt(f.a);
+        const armed = (await f.queue.arm(
+          host,
+          (await f.queue.reserve(host))!,
+          'dispatch',
+        ))!;
+        const received = acceptance(armed);
+        expect(await f.queue.accepted(host, armed, received)).toBe(true);
+        await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+          values (${issuer.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+        await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+          values (${issuer.id},${db.json({
+            employee: {
+              session: f.a,
+              rootNativeSessionId: f.a.nativeSessionId,
+            },
+            source: { kind: 'human', loginSessionId: f.context.sessionId },
+          })})`;
+        const { requestId, operationId } = dEntryDelegationDeliveryIds(
+          issuer.id,
+          f.b.employeeInstanceId,
+          'Run lookup',
+        );
+        const target = await openDEntryAccountThread(
+          f.context,
+          {
+            workspaceId: f.b.workspaceId,
+            employeeInstanceId: f.b.employeeInstanceId,
+          },
+          operationId,
+          test.signal,
+          async () => {},
+        );
+        recipient = await f.sessionAuthority.open(
+          f.context,
+          host,
+          { ...f.b, threadId: target.threadId },
+          test.signal,
+        );
+        const delegated = await f.queue.enqueueDelegation(
+          host,
+          recipient,
+          {
+            requestId,
+            input: {
+              delegation: {
+                runId: issuer.id,
+                nativeSessionId: f.a.nativeSessionId,
+                callId: randomUUID(),
+              },
+              request: { content: [{ type: 'text', text: 'Run lookup' }] },
+            },
+          },
+          test.signal,
+        );
+        await db`update allrice_runs set state='succeeded' where id=${issuer.id}`;
+        expect(
+          await f.queue.terminal(
+            host,
+            armed,
+            'succeeded',
+            received.receiptId,
+            received,
+          ),
+        ).toBe(true);
+        return delegated;
+      }
+      const execution = highWatermark
+        ? await enqueueRecipient()
+        : await f.prompt(f.a);
+      const id = SessionId(recipient.nativeSessionId);
       const root = await mkdtemp(join(tmpdir(), 'allrice-terminal-fuse-'));
       const original = new Context();
       let ctx = original;
       const thirdTool = deferred();
       const releaseThird = deferred();
-      const highWatermark = scenario === '12-step no progress';
       const stopAt = highWatermark ? 12 : 3;
       const stopReason = highWatermark
         ? 'ACCOUNT_STEP_NO_PROGRESS'
         : 'TOOL_OUTCOME_UNKNOWN';
-      const name = 'mcp__fixture__lookup';
+      const name = highWatermark
+        ? 'mcp__allrice__memory_read'
+        : 'mcp__fixture__lookup';
       const parameters: number[] = [];
+      const meter = createPostgresModelGatewayStore(db);
+      let finishLastUsage: (() => Promise<void>) | undefined;
       let runtime: ReturnType<typeof createAccountTaskRuntime> | undefined;
       async function mountNativeSession(path: string) {
         await ctx.plugin(AgentRegistry);
@@ -2526,41 +2604,134 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       try {
         const originalDisk = join(root, 'original');
         let controller = await mountNativeSession(originalDisk);
-        installAccountToolFailureBudget(ctx);
-        ctx.tools.register(
-          defineTool({
-            name,
-            description: 'Fixture lookup',
-            parameters: { page: { type: 'number', required: true } },
-            output: {
-              schema: { type: 'string' },
-              render: (_args, text) => [{ type: 'text', text }],
-            },
-            async execute({ page }) {
-              parameters.push(page);
-              if (parameters.length === stopAt) {
+        const definition = defineTool({
+          name,
+          description: 'Fixture lookup',
+          parameters: { page: { type: 'number', required: true } },
+          output: {
+            schema: { type: 'string' },
+            render: (_args, text) => [{ type: 'text', text }],
+          },
+          async execute({ page }) {
+            parameters.push(page);
+            if (parameters.length === stopAt) {
+              thirdTool.resolve();
+              await releaseThird.promise;
+              throw new HarnessError(
+                'Lookup outcome is unknown',
+                'TOOL_OUTCOME_UNKNOWN',
+              );
+            }
+            throw Error('Lookup failed');
+          },
+        });
+        ctx.tools.register(definition);
+        const prepare = highWatermark
+          ? installAccountEmployeeToolGuard(ctx, {
+              admitted: () => new Map([[name, definition]]),
+              readToolTurn: () => 'other',
+              delegationDepthOf: () => 0,
+              current: new AsyncLocalStorage(),
+              lifetime: test.signal,
+              readCurrent: async () => ({
+                binding: recipient,
+                revoked: test.signal,
+              }),
+            })
+          : (installAccountToolFailureBudget(ctx), undefined);
+        let providerCalls = 0;
+        if (highWatermark)
+          ctx.on(
+            'tools/post-execute',
+            async (exec, result, next) => {
+              if (exec.name === name && providerCalls === stopAt) {
+                expect(result.isError).toBe(true);
                 thirdTool.resolve();
                 await releaseThird.promise;
-                if (!highWatermark)
-                  throw new HarnessError(
-                    'Lookup outcome is unknown',
-                    'TOOL_OUTCOME_UNKNOWN',
-                  );
               }
-              throw Error('Lookup failed');
+              return next();
             },
-          }),
-        );
-        let providerCalls = 0;
+            { global: true },
+          );
         class FixtureModel extends LlmAdapter {
-          async *stream({
-            signal,
-          }: GenerateOptions): AsyncGenerator<StreamChunk> {
-            signal?.throwIfAborted();
+          async *stream(request: GenerateOptions): AsyncGenerator<StreamChunk> {
+            request.signal?.throwIfAborted();
             providerCalls++;
             if (providerCalls > stopAt) {
               yield { type: 'finish', reason: { kind: 'stop' } };
               return;
+            }
+            if (highWatermark) {
+              const prepared = (await prepare!(request))!;
+              const outbound = prepared.completeRequest(prepared.request, []);
+              expect(JSON.stringify(outbound)).not.toContain(name);
+              expect(JSON.stringify(outbound)).not.toContain('"page"');
+              expect(
+                JSON.stringify(outbound).includes(accountCapabilityCorrection),
+              ).toBe(providerCalls > 1);
+              const nativeStep = ctx.sessions
+                .get(id)!
+                .snapshotEvents()
+                .findLast(({ type }) => type === 'step/start')!;
+              if (nativeStep.type !== 'step/start')
+                throw Error('Missing native step');
+              const fixture = modelBinding(host.personId, host.organizationId);
+              const call = {
+                ...fixture,
+                vm: host,
+                context: f.context,
+                execution: { runId: execution.id, executionId: execution.id },
+                employeeInstanceId: recipient.employeeInstanceId,
+                allriceThreadRef: recipient.threadId,
+                native: {
+                  ...fixture.native,
+                  instanceId: host.instanceId,
+                  rootSessionId: id,
+                  sessionId: id,
+                  attemptKind: 'assistant' as const,
+                  attemptId: String(nativeStep.seq),
+                  attemptTurn: nativeStep.data.turn,
+                  attemptCursor: nativeStep.seq,
+                },
+              };
+              await meter.reserveNativeCall!(call);
+              const callId = await meter.claimCall(
+                call,
+                createHash('sha256')
+                  .update(JSON.stringify(outbound))
+                  .digest('hex'),
+              );
+              const attempt = {
+                id: randomUUID(),
+                callId,
+                personId: host.personId,
+                ownerId: host.instanceId,
+                kind: 'model' as const,
+                protocol: 'opaque' as const,
+              };
+              expect(await meter.tryStartAttempt(attempt)).toBe(true);
+              const usage = {
+                inputTokens: 9,
+                outputTokens: 1,
+                totalTokens: 10,
+              };
+              const finish = () =>
+                meter.finishAttempt({
+                  ...attempt,
+                  dispatchObserved: true,
+                  httpStatus: 200,
+                  terminal: 'completed',
+                  outcome: 'closed',
+                  usage: {
+                    ...usage,
+                    cachedInputTokens: null,
+                    usageComplete: true,
+                    cacheUsageKnown: false,
+                  },
+                });
+              if (providerCalls === stopAt) finishLastUsage = finish;
+              else await finish();
+              yield { type: 'usage', usage };
             }
             const page = scenario === 'different' ? providerCalls : 1;
             const args = JSON.stringify({ page });
@@ -2734,6 +2905,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           });
         f.observe.mockImplementation(observer());
         f.send.mockImplementationOnce(async (task) => {
+          if (highWatermark) expect(task.source).toBe('delegation');
           const message = createUserMessage({
             source: {
               kind: 'user',
@@ -2847,9 +3019,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await waitForPromptFact(agent.whenIdle(), test.signal);
         expect(providerCalls).toBe(stopAt);
         expect(parameters).toEqual(
-          scenario === 'different'
-            ? [1, 2, 3]
-            : Array.from({ length: stopAt }, () => 1),
+          highWatermark
+            ? []
+            : scenario === 'different'
+              ? [1, 2, 3]
+              : Array.from({ length: stopAt }, () => 1),
         );
         const events = agent.session.snapshotEvents();
         expect(
@@ -2872,7 +3046,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         // A different acceptance cursor or prompt scope cannot retire a notice.
         const attempt = task!.attempt!;
         const wanted = {
-          source: 'prompt',
+          source: highWatermark ? 'delegation' : 'prompt',
           requestId: task!.requestId,
           messageId: attempt.messageId!,
           terminalDetails: true,
@@ -2978,6 +3152,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           expect(mayAttachForReminder).toHaveBeenCalledOnce();
           expect(ctx.agents.get(id)?.inbox.nextStep).toEqual([]);
         } else await worker.observeRunning(test.signal);
+        if (highWatermark) {
+          expect(await readQueueAndFence()).toEqual([
+            { state: 'running', stage: 'accepted' },
+          ]);
+          await finishLastUsage!();
+          await finishLastUsage!();
+          await worker.observeRunning(test.signal);
+          expect(
+            await db`select count(*)::int as attempts, sum((receipt->'usage'->>'totalTokens')::int)::int as tokens
+            from allrice_model_gateway_attempts where person_id=${host.personId}`,
+          ).toEqual([{ attempts: 12, tokens: 120 }]);
+        }
         if (scenario === 'follow-up') {
           expect(await f.state(steeringTaskId!)).toBe('succeeded');
           expect(agent.inbox.nextStep).toEqual(followUps);
@@ -3855,14 +4041,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const cleanup: (() => Promise<void>)[] = [];
       const roots: string[] = [];
       const schedulePrompt = '请在两小时后提醒我核对报告。';
-      const plans = ['before', 'after', 'receipt', 'unknown', 'slow-reply'].map(
-        (fault) => ({
-          fault,
-          requestId: randomUUID(),
-          title: '耐久提醒 ' + fault,
-          attempts: [] as string[],
-        }),
-      );
+      const plans = [
+        'before',
+        'after',
+        'receipt',
+        'slow-reply',
+        'read-retry',
+        'unknown',
+      ].map((fault) => ({
+        fault,
+        requestId: randomUUID(),
+        title: '耐久提醒 ' + fault,
+        attempts: [] as string[],
+      }));
       const scheduled = new Map<string, string>();
       const scheduleCalls: string[] = [];
       const references = new Map<
@@ -3872,7 +4063,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const wireErrors: unknown[] = [];
       const heldReply = deferred();
       const releaseReply = deferred();
-      cleanup.push(async () => releaseReply.resolve());
+      const earlyReadFailed = deferred();
+      let receiptReadAttempts = 0;
       const capability = randomBytes(32).toString('base64url');
       const secret = randomBytes(32).toString('hex');
       const server = createServer((request, response) => {
@@ -4101,6 +4293,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                       await releaseReply.promise;
                       return original;
                     }
+                    if (plan.fault === 'read-retry') {
+                      const original = await scope.invoke(call, checking);
+                      await waitForPromptFact(
+                        earlyReadFailed.promise,
+                        checking,
+                      );
+                      return original;
+                    }
                     return scope.invoke(call, checking);
                   },
                 };
@@ -4242,6 +4442,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             command === 'read-inbox' &&
             pinned &&
             plansById.get((data as { requestId: string }).requestId)?.fault ===
+              'read-retry' &&
+            ++receiptReadAttempts === 1
+          ) {
+            earlyReadFailed.resolve();
+            throw lost();
+          }
+          if (
+            command === 'read-inbox' &&
+            pinned &&
+            plansById.get((data as { requestId: string }).requestId)?.fault ===
               'receipt' &&
             !lostReceipt
           ) {
@@ -4333,8 +4543,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           tasks.push(...(await Promise.all(submissions.map(submit))));
         }
         expect(plans.map(({ attempts }) => attempts.length)).toEqual([
-          2, 1, 1, 1, 1,
+          2, 1, 1, 1, 1, 1,
         ]);
+        expect(receiptReadAttempts).toBe(2);
         releaseReply.resolve();
         expect(lostReceipt).toBe(true);
         expect(wireErrors).toEqual([]);
@@ -4361,8 +4572,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           await expect
             .poll(() => unknownReads, { timeout: 30_000 })
             .toBeGreaterThanOrEqual(6);
-          expect(await f.state(tasks[3]!.id)).toBe('uncertain');
-          expect(plans[3]!.attempts).toHaveLength(1);
+          expect(await f.state(tasks.at(-1)!.id)).toBe('uncertain');
+          expect(plans.at(-1)!.attempts).toHaveLength(1);
         }
         expect(await f.queue.readHostActivity(host)).toEqual({
           queued: 0,
@@ -4447,6 +4658,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       } catch (error) {
         failures.push(error, ...wireErrors);
       }
+      releaseReply.resolve();
+      earlyReadFailed.resolve();
       for (const release of cleanup.reverse()) {
         try {
           await release();
@@ -4529,7 +4742,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await expect(worker.dispatchOne(signal)).resolves.toBe(true);
         expect(await f.state(first.id)).toBe(unsettled);
       } finally {
-        releaseReply.resolve();
         if (receiptFrozen)
           await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
           where person_id=${f.initial.personId} and lease_owner=${freeze}`;

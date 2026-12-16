@@ -90,7 +90,12 @@ import {
   type DisclosureKind,
 } from './account-capabilities/tool-disclosure.js';
 import { observeAccountTeamHistory } from './account-capabilities/team-history.js';
-import { skillHistoryRecord } from './account-capabilities/skill-history.js';
+import {
+  projectSkillHistory,
+  readSkillHistory,
+  skillHistoryRecord,
+  skillHistorySource,
+} from './account-capabilities/skill-history.js';
 import { authorizeDEntryNativeInvocation } from '../d-entry/native-invocation.js';
 
 it('opens the next A2 schedule window after joining the previous native write', async () => {
@@ -5337,15 +5342,22 @@ it.each(['reported error', 'uncertain delegation'] as const)(
   },
 );
 
-async function exerciseNativeToolSteps(scenario: 'corrected' | 'erased') {
+async function exerciseNativeToolSteps(
+  scenario: 'corrected' | 'erased' | 'changed-hidden' | 'steered',
+) {
   const ctx = new Context();
   const root = await mkdtemp(join(tmpdir(), 'allrice-tool-recovery-loop-'));
   let requests = 0;
   const name = 'mcp__fixture__lookup';
   const execute = vi.fn(async () => 'corrected lookup');
-  const erased = scenario === 'erased';
+  const erased = scenario !== 'corrected';
   const invalidCalls = 14;
   let failures = 0;
+  let driver: Agent;
+  const input = createUserMessage({
+    content: [{ type: 'text', text: 'Complete the lookup' }],
+    source: { kind: 'user' },
+  });
   try {
     await ctx.plugin(AgentRegistry);
     await ctx.plugin(jsonl, { root, compression: 'none' });
@@ -5368,7 +5380,7 @@ async function exerciseNativeToolSteps(scenario: 'corrected' | 'erased') {
             messages: [
               ...decision.messages,
               createUserMessage({
-                source: { kind: 'time-context' } as Parameters<
+                source: { kind: 'time-context' } as unknown as Parameters<
                   typeof createUserMessage
                 >[0]['source'],
                 content: [{ type: 'text', text: 'clock update ' + step }],
@@ -5388,7 +5400,31 @@ async function exerciseNativeToolSteps(scenario: 'corrected' | 'erased') {
           render: (_args, value) => [{ type: 'text', text: value }],
         },
         async execute({ query }) {
-          if (erased) throw Error('Transient detail ' + ++failures);
+          if (erased) {
+            failures++;
+            if (scenario === 'steered' && failures === 12)
+              driver.steer(
+                createUserMessage({
+                  content: [
+                    { type: 'text', text: 'Continue with the revised plan.' },
+                  ],
+                  source: {
+                    kind: 'user',
+                    rpcId: randomUUID(),
+                    principal: {
+                      kind: 'allrice-d-entry',
+                      scopeId: randomUUID(),
+                      steerTargetMessageId: input.id,
+                    },
+                  } as unknown as Parameters<
+                    typeof createUserMessage
+                  >[0]['source'],
+                }),
+              );
+            if (query !== 'revised')
+              throw Error('Transient detail ' + failures);
+            return execute();
+          }
           if (query !== 'revised')
             throw new HarnessError(
               'Choose a supported lookup query.',
@@ -5405,7 +5441,13 @@ async function exerciseNativeToolSteps(scenario: 'corrected' | 'erased') {
         const id = ToolCallId(randomUUID());
         const args = JSON.stringify({
           query: erased
-            ? 'unchanged'
+            ? scenario === 'changed-hidden' && index >= 12
+              ? index === 12
+                ? 'correcting'
+                : 'revised'
+              : scenario === 'steered' && index > 12
+                ? 'revised'
+                : 'unchanged'
             : index <= invalidCalls
               ? 'probe-' + index
               : 'revised',
@@ -5478,17 +5520,11 @@ async function exerciseNativeToolSteps(scenario: 'corrected' | 'erased') {
       sessionId: SessionId(randomUUID()),
       agentOptions: { provider: 'fixture', model: 'model' },
     });
-    agent.send(
-      createUserMessage({
-        content: [{ type: 'text', text: 'Complete the lookup' }],
-        source: { kind: 'user' },
-      }),
-      'next-turn',
-      true,
-    );
+    driver = agent;
+    agent.send(input, 'next-turn', true);
     await agent.whenIdle();
     const events = agent.session.snapshotEvents();
-    if (erased) {
+    if (scenario === 'erased') {
       expect(requests).toBe(12);
       expect(failures).toBe(12);
       expect(execute).not.toHaveBeenCalled();
@@ -5500,6 +5536,15 @@ async function exerciseNativeToolSteps(scenario: 'corrected' | 'erased') {
             reason: { reason: 'ACCOUNT_STEP_NO_PROGRESS' },
           },
         },
+      });
+      return;
+    }
+    if (erased) {
+      expect(execute).toHaveBeenCalled();
+      expect(requests).toBe(invalidCalls + 2);
+      expect(events.at(-1)).toMatchObject({
+        type: 'turn/end',
+        data: { reason: { kind: 'completed' } },
       });
       return;
     }
@@ -5532,12 +5577,18 @@ async function exerciseNativeToolSteps(scenario: 'corrected' | 'erased') {
   }
 }
 
-it.for(['corrected', 'erased'] as const)(
+it.for(['corrected', 'erased', 'changed-hidden', 'steered'] as const)(
   'counts completed steps in the native DSH loop (%s)',
   exerciseNativeToolSteps,
 );
 
-it.for(['human', 'recipient', 'brand-skill'] as const)(
+it.for([
+  'human',
+  'recipient',
+  'brand-skill',
+  'brand-writer',
+  'team-return',
+] as const)(
   'uses current native authority for the first schema and next model request (%s)',
   async (inputKind) => {
     const ctx = new Context();
@@ -5547,7 +5598,16 @@ it.for(['human', 'recipient', 'brand-skill'] as const)(
     const privateArgument = 'restricted-argument-sentinel';
     const schemaName = 'mcp__allrice__memory_read';
     const skillName = accountBrandMediaDescriptor.skillName;
-    const name = inputKind === 'brand-skill' ? 'skill' : schemaName;
+    const writer = accountBrandMediaDescriptor.writeTool!.name;
+    const name =
+      inputKind === 'brand-skill'
+        ? 'skill'
+        : inputKind === 'brand-writer'
+          ? writer
+          : inputKind === 'team-return'
+            ? 'subagent'
+            : schemaName;
+    let humanTurn = inputKind === 'human' || inputKind === 'brand-writer';
     const human = createUserMessage({
       source: { kind: 'user' },
       content: [{ type: 'text', text: 'Finish this task.' }],
@@ -5589,10 +5649,15 @@ it.for(['human', 'recipient', 'brand-skill'] as const)(
         accountBrandMediaDescriptor,
       );
       const prepare = installAccountEmployeeToolGuard(ctx, {
-        admitted: () => new Map([[name, definition]]),
-        readToolTurn: () => (inputKind === 'human' ? 'human' : 'other'),
+        admitted: () =>
+          new Map(inputKind === 'team-return' ? [] : [[name, definition]]),
+        readToolTurn: () => (humanTurn ? 'human' : 'other'),
         delegationDepthOf: () => 0,
         brandMedia,
+        ...(inputKind === 'team-return' && {
+          teamReturnHistory: () =>
+            humanTurn ? undefined : { notice: human, claims: {} },
+        }),
         joinContextSections,
         readCurrent: async () => ({
           binding: {} as DEntryEmployeeSessionBinding,
@@ -5676,9 +5741,13 @@ it.for(['human', 'recipient', 'brand-skill'] as const)(
         expect(JSON.stringify(requests[1])).toContain('Authorized result');
       } else {
         expect(execute).not.toHaveBeenCalled();
-        expect(brandGrant).not.toHaveBeenCalled();
-        expect(JSON.stringify(requests)).not.toContain(schemaName);
-        expect(JSON.stringify(requests)).not.toContain(skillName);
+        if (inputKind !== 'brand-writer')
+          expect(brandGrant).not.toHaveBeenCalled();
+        if (name !== 'skill')
+          expect(JSON.stringify(requests)).not.toContain(name);
+        if (inputKind === 'brand-writer')
+          expect(JSON.stringify(requests[0])).toContain(skillName);
+        else expect(JSON.stringify(requests)).not.toContain(skillName);
         expect(JSON.stringify(requests)).not.toContain(privateArgument);
         expect(requests[1]?.messages.at(-1)).toEqual({
           role: 'user',
@@ -5690,6 +5759,7 @@ it.for(['human', 'recipient', 'brand-skill'] as const)(
         expect(JSON.stringify(agent.session.deriveMessages())).not.toContain(
           accountCapabilityCorrection,
         );
+        humanTurn = true;
         agent.send(
           createUserMessage({
             source: { kind: 'user' },
@@ -5703,6 +5773,21 @@ it.for(['human', 'recipient', 'brand-skill'] as const)(
         expect(JSON.stringify(requests[2])).not.toContain(
           accountCapabilityCorrection,
         );
+        expect(JSON.stringify(requests[2])).not.toContain(privateArgument);
+        const compaction = await prepare!({
+          provider: 'fixture',
+          model: 'model',
+          purpose: 'compaction',
+          sessionId: agent.id,
+          signal: lifetime.signal,
+          messages: agent.session.deriveMessages(),
+        });
+        expect(JSON.stringify(compaction?.request)).not.toContain(
+          privateArgument,
+        );
+        expect(JSON.stringify(compaction?.request)).not.toContain(
+          accountCapabilityCorrection,
+        );
       }
     } finally {
       lifetime.abort();
@@ -5712,3 +5797,60 @@ it.for(['human', 'recipient', 'brand-skill'] as const)(
     }
   },
 );
+
+it('keeps a revoked Skill call hidden when a later catalog publishes the same name', () => {
+  const name = 'scoped-skill';
+  const oldRevision = 'sha256:' + 'a'.repeat(64);
+  const currentRevision = 'sha256:' + 'b'.repeat(64);
+  const catalog = (revision: string) =>
+    createUserMessage({
+      source: {
+        kind: 'skill-catalog',
+        form: 'catalog',
+        entries: [{ name, description: 'Scoped skill' }],
+        allriceCatalogRevisions: [revision],
+      } as Parameters<typeof createUserMessage>[0]['source'],
+      content: [
+        {
+          type: 'text',
+          text: '<available_skills>\n- `scoped-skill`: Scoped skill\n</available_skills>',
+        },
+      ],
+    });
+  const oldCall = ToolCallId(randomUUID());
+  const denied = createAssistantMessage({
+    source: {
+      provider: 'fixture',
+      model: 'fixture',
+      replayState: 'old private replay state',
+    },
+    content: [
+      {
+        type: 'tool-call',
+        id: oldCall,
+        name: 'skill',
+        arguments: JSON.stringify({ name, private: 'old private argument' }),
+      },
+    ],
+  });
+  const result = createToolResultMessage({
+    callId: oldCall,
+    isError: true,
+    content: [{ type: 'text', text: 'old private failure' }],
+  });
+  const current = catalog(currentRevision);
+  for (const purpose of [undefined, 'compaction'] as const) {
+    const { request } = projectSkillHistory(
+      {
+        provider: 'fixture',
+        model: 'fixture',
+        purpose,
+        messages: [catalog(oldRevision), denied, result, current],
+      },
+      readSkillHistory([], SessionId(randomUUID())),
+      new Set([skillHistorySource(name, currentRevision, 'model')]),
+      undefined,
+    );
+    expect(request.messages).toEqual([current]);
+  }
+});

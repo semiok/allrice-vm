@@ -5,8 +5,16 @@ import type {
 } from '@allrice/contracts';
 import type {} from '@deepseek-ai/dsh-compaction/types';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
-import type { GenerateOptions, UserMessage } from '@deepseek-ai/dsh-llm';
-import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import type {
+  GenerateOptions,
+  ToolCallId,
+  UserMessage,
+} from '@deepseek-ai/dsh-llm';
+import type { SessionSeq } from '@deepseek-ai/dsh-session';
+import type {
+  PluginRecord,
+  SessionEvent,
+} from '@deepseek-ai/dsh-session/types';
 
 export type AccountToolDisclosure = Readonly<{
   boundaries: ReadonlySet<string>;
@@ -34,6 +42,15 @@ export function usesBrandMediaMemory(frame: BrandMediaFrame | undefined) {
 
 export type DisclosureKind = 'human-tools' | 'brand-media' | 'goal';
 export const accountHistoryRecord = 'plugin:allrice/account-history-proof';
+export const accountToolDenialRecord = 'plugin:allrice/account-tool-denial';
+declare module '@deepseek-ai/dsh-session/types' {
+  interface PluginRecordMap {
+    [accountToolDenialRecord]: {
+      assistantSeq: SessionSeq;
+      callSeq: SessionSeq;
+    };
+  }
+}
 export const accountDisclosurePolicy = 2;
 export const brandMediaCompactionPolicy = 1;
 export const projectedBrandRequests = new WeakSet<GenerateOptions>();
@@ -59,6 +76,124 @@ export function repeatedAccountTool(
     return undefined;
   const separator = source.summary.lastIndexOf(' × ');
   return separator > 0 ? source.summary.slice(0, separator) : undefined;
+}
+
+export function admittedAccountSteerTarget({ source }: UserMessage) {
+  if (source.kind !== 'user' || !('rpcId' in source)) return undefined;
+  const principal = source.principal;
+  return principal?.kind === 'allrice-d-entry' &&
+    'steerTargetMessageId' in principal &&
+    typeof principal.steerTargetMessageId === 'string'
+    ? principal.steerTargetMessageId
+    : undefined;
+}
+
+type DeniedHistory = {
+  calls: Map<string, Set<ToolCallId>>;
+  withheld: Set<string>;
+};
+const denialSnapshots = new WeakMap<readonly SessionEvent[], DeniedHistory>();
+
+function readDeniedHistory(events: readonly SessionEvent[]): DeniedHistory {
+  const cached = denialSnapshots.get(events);
+  if (cached) return cached;
+  const history: DeniedHistory = { calls: new Map(), withheld: new Set() };
+  const deniedSequences = new Set<number>();
+  let deniedNames = new Set<string>();
+  for (const event of events as readonly (SessionEvent | PluginRecord)[]) {
+    switch (event.type) {
+      case 'turn/start':
+      case 'assistant/message':
+        deniedNames = new Set();
+        break;
+      case accountToolDenialRecord: {
+        if (
+          !('ignorable' in event) ||
+          event.ignorable !== true ||
+          !event.data ||
+          typeof event.data !== 'object' ||
+          !('assistantSeq' in event.data) ||
+          !('callSeq' in event.data) ||
+          typeof event.data.assistantSeq !== 'number' ||
+          typeof event.data.callSeq !== 'number'
+        )
+          break;
+        const { assistantSeq, callSeq } = event.data;
+        const assistant = events[assistantSeq];
+        const call = events[callSeq];
+        if (
+          assistant?.type !== 'assistant/message' ||
+          call?.type !== 'tool/call' ||
+          assistant.seq !== assistantSeq ||
+          call.seq !== callSeq ||
+          assistantSeq >= callSeq ||
+          callSeq >= event.seq ||
+          assistant.data.turn !== call.data.turn ||
+          assistant.data.step !== call.data.step ||
+          !assistant.data.message.content.some(
+            (block) =>
+              block.type === 'tool-call' &&
+              block.id === call.data.callId &&
+              block.name === call.data.name,
+          )
+        )
+          break;
+        const id = assistant.data.message.id;
+        const calls = history.calls.get(id) ?? new Set<ToolCallId>();
+        calls.add(call.data.callId);
+        history.calls.set(id, calls);
+        deniedNames.add(call.data.name);
+        deniedSequences.add(callSeq);
+        break;
+      }
+      case 'tool/result':
+        if (event.sourceEventSeqs?.some((seq) => deniedSequences.has(seq))) {
+          history.withheld.add(event.data.message.id);
+          deniedSequences.add(event.seq);
+        }
+        break;
+      case 'user/message':
+        if (deniedNames.has(repeatedAccountTool(event.data) ?? ''))
+          history.withheld.add(event.data.id);
+        break;
+    }
+  }
+  denialSnapshots.set(events, history);
+  return history;
+}
+
+/** Scope a refusal to the original native occurrence, even if a later
+ * request grants access to the same tool or a different Skill revision. */
+export function redactAccountToolDenials(
+  request: GenerateOptions,
+  events: readonly SessionEvent[],
+): GenerateOptions {
+  const { calls, withheld } = readDeniedHistory(events);
+  if (!calls.size && !withheld.size) return request;
+  return {
+    ...request,
+    messages: request.messages.flatMap(
+      (message): GenerateOptions['messages'] => {
+        if (message.id && withheld.has(message.id)) return [];
+        if (message.role !== 'assistant') return [message];
+        const denied = calls.get(message.id);
+        if (!denied) return [message];
+        const content = message.content.filter(
+          (block) => block.type === 'tool-call' && !denied.has(block.id),
+        );
+        const { provider, model } = message.source;
+        return content.length
+          ? [
+              {
+                ...message,
+                content,
+                source: { kind: 'model' as const, provider, model },
+              },
+            ]
+          : [];
+      },
+    ),
+  };
 }
 type BrandMediaHistoryIdentity = {
   sessionId: string;

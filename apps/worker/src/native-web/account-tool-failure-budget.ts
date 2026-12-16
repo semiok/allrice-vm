@@ -5,10 +5,16 @@ import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { GenerateOptions, ToolCallId } from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
-import type {
-  ToolExecution,
-  ToolExecutionResult,
+import {
+  TOOL_ABORTED_BEFORE_DISPATCH,
+  type ToolExecution,
+  type ToolExecutionResult,
 } from '@deepseek-ai/dsh-tools';
+import { appendPluginRecord, type SessionSeq } from '@deepseek-ai/dsh-session';
+import {
+  accountToolDenialRecord,
+  admittedAccountSteerTarget,
+} from './account-capabilities/tool-disclosure.js';
 
 const unknownCode = 'TOOL_OUTCOME_UNKNOWN';
 const stoppedMessage = '本轮已停止。请核对失败的工具结果后再继续。';
@@ -18,17 +24,17 @@ const noProgressCode = 'ACCOUNT_STEP_NO_PROGRESS';
 const noProgressSteps = 12;
 
 type Call = {
-  seq: number;
+  seq: SessionSeq;
   name: string;
   argumentsDigest: string;
   denied?: true;
-  result?: { id: string; failure?: string };
+  result?: { seq: SessionSeq; failure?: string };
 };
 type Step = {
   number: number;
   agent?: Agent;
   signal?: AbortSignal;
-  assistant?: string;
+  assistant?: { id: string; seq: SessionSeq };
   calls: Map<ToolCallId, Call>;
   outbound?: GenerateOptions;
   authority?: readonly (string | undefined)[];
@@ -39,7 +45,8 @@ type Turn = {
   agents: WeakMap<Agent, InFlightTools>;
   step?: Step;
   completed?: Step;
-  streak?: { signature: string; count: number };
+  inputs: Set<string>;
+  streak?: { invocation: string; failure: string; count: number };
 };
 
 function digest(value: unknown) {
@@ -117,9 +124,19 @@ export function installAccountToolFailureBudget(ctx: Context) {
     (session, event) => {
       const previous = turns.get(session);
       if (event.type === 'turn/start' && previous?.number !== event.data.turn) {
-        turns.set(session, { number: event.data.turn, agents: new WeakMap() });
+        turns.set(session, {
+          number: event.data.turn,
+          agents: new WeakMap(),
+          inputs: new Set(),
+        });
         return;
       }
+      if (
+        event.type === 'user/message' &&
+        previous &&
+        event.data.source.kind === 'user'
+      )
+        previous.inputs.add(event.data.id);
       if (
         !previous ||
         !event.data ||
@@ -141,7 +158,8 @@ export function installAccountToolFailureBudget(ctx: Context) {
         return;
       switch (event.type) {
         case 'assistant/message':
-          if (!event.data.interrupted) step.assistant = event.data.message.id;
+          if (!event.data.interrupted)
+            step.assistant = { id: event.data.message.id, seq: event.seq };
           break;
         case 'tool/call':
           if (step.assistant)
@@ -162,10 +180,10 @@ export function installAccountToolFailureBudget(ctx: Context) {
           )
             break;
           call.result = {
-            id: message.id,
+            seq: event.seq,
             ...(message.isError &&
               error?.code !== unknownCode &&
-              error?.code !== 'TOOL_ABORTED_BEFORE_DISPATCH' && {
+              error?.code !== TOOL_ABORTED_BEFORE_DISPATCH && {
                 failure: error?.code ?? digest(message.content),
               }),
           };
@@ -183,12 +201,23 @@ export function installAccountToolFailureBudget(ctx: Context) {
             signal.aborted ||
             previous.agents.get(agent)?.unknown ||
             !calls.length ||
-            calls.some((call) => call.result?.failure === undefined)
+            calls.some((call) => call.result?.failure === undefined) ||
+            agent.inbox.nextStep.some((input) => {
+              const target = admittedAccountSteerTarget(input);
+              return target !== undefined && previous.inputs.has(target);
+            })
           ) {
             previous.streak = undefined;
             break;
           }
-          const signature = digest(
+          const invocation = digest(
+            calls
+              .map(({ name, argumentsDigest }) =>
+                JSON.stringify([name, argumentsDigest]),
+              )
+              .sort(),
+          );
+          const failure = digest(
             calls
               .map((call) =>
                 JSON.stringify([
@@ -205,10 +234,11 @@ export function installAccountToolFailureBudget(ctx: Context) {
             prior?.agent === agent &&
             prior.signal === signal &&
             isDeepStrictEqual(prior.authority, step.authority) &&
-            (streak.signature === signature || step.erasedPrevious)
+            streak.invocation === invocation &&
+            (streak.failure === failure || step.erasedPrevious)
               ? streak.count + 1
               : 1;
-          previous.streak = { signature, count };
+          previous.streak = { invocation, failure, count };
           // The native loop has settled the entire tool batch by step/end
           // and checks the turn's abort signal before entering another step.
           if (count === noProgressSteps) {
@@ -306,9 +336,18 @@ export function installAccountToolFailureBudget(ctx: Context) {
       if (
         step?.agent === exec.agent &&
         step.signal === signal &&
-        call?.name === exec.name
-      )
+        call?.name === exec.name &&
+        !call.denied &&
+        step.assistant
+      ) {
+        // The guard runs between native call and result. Persist only the
+        // occurrence so later turns can crop it even after a new grant.
+        appendPluginRecord(exec.agent.session, accountToolDenialRecord, {
+          assistantSeq: step.assistant.seq,
+          callSeq: call.seq,
+        });
         call.denied = true;
+      }
     },
     projectRequest(
       agent: Agent,
@@ -328,52 +367,28 @@ export function installAccountToolFailureBudget(ctx: Context) {
       current.authority = authority;
       let outbound = request;
       if (prior?.agent === agent && prior.signal === current.signal) {
-        const deniedCalls = new Set<ToolCallId>();
-        const deniedResults = new Set<string>();
-        for (const [id, call] of prior.calls) {
-          if (call.denied && call.result?.failure !== undefined) {
-            deniedCalls.add(id);
-            deniedResults.add(call.result.id);
-          }
-        }
-        if (deniedResults.size) {
-          const messages = request.messages.flatMap(
-            (message): GenerateOptions['messages'] => {
-              if (message.role === 'tool' && deniedResults.has(message.id))
-                return [];
-              if (
-                message.role !== 'assistant' ||
-                message.id !== prior.assistant
-              )
-                return [message];
-              const content = message.content.filter(
-                (block) =>
-                  block.type === 'tool-call' && !deniedCalls.has(block.id),
-              );
-              const { provider, model } = message.source;
-              return content.length
-                ? [
-                    {
-                      ...message,
-                      content,
-                      source: { kind: 'model' as const, provider, model },
-                    },
-                  ]
-                : [];
-            },
-          );
-          // This one-shot input is neither a replayed tool result nor a part
-          // of the durable Session. Never attach the call name or arguments.
-          if (isDeepStrictEqual(prior.authority, authority))
-            messages.push({
-              role: 'user',
-              content: [{ type: 'text', text: accountCapabilityCorrection }],
-            });
-          outbound = { ...request, messages };
-        }
+        if (
+          isDeepStrictEqual(prior.authority, authority) &&
+          [...prior.calls.values()].some(
+            (call) =>
+              call.denied &&
+              call.result?.failure !== undefined &&
+              agent.session.surface.nodes.includes(call.result.seq),
+          )
+        )
+          outbound = {
+            ...request,
+            messages: [
+              ...request.messages,
+              {
+                role: 'user',
+                content: [{ type: 'text', text: accountCapabilityCorrection }],
+              },
+            ],
+          };
         current.erasedPrevious = Boolean(
           prior.outbound &&
-          !request.messages.some(({ id }) => id === prior.assistant) &&
+          !request.messages.some(({ id }) => id === prior.assistant?.id) &&
           sameModelContext(prior.outbound, outbound),
         );
       }
