@@ -40,10 +40,11 @@ export type AdmissionBindingProjection = <Rows extends postgres.Row[]>(
 export type ObserveAdmissionLock = (
   waitingPid: number,
 ) => Promise<{ blockingPids: number[]; transactionAgeMs: number } | undefined>;
-type PermitRelease = {
+type PermitRelease<T> = {
   permitId: string;
   participant: PersonVmAdmissionParticipant;
   binding: PersonVmBinding;
+  confirmTombstone(sql: AdmissionSql): Promise<T>;
 };
 export type AdmissionTransaction = {
   sql: AdmissionSql;
@@ -167,7 +168,7 @@ export class PostgresPersonVmAdmissionStore {
     allowDeleted = false,
     bounded = false,
     retryInitialRowLock?: () => Promise<void>,
-    permit?: true | PermitRelease,
+    permit?: true | PermitRelease<T>,
   ): Promise<T> {
     const attempt = () =>
       this.transactionAttempt(
@@ -249,7 +250,7 @@ export class PostgresPersonVmAdmissionStore {
     allowDeleted: boolean,
     bounded: boolean,
     retryInitialRowLock: boolean,
-    permitRelease?: PermitRelease,
+    permitRelease?: PermitRelease<T>,
   ): Promise<{ value: T } | { retry: true }> {
     signal.throwIfAborted();
     const session = new VmSqlSession(this.openSql(), retryInitialRowLock);
@@ -340,7 +341,15 @@ export class PostgresPersonVmAdmissionStore {
       clearTimeout(lockSample);
       if (!row || (row.phase === 'deleted' && !allowDeleted))
         throw new PersonVmError('NOT_FOUND');
-      const value = await this.mutateLockedRow(sql, row, signal, work);
+      // A purged VM keeps the parent row and its old admission metadata.
+      // Check absence under the same row lock without projecting an instance.
+      const value =
+        allowDeleted &&
+        row.phase === 'deleted' &&
+        !row.instance_id &&
+        permitRelease
+          ? await permitRelease.confirmTombstone(sql)
+          : await this.mutateLockedRow(sql, row, signal, work);
       const committed = await session.query(() => {
         signal.throwIfAborted();
         // Once COMMIT is sent, the same operation must never be replayed here.

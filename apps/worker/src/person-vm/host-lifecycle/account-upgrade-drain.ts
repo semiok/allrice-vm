@@ -111,6 +111,7 @@ export async function verifyAccountPermitRecovery(input: {
   permitInventory: PermitInventory;
   requestId: string;
   generation?: string;
+  assertAuthority(): Promise<unknown>;
 }) {
   const { tx, binding, proof, permitInventory, requestId, generation } = input;
   if (
@@ -119,13 +120,13 @@ export async function verifyAccountPermitRecovery(input: {
     proof.generation !== generation
   )
     throw unknown();
-  const { host, stopReceipt, providerUnjoined } =
+  const { host, stopReceipt, providerUnjoined, writeBlocker } =
     await readDEntryUpgradePredecessor(tx, binding, {
       generation: proof.kind === 'job-joined' ? proof.generation : generation,
       jobId: proof.kind === 'job-joined' ? proof.jobId : undefined,
       ...(proof.kind === 'recorded-stop' && { recordedStop: true }),
     });
-  if (providerUnjoined)
+  if (providerUnjoined || writeBlocker === 'unconfirmed')
     throw new PersonVmUpgradeBlocked(
       'ACTIVITY_UNKNOWN',
       'PREDECESSOR_ACTIVITY_UNCONFIRMED',
@@ -134,11 +135,12 @@ export async function verifyAccountPermitRecovery(input: {
   assertQueueCanDrain(
     {
       ...(await readDEntryUpgradeQueue(tx, host, true)),
-      writes: await hasUnfinishedDEntryA2Writes(host, tx),
+      writes: writeBlocker === 'active',
       tools: await hasUnfinishedDEntryHostToolOperations(host, tx),
     },
     'PREDECESSOR_ACTIVE',
   );
+  await input.assertAuthority();
   if (!permitInventory.length) return;
   await tx`insert into allrice_audit_events
     (organization_id, action, resource_type, resource_id, decision, reason, request_id, metadata)
@@ -416,6 +418,7 @@ export function stopAccountForUpgrade(input: {
     proof,
     requestId,
     permitInventory,
+    active,
   ) =>
     verifyAccountPermitRecovery({
       tx,
@@ -424,6 +427,7 @@ export function stopAccountForUpgrade(input: {
       requestId,
       permitInventory,
       generation: predecessor?.generation,
+      assertAuthority: () => input.authorize(active, tx),
     });
   const recordDetached = (
     tx: BusinessTransaction,
@@ -443,6 +447,7 @@ export function stopAccountForUpgrade(input: {
           permitInventory,
           requestId,
           generation: predecessor?.generation,
+          assertAuthority: () => input.authorize(active, tx),
         }),
     );
   const authorize = (active: AbortSignal, transaction?: BusinessTransaction) =>

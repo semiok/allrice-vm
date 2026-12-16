@@ -1086,7 +1086,9 @@ export function createProductionPersonVmHost(input: {
               ),
             );
           const entry = ownedVms.get(binding.personId);
-          if (entry && sameVmBinding(entry.binding, binding))
+          // A closing Host keeps custody until shutdownOwned and its PG
+          // lease release have joined. stopOwnedVms removes that exact target.
+          if (!closing && entry && sameVmBinding(entry.binding, binding))
             ownedVms.delete(binding.personId);
           const retired = retiredReceipts.get(binding.personId);
           if (retired && sameVmBinding(retired.binding, binding))
@@ -2091,7 +2093,14 @@ export function createProductionPersonVmHost(input: {
         return reconcileAccountUpgradeReceipts(trustedDatabase, signal, {
           withFence: vmOptions.withPreviousGatewayFenced,
           reclaim: (tx, proof) =>
-            reclaimStoppedAccountPermits(admission, tx, context, proof, signal),
+            reclaimStoppedAccountPermits(
+              trustedDatabase,
+              admission,
+              tx,
+              context,
+              proof,
+              signal,
+            ),
         });
       }
       const maintainAccountUpgrade = createAccountUpgradeMaintenance({

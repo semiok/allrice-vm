@@ -1126,6 +1126,52 @@ it('rechecks native startup close after authenticated recovery proves a prior un
   await expect(value.host.close()).resolves.toBeUndefined();
 });
 
+it('keeps the VM shutdown target until the physical lease release is confirmed', async () => {
+  const value = await receiptFixture();
+  const { vm, providers } = value.input();
+  const context = value.entry.context;
+  const stop = vi.mocked(providers.native.stop);
+  const stopNormally = stop.getMockImplementation()!;
+  stop.mockRejectedValueOnce(
+    Error('fixture stopped native cleanup before shutdown'),
+  );
+  await expect(vm.start(context, signal())).rejects.toMatchObject({
+    code: 'CLEANUP_INCOMPLETE',
+  });
+  stop.mockImplementation(stopNormally);
+
+  const releaseLost = Error('fixture lost the physical lease release ACK');
+  const ordinaryLease = value.memory.withLease.bind(value.memory);
+  const shutdownOwned = vm.shutdownOwned.bind(vm);
+  const shutdown = vi
+    .spyOn(vm, 'shutdownOwned')
+    .mockImplementationOnce(async (...args) => {
+      vi.mocked(
+        PostgresPersonVmStore.prototype.withLease,
+      ).mockImplementationOnce(async (personId, options, work) => {
+        await ordinaryLease(personId, options, work);
+        throw releaseLost;
+      });
+      await shutdownOwned(...args);
+    });
+  const first = value.host.close();
+  await expect(first).rejects.toMatchObject({ errors: [releaseLost] });
+  expect(value.host.modelOwnerMaintenancePending()).toBe(true);
+  expect(shutdown).toHaveBeenCalledOnce();
+  expect((await value.memory.read(context.actor.id))?.phase).toBe('stopped');
+  const nativeStops = stop.mock.calls.length;
+
+  value.model.reconcileOwner.mockResolvedValueOnce(0);
+  await expect(value.host.recoverModelOwner(context, signal())).resolves.toBe(
+    0,
+  );
+  expect(shutdown).toHaveBeenCalledTimes(2);
+  expect(shutdown.mock.calls[1]).toEqual(shutdown.mock.calls[0]);
+  expect(stop).toHaveBeenCalledTimes(nativeStops);
+  expect(value.host.modelOwnerMaintenancePending()).toBe(false);
+  await expect(value.host.close()).resolves.toBeUndefined();
+});
+
 it('retries Guest, VM, exact egress receipt and installation close after proof, preserving a separate source failure', async () => {
   const installation = Error('egress installation retained');
   const installationClose = vi

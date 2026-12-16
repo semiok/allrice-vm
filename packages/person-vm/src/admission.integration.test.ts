@@ -2543,34 +2543,95 @@ suite(
       ).toEqual([{ permit_id: nextPermit }]);
     });
 
-    it('joins a stopped Gateway permit whose finish committed before the VM row was removed', async () => {
-      const lost = Error('fixture lost the finish commit acknowledgement');
-      let loseFinish = false;
-      const source = factory('finish-purged', async () => {
-        if (loseFinish) {
-          loseFinish = false;
-          throw lost;
+    it.each(['a removed VM row', 'a retained disk purge tombstone'] as const)(
+      'confirms a lost Gateway delete acknowledgement against %s',
+      async (mode) => {
+        const lost = Error('fixture lost the finish commit acknowledgement');
+        let loseFinish = false;
+        const source = factory('finish-purged', async () => {
+          if (loseFinish) {
+            loseFinish = false;
+            throw lost;
+          }
+        });
+        const h = await setup(source.open);
+        const item = await permit(h, 'gateway');
+        loseFinish = true;
+        await expect(h.host.finish(item)).rejects.toBe(lost);
+        expect(await counts(h.binding.personId)).toEqual([]);
+        if (mode === 'a removed VM row') {
+          h.states.set(h.binding.vmId, 'stopped');
+          await h.service.stop(h.rc, signal());
+          const removed = await db`delete from person_virtual_machines
+            where person_id=${h.binding.personId} and instance_id=${h.binding.instanceId}
+              and lease_epoch=${h.binding.leaseEpoch} and phase='stopped' returning vm_id`;
+          expect(removed).toEqual([{ vm_id: h.binding.vmId }]);
+        } else {
+          await db`update person_virtual_machines
+            set phase='deleted', instance_id=null, disk_retained=false,
+              native_created=false, egress_receipt=null
+            where person_id=${h.binding.personId} and instance_id=${h.binding.instanceId}`;
+          const tombstone =
+            () => db`select admission_state, admission_version,admission_revision
+            from person_virtual_machines where person_id=${h.binding.personId} and instance_id is null`;
+          const before = await tombstone();
+          expect(before).toHaveLength(1);
+          await h.host.recoverAllJoinedPermits(signal());
+          expect(await tombstone()).toEqual(before);
         }
+        await expect(
+          h.peer.recoverStoppedGatewayPermit(item, signal()),
+        ).rejects.toMatchObject({ code: 'LEASE_LOST' });
+        await expect(
+          h.host.recoverStoppedGatewayPermit(item, signal()),
+        ).resolves.toBeUndefined();
+      },
+    );
+
+    it('retains the exact VM until a lost shutdown lease release is resolved', async () => {
+      const h = await setup();
+      const store = new PostgresPersonVmStore(h.physical.open);
+      const observeOwnedStop = vi.fn();
+      const service = new PersonVmService({
+        ...h.options,
+        store,
+        observeOwnedStop,
       });
-      const h = await setup(source.open);
-      const item = await permit(h, 'gateway');
-      loseFinish = true;
-      await expect(h.host.finish(item)).rejects.toBe(lost);
-      expect(await counts(h.binding.personId)).toEqual([]);
-      h.states.set(h.binding.vmId, 'stopped'); // Synthetic provider stop readback.
-      await h.service.stop(h.rc, signal());
-      const removed = await db`delete from person_virtual_machines
-        where person_id=${h.binding.personId} and instance_id=${h.binding.instanceId}
-          and lease_epoch=${h.binding.leaseEpoch} and phase='stopped' returning vm_id`;
-      expect(removed).toEqual([{ vm_id: h.binding.vmId }]);
-      await expect(
-        h.peer.recoverStoppedGatewayPermit(item, signal()),
-      ).rejects.toMatchObject({
-        code: 'LEASE_LOST',
+      const shutdown = () => service.shutdownOwned(h.binding);
+      await db.unsafe(`create function fixture_fail_shutdown_lease_release() returns trigger language plpgsql
+        as $$ begin perform pg_terminate_backend(pg_backend_pid()); return new; end $$`);
+      await db.unsafe(`create trigger fixture_fail_shutdown_lease_release before update on person_virtual_machines
+        for each row when (old.phase='stopped' and old.lease_owner is not null and new.lease_owner is null)
+        execute function fixture_fail_shutdown_lease_release()`);
+      try {
+        await expect(shutdown()).rejects.toBeDefined();
+        expect(await store.read(h.binding.personId)).toMatchObject({
+          phase: 'stopped',
+          egressReceipt: null,
+          leaseOwner: expect.any(String),
+        });
+        expect(observeOwnedStop).not.toHaveBeenCalled();
+      } finally {
+        await db.unsafe(
+          'drop trigger fixture_fail_shutdown_lease_release on person_virtual_machines',
+        );
+        await db.unsafe('drop function fixture_fail_shutdown_lease_release()');
+      }
+      const foreign = new PersonVmService({
+        ...h.options,
+        store: new PostgresPersonVmStore(h.physical.open),
       });
-      await expect(
-        h.host.recoverStoppedGatewayPermit(item, signal()),
-      ).resolves.toBeUndefined();
+      await expect(foreign.shutdownOwned(h.binding)).rejects.toMatchObject({
+        code: 'LEASE_CONFLICT',
+      });
+      await shutdown();
+      expect(await store.read(h.binding.personId)).toMatchObject({
+        phase: 'stopped',
+        egressReceipt: null,
+        leaseOwner: null,
+      });
+      expect(observeOwnedStop).toHaveBeenCalledExactlyOnceWith(h.binding);
+      expect(h.log.filter((event) => event === 'native:stop')).toHaveLength(1);
     });
 
     async function idleInputs(

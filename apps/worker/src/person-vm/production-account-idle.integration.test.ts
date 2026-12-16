@@ -47,6 +47,7 @@ import {
   it,
   vi,
 } from 'vitest';
+import { createPostgresModelGatewayStore } from '@allrice/model-gateway';
 import { WebSocket } from 'ws';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import * as database from '../../../../packages/database/src/core/client.ts';
@@ -3342,6 +3343,92 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     ).toEqual([{ attempt_id: attempt }]);
   });
 
+  it('retains current Gateway custody while an older epoch still owns an unfinished A2 write', async () => {
+    const f = await setup({ predecessor: true });
+    const permit = await predecessorGatewayPermit(f);
+    const operationId = randomUUID(),
+      employee = randomUUID();
+    const { host, tenant, db } = f;
+    await db`insert into allrice_d_entry_a2_write_operations
+      (operation_id,organization_id,workspace_id,person_id,employee_instance_id,employee_id,
+       vm_id,instance_id,lease_epoch,generation,job_id,native_session_id)
+      values (${operationId},${host.organizationId},${tenant.workspace},${host.personId},
+        ${employee},${employee},${host.vmId},${randomUUID()},${host.leaseEpoch - 1},
+        ${randomUUID()},${randomUUID()},${randomUUID()})`;
+    await expect(f.drain({ recoverPermits: true })).rejects.toMatchObject({
+      code: 'ACTIVITY_UNKNOWN',
+    });
+    expect(
+      await db`select permit_id from person_vm_admission_permits
+      where person_id=${host.personId}`,
+    ).toEqual([{ permit_id: permit.permitId }]);
+    expect(
+      await db`select finished_at from allrice_d_entry_a2_write_operations
+      where operation_id=${operationId}`,
+    ).toEqual([{ finished_at: null }]);
+    expect(
+      await db`select 1 from allrice_audit_events where resource_id=${host.vmId}
+      and action='person_vm.admission.reclaim-predecessor'`,
+    ).toHaveLength(0);
+    expect(f.h.log).not.toContain('native:stop');
+  });
+
+  it('blocks reclaim while an unseen provider intent holds the actual Gateway registration lock', async () => {
+    const f = await setup({ predecessor: true });
+    const permit = await predecessorGatewayPermit(f);
+    const callId = randomUUID(),
+      attemptId = randomUUID();
+    await f.db`insert into allrice_model_gateway_calls
+      (id,native_key,person_id,organization_id,binding,request_digest)
+      values (${callId},${callId},${f.host.personId},${f.host.organizationId},
+        ${f.db.json({ vm: f.binding, provider: 'deepseek' })},${callId})`;
+    const inserted = deferred(),
+      commit = deferred();
+    const registration = f.db.begin(async (tx) => {
+      const store = createPostgresModelGatewayStore(f.db, undefined, tx);
+      expect(
+        await store.tryStartAttempt({
+          id: attemptId,
+          callId,
+          personId: f.host.personId,
+          ownerId: randomUUID(),
+          kind: 'model',
+          protocol: 'opaque',
+        }),
+      ).toBe(true);
+      inserted.resolve();
+      await commit.promise;
+    });
+    try {
+      await Promise.race([inserted.promise, registration]);
+      expect(
+        await f.db`select 1 from allrice_model_gateway_attempts where id=${attemptId}`,
+      ).toHaveLength(0);
+      await expect(f.drain({ recoverPermits: true })).rejects.toMatchObject({
+        code: 'ACTIVITY_UNKNOWN',
+      });
+      expect(
+        await f.db`select permit_id from person_vm_admission_permits
+        where person_id=${f.host.personId}`,
+      ).toEqual([{ permit_id: permit.permitId }]);
+      expect(
+        await f.db`select 1 from allrice_audit_events where resource_id=${f.host.vmId}
+        and action='person_vm.admission.reclaim-predecessor'`,
+      ).toHaveLength(0);
+      expect(f.h.log).not.toContain('native:stop');
+    } finally {
+      commit.resolve();
+      await registration;
+    }
+    expect(
+      await f.db`select attempt_id from allrice_model_gateway_slots
+      where person_id=${f.host.personId}`,
+    ).toEqual([{ attempt_id: attemptId }]);
+    await expect(f.drain({ recoverPermits: true })).rejects.toMatchObject({
+      code: 'ACTIVITY_UNKNOWN',
+    });
+  });
+
   it('keeps a Gateway permit from another epoch even with exact current Guest join', async () => {
     const f = await setup({ predecessor: true });
     const permit = await predecessorGatewayPermit(f);
@@ -3417,11 +3504,50 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         values (${f.host.vmId},${f.host.personId},${f.host.organizationId},
           ${f.host.leaseEpoch},'stop','succeeded',${savedStop!.request_id})`;
       const signal = vmSignal();
-      await reconcileAccountUpgradeReceipts(f.db, signal, {
+      const recovery: NonNullable<
+        Parameters<typeof reconcileAccountUpgradeReceipts>[2]
+      > = {
         withFence: withPredecessorFence,
         reclaim: (tx, proof) =>
-          reclaimStoppedAccountPermits(f.admission, tx, context, proof, signal),
+          reclaimStoppedAccountPermits(
+            f.db,
+            f.admission,
+            tx,
+            context,
+            proof,
+            signal,
+          ),
+      };
+      const recoverNormally = f.admission.recoverFencedPredecessorPermits.bind(
+        f.admission,
+      );
+      const loseAuthority = vi
+        .spyOn(f.admission, 'recoverFencedPredecessorPermits')
+        .mockImplementationOnce(async (...args) => {
+          // Expire the fixture login after the initial authority fence. Its
+          // clock fact changes inside this transaction, so denial rolls it back.
+          await args[2]`update allrice_sessions
+            set created_at=clock_timestamp()-interval '2 seconds',
+              expires_at=clock_timestamp()-interval '1 second'
+            where id=${login.id}`;
+          return recoverNormally(...args);
+        });
+      await expect(
+        reconcileAccountUpgradeReceipts(f.db, signal, recovery),
+      ).rejects.toMatchObject({
+        code: 'authorization_denied',
       });
+      expect(loseAuthority).toHaveBeenCalledOnce();
+      expect(
+        await f.db`select 1 from person_vm_admission_permits
+        where permit_id=${permit.permitId}`,
+      ).toHaveLength(1);
+      expect(
+        await f.db`select 1 from allrice_audit_events where resource_id=${f.host.vmId}
+        and action='person_vm.admission.reclaim-predecessor'`,
+      ).toHaveLength(0);
+      loseAuthority.mockRestore();
+      await reconcileAccountUpgradeReceipts(f.db, signal, recovery);
       expect(
         await f.db`select 1 from person_vm_admission_permits
         where permit_id=${permit.permitId}`,

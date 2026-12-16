@@ -1541,7 +1541,20 @@ export class PersonVmAdmissionHost
         true, // Actual join may finish after an authorized VM tombstone; never admit there.
         bounded,
         () => delay(50, undefined, { signal }),
-        { binding, permitId, participant },
+        {
+          binding,
+          permitId,
+          participant,
+          async confirmTombstone(sql) {
+            const [present] =
+              await sql`select 1 from person_vm_admission_permits
+              where permit_id=${permitId} and owner_ref=${owner} and participant=${participant}
+                and person_id=${binding.personId} and organization_id=${binding.organizationId}
+                and vm_id=${binding.vmId} and instance_id=${binding.instanceId}
+                and lease_epoch=${binding.leaseEpoch}`;
+            if (present) throw new PersonVmError('CLEANUP_INCOMPLETE');
+          },
+        },
       );
     } catch (error) {
       // The permit has a VM foreign key. A confirmed missing parent also

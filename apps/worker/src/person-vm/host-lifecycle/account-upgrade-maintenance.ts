@@ -21,6 +21,7 @@ import type { BusinessTransaction } from '../production-dentry-business.js';
 import {
   readAccountUpgradeBlockers,
   verifyAccountPermitRecovery,
+  withAccountUpgradeAuthority,
 } from './account-upgrade-drain.js';
 import { withAccountUpgradeDatabase } from './account-upgrade-read.js';
 
@@ -38,6 +39,7 @@ export type UpgradeMaintenanceRequest = Readonly<{
 }>;
 
 export async function reclaimStoppedAccountPermits(
+  database: ReturnType<typeof getDatabase>,
   admission: Pick<PersonVmAdmissionHost, 'recoverFencedPredecessorPermits'>,
   tx: BusinessTransaction,
   context: RequestContext,
@@ -45,21 +47,31 @@ export async function reclaimStoppedAccountPermits(
   signal: AbortSignal,
 ) {
   if (proof.kind !== 'vm-stopped') throw new PersonVmError('ACTIVITY_UNKNOWN');
-  await requireCurrentPlatformAdmin(context, tx);
-  await admission.recoverFencedPredecessorPermits(
-    proof.host,
-    { leaseOwner: null, egressReceipt: null },
-    tx,
+  return withAccountUpgradeAuthority(
+    database,
+    context,
     signal,
-    (permitInventory) =>
-      verifyAccountPermitRecovery({
+    (active) =>
+      admission.recoverFencedPredecessorPermits(
+        proof.host,
+        { leaseOwner: null, egressReceipt: null },
         tx,
-        binding: proof.host,
-        proof: { kind: 'recorded-stop', receiptId: proof.receiptId },
-        permitInventory,
-        requestId: context.requestId,
-        generation: proof.host.generation,
-      }),
+        active,
+        (permitInventory) =>
+          verifyAccountPermitRecovery({
+            tx,
+            binding: proof.host,
+            proof: { kind: 'recorded-stop', receiptId: proof.receiptId },
+            permitInventory,
+            requestId: context.requestId,
+            generation: proof.host.generation,
+            async assertAuthority() {
+              await requireCurrentPlatformAdmin(context, tx, false);
+              active.throwIfAborted();
+            },
+          }),
+      ),
+    tx,
   );
 }
 
@@ -209,6 +221,7 @@ export function createAccountUpgradeMaintenance(input: {
           async authorize(tx) {
             if (blockers.permits)
               await reclaimStoppedAccountPermits(
+                database,
                 input.admission,
                 tx,
                 context,
