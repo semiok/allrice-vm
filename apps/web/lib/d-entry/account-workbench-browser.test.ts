@@ -1541,11 +1541,16 @@ describe('account workbench browser focus', () => {
     expect(pending[3]!.operationId).toBe(created.threadId);
     pending[3]!.loseReceipt();
     await secondTry;
-    await workbench.sidebar.management!.onSessionChanged({
-      ...bootstrap.directory.workspace.sessions[0]!,
-      id: created.threadId,
-      archivedAt: '2026-12-04T01:00:00Z',
-    });
+    const confirmArchive = workbench.sidebar.management!.captureSessionChange!(
+      created.threadId,
+    );
+    expect(
+      confirmArchive({
+        ...bootstrap.directory.workspace.sessions[0]!,
+        id: created.threadId,
+        archivedAt: '2026-12-04T01:00:00Z',
+      }),
+    ).toBe(true);
     await publishDirectory([first]);
 
     const thirdTry = attempt();
@@ -1557,6 +1562,26 @@ describe('account workbench browser focus', () => {
       { ...next, threadId: replacement },
     ]);
     await expect(thirdTry).resolves.toBe(replacement);
+  });
+
+  it('does not retire a restored root on a delayed archive receipt', async () => {
+    const { first, next, bootstrap, workbench, publishDirectory } = fixture();
+    const capture = workbench.sidebar.management!.captureSessionChange!;
+    const confirm = capture(first.threadId);
+    await publishDirectory([next], first.threadId);
+    await publishDirectory([first, next]);
+    const restored = workbench
+      .getDirectory()!
+      .roots.find(({ target }) => target.threadId === first.threadId);
+    expect(restored).toBeDefined();
+    expect(
+      confirm({
+        ...bootstrap.directory.workspace.sessions[0]!,
+        archivedAt: new Date().toISOString(),
+      }),
+    ).toBe(false);
+    expect(restored!.signal.aborted).toBe(false);
+    expect(workbench.getDirectory()!.roots).toContain(restored);
   });
 
   it('lets a second caller finish when a sibling waiting for the same focus times out', async () => {
@@ -4996,6 +5021,94 @@ it('retires the exact unused creation after open fails and preserves in-flight p
   expect(await claim('other-history')).toBe(other);
 });
 
+it('claims a confirmed empty root across anchors only after the other view releases it', async () => {
+  const a = createAccountBlankIntents();
+  const b = createAccountBlankIntents();
+  const signal = new AbortController().signal;
+  const scope = 'cross-anchor';
+  const held = crypto.randomUUID();
+  const old = await a.claim(
+    scope,
+    'old',
+    false,
+    signal,
+    () => true,
+    undefined,
+    held,
+  );
+  const claimedWhileHeld = await b.claim(
+    scope,
+    'different',
+    false,
+    signal,
+    (id) => id === old,
+    undefined,
+    crypto.randomUUID(),
+  );
+  expect(claimedWhileHeld).not.toBe(old);
+  await a.change(scope, old, 'draft', signal);
+  await a.occupy(scope, old, held, false, signal);
+  const claimedWhileDirty = await b.claim(
+    scope,
+    'elsewhere',
+    false,
+    signal,
+    (id) => id === old,
+    undefined,
+    crypto.randomUUID(),
+  );
+  expect(claimedWhileDirty).not.toBe(old);
+  await a.change(scope, old, 'clear', signal);
+  const claimedAfterClear = await b.claim(
+    scope,
+    'new',
+    false,
+    signal,
+    (id) => id === old,
+    undefined,
+    crypto.randomUUID(),
+  );
+  expect(claimedAfterClear).toBe(old);
+  expect(await b.claim(scope, 'new', false, signal, (id) => id === old)).toBe(
+    old,
+  );
+});
+
+it('keeps the lost creation UUID shareable only before its view is published', async () => {
+  const first = createAccountBlankIntents();
+  const stale = createAccountBlankIntents();
+  const signal = new AbortController().signal;
+  const scope = 'same-login/employee/version';
+  const oldAnchor = crypto.randomUUID();
+  const firstLease = crypto.randomUUID();
+  const unpublished = (_id: string, crossAnchor: boolean) =>
+    crossAnchor ? false : ('unpublished' as const);
+  const id = await first.claim(
+    scope,
+    oldAnchor,
+    false,
+    signal,
+    unpublished,
+    undefined,
+    firstLease,
+  );
+  expect(await stale.claim(scope, oldAnchor, false, signal, unpublished)).toBe(
+    id,
+  );
+
+  await first.occupy(scope, id, firstLease, true, signal);
+  const other = await stale.claim(
+    scope,
+    oldAnchor,
+    false,
+    signal,
+    unpublished,
+    undefined,
+    crypto.randomUUID(),
+  );
+  expect(other).not.toBe(id);
+});
+
 it('requires transactional storage before claiming a blank creation ID', async () => {
   vi.stubGlobal('indexedDB', undefined);
   const setItem = vi.fn();
@@ -5090,38 +5203,90 @@ it('recovers the newest terminal revision after a blocked navigation releases', 
   }
 });
 
-it('ends an attested document before a retired physical carrier can renew', async () => {
-  const account = fixture(true, true, false);
-  const socket = account.mux();
-  const replace = vi.fn();
-  Object.assign(location, { replace });
-  socket.dispatchEvent(
-    new MessageEvent('message', {
-      data:
-        accountFramePrefix +
-        JSON.stringify({
-          type: 'directory',
-          directory: account.initialProjection,
-          brandMediaConnectionId: account.connectionId,
-          hostGeneration: crypto.randomUUID(),
+it.each(['ready', 'denied', 'other-target'] as const)(
+  'fences an attested document during preparing and settles only its current target (%s)',
+  async (outcome) => {
+    const account = fixture(true, true, false);
+    const socket = account.mux();
+    const replace = vi.fn();
+    Object.assign(location, { replace });
+    socket.dispatchEvent(
+      new MessageEvent('message', {
+        data:
+          accountFramePrefix +
+          JSON.stringify({
+            type: 'directory',
+            directory: account.initialProjection,
+            brandMediaConnectionId: account.connectionId,
+            hostGeneration: crypto.randomUUID(),
+          }),
+      }),
+    );
+    let finishPreparation!: (reply: Response) => void;
+    const nextPreparation = new Promise<Response>((resolve) => {
+      finishPreparation = resolve;
+    });
+    const reads = account.workbench.queryReadAuthority!();
+    const original = fetch;
+    const prepare = vi.fn(() => nextPreparation);
+    vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
+      if (path.endsWith('/renew'))
+        return Promise.resolve(
+          Response.json({ state: 'preparing' }, { status: 202 }),
+        );
+      if (path.endsWith('/prepare')) return prepare();
+      return original(path, init);
+    });
+    try {
+      socket.close(1012);
+      await vi.waitFor(() => expect(prepare).toHaveBeenCalledOnce());
+      expect(reads.aborted).toBe(true);
+      expect(account.workbench.sessionDisplayAuthority?.()).toBeUndefined();
+      expect(replace).not.toHaveBeenCalled();
+      const prompt = await account.transport.fetch('api/session/prompt', {
+        method: 'POST',
+        body: rpcEnvelope('session/prompt', 'retired-host', {
+          request: { sessionId: account.first.nativeSessionId },
         }),
-    }),
-  );
-  const oldRoot = account.workbench.getDirectory()!.roots[0]!;
-  socket.close(1012);
-  expect(oldRoot.signal.aborted).toBe(true);
-  expect(replace).toHaveBeenCalledOnce();
-  const prompt = await account.transport.fetch('api/session/prompt', {
-    method: 'POST',
-    body: rpcEnvelope('session/prompt', 'retired-host', {
-      request: { sessionId: account.first.nativeSessionId },
-    }),
-  });
-  expect(prompt.status).toBe(409);
-  expect(
-    account.requests.filter(({ path }) => /\/(renew|rpc)$/.test(path)),
-  ).toHaveLength(0);
-});
+      });
+      expect(prompt.status).toBe(409);
+      if (outcome === 'other-target')
+        await expect(
+          account.workbench.openThread(account.next, {
+            create: false,
+            signal: new AbortController().signal,
+          }),
+        ).rejects.toMatchObject({ name: 'AbortError' });
+      finishPreparation(
+        outcome === 'denied'
+          ? new Response(null, { status: 403 })
+          : Response.json({ state: 'ready' }),
+      );
+      await vi.waitFor(() =>
+        expect(account.workbench.signal.aborted).toBe(true),
+      );
+      if (outcome === 'denied') {
+        expect(account.workbench.signal.reason).toBe('denied');
+        expect(replace).not.toHaveBeenCalled();
+      } else {
+        expect(replace).toHaveBeenCalledOnce();
+        const url = new URL(replace.mock.calls[0]![0]);
+        expect(url.pathname).toBe(
+          outcome === 'ready' ? '/chatflow/4.0/account' : '/chatflow/4.0',
+        );
+        expect(url.searchParams.get('threadId')).toBe(
+          outcome === 'ready' ? account.first.threadId : account.next.threadId,
+        );
+      }
+      expect(
+        account.requests.filter(({ path }) => path.endsWith('/rpc')),
+      ).toHaveLength(0);
+    } finally {
+      finishPreparation(Response.json({ state: 'failed' }));
+      account.cancel();
+    }
+  },
+);
 
 it('withdraws the native document when a replacement mux attests a different Host', () => {
   const account = fixture(true, true, false);

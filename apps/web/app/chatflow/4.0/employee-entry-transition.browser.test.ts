@@ -249,7 +249,7 @@ suite('4.1 single-document workbench entry', () => {
                 : 'http://entry.test/portal',
             );
             const heading = page.getByRole('heading', {
-              name: '云端环境准备中',
+              name: '正在启动工作空间…',
             });
             await heading.waitFor();
             const viewport = await heading.evaluate((element) => {

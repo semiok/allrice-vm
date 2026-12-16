@@ -158,6 +158,7 @@ export async function waitForAccountPreparation<T extends { state: string }>(
   let pollCount = 0;
   let requestRetry = retry;
   for (;;) {
+    signal.throwIfAborted();
     pollCount += 1;
     const startedAt = performance.now();
     const next = await read(requestRetry);
@@ -194,7 +195,7 @@ export async function waitForAccountPreparation<T extends { state: string }>(
   }
 }
 
-async function readAccountReply<T>(
+export async function readAccountReply<T>(
   response: Response,
   schema: { parse(value: unknown): T },
   signal: AbortSignal,

@@ -680,7 +680,6 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             row.evaluate((element) => {
               const style = getComputedStyle(element);
               const title = getComputedStyle(element.children[1]!);
-              const time = getComputedStyle(element.children[2]!);
               return [
                 style.height,
                 style.padding,
@@ -689,9 +688,6 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                 title.fontSize,
                 title.fontWeight,
                 title.lineHeight,
-                time.fontSize,
-                time.fontWeight,
-                time.lineHeight,
               ];
             });
           const selectedStyle = await rowStyle(
@@ -717,6 +713,9 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(0);
           await selectThread('b');
           await editor(b.nativeSessionId).waitFor();
+          await editor(b.nativeSessionId).fill(
+            '用草稿保留尚未开始的员工 B 会话',
+          );
           await newConversation.click();
           const pendingWelcome = page.getByRole('region', {
             name: '新建对话',
@@ -732,6 +731,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           });
           await placeholder.waitFor();
           expect(await rowStyle(placeholder)).toEqual(selectedStyle);
+          await placeholder.getByText('刚刚', { exact: true }).waitFor();
           await page.emulateMedia({ reducedMotion: 'reduce' });
           expect(
             await pendingWelcome
@@ -778,11 +778,16 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             window.__a6Creation!.receipt.resolve('thread-a');
             delete window.__a6Creation;
           });
+          await editor(a.nativeSessionId).waitFor();
+          await editor(a.nativeSessionId).fill(
+            '用草稿保留尚未开始的员工 A 会话',
+          );
           await selectThread('b');
           await editor(b.nativeSessionId).waitFor();
           expect(await bubble(b.nativeSessionId)).not.toBe(firstBubble);
           await selectThread('a');
           await editor(a.nativeSessionId).waitFor();
+          await editor(a.nativeSessionId).fill('');
           await page.getByRole('button', { name: '设置', exact: true }).click();
           const settings = page.getByRole('dialog', {
             name: '设置',
@@ -812,6 +817,17 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await page.keyboard.press('Escape');
           await settings.waitFor({ state: 'hidden' });
           const emptyBottom = await composerBottom(page);
+          const conversation = page.locator(
+            `[data-conversation-content][data-conversation-session="${a.nativeSessionId}"]`,
+          );
+          const header = conversation
+            .locator('xpath=..')
+            .locator('header[data-window-drag]');
+          await header.waitFor({ state: 'hidden' });
+          const blankHeight = await editor(a.nativeSessionId).evaluate(
+            (input) => input.getBoundingClientRect().height,
+          );
+          expect(Math.abs(blankHeight - 36)).toBeLessThanOrEqual(1);
           const firstSendFrames = await recordComposerFrames(page);
           await send(a.nativeSessionId, '发送给员工 A');
           const modelRequests = async () => {
@@ -826,6 +842,14 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             }
           };
           await expect.poll(modelRequests).toEqual(['a']);
+          await conversation
+            .and(page.locator('[data-content-phase="active"]'))
+            .waitFor();
+          await header.waitFor({ state: 'visible' });
+          const normalHeight = await editor(a.nativeSessionId).evaluate(
+            (input) => input.getBoundingClientRect().height,
+          );
+          expect(Math.abs(blankHeight - normalHeight)).toBeLessThanOrEqual(1);
           await selectThread('b');
           await send(b.nativeSessionId, '发送给员工 B');
           await expect.poll(modelRequests).toEqual(['a', 'b']);
@@ -914,6 +938,10 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                   : a.nativeSessionId,
               }),
             );
+            if (index === 0)
+              await editor(a.referenceNativeSessionId).fill(
+                '保留参考会话的独立草稿',
+              );
           }
           const switches: Awaited<ReturnType<typeof timeSwitch>>[] = [];
           for (let index = 0; index < 20; index++) {
@@ -4769,6 +4797,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             otherGuidePaints.every((paint) => paint.cards.includes('guide')),
           ).toBe(true);
           expect(otherGuidePaints.at(-1)).toEqual(doubleGuide);
+          await editor(roots[1]!).fill('供后续切换与分页验收的独立草稿');
           await page.evaluate(recordGuidePaints);
           const brandTopic = employeePluginGrantChanged({
             organizationId,
@@ -6787,6 +6816,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             })
             .waitFor();
           emitNativeStatus!(roots[0]!.nativeSessionId, false);
+          await editor(roots[0]!).fill('供后续会话往返验收的独立草稿');
           async function reopenFirstEmployee() {
             await waitForThreadAddress(threadId);
             await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
@@ -7298,7 +7328,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page
             .getByRole('menuitemradio', { name: 'GPT-6.1 Sol' })
             .waitFor({ state: 'hidden' });
-          await page.keyboard.press('Escape');
+          const modelPicker = page.locator(
+            '[role="menu"][aria-label="模型与推理等级"]',
+          );
+          async function closeModelPicker() {
+            if (await modelPicker.isVisible())
+              await sidebar.click({ position: { x: 1, y: 1 } });
+            await modelPicker.waitFor({ state: 'hidden' });
+          }
+          await closeModelPicker();
           const queue = page.getByLabel('任务队列', { exact: true });
           await queue.getByRole('listitem').waitFor();
           await queue
@@ -7317,6 +7355,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .waitFor();
           await page.evaluate(() => history.forward());
           await editor(roots[1]!).waitFor();
+          await closeModelPicker();
+          await editor(roots[1]!).click();
           await editor(roots[1]!).fill('请整理这周的数据。');
           await page
             .getByRole('button', { name: '发送消息', exact: true })
@@ -7334,6 +7374,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ).tasks[0]?.id;
           expect(submitted).toBeDefined();
           expect(await states(submitted!)).toEqual([{ state: 'queued' }]);
+          await closeModelPicker();
           await removeSubmitted.click();
           await queue.waitFor({ state: 'hidden' });
           expect(await states(submitted!)).toEqual([{ state: 'cancelled' }]);
@@ -10572,6 +10613,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await guide.locator('[data-guide-pages="2"]').waitFor();
           await composerTeamState(false).waitFor();
           await clickComposerAndWaitForSave(true);
+          // With origin storage disabled, keep A represented by a real
+          // in-memory native draft during the cross-employee write test.
+          const firstEmployeeDraft = '切换员工时保留的未发送输入';
+          await editor(roots[0]!).fill(firstEmployeeDraft);
           const oldReadStarted = Promise.withResolvers<void>();
           const releaseOldRead = Promise.withResolvers<void>();
           const accountRpcUrl = origin + '/api/v1/d-entry/account/rpc';
@@ -10683,6 +10728,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             await sessionRow(threadId).click();
             await editor(roots[0]!).waitFor();
+            expect(await editor(roots[0]!).innerText()).toBe(
+              firstEmployeeDraft,
+            );
             await composerTeamState(true).waitFor();
             await clickComposerAndWaitForSave(false);
             expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(

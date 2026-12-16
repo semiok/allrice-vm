@@ -52,3 +52,47 @@
   box-sizing: border-box;
   min-block-size: calc(26px + var(--dsh-content-font-delta-secondary, 0px));
 }
+
+/* The primary conversation's hero has no header, including its focus targets. */
+[data-phase='hero']:has(
+    > [data-conversation-content][data-conversation-region='chat']
+  )
+  > header[data-window-drag],
+[data-phase='hero']:has(
+    > [data-conversation-content][data-conversation-region='chat']
+  )
+  > [data-slot='conversation.header']
+  > header[data-window-drag] {
+  display: none;
+}
+
+[data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
+  [data-composer-input] {
+  min-block-size: 36px;
+}
+
+[data-allrice-hero-sidebar] {
+  display: none;
+}
+
+@media (width < 768px) {
+  [data-phase='hero'] [data-allrice-hero-sidebar] {
+    display: none;
+  }
+
+  [data-sidebar-collapsed]
+    [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
+    [data-allrice-hero-sidebar] {
+    display: inline-flex;
+    bottom: env(safe-area-inset-bottom);
+    padding: 0;
+  }
+
+  /* Fit the entry inside the 26px dock already reserved below the card. */
+  [data-conversation-content][data-content-phase='hero']
+    [data-allrice-hero-sidebar]
+    > button {
+    block-size: 24px;
+    min-block-size: 0;
+  }
+}

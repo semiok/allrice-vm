@@ -141,10 +141,18 @@ export function readEmployeeExpansion(
   }
 }
 
+/** DSH's blank rows only appear while the same session is selected. */
+export function isEmployeeSessionVisible(
+  session: Session & { blank?: boolean },
+  activeId: string | null,
+) {
+  return session.id === activeId || !session.blank || !!session.archivedAt;
+}
+
 /** Pure projection into the native tree; no backend workspace is created. */
 export function employeeGroups(
   workspace: Workspace,
-  sessions: Session[],
+  sessions: (Session & { blank?: boolean })[],
   activeId: string | null,
   expansion: Record<string, boolean>,
   archivedFilter: ArchivedFilter = 'default',
@@ -186,7 +194,7 @@ export function employeeGroups(
         {
           id: session.id,
           displayTitle: session.title,
-          blank: false,
+          blank: session.blank === true && !session.archivedAt,
           running: session.running ?? false,
           updatedAt: Date.parse(session.updatedAt),
           retainedBy: { mainView: session.id === activeId ? 1 : 0 },

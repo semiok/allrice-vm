@@ -28,9 +28,14 @@ export type EmployeeEntryStatus =
   | 'closing'
   | 'unknown';
 
+export const accountPreparingText = [
+  '正在启动工作空间…',
+  '准备好后会自动继续。',
+] as const;
+
 const messages = {
   warming: ['正在打开对话', '马上就好。'],
-  'account-preparing': ['云端环境准备中', '准备好后会自动继续。'],
+  'account-preparing': accountPreparingText,
   'first-employee-creating': [
     'AI 员工创建中',
     '正在创建第一段对话，完成后会自动打开。',

@@ -61,8 +61,34 @@ window.__ModuleLoader__.load({
             native: ctx.sidebarRight.mounted.getSnapshot(),
             thread: selection.getSnapshot()?.root.target.threadId,
           }),
+          promptNative: (id, text) =>
+            ctx.sessions
+              .binding(id)
+              .session.prompt([{ type: 'text', text }], 'queue'),
+          renameNative: (id, title) =>
+            ctx.sessions.binding(id).session.rename(title),
+          nativeTitle: (id) => ctx.sessions.list.getSnapshot().byId[id]?.title,
           retainCount: (id) =>
             ctx.sessions.retainInfo(id).getSnapshot().referenceCount,
+          failHistoryOnce(id) {
+            const sessions = ctx.sessions;
+            const retain = sessions.retain;
+            sessions.retain = function (target, options) {
+              const reference = retain.call(this, target, options);
+              if (target !== id || options.source !== 'allriceAccountOpening')
+                return reference;
+              sessions.retain = retain;
+              return {
+                ready: Promise.reject(
+                  new window.DOMException(
+                    'Fixture history timeout',
+                    'TimeoutError',
+                  ),
+                ),
+                release: () => reference.release(),
+              };
+            };
+          },
           queryStatus: () => ({
             pending: reads.length,
             aborted: reads.filter((read) => read.signal.aborted).length,

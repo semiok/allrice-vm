@@ -9,8 +9,9 @@ export async function buildF0BrowserFixture() {
     stdin: {
       resolveDir: fileURLToPath(new URL('../../../../', import.meta.url)),
       contents: `
+        import './packages/dsh-web-composition/src/employee-new-session-layout.css';
         import { createAccountWorkbenchBrowser } from './apps/web/lib/d-entry/account-workbench-browser';
-        window.installF0 = (bootstrap, prefix, loginSessionId) => {
+        window.installF0 = (bootstrap, prefix, loginSessionId, attested) => {
           const { workbench, profileTransport, retire } = createAccountWorkbenchBrowser(
             bootstrap, loginSessionId, { root: '', bundles: [] }
           );
@@ -41,11 +42,12 @@ export async function buildF0BrowserFixture() {
           };
           let account = connect();
           let brandMediaConnectionId = crypto.randomUUID();
+          const hostGeneration = attested ? crypto.randomUUID() : undefined;
           const frame = (value) => account.dispatchEvent(
             new MessageEvent('message', { data: prefix + JSON.stringify(value) })
           );
           const publish = (directory) => frame({
-            type: 'directory', directory, brandMediaConnectionId
+            type: 'directory', directory, brandMediaConnectionId, hostGeneration
           });
           publish(bootstrap.directory);
           window.__f0Document = {
@@ -56,7 +58,7 @@ export async function buildF0BrowserFixture() {
               });
               return reply.status;
             },
-            reconnect: () => account.close(1006),
+            reconnect: (code = 1006) => account.close(code),
             admitReplacement: (directory) => {
               account = connect();
               brandMediaConnectionId = crypto.randomUUID();
@@ -80,6 +82,19 @@ export async function buildF0BrowserFixture() {
         };
       `,
     },
+    loader: { '.woff': 'dataurl', '.woff2': 'dataurl', '.ttf': 'dataurl' },
+    define: { 'process.env.NODE_ENV': '"production"' },
   });
-  return result.outputFiles.find((file) => file.path.endsWith('.js'))!.text;
+  const css = result.outputFiles.find((file) =>
+    file.path.endsWith('.css'),
+  )!.text;
+  return (
+    result.outputFiles.find((file) => file.path.endsWith('.js'))!.text +
+    `
+window.addEventListener('DOMContentLoaded', () => {
+      const style = document.createElement('style');
+      style.textContent = ${JSON.stringify(css)};
+      document.head.append(style);
+    }, { once: true });`
+  );
 }

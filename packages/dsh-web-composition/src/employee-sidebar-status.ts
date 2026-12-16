@@ -15,8 +15,10 @@ import type {
   AccountWorkbenchRoot,
 } from '../../../apps/web/lib/d-entry/account-workbench';
 import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
+import { dEntryNewSessionTitle } from '@allrice/contracts';
 
 export type SidebarNativeSessionId = SessionListState['ids'][number];
+type SidebarSession = Session & { blank?: boolean };
 
 function pendingKind(kind: string | undefined): Session['pendingInteraction'] {
   switch (kind) {
@@ -129,10 +131,17 @@ export function createEmployeeSidebarStatus(
   getDirectory: () => AccountWorkbenchDirectory | null,
   prompt?: Pick<AccountFirstPromptTracker, 'read' | 'readAuthority'>,
   refreshCompletion?: () => Promise<void>,
+  hasDraft?: (root: AccountWorkbenchRoot) => boolean | undefined,
+  confirmedTitle?: (
+    root: AccountWorkbenchRoot,
+    directoryTitle: string,
+    liveTitle?: string,
+  ) => string | undefined,
 ) {
   let directory: AccountWorkbenchDirectory | null = null;
-  let rows: Session[] = [];
+  let rows: SidebarSession[] = [];
   let roots = new Map<string, AccountWorkbenchRoot>();
+  const titleAgreement = new WeakMap<AccountWorkbenchRoot, string>();
   const outcomes = new WeakMap<
     AccountWorkbenchRoot,
     {
@@ -201,7 +210,12 @@ export function createEmployeeSidebarStatus(
     }
 
     const activity = native.activity.getSnapshot();
-    const { byId, projectionsBySession } = native.list.getSnapshot();
+    const {
+      byId,
+      ids: nativeIds,
+      projectionsBySession,
+    } = native.list.getSnapshot();
+    const listed = new Set(nativeIds);
     const ids = new Map<string, SidebarNativeSessionId>();
     let changed = directoryChanged;
     const sessions = rows.map((thread, index) => {
@@ -212,7 +226,7 @@ export function createEmployeeSidebarStatus(
           : undefined;
       if (id) ids.set(thread.id, id);
       const live = id ? activity.get(id) : undefined;
-      const nativeRow = id ? byId[id] : undefined;
+      const nativeRow = id && listed.has(id) ? byId[id] : undefined;
       const projections = id ? projectionsBySession[id]?.values : undefined;
       const running = live?.running ?? nativeRow?.running ?? thread.running;
       const pendingInteraction =
@@ -333,10 +347,42 @@ export function createEmployeeSidebarStatus(
         children?.filter(
           (child) => byId[child.id]?.parentId === id && byId[child.id]?.running,
         ).length ?? 0;
+      const values = nativeRow && (projections ?? nativeRow.projectionValues);
+      const projection = values && 'title' in values ? values.title : undefined;
+      const liveTitle =
+        (typeof projection === 'string' && projection.trim()
+          ? projection
+          : undefined) ??
+        (nativeRow?.title?.trim() ? nativeRow.title : undefined);
+      // The directory has no title-source bit. Protect an existing concrete
+      // title until the native projection has agreed with it on this root.
+      if (root && liveTitle === thread.title)
+        titleAgreement.set(root, thread.title);
+      const manualTitle =
+        root && confirmedTitle?.(root, thread.title, liveTitle);
+      const title =
+        manualTitle ??
+        (root &&
+        (thread.title === dEntryNewSessionTitle ||
+          titleAgreement.get(root) === thread.title)
+          ? (liveTitle ?? thread.title)
+          : thread.title);
+      const blank =
+        nativeRow?.blank === true &&
+        !running &&
+        !pendingInteraction &&
+        !thread.nativeTask &&
+        !thread.activeRunIds?.length &&
+        !runningSubagentCount &&
+        !!root &&
+        (!hasDraft || hasDraft(root) === false) &&
+        !prompt?.read(root);
       const previous = snapshot.sessions[index];
       if (
         !directoryChanged &&
         previous &&
+        previous.title === title &&
+        previous.blank === blank &&
         previous.running === running &&
         previous.pendingInteraction === pendingInteraction &&
         previous.completed === completed &&
@@ -348,6 +394,8 @@ export function createEmployeeSidebarStatus(
       changed = true;
       return {
         ...thread,
+        title,
+        blank,
         running,
         pendingInteraction,
         completed,
@@ -459,18 +507,21 @@ export function createEmployeeSidebarStatus(
             if (signal.aborted) return;
             // Explicit New has its own native catalog and selection commit.
             const created = await creationReceipt;
-            const stillVisible = () => {
+            const missingFromNative = () => {
               if (signal.aborted) return false;
               const visible = getSnapshot().nativeSessionIds;
+              const seen = new Set(native.list.getSnapshot().ids);
               return added.some(
                 ([thread, id]) =>
-                  thread !== created && visible.get(thread) === id,
+                  thread !== created &&
+                  visible.get(thread) === id &&
+                  !seen.has(id),
               );
             };
-            if (!stillVisible()) return;
+            if (!missingFromNative()) return;
             // The first call may join a catalog read made before the grant.
             await refresh().catch(() => {});
-            if (stillVisible()) await refresh();
+            if (missingFromNative()) await refresh();
           })
           .catch(() => {
             if (!signal.aborted)

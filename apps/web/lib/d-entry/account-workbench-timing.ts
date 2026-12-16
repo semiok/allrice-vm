@@ -228,6 +228,7 @@ export type AccountWorkbenchTimingTracker = {
   onWsOpen(): void;
   onWsAdmit(): void;
   onRpcStart(endpoint: string): (outcome: WorkbenchRpcTimingOutcome) => void;
+  stopSelectionObservation(): void;
   onSelectStart(kind: 'switch' | 'new'): {
     timingId?: string;
     mark(phase: SelectionCheckpoint): void;
@@ -402,8 +403,14 @@ export function createAccountWorkbenchTiming(
     }
   }
 
+  let observingSelection: AbortController | undefined;
+  const stopSelectionObservation = () => {
+    observingSelection?.abort();
+    observingSelection = undefined;
+  };
   startComposerObserver();
   if (typeof window !== 'undefined' && !signal.aborted) {
+    observeActionLongTasks(signal);
     window.addEventListener('click', recordNewSessionClick, {
       capture: true,
       signal,
@@ -534,6 +541,7 @@ export function createAccountWorkbenchTiming(
         }
       };
     },
+    stopSelectionObservation,
     onSelectStart(kind) {
       const started = safeNow();
       const actions = accountActionTimings();
@@ -577,10 +585,25 @@ export function createAccountWorkbenchTiming(
         },
         watchEditable(root, nativeSessionId) {
           if (!action || signal.aborted || root.aborted) return;
-          const active = AbortSignal.any([signal, root]);
+          stopSelectionObservation();
+          observingSelection = new AbortController();
+          const active = AbortSignal.any([
+            signal,
+            root,
+            observingSelection.signal,
+          ]);
           actions.roots.set(root, action);
-          watchRootEditable(active, nativeSessionId, () =>
-            action.mark('browser', 'editable'),
+          actions.nativeRoots.set(nativeSessionId, root);
+          active.addEventListener(
+            'abort',
+            () => {
+              if (actions.nativeRoots.get(nativeSessionId) === root)
+                actions.nativeRoots.delete(nativeSessionId);
+            },
+            { once: true },
+          );
+          watchRootEditable(active, nativeSessionId, (checkpoint) =>
+            action.mark('browser', checkpoint),
           );
         },
       };
@@ -594,14 +617,34 @@ function actionTiming(start: number) {
   const recorded = new Set<string>();
   return {
     id,
-    mark(stage: 'browser' | 'prompt', checkpoint: string, from = start) {
-      if (!id || recorded.has(stage + checkpoint)) return;
-      recorded.add(stage + checkpoint);
+    mark(
+      stage: 'browser' | 'prompt',
+      checkpoint: string,
+      from = start,
+      streamRef?: string,
+      seenAt = safeNow(),
+    ) {
+      const key = stage + checkpoint + (streamRef ?? '');
+      if (!id || (recorded.has(key) && checkpoint !== 'followRetry')) return;
+      recorded.add(key);
+      const longTasks =
+        stage === 'browser' && checkpoint === 'editable'
+          ? accountActionTimings().longTasks.filter(
+              ({ startTime }) => startTime >= start && startTime <= seenAt,
+            )
+          : undefined;
       emitWorkbenchClientTiming('action', {
         timingId: id,
         stage,
         checkpoint,
-        elapsedMs: roundMs(safeNow() - from),
+        elapsedMs: roundMs(seenAt - from),
+        ...(streamRef && { streamRef }),
+        ...(longTasks && {
+          longTaskCount: longTasks.length,
+          longTaskMs: roundMs(
+            longTasks.reduce((sum, task) => sum + task.duration, 0),
+          ),
+        }),
       });
     },
   };
@@ -612,15 +655,49 @@ type AccountActionTimings = {
   click?: ActionTiming;
   pending?: ActionTiming;
   roots: WeakMap<AbortSignal, ActionTiming>;
+  nativeRoots: Map<string, AbortSignal>;
+  longTasks: { startTime: number; duration: number }[];
 };
 const actionTimingKey = Symbol.for('allrice.account-workbench.action-timing');
-const nonBrowserTimings: AccountActionTimings = { roots: new WeakMap() };
+const newActionTimings = (): AccountActionTimings => ({
+  roots: new WeakMap(),
+  nativeRoots: new Map(),
+  longTasks: [],
+});
+const nonBrowserTimings = newActionTimings();
 
 function accountActionTimings() {
   if (typeof window === 'undefined') return nonBrowserTimings;
   // Selection and its UI can be loaded by separate browser bundles.
   const page = window as Window & { [actionTimingKey]?: AccountActionTimings };
-  return (page[actionTimingKey] ??= { roots: new WeakMap() });
+  return (page[actionTimingKey] ??= newActionTimings());
+}
+
+function observeActionLongTasks(signal: AbortSignal) {
+  if (
+    typeof PerformanceObserver === 'undefined' ||
+    !PerformanceObserver.supportedEntryTypes?.includes('longtask')
+  )
+    return;
+  try {
+    const { longTasks } = accountActionTimings();
+    const observer = new PerformanceObserver((list) => {
+      for (const { startTime, duration } of list.getEntries())
+        longTasks.push({ startTime, duration });
+      if (longTasks.length > 64) longTasks.splice(0, longTasks.length - 64);
+    });
+    observer.observe({ type: 'longtask' });
+    signal.addEventListener(
+      'abort',
+      () => {
+        observer.disconnect();
+        longTasks.length = 0;
+      },
+      { once: true },
+    );
+  } catch {
+    // Performance observation is optional in the resident browser.
+  }
 }
 
 function recordNewSessionClick(event: MouseEvent) {
@@ -638,7 +715,7 @@ function recordNewSessionClick(event: MouseEvent) {
 function watchRootEditable(
   signal: AbortSignal,
   nativeSessionId: string,
-  ready: () => void,
+  mark: (checkpoint: 'nativeMount' | 'editable' | 'teamEnabled') => void,
 ) {
   if (
     typeof document === 'undefined' ||
@@ -656,20 +733,7 @@ function watchRootEditable(
     observer.disconnect();
     signal.removeEventListener('abort', stop);
   }
-  function check() {
-    if (signal.aborted) return;
-    const content = [
-      ...app.querySelectorAll<HTMLElement>('[data-conversation-session]'),
-    ].find(
-      (element) =>
-        element.dataset.conversationSession === nativeSessionId &&
-        isComposerEditableInApp(element),
-    );
-    if (!content) return;
-    stop();
-    ready();
-  }
-  observer.observe(app, {
+  const observed: MutationObserverInit = {
     childList: true,
     subtree: true,
     attributes: true,
@@ -682,14 +746,102 @@ function watchRootEditable(
       'data-composer-input',
       'inert',
       'aria-disabled',
+      'disabled',
     ],
-  });
+  };
+  let editable = false;
+  let composer: HTMLElement | undefined;
+  let teamEnabled = false;
+  function check() {
+    if (signal.aborted) return;
+    const content =
+      composer ??
+      Array.from(
+        app.querySelectorAll<HTMLElement>(
+          '[data-conversation-content][data-conversation-session]',
+        ),
+      ).find(
+        (element) =>
+          element.dataset.conversationSession === nativeSessionId &&
+          !element.closest('[data-sidebar-right-panel]') &&
+          isElementVisiblyEditable(element),
+      );
+    if (!content) return;
+    mark('nativeMount');
+    if (!editable && isComposerEditableInApp(content)) {
+      editable = true;
+      mark('editable');
+      // When Team is unavailable, subsequent mutations outside this
+      // conversation cannot change its readiness.
+      composer = content;
+      observer.disconnect();
+      observer.observe(content, observed);
+    }
+    const control = content.querySelector(
+      '[role="switch"][aria-label="当前会话的团队任务"]',
+    );
+    if (
+      !teamEnabled &&
+      control &&
+      !control.matches(':disabled') &&
+      isElementVisiblyEditable(control)
+    ) {
+      teamEnabled = true;
+      mark('teamEnabled');
+    }
+    if (editable && teamEnabled) stop();
+  }
+  observer.observe(app, observed);
   signal.addEventListener('abort', stop, { once: true });
   check();
 }
 
+export function markAccountRootTiming(
+  root: AbortSignal,
+  checkpoint:
+    | 'nativeSessionSeen'
+    | 'workspaceMemberSeen'
+    | 'retainStart'
+    | 'historyOpen'
+    | 'guide-prefetch',
+) {
+  if (!root.aborted)
+    accountActionTimings().roots.get(root)?.mark('browser', checkpoint);
+}
+
 export function noteAccountGuidePreparation(root: AbortSignal) {
-  accountActionTimings().roots.get(root)?.mark('browser', 'guide-prefetch');
+  markAccountRootTiming(root, 'guide-prefetch');
+}
+
+export function followAccountActionTiming(
+  nativeSessionId: string,
+  connectionId: string,
+  streamId: string,
+) {
+  const actions = accountActionTimings();
+  const root = actions.nativeRoots.get(nativeSessionId);
+  const action = root && actions.roots.get(root);
+  if (!action || !root || !globalThis.crypto?.subtle) return;
+  const flow = crypto.subtle
+    .digest(
+      'SHA-256',
+      new TextEncoder().encode(JSON.stringify([connectionId, streamId])),
+    )
+    .then(
+      (bytes) =>
+        Array.from(new Uint8Array(bytes, 0, 8), (byte) =>
+          byte.toString(16).padStart(2, '0'),
+        ).join(''),
+      () => undefined,
+    );
+  return (checkpoint: 'followFirstFrame' | 'followRetry') => {
+    if (actions.nativeRoots.get(nativeSessionId) !== root) return;
+    const seenAt = safeNow();
+    void flow.then((streamRef) => {
+      if (streamRef)
+        action.mark('browser', checkpoint, undefined, streamRef, seenAt);
+    });
+  };
 }
 
 function startPromptTiming(root: AbortSignal) {

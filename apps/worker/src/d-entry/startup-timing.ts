@@ -21,6 +21,7 @@ export type DEntryStartupTimingReport = Readonly<{
   attestDurationsMs?: readonly number[];
   stageFileCount?: number;
   acquireCount?: number;
+  workDiskAndArtifactDetails?: readonly unknown[];
 }>;
 
 /** Report phase durations without identity, session, artifact or RPC payloads. */
@@ -41,6 +42,7 @@ export function dEntryStartupTiming(
   const attestDurationsMs: number[] = [];
   let stageFileCount = 0;
   let acquireCount = 0;
+  const artifactDetails: unknown[] = [];
   let rawGuestAuthMs = 0;
   let hasGuestAuth = false;
   let rawGuestReadyWaitMs = 0;
@@ -94,6 +96,9 @@ export function dEntryStartupTiming(
           attestDurationsMs: [...attestDurationsMs],
           stageFileCount,
           acquireCount,
+          ...(artifactDetails.length > 0 && {
+            workDiskAndArtifactDetails: [...artifactDetails],
+          }),
           failedPhase,
         }
       : {
@@ -104,7 +109,17 @@ export function dEntryStartupTiming(
           failedPhase,
         };
     try {
-      console.info('[d-entry-startup-timing]', payload);
+      console.info(
+        '[d-entry-startup-timing]',
+        payload.workDiskAndArtifactDetails
+          ? {
+              ...payload,
+              workDiskAndArtifactDetails: JSON.stringify(
+                payload.workDiskAndArtifactDetails,
+              ),
+            }
+          : payload,
+      );
     } catch {
       // Telemetry cannot prevent cleanup or grant readiness.
     }
@@ -167,6 +182,10 @@ export function dEntryStartupTiming(
           case 'guestReadyWait':
             hasGuestReadyWait = true;
             rawGuestReadyWaitMs += durationMs;
+            return;
+          case 'workDiskAndArtifact':
+            if ('artifact' in event) artifactDetails.push(event.artifact);
+            addRawPhase(event.phase, durationMs);
             return;
           default:
             addRawPhase(event.phase, durationMs);
