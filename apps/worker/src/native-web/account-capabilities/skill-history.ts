@@ -6,6 +6,9 @@ import { accountEmployeeToolUnavailable } from './native-proof.js';
 import {
   isNativeCompactionRecord,
   isNativeTurnAdvisory,
+  repeatedAccountTool,
+  skillHistoryRecord,
+  type AccountToolDenial,
 } from './tool-disclosure.js';
 
 export function isPrincipalSkill(skill: {
@@ -26,7 +29,7 @@ export function isPrincipalSkill(skill: {
     resources.description === 'AllRice instruction-only Skill'
   );
 }
-export const skillHistoryRecord = 'plugin:allrice/skill-history';
+export { skillHistoryRecord };
 const unknownSource = 'unknown';
 const managedInstructions =
   /^<skill_content name="([a-z0-9]+(?:-[a-z0-9]+)*)">\n<skill_resources>\nResources for this skill: AllRice instruction-only Skill\n/u;
@@ -77,7 +80,7 @@ type Catalog = Pick<Load, 'version' | 'callId' | 'digest'> & {
   phase: 'catalog';
   replaySession?: Session['id'];
 };
-type Proof = Dispatch | Load | Resource | Catalog;
+type Proof = Dispatch | Load | Resource | Catalog | AccountToolDenial;
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
     [skillHistoryRecord]: Proof;
@@ -204,10 +207,10 @@ function catalogOf(message: Message) {
 
 function trimCatalog(
   catalog: NonNullable<ReturnType<typeof catalogOf>>,
-  allowed: ReadonlySet<string>,
+  keep: readonly boolean[],
+  redactLegacy = false,
 ) {
-  const { message, source, pins, revisions } = catalog;
-  const keep = pins.map((pin) => pin === null || allowed.has(pin));
+  const { message, source, revisions } = catalog;
   const body = message.content[0];
   if (message.content.length !== 1 || body?.type !== 'text') return;
   // The native renderer uses one escaped line per normalized source entry.
@@ -215,25 +218,29 @@ function trimCatalog(
   const lines = body.text.split('\n');
   const start = lines.indexOf('<available_skills>') + 1;
   const end = lines.indexOf('</available_skills>', start);
-  if (
-    start === 0 ||
-    end !== start + keep.length ||
-    source.entries.some(
-      ({ name }, index) =>
-        !lines[start + index]?.startsWith('- `' + name + '`: '),
-    )
-  )
-    return;
+  const native =
+    start > 0 &&
+    end === start + keep.length &&
+    source.entries.every(({ name }, index) =>
+      lines[start + index]?.startsWith('- `' + name + '`: '),
+    );
+  if (!native && !redactLegacy) return;
   if (keep.every(Boolean)) return message;
   if (!keep.some(Boolean)) return;
+  const entries = source.entries.filter((_, index) => keep[index]);
   const content = [
     {
       ...body,
-      text: lines
-        .filter(
-          (_, index) => index < start || index >= end || keep[index - start],
-        )
-        .join('\n'),
+      text: native
+        ? lines
+            .filter(
+              (_, index) =>
+                index < start || index >= end || keep[index - start],
+            )
+            .join('\n')
+        : entries
+            .map(({ name, description }) => `${name}: ${description}`)
+            .join('\n'),
     },
   ];
   return message.id
@@ -242,7 +249,7 @@ function trimCatalog(
         id: message.id,
         source: {
           ...source,
-          entries: source.entries.filter((_, index) => keep[index]),
+          entries,
           ...(Array.isArray(revisions) && {
             allriceCatalogRevisions: revisions.filter(
               (_, index) => keep[index],
@@ -252,6 +259,18 @@ function trimCatalog(
         content,
       }
     : { role: 'user' as const, content };
+}
+
+export function redactSkillCatalog(message: Message, name: string) {
+  const catalog = catalogOf(message);
+  if (!catalog) return;
+  if (!catalog.source.entries.some((entry) => entry.name === name))
+    return message;
+  return trimCatalog(
+    catalog,
+    catalog.source.entries.map((entry) => entry.name !== name),
+    true,
+  );
 }
 
 function isSkillResourceCall(name: string, args: string) {
@@ -400,7 +419,7 @@ function indexSkillHistory(
       typeof recordEvent.data === 'object'
     ) {
       const record = recordEvent.data as Proof;
-      if (record.version !== 1) continue;
+      if (record.version !== 1 || record.phase === 'tool-denial') continue;
       if (record.phase === 'catalog') {
         if (
           typeof record.callId === 'string' &&
@@ -835,6 +854,7 @@ export function projectSkillHistory(
   const sourcesFor = (message: Message) => messageSources(message, history);
   const sources = new Set<string>();
   const skillLoads = new Map<string, SkillLoadReceipt>();
+  const withheldSkills = new Set<string>();
   if (
     !history.inherited.size &&
     !history.catalogCorrections.size &&
@@ -845,7 +865,7 @@ export function projectSkillHistory(
         sourcesFor(message).length,
     )
   )
-    return { request, sources, skillLoads };
+    return { request, sources, skillLoads, withheldSkills };
   function admissionsFor(message: Message): AdmittedLineage | undefined {
     if (!message.id || !admission?.ids.size) return;
     if (message.role === 'user' && admission.messages.has(message))
@@ -887,11 +907,23 @@ export function projectSkillHistory(
     !request.purpose &&
     request.tools?.some(({ name }) => name === 'schedule_list');
   for (const message of request.messages) {
+    const catalog = catalogOf(message);
+    catalog?.source.entries.forEach(({ name }, index) => {
+      const pin = catalog.pins[index];
+      if (pin === null || (pin && allowed.has(pin)))
+        withheldSkills.delete(name);
+      else if (pin && pin !== unknownSource) withheldSkills.add(name);
+    });
     if (message.role === 'assistant') {
       const current = new Map<string, Pair>();
       for (const block of message.content) {
         if (block.type !== 'tool-call') continue;
-        const pair: Pair = { blocked: !visible(message) };
+        const name = block.name === 'skill' && skillCallName(block.arguments);
+        const pair: Pair = {
+          blocked:
+            !visible(message) ||
+            (typeof name === 'string' && withheldSkills.has(name)),
+        };
         if (block.name === 'skill' && history.skillLoads.size)
           pair.skill = { assistantId: message.id, arguments: block.arguments };
         if (
@@ -938,7 +970,15 @@ export function projectSkillHistory(
   const admittedInputSources = new Set<string>();
   const usedAdmissions = new Set<string>();
   let messages: Message[] | undefined;
+  let withheldSkillCall = false;
   for (const [index, message] of request.messages.entries()) {
+    if (message.role === 'assistant')
+      withheldSkillCall = message.content.some(
+        (block) =>
+          block.type === 'tool-call' &&
+          block.name === 'skill' &&
+          calls.get(message)?.get(block.id)?.blocked,
+      );
     if (replayable.has(message)) {
       // Replay only the empty read call and its exact sanitized result. Old
       // provider reasoning and the enclosing prompt still need their grants.
@@ -976,7 +1016,10 @@ export function projectSkillHistory(
     }
     const catalog = catalogOf(message);
     if (catalog) {
-      const safe = trimCatalog(catalog, allowed);
+      const safe = trimCatalog(
+        catalog,
+        catalog.pins.map((pin) => pin === null || allowed.has(pin)),
+      );
       if (safe !== message) messages ??= request.messages.slice(0, index);
       if (safe) {
         messages?.push(safe);
@@ -990,7 +1033,12 @@ export function projectSkillHistory(
       message.role === 'tool' && message.id
         ? history.skillLoads.get(message.id)
         : undefined;
-    if (!visible(message) || pair?.blocked || (receipt && !pair)) {
+    if (
+      !visible(message) ||
+      pair?.blocked ||
+      (receipt && !pair) ||
+      (withheldSkillCall && repeatedAccountTool(message) === 'skill')
+    ) {
       messages ??= request.messages.slice(0, index);
       continue;
     }
@@ -1016,13 +1064,18 @@ export function projectSkillHistory(
       )
     ) {
       messages ??= request.messages.slice(0, index);
-      const content = message.content.filter(
-        (block) =>
-          block.type !== 'tool-call' ||
-          !calls.get(message)?.get(block.id)?.blocked,
+      const content = message.content.filter((block) =>
+        block.type === 'tool-call'
+          ? !calls.get(message)?.get(block.id)?.blocked
+          : !withheldSkillCall,
       );
       if (!content.length) continue;
-      messages.push({ ...message, content });
+      const { provider, model } = message.source;
+      messages.push({
+        ...message,
+        content,
+        source: { kind: 'model' as const, provider, model },
+      });
     } else {
       const correction = correctionFor(message);
       if (correction && message.role === 'tool') {
@@ -1083,6 +1136,7 @@ export function projectSkillHistory(
     request: messages ? { ...request, messages } : request,
     sources,
     skillLoads,
+    withheldSkills,
   };
 }
 

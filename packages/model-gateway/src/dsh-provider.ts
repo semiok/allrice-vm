@@ -68,6 +68,7 @@ type ManagedGuestModelCall = {
   observeSkillLoadContext?(
     request: GenerateOptions,
     invocation?: AbortSignal,
+    hideLoads?: boolean,
   ): void;
   prepareBrandMediaModelRequest?(request: GenerateOptions): Promise<{
     request: GenerateOptions;
@@ -78,6 +79,10 @@ type ManagedGuestModelCall = {
   prepareTeamModelRequest?(request: GenerateOptions): Promise<
     | ({
         request: GenerateOptions;
+        completeRequest?(
+          request: GenerateOptions,
+          grants: readonly (string | undefined)[],
+        ): GenerateOptions;
         finalize?(
           request: GenerateOptions,
         ): TeamModelProof & { request?: GenerateOptions };
@@ -383,9 +388,9 @@ export class GatewayLlmAdapter extends LlmAdapter {
         signal.throwIfAborted();
         if (managedSelection === undefined && !isModelCallReference(reference))
           throw new ModelGatewayError('BINDING_INVALID');
-        team?.recordDispatch?.();
         validateToolCallIds = team?.validateToolCallIds;
         recordBrandMediaMemory = team?.recordBrandMediaMemory;
+        const skillContext = options;
         if (brand?.memoryFrames?.length) {
           const frames = new Map(
             brand.memoryFrames.map(({ messageId, digest }) => [
@@ -404,17 +409,28 @@ export class GatewayLlmAdapter extends LlmAdapter {
             }),
           };
         }
-      }
-      // The gateway may remove memory-bound history against its live seal.
-      // The Guest cannot use that history as a receipt still visible upstream.
-      this.managed?.observeSkillLoadContext?.(
-        options.messages.some(
-          (message) => MODEL_BRAND_MEDIA_MEMORY_FIELD in message,
+        // Authorization projections may remove the complete native call and
+        // result. Add any proved, request-only correction after all of them.
+        options =
+          projected?.completeRequest?.(options, [
+            selection.teamGrantEpoch,
+            selection.subagentGrantEpoch,
+            selection.brandMediaGrant,
+            selection.skillHistoryFence,
+          ]) ?? options;
+        team?.recordDispatch?.();
+        if (
+          options.messages.some(
+            (message) => MODEL_BRAND_MEDIA_MEMORY_FIELD in message,
+          )
         )
-          ? { ...options, messages: [] }
-          : options,
-        invocation,
-      );
+          this.managed.observeSkillLoadContext?.(
+            skillContext,
+            invocation,
+            true,
+          );
+        else this.managed.observeSkillLoadContext?.(skillContext, invocation);
+      }
       yield* this.streamRequest(
         options,
         signal,

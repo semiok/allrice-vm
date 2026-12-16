@@ -5,8 +5,16 @@ import type {
 } from '@allrice/contracts';
 import type {} from '@deepseek-ai/dsh-compaction/types';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
-import type { GenerateOptions, UserMessage } from '@deepseek-ai/dsh-llm';
-import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import type {
+  GenerateOptions,
+  ToolCallId,
+  UserMessage,
+} from '@deepseek-ai/dsh-llm';
+import type { SessionSeq } from '@deepseek-ai/dsh-session';
+import type {
+  PluginRecord,
+  SessionEvent,
+} from '@deepseek-ai/dsh-session/types';
 
 export type AccountToolDisclosure = Readonly<{
   boundaries: ReadonlySet<string>;
@@ -34,6 +42,13 @@ export function usesBrandMediaMemory(frame: BrandMediaFrame | undefined) {
 
 export type DisclosureKind = 'human-tools' | 'brand-media' | 'goal';
 export const accountHistoryRecord = 'plugin:allrice/account-history-proof';
+export const skillHistoryRecord = 'plugin:allrice/skill-history';
+export type AccountToolDenial = {
+  version: 1;
+  phase: 'tool-denial';
+  assistantSeq: SessionSeq;
+  callSeq: SessionSeq;
+};
 export const accountDisclosurePolicy = 2;
 export const brandMediaCompactionPolicy = 1;
 export const projectedBrandRequests = new WeakSet<GenerateOptions>();
@@ -44,6 +59,192 @@ export function requiresHumanAccountInput(name: string) {
     name === 'materials_project_query' ||
     name.startsWith('mcp__allrice__vocational_')
   );
+}
+
+export function repeatedAccountTool(
+  message: GenerateOptions['messages'][number],
+) {
+  const source = message.role === 'user' && message.source;
+  if (
+    !source ||
+    source.kind !== 'repeat-tool-reminder' ||
+    source.form !== 'notice' ||
+    typeof source.summary !== 'string'
+  )
+    return undefined;
+  const separator = source.summary.lastIndexOf(' × ');
+  return separator > 0 ? source.summary.slice(0, separator) : undefined;
+}
+
+export function admittedAccountSteerTarget({ source }: UserMessage) {
+  if (source.kind !== 'user' || !('rpcId' in source)) return undefined;
+  const principal = source.principal;
+  return principal?.kind === 'allrice-d-entry' &&
+    'steerTargetMessageId' in principal &&
+    typeof principal.steerTargetMessageId === 'string'
+    ? principal.steerTargetMessageId
+    : undefined;
+}
+
+type DeniedHistory = {
+  calls: Map<string, Set<ToolCallId>>;
+  withheld: Set<string>;
+};
+const denialSnapshots = new WeakMap<readonly SessionEvent[], DeniedHistory>();
+
+function readDeniedHistory(
+  events: readonly SessionEvent[],
+  legacyDenial: string,
+): DeniedHistory {
+  const cached = denialSnapshots.get(events);
+  if (cached) return cached;
+  const history: DeniedHistory = { calls: new Map(), withheld: new Set() };
+  const deniedSequences = new Set<number>();
+  let deniedNames = new Set<string>();
+  let currentAssistant:
+    Extract<SessionEvent, { type: 'assistant/message' }> | undefined;
+  function deny(assistantId: string, callId: ToolCallId, name: string) {
+    const calls = history.calls.get(assistantId) ?? new Set<ToolCallId>();
+    calls.add(callId);
+    history.calls.set(assistantId, calls);
+    deniedNames.add(name);
+  }
+  for (const event of events as readonly (SessionEvent | PluginRecord)[]) {
+    switch (event.type) {
+      case 'turn/start':
+      case 'assistant/message':
+        deniedNames = new Set();
+        currentAssistant =
+          event.type === 'assistant/message' ? event : undefined;
+        break;
+      case skillHistoryRecord: {
+        if (
+          !('ignorable' in event) ||
+          event.ignorable !== true ||
+          !event.data ||
+          typeof event.data !== 'object' ||
+          !('version' in event.data) ||
+          event.data.version !== 1 ||
+          !('phase' in event.data) ||
+          event.data.phase !== 'tool-denial' ||
+          !('assistantSeq' in event.data) ||
+          !('callSeq' in event.data) ||
+          typeof event.data.assistantSeq !== 'number' ||
+          typeof event.data.callSeq !== 'number'
+        )
+          break;
+        const { assistantSeq, callSeq } = event.data;
+        const assistant = events[assistantSeq];
+        const call = events[callSeq];
+        if (
+          assistant?.type !== 'assistant/message' ||
+          call?.type !== 'tool/call' ||
+          assistant.seq !== assistantSeq ||
+          call.seq !== callSeq ||
+          assistantSeq >= callSeq ||
+          callSeq >= event.seq ||
+          assistant.data.turn !== call.data.turn ||
+          assistant.data.step !== call.data.step ||
+          !assistant.data.message.content.some(
+            (block) =>
+              block.type === 'tool-call' &&
+              block.id === call.data.callId &&
+              block.name === call.data.name,
+          )
+        )
+          break;
+        deny(assistant.data.message.id, call.data.callId, call.data.name);
+        deniedSequences.add(callSeq);
+        break;
+      }
+      case 'tool/result': {
+        const { message, turn, step } = event.data;
+        const first = message.content[0];
+        if (
+          currentAssistant?.data.turn === turn &&
+          currentAssistant.data.step === step &&
+          message.isError &&
+          message.content.length === 1 &&
+          first?.type === 'text' &&
+          first.text === legacyDenial
+        ) {
+          // Older journals lack the guard record. The exact native refusal
+          // and its owning assistant can only withhold history, never prove
+          // zero side effects or generate a correction for a later turn.
+          const matching = currentAssistant.data.message.content.filter(
+            (block) =>
+              block.type === 'tool-call' && block.id === message.toolCallId,
+          );
+          const call = matching.length === 1 ? matching[0] : undefined;
+          const sourceSeq = event.sourceEventSeqs?.[0];
+          const source =
+            sourceSeq === undefined ? undefined : events[sourceSeq];
+          if (
+            call?.type === 'tool-call' &&
+            requiresHumanAccountInput(call.name) &&
+            (sourceSeq === undefined ||
+              (source?.type === 'tool/call' &&
+                source.data.turn === turn &&
+                source.data.step === step &&
+                source.data.callId === call.id &&
+                source.data.name === call.name))
+          ) {
+            deny(currentAssistant.data.message.id, call.id, call.name);
+            deniedSequences.add(event.seq);
+          }
+        }
+        if (
+          deniedSequences.has(event.seq) ||
+          event.sourceEventSeqs?.some((seq) => deniedSequences.has(seq))
+        ) {
+          history.withheld.add(event.data.message.id);
+          deniedSequences.add(event.seq);
+        }
+        break;
+      }
+      case 'user/message':
+        if (deniedNames.has(repeatedAccountTool(event.data) ?? ''))
+          history.withheld.add(event.data.id);
+        break;
+    }
+  }
+  denialSnapshots.set(events, history);
+  return history;
+}
+
+/** Scope a refusal to the original native occurrence, even if a later
+ * request grants access to the same tool or a different Skill revision. */
+export function redactAccountToolDenials(
+  request: GenerateOptions,
+  events: readonly SessionEvent[],
+  legacyDenial: string,
+): GenerateOptions {
+  const { calls, withheld } = readDeniedHistory(events, legacyDenial);
+  if (!calls.size && !withheld.size) return request;
+  return {
+    ...request,
+    messages: request.messages.flatMap(
+      (message): GenerateOptions['messages'] => {
+        if (message.id && withheld.has(message.id)) return [];
+        if (message.role !== 'assistant') return [message];
+        const denied = calls.get(message.id);
+        if (!denied) return [message];
+        const content = message.content.filter(
+          (block) => block.type === 'tool-call' && !denied.has(block.id),
+        );
+        const { provider, model } = message.source;
+        return content.length
+          ? [
+              {
+                ...message,
+                content,
+                source: { kind: 'model' as const, provider, model },
+              },
+            ]
+          : [];
+      },
+    ),
+  };
 }
 type BrandMediaHistoryIdentity = {
   sessionId: string;
@@ -421,18 +622,13 @@ export function readAccountToolDisclosure(
             hide(id, event.seq);
         } else if (inputKind === 'tool-goal') {
           if (afterRestrictedCall || hidden.has(id)) hide(id, event.seq);
-        } else if (
-          source.kind === 'repeat-tool-reminder' &&
-          source.form === 'notice' &&
-          typeof source.summary === 'string'
-        ) {
-          const separator = source.summary.lastIndexOf(' × ');
-          if (afterMemoryFrame) memorySequences.add(event.seq);
-          if (
-            afterRestrictedCall ||
-            (separator >= 0 && repeated.get(source.summary.slice(0, separator)))
-          )
-            hide(id, event.seq);
+        } else {
+          const repeatedTool = repeatedAccountTool(event.data);
+          if (repeatedTool) {
+            if (afterMemoryFrame) memorySequences.add(event.seq);
+            if (afterRestrictedCall || repeated.get(repeatedTool))
+              hide(id, event.seq);
+          }
         }
         break;
       }

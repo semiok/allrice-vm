@@ -102,7 +102,10 @@ import {
   type DEntryTaskNativeInbox,
 } from '../employee-task-queue.js';
 import type { NativeWebOwner } from '../owner.js';
-import { deferredPromptFact } from '../prompt-observation.js';
+import {
+  deferredPromptFact,
+  waitForPromptFact,
+} from '../prompt-observation.js';
 import {
   accountDiscardTurnPreparation,
   accountStageTurnPreparation,
@@ -365,6 +368,56 @@ export function accountInboxFailureDiagnostic(
     ...(signal.aborted && { cancellationChain: causeChain(signal.reason) }),
   };
 }
+
+/** An insertion notification is only a wake-up. The exact persisted splice
+ * can prove acceptance while the original RPC reply is still in flight. */
+export async function waitForAccountInboxReply<T>(
+  reply: Promise<unknown>,
+  writeJoined: Promise<void>,
+  inserted: () => boolean,
+  readDurable: () => Promise<T | null | undefined>,
+  signal: AbortSignal,
+) {
+  const stop = new AbortController();
+  const watching = AbortSignal.any([signal, stop.signal]);
+  const acknowledged = reply.then(() =>
+    waitForPromptFact(writeJoined, watching),
+  );
+  const observed = (async () => {
+    await waitForPromptFact(writeJoined, watching);
+    // The native observer exposes a local insertion flag. No control RPC
+    // runs while waiting for it or for the original reply.
+    while (!inserted())
+      await delay(25, undefined, { signal: watching, ref: false });
+    watching.throwIfAborted();
+    return await readDurable();
+  })().then<T | void, T | void>(
+    (receipt) => receipt ?? acknowledged,
+    () => acknowledged,
+  );
+  const completion = Promise.race([acknowledged, observed]);
+  // The caller can already be cancelled when the original reply is wired in.
+  void completion.catch(() => {});
+  try {
+    return await waitForPromptFact(completion, signal);
+  } finally {
+    stop.abort();
+  }
+}
+
+type InboxOfferStage =
+  | 'attach'
+  | 'authorize'
+  | 'wire-send'
+  | 'durable-splice'
+  | 'reply'
+  | 'reconcile';
+type InboxOfferTiming = {
+  stage: InboxOfferStage;
+  offsetMs: number;
+  elapsedMs?: number;
+  outcome?: 'ok' | 'absent' | 'error';
+};
 
 export function createAccountHostTaskRuntime(
   input: AccountHostInput,
@@ -983,6 +1036,37 @@ export function createAccountHostTaskRuntime(
         let modelSyncSettled = false;
         let stage = 'authority';
         const started = performance.now();
+        const inboxTimings: InboxOfferTiming[] = [];
+        const inboxIdentity = {
+          executionId: task.id,
+          attemptId: attempt.attemptId,
+        };
+        function startInboxStage(stage: InboxOfferStage) {
+          const at = performance.now();
+          const timing: InboxOfferTiming = {
+            stage,
+            offsetMs: Math.round(at - started),
+          };
+          inboxTimings.push(timing);
+          return (outcome: InboxOfferTiming['outcome']) => {
+            timing.elapsedMs = Math.round(performance.now() - at);
+            timing.outcome = outcome;
+          };
+        }
+        async function measureInboxStage<T>(
+          stage: InboxOfferStage,
+          read: () => Promise<T>,
+        ) {
+          const finish = startInboxStage(stage);
+          try {
+            const value = await read();
+            finish(value == null ? 'absent' : 'ok');
+            return value;
+          } catch (error) {
+            finish('error');
+            throw error;
+          }
+        }
         const reportInboxFailure = (
           phase: string,
           error: unknown,
@@ -990,9 +1074,10 @@ export function createAccountHostTaskRuntime(
           wireError?: Error,
         ) =>
           console.warn('[person-vm] account native inbox result unconfirmed', {
-            executionId: task.id,
+            ...inboxIdentity,
             stage: phase,
             elapsedMs: Math.round(performance.now() - started),
+            inboxTimings,
             ...accountInboxFailureDiagnostic(error, active, wireError),
           });
         const settleModelSync = async (writer?: AbortSignal) => {
@@ -1370,12 +1455,16 @@ export function createAccountHostTaskRuntime(
                 checking: AbortSignal,
                 messageId?: string,
               ) =>
-                readAccountDispatchReceipt(
-                  read,
-                  task,
-                  checking,
-                  messageId,
-                ).catch((error: unknown) => {
+                measureInboxStage('reconcile', async () => {
+                  const receipt = await readAccountDispatchReceipt(
+                    read,
+                    task,
+                    checking,
+                  );
+                  return messageId && receipt?.messageId !== messageId
+                    ? null
+                    : receipt;
+                }).catch((error: unknown) => {
                   reportInboxFailure('inbox-reconcile', error, checking);
                   return undefined;
                 });
@@ -1622,17 +1711,99 @@ export function createAccountHostTaskRuntime(
                 );
               }
               let joinedScope = false;
+              let reply: Promise<unknown> | undefined;
+              let replyPending = false;
+              let insertedMessageId: string | undefined;
+              let finishDurable: ReturnType<typeof startInboxStage> | undefined;
+              let durable:
+                ReturnType<typeof readAccountDispatchReceipt> | undefined;
+              const readDurable = () => {
+                if (durable) return durable;
+                const read = (async () => {
+                  const checking = recoverySignal();
+                  try {
+                    if (observer.inserted())
+                      insertedMessageId =
+                        await observer.readInsertedMessageId(checking);
+                    const proof = await readAccountDispatchReceipt(
+                      readPinnedInbox,
+                      task,
+                      checking,
+                    );
+                    const receipt =
+                      insertedMessageId &&
+                      proof?.messageId !== insertedMessageId
+                        ? null
+                        : proof;
+                    finishDurable?.(receipt ? 'ok' : 'absent');
+                    return receipt;
+                  } catch (error) {
+                    finishDurable?.('error');
+                    throw error;
+                  }
+                })();
+                durable = read;
+                // An early miss or transport error does not outlive the
+                // original reply. Only a positive witness is reusable.
+                void read.then(
+                  (receipt) => {
+                    if (!receipt) durable = undefined;
+                  },
+                  () => {
+                    durable = undefined;
+                  },
+                );
+                return read;
+              };
+              const confirmed = (
+                receipt: NonNullable<Awaited<typeof durable>>,
+              ) => {
+                markInboxAccepted();
+                const identity = {
+                  ...inboxIdentity,
+                  receiptId: receipt.receiptId,
+                  cursor: receipt.cursor,
+                };
+                const log = (event: string, error?: unknown) =>
+                  console.info(event, {
+                    ...identity,
+                    inboxTimings,
+                    replyPending,
+                    ...(error === undefined
+                      ? {}
+                      : accountInboxFailureDiagnostic(error, signal)),
+                  });
+                log('[person-vm] account native inbox confirmed');
+                if (replyPending)
+                  void reply?.then(
+                    () => log('[person-vm] account native inbox reply settled'),
+                    (error: unknown) =>
+                      log(
+                        '[person-vm] account native inbox reply settled',
+                        error,
+                      ),
+                  );
+                return receipt;
+              };
               const offer = (async () => {
                 stage = 'inbox-offer';
                 const deadline = AbortSignal.timeout(nativeInboxOfferMs);
+                const stopUnsent = new AbortController();
                 const active = AbortSignal.any([
                   signal,
                   owner.revoked,
                   owner.jobExited,
                   deadline,
+                  stopUnsent.signal,
                 ]);
-                await assertAttached(active);
+                await measureInboxStage('attach', async () => {
+                  await assertAttached(active);
+                  return true;
+                });
                 const offering = beginInboxOffer(active);
+                const writeJoined = deferredPromptFact<void>();
+                let authorizing: Promise<void> | undefined;
+                let finishReply: ReturnType<typeof startInboxStage> | undefined;
                 let rejectedBeforeSend: { error: unknown } | undefined;
                 const authorize = authorizeOffer(
                   offering,
@@ -1648,26 +1819,70 @@ export function createAccountHostTaskRuntime(
                   },
                 );
                 const wire: PromptOfferWire = {
-                  authorize: (send) =>
-                    authorize(() => {
+                  authorize: (send) => {
+                    const finish = startInboxStage('authorize');
+                    authorizing = authorize(() => {
+                      const finishSend = startInboxStage('wire-send');
                       offered = true;
                       try {
                         send();
+                        finishSend('ok');
+                        finishDurable = startInboxStage('durable-splice');
+                        finishReply = startInboxStage('reply');
+                      } catch (error) {
+                        finishSend('error');
+                        throw error;
                       } finally {
                         provedLocalFailure =
                           wire.destroyedBeforeWrite?.() === true;
                       }
-                    }).catch((error: unknown) => {
-                      if (!offered) rejectedBeforeSend = { error };
-                      throw error;
-                    }),
+                    }).then(
+                      () => {
+                        finish('ok');
+                        writeJoined.resolve();
+                      },
+                      (error: unknown) => {
+                        finish('error');
+                        writeJoined.resolve();
+                        if (!offered) rejectedBeforeSend = { error };
+                        throw error;
+                      },
+                    );
+                    return authorizing;
+                  },
                 };
                 try {
-                  await withAccountPromptOfferWire(wire, () =>
+                  replyPending = true;
+                  reply = withAccountPromptOfferWire(wire, () =>
                     scope.invoke(invocation, offering),
+                  ).then(
+                    (value) => {
+                      replyPending = false;
+                      finishReply?.('ok');
+                      if (!offered) throw unavailable();
+                      return value;
+                    },
+                    (error: unknown) => {
+                      replyPending = false;
+                      finishReply?.('error');
+                      throw error;
+                    },
+                  );
+                  const durableReceipt = await waitForAccountInboxReply(
+                    reply,
+                    writeJoined.promise,
+                    observer.inserted,
+                    readDurable,
+                    offering,
                   );
                   if (!offered) throw unavailable();
+                  if (durableReceipt) return confirmed(durableReceipt);
                 } catch (error) {
+                  // A lost socket can precede the first write even after the
+                  // authorization transaction started. Close the write gate
+                  // and join that transaction before any A4 state change.
+                  if (!offered) stopUnsent.abort(error);
+                  await authorizing?.catch(() => {});
                   if (!offered && deadline.aborted && stagingSent)
                     throw Error(turnPreparationExpired, {
                       cause: deadline.reason,
@@ -1690,14 +1905,14 @@ export function createAccountHostTaskRuntime(
                   if (!signal.aborted) {
                     // An exact durable splice can keep the original scope
                     // serving tools while the acknowledged input runs.
-                    const receipt = await reconcileReceipt(
-                      readPinnedInbox,
-                      recoverySignal(),
-                    );
-                    if (receipt) {
-                      markInboxAccepted();
-                      return receipt;
-                    }
+                    const receipt =
+                      (await durable?.catch(() => undefined)) ??
+                      (await reconcileReceipt(
+                        readPinnedInbox,
+                        recoverySignal(),
+                        insertedMessageId,
+                      ));
+                    if (receipt) return confirmed(receipt);
                   }
                   if (terminal && !provedLocalFailure) {
                     // Preserve the original execute principal and let the
@@ -1738,10 +1953,7 @@ export function createAccountHostTaskRuntime(
                   readCurrentInbox,
                   checking,
                 );
-                if (receipt) {
-                  markInboxAccepted();
-                  return receipt;
-                }
+                if (receipt) return confirmed(receipt);
                 // The supervisor can retry the journal check after this
                 // scope joins. Model sync must also be reconciled before replay.
                 if (await settleModelSync()) {
@@ -1769,31 +1981,14 @@ export function createAccountHostTaskRuntime(
               });
               if (reconciled) return reconciled;
               stage = 'inbox-receipt';
-              const messageId = await observer
-                .readInsertedMessageId(signal)
-                .catch((error: unknown) => {
-                  signal.throwIfAborted();
-                  console.warn(
-                    '[person-vm] native prompt insertion receipt unavailable',
-                    {
-                      executionId: task.id,
-                      ...accountInboxFailureDiagnostic(error, signal),
-                    },
-                  );
-                  return undefined;
-                });
               // This fact only reconciles the already offered attempt. Its
               // durable acceptance still goes through the current A3/A4
               // writer. The private read needs the exact original Guest.
               try {
-                const receipt = await readAccountDispatchReceipt(
-                  readPinnedInbox,
-                  task,
-                  signal,
-                  messageId,
-                );
+                const early = await durable?.catch(() => undefined);
+                const receipt = early ?? (await readDurable());
                 if (!receipt) throw unavailable();
-                return receipt;
+                return confirmed(receipt);
               } catch (error) {
                 if (terminal) terminal.unconfirmed = true;
                 reportInboxFailure(stage, error, signal);
@@ -1801,9 +1996,9 @@ export function createAccountHostTaskRuntime(
                   const receipt = await reconcileReceipt(
                     readCurrentInbox,
                     recoverySignal(),
-                    messageId,
+                    insertedMessageId,
                   );
-                  if (receipt) return receipt;
+                  if (receipt) return confirmed(receipt);
                 }
                 throw error;
               }
@@ -1836,9 +2031,10 @@ export function createAccountHostTaskRuntime(
           // The scope is still tracked independently if its join failed.
           // There is no inbox effect to hold this task's slot for.
           console.warn('[person-vm] native prompt preparation failed', {
-            executionId: task.id,
+            ...inboxIdentity,
             stage,
             elapsedMs: Math.round(performance.now() - started),
+            inboxTimings,
             ...accountInboxFailureDiagnostic(error, signal),
             code:
               error instanceof PersonVmError
