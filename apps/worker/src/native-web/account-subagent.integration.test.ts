@@ -1,7 +1,8 @@
 import { randomBytes, randomUUID } from 'node:crypto';
-import { realpath, rm } from 'node:fs/promises';
+import { mkdtemp, realpath, rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   DEntryDelegationToolName,
@@ -11,6 +12,7 @@ import {
   dEntryEmployeeAgentPresetId,
   employeeSkillAuthorTool,
   vocationalManagedTools,
+  type DEntryAccountHostKey,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import {
@@ -24,10 +26,12 @@ import {
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
+  dEntryTeamReturnRequestId,
   isDEntryNativeRunJournalCurrent,
   listDEntryNativeRunCandidates,
   manageOfficialVocationalSkill,
   publishDEntryNativeRunTerminal,
+  readDEntryTeamReturns,
   readPlatformModelSettings,
   readOfficialSkillSources,
   saveDEntryAccountModelSelection,
@@ -42,11 +46,19 @@ import {
   readSubagentPlugin,
   readSubagentPluginGrant,
 } from '@allrice/database/subagent-plugin';
-import { changeTeamTaskPlugin } from '@allrice/database/team-task-plugin';
+import {
+  changeTeamTaskPlugin,
+  readTeamTaskPluginGrant,
+} from '@allrice/database/team-task-plugin';
+import {
+  installPrincipalSkillProvider,
+  PrincipalSkillClient,
+} from '../../../../packages/d-entry-principal/src/skill-provider.js';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import {
   accountRootModelRoutingProof,
   createDshGatewayProvider,
+  GatewayLlmAdapter,
   createModelGateway,
   createOwnedModelTransport,
   createPostgresModelGatewayStore,
@@ -55,14 +67,27 @@ import {
   type GatewayProvider,
   type ModelCallBinding,
 } from '@allrice/model-gateway';
+import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
+import AgentLoop from '@deepseek-ai/dsh-agent-loop';
+import { Context } from '@deepseek-ai/cordis';
+import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import ToolRuntime from '@deepseek-ai/dsh-tools';
+import SkillRegistry from '@deepseek-ai/dsh-skill';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
-import {
+import LlmRuntime, {
+  createUserMessage,
   ReasoningEffortId,
   resolveRetryPolicy,
   ToolCallId,
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm';
-import { SessionId } from '@deepseek-ai/dsh-session';
+import SessionStore, {
+  appendPluginRecord,
+  SessionId,
+  SessionLogOffset,
+} from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
@@ -82,6 +107,18 @@ import { dEntryNativeRunJournalSelection } from '../person-vm/retained-native-ru
 import type { NativeInboxLookup } from './account-guest-control.js';
 import { resolveAccountModelRoute } from './account-model-selection.js';
 import { withAccountPromptScope } from './account-prompt-scope.js';
+import { nativeInboxFacts } from './account-capabilities/native-proof.js';
+import { skillHistoryRecord } from './account-capabilities/skill-history.js';
+import { createAccountDelegationToolFence } from './account-capabilities/team-lease.js';
+import {
+  installAccountEmployeeTools,
+  loadAccountEmployeeToolModules,
+} from './account-employee-tool-guard.js';
+import {
+  lockAccountTeamHistory,
+  prepareAccountTeamReturn,
+  teamReturnInstruction,
+} from './account-team-return-authority.js';
 import { createAccountTaskObserver } from './account-task-observer.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import { waitForPromptFact } from './prompt-observation.js';
@@ -878,14 +915,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     id,
                     name: 'skill',
                     argumentsDelta: JSON.stringify({
-                      name:
-                        missing && index > 0
+                      name: missing
+                        ? index > 0
                           ? 'missing-fixture-skill'
-                          : market.name,
+                          : industrySkill
+                        : market.name,
                     }),
                   }));
                 } else {
-                  expect(missing).toBe(false);
                   expect(skillBatch.childCalls).toBe(2);
                   chunks = [
                     {
@@ -1041,15 +1078,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       { timeout: 8_000 },
                     )
                     .toMatchObject({
-                      reason: missing
-                        ? {
-                            kind: 'aborted',
-                            reason: {
-                              kind: 'hook',
-                              reason: 'SKILL_LOAD_LIMIT',
-                            },
-                          }
-                        : { kind: 'completed' },
+                      reason: { kind: 'completed' },
                       skillResults: callIds.map((callId, index) =>
                         expect.objectContaining({
                           callId,
@@ -1468,11 +1497,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     terminal?.reason ===
                       (candidate.runId === task.id
                         ? terminalReason
-                        : skillBatch?.missing &&
-                            candidate.attempt.sessionId ===
-                              reinstallation.childId
-                          ? 'aborted'
-                          : 'completed') &&
+                        : 'completed') &&
                     publishDEntryNativeRunTerminal(
                       candidate,
                       terminal,
@@ -1814,14 +1839,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           missing,
           rootCalls: 0,
           childCalls: 0,
-          callIds: Array.from({ length: missing ? 3 : 10 }, () =>
+          callIds: Array.from({ length: missing ? 5 : 10 }, () =>
             ToolCallId(randomUUID()),
           ),
         };
         skillBatch = batch;
         await prompt('请原来的子智能体再核对一次市场技能。');
         skillBatch = undefined;
-        const expectedCalls = missing ? 1 : 2;
+        const expectedCalls = 2;
         expect(batch.childCalls).toBe(expectedCalls);
         const calls = childCalls.slice(beforeBatch);
         expect(calls).toHaveLength(expectedCalls);
@@ -1869,6 +1894,776 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         vi.restoreAllMocks();
         vi.unstubAllEnvs();
         await isolated.close();
+      }
+    }
+  },
+);
+
+it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
+  'deduplicates two governed Skills on a sealed Team return and bounds historical authorization SQL',
+  { timeout: 60_000 },
+  async () => {
+    const signal = AbortSignal.timeout(55_000);
+    const isolated = await createRuntimeFixtureDatabase();
+    const { db } = isolated;
+    const databaseRead = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
+    const ctx = new Context();
+    const root = await mkdtemp(join(tmpdir(), 'allrice-team-skill-'));
+    const lifetime = new AbortController();
+    let server: ReturnType<typeof createServer> | undefined;
+    try {
+      const { user, org, workspace } = await createRunAuthorityFixture(db, {
+        configure: false,
+      });
+      await db`insert into allrice_settings(scope_type,key,value)
+        values ('system', ${dEntryReleasePolicyKey}, ${db.json({
+          revision: randomUUID(),
+          defaultGeneration: '3.x',
+          selections: [{ organizationId: org, personId: user }],
+        })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+      const login = await createSession(user);
+      const context = await authenticateSession(login.token, {
+        organizationId: org,
+        workspaceId: workspace,
+      });
+      if (!context?.sessionId) throw Error('Missing Team fixture login');
+      const loginId = context.sessionId;
+      const host: DEntryAccountHostKey = {
+        organizationId: org,
+        personId: user,
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        leaseEpoch: 1,
+        generation: randomUUID(),
+      };
+      const createEmployee = (name: string) =>
+        createEmployeeInstance(context, {
+          expectedOwnerId: user,
+          workspaceId: workspace,
+          requestId: randomUUID(),
+          profile: { name },
+        });
+      const leader = await createEmployee('Team lead');
+      const colleague = await createEmployee('Team member');
+      await db`insert into person_virtual_machines
+        (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+        values (${user},${host.vmId},${org},'running','warm',true,${host.instanceId},1,'{}')`;
+      await db`insert into allrice_d_entry_account_hosts
+        (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+        values (${user},${org},${host.vmId},${host.instanceId},1,${host.generation},'running',${randomUUID()},clock_timestamp())`;
+      async function makeRoot(employee: typeof leader, name: string) {
+        const thread = await createChatSession(
+          context!,
+          {
+            workspaceId: workspace,
+            employeeInstanceId: employee.id,
+            title: name,
+          },
+          { executionGeneration: '4.0' },
+        );
+        const identity = await requireEmployeePanelsAccess(
+          context!,
+          {
+            workspaceId: workspace,
+            employeeInstanceId: employee.id,
+            threadId: thread.id,
+          },
+          db,
+        );
+        const preset = {
+          employeeRevision: identity.employeeRevision,
+          employeeVersionId: identity.employeeVersionId,
+          agentPreset: dEntryEmployeeAgentPresetId(
+            employee.id,
+            identity.employeeRevision,
+            identity.employeeVersionId,
+          ),
+        };
+        const address = {
+          vmId: host.vmId,
+          personId: user,
+          organizationId: org,
+          workspaceId: workspace,
+          employeeInstanceId: employee.id,
+          threadId: thread.id,
+          nativeWorkspaceId: randomUUID(),
+          cwd: '/work/employees/' + employee.id,
+        };
+        const binding = await db.begin(async (tx) => {
+          await claimDEntryEmployeeSessionRoot(tx, address, {
+            ...preset,
+            instructions: name,
+          });
+          return pinDEntryEmployeeSession(tx, {
+            ...address,
+            preset,
+            nativeSessionId: randomUUID(),
+            parentNativeSessionId: null,
+          });
+        });
+        return { binding, identity };
+      }
+      const lead = await makeRoot(leader, 'Team lead');
+      const member = await makeRoot(colleague, 'Team member');
+      await changeTeamTaskPlugin(
+        context,
+        { ...lead.identity, threadId: null },
+        {
+          operation: 'install',
+          revision: 0,
+          employeeIds: [lead.binding.employeeInstanceId],
+        },
+        signal,
+        db,
+      );
+      const grant = await db.begin((tx) =>
+        readTeamTaskPluginGrant(tx, lead.binding),
+      );
+      if (!grant) throw Error('Missing Team grant');
+      const authorization = { grantEpoch: grant, preferenceRevision: 1 };
+      const queue = createDEntryTaskQueue(db, createDEntryAccountHostStore(db));
+      await queue.configureAccount(user, 2);
+
+      await ctx.plugin(AgentRegistry);
+      await ctx.plugin(jsonl, { root, compression: 'none' });
+      await ctx.plugin(SessionStore);
+      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SystemPrompt, {});
+      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(LlmRuntime);
+      await ctx.plugin(SkillRegistry);
+      await ctx.plugin(AgentLoop, {});
+      ctx.provide('shellEnv', { collect: () => ({}) });
+      ctx.provide('sandboxPolicy', { resolve: () => ({ mode: 'read-only' }) });
+      ctx.provide('workingDirectory', {
+        ensure: async () => root,
+      } as unknown as Context['workingDirectory']);
+      const bindings = new Map(
+        [lead, member].map(({ binding }) => [binding.nativeSessionId, binding]),
+      );
+      const delegation = createAccountDelegationToolFence();
+      ctx.on(
+        'agent/inbox/claimed',
+        ({ agent, message, turn }) => delegation.claimed(agent, message, turn),
+        { global: true },
+      );
+      ctx.on(
+        'session/event',
+        (session, event) => {
+          const agent = ctx.agents.get(session.id);
+          if (agent?.session === session && event.type === 'turn/end')
+            delegation.finished(agent, event.data.turn);
+        },
+        { global: true },
+      );
+      const names = ['campaign-plan', 'doc-coauthoring'];
+      const catalog = names.map((name, index) => ({
+        name,
+        description: 'Managed instructions for ' + name,
+        revision: 'sha256:' + String(index + 1).repeat(64),
+        userInvocable: true,
+        modelInvocable: true,
+      }));
+      const reads: string[] = [];
+      function skillScope(scopeId: string, participant: typeof lead) {
+        const abort = new AbortController();
+        const skills = new PrincipalSkillClient(
+          scopeId,
+          abort.signal,
+          (frame) => {
+            if (frame.type !== 'skill-read') return;
+            if (frame.read.kind === 'list') {
+              skills.receive({
+                type: 'skill-result',
+                id: frame.id,
+                result: {
+                  kind: 'catalog',
+                  entries: catalog,
+                  fence: 'sha256:' + 'f'.repeat(64),
+                },
+              });
+            } else {
+              reads.push(frame.read.name);
+              skills.receive({
+                type: 'skill-result',
+                id: frame.id,
+                result: {
+                  kind: 'body',
+                  content: 'Verified body for ' + frame.read.name,
+                },
+              });
+            }
+          },
+          principal.invalidate,
+        );
+        return {
+          issue: {
+            access: 'execute' as const,
+            identity: participant.identity,
+            root: {
+              nativeSessionId: participant.binding.nativeSessionId,
+              rootBindingRef: 'team-root',
+              rootOriginDigest: 'team-origin',
+            },
+            scopeId,
+          },
+          abort,
+          skills,
+          current: <T>(read: () => Promise<T>) => read(),
+        };
+      }
+      const scopes = new Map<string, ReturnType<typeof skillScope>>();
+      const principal = installPrincipalSkillProvider(ctx, scopes);
+      ctx.provide('allricePrincipal', {
+        skills: principal,
+      } as unknown as Context['allricePrincipal']);
+      await ctx.inject(['skills', 'agents', 'tools'], () => {});
+      const tools = await installAccountEmployeeTools(ctx, {
+        modules: await loadAccountEmployeeToolModules(import.meta.filename),
+        plugins: [
+          { name: '@deepseek-ai/dsh-tool-bash' },
+          {
+            name: '@deepseek-ai/dsh-tool-todo',
+            config: { allowParallelInProgress: true },
+          },
+          { name: '@deepseek-ai/dsh-tool-skill' },
+        ],
+        readToolTurn: (id) => {
+          const agent = ctx.agents.get(SessionId(id));
+          return agent && delegation.blocks(agent) ? 'other' : 'human';
+        },
+        teamReturnHistory: delegation.returnHistory,
+        lifetime: lifetime.signal,
+        appendSkillHistory: (session, record) =>
+          appendPluginRecord(session, skillHistoryRecord, record),
+        async readCurrent(agent, active) {
+          active.throwIfAborted();
+          const binding = bindings.get(agent.id);
+          if (!binding) throw Error('Unknown Team fixture agent');
+          return { binding, revoked: lifetime.signal };
+        },
+        linux: {
+          async run() {
+            throw Error('Unexpected shell call');
+          },
+        },
+        writes: {
+          async register() {
+            throw Error('Unexpected external write');
+          },
+          async finish() {
+            throw Error('Unexpected external receipt');
+          },
+        },
+      });
+      const loaded = names.map(() => ToolCallId(randomUUID()));
+      const repeated = names.map(() => ToolCallId(randomUUID()));
+      const returns: GatewayModelInput[] = [];
+      let leadRequests = 0;
+      const upstreamError = deferred<never>();
+      void upstreamError.promise.catch(() => undefined);
+      server = createServer((request, response) => {
+        void (async () => {
+          const chunks: Buffer[] = [];
+          for await (const chunk of request) chunks.push(chunk);
+          const input = JSON.parse(
+            Buffer.concat(chunks).toString(),
+          ) as GatewayModelInput;
+          const history = JSON.stringify(input.messages);
+          const memberTurn = history.includes('Send the team confirmation');
+          const requestNumber = memberTurn ? 0 : ++leadRequests;
+          if (requestNumber >= 3) returns.push(input);
+          const callIds =
+            requestNumber === 1
+              ? loaded
+              : requestNumber === 3
+                ? repeated
+                : undefined;
+          const frames = callIds
+            ? callIds.flatMap((id, index) => {
+                const call = {
+                  type: 'tool-call',
+                  id,
+                  name: 'skill',
+                  arguments: JSON.stringify({ name: names[index] }),
+                };
+                return [
+                  { type: 'block-start', index, blockType: 'tool-call' },
+                  {
+                    type: 'tool-call-delta',
+                    index,
+                    id,
+                    name: call.name,
+                    argumentsDelta: call.arguments,
+                  },
+                  { type: 'block-end', index, block: call },
+                ];
+              })
+            : [
+                { type: 'block-start', index: 0, blockType: 'text' },
+                {
+                  type: 'text-delta',
+                  index: 0,
+                  text: memberTurn ? 'Confirmed 42' : 'Completed',
+                },
+              ];
+          response.end(
+            [
+              ...frames,
+              {
+                type: 'finish',
+                reason: { kind: callIds ? 'tool-calls' : 'stop' },
+              },
+            ]
+              .map((frame) => JSON.stringify(frame))
+              .join('\n') + '\n',
+          );
+        })().catch((error: unknown) => {
+          upstreamError.reject(error);
+          response.destroy();
+        });
+      });
+      const provider = 'fixture';
+      const model = 'team-return-model';
+      ctx.llm.registerAdapter(
+        [provider],
+        new GatewayLlmAdapter(await listen(server), 'test', {
+          provider,
+          model,
+          lifetime: lifetime.signal,
+          modelInfo: {
+            provider,
+            id: model,
+            name: model,
+            toolUpdate: 'in-history',
+            systemPromptUpdate: 'in-history',
+          },
+          prepareTeamModelRequest: tools.prepareTeamModelRequest,
+          prepareSkillHistory: tools.prepareSkillHistory,
+          observeSkillLoadContext: tools.observeSkillLoadContext,
+          resolveCallReference: async () => 'a'.repeat(43),
+        }),
+      );
+      const open = async (participant: typeof lead) =>
+        (
+          await ctx.agents.create({
+            sessionId: SessionId(participant.binding.nativeSessionId),
+            agentOptions: { provider, model },
+          })
+        ).agent;
+      const leadAgent = await open(lead);
+      const memberAgent = await open(member);
+
+      async function arm(taskId: string) {
+        const ticket = await queue.reserve(host);
+        if (ticket?.id !== taskId)
+          throw Error('Expected the reserved Team fixture task');
+        const task = await queue.arm(host, ticket, 'dispatch');
+        if (!task?.attempt) throw Error('Missing dispatch attempt');
+        return task;
+      }
+      async function offer(
+        task: DEntryTaskClaim,
+        agent: Agent,
+        participant: typeof lead,
+        text: string,
+      ) {
+        if (task.source !== 'prompt' && task.source !== 'delegation')
+          throw Error('Unexpected Team fixture input source');
+        const scopeId = task.attempt!.attemptId;
+        const scope = skillScope(scopeId, participant);
+        scopes.set(scopeId, scope);
+        try {
+          agent.send(
+            createUserMessage({
+              content: [{ type: 'text', text }],
+              source: {
+                kind: 'user',
+                rpcId: task.requestId,
+                principal: {
+                  kind: 'allrice-d-entry',
+                  scopeId,
+                  identity: participant.identity,
+                },
+              },
+            }),
+            'next-turn',
+            true,
+          );
+          await waitForPromptFact(
+            Promise.race([agent.whenIdle(), upstreamError.promise]),
+            signal,
+          );
+          expect(await ctx.sessions.flush(agent.session)).toBe(true);
+          const accepted = nativeInboxFacts(
+            {
+              events: agent.session.snapshotEvents(),
+              inheritedEventCount: SessionLogOffset(0),
+            },
+            { source: task.source, requestId: task.requestId, scopeId },
+          );
+          expect(
+            accepted?.terminal,
+            JSON.stringify(agent.session.snapshotEvents().slice(-6)),
+          ).toBe('succeeded');
+          if (!accepted) throw Error('Missing native receipt');
+          const receipt = { ...accepted, receiptId: accepted.messageId };
+          expect(await queue.accepted(host, task, receipt)).toBe(true);
+          return receipt;
+        } finally {
+          scopes.delete(scopeId);
+          scope.abort.abort();
+        }
+      }
+      async function runState(
+        task: DEntryTaskClaim,
+        state: 'running' | 'succeeded',
+      ) {
+        await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+          values (${task.id},${org},${workspace},${user},${state},'{}') on conflict (id) do update set state=excluded.state`;
+      }
+      const first = await queue.enqueuePrompt(
+        context,
+        lead.binding,
+        {
+          requestId: randomUUID(),
+          input: { text: 'Load the two skills' },
+        },
+        signal,
+      );
+      const firstTask = await arm(first.id);
+      const firstReceipt = await offer(
+        firstTask,
+        leadAgent,
+        lead,
+        'Load the two skills',
+      );
+      await runState(firstTask, 'running');
+      await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+        values (${first.id},${db.json({
+          employee: {
+            session: lead.binding,
+            rootNativeSessionId: leadAgent.id,
+          },
+          source: { kind: 'human', loginSessionId: loginId },
+        })})`;
+      const memberRequestId = randomUUID();
+      const origin = {
+        runId: first.id,
+        nativeSessionId: leadAgent.id,
+        callId: randomUUID(),
+      };
+      const assignment = {
+        sessionId: memberAgent.id,
+        requestId: memberRequestId,
+        mode: 'queue',
+        content: [{ type: 'text', text: 'Send the team confirmation' }],
+      };
+      const delegated = await queue.enqueueDelegation(
+        host,
+        member.binding,
+        {
+          requestId: memberRequestId,
+          input: {
+            delegation: origin,
+            teamReturnAuthorization: authorization,
+            request: assignment,
+          },
+        },
+        signal,
+      );
+      const memberTask = await arm(delegated.id);
+      const memberReceipt = await offer(
+        memberTask,
+        memberAgent,
+        member,
+        'Send the team confirmation',
+      );
+      await runState(memberTask, 'succeeded');
+      await runState(firstTask, 'succeeded');
+      expect(
+        await queue.terminal(
+          host,
+          memberTask,
+          'succeeded',
+          memberReceipt.receiptId,
+          memberReceipt,
+        ),
+      ).toBe(true);
+      expect(
+        await queue.terminal(
+          host,
+          firstTask,
+          'succeeded',
+          firstReceipt.receiptId,
+          firstReceipt,
+        ),
+      ).toBe(true);
+
+      const [delivery] = await readDEntryTeamReturns(db, host, first.id);
+      if (!delivery) throw Error('Missing terminal Team delivery');
+      const reply = memberAgent.session
+        .deriveMessages()
+        .findLast((message) => message.role === 'assistant');
+      expect(reply?.content).toContainEqual({
+        type: 'text',
+        text: 'Confirmed 42',
+      });
+      const reportText =
+        teamReturnInstruction +
+        '\n' +
+        JSON.stringify({
+          originatingRunId: first.id,
+          reports: [
+            {
+              delegationId: delegated.id,
+              employee: 'Team member',
+              status: 'succeeded',
+              task: 'Confirm',
+              result: 'Confirmed 42',
+            },
+          ],
+        });
+      const returnRow = await queue.enqueueTeamReturn(
+        host,
+        delivery,
+        reportText,
+        grant,
+        [delegated.id],
+        async () => true,
+        signal,
+      );
+      const returnTask = await arm(returnRow.id);
+      expect(returnTask.source).toBe('delegation');
+      const prepared = await prepareAccountTeamReturn(
+        async (use) => {
+          const { result } = await db.begin(async (tx) => ({
+            result: await use(signal, tx),
+          }));
+          return result;
+        },
+        host,
+        lead.binding,
+        returnTask,
+        async () => ({ enabled: true, revision: 1 }),
+        signal,
+      );
+      if (!prepared) throw Error('Missing sealed Team report');
+      await db.begin((tx) => prepared.assertBeforeOffer(tx, signal));
+      delegation.prepare(
+        leadAgent.id,
+        returnTask.attempt!.attemptId,
+        returnTask.requestId,
+        prepared.history,
+      );
+      const returnReceipt = await offer(
+        returnTask,
+        leadAgent,
+        lead,
+        prepared.text,
+      );
+      await runState(returnTask, 'succeeded');
+      expect(
+        await queue.terminal(
+          host,
+          returnTask,
+          'succeeded',
+          returnReceipt.receiptId,
+          returnReceipt,
+        ),
+      ).toBe(true);
+
+      expect(returns).toHaveLength(2);
+      expect(returns[0]!.tools).toContainEqual(
+        expect.objectContaining({ name: 'skill' }),
+      );
+      expect(returns[0]!.messages).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: returnReceipt.messageId }),
+          ...loaded.map((id, index) =>
+            expect.objectContaining({
+              role: 'tool',
+              toolCallId: id,
+              isError: false,
+              content: [
+                expect.objectContaining({
+                  text: expect.stringContaining(
+                    'Verified body for ' + names[index],
+                  ),
+                }),
+              ],
+            }),
+          ),
+        ]),
+      );
+      const events = leadAgent.session.snapshotEvents();
+      expect(events.filter(({ type }) => type === 'turn/end')).toMatchObject(
+        [1, 2].map((turn) => ({
+          data: { turn, reason: { kind: 'completed' } },
+        })),
+      );
+      expect(
+        events.filter(
+          (event) => event.type === 'tool/result' && event.data.turn === 2,
+        ),
+      ).toMatchObject(
+        repeated.map((toolCallId) => ({
+          data: {
+            message: { toolCallId, isError: true },
+            error: { code: 'SKILL_ALREADY_LOADED' },
+          },
+        })),
+      );
+      expect(reads).toEqual(names);
+
+      // The first sample uses the real accepted report above. Seed more terminal
+      // histories with distinct run/member pairs and two original login sessions.
+      const anotherLogin = await createSession(user);
+      const original = await authenticateSession(anotherLogin.token, {
+        organizationId: org,
+        workspaceId: workspace,
+      });
+      if (!original?.sessionId) throw Error('Missing second original login');
+      const extra = Array.from({ length: 49 }, () => ({
+        runId: randomUUID(),
+        preferenceRevision: 1,
+        memberIds: [randomUUID()],
+      }));
+      const fixtures = extra.flatMap(({ runId, memberIds }, index) => {
+        const originalLoginId = index % 2 ? original.sessionId! : loginId;
+        function row(binding: DEntryEmployeeSessionBinding, offset: number) {
+          const position = 100 + index * 3 + offset;
+          return {
+            person_id: user,
+            organization_id: org,
+            vm_id: host.vmId,
+            workspace_id: workspace,
+            employee_instance_id: binding.employeeInstanceId,
+            thread_id: binding.threadId,
+            native_session_id: binding.nativeSessionId,
+            login_session_id: originalLoginId,
+            position,
+            dispatch_position: position,
+            state: 'succeeded',
+            native_message_id: randomUUID(),
+            native_cursor: position,
+          };
+        }
+        return [
+          {
+            ...row(lead.binding, 0),
+            id: runId,
+            source: 'prompt',
+            request_id: randomUUID(),
+            input: db.json({}),
+          },
+          {
+            ...row(lead.binding, 1),
+            id: randomUUID(),
+            source: 'delegation',
+            request_id: dEntryTeamReturnRequestId(runId),
+            input: db.json({
+              teamReturnToLead: true,
+              teamReturnDisclosedMemberIds: memberIds,
+              teamReturnAuthorization: authorization,
+            }),
+          },
+          {
+            ...row(member.binding, 2),
+            id: memberIds[0]!,
+            source: 'delegation',
+            request_id: randomUUID(),
+            input: db.json({
+              delegation: { runId, nativeSessionId: leadAgent.id },
+              teamReturnAuthorization: authorization,
+            }),
+          },
+        ];
+      });
+      await db`insert into allrice_d_entry_task_queue ${db(fixtures)}`;
+      const reports = [prepared.history, ...extra];
+      function checkHistory(
+        requested: typeof reports,
+        options?: Parameters<typeof lockAccountTeamHistory>[6],
+      ) {
+        return db.begin(async (tx) => {
+          const assertCurrent = await lockAccountTeamHistory(
+            tx,
+            host,
+            lead.binding,
+            grant!,
+            { returns: requested },
+            signal,
+            options,
+          );
+          assertCurrent();
+        });
+      }
+      const counts: number[] = [];
+      const queryMilliseconds: number[] = [];
+      const previousDebug = db.options.debug;
+      try {
+        for (const size of [0, 1, 8, 50]) {
+          const connections = new Set<number>();
+          let queries = 0;
+          db.options.debug = (connection) => {
+            queries++;
+            connections.add(connection);
+          };
+          const start = performance.now();
+          await checkHistory(reports.slice(0, size), {
+            transactionLoginId: loginId,
+          });
+          queryMilliseconds.push(performance.now() - start);
+          counts.push(queries);
+          expect(connections.size).toBe(1);
+        }
+      } finally {
+        db.options.debug = previousDebug;
+      }
+      console.info(
+        'Team history 0/1/8/50 SQL counts:',
+        counts,
+        'milliseconds:',
+        queryMilliseconds.map(Math.round),
+      );
+      expect(counts[0]).toBeGreaterThan(0);
+      expect(counts.slice(1)).toEqual(Array<number>(3).fill(counts[1]!));
+      expect(counts[1]).toBeLessThanOrEqual(24);
+
+      // A settled lead can be dismissed, but cannot change while a batch
+      // holds its read fence. A bad member set excludes only its own report.
+      const dismissed = extra[0]!;
+      await db.begin(async (tx) => {
+        await tx`update allrice_d_entry_task_queue
+          set input=input || '{"teamReturnDismissed":true}' where id=${dismissed.runId}`;
+        await expect(checkHistory(reports)).rejects.toMatchObject({
+          code: '55P03',
+        });
+      });
+      const changed = { ...extra[1]!, memberIds: extra[2]!.memberIds };
+      const exclude = vi.fn();
+      await expect(
+        checkHistory([prepared.history, dismissed, changed, extra[2]!], {
+          exclude,
+        }),
+      ).rejects.toMatchObject({ code: 'authorization_denied' });
+      expect(exclude.mock.calls).toEqual([
+        ['returns', dismissed.runId],
+        ['returns', changed.runId],
+      ]);
+      await checkHistory([prepared.history, extra[2]!], {
+        currentLoginSessionId: loginId,
+      });
+    } finally {
+      lifetime.abort();
+      try {
+        if (server) await closeServer(server);
+        await ctx.fiber.dispose();
+      } finally {
+        databaseRead.mockRestore();
+        await isolated.close();
+        await rm(root, { recursive: true, force: true });
       }
     }
   },

@@ -19,7 +19,7 @@ import {
 import type { createLinuxAccountGuest } from '@allrice/person-vm/linux-account-guest';
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import LlmRuntime from '@deepseek-ai/dsh-llm';
+import LlmRuntime, { HarnessError } from '@deepseek-ai/dsh-llm';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import { GatewayLlmAdapter } from '@allrice/model-gateway';
 import { CompactionId } from '@deepseek-ai/dsh-compaction';
@@ -73,7 +73,7 @@ import {
   loadAccountEmployeeToolModules,
   type AccountToolTurn,
 } from './account-employee-tool-guard.js';
-import { installAccountToolFailureBudget } from './account-tool-failure-budget.js';
+import { installAccountUnknownToolOutcomeGuard } from './account-tool-failure-budget.js';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import { accountGuestProviderProof } from './account-terminal-provider.js';
@@ -87,6 +87,7 @@ import {
   type DisclosureKind,
 } from './account-capabilities/tool-disclosure.js';
 import { observeAccountTeamHistory } from './account-capabilities/team-history.js';
+import { skillHistoryRecord } from './account-capabilities/skill-history.js';
 import { authorizeDEntryNativeInvocation } from '../d-entry/native-invocation.js';
 
 it('opens the next A2 schedule window after joining the previous native write', async () => {
@@ -1438,7 +1439,11 @@ async function managedFixture(
         antCollab,
         brandMedia,
         readCurrent,
-        ...(delegated && { readToolTurn: () => 'other' as const }),
+        ...(delegated && {
+          readToolTurn: () => 'other' as const,
+          appendSkillHistory: (session, record) =>
+            appendPluginRecord(session, skillHistoryRecord, record),
+        }),
       });
     },
   });
@@ -1521,31 +1526,37 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
         signal: invocation,
       };
       const projected = await h.installed.prepareTeamModelRequest!(request);
-      const outbound = projected?.request ?? request;
+      const { request: outbound } = await h.installed.prepareSkillHistory(
+        projected?.request ?? request,
+        invocation,
+      );
       h.installed.observeSkillLoadContext(outbound, invocation);
       const callId = ToolCallId(randomUUID());
       const name = 'skill';
       const args = { name: h.skill.name };
+      const assistant = createAssistantMessage({
+        source: { provider: 'fixture', model: 'fixture' },
+        content: [
+          {
+            type: 'tool-call',
+            id: callId,
+            name,
+            arguments: JSON.stringify(args),
+          },
+        ],
+      });
       session.append(
         'assistant/message',
-        {
-          message: createAssistantMessage({
-            source: { provider: 'fixture', model: 'fixture' },
-            content: [
-              {
-                type: 'tool-call',
-                id: callId,
-                name,
-                arguments: JSON.stringify(args),
-              },
-            ],
-          }),
-          turn,
-          step: ++step,
-          stream: [],
-        },
+        { message: assistant, turn, step: ++step, stream: [] },
         { surfaceOp: 'append' },
       );
+      const { seq } = session.append('tool/call', {
+        turn,
+        step,
+        callId,
+        name,
+        arguments: JSON.stringify(args),
+      });
       const result = await h.ctx.tools.execute({
         agent: h.agent,
         name,
@@ -1561,9 +1572,9 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
       session.append(
         'tool/result',
         { turn, step, message },
-        { surfaceOp: 'append' },
+        { surfaceOp: 'append', sourceEventSeqs: [seq] },
       );
-      messages.push(message, ...(result.additionalContexts ?? []));
+      messages.push(assistant, message, ...(result.additionalContexts ?? []));
       return { result, outbound };
     };
     const first = (await load()).result;
@@ -1592,8 +1603,18 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
       ]);
     }
     expect(h.agent.cancel).not.toHaveBeenCalled();
-    // When the result is absent from the active context the skill can reload.
-    expect((await load([])).result).toMatchObject({ isError: false });
+    // An orphaned result is insufficient, as is a retained ID with replaced bytes.
+    expect(
+      (await load(messages.filter(({ role }) => role === 'tool'))).result,
+    ).toMatchObject({ isError: false });
+    const pruned = messages.map((message) =>
+      message.role === 'tool'
+        ? { ...message, content: [{ type: 'text' as const, text: 'Pruned' }] }
+        : message,
+    );
+    expect((await load(pruned)).result).toMatchObject({ isError: false });
+    for (let index = 0; index < 4; index++)
+      expect((await load([])).result).toMatchObject({ isError: false });
     h.changeSkillVersion();
     expect((await load()).result).toMatchObject({ isError: false });
     session.append('compaction/end', {
@@ -1604,29 +1625,21 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
       isError: true,
       error: { info: { code: 'SKILL_ALREADY_LOADED' } },
     });
-    expect(h.agent.cancel).not.toHaveBeenCalled();
-    expect((await load([])).result).toMatchObject({
-      error: { info: { code: 'SKILL_LOAD_LIMIT' } },
-    });
-    expect(h.agent.cancel).toHaveBeenCalledExactlyOnceWith(
-      { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
-      { keepInbox: true },
-    );
     session.append('turn/end', { turn, reason: { kind: 'completed' } });
     session.append('turn/start', { turn: ++turn });
-    expect((await load()).result).toMatchObject({ isError: false });
+    expect((await load()).result).toMatchObject({
+      error: { info: { code: 'SKILL_ALREADY_LOADED' } },
+    });
     const notice = createUserMessage({
-      content: [{ type: 'text', text: '团队任务已经完成，请汇总。' }],
+      content: [{ type: 'text', text: '继续核对。' }],
       source: { kind: 'user' },
     });
     session.append('user/message', notice, { surfaceOp: 'append' });
     messages.push(notice);
-    expect((await load()).result).toMatchObject({ isError: false });
     expect((await load()).result).toMatchObject({
-      isError: true,
       error: { info: { code: 'SKILL_ALREADY_LOADED' } },
     });
-    expect(h.agent.cancel).toHaveBeenCalledOnce();
+    expect(h.agent.cancel).not.toHaveBeenCalled();
     h.disableSkill();
     const revoked = (await load()).result;
     expect(revoked).toMatchObject({ isError: true });
@@ -2537,23 +2550,14 @@ it('fences ten overlapping calls through the installed native Skill runtime', as
     });
     unblock();
     const results = await pending;
-    expect(results.slice(0, 3)).toMatchObject(
-      Array.from({ length: 3 }, () => ({
+    expect(results).toMatchObject(
+      Array.from({ length: 10 }, () => ({
         isError: false,
         value: { name: h.skill.name, content: h.skill.content },
       })),
     );
-    expect(results.slice(3)).toMatchObject(
-      Array.from({ length: 7 }, () => ({
-        isError: true,
-        error: { info: { code: 'SKILL_LOAD_LIMIT' } },
-      })),
-    );
-    expect(h.readCurrent).toHaveBeenCalledTimes(6);
-    expect(h.agent.cancel).toHaveBeenCalledExactlyOnceWith(
-      { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
-      { keepInbox: true },
-    );
+    expect(h.readCurrent).toHaveBeenCalledTimes(20);
+    expect(h.agent.cancel).not.toHaveBeenCalled();
   } finally {
     unblock();
     detach();
@@ -5035,155 +5039,262 @@ it('isolates concurrent present calls across two employees and keeps slow presen
   }
 });
 
-it('stops the Bash turn on the third same exit code and releases the next turn', async () => {
+it('reads a vocational binding once before dispatch and rechecks before delivery', async () => {
+  const ctx = new Context();
+  await ctx.plugin(SystemPrompt, {});
+  await ctx.plugin(ToolRuntime, {});
+  const id = SessionId('vocational-root');
+  const agent = { id, session: { id, header: {} } } as unknown as Agent;
+  const lifetime = new AbortController();
+  let revoked = new AbortController();
+  const binding = {
+    organizationId: randomUUID(),
+    personId: randomUUID(),
+    workspaceId: randomUUID(),
+    employeeInstanceId: randomUUID(),
+    vmId: randomUUID(),
+    nativeWorkspaceId: randomUUID(),
+    cwd: '/work/fixture',
+    threadId: randomUUID(),
+    nativeSessionId: id,
+    parentNativeSessionId: null,
+    preset: {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'fixture',
+    },
+  } satisfies DEntryEmployeeSessionBinding;
+  const readCurrent = vi.fn(async () => ({ binding, revoked: revoked.signal }));
+  const refresh = vi.fn(async () => true);
+  const execute = vi.fn(async () => {
+    expect(readCurrent).toHaveBeenCalledOnce();
+    return 'allowed result';
+  });
+  ctx.provide('agents', { get: () => agent } as unknown as Context['agents']);
+  const tool = defineTool({
+    name: 'mcp__allrice__vocational_fixture',
+    description: 'Fixture vocational tool',
+    parameters: {},
+    output: {
+      schema: { type: 'string' },
+      render: (_args, value) => [{ type: 'text', text: value }],
+    },
+    execute,
+  });
+  ctx.tools.register(tool);
+  installAccountEmployeeToolGuard(ctx, {
+    admitted: () => new Map(),
+    delegationDepthOf: () => 0,
+    vocational: {
+      definition: (_agent, name) => (name === tool.name ? tool : undefined),
+      definitions: () => [tool],
+      refresh,
+    },
+    readCurrent,
+    current: new AsyncLocalStorage(),
+    lifetime: lifetime.signal,
+  });
+  const call = () =>
+    ctx.tools.execute({
+      agent,
+      name: tool.name,
+      callId: ToolCallId(randomUUID()),
+      signal: lifetime.signal,
+      arguments: {},
+    });
+  try {
+    await expect(call()).resolves.toMatchObject({
+      isError: false,
+      value: 'allowed result',
+    });
+    expect(readCurrent).toHaveBeenCalledTimes(2);
+    expect(refresh).toHaveBeenCalledTimes(2);
+
+    readCurrent.mockClear();
+    refresh.mockImplementationOnce(async () => {
+      revoked.abort(Error('revoked during capability check'));
+      return true;
+    });
+    await expect(call()).resolves.toMatchObject({ isError: true });
+    expect(readCurrent).toHaveBeenCalledOnce();
+    expect(execute).toHaveBeenCalledOnce();
+
+    revoked = new AbortController();
+    readCurrent.mockClear();
+    readCurrent
+      .mockImplementationOnce(readCurrent.getMockImplementation()!)
+      .mockRejectedValueOnce(Error('revoked before delivery'));
+    const result = await call();
+    expect(result.isError).toBe(true);
+    expect(result.content).not.toContainEqual({
+      type: 'text',
+      text: 'allowed result',
+    });
+    expect(readCurrent).toHaveBeenCalledTimes(2);
+    expect(execute).toHaveBeenCalledTimes(2);
+  } finally {
+    lifetime.abort();
+    await ctx.fiber.dispose();
+  }
+});
+
+it('returns four Bash exit-code 1 results and executes corrected arguments in the same turn', async () => {
   const h = await managedFixture('read-only', undefined, undefined, true);
   const run = h.shell.getMockImplementation()!;
-  h.shell.mockImplementation(async (...args) => {
-    const result = await run(...args);
-    return {
-      ...result,
-      done: result.done.then((exit) => ({ ...exit, code: 7 })),
-    };
-  });
+  for (let attempt = 0; attempt < 4; attempt++)
+    h.shell.mockImplementationOnce(async (...args) => {
+      const result = await run(...args);
+      return {
+        ...result,
+        done: result.done.then((exit) => ({ ...exit, code: 1 })),
+      };
+    });
   try {
     h.agent.session.append('turn/start', { turn: 1 });
-    for (let attempt = 0; attempt < 3; attempt++) {
-      const result = await h.call('bash', h.shellArgs);
-      expect(result).toMatchObject({ isError: false, value: { exitCode: 7 } });
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const result = await h.call('bash', {
+        ...h.shellArgs,
+        command: 'printf probe-' + attempt,
+      });
+      expect(result).toMatchObject({ isError: false, value: { exitCode: 1 } });
     }
-    expect(h.agent.cancel).toHaveBeenCalledExactlyOnceWith(
-      { kind: 'hook', reason: 'ACCOUNT_TOOL_FAILURE_LIMIT' },
-      { keepInbox: true },
-    );
     await expect(h.call('bash', h.shellArgs)).resolves.toMatchObject({
-      error: { info: { code: 'ACCOUNT_TOOL_FAILURE_LIMIT' } },
+      isError: false,
+      value: { exitCode: 0 },
     });
-    expect(h.shell).toHaveBeenCalledTimes(3);
-    h.agent.session.append('turn/start', { turn: 2 });
-    await h.call('bash', h.shellArgs);
-    expect(h.shell).toHaveBeenCalledTimes(4);
+    expect(h.shell).toHaveBeenCalledTimes(5);
+    expect(h.agent.cancel).not.toHaveBeenCalled();
   } finally {
     await h.close();
   }
 });
 
-it('counts final vocational and MCP results once, in dispatch order, and joins started siblings', async () => {
-  const ctx = new Context();
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(ToolRuntime, {});
-  installAccountToolFailureBudget(ctx);
-  const a = {
-    id: SessionId('first'),
-    session: {},
-    cancel: vi.fn(),
-  } as unknown as Agent;
-  const b = {
-    id: SessionId('second'),
-    session: {},
-    cancel: vi.fn(),
-  } as unknown as Agent;
-  const vocational = 'mcp__allrice__vocational_workspace_export_create';
-  const mcp = 'mcp__fixture__read';
-  const slow = deferred();
-  const entered = deferred();
-  let unknown = false;
-  ctx.on('tools/execute', async (exec, next) => {
-    if (exec.name !== mcp && exec.name !== vocational) return next();
-    const id = String(exec.callId);
-    if (id === 'hold') {
-      entered.resolve();
-      await slow.promise;
-    }
-    if (id === 'success')
-      return {
-        isError: false,
-        value: 'done',
-        content: [{ type: 'text', text: 'done' }],
-      };
-    const message =
-      'Failure for ' + randomUUID() + ' at ' + new Date().toISOString();
-    return {
-      isError: true,
-      error: {
-        message,
-        ...(exec.name === vocational && {
-          info: {
-            name: 'Error',
-            code: unknown ? 'TOOL_OUTCOME_UNKNOWN' : 'TOOL_INPUT_INVALID',
-            ...(id.startsWith('field_') && {
-              reason: 'allrice-input-fields:' + id.split('-')[0]!.slice(6),
-            }),
+it.each(['reported error', 'uncertain delegation'] as const)(
+  'blocks new work on %s while started siblings settle',
+  async (outcome) => {
+    const ctx = new Context();
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {});
+    installAccountUnknownToolOutcomeGuard(ctx);
+    const agent = {
+      id: SessionId('first'),
+      session: {},
+      cancel: vi.fn(),
+    } as unknown as Agent;
+    const peer = {
+      id: SessionId('second'),
+      session: {},
+      cancel: vi.fn(),
+    } as unknown as Agent;
+    for (const name of ['mcp__fixture__lookup', DEntryDelegationToolName])
+      ctx.tools.register(
+        defineTool({
+          name,
+          description: 'Fixture operation',
+          parameters: {},
+          output: {
+            schema: { type: 'json' },
+            render: (_args, value) => [
+              { type: 'text', text: JSON.stringify(value) },
+            ],
+          },
+          async execute() {
+            throw Error('The fixture intercepts dispatch');
           },
         }),
-      },
-      content: [{ type: 'text', text: message }],
-    };
-  });
-  let observed: Parameters<Context['tools']['execute']>[0] | undefined;
-  ctx.on('tools/result', (exec) => {
-    observed = exec;
-  });
-  const begin = (agent: Agent, turn: number) =>
-    ctx.emit('session/event', agent.session, {
-      type: 'turn/start',
-      data: { turn },
-    } as SessionEvent);
-  const call = (agent: Agent, name: string, id: string) =>
-    ctx.tools.execute({
-      agent,
-      name,
-      callId: ToolCallId(id),
-      signal: new AbortController().signal,
-      arguments: {},
+      );
+    const publishing = deferred();
+    const finalize = deferred();
+    ctx.on('tools/post-execute', async (exec, _result, next) => {
+      if (exec.callId === 'unknown') {
+        publishing.resolve();
+        await finalize.promise;
+      }
+      return next();
     });
-  try {
-    begin(a, 1);
-    begin(b, 1);
-    const first = await call(a, vocational, 'invalid-1');
-    for (let tokenReplay = 0; tokenReplay < 3; tokenReplay++)
-      ctx.emit('tools/result', observed as never, first);
-    await call(b, vocational, 'invalid-1');
-    await call(a, vocational, 'invalid-2');
-    await call(a, vocational, 'success');
-    for (const field of ['fileName', 'format', 'content'])
-      await call(a, vocational, `field_${field}-1`);
-    expect(a.cancel).not.toHaveBeenCalled();
-    await call(a, vocational, 'invalid-3');
-    await call(a, vocational, 'invalid-4');
-    expect(a.cancel).not.toHaveBeenCalled();
-    await call(a, vocational, 'invalid-5');
-    expect(a.cancel).toHaveBeenCalledTimes(1);
-    expect(b.cancel).not.toHaveBeenCalled();
+    const sibling = deferred();
+    const started = deferred();
+    const body = vi.fn(async (id: string) => {
+      if (id === 'hold') {
+        started.resolve();
+        await sibling.promise;
+      }
+      if (id === 'unknown' && outcome === 'reported error')
+        return {
+          isError: true as const,
+          error: {
+            message: 'reconcile the original operation',
+            info: { name: 'Error', code: 'TOOL_OUTCOME_UNKNOWN' },
+          },
+          content: [
+            { type: 'text' as const, text: 'reconcile the original operation' },
+          ],
+        };
+      return {
+        isError: false as const,
+        value: id === 'unknown' ? { state: 'uncertain' } : 'done',
+        content: [{ type: 'text' as const, text: 'done' }],
+      };
+    });
+    ctx.on('tools/execute', (exec) => body(String(exec.callId)));
+    const begin = (target: Agent, turn: number) =>
+      ctx.emit('session/event', target.session, {
+        type: 'turn/start',
+        data: { turn },
+      } as SessionEvent);
+    const call = (target: Agent, id: string, name = 'mcp__fixture__lookup') =>
+      ctx.tools.execute({
+        agent: target,
+        name,
+        callId: ToolCallId(id),
+        signal: new AbortController().signal,
+        arguments: {},
+      });
+    try {
+      begin(agent, 1);
+      begin(peer, 1);
+      const pending = call(agent, 'hold');
+      await started.promise;
+      const unknown = call(agent, 'unknown', DEntryDelegationToolName);
+      await publishing.promise;
+      await expect(call(agent, 'blocked')).resolves.toMatchObject({
+        error: { info: { code: 'TOOL_OUTCOME_UNKNOWN' } },
+      });
+      finalize.resolve();
+      expect(await unknown).toMatchObject(
+        outcome === 'reported error'
+          ? { error: { info: { code: 'TOOL_OUTCOME_UNKNOWN' } } }
+          : { isError: false, value: { state: 'uncertain' } },
+      );
+      expect(body).not.toHaveBeenCalledWith('blocked');
+      expect(agent.cancel).not.toHaveBeenCalled();
+      await expect(call(peer, 'peer')).resolves.toMatchObject({
+        isError: false,
+      });
+      sibling.resolve();
+      await expect(pending).resolves.toMatchObject({
+        isError: false,
+        value: 'done',
+      });
+      expect(agent.cancel).toHaveBeenCalledExactlyOnceWith(
+        { kind: 'hook', reason: 'TOOL_OUTCOME_UNKNOWN' },
+        { keepInbox: true },
+      );
+      expect(peer.cancel).not.toHaveBeenCalled();
+    } finally {
+      finalize.resolve();
+      sibling.resolve();
+      await ctx.fiber.dispose();
+    }
+  },
+);
 
-    const pending = call(b, mcp, 'hold');
-    await entered.promise;
-    await Promise.all([call(b, mcp, 'fast-1'), call(b, mcp, 'fast-2')]);
-    expect(b.cancel).not.toHaveBeenCalled();
-    slow.resolve();
-    await pending;
-    expect(b.cancel).toHaveBeenCalledExactlyOnceWith(
-      { kind: 'hook', reason: 'ACCOUNT_TOOL_FAILURE_LIMIT' },
-      { keepInbox: true },
-    );
-    begin(b, 2);
-    unknown = true;
-    await call(b, vocational, 'unknown');
-    expect(b.cancel).toHaveBeenLastCalledWith(
-      { kind: 'hook', reason: 'TOOL_OUTCOME_UNKNOWN' },
-      { keepInbox: true },
-    );
-  } finally {
-    slow.resolve();
-    await ctx.fiber.dispose();
-  }
-});
-
-it('prevents the native DSH loop from making a fourth provider request and preserves queued inbox work', async () => {
+it('lets the native DSH loop correct four invalid tool calls and complete the turn', async () => {
   const ctx = new Context();
-  const root = await mkdtemp(join(tmpdir(), 'allrice-tool-fuse-loop-'));
-  let attempts = 0;
-  let recovering = false;
+  const root = await mkdtemp(join(tmpdir(), 'allrice-tool-recovery-loop-'));
+  let requests = 0;
   const name = 'mcp__fixture__lookup';
+  const execute = vi.fn(async () => 'corrected lookup');
   try {
     await ctx.plugin(AgentRegistry);
     await ctx.plugin(jsonl, { root, compression: 'none' });
@@ -5193,28 +5304,36 @@ it('prevents the native DSH loop from making a fourth provider request and prese
     await ctx.plugin(ToolRuntime, {});
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
-    installAccountToolFailureBudget(ctx);
+    installAccountUnknownToolOutcomeGuard(ctx);
     ctx.tools.register(
       defineTool({
         name,
         description: 'Fixture lookup',
-        parameters: {},
+        parameters: { query: { type: 'string', required: true } },
         output: {
           schema: { type: 'string' },
           render: (_args, value) => [{ type: 'text', text: value }],
         },
-        async execute() {
-          throw Error('No lookup result ' + randomUUID());
+        async execute({ query }) {
+          if (query !== 'revised')
+            throw new HarnessError(
+              'Choose a supported lookup query.',
+              'TOOL_INPUT_INVALID',
+            );
+          return execute();
         },
       }),
     );
     vi.stubGlobal(
       'fetch',
       vi.fn(async () => {
-        attempts++;
-        const call = { id: ToolCallId(randomUUID()), name, arguments: '{}' };
+        const index = ++requests;
+        const id = ToolCallId(randomUUID());
+        const args = JSON.stringify({
+          query: index < 5 ? 'probe-' + index : 'revised',
+        });
         const frames =
-          recovering || attempts > 5
+          index > 5
             ? [
                 { type: 'block-start', index: 0, blockType: 'text' },
                 { type: 'text-delta', index: 0, text: 'recovered' },
@@ -5230,18 +5349,17 @@ it('prevents the native DSH loop from making a fourth provider request and prese
                 {
                   type: 'tool-call-delta',
                   index: 0,
-                  id: call.id,
+                  id,
                   name,
-                  argumentsDelta: call.arguments,
+                  argumentsDelta: args,
                 },
                 {
                   type: 'block-end',
                   index: 0,
-                  block: { type: 'tool-call', ...call },
+                  block: { type: 'tool-call', id, name, arguments: args },
                 },
                 { type: 'finish', reason: { kind: 'tool-calls' } },
               ];
-        if (attempts === 3) queueNext();
         return new Response(
           frames.map((frame) => JSON.stringify(frame)).join('\n') + '\n',
         );
@@ -5266,27 +5384,9 @@ it('prevents the native DSH loop from making a fourth provider request and prese
       sessionId: SessionId(randomUUID()),
       agentOptions: { provider: 'fixture', model: 'model' },
     });
-    function queueNext() {
-      agent.send(
-        createUserMessage({
-          content: [{ type: 'text', text: 'next' }],
-          source: { kind: 'user' },
-        }),
-        'next-turn',
-        true,
-      );
-    }
-    ctx.on(
-      'session/event',
-      (_session, event) => {
-        if (event.type === 'turn/end' && event.data.turn === 1)
-          recovering = true;
-      },
-      { global: true },
-    );
     agent.send(
       createUserMessage({
-        content: [{ type: 'text', text: 'turn one' }],
+        content: [{ type: 'text', text: 'Complete the lookup' }],
         source: { kind: 'user' },
       }),
       'next-turn',
@@ -5294,16 +5394,25 @@ it('prevents the native DSH loop from making a fourth provider request and prese
     );
     await agent.whenIdle();
     const events = agent.session.snapshotEvents();
-    expect(events.filter((event) => event.type === 'tool/result')).toHaveLength(
-      3,
-    );
-    expect(events.filter((event) => event.type === 'turn/end')).toHaveLength(1);
-    expect(attempts).toBe(3);
-    expect(agent.inbox.nextTurn).toHaveLength(1);
-    queueNext();
-    await agent.whenIdle();
-    expect(agent.inbox.nextTurn).toHaveLength(0);
-    expect(attempts).toBe(5);
+    expect(
+      events
+        .filter((event) => event.type === 'tool/result')
+        .map(({ data }) => ({
+          isError: data.message.isError,
+          code: data.error?.code,
+        })),
+    ).toEqual([
+      ...Array.from({ length: 4 }, () => ({
+        isError: true,
+        code: 'TOOL_INPUT_INVALID',
+      })),
+      { isError: false, code: undefined },
+    ]);
+    expect(events.filter((event) => event.type === 'turn/end')).toMatchObject([
+      { data: { reason: { kind: 'completed' } } },
+    ]);
+    expect(execute).toHaveBeenCalledOnce();
+    expect(requests).toBe(6);
     expect(JSON.stringify(agent.session.deriveMessages())).toContain(
       'recovered',
     );

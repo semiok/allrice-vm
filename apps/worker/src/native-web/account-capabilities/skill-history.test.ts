@@ -33,6 +33,130 @@ import {
 import { installSkillLoadGuard } from './skill-load.js';
 import { accountEmployeeToolUnavailable } from './native-proof.js';
 
+it('reuses a native snapshot index but projects permissions, call pairing and prune bytes anew', () => {
+  const session = Session.create(SessionId('snapshot-reuse-fixture'));
+  const model = { provider: 'fixture', model: 'local' };
+  const name = 'verified-skill';
+  const revision = 'sha256:' + 'a'.repeat(64);
+  const pin = skillHistorySource(name, revision, 'model');
+  const callId = ToolCallId('load-verified-skill');
+  const args = JSON.stringify({ name });
+  const call = createAssistantMessage({
+    source: model,
+    content: [
+      { type: 'tool-call', name: 'skill', id: callId, arguments: args },
+    ],
+  });
+  const body = createToolResultMessage({
+    callId,
+    isError: false,
+    content: [
+      {
+        type: 'text',
+        text: `<skill_content name="${name}">
+<skill_resources>
+Resources for this skill: AllRice instruction-only Skill
+Private instructions`,
+      },
+    ],
+  });
+  const request = { ...model, sessionId: session.id, messages: [call, body] };
+  const clean = { ...request, messages: [] };
+  const empty = readSkillHistory(session.snapshotEvents(), session.id);
+  expect(projectSkillHistory(clean, empty, new Set(), undefined).request).toBe(
+    clean,
+  );
+  session.append('turn/start', { turn: 1 });
+  session.append('step/start', { turn: 1, step: 1 });
+  session.append(
+    'assistant/message',
+    {
+      message: call,
+      turn: 1,
+      step: 1,
+      stream: [],
+    },
+    { surfaceOp: 'append' },
+  );
+  const executed = session.append('tool/call', {
+    turn: 1,
+    step: 1,
+    name: 'skill',
+    callId,
+    arguments: args,
+  });
+  appendPluginRecord(session, skillHistoryRecord, {
+    version: 1,
+    phase: 'load',
+    callId,
+    name,
+    revision,
+    digest: skillContentDigest(body.content),
+  });
+  const result = session.append(
+    'tool/result',
+    { turn: 1, step: 1, message: body },
+    {
+      surfaceOp: 'append',
+      sourceEventSeqs: [executed.seq],
+    },
+  );
+
+  const snapshot = session.snapshotEvents();
+  const history = readSkillHistory(snapshot, session.id);
+  const allowed = new Set([pin]);
+  const projected = projectSkillHistory(request, history, allowed, undefined);
+  expect(projected.request).toBe(request);
+  expect(projected.skillLoads.get(body.id)).toMatchObject({
+    assistantId: call.id,
+    callId,
+    name,
+    revision,
+    digest: skillContentDigest(body.content),
+  });
+  expect(readSkillHistory(session.snapshotEvents(), session.id)).toBe(history);
+  expect(
+    projectSkillHistory(request, history, new Set(), undefined),
+  ).toMatchObject({
+    request: { messages: [] },
+    skillLoads: new Map(),
+  });
+  expect(
+    projectSkillHistory(
+      { ...request, messages: [body] },
+      history,
+      allowed,
+      undefined,
+    ).skillLoads.size,
+  ).toBe(0);
+  const pruned = {
+    ...body,
+    content: [{ type: 'text' as const, text: 'pruned' }],
+  };
+  session.append(
+    'tool/result',
+    { ...result.data, message: pruned },
+    {
+      surfaceOp: { op: 'replace', startSeq: result.seq, endSeq: result.seq },
+      sourceEventSeqs: [result.seq],
+    },
+  );
+  const rebuilt = readSkillHistory(session.snapshotEvents(), session.id);
+  expect(rebuilt).not.toBe(history);
+  expect(readSkillHistory(snapshot, session.id)).toBe(history);
+  const afterPrune = { ...request, messages: [call, pruned] };
+  expect(
+    projectSkillHistory(afterPrune, rebuilt, allowed, undefined),
+  ).toMatchObject({
+    request: afterPrune,
+    skillLoads: new Map(),
+  });
+  expect(
+    projectSkillHistory(afterPrune, rebuilt, new Set(), undefined).request
+      .messages,
+  ).toEqual([]);
+});
+
 it('preserves native catalog denials and sanitizes exact argument errors', () => {
   const session = Session.create(SessionId('catalog-denial-fixture'));
   const model = { provider: 'fixture', model: 'local' };
