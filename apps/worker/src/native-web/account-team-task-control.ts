@@ -49,8 +49,10 @@ export async function runAccountTeamTaskControl(input: {
     input;
   const expectedGrant = state?.grantEpoch ?? readbackGrantEpoch;
   const denied = () => new DataAccessError('authorization_denied');
-  const verify = () =>
-    withDEntryBusinessAuthority(
+  let check = 'carrier';
+  const verify = () => {
+    check = 'business-authority';
+    return withDEntryBusinessAuthority(
       {
         address: {
           organizationId: host.organizationId,
@@ -63,14 +65,19 @@ export async function runAccountTeamTaskControl(input: {
       },
       signal,
       async ({ origin }, tx) => {
+        check = 'cutover-admission';
         if (!state) await assertDEntryCutoverAdmission(tx, 'account');
+        check = 'root-session';
         if (origin.session.parentNativeSessionId !== null) throw denied();
+        check = 'root-kind';
         if (
           expectedGrant &&
           (await isAccountBrandMediaAiRoot(tx, origin.session))
         )
           throw denied();
+        check = 'a2-write-open';
         await assertDEntryA2WriteOpen(tx, origin.session);
+        check = 'plugin-grant';
         const grant = await readTeamTaskPluginGrant(
           tx,
           origin.session,
@@ -82,11 +89,13 @@ export async function runAccountTeamTaskControl(input: {
       // Preference control never competes with a provider's Host writer.
       // The exact carrier and grant are checked on both sides of Guest I/O.
     );
+  };
   const began = performance.now();
   let phase = 'authority-before';
   try {
     await input.assertCurrent();
     const { epoch, employee } = await verify();
+    check = 'grant-epoch';
     if (expectedGrant && expectedGrant !== epoch) throw denied();
     const command = state
       ? 'set-ant-collab'
@@ -135,6 +144,7 @@ export async function runAccountTeamTaskControl(input: {
       else
         console.warn('[person-vm] account Team read failed', {
           phase,
+          ...(phase === 'authority-before' && { check }),
           elapsedMs,
           ...accountControlDiagnostic(error, signal),
           ...(error instanceof DEntryA2WriteFrozenError && {

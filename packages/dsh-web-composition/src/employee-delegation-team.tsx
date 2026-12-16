@@ -30,6 +30,7 @@ import type { EmployeeTeamTaskDock } from './employee-ant-collab';
 import type { EmployeeAccountActiveRoot } from './employee-account-workbench';
 import type { bindEmployeeDelegationSidebar } from './employee-delegation-sidebar';
 import { DelegationTeamPopover } from './employee-delegation-popover';
+import { sessionHistoryDenied } from './employee-sidebar-history';
 import { durationText } from '../../../apps/web/lib/chatflow/cloud-operation-presenter';
 import css from './employee-delegation-team.module.css';
 
@@ -252,6 +253,7 @@ export function bindEmployeeDelegationTeam(
       generation: number;
       directory: typeof directory;
       team?: DEntryDelegationTeam;
+      failure?: 'denied' | 'temporary';
     }>();
     const generation = useSyncExternalStore(sidebar.subscribe, () =>
       sidebar.grantGeneration(owner),
@@ -263,7 +265,7 @@ export function bindEmployeeDelegationTeam(
         ? receipt
         : undefined;
     const view = currentReceipt?.team;
-    const failed = !!currentReceipt && !view;
+    const failure = currentReceipt?.failure;
     const [retry, setRetry] = useState(0);
     const pinned = useRef(false);
     const hover = useRef<number>(undefined);
@@ -327,12 +329,21 @@ export function bindEmployeeDelegationTeam(
             directory !== sidebar.getDirectory()
           )
             return;
-          setReceipt({ owner, generation, directory });
-          if (!(
-            error instanceof Error &&
-            error.name === 'DelegationStatusUnavailable'
-          ))
-            timer = window.setTimeout(refresh, 2000);
+          const denied = sessionHistoryDenied(error);
+          setReceipt((previous) => ({
+            owner,
+            generation,
+            directory,
+            failure: denied ? 'denied' : 'temporary',
+            team:
+              !denied &&
+              previous?.owner === owner &&
+              previous.generation === generation &&
+              previous.directory === directory
+                ? previous.team
+                : undefined,
+          }));
+          if (!denied) timer = window.setTimeout(refresh, 2000);
         }
       }
       void refresh();
@@ -477,17 +488,23 @@ export function bindEmployeeDelegationTeam(
         >
           <section>
             <h3>成员 {members.length > 1 && <span>{members.length}</span>}</h3>
-            {failed ? (
+            {failure && (
               <div className={css.notice} role="alert">
-                <StateDot state="error" /> 暂时无法读取团队进展。
-                <Button
-                  size="sm"
-                  onClick={() => setRetry((value) => value + 1)}
-                >
-                  重试
-                </Button>
+                <StateDot state="error" />
+                {failure === 'denied'
+                  ? '团队进展已失去访问权限。'
+                  : '暂时无法读取团队进展。'}
+                {failure === 'temporary' && (
+                  <Button
+                    size="sm"
+                    onClick={() => setRetry((value) => value + 1)}
+                  >
+                    重试
+                  </Button>
+                )}
               </div>
-            ) : view ? (
+            )}
+            {view ? (
               <div className={css.roster}>
                 {members.map(({ member, label, dot }) => (
                   <MemberCard
@@ -510,9 +527,11 @@ export function bindEmployeeDelegationTeam(
                 ))}
               </div>
             ) : (
-              <div className={css.notice} role="status">
-                <StateDot state="ongoing" /> 正在加载团队…
-              </div>
+              !failure && (
+                <div className={css.notice} role="status">
+                  <StateDot state="ongoing" /> 正在加载团队…
+                </div>
+              )
             )}
           </section>
           {view && (
@@ -551,11 +570,15 @@ export function bindEmployeeDelegationTeam(
       function DelegationTeam({ sessionId }) {
         const state = useSyncExternalStore(dock.subscribe, dock.getSnapshot);
         const owner = state.root;
+        const receiving = useSyncExternalStore(
+          sidebar.subscribeDirectory,
+          () => !!owner && isTeamSession(owner.root.target.threadId),
+        );
         if (
           !owner ||
           owner.signal.aborted ||
           owner.root.target.nativeSessionId !== sessionId ||
-          (!state.granted && !isTeamSession(owner.root.target.threadId))
+          (!state.historyGrant && !receiving)
         )
           return null;
         return <TeamAction key={owner.root.target.threadId} owner={owner} />;

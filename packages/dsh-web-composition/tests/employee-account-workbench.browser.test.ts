@@ -548,7 +548,9 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                 if (id !== '55555555-5555-4555-8555-555555555555')
                   throw Error('Unexpected native delegation receipt');
                 if (delegationStage === 3)
-                  throw Error('Recipient authority withdrawn');
+                  throw Object.assign(Error('Recipient authority withdrawn'), {
+                    name: 'DelegationStatusUnavailable',
+                  });
                 return {
                   id,
                   workspaceId,
@@ -1132,7 +1134,9 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           const receiptBody = page.getByText('同事完成了独立会话中的任务', {
             exact: true,
           });
-          const receiptToggle = page.getByText('查看任务回执', { exact: true });
+          const receiptToggle = page.getByRole('button', {
+            name: /^数据分析 · 团队任务/,
+          });
           const openDelegation = page.getByRole('button', {
             name: '打开数据分析的会话',
             exact: true,
@@ -1141,7 +1145,7 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await receiptBody.waitFor();
           await page.evaluate(() => window.__a6AdvanceDelegation());
           await openDelegation.click();
-          await page.getByText('暂时无法查看委派', { exact: true }).waitFor();
+          await page.getByText('已失去委派访问权限', { exact: true }).waitFor();
           await receiptBody.waitFor({ state: 'hidden' });
           await page.evaluate(() => {
             window.__a6AdvanceDelegation();
@@ -2185,7 +2189,9 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         await page
           .getByRole('button', { name: '打开运营助理的会话', exact: true })
           .waitFor();
-        await page.getByText('查看任务回执', { exact: true }).click();
+        await page
+          .getByRole('button', { name: /^运营助理 · 团队任务/ })
+          .click();
         await page.getByText('同事已完成独立复核。', { exact: true }).waitFor();
         const upgradeTurn = completedTurns.nth(turnsBeforeDelegating - 1);
         if ((await upgradeTurn.getAttribute('aria-expanded')) === 'false')

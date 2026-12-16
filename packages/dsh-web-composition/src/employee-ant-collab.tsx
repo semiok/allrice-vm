@@ -34,6 +34,7 @@ export interface EmployeeTeamTaskDock {
     root: EmployeeAccountActiveRoot | null;
     installed: boolean;
     granted: boolean;
+    historyGrant: boolean | undefined;
     retryable: boolean;
     enabled: boolean | undefined;
     busy: boolean;
@@ -89,6 +90,9 @@ export function bindEmployeeAntCollab(
   let state: Preference | undefined;
   let busy = false;
   let granted = false;
+  // Preference writes require a current root proof. History has its own
+  // server-side admission and can remain visible through a failed preference read.
+  let historyGrant: boolean | undefined;
   let installed = false;
   let retryable = false;
   let nextAvailabilityRead = 0;
@@ -112,6 +116,7 @@ export function bindEmployeeAntCollab(
     enabled: state?.enabled,
     busy: busy || !!selectedIntent(),
     granted,
+    historyGrant,
     retryable,
     preferenceVersion,
   });
@@ -219,6 +224,7 @@ export function bindEmployeeAntCollab(
         grantedEmployees.delete(target.employeeInstanceId);
         forgetRoot(target.nativeSessionId);
         granted = false;
+        historyGrant = false;
         retryable = false;
         state = undefined;
         composerPreview = undefined;
@@ -236,6 +242,7 @@ export function bindEmployeeAntCollab(
       if (!signal.aborted) {
         deniedView = undefined;
         granted = true;
+        historyGrant = true;
         retryable = false;
         state = response;
         const intent = selectedIntent();
@@ -272,7 +279,10 @@ export function bindEmployeeAntCollab(
         return;
       }
       const denied = teamTaskDenied(error);
-      if (denied) deniedView = owns;
+      if (denied) {
+        deniedView = owns;
+        historyGrant = false;
+      }
       retryable = checkedGrant && !denied;
       const origin =
         selectedIntent()?.root ??
@@ -301,6 +311,7 @@ export function bindEmployeeAntCollab(
         );
         if (!signal.aborted && restored && observed === preferenceVersion) {
           granted = true;
+          historyGrant = true;
           retryable = false;
           state = restored;
           remember(owns);
@@ -316,12 +327,13 @@ export function bindEmployeeAntCollab(
     }
   }
 
-  function reloadEntitlement(cached?: Verified) {
+  function reloadEntitlement(cached?: Verified, keepHistory = false) {
     retryEntitlement = false;
     read?.abort();
     read = new AbortController();
     state = undefined;
     granted = false;
+    if (!keepHistory) historyGrant = undefined;
     installed = false;
     retryable = false;
     composerPreview = cached;
@@ -383,14 +395,12 @@ export function bindEmployeeAntCollab(
       if (changed) publish();
     } catch (error) {
       if (signal.aborted || snapshot.busy || state !== previous) return;
-      if (error instanceof DOMException && error.name === 'AbortError') {
-        // While the old root waits for a new selection, read the employee's
-        // directory independently. Its actions stay closed until root RPCs resume.
-        reloadEntitlement(rootViews.get(target.nativeSessionId));
-        return;
+      if (teamTaskDenied(error)) {
+        historyGrant = false;
+        deniedView = owns;
+        forgetRoot(target.nativeSessionId);
       }
-      forgetRoot(target.nativeSessionId);
-      reloadEntitlement();
+      reloadEntitlement(rootViews.get(target.nativeSessionId), true);
     } finally {
       renewing = false;
       if (preferenceInvalidated) void renewGrant();

@@ -1,49 +1,29 @@
-.card {
-  display: grid;
-  gap: var(--ar-space-2);
-  min-inline-size: 0;
-  padding: var(--ar-space-3);
-  border: 1px solid var(--dsw-alias-border-l2);
-  border-radius: var(--dsw-radius-md);
-  color: var(--dsw-alias-label-primary);
-  font: var(--dsw-font-xs-13);
-  overflow-wrap: anywhere;
-}
-
-.heading,
-.actions {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: var(--ar-space-2);
-}
-
-.heading {
-  justify-content: space-between;
-}
-
-.actions {
-  justify-content: flex-end;
-}
-
-.actions > button {
-  min-inline-size: 0;
-  max-inline-size: 100%;
-}
-
-.actionLabel {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
 .receipt {
   min-inline-size: 0;
 }
 
-.receipt > summary {
-  width: fit-content;
-  cursor: pointer;
+.heading,
+.notice {
+  display: flex;
+  align-items: center;
+  gap: var(--ar-space-2);
+  min-inline-size: 0;
+}
+
+.title {
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.status,
+.openButton {
+  flex: none;
+}
+
+.openButton {
+  white-space: nowrap;
 }
 
 .markdown {
@@ -52,6 +32,7 @@
 }
 
 .notice {
-  margin: 0;
+  flex-wrap: wrap;
   color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
 }

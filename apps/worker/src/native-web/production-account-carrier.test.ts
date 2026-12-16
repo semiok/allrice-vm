@@ -1216,7 +1216,9 @@ describe('account browser directory', () => {
         value: { items: [idleChild] },
       });
       roots = [root, colleague];
+      const beforeSelection = readDirectory.mock.calls.length;
       carrier.setSelection?.(colleague);
+      carrier.setSelection?.({ ...colleague });
       await expect
         .poll(() => received)
         .toContainEqual({
@@ -1231,6 +1233,27 @@ describe('account browser directory', () => {
           streamId: 'workspace/follow',
           value: { type: 'upsert', workspace },
         });
+      expect(
+        readDirectory.mock.calls
+          .slice(beforeSelection)
+          .map(([, selection, , , options]) => ({
+            selected: selection.threadId,
+            ids: options?.nativeSessionIds,
+          })),
+      ).toEqual([
+        {
+          selected: colleague.threadId,
+          ids: [colleague.nativeSessionId, root.nativeSessionId],
+        },
+      ]);
+
+      // A later directory version needs a new read even for the same root.
+      publishDirectory(4, [colleague, root]);
+      carrier.setSelection?.({ ...colleague });
+      carrier.setSelection?.({ ...colleague });
+      await expect
+        .poll(() => readDirectory.mock.calls.length - beforeSelection)
+        .toBe(2);
     } finally {
       lifetime.abort();
       finish();
