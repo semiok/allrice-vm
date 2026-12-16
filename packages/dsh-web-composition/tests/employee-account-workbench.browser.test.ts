@@ -11893,19 +11893,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
               await localTeam.waitFor();
               expect(await localTeam.getAttribute('aria-checked')).toBe('true');
-              const modelSelector = local.getByLabel('选择模型', {
-                exact: true,
-              });
-              await modelSelector.click();
-              await page
-                .getByRole('option')
-                .filter({ hasNotText: /^(沿用当前模型|默认模型)$/ })
-                .first()
-                .click();
-              await modelSelector.click();
-              await page
-                .getByRole('option', { name: '默认模型', exact: true })
-                .click();
+              // The held history fixture has no authorized current catalog
+              // to lend to this draft. It can still send with the default.
+              await expect
+                .poll(() =>
+                  local.getByLabel('选择模型', { exact: true }).isDisabled(),
+                )
+                .toBe(true);
               await local.getByRole('textbox').fill(text);
               await local.getByRole('button', { name: '发送消息' }).click();
               const recheck = local.getByRole('button', {
@@ -11924,23 +11918,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const promptArrived = Promise.withResolvers<void>();
               const releasePrompt = Promise.withResolvers<void>();
               let nativePrompts = 0;
-              let defaultModelWrite: string | undefined;
               const recovered = explicitCreates[1]!;
               await taskQueue.configureAccount(viewerId, 2);
               const draftRuntime = startDraftPromptRuntime();
               const holdFirst = async (route: Route) => {
                 const body = route.request().postDataJSON();
-                if (body.endpoint === 'session/selectModel') {
-                  const { request } = JSON.parse(body.envelope).payload.args;
-                  defaultModelWrite = request.sessionId;
-                }
                 if (body.endpoint !== 'session/prompt' || body.promptReceipt)
                   return route.fallback();
                 const { request } = JSON.parse(body.envelope).payload.args;
                 if (request.sessionId !== recovered.nativeSessionId)
                   return route.fallback();
                 nativePrompts++;
-                expect(defaultModelWrite).toBe(recovered.nativeSessionId);
                 expect(request.content).toEqual([{ type: 'text', text }]);
                 expect(
                   antPreferences.get(recovered.nativeSessionId)?.enabled,
