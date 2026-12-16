@@ -16,20 +16,52 @@ declare module '@deepseek-ai/dsh-api-session-controller/client' {
   }
 }
 
+declare module './employee-account-workbench' {
+  interface EmployeeAccountWorkbenchPort {
+    holdDirectoryRoot?(root: AccountWorkbenchRoot, signal: AbortSignal): void;
+    isDirectoryRootUncovered?(root: AccountWorkbenchRoot): boolean;
+  }
+}
+
+export type EmployeeSessionMuxBudgetState = Readonly<{
+  mode: 'pending' | 'managed' | 'legacy';
+  live: number;
+  opening: number;
+  closing: number;
+  waiting: number;
+  background: number;
+  available: number;
+}>;
+
 export interface EmployeeSessionMuxBudget {
   seats(retained: ReadonlySet<string>): number;
+  budget?(
+    retained: ReadonlySet<string>,
+  ): EmployeeSessionMuxBudgetState | undefined;
   subscribe(listener: () => void): () => void;
 }
 
 type SessionId = SessionReference['sessionId'];
+type ReleaseReason =
+  | 'authority-revoked'
+  | 'root-replaced'
+  | 'archived'
+  | 'catalog-removed'
+  | 'binding-replaced'
+  | 'native-open-error'
+  | 'mux-budget'
+  | 'socket-replaced'
+  | 'main-view-handoff'
+  | 'cleared';
 type Lease = {
   readonly root: AccountWorkbenchRoot;
   readonly binding: SessionBinding;
-  readonly signal: AbortSignal;
   readonly identity: string;
+  readonly owner: AbortSignal;
+  readonly read: AbortSignal | undefined;
   readonly switchedAt: number;
   idleSince: number | undefined;
-  release(): void;
+  release(reason: ReleaseReason): void;
 };
 
 type LeasePort = Pick<
@@ -37,6 +69,8 @@ type LeasePort = Pick<
   | 'principal'
   | 'getDirectory'
   | 'subscribeDirectory'
+  | 'holdDirectoryRoot'
+  | 'isDirectoryRootUncovered'
   | 'queryReadAuthority'
   | 'sessionDisplayAuthority'
   | 'sessionMuxBudget'
@@ -59,6 +93,23 @@ export function bindEmployeeSessionKeepalive(
   let order = 0;
   let adjusting = false;
 
+  function isArchived(id: SessionId) {
+    return workspaces.list.getSnapshot().archivedSessionIds.includes(id);
+  }
+
+  function isMissingFromCatalog(id: SessionId) {
+    const catalog = sessions.list.getSnapshot();
+    return catalog.phase === 'ready' && !catalog.ids.includes(id);
+  }
+
+  function publishedRoot(root: AccountWorkbenchRoot) {
+    return findAccountWorkbenchRoot(
+      port.principal,
+      port.getDirectory(),
+      root.target,
+    );
+  }
+
   function scope(root: AccountWorkbenchRoot) {
     const read = port.queryReadAuthority?.();
     const owner = port.sessionDisplayAuthority?.();
@@ -73,12 +124,7 @@ export function bindEmployeeSessionKeepalive(
       return;
     const directory = port.getDirectory();
     const target = root.target;
-    if (
-      !directory ||
-      findAccountWorkbenchRoot(port.principal, directory, target)?.signal !==
-        root.signal
-    )
-      return;
+    if (!directory || publishedRoot(root)?.signal !== root.signal) return;
     const employeeVersion = employeeChoice(
       directory.workspace,
       target.employeeInstanceId,
@@ -86,15 +132,12 @@ export function bindEmployeeSessionKeepalive(
     const session = directory.workspace.sessions.find(
       ({ id }) => id === target.threadId,
     );
-    const catalog = sessions.list.getSnapshot();
+    const id = target.nativeSessionId as SessionId;
     if (
       !employeeVersion ||
       !session ||
-      (catalog.phase === 'ready' &&
-        !catalog.ids.includes(target.nativeSessionId as SessionId)) ||
-      workspaces.list
-        .getSnapshot()
-        .archivedSessionIds.includes(target.nativeSessionId as SessionId)
+      isMissingFromCatalog(id) ||
+      isArchived(id)
     )
       return;
     return {
@@ -115,6 +158,53 @@ export function bindEmployeeSessionKeepalive(
     };
   }
 
+  function releaseReason(lease: Lease): ReleaseReason | undefined {
+    const { root, binding } = lease;
+    if (isArchived(binding.sessionId)) return 'archived';
+    if (lifetime.aborted || lease.read?.aborted || denied.has(root))
+      return 'authority-revoked';
+    if (root.signal.aborted)
+      return publishedRoot(root) ? 'root-replaced' : 'authority-revoked';
+    if (lease.owner.aborted) return 'socket-replaced';
+    if (sessions.binding(binding.sessionId) !== binding)
+      return 'binding-replaced';
+    const session = binding.session.getSnapshot();
+    if (session.removed) return 'catalog-removed';
+    if (session.openState === 'error') return 'native-open-error';
+    if (!port.isDirectoryRootUncovered?.(root)) {
+      if (isMissingFromCatalog(binding.sessionId)) return 'catalog-removed';
+      if (scope(root)?.identity !== lease.identity) return 'root-replaced';
+    }
+  }
+
+  function reportRelease(lease: Lease, reason: ReleaseReason) {
+    const budget = port.sessionMuxBudget?.budget?.(new Set(leases.keys()));
+    const data = {
+      reason,
+      directoryUncovered: port.isDirectoryRootUncovered?.(lease.root) === true,
+      idleOrder: lease.idleSince,
+      switchOrder: lease.switchedAt,
+      ...budget,
+    };
+    const subtle = globalThis.crypto?.subtle;
+    if (!subtle) {
+      console.debug('[d-entry] account keepalive lease released', data);
+      return;
+    }
+    void subtle
+      .digest('SHA-256', new TextEncoder().encode(lease.binding.sessionId))
+      .then(
+        (bytes) =>
+          console.debug('[d-entry] account keepalive lease released', {
+            ...data,
+            sessionRef: Array.from(new Uint8Array(bytes, 0, 8), (byte) =>
+              byte.toString(16).padStart(2, '0'),
+            ).join(''),
+          }),
+        () => console.debug('[d-entry] account keepalive lease released', data),
+      );
+  }
+
   function evictToBudget() {
     if (adjusting) return;
     adjusting = true;
@@ -131,7 +221,7 @@ export function bindEmployeeSessionKeepalive(
           left.switchedAt - right.switchedAt,
       );
       for (let index = 0; index < candidates.length - available; index++)
-        candidates[index]!.release();
+        candidates[index]!.release('mux-budget');
     } finally {
       adjusting = false;
     }
@@ -139,18 +229,14 @@ export function bindEmployeeSessionKeepalive(
 
   function prune() {
     for (const lease of leases.values()) {
-      if (
-        lease.signal.aborted ||
-        scope(lease.root)?.identity !== lease.identity ||
-        sessions.binding(lease.binding.sessionId) !== lease.binding ||
-        lease.binding.session.getSnapshot().removed
-      )
-        lease.release();
+      const reason = releaseReason(lease);
+      if (reason) lease.release(reason);
     }
   }
 
   function clear() {
-    for (const lease of leases.values()) lease.release();
+    for (const lease of leases.values())
+      lease.release(releaseReason(lease) ?? 'cleared');
   }
 
   const stop = [
@@ -192,28 +278,37 @@ export function bindEmployeeSessionKeepalive(
         ...(authority.read ? [authority.read] : []),
       ]);
       if (signal.aborted) return;
-      const reference = sessions.retain(id, {
-        source: 'allriceAccountBackground',
-      });
-      void reference.ready.catch(() => {});
+      port.holdDirectoryRoot?.(previous, signal);
+      let reference: SessionReference;
+      try {
+        reference = sessions.retain(id, { source: 'allriceAccountBackground' });
+      } catch (error) {
+        stop.abort();
+        throw error;
+      }
       const switchedAt = ++order;
       const update = () => {
         const next = binding.session.getSnapshot();
-        if (next.removed || next.openState === 'error') lease.release();
+        const reason = releaseReason(lease);
+        if (reason) lease.release(reason);
         else if (next.running) lease.idleSince = undefined;
         else lease.idleSince ??= ++order;
       };
+      const abort = () =>
+        lease.release(releaseReason(lease) ?? 'authority-revoked');
       const lease: Lease = {
         root: previous,
         binding,
-        signal,
         identity: authority.identity,
+        owner: authority.owner,
+        read: authority.read,
         switchedAt,
         idleSince: state.running ? undefined : switchedAt,
-        release() {
+        release(reason) {
           if (leases.get(id) !== lease) return;
+          reportRelease(lease, reason);
           leases.delete(id);
-          signal.removeEventListener('abort', lease.release);
+          signal.removeEventListener('abort', abort);
           off();
           stop.abort();
           reference.release();
@@ -221,9 +316,15 @@ export function bindEmployeeSessionKeepalive(
       };
       const off = binding.session.subscribe(update);
       leases.set(id, lease);
-      signal.addEventListener('abort', lease.release, { once: true });
-      if (signal.aborted || !scope(previous) || reference.binding !== binding)
-        lease.release();
+      signal.addEventListener('abort', abort, { once: true });
+      void reference.ready.catch(() => {
+        lease.release(releaseReason(lease) ?? 'native-open-error');
+      });
+      const reason = releaseReason(lease);
+      if (reason || signal.aborted || reference.binding !== binding)
+        lease.release(
+          reason ?? (signal.aborted ? 'authority-revoked' : 'binding-replaced'),
+        );
       else observe?.(previous, binding, signal);
     },
     finishHandoff(root: AccountWorkbenchRoot, previous?: AccountWorkbenchRoot) {
@@ -236,7 +337,7 @@ export function bindEmployeeSessionKeepalive(
           sessions.retainInfo(lease.binding.sessionId).getSnapshot().retainedBy
             .mainView
         )
-          lease.release();
+          lease.release('main-view-handoff');
       }
       evictToBudget();
     },
@@ -249,7 +350,8 @@ export function bindEmployeeSessionKeepalive(
     withdraw(root: AccountWorkbenchRoot) {
       denied.add(root);
       const lease = leases.get(root.target.nativeSessionId);
-      if (lease?.root.signal === root.signal) lease.release();
+      if (lease?.root.signal === root.signal)
+        lease.release('authority-revoked');
     },
     authorize(root: AccountWorkbenchRoot) {
       denied.delete(root);

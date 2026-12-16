@@ -40,6 +40,8 @@ type NativeRoot = {
 type Trace = {
   events: string[];
   rosterSettled(): number;
+  directoryUpdates(): number;
+  directoryHasRoot(threadId: string): boolean;
   attachments(): unknown;
 
   setTheme(value: 'light' | 'dark'): void;
@@ -191,7 +193,9 @@ function accountFixture(native: NativeRoot[], crossWorkspace = false) {
         employeeName: names.c,
         accentColor: 'teal',
         state: 'succeeded',
-        description: '独立整理并核对实验记录。',
+        description:
+          '独立整理并核对实验记录。' +
+          '逐条对照记录原件、核查数据来源、更新日期并整理复核说明。'.repeat(4),
       },
     ],
     selection,
@@ -227,6 +231,8 @@ async function accountBrowserBundle() {
           mux.protocol = mux.protocol === 'https:' ? 'wss:' : 'ws:';
           profileTransport.transport.createWebSocket(mux.href);
           let rosterSettled = 0;
+          let directoryUpdates = 0;
+          workbench.subscribeDirectory(() => directoryUpdates++);
           let granted = true;
           let failPreference = false;
           let preferenceFailures = 0;
@@ -235,6 +241,10 @@ async function accountBrowserBundle() {
           window.__delegationNavigation = {
             target, workbench, events, directoryListeners, roster: board,
             rosterSettled: () => rosterSettled,
+            directoryUpdates: () => directoryUpdates,
+            directoryHasRoot(threadId) {
+              return workbench.getDirectory()?.roots.some(({ target }) => target.threadId === threadId) ?? false;
+            },
             preferenceFailures: () => preferenceFailures,
             failTeamPreference() {
               failPreference = true;
@@ -790,10 +800,16 @@ async function assertTeamSidebar(
   await expect.poll(() => retained(secondColleague.nativeSessionId)).toBe(0);
 
   await page.setViewportSize({ width: 390, height: 650 });
+  const mobileSummary = menu
+    .getByRole('article')
+    .filter({ hasText: '独立整理并核对实验记录' });
   for (const mode of ['light', 'dark'] as const) {
     await theme(mode);
     await show();
-    const expand = summary.getByRole('button', { name: '展开', exact: true });
+    const expand = mobileSummary.getByRole('button', {
+      name: '展开',
+      exact: true,
+    });
     await expand.click();
     const bounds = (await menu.boundingBox())!;
     const anchor = (await trigger.boundingBox())!;
@@ -802,7 +818,9 @@ async function assertTeamSidebar(
     expect(bounds.y - (anchor.y + anchor.height)).toBeGreaterThanOrEqual(0);
     expect(bounds.y - (anchor.y + anchor.height)).toBeLessThanOrEqual(8);
     expect(bounds.y + bounds.height).toBeLessThanOrEqual(650);
-    await collapseTask.click();
+    await mobileSummary
+      .getByRole('button', { name: '收起', exact: true })
+      .click();
     await capture('team-menu-390-' + mode);
     await trigger.press('Escape');
     await menu.waitFor({ state: 'hidden' });
@@ -848,6 +866,7 @@ async function assertDelegationCard(
   editor: Locator,
   link: Locator,
   reads: TeamReads,
+  directory: AccountBootstrap['directory'],
 ) {
   const mainUrl = page.url();
   const draft = '核对任务回执后继续这条草稿。';
@@ -879,6 +898,53 @@ async function assertDelegationCard(
     imageReads++;
     return route.abort();
   });
+  await receipt.getByText('已完成', { exact: true }).waitFor();
+  const rendered = await receipt.evaluateHandle((row) => {
+    const faults: string[] = [];
+    const observer = new MutationObserver(() => {
+      if (!row.querySelector('button[aria-label="打开数据分析的会话"]'))
+        faults.push('missing conversation action');
+      if (row.textContent?.includes('已受理，排队中'))
+        faults.push('returned to queued');
+    });
+    observer.observe(row, {
+      childList: true,
+      subtree: true,
+      characterData: true,
+    });
+    return { faults, observer };
+  });
+  try {
+    for (const revision of [3, 4, 5]) {
+      const before = await page.evaluate(() =>
+        window.__delegationNavigation.directoryUpdates(),
+      );
+      await page.route(
+        '**/api/v1/d-entry/account/status',
+        (route) => route.fulfill({ json: { ...directory, revision } }),
+        { times: 1 },
+      );
+      await page.evaluate(() =>
+        window.__delegationNavigation.refreshDirectory(),
+      );
+      await page.waitForFunction(
+        (seen) => window.__delegationNavigation.directoryUpdates() > seen,
+        before,
+      );
+      expect(await link.count()).toBe(1);
+      expect(await receipt.getByText('已完成', { exact: true }).count()).toBe(
+        1,
+      );
+    }
+  } finally {
+    expect(
+      await rendered.evaluate(({ faults, observer }) => {
+        observer.disconnect();
+        return faults;
+      }),
+    ).toEqual([]);
+    await rendered.dispose();
+  }
 
   for (const width of [1440, 390]) {
     await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
@@ -984,9 +1050,8 @@ async function assertDelegationCard(
 
   reads.removeColleague = true;
   await link.click();
-  await page
-    .getByText('暂时无法在右侧打开这段会话。', { exact: true })
-    .waitFor();
+  await receipt.getByText('已失去委派访问权限', { exact: true }).waitFor();
+  expect(await link.count()).toBe(0);
   expect(await pane.count()).toBe(0);
   expect(page.url()).toBe(mainUrl);
   expect(await editor.textContent()).toBe(draft);
@@ -1002,7 +1067,172 @@ type TeamReads = {
   failNext?: boolean;
   failing?: boolean;
   receiptFailNext?: boolean;
+  queued?: boolean;
+  stopped?: boolean;
 };
+
+async function assertTeamStop(
+  page: Page,
+  fixture: ReturnType<typeof accountFixture>,
+  reads: TeamReads,
+  drawerFirst: boolean,
+  revealCatalog: () => void,
+  replaceMemberRoot: (available: boolean) => Promise<void>,
+  releaseTurnEnd: () => void,
+  switchLeadAndReturn: () => Promise<void>,
+) {
+  const trigger = page.getByRole('button', { name: '智能体团队', exact: true });
+  const menu = page.getByRole('dialog', { name: '智能体团队' });
+  const task = menu
+    .getByRole('article')
+    .filter({ hasText: '独立复核报告表中的数字' });
+  const pane = page.locator('[data-team-conversation]:visible');
+  const reply = Promise.withResolvers<void>();
+  const released = Promise.withResolvers<void>();
+  const requests: string[] = [];
+  const main = page.url();
+  const editor = composer(page, fixture.first.nativeSessionId);
+  await editor.fill('保留负责人的草稿');
+  await page.route('**/api/session/cancel', async (route) => {
+    const wire = route.request().postDataJSON();
+    requests.push(wire.payload.args.request.sessionId);
+    await reply.promise;
+    try {
+      const result = await route.fetch();
+      expect((await result.json()).result).toEqual({
+        ok: true,
+        value: { accepted: true },
+      });
+      if (drawerFirst) {
+        // The original Host accepted the stop. Deliver the error a lossy
+        // carrier presents before the browser sees that turn's terminal event.
+        await route.fulfill({
+          json: {
+            type: 'server-response',
+            rpcId: wire.rpcId,
+            result: {
+              ok: false,
+              error: {
+                code: 'gateway/service-unavailable',
+                message: 'Response lost',
+                details: {},
+              },
+            },
+          },
+        });
+      } else {
+        reads.stopped = true;
+        await route.fulfill({ response: result });
+      }
+    } finally {
+      released.resolve();
+    }
+  });
+  const submitted = () =>
+    expect
+      .poll(() => requests, { timeout: 7000 })
+      .toEqual([fixture.colleague.nativeSessionId]);
+  try {
+    await trigger.click();
+    if (drawerFirst) {
+      await task.getByRole('button', { name: '查看会话', exact: true }).click();
+      await pane.getByText('暂时无法查看这段会话。', { exact: true }).waitFor();
+      expect(
+        await pane
+          .getByRole('button', { name: '停止生成', exact: true })
+          .count(),
+      ).toBe(0);
+      reads.queued = false;
+      revealCatalog();
+      await pane.getByRole('button', { name: '停止生成', exact: true }).click();
+      await submitted();
+      expect(
+        await pane.getByRole('button', { name: '正在停止…' }).isDisabled(),
+      ).toBe(true);
+      await trigger.click();
+      await task.getByRole('button', { name: '正在停止…' }).waitFor();
+      expect(
+        await task.getByRole('button', { name: '正在停止…' }).isDisabled(),
+      ).toBe(true);
+      await trigger.press('Escape');
+    } else {
+      await task.waitFor();
+      await trigger.press('Escape');
+      await menu.waitFor({ state: 'hidden' });
+      await replaceMemberRoot(false);
+      await replaceMemberRoot(true);
+      const nextRoster = Promise.withResolvers<void>();
+      reads.hold = nextRoster.promise;
+      try {
+        await trigger.click();
+        await menu.getByRole('button', { name: /^实验助理/ }).waitFor();
+        expect(await task.count()).toBe(0);
+      } finally {
+        reads.hold = undefined;
+        nextRoster.resolve();
+      }
+      await task.getByRole('button', { name: '停止', exact: true }).click();
+      await submitted();
+      expect(
+        await task.getByRole('button', { name: '正在停止…' }).isDisabled(),
+      ).toBe(true);
+      await task.getByRole('button', { name: '查看会话', exact: true }).click();
+      await pane.getByRole('button', { name: '正在停止…' }).waitFor();
+      expect(
+        await pane.getByRole('button', { name: '正在停止…' }).isDisabled(),
+      ).toBe(true);
+    }
+    expect(requests).toEqual([fixture.colleague.nativeSessionId]);
+  } finally {
+    reply.resolve();
+    if (requests.length) await released.promise;
+  }
+  if (drawerFirst) {
+    try {
+      await page.waitForResponse(
+        (response) =>
+          response.ok() && response.url().endsWith('/delegation?metrics=1'),
+      );
+      expect(
+        await pane.getByRole('button', { name: '正在停止…' }).isDisabled(),
+      ).toBe(true);
+      await switchLeadAndReturn();
+      await trigger.click();
+      await task.getByRole('button', { name: '正在停止…' }).waitFor();
+      expect(
+        await task.getByRole('button', { name: '正在停止…' }).isDisabled(),
+      ).toBe(true);
+      await trigger.press('Escape');
+      expect(requests).toEqual([fixture.colleague.nativeSessionId]);
+    } finally {
+      reads.stopped = true;
+      releaseTurnEnd();
+    }
+    await page.evaluate(() =>
+      window.__delegationNavigation.refreshNativeCatalog(),
+    );
+    const retry = pane.getByRole('button', { name: '重试', exact: true });
+    if (await retry.isVisible()) await retry.click();
+  }
+  if (!drawerFirst) {
+    await pane
+      .getByText(
+        '同一步骤连续 12 次没有进展，已停止本次任务。请检查工具权限或调整任务。',
+        { exact: true },
+      )
+      .waitFor();
+  }
+  await pane
+    .getByRole('button', { name: '正在停止…' })
+    .waitFor({ state: 'hidden' });
+  expect(requests).toEqual([fixture.colleague.nativeSessionId]);
+  if (drawerFirst)
+    expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+      fixture.first.threadId,
+    );
+  else expect(page.url()).toBe(main);
+  expect(await editor.textContent()).toBe('保留负责人的草稿');
+}
 
 async function assertTeamRestored(
   page: Page,
@@ -1328,12 +1558,31 @@ async function assertTeamRestored(
     await menu.getByRole('button', { name: /^产品策划/ }).waitFor();
     expect(reads.sources.slice(before)).toEqual([first.threadId]);
     const size = (await menu.boundingBox())!;
+    const settledBeforeFailure = await page.evaluate(() =>
+      window.__delegationNavigation.rosterSettled(),
+    );
+    const rendered = await menu.evaluateHandle((panel) => {
+      const faults: string[] = [];
+      const observer = new MutationObserver(() => {
+        if (panel.querySelector('[role="alert"]'))
+          faults.push('unexpected alert');
+        if (!panel.textContent?.includes('数据分析'))
+          faults.push('member disappeared');
+      });
+      observer.observe(panel, {
+        subtree: true,
+        childList: true,
+        characterData: true,
+      });
+      return { faults, observer };
+    });
     reads.failing = true;
     try {
-      const alert = menu
-        .getByRole('alert')
-        .filter({ hasText: '暂时无法读取团队进展。' });
-      await alert.waitFor();
+      await page.waitForFunction(
+        (before) => window.__delegationNavigation.rosterSettled() > before,
+        settledBeforeFailure,
+      );
+      expect(await menu.getByRole('alert').count()).toBe(0);
       expect(
         await menu.getByRole('heading', { name: /^成员/ }).isVisible(),
       ).toBe(true);
@@ -1342,13 +1591,17 @@ async function assertTeamRestored(
       ).toBe(true);
       const failedSize = (await menu.boundingBox())!;
       expect(failedSize.width).toBeCloseTo(size.width, 0);
-      expect(failedSize.height).toBeGreaterThanOrEqual(size.height);
+      expect(failedSize.height).toBeCloseTo(size.height, 0);
       await capture('team-refresh-failed-1440-' + mode);
-      reads.failing = false;
-      await alert.getByRole('button', { name: '重试', exact: true }).click();
-      await menu.getByRole('button', { name: /^数据分析/ }).waitFor();
     } finally {
       reads.failing = false;
+      expect(
+        await rendered.evaluate(({ observer, faults }) => {
+          observer.disconnect();
+          return faults;
+        }),
+      ).toEqual([]);
+      await rendered.dispose();
     }
     await closeMenu();
     await tab.waitFor();
@@ -1493,11 +1746,10 @@ async function assertTeamRestored(
       throw Error(await pane.ariaSnapshot(), { cause });
     },
   );
+  // A native catalog hint does not authorize stopping a settled Team task.
   expect(
-    await pane
-      .getByRole('button', { name: '停止生成', exact: true })
-      .isVisible(),
-  ).toBe(true);
+    await pane.getByRole('button', { name: '停止生成', exact: true }).count(),
+  ).toBe(0);
   await tab.click();
   await reply.waitFor();
 
@@ -1583,6 +1835,16 @@ suite(
           'restores colleague history and draft after switching the main session, subject to current team authority',
         modes: ['teamRestore', 'teamRecipient'] as const,
       },
+      {
+        label:
+          'stops one running native colleague from the popover and shares the pending state with the drawer',
+        modes: ['teamStopPopover'] as const,
+      },
+      {
+        label:
+          'stops one running native colleague from a drawer with unavailable history',
+        modes: ['teamStopDrawer'] as const,
+      },
     ])(
       // Each case boots an isolated rc.2 Host and an independent browser.
       '$label',
@@ -1666,6 +1928,8 @@ suite(
 
             for (const mode of modes) {
               const restoring = mode === 'teamRestore';
+              const stopping =
+                mode === 'teamStopPopover' || mode === 'teamStopDrawer';
               const receiving = mode === 'teamRecipient';
               const revokedCard = mode === 'cardRevoked';
               const viaCard =
@@ -1674,6 +1938,7 @@ suite(
                 revokedCard;
               const teamFixture =
                 restoring ||
+                stopping ||
                 receiving ||
                 mode === 'teamSidebar' ||
                 mode === 'teamPromotion';
@@ -1699,12 +1964,17 @@ suite(
                 threadId: randomUUID(),
                 nativeSessionId: teamLead.referenceNativeSessionId,
               };
-              const reads: TeamReads = { sources: [], removeColleague: false };
+              const reads: TeamReads = {
+                sources: [],
+                removeColleague: false,
+                queued: mode === 'teamStopDrawer',
+              };
+              const turnEnd = Promise.withResolvers<void>();
               if (receiving)
                 fixture.bootstrap.initial = fixture.selection(
                   fixture.colleague,
                 );
-              if (restoring) {
+              if (restoring || mode === 'teamStopDrawer') {
                 const directory = fixture.bootstrap.directory;
                 directory.roots.push(unrelated);
                 directory.workspace.sessions.push({
@@ -1728,10 +1998,38 @@ suite(
               });
               let nativeSocket: WebSocketRoute | undefined;
               const nativeOpens: string[] = [];
-              if (restoring)
+              if (restoring || stopping)
                 await page.routeWebSocket(/\/api\/remote\.mux/, (socket) => {
                   nativeSocket = socket;
                   const upstream = socket.connectToServer();
+                  const streams = new Map<string, string>();
+                  if (stopping) {
+                    upstream.onMessage((raw) => {
+                      const frame =
+                        typeof raw === 'string' ? JSON.parse(raw) : undefined;
+                      const event =
+                        frame?.type === 'item' && frame.value?.event;
+                      if (
+                        event?.type === 'turn/end' &&
+                        event.data.reason.kind === 'aborted' &&
+                        streams.get(frame.streamId) ===
+                          fixture.colleague.nativeSessionId
+                      ) {
+                        if (mode === 'teamStopDrawer') {
+                          void turnEnd.promise.then(() => socket.send(raw));
+                          return;
+                        }
+                        event.data.reason = {
+                          kind: 'aborted',
+                          reason: {
+                            kind: 'hook',
+                            reason: 'ACCOUNT_STEP_NO_PROGRESS',
+                          },
+                        };
+                        socket.send(JSON.stringify(frame));
+                      } else socket.send(raw);
+                    });
+                  }
                   socket.onMessage((raw) => {
                     const frame =
                       typeof raw === 'string' && raw.startsWith('{')
@@ -1740,10 +2038,11 @@ suite(
                     if (
                       frame?.type === 'open' &&
                       frame.endpoint === 'session/follow'
-                    )
-                      nativeOpens.push(
-                        frame.payload.args.request.address.sessionId,
-                      );
+                    ) {
+                      const id = frame.payload.args.request.address.sessionId;
+                      streams.set(frame.streamId, id);
+                      nativeOpens.push(id);
+                    }
                     upstream.send(raw);
                   });
                 });
@@ -1751,6 +2050,7 @@ suite(
               const catalog = Promise.withResolvers<void>();
               const releaseRoster = Promise.withResolvers<void>();
               let waitForCatalog = false;
+              let catalogRevealed = false;
               let catalogReads = 0;
               let teamEnabled = !receiving;
               const selects: unknown[] = [];
@@ -1770,6 +2070,7 @@ suite(
               try {
                 page.setDefaultTimeout(7000);
                 const { bootstrap, first, colleagues } = fixture;
+                let directoryResponse = { ...bootstrap.directory, revision: 2 };
                 const target =
                   mode === 'cardWorkspaceFallback'
                     ? fixture.secondColleague
@@ -1838,11 +2139,12 @@ suite(
                     '**/api/v1/d-entry/account/status',
                     (route) =>
                       route.fulfill({
-                        json: { ...bootstrap.directory, revision: 2 },
+                        json: directoryResponse,
                       }),
                   );
-                  if (mode === 'teamSidebar')
+                  if (mode === 'teamSidebar' || mode === 'teamStopDrawer')
                     await page.route('**/api/session/list', async (route) => {
+                      if (catalogRevealed) return route.fallback();
                       if (waitForCatalog) {
                         catalogReads++;
                         await catalog.promise;
@@ -1899,6 +2201,7 @@ suite(
                       if (viaCard || receiving)
                         reads.sources.push(request.threadId);
                       if (revokedCard) await releaseRoster.promise;
+                      if (stopping) await reads.hold;
                       if (restoring) {
                         expect([
                           first.threadId,
@@ -1923,7 +2226,16 @@ suite(
                           leadRunning: false,
                           tasks: [
                             ...(!removeColleague
-                              ? [{ ...colleagues[0], state: 'running' }]
+                              ? [
+                                  {
+                                    ...colleagues[0],
+                                    state: reads.stopped
+                                      ? 'cancelled'
+                                      : reads.queued
+                                        ? 'queued'
+                                        : 'running',
+                                  },
+                                ]
                               : []),
                             ...(mode === 'cardWorkspaceFallback'
                               ? []
@@ -2177,6 +2489,73 @@ suite(
                   await expect.poll(() => reply.count()).toBe(2);
                   continue;
                 }
+                if (stopping) {
+                  release.resolve();
+                  await assertTeamStop(
+                    page,
+                    fixture,
+                    reads,
+                    mode === 'teamStopDrawer',
+                    () => {
+                      catalogRevealed = true;
+                    },
+                    async (available) => {
+                      const { directory } = bootstrap;
+                      const id = fixture.colleague.threadId;
+                      directoryResponse = {
+                        ...directory,
+                        revision: directoryResponse.revision + 1,
+                        roots: directory.roots.filter(
+                          ({ threadId }) => available || threadId !== id,
+                        ),
+                        workspace: {
+                          ...directory.workspace,
+                          sessions: directory.workspace.sessions.filter(
+                            (row) => available || row.id !== id,
+                          ),
+                        },
+                      };
+                      await page.evaluate(() =>
+                        window.__delegationNavigation.refreshDirectory(),
+                      );
+                      await page.waitForFunction(
+                        ({ id, available }) =>
+                          window.__delegationNavigation.directoryHasRoot(id) ===
+                          available,
+                        { id, available },
+                      );
+                    },
+                    () => turnEnd.resolve(),
+                    async () => {
+                      for (const target of [unrelated, first]) {
+                        await page
+                          .locator(
+                            `[data-row-key="session:${target.threadId}"]`,
+                          )
+                          .click();
+                        await composer(page, target.nativeSessionId).waitFor();
+                        await page.waitForURL(
+                          (url) =>
+                            url.searchParams.get('threadId') ===
+                            target.threadId,
+                        );
+                      }
+                    },
+                  );
+                  expect(
+                    selects.map(
+                      (call) =>
+                        (call as { selection: { threadId: string } }).selection
+                          .threadId,
+                    ),
+                  ).toEqual(
+                    mode === 'teamStopDrawer'
+                      ? [unrelated.threadId, first.threadId]
+                      : [],
+                  );
+                  expect(pageErrors).toEqual([]);
+                  continue;
+                }
                 if (teamFixture) {
                   expect(
                     await page.evaluate(
@@ -2284,6 +2663,7 @@ suite(
                       firstComposer,
                       link,
                       reads,
+                      fixture.bootstrap.directory,
                     );
                   } else {
                     const main = page.url();

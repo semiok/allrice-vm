@@ -49,8 +49,17 @@ export function createAccountDirectory(
     vmId: bootstrap.vmId,
   };
   const listeners = new Set<() => void>();
+  const withdrawals = new Set<(root: AccountWorkbenchRoot) => void>();
   let snapshot: AccountWorkbenchDirectory | null = null;
   let roots: LiveRoot[] = [];
+  // A loaded page authorizes new lookups. An omitted page can preserve the
+  // lifetime of an already open binding, but does not publish a lookup grant.
+  const uncovered = new Map<string, LiveRoot>();
+  const held = new Map<AccountWorkbenchRoot, Set<AbortSignal>>();
+  function withdraw(root: LiveRoot) {
+    root.controller.abort();
+    withdrawals.forEach((listener) => listener(root));
+  }
   let revision = -1;
   const withdrawnThrough = new Map<string, { mark: number; keepRow?: true }>();
   const withdrawnEmployees = new Map<
@@ -88,6 +97,24 @@ export function createAccountDirectory(
         withdrawnEmployees.has(root.target.employeeInstanceId),
       ),
     );
+    for (const [id, root] of uncovered) {
+      const nativeId = root.target.nativeSessionId;
+      const status = updates.get(nativeId);
+      if (
+        (employeeVersions &&
+          employeeVersions.get(root.target.employeeInstanceId) !==
+            root.employeeVersion) ||
+        (updates.has(nativeId) &&
+          (!status ||
+            !sameAccountWorkbenchRoot(root.target, status.target) ||
+            status.employeeVersion !== root.employeeVersion ||
+            status.employeeVersionId !== root.sessionVersion))
+      ) {
+        uncovered.delete(id);
+        withdrawnThrough.set(id, { mark });
+        withdrawn.add(root);
+      }
+    }
     const withdrawnAssignments = new Set(
       [...withdrawnEmployees.values()].map(({ assignmentId }) => assignmentId),
     );
@@ -133,7 +160,7 @@ export function createAccountDirectory(
       workspace: { ...snapshot.workspace, employees, sessions },
       roots,
     };
-    for (const root of withdrawn) root.controller.abort();
+    for (const root of withdrawn) withdraw(root);
     return true;
   }
 
@@ -238,7 +265,8 @@ export function createAccountDirectory(
       if (directory.revision < revision) return false;
       if (directory.revision === revision) return true;
     }
-    const byThread = new Map(roots.map((root) => [root.target.threadId, root]));
+    const byThread = new Map(uncovered);
+    for (const root of roots) byThread.set(root.target.threadId, root);
     const employeeVersions = new Map(
       workspace.employees.map((employee) => [
         employeeKey(employee),
@@ -283,6 +311,7 @@ export function createAccountDirectory(
         employeeVersionId,
       ]),
     );
+    const replaced = new Set<LiveRoot>();
     const next = targets.flatMap((target) => {
       if (
         withdrawnEmployees.has(target.employeeInstanceId) ||
@@ -302,6 +331,7 @@ export function createAccountDirectory(
         byThread.delete(target.threadId);
         return existing;
       }
+      if (existing) replaced.add(existing);
       const controller = new AbortController();
       return {
         target,
@@ -315,6 +345,27 @@ export function createAccountDirectory(
     nextCursor = directory.nextCursor;
     roots = next;
     snapshot = { workspace, roots };
+    uncovered.clear();
+    const pagedOut = new Set<LiveRoot>();
+    for (const [id, root] of byThread) {
+      if (
+        nextCursor &&
+        !renewed &&
+        !replaced.has(root) &&
+        !sessionVersions.has(id) &&
+        !blockedThread(id) &&
+        employeeVersions.get(root.target.employeeInstanceId) ===
+          root.employeeVersion &&
+        !withdrawnEmployees.has(root.target.employeeInstanceId)
+      ) {
+        // A pending roster needs to observe a later authoritative withdrawal
+        // even if no consumer held this root before it left a partial page.
+        if (held.has(root) || withdrawals.size) {
+          uncovered.set(id, root);
+          byThread.delete(id);
+        } else pagedOut.add(root);
+      }
+    }
     if (renewed) earlyTaskStatus = undefined;
     else if (earlyTaskStatus && revision >= earlyTaskStatus.revision) {
       const pending = earlyTaskStatus;
@@ -322,7 +373,10 @@ export function createAccountDirectory(
       if (revision === pending.revision)
         mergeTaskStatus(pending.updates, revision);
     }
-    for (const root of byThread.values()) root.controller.abort();
+    for (const root of byThread.values()) {
+      if (pagedOut.has(root)) root.controller.abort();
+      else withdraw(root);
+    }
     listeners.forEach((listener) => listener());
     return true;
   }
@@ -335,9 +389,13 @@ export function createAccountDirectory(
       withdrawnThrough.clear();
       withdrawnEmployees.clear();
       for (const root of roots) root.controller.abort();
+      for (const root of uncovered.values()) root.controller.abort();
+      uncovered.clear();
+      held.clear();
       roots = [];
       listeners.forEach((listener) => listener());
       listeners.clear();
+      withdrawals.clear();
     },
     { once: true },
   );
@@ -345,11 +403,20 @@ export function createAccountDirectory(
   return {
     principal,
     publish,
+    sessionChangeRoot(threadId: string) {
+      return (
+        roots.find((entry) => entry.target.threadId === threadId) ??
+        uncovered.get(threadId)
+      );
+    },
     retire(root: AccountWorkbenchRoot, keepRow?: true) {
-      const current = roots.find((entry) => entry === root);
-      if (!snapshot || !current) return;
+      const current =
+        roots.find((entry) => entry === root) ??
+        uncovered.get(root.target.threadId);
+      if (!snapshot || current !== root) return;
       withdrawnThrough.set(root.target.threadId, { mark: revision, keepRow });
       roots = roots.filter((entry) => entry !== current);
+      uncovered.delete(root.target.threadId);
       const workspace = snapshot.workspace;
       snapshot = {
         workspace: keepRow
@@ -362,14 +429,78 @@ export function createAccountDirectory(
             },
         roots,
       };
-      current.controller.abort();
+      withdraw(current);
       listeners.forEach((listener) => listener());
+    },
+    isUncovered(root: AccountWorkbenchRoot) {
+      return (
+        uncovered.get(root.target.threadId) === root &&
+        held.has(root) &&
+        !root.signal.aborted
+      );
+    },
+    isUncoveredSelection(selection: DEntrySelectionInput) {
+      const root = selection.threadId && uncovered.get(selection.threadId);
+      return (
+        !!root &&
+        held.has(root) &&
+        !root.signal.aborted &&
+        root.target.workspaceId === selection.workspaceId &&
+        root.target.employeeInstanceId === selection.employeeInstanceId
+      );
+    },
+    holdRoot(root: AccountWorkbenchRoot, active: AbortSignal) {
+      if (
+        active.aborted ||
+        root.signal.aborted ||
+        (!roots.some((entry) => entry === root) &&
+          (uncovered.get(root.target.threadId) !== root || !held.has(root)))
+      )
+        return;
+      const holds = held.get(root) ?? new Set<AbortSignal>();
+      if (holds.has(active)) return;
+      holds.add(active);
+      held.set(root, holds);
+      AbortSignal.any([active, root.signal]).addEventListener(
+        'abort',
+        () => {
+          holds.delete(active);
+          if (!holds.size) {
+            held.delete(root);
+            const id = root.target.threadId;
+            const missing = uncovered.get(id);
+            if (missing === root && !withdrawals.size) {
+              uncovered.delete(id);
+              missing.controller.abort();
+            }
+          }
+        },
+        { once: true },
+      );
     },
     isWorkspace(selection: DEntrySelectionInput) {
       return selection.workspaceId === workspaceId;
     },
     getDirectory: () => snapshot,
     getCursor: () => snapshot && nextCursor,
+    subscribeWithdrawals(
+      listener: (root: AccountWorkbenchRoot) => void,
+      active: AbortSignal,
+    ) {
+      if (active.aborted) return () => {};
+      withdrawals.add(listener);
+      const off = () => {
+        active.removeEventListener('abort', off);
+        if (!withdrawals.delete(listener) || withdrawals.size) return;
+        for (const [id, root] of uncovered) {
+          if (held.has(root)) continue;
+          uncovered.delete(id);
+          root.controller.abort();
+        }
+      };
+      active.addEventListener('abort', off, { once: true });
+      return off;
+    },
     subscribeDirectory(listener: () => void) {
       listeners.add(listener);
       return () => listeners.delete(listener);

@@ -2,11 +2,13 @@ import type { Context } from '@deepseek-ai/cordis';
 import {
   Button,
   DisclosureRow,
+  IconChevronDownOutlineRegular,
   StateDot,
   Tag,
   TextShimmer,
   type StateDotState,
 } from '@deepseek-ai/dsh-client-ui-primitives';
+import { Button as WorkbenchButton } from '@allrice/ui/workbench';
 import type { ToolCallViewProps } from '@deepseek-ai/dsh-client-ui-tool/client';
 import {
   DEntryDelegationToolName,
@@ -52,6 +54,15 @@ type DelegationReader = ((
 ) => Promise<DEntryDelegationStatus>) & {
   subscribe?: (listener: () => void) => () => void;
   getSnapshot?: (id: string) => AbortSignal;
+  holdTarget?(
+    target: DEntryDelegationStatus,
+    signal: AbortSignal,
+  ): AbortSignal | undefined;
+  isTargetUncovered?(target: DEntryDelegationStatus): boolean;
+  coverTarget?(
+    target: DEntryDelegationStatus,
+    signal: AbortSignal,
+  ): Promise<void>;
 };
 
 type ConversationNotice = 'workspace' | 'unavailable';
@@ -62,6 +73,59 @@ function ReceiptStatus({ label }: { label: string }) {
     <Tag className={css.status}>
       <TextShimmer>{label}</TextShimmer>
     </Tag>
+  );
+}
+
+export function DelegationTaskActions({
+  className,
+  toggleClassName,
+  expanded,
+  toggle,
+  open,
+  disabled,
+  stop,
+}: {
+  className?: string;
+  toggleClassName?: string;
+  expanded: boolean;
+  toggle?: () => void;
+  open(): void;
+  disabled: boolean;
+  stop?: { pending: boolean; run(): void };
+}) {
+  return (
+    <div className={className}>
+      {toggle && (
+        <WorkbenchButton
+          variant="ghost"
+          size="sm"
+          className={toggleClassName}
+          aria-expanded={expanded}
+          onClick={toggle}
+          endIcon={<IconChevronDownOutlineRegular size={12} />}
+        >
+          {expanded ? '收起' : '展开'}
+        </WorkbenchButton>
+      )}
+      <WorkbenchButton
+        variant="outline"
+        size="sm"
+        disabled={disabled}
+        onClick={open}
+      >
+        查看会话
+      </WorkbenchButton>
+      {stop && (
+        <WorkbenchButton
+          variant="outline"
+          size="sm"
+          disabled={stop.pending}
+          onClick={stop.run}
+        >
+          {stop.pending ? '正在停止…' : '停止'}
+        </WorkbenchButton>
+      )}
+    </div>
   );
 }
 
@@ -86,39 +150,45 @@ export function bindEmployeeDelegationCard(
       directory.subscribe,
       directory.getSnapshot,
     );
+    // Older readers publish directory changes as their only read wake-up.
+    // Keep their existing receipt visible while the fresh read is pending.
+    const readerDirectory = read.getSnapshot ? undefined : snapshot;
     const observation = useSyncExternalStore(
       read.subscribe ?? subscribeNothing,
       () => read.getSnapshot?.(id),
     );
     const [receipt, setReceipt] = useState<{
       status: DEntryDelegationStatus;
-      snapshot: unknown;
+      grant?: AbortSignal;
       observation: AbortSignal | undefined;
     }>();
-    const [failure, setFailure] = useState<'denied' | 'temporary'>();
+    const [failure, setFailure] = useState<{
+      kind: 'denied' | 'temporary';
+      observation: AbortSignal | undefined;
+    }>();
     const [pending, setPending] = useState(false);
     const [notice, setNotice] = useState<{
       value: ConversationNotice;
-      snapshot: unknown;
       observation: AbortSignal | undefined;
     }>();
     const opening = useRef<AbortController>(undefined);
+    const receiptGeneration = useRef(0);
     const currentReceipt =
-      receipt &&
-      receipt.snapshot === snapshot &&
-      receipt.observation === observation &&
-      !observation?.aborted
-        ? receipt.status
+      receipt && receipt.observation === observation && !observation?.aborted
+        ? receipt
         : undefined;
+    const canShow = (target: DEntryDelegationStatus) =>
+      directory.canShow(target) || read.isTargetUncovered?.(target);
     const visible =
-      currentReceipt && directory.canShow(currentReceipt)
-        ? currentReceipt
+      currentReceipt &&
+      !currentReceipt.grant?.aborted &&
+      canShow(currentReceipt.status)
+        ? currentReceipt.status
         : undefined;
 
     useEffect(() => {
       if (observation?.aborted) {
         setReceipt(undefined);
-        setFailure('denied');
         return;
       }
       const stop = new AbortController();
@@ -127,40 +197,58 @@ export function bindEmployeeDelegationCard(
         lifetime,
         ...(observation ? [observation] : []),
       ]);
+      const generation = receiptGeneration.current;
+      const currentAuthority = () =>
+        !active.aborted && generation === receiptGeneration.current;
       let timer: number | undefined;
       let retry = 1500;
+      let receiptGrant: AbortSignal | undefined;
+      let latest: DEntryDelegationStatus | undefined;
+      const off = directory.subscribe(() => {
+        if (!currentAuthority() || receiptGrant || !latest) return;
+        receiptGrant = read.holdTarget?.(latest, active);
+        if (receiptGrant)
+          setReceipt({ status: latest, grant: receiptGrant, observation });
+      });
       async function refresh() {
-        if (active.aborted) return;
+        if (!currentAuthority()) return;
         try {
           const current = await read(id, active);
-          if (
-            active.aborted ||
-            current.id !== id ||
-            snapshot !== directory.getSnapshot()
-          )
+          if (!currentAuthority() || current.id !== id || receiptGrant?.aborted)
             return;
-          setReceipt({ status: current, snapshot, observation });
+          latest = current;
+          receiptGrant = read.holdTarget?.(current, active) ?? receiptGrant;
+          setReceipt({ status: current, grant: receiptGrant, observation });
           setFailure(undefined);
           retry = 1500;
           if (terminal.has(current.state)) return;
         } catch (error) {
-          if (active.aborted) return;
+          if (!currentAuthority()) return;
           if (sessionHistoryDenied(error)) {
+            latest = undefined;
             setReceipt(undefined);
-            setFailure('denied');
+            setFailure({ kind: 'denied', observation });
             return;
           }
-          setFailure('temporary');
+          setFailure({ kind: 'temporary', observation });
           retry = Math.min(retry * 2, 15_000);
         }
         timer = window.setTimeout(refresh, retry);
       }
       void refresh();
       return () => {
+        off();
         stop.abort();
         window.clearTimeout(timer);
       };
-    }, [id, observation, snapshot]);
+    }, [id, observation, readerDirectory]);
+
+    useEffect(() => {
+      if (!currentReceipt || visible) return;
+      receiptGeneration.current++;
+      setReceipt(undefined);
+      setFailure({ kind: 'denied', observation });
+    }, [currentReceipt, observation, visible]);
 
     useEffect(
       () => () => {
@@ -174,11 +262,16 @@ export function bindEmployeeDelegationCard(
       if (!visible || opening.current) return;
       const stop = new AbortController();
       opening.current = stop;
-      const signal = AbortSignal.any([stop.signal, lifetime]);
+      const signal = AbortSignal.any([
+        stop.signal,
+        lifetime,
+        ...(observation ? [observation] : []),
+        ...(currentReceipt?.grant ? [currentReceipt.grant] : []),
+      ]);
       // The Workbench fences the exact selection. A successful roster read
       // can itself publish a newer directory for that same selection.
       const cancelIfWithdrawn = () => {
-        if (read.getSnapshot?.(id)?.aborted || !directory.canShow(visible))
+        if (read.getSnapshot?.(id) !== observation || !canShow(visible))
           stop.abort();
       };
       const unsubscribe = read.subscribe?.(cancelIfWithdrawn);
@@ -188,20 +281,21 @@ export function bindEmployeeDelegationCard(
       try {
         cancelIfWithdrawn();
         signal.throwIfAborted();
+        await read.coverTarget?.(visible, signal);
+        signal.throwIfAborted();
         const value = await open(visible, signal, followWorkspace);
         if (value && !signal.aborted)
           setNotice({
             value,
-            snapshot: directory.getSnapshot(),
-            observation: read.getSnapshot?.(id),
+            observation,
           });
       } catch (error) {
         if (signal.aborted) return;
         if (sessionHistoryDenied(error)) {
+          receiptGeneration.current++;
           setReceipt(undefined);
-          setFailure('denied');
-        } else if (snapshot === directory.getSnapshot())
-          setNotice({ value: 'unavailable', snapshot, observation });
+          setFailure({ kind: 'denied', observation });
+        } else setNotice({ value: 'unavailable', observation });
       } finally {
         unsubscribe?.();
         unsubscribeDirectory();
@@ -214,17 +308,15 @@ export function bindEmployeeDelegationCard(
 
     const name = visible && directory.employeeName(visible)?.trim();
     const feedback =
-      visible &&
-      notice?.snapshot === snapshot &&
-      notice?.observation === observation
+      visible && notice?.observation === observation
         ? notice?.value
         : undefined;
+    const issue =
+      failure?.observation === observation ? failure?.kind : undefined;
     const [label, dot] =
-      observation?.aborted ||
-      failure === 'denied' ||
-      (currentReceipt && !visible)
+      observation?.aborted || issue === 'denied' || (currentReceipt && !visible)
         ? (['已失去委派访问权限', 'warning'] as const)
-        : failure === 'temporary'
+        : !visible && issue === 'temporary'
           ? (['暂时无法查看委派', 'warning'] as const)
           : labels[visible?.state ?? 'queued'];
     const expandable = !!visible?.result;
@@ -244,16 +336,16 @@ export function bindEmployeeDelegationCard(
           collapsedContent={<ReceiptStatus label={label} />}
           headerAccessory={
             visible && (
-              <Button
-                type="button"
+              <WorkbenchButton
                 className={css.openButton}
+                variant="outline"
                 size="sm"
                 aria-label={name ? `打开${name}的会话` : '打开同事的会话'}
                 disabled={pending}
                 onClick={() => void openConversation()}
               >
                 查看会话
-              </Button>
+              </WorkbenchButton>
             )
           }
         >

@@ -253,7 +253,8 @@
 
 .meta {
   justify-content: end;
-  gap: var(--ar-space-1);
+  flex-wrap: wrap;
+  gap: var(--ar-space-2);
 }
 
 .taskAction[aria-expanded='true'] svg {

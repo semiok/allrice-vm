@@ -10,7 +10,6 @@ import {
 import type { Context } from '@deepseek-ai/cordis';
 import {
   Button,
-  IconChevronDownOutlineRegular,
   IconUserOutlineRegular,
   IconUsersOutlineRegular,
   StateDot,
@@ -29,6 +28,7 @@ import {
 import type { EmployeeTeamTaskDock } from './employee-ant-collab';
 import type { EmployeeAccountActiveRoot } from './employee-account-workbench';
 import type { bindEmployeeDelegationSidebar } from './employee-delegation-sidebar';
+import { DelegationTaskActions } from './employee-delegation-card';
 import { DelegationTeamPopover } from './employee-delegation-popover';
 import { sessionHistoryDenied } from './employee-sidebar-history';
 import { durationText } from '../../../apps/web/lib/chatflow/cloud-operation-presenter';
@@ -168,10 +168,12 @@ function TaskCard({
   task,
   disabled,
   onOpen,
+  stop,
 }: {
   task: Task;
   disabled: boolean;
   onOpen(): void;
+  stop?: { pending: boolean; failed: boolean; run(): void };
 }) {
   const [label, dot] = status[task.state];
   const summary = useRef<HTMLParagraphElement>(null);
@@ -203,29 +205,16 @@ function TaskCard({
           {task.description}
         </p>
       )}
-      <div className={css.meta}>
-        {(clamped || expanded) && (
-          <Button
-            variant="ghost"
-            size="sm"
-            className={css.taskAction}
-            aria-expanded={expanded}
-            onClick={() => setExpanded(!expanded)}
-          >
-            {expanded ? '收起' : '展开'}
-            <IconChevronDownOutlineRegular size={12} />
-          </Button>
-        )}
-        <Button
-          variant="ghost"
-          size="sm"
-          className={css.taskAction}
-          disabled={disabled}
-          onClick={onOpen}
-        >
-          查看会话
-        </Button>
-      </div>
+      <DelegationTaskActions
+        className={css.meta}
+        toggleClassName={css.taskAction}
+        expanded={expanded}
+        toggle={clamped || expanded ? () => setExpanded(!expanded) : undefined}
+        open={onOpen}
+        disabled={disabled}
+        stop={stop}
+      />
+      {stop?.failed && <p role="alert">停止失败，请重试。</p>}
     </article>
   );
 }
@@ -244,28 +233,24 @@ export function bindEmployeeDelegationTeam(
   // the account's delegation roots, with this tab destination.
   function TeamAction({ owner }: { owner: EmployeeAccountActiveRoot }) {
     const [open, setOpen] = useState(false);
-    const directory = useSyncExternalStore(
-      sidebar.subscribeDirectory,
-      sidebar.getDirectory,
-    );
-    const [receipt, setReceipt] = useState<{
+    const [failed, setFailed] = useState<{
       owner: EmployeeAccountActiveRoot;
       generation: number;
-      directory: typeof directory;
-      team?: DEntryDelegationTeam;
-      failure?: 'denied' | 'temporary';
     }>();
+    const view = useSyncExternalStore(sidebar.subscribe, () =>
+      sidebar.currentTeam(owner),
+    );
+    const denied = useSyncExternalStore(sidebar.subscribe, () =>
+      sidebar.teamDenied(owner),
+    );
     const generation = useSyncExternalStore(sidebar.subscribe, () =>
       sidebar.grantGeneration(owner),
     );
-    const currentReceipt =
-      receipt?.owner === owner &&
-      receipt.generation === generation &&
-      receipt.directory === directory
-        ? receipt
+    const failure = denied
+      ? 'denied'
+      : !view && failed?.owner === owner && failed.generation === generation
+        ? 'temporary'
         : undefined;
-    const view = currentReceipt?.team;
-    const failure = currentReceipt?.failure;
     const [retry, setRetry] = useState(0);
     const pinned = useRef(false);
     const hover = useRef<number>(undefined);
@@ -302,16 +287,16 @@ export function bindEmployeeDelegationTeam(
       const stop = new AbortController();
       const signal = AbortSignal.any([stop.signal, owner.signal]);
       let timer: number | undefined;
+      let reading = false;
       async function refresh() {
+        if (signal.aborted || reading) return;
+        reading = true;
+        window.clearTimeout(timer);
         try {
           const current = await sidebar.readTeam(owner, signal);
-          if (
-            signal.aborted ||
-            sidebar.grantGeneration(owner) !== generation ||
-            directory !== sidebar.getDirectory()
-          )
+          if (signal.aborted || sidebar.grantGeneration(owner) !== generation)
             return;
-          setReceipt({ owner, generation, directory, team: current });
+          setFailed(undefined);
           if (
             current.leadRunning ||
             current.tasks.some(
@@ -323,40 +308,28 @@ export function bindEmployeeDelegationTeam(
           )
             timer = window.setTimeout(refresh, 2000);
         } catch (error) {
-          if (
-            signal.aborted ||
-            sidebar.grantGeneration(owner) !== generation ||
-            directory !== sidebar.getDirectory()
-          )
+          if (signal.aborted || sidebar.grantGeneration(owner) !== generation)
             return;
-          const denied = sessionHistoryDenied(error);
-          setReceipt((previous) => ({
-            owner,
-            generation,
-            directory,
-            failure: denied ? 'denied' : 'temporary',
-            team:
-              !denied &&
-              previous?.owner === owner &&
-              previous.generation === generation &&
-              previous.directory === directory
-                ? previous.team
-                : undefined,
-          }));
-          if (!denied) timer = window.setTimeout(refresh, 2000);
+          if (!sessionHistoryDenied(error)) {
+            setFailed({ owner, generation });
+            timer = window.setTimeout(refresh, 2000);
+          }
+        } finally {
+          reading = false;
         }
       }
+      const off = sidebar.subscribeDirectory(() => void refresh());
       void refresh();
       return () => {
+        off();
         stop.abort();
         window.clearTimeout(timer);
       };
-    }, [open, owner, retry, generation, directory]);
+    }, [open, owner, retry, generation]);
 
     function reveal() {
       stopHover();
       if (open || owner.signal.aborted) return;
-      setReceipt(undefined);
       setOpen(true);
     }
     function scheduleOpen() {
@@ -424,7 +397,6 @@ export function bindEmployeeDelegationTeam(
               panel.current?.focus();
               return;
             }
-            setReceipt(undefined);
             setOpen(true);
             return;
           }
@@ -543,8 +515,9 @@ export function bindEmployeeDelegationTeam(
                   </h3>
                   <div className={css.tasks}>
                     {view.tasks.map((task) => (
-                      <TaskCard
+                      <SharedTaskCard
                         key={task.id}
+                        owner={owner}
                         task={task}
                         disabled={!sidebar.canOpen(task)}
                         onOpen={() => openConversation(task)}
@@ -561,6 +534,35 @@ export function bindEmployeeDelegationTeam(
           )}
         </div>
       </DelegationTeamPopover>
+    );
+  }
+
+  function SharedTaskCard({
+    owner,
+    task,
+    ...actions
+  }: Omit<Parameters<typeof TaskCard>[0], 'stop'> & {
+    owner: EmployeeAccountActiveRoot;
+  }) {
+    const stopStatus = useSyncExternalStore(sidebar.subscribe, () =>
+      sidebar.canStopTask(owner, task)
+        ? (sidebar.stopStatus(owner, task) ?? 'ready')
+        : undefined,
+    );
+    return (
+      <TaskCard
+        {...actions}
+        task={task}
+        stop={
+          stopStatus && stopStatus !== 'finished'
+            ? {
+                pending: stopStatus === 'stopping',
+                failed: stopStatus === 'failed',
+                run: () => void sidebar.stopTask(owner, task),
+              }
+            : undefined
+        }
+      />
     );
   }
 

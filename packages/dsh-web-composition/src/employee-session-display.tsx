@@ -10,6 +10,10 @@ import type {
   EmployeeAccountSelection,
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
+import {
+  noProgressStopText,
+  useNoProgressStop,
+} from './employee-sidebar-history';
 import css from './employee-session-display.module.css';
 
 type NativeId = Parameters<Context['sessions']['binding']>[0];
@@ -74,6 +78,9 @@ export function bindEmployeeSessionDisplay(
             ? active.root
             : undefined;
         const [anchor, setAnchor] = useState<HTMLSpanElement | null>(null);
+        const noProgressStop = useNoProgressStop(
+          root && ctx.sessions.binding(sessionId),
+        );
         if (!root) return null;
         const scroll = anchor?.closest('[data-conversation-scroll]');
         const flow = scroll?.querySelector(
@@ -83,6 +90,11 @@ export function bindEmployeeSessionDisplay(
         return (
           <>
             <span hidden ref={setAnchor} />
+            {!failed && noProgressStop && (
+              <ToolFlowStatus as="div" className={css.openNotice}>
+                {noProgressStopText}
+              </ToolFlowStatus>
+            )}
             {failed &&
               flow &&
               createPortal(
