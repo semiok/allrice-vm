@@ -696,8 +696,11 @@ suite('managed stream with real HTTP, PG admission and model ledger', () => {
         },
         requestAborted: () => serviceSignal?.aborted,
         async reconcileClosed() {
-          await model.close();
+          await expect(model.close()).rejects.toMatchObject({
+            code: 'LEDGER_UNAVAILABLE',
+          });
           await model.reconcileClosedOwner!(signal);
+          await expect(model.close()).resolves.toBeUndefined();
         },
         access: () => access,
         stats: () => ({ physicalOpens, owners, posts, reads, legacy }),
@@ -1001,6 +1004,9 @@ suite('managed stream with real HTTP, PG admission and model ledger', () => {
     expect(await f.permitRows()).toEqual([{ disposition: 'active' }]);
     expect(f.up.requests).toHaveLength(0);
     expect(w.stats()).toMatchObject({ posts: 1, reads: 1, legacy: 0 });
+    await w.reconcileClosed();
+    expect(await f.permitRows()).toHaveLength(0);
+    expect(f.up.requests).toHaveLength(0);
   });
 
   it('keeps a permit whose owner join was unconfirmed', async () => {
@@ -1009,6 +1015,9 @@ suite('managed stream with real HTTP, PG admission and model ledger', () => {
     w.failListenerJoin();
     await w.post(w.select()).catch(() => {});
     expect(await f.permitRows()).toMatchObject([{ disposition: 'active' }]);
+    expect(f.up.requests).toHaveLength(1);
+    await w.reconcileClosed();
+    expect(await f.permitRows()).toHaveLength(0);
     expect(f.up.requests).toHaveLength(1);
   });
 

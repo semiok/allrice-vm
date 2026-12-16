@@ -1,5 +1,6 @@
 import {
   createAccountUpgradeMaintenance,
+  reclaimStoppedAccountPermits,
   type UpgradeMaintenanceRequest,
 } from './host-lifecycle/account-upgrade-maintenance.js';
 import {
@@ -414,9 +415,11 @@ export function createProductionPersonVmHost(input: {
     EgressPrepareRollbackError
   >();
   const independentCloseFailures: unknown[] = [];
+  // These owners can finish after the exact physical stop or egress join
+  // becomes observable. Success removes only that stage's obligation.
+  const pendingOwnerCloses = new Map<string, () => Promise<unknown>>();
   const modelOwnerId = randomUUID();
-  let modelRecovery:
-    { providerJoined: boolean; releasedAttempts: number } | undefined;
+  let modelRecovery: { releasedAttempts: number } | undefined;
   let recovering = false;
   let recoveredClose: { error: AggregateError | null } | undefined;
   let providers: Providers | undefined,
@@ -612,12 +615,27 @@ export function createProductionPersonVmHost(input: {
         !deferUnconfirmedEgress || !hasUnconfirmedPreparation(binding),
     );
     const vmFailures = await collectFailures(
-      targets.map(({ binding, stopNative }) => async () => {
+      targets.map((target) => async () => {
+        const { binding, stopNative } = target;
         await vm.shutdownOwned(binding, gracefulStop ? false : stopNative);
-        ownedVms.delete(binding.personId);
+        if (ownedVms.get(binding.personId) === target)
+          ownedVms.delete(binding.personId);
       }),
     );
     return [...mountFailures, ...vmFailures];
+  }
+  async function joinPendingOwnerCloses(includeSource = false) {
+    const failures: unknown[] = [];
+    for (const [stage, closeOwner] of pendingOwnerCloses) {
+      if (stage === 'source_egress' && !includeSource) continue;
+      try {
+        await closeOwner();
+        pendingOwnerCloses.delete(stage);
+      } catch (error) {
+        failures.push(error);
+      }
+    }
+    return failures;
   }
   function close(): Promise<void> {
     clearTimeout(upgradeHandoff);
@@ -705,40 +723,38 @@ export function createProductionPersonVmHost(input: {
       }
       // The lifetime drain may have started before an exact stop. Verify the
       // remaining owners after every stop/receipt retry has joined.
-      const nativeStartupFailures = startupOwner
-        ? await collectFailures([() => startupOwner.close()])
-        : [];
-      if (accountControl)
-        await settle('account_guest_control', [() => accountControl!.close()]);
+      if (startupOwner)
+        pendingOwnerCloses.set('native_startup', () => startupOwner.close());
+      const guestOwner = accountControl;
+      if (guestOwner)
+        pendingOwnerCloses.set('account_guest_control', () =>
+          guestOwner.close(),
+        );
       const providerOwner = providers;
-      const installationFailures = providerOwner
-        ? await collectFailures([
-            () => providerOwner.egressInstallation.close(),
-          ])
-        : [];
-      // The original pool owns both the model ledger and the physical VM
-      // lease. Keep that maintenance path available when either is unresolved.
-      if (
-        modelFailures.length ||
-        nativeStartupFailures.length ||
-        vmFailures.length ||
-        receiptFailures.length ||
-        installationFailures.length ||
-        uncertainPreparation.size
-      )
-        modelRecovery = { providerJoined: false, releasedAttempts: 0 };
-      if (sourceOwner && !modelRecovery)
-        await settle('source_egress', [() => sourceOwner.egress.close()]);
-      input.lifetime.removeEventListener('abort', aborted);
-      const errors = [
-        ...independentCloseFailures,
-        ...nativeStartupFailures,
+      if (providerOwner)
+        pendingOwnerCloses.set('egress_installation', () =>
+          providerOwner.egressInstallation.close(),
+        );
+      const ownerFailures = await joinPendingOwnerCloses();
+      // Source egress stays available while a VM or an exact receipt is
+      // retained. A failed source close is also retried by maintenance.
+      const retryable = [
+        ...ownerFailures,
         ...uncertainPreparation.values(),
         ...vmFailures,
         ...receiptFailures,
-        ...installationFailures,
         ...modelFailures,
       ];
+      if (sourceOwner) {
+        pendingOwnerCloses.set('source_egress', () =>
+          sourceOwner.egress.close(),
+        );
+        if (!retryable.length)
+          retryable.push(...(await joinPendingOwnerCloses(true)));
+      }
+      if (retryable.length) modelRecovery = { releasedAttempts: 0 };
+      input.lifetime.removeEventListener('abort', aborted);
+      const errors = [...independentCloseFailures, ...retryable];
       if (errors.length) {
         // Report only internal stage names. Provider errors can contain
         // connection details and belong to the local recovery owner.
@@ -746,10 +762,9 @@ export function createProductionPersonVmHost(input: {
           failedStages: [
             ...failedStages,
             ...(uncertainPreparation.size ? ['egress_preparation'] : []),
-            ...(nativeStartupFailures.length ? ['native_startup'] : []),
+            ...pendingOwnerCloses.keys(),
             ...(vmFailures.length ? ['vm_readback'] : []),
             ...(receiptFailures.length ? ['egress_receipts'] : []),
-            ...(installationFailures.length ? ['egress_installation'] : []),
             ...(modelFailures.length ? ['model_gateway'] : []),
           ],
         });
@@ -788,50 +803,26 @@ export function createProductionPersonVmHost(input: {
         modelOwnerId,
         signal,
       );
-      await modelOwner.close();
+      const modelFailures = await collectFailures([() => modelOwner.close()]);
       // Once the stop proof has been accepted, join cleanup even if the
       // maintenance request disconnects or the Worker lifetime has ended.
       const prepareFailures = await retireFailedPreparations();
       const vmFailures = await stopOwnedVms({ deferUnconfirmedEgress: true });
       const receiptFailures = await retireReceipts();
-      const startupOwner = startup;
-      const nativeStartupFailures = startupOwner
-        ? await collectFailures([() => startupOwner.close()])
-        : [];
-      const providerOwner = providers;
-      const installationFailures = providerOwner
-        ? await collectFailures([
-            () => providerOwner.egressInstallation.close(),
-          ])
-        : [];
-      const sourceFailures = recovery.providerJoined
-        ? []
-        : await collectFailures([
-            async () => {
-              await sourceOwner.egress.close();
-              recovery.providerJoined = true;
-            },
-          ]);
-      const errors = [
-        ...independentCloseFailures,
-        ...nativeStartupFailures,
+      const retryable = [
         ...uncertainPreparation.values(),
         ...prepareFailures,
         ...vmFailures,
         ...receiptFailures,
-        ...installationFailures,
-        ...sourceFailures,
+        ...modelFailures,
       ];
-      if (
-        !uncertainPreparation.size &&
-        !prepareFailures.length &&
-        !vmFailures.length &&
-        !nativeStartupFailures.length &&
-        !receiptFailures.length &&
-        !installationFailures.length &&
-        !sourceFailures.length
-      )
-        modelRecovery = undefined;
+      // Source egress still owns infrastructure needed by a failed VM or
+      // receipt. Join the other pending owners before releasing that source.
+      retryable.push(...(await joinPendingOwnerCloses()));
+      if (!retryable.length)
+        retryable.push(...(await joinPendingOwnerCloses(true)));
+      if (!retryable.length) modelRecovery = undefined;
+      const errors = [...independentCloseFailures, ...retryable];
       const error = errors.length
         ? new AggregateError(errors, 'PERSON_VM_HOST_CLOSE_INCOMPLETE')
         : null;
@@ -1087,12 +1078,6 @@ export function createProductionPersonVmHost(input: {
           });
         },
         async observeOwnedStop(binding) {
-          const entry = ownedVms.get(binding.personId);
-          if (entry && sameVmBinding(entry.binding, binding))
-            ownedVms.delete(binding.personId);
-          const retired = retiredReceipts.get(binding.personId);
-          if (retired && sameVmBinding(retired.binding, binding))
-            retiredReceipts.delete(binding.personId);
           if (accountWorkbench)
             await accountWorkbench.confirmPhysicalStop(
               binding,
@@ -1100,6 +1085,14 @@ export function createProductionPersonVmHost(input: {
                 providers!.configuration.lifecycle.cleanupTimeoutMs,
               ),
             );
+          const entry = ownedVms.get(binding.personId);
+          // A closing Host keeps custody until shutdownOwned and its PG
+          // lease release have joined. stopOwnedVms removes that exact target.
+          if (!closing && entry && sameVmBinding(entry.binding, binding))
+            ownedVms.delete(binding.personId);
+          const retired = retiredReceipts.get(binding.personId);
+          if (retired && sameVmBinding(retired.binding, binding))
+            retiredReceipts.delete(binding.personId);
         },
         ownsEgressReceipt(receipt) {
           const retired = retiredReceipts.get(receipt.binding.personId);
@@ -1876,55 +1869,58 @@ export function createProductionPersonVmHost(input: {
         });
       }
 
-      if (scheduledWake || accountWorkbench)
-        void own(async () => {
-          while (!lifetime.aborted) {
-            try {
-              if (!pauseIdle && !accountWorkbench?.stoppingIdle()) {
-                using activeLink = createLinkedAbortSignal([lifetime], {
-                  timeoutMs: 3000,
-                });
-                const active = activeLink.signal;
-                for (const row of await store.listJoinedIdleStopCandidates(
-                  active,
-                )) {
-                  if (!row.instanceId) continue;
-                  const binding = {
-                    personId: row.personId,
-                    organizationId: row.organizationId,
-                    vmId: row.vmId,
-                    instanceId: row.instanceId,
-                    leaseEpoch: row.leaseEpoch,
-                  };
-                  // After a restart, ownedVms has no record of a stop the
-                  // previous Worker joined without publishing its receipt.
-                  await inspectIdle(binding, async (signal) => {
-                    const recover = () =>
-                      vm.recoverJoinedIdleStop(binding, signal);
-                    if (accountWorkbench)
-                      await trackAccountUpgradeStop(
-                        binding,
-                        undefined,
-                        recover,
-                      );
-                    else await recover();
-                  });
-                }
-                if (accountWorkbench)
-                  await reconcileAccountUpgradeReceipts(
-                    trustedDatabase,
-                    lifetime,
+      void own(async () => {
+        while (!lifetime.aborted) {
+          try {
+            if (!pauseIdle && !accountWorkbench?.stoppingIdle()) {
+              using activeLink = createLinkedAbortSignal([lifetime], {
+                timeoutMs: 3000,
+              });
+              const active = activeLink.signal;
+              await admission.recoverAllJoinedPermits(active).catch(() => {
+                if (!active.aborted)
+                  console.warn(
+                    '[person-vm] joined permit release still pending',
                   );
+              });
+              const rows =
+                scheduledWake || accountWorkbench
+                  ? await store.listJoinedIdleStopCandidates(active)
+                  : [];
+              for (const row of rows) {
+                if (!row.instanceId) continue;
+                const binding = {
+                  personId: row.personId,
+                  organizationId: row.organizationId,
+                  vmId: row.vmId,
+                  instanceId: row.instanceId,
+                  leaseEpoch: row.leaseEpoch,
+                };
+                // After a restart, ownedVms has no record of a stop the
+                // previous Worker joined without publishing its receipt.
+                await inspectIdle(binding, async (signal) => {
+                  const recover = () =>
+                    vm.recoverJoinedIdleStop(binding, signal);
+                  if (accountWorkbench)
+                    await trackAccountUpgradeStop(binding, undefined, recover);
+                  else await recover();
+                });
               }
-            } catch {
-              if (!lifetime.aborted)
-                console.warn(
-                  '[person-vm] idle stop recovery inventory unavailable',
+              if (accountWorkbench)
+                await reconcileAccountUpgradeReceipts(
+                  trustedDatabase,
+                  lifetime,
                 );
             }
-            await sleep(5000, undefined, { signal: lifetime, ref: false });
+          } catch {
+            if (!lifetime.aborted)
+              console.warn(
+                '[person-vm] idle stop recovery inventory unavailable',
+              );
           }
-        }).catch(() => {}); // Host close aborts and joins the recovery loop.
+          await sleep(5000, undefined, { signal: lifetime, ref: false });
+        }
+      }).catch(() => {}); // Host close aborts and joins the recovery loop.
       if (
         providers.configuration.lifecycle.idleStopEnabled === true &&
         bound.nativeActivity &&
@@ -2089,10 +2085,86 @@ export function createProductionPersonVmHost(input: {
           }
         });
       }
+      async function reconcileUpgradeReceipts(
+        context: RequestContext,
+        signal: AbortSignal,
+      ) {
+        await admission.recoverAllJoinedPermits(signal);
+        return reconcileAccountUpgradeReceipts(trustedDatabase, signal, {
+          withFence: vmOptions.withPreviousGatewayFenced,
+          reclaim: (tx, proof) =>
+            reclaimStoppedAccountPermits(
+              trustedDatabase,
+              admission,
+              tx,
+              context,
+              proof,
+              signal,
+            ),
+        });
+      }
       const maintainAccountUpgrade = createAccountUpgradeMaintenance({
         database: trustedDatabase,
         vm: store,
+        admission,
+        withPredecessorFence: vmOptions.withPreviousGatewayFenced,
+        async recoverPredecessor(
+          context,
+          {
+            generation,
+            personId,
+            organizationId,
+            vmId,
+            instanceId,
+            leaseEpoch,
+          },
+          signal,
+        ) {
+          await assertNoCommittedWake(signal);
+          await drainAccount(
+            context,
+            { personId, organizationId, vmId, instanceId, leaseEpoch },
+            signal,
+            generation,
+          );
+        },
       });
+      function drainAccount(
+        context: RequestContext,
+        binding: PersonVmBinding,
+        signal: AbortSignal,
+        generation?: string,
+      ) {
+        if (!accountWorkbench) throw new PersonVmError('ACTIVITY_UNKNOWN');
+        return stopAccountForUpgrade({
+          vm,
+          binding,
+          signal,
+          admission,
+          ...(generation && { predecessor: { generation } }),
+          withBrowserFence: accountWorkbench.withUpgradeBrowserFence,
+          async authorize(active, tx) {
+            active.throwIfAborted();
+            if (tx) await requireCurrentPlatformAdmin(context, tx, false);
+            else
+              await withAccountUpgradeDatabase(trustedDatabase, active, (sql) =>
+                requireCurrentPlatformAdmin(context, sql, false),
+              );
+            active.throwIfAborted();
+          },
+          withDispatchAuthority: (active, dispatch, tx) =>
+            withAccountUpgradeAuthority(
+              trustedDatabase,
+              context,
+              active,
+              dispatch,
+              tx,
+            ),
+          recoverDetachedVm: (requestId, active, authorize) =>
+            recoverDetachedVm(binding, requestId, active, authorize),
+          assertNoCommittedWake,
+        });
+      }
       return Object.freeze({
         ...(accountWorkbench && {
           upgradeDrainTimeoutMs: UPGRADE_WAIT_MS,
@@ -2194,10 +2266,7 @@ export function createProductionPersonVmHost(input: {
               await withLinkedAbortSignal(
                 [active],
                 async (current) => {
-                  await reconcileAccountUpgradeReceipts(
-                    trustedDatabase,
-                    current,
-                  );
+                  await reconcileUpgradeReceipts(context, current);
                   await readAccountUpgradeBatch(trustedDatabase, current, null);
                 },
                 {
@@ -2355,24 +2424,7 @@ export function createProductionPersonVmHost(input: {
               };
               const drain = async () => {
                 if (accountWorkbench)
-                  return stopAccountForUpgrade({
-                    vm,
-                    binding,
-                    signal: deadline,
-                    withBrowserFence: accountWorkbench.withUpgradeBrowserFence,
-                    authorize,
-                    withDispatchAuthority: (checking, dispatch, tx) =>
-                      withAccountUpgradeAuthority(
-                        trustedDatabase,
-                        context,
-                        checking,
-                        dispatch,
-                        tx,
-                      ),
-                    recoverDetachedVm: (requestId, active, authorize) =>
-                      recoverDetachedVm(binding, requestId, active, authorize),
-                    assertNoCommittedWake,
-                  });
+                  return drainAccount(context, binding, deadline);
                 const startup = requireStartup();
                 return vm.stopRunningForUpgrade(
                   binding,
@@ -2521,7 +2573,7 @@ export function createProductionPersonVmHost(input: {
               throw new PersonVmUpgradeBlocked('VM_ACTIVE', 'CURRENT_ACTIVE');
             const verifying = accountWorkbench ? deadline : active;
             if (accountWorkbench) {
-              await reconcileAccountUpgradeReceipts(trustedDatabase, verifying);
+              await reconcileUpgradeReceipts(context, verifying);
               await readAccountUpgradeBatch(trustedDatabase, verifying, null);
             }
             if ((await store.listUpgradeCandidates(verifying)).length)

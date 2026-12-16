@@ -141,6 +141,28 @@ type PredecessorStop = Readonly<{
   afterJoin(signal: AbortSignal): Promise<void>;
 }>;
 
+type PredecessorPermitRecovery = {
+  predecessorOnly?: true;
+  authorize(signal: AbortSignal, tx: TransactionSql): Promise<void>;
+  verify(
+    tx: TransactionSql,
+    binding: PersonVmBinding,
+    proof:
+      | {
+          kind: 'job-joined';
+          generation: string;
+          jobId: string;
+          receiptId: string;
+        }
+      | { kind: 'vm-stopped'; receiptId: string },
+    requestId: string,
+    permits: Parameters<
+      Parameters<PersonVmAdmissionHost['recoverFencedPredecessorPermits']>[4]
+    >[0],
+    signal: AbortSignal,
+  ): Promise<void>;
+};
+
 type IdleStopGuard = Readonly<{
   auditAction?: 'stop.upgrade-dispatch';
   verifyPredecessorNames?: true;
@@ -342,7 +364,9 @@ export class PersonVmService
           scope: PersonVmStartingScope,
           mount: string,
           leaseOwner: string,
-        ): Promise<PersonVmActivityCursor>;
+        ): Promise<
+          PersonVmActivityCursor & { jobId?: string; receiptId?: string }
+        >;
       };
       settleSupersededBinding?: (
         binding: PersonVmBinding,
@@ -2671,6 +2695,7 @@ export class PersonVmService
       audit?: VmAudit;
       idle?: IdleStopGuard;
       nativeAlreadyJoined?: boolean;
+      observeOwner?: false;
       confirmedPredecessorStopped?: true;
       requireNativeStopped?: boolean;
       predecessorStop?: PredecessorStop;
@@ -2897,7 +2922,11 @@ export class PersonVmService
     if (row.instanceId) {
       const binding = bindingOf(row);
       this.admissionHost?.forgetStoppedEntryRecovery(binding);
-      if (!idle && !completion?.nativeAlreadyJoined)
+      if (
+        !idle &&
+        !completion?.nativeAlreadyJoined &&
+        completion?.observeOwner !== false
+      )
         await this.options.observeOwnedStop?.(binding);
     }
     return stopped;
@@ -2940,6 +2969,7 @@ export class PersonVmService
     owned: RetainedStartupMount,
     lease: VmLease,
     signal: AbortSignal,
+    keepUntilLeaseReleased = false,
   ) {
     const { binding, disk } = owned;
     if (this.retainedStartupMounts.get(binding.personId) !== owned) return;
@@ -2976,7 +3006,11 @@ export class PersonVmService
     await (lease.assertPhysicalOwner?.() ?? lease.guard());
     active.throwIfAborted();
     if (original?.state === 'attached') await disks.detach(disk, active);
-    this.retainedStartupMounts.delete(binding.personId);
+    if (
+      !keepUntilLeaseReleased &&
+      this.retainedStartupMounts.get(binding.personId) === owned
+    )
+      this.retainedStartupMounts.delete(binding.personId);
   }
 
   /** The Worker joins its own temporary mount receipts before going away.
@@ -2986,11 +3020,18 @@ export class PersonVmService
     for (const owned of [...this.retainedStartupMounts.values()]) {
       try {
         signal.throwIfAborted();
+        const { binding } = owned;
         await this.options.store.withLease(
-          owned.binding.personId,
-          { now: this.now, ttlMs: this.options.leaseTtlMs },
-          (lease) => this.joinRetainedStartupMount(owned, lease, signal),
+          binding.personId,
+          {
+            now: this.now,
+            ttlMs: this.options.leaseTtlMs,
+            localEntryRecovery: binding,
+          },
+          (lease) => this.joinRetainedStartupMount(owned, lease, signal, true),
         );
+        if (this.retainedStartupMounts.get(binding.personId) === owned)
+          this.retainedStartupMounts.delete(binding.personId);
       } catch (error) {
         failures.push(error);
       }
@@ -3220,88 +3261,123 @@ export class PersonVmService
    * Only the exact epoch previously prepared by that Host can be stopped here.
    * The lease and physical readback are shared with the ordinary lifecycle. */
   async shutdownOwned(binding: PersonVmBinding, stopNative = true) {
-    await this.options.store.withLease(
+    const cleanup = AbortSignal.timeout(this.options.cleanupTimeoutMs);
+    await this.admissionHost?.recoverJoinedPermits(
       binding.personId,
-      { now: this.now, ttlMs: this.options.leaseTtlMs },
-      async (lease) => {
-        const row = lease.row;
-        if (
-          !row ||
-          row.personId !== binding.personId ||
-          row.organizationId !== binding.organizationId
-        )
-          throw new PersonVmError('LEASE_LOST');
-        const current =
-          row.instanceId !== null && sameVmBinding(binding, bindingOf(row));
-        const superseded =
-          row.vmId !== binding.vmId || row.leaseEpoch > binding.leaseEpoch;
-        const guard = () => lease.assertPhysicalOwner?.() ?? lease.guard();
-        const preparation = this.retainedStartupMounts.get(binding.personId);
-        if (preparation)
-          await this.joinRetainedStartupMount(
-            preparation,
-            lease,
-            AbortSignal.timeout(this.options.cleanupTimeoutMs),
-          );
-        if (
-          (!stopNative && superseded) ||
-          (current && row.phase === 'deleted')
-        ) {
-          await guard();
-          if (!this.options.settleSupersededBinding)
-            throw new PersonVmError('CLEANUP_INCOMPLETE');
-          await this.options.settleSupersededBinding(
-            binding,
-            AbortSignal.timeout(this.options.cleanupTimeoutMs),
-          );
-          return;
-        }
-        if (!current) throw new PersonVmError('LEASE_LOST');
-        if (stopNative && row.phase === 'stopped' && !row.egressReceipt) return;
-        await guard();
-        if (!stopNative) {
-          if (
-            row.egressReceipt &&
-            !this.options.ownsEgressReceipt?.(
-              this.receipt(binding, row.egressReceipt),
-            )
-          )
-            throw new PersonVmError('CLEANUP_INCOMPLETE');
-          const signal = AbortSignal.timeout(this.options.cleanupTimeoutMs);
-          const idle = await lease.idleStopReceipt?.(binding);
-          if (idle && !idle.completed) {
-            await this.finishDispatchedIdleStop(lease, row, idle, signal);
-            return;
-          }
-          if (await lease.hasUnjoinedIdleStop?.(binding))
-            throw new PersonVmError('CLEANUP_INCOMPLETE');
-          await this.mounted(row, signal, lease);
-          const state = await this.options.native.status(binding, signal);
-          if (state !== 'stopped' && state !== 'absent')
-            throw new PersonVmError('CLEANUP_INCOMPLETE');
-        }
-        // Revocation fences business admission, not cleanup of the exact
-        // physical owner already selected under this same exclusive lease.
-        await this.cleanup(
-          row,
-          { ...lease, guard },
-          'stop',
-          stopNative,
-          stopNative
-            ? undefined
-            : {
-                // Preserve the physical join even if the VM row advances
-                // before the account Host records retirement. This audit
-                // does not release the previous capacity charge.
-                audit: {
-                  requestId: randomUUID(),
-                  action: 'stop.owner-joined',
-                  result: 'succeeded',
-                },
-              },
-        );
-      },
+      cleanup,
+      true,
     );
+    const isTerminal = (row: VmRecord | null) =>
+      Boolean(
+        row?.instanceId &&
+        sameVmBinding(binding, bindingOf(row)) &&
+        (row.phase === 'stopped' || row.phase === 'cold') &&
+        row.stoppedAt &&
+        !row.egressReceipt,
+      );
+    const stopOwned = (terminalOnly = false) =>
+      this.options.store.withLease(
+        binding.personId,
+        {
+          now: this.now,
+          ttlMs: this.options.leaseTtlMs,
+          ...(terminalOnly && { localEntryRecovery: binding }),
+        },
+        async (lease) => {
+          const row = lease.row;
+          if (
+            !row ||
+            row.personId !== binding.personId ||
+            row.organizationId !== binding.organizationId
+          )
+            throw new PersonVmError('LEASE_LOST');
+          const current =
+            row.instanceId !== null && sameVmBinding(binding, bindingOf(row));
+          const superseded =
+            row.vmId !== binding.vmId || row.leaseEpoch > binding.leaseEpoch;
+          const guard = () => lease.assertPhysicalOwner?.() ?? lease.guard();
+          const terminal = isTerminal(row);
+          if (terminalOnly && !terminal) throw new PersonVmError('LEASE_LOST');
+          const preparation = this.retainedStartupMounts.get(binding.personId);
+          if (preparation)
+            await this.joinRetainedStartupMount(
+              preparation,
+              lease,
+              AbortSignal.timeout(this.options.cleanupTimeoutMs),
+            );
+          if (
+            (!stopNative && superseded) ||
+            (current && row.phase === 'deleted')
+          ) {
+            await guard();
+            if (!this.options.settleSupersededBinding)
+              throw new PersonVmError('CLEANUP_INCOMPLETE');
+            await this.options.settleSupersededBinding(
+              binding,
+              AbortSignal.timeout(this.options.cleanupTimeoutMs),
+            );
+            return false;
+          }
+          if (!current) throw new PersonVmError('LEASE_LOST');
+          if (terminal) {
+            await guard();
+            return true;
+          }
+          await guard();
+          if (!stopNative) {
+            if (
+              row.egressReceipt &&
+              !this.options.ownsEgressReceipt?.(
+                this.receipt(binding, row.egressReceipt),
+              )
+            )
+              throw new PersonVmError('CLEANUP_INCOMPLETE');
+            const signal = AbortSignal.timeout(this.options.cleanupTimeoutMs);
+            const idle = await lease.idleStopReceipt?.(binding);
+            if (idle && !idle.completed) {
+              await this.finishDispatchedIdleStop(lease, row, idle, signal);
+              return true;
+            }
+            if (await lease.hasUnjoinedIdleStop?.(binding))
+              throw new PersonVmError('CLEANUP_INCOMPLETE');
+            await this.mounted(row, signal, lease);
+            const state = await this.options.native.status(binding, signal);
+            if (state !== 'stopped' && state !== 'absent')
+              throw new PersonVmError('CLEANUP_INCOMPLETE');
+          }
+          // Revocation fences business admission, not cleanup of the exact
+          // physical owner already selected under this same exclusive lease.
+          await this.cleanup(row, { ...lease, guard }, 'stop', stopNative, {
+            observeOwner: false,
+            ...(!stopNative && {
+              // Record exact physical readback without releasing capacity
+              // charged to the predecessor.
+              audit: {
+                requestId: randomUUID(),
+                action: 'stop.owner-joined',
+                result: 'succeeded' as const,
+              },
+            }),
+          });
+          return true;
+        },
+      );
+    let stopped: boolean;
+    try {
+      stopped = await stopOwned();
+    } catch (error) {
+      if (!(error instanceof PersonVmError) || error.code !== 'LEASE_CONFLICT')
+        throw error;
+      const terminal = await this.readPhysicalStopSnapshot(
+        binding.personId,
+        cleanup,
+      );
+      if (!terminal?.leaseOwner || !isTerminal(terminal)) throw error;
+      // The store accepts only its own settled predecessor token for this
+      // binding. A lost release reply cannot authorize another native stop.
+      stopped = await stopOwned(true);
+    }
+    if (stopped) await this.options.observeOwnedStop?.(binding);
   }
   async stop(context: RequestContext, signal: AbortSignal) {
     return this.leased(
@@ -3366,6 +3442,7 @@ export class PersonVmService
     dispatchUpgradeStop?: PersonVmPrewarmFence['dispatchUpgradeStop'],
     recoveredEntryStop = false,
     heldPredecessorFence?: PersonVmEgressReceipt,
+    permitRecovery?: PredecessorPermitRecovery,
   ) {
     const binding = bindingOf(row);
     const busy = () =>
@@ -3387,6 +3464,36 @@ export class PersonVmService
     // already stopped predecessor during an explicit Worker drain.
     const recoverPredecessor =
       previousWorker && heldPredecessorFence !== undefined;
+    const recoverPermits =
+      recoverPredecessor && permitRecovery
+        ? async (
+            active: AbortSignal,
+            proof: Parameters<PredecessorPermitRecovery['verify']>[2],
+          ) => {
+            const host = this.admissionHost;
+            const owner = lease.ownerToken;
+            if (!host || !owner || !lease.withTransaction)
+              throw new PersonVmError('ACTIVITY_UNKNOWN');
+            await lease.withTransaction(async (tx) => {
+              await permitRecovery.authorize(active, tx);
+              await host.recoverFencedPredecessorPermits(
+                binding,
+                { leaseOwner: owner, egressReceipt: heldPredecessorFence },
+                tx,
+                active,
+                (permits) =>
+                  permitRecovery.verify(
+                    tx,
+                    binding,
+                    proof,
+                    requestId,
+                    permits,
+                    active,
+                  ),
+              );
+            });
+          }
+        : undefined;
     const assertNoPermits = async () => {
       await lease.assertAdmissionOpen(true);
       await admission.transaction(
@@ -3462,7 +3569,7 @@ export class PersonVmService
           throw unknownControl(error);
         });
       if (state === 'running' && !dispatchUpgradeStop) {
-        if (recoverPredecessor) await assertNoPermits();
+        if (recoverPredecessor && !recoverPermits) await assertNoPermits();
         const inspect = this.options.upgradeActivity?.observeJoinedPredecessor;
         const attachedMount = mount;
         const owner = lease.ownerToken;
@@ -3474,6 +3581,7 @@ export class PersonVmService
           !owner
         )
           throw unknownControl();
+        let witness: Awaited<ReturnType<typeof inspect>> | undefined;
         const guard = await this.prepareUpgradeIdleStop(
           lease,
           binding,
@@ -3481,8 +3589,8 @@ export class PersonVmService
           signal,
           assertAuthority,
           prepareWake,
-          (active) =>
-            inspect(
+          async (active) =>
+            (witness = await inspect(
               {
                 binding,
                 signal: active,
@@ -3506,13 +3614,27 @@ export class PersonVmService
                   : 'PREDECESSOR_ACTIVITY_UNCONFIRMED',
                 { cause: error },
               );
-            }),
+            })),
         );
         // Keep the normal account dispatch/join/detach protocol. The exact
         // predecessor names still qualify the physical stop underneath it.
         const stopped = await this.commitStop(requestId, lease, row, {
           ...guard,
           predecessorMount: attachedMount,
+          dispatch: recoverPermits
+            ? async (active, dispatch) => {
+                if (!witness?.jobId || !witness.receiptId)
+                  throw unknownControl();
+                await recoverPermits(AbortSignal.any([signal, active]), {
+                  kind: 'job-joined',
+                  generation: witness.sourceId,
+                  jobId: witness.jobId,
+                  receiptId: witness.receiptId,
+                });
+                await assertNoPermits();
+                await guard.dispatch!(active, dispatch);
+              }
+            : guard.dispatch,
         });
         await this.options.observeOwnedStop?.(binding);
         return stopped;
@@ -3521,14 +3643,15 @@ export class PersonVmService
         throw unknownControl();
       const retirePredecessorPermits =
         recoverPredecessor && state !== 'running';
-      if (retirePredecessorPermits) {
+      if (retirePredecessorPermits && !recoverPermits)
         await this.admissionHost?.reconcilePreviousStoppedEntries(
           lease,
           binding,
           signal,
           false,
         );
-      } else if (recoverPredecessor) await assertNoPermits();
+      if (recoverPredecessor && !retirePredecessorPermits)
+        await assertNoPermits();
       const assertCurrent = async (active: AbortSignal) => {
         await lease.guard();
         await authorize(active);
@@ -3574,7 +3697,12 @@ export class PersonVmService
                       : 'stop.upgrade-dispatch',
                   result: 'succeeded',
                 });
-                if (retirePredecessorPermits)
+                if (recoverPermits)
+                  await recoverPermits(active, {
+                    kind: 'vm-stopped',
+                    receiptId: requestId,
+                  });
+                else if (retirePredecessorPermits)
                   await this.admissionHost?.reconcilePreviousStoppedEntries(
                     lease,
                     binding,
@@ -3806,9 +3934,13 @@ export class PersonVmService
       signal: AbortSignal,
       row: Readonly<VmRecord>,
     ) => Promise<void | 'stopped'>,
+    permitRecovery?: PredecessorPermitRecovery,
   ) {
-    if (!this.workerDrain) throw new PersonVmError('AUTHORIZATION_DENIED');
+    const predecessorOnly = permitRecovery?.predecessorOnly === true;
+    if (!this.workerDrain && !predecessorOnly)
+      throw new PersonVmError('AUTHORIZATION_DENIED');
     if (
+      !predecessorOnly &&
       assertAuthority &&
       (await this.recoverIdleStop(binding, assertAuthority, signal))
     )
@@ -3824,6 +3956,12 @@ export class PersonVmService
     );
     if (!snapshot?.instanceId || !sameVmBinding(bindingOf(snapshot), binding))
       throw new PersonVmError('LEASE_LOST');
+    if (
+      predecessorOnly &&
+      ((snapshot.phase !== 'running' && snapshot.phase !== 'failed') ||
+        !this.needsUpgradeStop(snapshot))
+    )
+      throw new PersonVmError('ACTIVITY_UNKNOWN');
     if (
       snapshot.phase === 'stopped' &&
       !snapshot.egressReceipt &&
@@ -3841,7 +3979,10 @@ export class PersonVmService
       }
     }
     let recoveredEntryStop = false;
-    if (this.admissionHost?.hasStoppedEntryRecovery(binding)) {
+    if (
+      !predecessorOnly &&
+      this.admissionHost?.hasStoppedEntryRecovery(binding)
+    ) {
       await assertAuthority?.(signal);
       recoveredEntryStop = await this.recoverStoppedEntryWork(
         binding,
@@ -3892,6 +4033,7 @@ export class PersonVmService
             undefined,
             recoveredEntryStop,
             heldPredecessorFence,
+            permitRecovery,
           );
         },
       );

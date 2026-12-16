@@ -8,6 +8,7 @@ import {
 import {
   assertDEntryCutoverAdmission,
   readDEntryUpgradeQueue,
+  readDEntryUpgradePredecessor,
   readDEntryUpgradeBatch,
   getDatabase,
   hasUnfinishedDEntryA2Writes,
@@ -21,6 +22,8 @@ import {
   PersonVmUpgradeBlocked,
   type MicrosandboxPersonVm,
   type PersonVmBinding,
+  type PersonVmAdmissionHost,
+  type PersonVmEgressReceipt,
   type PersonVmService,
   type PersonVmStore,
 } from '@allrice/person-vm';
@@ -92,6 +95,61 @@ export function readAccountUpgradeBlockers(
       return { ...queue, writes, tools };
     }),
   );
+}
+
+type PredecessorPermitRecovery = NonNullable<
+  Parameters<PersonVmService['stopRunningForUpgrade']>[6]
+>;
+type PermitInventory = Parameters<PredecessorPermitRecovery['verify']>[4];
+
+export async function verifyAccountPermitRecovery(input: {
+  tx: BusinessTransaction;
+  binding: PersonVmBinding;
+  proof:
+    | Parameters<PredecessorPermitRecovery['verify']>[2]
+    | { kind: 'recorded-stop' | 'detached'; receiptId: string };
+  permitInventory: PermitInventory;
+  requestId: string;
+  generation?: string;
+  assertAuthority(): Promise<unknown>;
+}) {
+  const { tx, binding, proof, permitInventory, requestId, generation } = input;
+  if (
+    proof.kind === 'job-joined' &&
+    generation &&
+    proof.generation !== generation
+  )
+    throw unknown();
+  const { host, stopReceipt, providerUnjoined, writeBlocker } =
+    await readDEntryUpgradePredecessor(tx, binding, {
+      generation: proof.kind === 'job-joined' ? proof.generation : generation,
+      jobId: proof.kind === 'job-joined' ? proof.jobId : undefined,
+      ...(proof.kind === 'recorded-stop' && { recordedStop: true }),
+    });
+  if (providerUnjoined || writeBlocker === 'unconfirmed')
+    throw new PersonVmUpgradeBlocked(
+      'ACTIVITY_UNKNOWN',
+      'PREDECESSOR_ACTIVITY_UNCONFIRMED',
+    );
+
+  assertQueueCanDrain(
+    {
+      ...(await readDEntryUpgradeQueue(tx, host, true)),
+      writes: writeBlocker === 'active',
+      tools: await hasUnfinishedDEntryHostToolOperations(host, tx),
+    },
+    'PREDECESSOR_ACTIVE',
+  );
+  await input.assertAuthority();
+  if (!permitInventory.length) return;
+  await tx`insert into allrice_audit_events
+    (organization_id, action, resource_type, resource_id, decision, reason, request_id, metadata)
+    values (${host.organizationId}, 'person_vm.admission.reclaim-predecessor', 'person_vm',
+      ${host.vmId}, 'recorded', ${proof.kind}, ${requestId}, ${tx.json({
+        host,
+        receiptId: stopReceipt ?? proof.receiptId,
+        permits: [...permitInventory],
+      })})`;
 }
 
 function assertQueueCanDrain(
@@ -190,6 +248,8 @@ export function createAccountUpgradeActivity(input: {
           rememberAccountUpgradeLease(binding, owner);
           return {
             sourceId: host.generation,
+            jobId,
+            receiptId: jobId,
             revision: JSON.stringify([
               jobId,
               job.runtimeBootId,
@@ -342,6 +402,8 @@ export function stopAccountForUpgrade(input: {
     tx?: BusinessTransaction,
   ): Promise<void>;
   assertNoCommittedWake(signal: AbortSignal): Promise<void>;
+  predecessor?: { generation: string };
+  admission?: Pick<PersonVmAdmissionHost, 'recoverFencedPredecessorPermits'>;
   recoverDetachedVm?(
     requestId: string,
     signal: AbortSignal,
@@ -349,7 +411,45 @@ export function stopAccountForUpgrade(input: {
   ): Promise<boolean>;
 }) {
   const requestId = randomUUID();
-  const { recoverDetachedVm } = input;
+  const { recoverDetachedVm, admission, predecessor } = input;
+  const verify: PredecessorPermitRecovery['verify'] = (
+    tx,
+    binding,
+    proof,
+    requestId,
+    permitInventory,
+    active,
+  ) =>
+    verifyAccountPermitRecovery({
+      tx,
+      binding,
+      proof,
+      requestId,
+      permitInventory,
+      generation: predecessor?.generation,
+      assertAuthority: () => input.authorize(active, tx),
+    });
+  const recordDetached = (
+    tx: BusinessTransaction,
+    active: AbortSignal,
+    egressReceipt: PersonVmEgressReceipt,
+  ) =>
+    admission?.recoverFencedPredecessorPermits(
+      input.binding,
+      { leaseOwner: null, egressReceipt },
+      tx,
+      active,
+      (permitInventory) =>
+        verifyAccountPermitRecovery({
+          tx,
+          binding: input.binding,
+          proof: { kind: 'detached', receiptId: requestId },
+          permitInventory,
+          requestId,
+          generation: predecessor?.generation,
+          assertAuthority: () => input.authorize(active, tx),
+        }),
+    );
   const authorize = (active: AbortSignal, transaction?: BusinessTransaction) =>
     withAccountUpgradeCutover(
       getDatabase,
@@ -417,18 +517,29 @@ export function stopAccountForUpgrade(input: {
         },
         recoverDetachedVm &&
           (async (signal, row) => {
+            const receipt = row.egressReceipt;
+            if (row.phase !== 'running' || row.leaseOwner || !receipt) return;
             if (
-              row.phase === 'running' &&
-              !row.leaseOwner &&
-              row.egressReceipt &&
-              (await recoverDetachedVm(requestId, signal, (active, tx) =>
-                input.withDispatchAuthority(active, async () => {}, tx),
-              ))
+              await recoverDetachedVm(requestId, signal, (active, tx) =>
+                input.withDispatchAuthority(
+                  active,
+                  async (locked) => {
+                    await recordDetached(tx, locked, receipt);
+                  },
+                  tx,
+                ),
+              )
             ) {
               closeBrowsers();
               return 'stopped';
             }
           }),
+        admission && {
+          ...(predecessor && { predecessorOnly: true }),
+          authorize: (active, tx) =>
+            input.withDispatchAuthority(active, async () => {}, tx),
+          verify,
+        },
       );
     }),
   );

@@ -1,7 +1,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
-import type { DEntryAccountHostKey } from '@allrice/contracts';
+import type {
+  DEntryAccountHostKey,
+  DEntryAccountHostStop,
+} from '@allrice/contracts';
 import {
   createDedicatedDatabase,
   createDEntryAccountHostStore,
@@ -20,6 +23,7 @@ import {
   type PersonVmLeaseFencePort,
   type PersonVmSqlFactory,
 } from '@allrice/person-vm';
+import type { BusinessTransaction } from '../production-dentry-business.js';
 import { withAccountUpgradeDatabase } from './account-upgrade-read.js';
 
 const detachAction = 'stop.account-upgrade-detach';
@@ -208,43 +212,106 @@ export function createAccountUpgradeLeaseFence(
 export async function reconcileAccountUpgradeReceipts(
   database: Sql,
   signal: AbortSignal,
+  recovery?: {
+    withFence(
+      binding: PersonVmBinding,
+      ports: readonly number[],
+      signal: AbortSignal,
+      work: () => Promise<boolean>,
+    ): Promise<boolean>;
+    reclaim(
+      tx: BusinessTransaction,
+      proof: DEntryAccountHostStop,
+    ): Promise<void>;
+  },
 ) {
+  type PendingHost = DEntryAccountHostKey & {
+    owner: string | null;
+    ports: number[];
+    permits: boolean;
+  };
   const pending = await withAccountUpgradeDatabase(
     database,
     signal,
-    (sql) => sql<(DEntryAccountHostKey & { owner: string | null })[]>`select
+    (sql) => sql<PendingHost[]>`select
         host.person_id as "personId",host.organization_id as "organizationId",
         host.vm_id as "vmId",host.instance_id as "instanceId",
-        host.lease_epoch as "leaseEpoch",host.generation,vm.lease_owner as owner
+        host.lease_epoch as "leaseEpoch",host.generation,vm.lease_owner as owner,
+        vm.gateway_ports as ports, exists (
+          select 1 from person_vm_admission_permits permit where permit.person_id=vm.person_id
+        ) as permits
       from allrice_d_entry_account_hosts host
       join person_virtual_machines vm using (person_id,organization_id,vm_id)
-      where host.phase<>'stopped' and vm.disk_retained and (
+      where vm.disk_retained and (
         (vm.instance_id=host.instance_id and vm.lease_epoch=host.lease_epoch
-          and vm.phase in ('stopped','cold') and vm.stopped_at is not null and vm.egress_receipt is null)
-        or (vm.lease_epoch>host.lease_epoch and vm.instance_id is distinct from host.instance_id)
+          and vm.phase in ('stopped','cold') and vm.stopped_at is not null and vm.egress_receipt is null
+          and (host.phase<>'stopped' or (${recovery !== undefined} and exists (
+            select 1 from person_vm_admission_permits permit where permit.person_id=vm.person_id
+          ))))
+        or (host.phase<>'stopped' and vm.lease_epoch>host.lease_epoch
+          and vm.instance_id is distinct from host.instance_id)
       ) order by host.person_id`,
   );
   const failures: unknown[] = [];
-  for (const { owner, ...row } of pending) {
+  for (const { owner, ports, permits, ...row } of pending) {
     signal.throwIfAborted();
     const host = { ...row, leaseEpoch: Number(row.leaseEpoch) };
     try {
       if (owner) throw new PersonVmError('LEASE_CONFLICT');
-      await withAccountUpgradeDatabase(database, signal, async (sql) => {
-        const account = createDEntryAccountHostStore(sql);
-        const proof = await account.readPhysicalStop(host);
-        if (!proof || !(await account.confirmStopped(proof)))
-          throw new PersonVmError('CLEANUP_INCOMPLETE');
-      });
+      if (permits && !recovery) continue;
+      const proof = await withAccountUpgradeDatabase(database, signal, (sql) =>
+        createDEntryAccountHostStore(sql).readPhysicalStop(host),
+      );
+      if (!proof)
+        throw new PersonVmError(
+          permits ? 'ACTIVITY_UNKNOWN' : 'CLEANUP_INCOMPLETE',
+        );
+      const confirm = () =>
+        withAccountUpgradeDatabase(database, signal, (sql) =>
+          createDEntryAccountHostStore(sql).confirmStopped(
+            proof,
+            permits && recovery
+              ? {
+                  authorize: (tx) => recovery.reclaim(tx, proof),
+                  async verify() {
+                    signal.throwIfAborted();
+                  },
+                  async confirm() {},
+                }
+              : undefined,
+          ),
+        );
+      const confirmed =
+        permits && recovery
+          ? await recovery.withFence(host, ports, signal, confirm)
+          : await confirm();
+      if (!confirmed) throw new PersonVmError('CLEANUP_INCOMPLETE');
     } catch (error) {
       failures.push(error);
     }
   }
   if (failures.length === 1) throw failures[0];
   if (failures.length > 1)
-    throw new PersonVmError('CLEANUP_INCOMPLETE', {
-      cause: new AggregateError(failures),
-    });
+    throw new PersonVmError(
+      failures.some(
+        (error) =>
+          error instanceof PersonVmError && error.code === 'ACTIVITY_UNKNOWN',
+      )
+        ? 'ACTIVITY_UNKNOWN'
+        : 'CLEANUP_INCOMPLETE',
+      { cause: new AggregateError(failures) },
+    );
+  if (recovery) {
+    const [remaining] = await withAccountUpgradeDatabase(
+      database,
+      signal,
+      (sql) =>
+        sql`select 1 from person_vm_admission_permits permit
+        join person_virtual_machines vm using (person_id)
+        where vm.phase in ('stopped','cold') limit 1`,
+    );
+    if (remaining) throw new PersonVmError('ACTIVITY_UNKNOWN');
+  }
 }
 
 /** The store has proved the prior owner settled before running this callback.

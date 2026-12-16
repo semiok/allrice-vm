@@ -7,6 +7,7 @@ import {
 import {
   PlatformPersonVmPolicySchema,
   sameDEntryAccountHost,
+  sameDEntryAccountVm,
   readPlatformPersonVmConfiguration,
   type DEntryAccountExecutionFence,
   type DEntryAccountExecutionKey,
@@ -22,6 +23,7 @@ import type { ISql, TransactionSql } from 'postgres';
 import {
   createLinkedAbortSignal,
   PostgresPersonVmStore,
+  PersonVmError,
 } from '@allrice/person-vm';
 import {
   getDatabase,
@@ -247,6 +249,60 @@ function terminalVmStopAudit(sql: ISql, key: DEntryAccountHostKey) {
       and lease_epoch=${key.leaseEpoch} and result='succeeded'
       and action in ('stop','stop.upgrade','stop.owner-joined','capacity.release','delete')
     order by id desc limit 1`;
+}
+
+/** Called after the exact VM row is pinned, before any permit is removed. */
+export async function readDEntryUpgradePredecessor(
+  tx: TransactionSql,
+  binding: DEntryAccountVm,
+  expected: { generation?: string; jobId?: string; recordedStop?: true },
+) {
+  const host = await lockHost(tx, binding.personId);
+  if (
+    !host ||
+    !sameDEntryAccountVm(binding, host.key) ||
+    (expected.generation !== undefined &&
+      expected.generation !== host.key.generation) ||
+    (expected.jobId !== undefined && expected.jobId !== host.jobId)
+  )
+    throw new PersonVmError('ACTIVITY_UNKNOWN');
+
+  // Attempt/slot registration may still be committing after its Worker
+  // exits. Take the same lock as tryStartAttempt without waiting while
+  // holding VM and Host rows. The SELECT below takes a new snapshot.
+  const [gateway] = await tx<{ quiet: boolean }[]>`select
+    pg_try_advisory_xact_lock(hashtextextended(${'model-gateway:' + binding.personId},0)) as quiet`;
+  if (!gateway?.quiet) throw new PersonVmError('ACTIVITY_UNKNOWN');
+
+  const [status] = await tx<
+    {
+      stopReceipt: string | null;
+      providerUnjoined: boolean;
+      writeBlocker: 'active' | 'unconfirmed' | null;
+    }[]
+  >`select
+    ${expected.recordedStop ? tx`(${terminalVmStopAudit(tx, host.key)})` : tx`null`} as "stopReceipt",
+    (select case
+        when bool_or(generation is distinct from ${host.key.generation}::uuid
+          or instance_id is distinct from ${binding.instanceId}::uuid
+          or lease_epoch is distinct from ${binding.leaseEpoch}::bigint) then 'unconfirmed'
+        when count(*)>0 then 'active' end
+      from allrice_d_entry_a2_write_operations
+      where person_id=${binding.personId} and organization_id=${binding.organizationId}
+        and vm_id=${binding.vmId} and finished_at is null) as "writeBlocker",
+    (exists (
+      select 1 from allrice_model_gateway_slots where person_id=${binding.personId}
+    ) or exists (
+      select 1 from allrice_model_gateway_calls c
+      join allrice_model_gateway_attempts a on a.call_id=c.id
+      where c.person_id=${binding.personId} and c.organization_id=${binding.organizationId}
+        and c.binding#>>'{vm,vmId}'=${binding.vmId}
+        and (a.closed_at is null or
+          (a.receipt->>'outcome'='unknown' and a.recovery_evidence_ref is null))
+    )) as "providerUnjoined"`;
+  if (!status || (expected.recordedStop && !status.stopReceipt))
+    throw new PersonVmError('ACTIVITY_UNKNOWN');
+  return { host: host.key, ...status };
 }
 
 function completedVmPurgeAudit(sql: ISql, key: DEntryAccountHostKey) {

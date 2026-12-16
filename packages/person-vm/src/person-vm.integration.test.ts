@@ -1906,6 +1906,28 @@ suite(
             expect(fixture.attachments.has(image('cold'))).toBe(true);
             expect(detaches).toEqual(['warm']);
             await fixture.disk.detach(cold, signal());
+            // Preserve the exact mount owner if its detached readback
+            // succeeds but its SQL session loses the subsequent release.
+            await db.unsafe(`create function fixture_mount_release_lost() returns trigger language plpgsql
+              as $$ begin perform pg_terminate_backend(pg_backend_pid()); return new; end $$`);
+            await db.unsafe(`create trigger fixture_mount_release_lost before update on person_virtual_machines
+              for each row when (old.phase='stopped' and old.lease_owner is not null and new.lease_owner is null)
+              execute function fixture_mount_release_lost()`);
+            try {
+              await expect(
+                owner.settleRetainedStartupMounts(signal()),
+              ).rejects.toMatchObject({
+                code: 'CLEANUP_INCOMPLETE',
+              });
+              expect(
+                (await store.read(binding.personId))?.leaseOwner,
+              ).toBeTruthy();
+            } finally {
+              await db.unsafe(
+                'drop trigger fixture_mount_release_lost on person_virtual_machines',
+              );
+              await db.unsafe('drop function fixture_mount_release_lost()');
+            }
           } else {
             await expect(preflight()).resolves.toBe(true);
             expect(proofs).toEqual([image('cold')]);

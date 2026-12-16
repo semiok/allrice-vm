@@ -1,4 +1,8 @@
-import { sameDEntryAccountVm, type RequestContext } from '@allrice/contracts';
+import {
+  sameDEntryAccountVm,
+  type DEntryAccountHostStop,
+  type RequestContext,
+} from '@allrice/contracts';
 import {
   createDEntryAccountHostStore,
   hasUnfinishedDEntryA2Writes,
@@ -7,9 +11,18 @@ import {
   requireCurrentPlatformAdmin,
   type getDatabase,
 } from '@allrice/database';
-import { PersonVmError, type PersonVmStore } from '@allrice/person-vm';
+import {
+  PersonVmError,
+  type PersonVmAdmissionHost,
+  type PersonVmBinding,
+  type PersonVmStore,
+} from '@allrice/person-vm';
 import type { BusinessTransaction } from '../production-dentry-business.js';
-import { readAccountUpgradeBlockers } from './account-upgrade-drain.js';
+import {
+  readAccountUpgradeBlockers,
+  verifyAccountPermitRecovery,
+  withAccountUpgradeAuthority,
+} from './account-upgrade-drain.js';
 import { withAccountUpgradeDatabase } from './account-upgrade-read.js';
 
 export const upgradeMaintenanceOperations = [
@@ -25,9 +38,61 @@ export type UpgradeMaintenanceRequest = Readonly<{
   generation: string;
 }>;
 
+export async function reclaimStoppedAccountPermits(
+  database: ReturnType<typeof getDatabase>,
+  admission: Pick<PersonVmAdmissionHost, 'recoverFencedPredecessorPermits'>,
+  tx: BusinessTransaction,
+  context: RequestContext,
+  proof: DEntryAccountHostStop,
+  signal: AbortSignal,
+) {
+  if (proof.kind !== 'vm-stopped') throw new PersonVmError('ACTIVITY_UNKNOWN');
+  return withAccountUpgradeAuthority(
+    database,
+    context,
+    signal,
+    (active) =>
+      admission.recoverFencedPredecessorPermits(
+        proof.host,
+        { leaseOwner: null, egressReceipt: null },
+        tx,
+        active,
+        (permitInventory) =>
+          verifyAccountPermitRecovery({
+            tx,
+            binding: proof.host,
+            proof: { kind: 'recorded-stop', receiptId: proof.receiptId },
+            permitInventory,
+            requestId: context.requestId,
+            generation: proof.host.generation,
+            async assertAuthority() {
+              await requireCurrentPlatformAdmin(context, tx, false);
+              active.throwIfAborted();
+            },
+          }),
+      ),
+    tx,
+  );
+}
+
 export function createAccountUpgradeMaintenance(input: {
   database: ReturnType<typeof getDatabase>;
   vm: Pick<PersonVmStore, 'read'>;
+  admission: Pick<
+    PersonVmAdmissionHost,
+    'recoverJoinedPermits' | 'recoverFencedPredecessorPermits'
+  >;
+  recoverPredecessor(
+    context: RequestContext,
+    host: PersonVmBinding & { generation: string },
+    signal: AbortSignal,
+  ): Promise<void>;
+  withPredecessorFence(
+    binding: PersonVmBinding,
+    ports: readonly number[],
+    signal: AbortSignal,
+    work: () => Promise<boolean>,
+  ): Promise<boolean>;
 }) {
   const { database } = input;
   return async (
@@ -70,6 +135,15 @@ export function createAccountUpgradeMaintenance(input: {
         signal,
         { joined: Boolean(proof) },
       );
+      const permits = await withAccountUpgradeDatabase(
+        database,
+        signal,
+        async (sql) =>
+          (
+            await sql`select 1 from person_vm_admission_permits
+          where person_id=${target.personId} limit 1`
+          ).length > 0,
+      );
       return {
         host: {
           ...host.key,
@@ -84,9 +158,10 @@ export function createAccountUpgradeMaintenance(input: {
           leaseEpoch: physical.leaseEpoch,
           leaseOccupied: Boolean(physical.leaseOwner),
           diskRetained: physical.diskRetained,
+          gatewayPorts: physical.gatewayPorts,
         },
         proof,
-        blockers,
+        blockers: { ...blockers, permits },
       };
     }
     const audit = (
@@ -132,50 +207,79 @@ export function createAccountUpgradeMaintenance(input: {
         return;
       }
       await withTarget((tx) => audit(tx, 'started', { before }));
-      const proof = sampled.proof;
+      await input.admission.recoverJoinedPermits(target.personId, signal, true);
+      let current = await inspect();
+      if (!current.proof) {
+        await input.recoverPredecessor(context, current.host, signal);
+        current = await inspect();
+      }
+      const { proof, blockers, physical } = current;
       if (!proof) throw new PersonVmError('ACTIVITY_UNKNOWN');
       const host = proof.host;
-      const confirmed = await account.confirmStopped(proof, {
-        authorize: (tx) => requireCurrentPlatformAdmin(context, tx),
-        async verify(tx) {
-          // The existing path already locked the exact VM and A3 records.
-          await requireCurrentPlatformAdmin(context, tx, false);
-          signal.throwIfAborted();
-          const [stopped] = await tx`select 1 from person_virtual_machines
+      const confirm = () =>
+        account.confirmStopped(proof, {
+          async authorize(tx) {
+            if (blockers.permits)
+              await reclaimStoppedAccountPermits(
+                database,
+                input.admission,
+                tx,
+                context,
+                proof,
+                signal,
+              );
+            else await requireCurrentPlatformAdmin(context, tx);
+          },
+          async verify(tx) {
+            // The existing path already locked the exact VM and A3 records.
+            await requireCurrentPlatformAdmin(context, tx, false);
+            signal.throwIfAborted();
+            const [stopped] = await tx`select 1 from person_virtual_machines
             where person_id=${host.personId} and organization_id=${host.organizationId}
               and vm_id=${host.vmId} and instance_id=${host.instanceId} and lease_epoch=${host.leaseEpoch}
               and phase in ('stopped','cold') and lease_owner is null and egress_receipt is null`;
-          if (!stopped) throw new PersonVmError('LEASE_LOST');
-          if (target.operation === 'handoff-confirmed-inactive') {
-            const { tasks } = await readDEntryUpgradeQueue(tx, host, true);
-            if (
-              tasks.some(
-                ({ disposition }) =>
-                  disposition === 'active' || disposition === 'unconfirmed',
-              ) ||
-              (await hasUnfinishedDEntryA2Writes(host, tx)) ||
-              (await hasUnfinishedDEntryHostToolOperations(host, tx))
-            )
-              throw new PersonVmError('ACTIVITY_UNKNOWN');
-          }
-        },
-        async confirm(tx) {
-          const queue = await readDEntryUpgradeQueue(tx, host, true);
-          const writes = await hasUnfinishedDEntryA2Writes(host, tx);
-          const tools = await hasUnfinishedDEntryHostToolOperations(host, tx);
-          after = {
-            ...sampled,
-            host: { ...sampled.host, phase: 'stopped' },
-            blockers: { ...queue, writes, tools },
-          };
-          // Commit the before/after audit with the A3 stop confirmation.
-          await audit(tx, 'completed', {
-            before,
-            after,
-            action: 'confirmStopped',
-          });
-        },
-      });
+            if (!stopped) throw new PersonVmError('LEASE_LOST');
+            const [permit] = await tx`select 1 from person_vm_admission_permits
+            where person_id=${host.personId} limit 1`;
+            if (permit) throw new PersonVmError('ACTIVITY_UNKNOWN');
+            if (target.operation === 'handoff-confirmed-inactive') {
+              const { tasks } = await readDEntryUpgradeQueue(tx, host, true);
+              if (
+                tasks.some(
+                  ({ disposition }) =>
+                    disposition === 'active' || disposition === 'unconfirmed',
+                ) ||
+                (await hasUnfinishedDEntryA2Writes(host, tx)) ||
+                (await hasUnfinishedDEntryHostToolOperations(host, tx))
+              )
+                throw new PersonVmError('ACTIVITY_UNKNOWN');
+            }
+          },
+          async confirm(tx) {
+            const queue = await readDEntryUpgradeQueue(tx, host, true);
+            const writes = await hasUnfinishedDEntryA2Writes(host, tx);
+            const tools = await hasUnfinishedDEntryHostToolOperations(host, tx);
+            after = {
+              ...current,
+              host: { ...current.host, phase: 'stopped' },
+              blockers: { ...queue, writes, tools, permits: false },
+            };
+            // Commit the before/after audit with the A3 stop confirmation.
+            await audit(tx, 'completed', {
+              before,
+              after,
+              action: 'confirmStopped',
+            });
+          },
+        });
+      const confirmed = blockers.permits
+        ? await input.withPredecessorFence(
+            host,
+            physical?.gatewayPorts ?? [],
+            signal,
+            confirm,
+          )
+        : await confirm();
       if (!confirmed || !after) throw new PersonVmError('LEASE_LOST');
       const result = after;
       await withTarget(async () => publish(result));

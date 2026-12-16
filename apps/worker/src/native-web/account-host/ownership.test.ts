@@ -398,6 +398,60 @@ it('cleans up just the old entry when its confirmed job join returns after repla
   expect(uploads.get('replacement')?.entry).toBe(replacement);
 });
 
+it('joins exact Guest retirement when its proof arrives during a failed shutdown', async () => {
+  const current = entry();
+  const entries = new Map([[current.host.personId, current]]);
+  const input = {
+    configuration: { cleanupTimeoutMs: 2000 },
+  } as AccountHostInput;
+  const native = createAccountHostNative(input, entries);
+  const lifecycle = createAccountHostLifecycle(
+    input,
+    entries,
+    new Map(),
+    native,
+    createAccountHostInbox(input, entries, native),
+  );
+  const entering = deferred(),
+    joining = deferred();
+  const close = vi.fn(async () => {
+    entering.resolve();
+    await joining.promise;
+    throw Error('ordinary close has no Guest join');
+  });
+  const retireAfterNativeStop = vi.fn(async () => {});
+  current.owner = {
+    close,
+    retireAfterNativeStop,
+    retireAfterJobExit: () => undefined,
+    releasedAccountCarrier: () => false,
+  } as unknown as NativeWebOwner;
+  const first = lifecycle.close();
+  const failed = expect(first).rejects.toMatchObject({
+    message: 'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNJOINED',
+  });
+  await entering.promise;
+  await lifecycle.control.retireAfterPhysicalStop(
+    { ...current.host, instanceId: randomUUID() },
+    AbortSignal.timeout(2000),
+  );
+  expect(retireAfterNativeStop).not.toHaveBeenCalled();
+  const exact = lifecycle.control.retireAfterPhysicalStop(
+    current.host,
+    AbortSignal.timeout(2000),
+  );
+  joining.resolve();
+  await failed;
+  await exact;
+  await expect(lifecycle.close()).resolves.toBeUndefined();
+  expect(retireAfterNativeStop).toHaveBeenCalledExactlyOnceWith(
+    current.host,
+    expect.any(AbortSignal),
+  );
+  expect(close).toHaveBeenCalledOnce();
+  expect(entries.has(current.host.personId)).toBe(false);
+});
+
 it('withholds the recovered Host until its mismatched picker job has joined', async () => {
   const { host, secret, job: previous } = entry();
   const signal = AbortSignal.timeout(3000);

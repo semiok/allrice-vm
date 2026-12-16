@@ -443,6 +443,8 @@ export function createAccountHostLifecycle(
     return settled;
   }
 
+  const exactExits = new WeakMap<Entry, 'job-joined' | 'vm-stopped'>();
+
   async function retire(
     entry: Entry,
     reason: 'shutdown' | 'job-joined' | 'vm-stopped',
@@ -450,25 +452,37 @@ export function createAccountHostLifecycle(
   ) {
     // Both callers verify the original binding and an exact native exit
     // before handing it to retirement. Normal Worker shutdown is not proof.
-    if (reason !== 'shutdown')
+    if (reason !== 'shutdown') {
+      if (exactExits.get(entry) !== 'vm-stopped') exactExits.set(entry, reason);
       (entry.exactStop ??= new AbortController()).abort();
+      const prior = entry.retiring;
+      if (prior) {
+        try {
+          await prior;
+          return;
+        } catch {
+          signal.throwIfAborted();
+          if (entry.retiring === prior) entry.retiring = undefined;
+        }
+      }
+    }
     if (!entry.retiring) {
       entry.retiring = (async () => {
         entry.stop.abort(new PersonVmError('LEASE_LOST'));
         await entry.opening;
         await Promise.allSettled([entry.reattaching]);
         const owner = entry.owner;
+        const proof = exactExits.get(entry);
         const settled = await Promise.allSettled([
           closeAccountTasks(entry, signal),
           (async () => {
             if (!owner) {
-              if (reason === 'shutdown' && entry.job)
-                await entry.job.cancelAndWait(signal);
+              if (!proof && entry.job) await entry.job.cancelAndWait(signal);
               return;
             }
-            if (reason === 'vm-stopped')
+            if (proof === 'vm-stopped')
               return owner.retireAfterNativeStop(entry.host, signal);
-            if (reason === 'job-joined' && entry.job)
+            if (proof === 'job-joined' && entry.job)
               return owner.retireAfterConfirmedJobExit(
                 entry.host,
                 entry.job.jobId,
