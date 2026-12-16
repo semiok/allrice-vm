@@ -12,7 +12,10 @@ import {
 } from '@allrice/contracts';
 import { LocalStorageAdapter } from '@allrice/storage';
 import JSZip from 'jszip';
+import { Document, Packer, Paragraph } from 'docx';
 import { processNextReference } from '../reference-processing.js';
+import { officeMediaTypes } from '../office/package.js';
+import { readWorkspaceDocument } from './handlers/workspace.js';
 import type * as Database from '@allrice/database';
 
 const PptxGenJS: typeof PptxGenJSModule.default = createRequire(
@@ -107,16 +110,18 @@ async function inputFor(
     object,
     new Blob([new Uint8Array(bytes)]).stream(),
   );
-  getToolBrokerFile.mockResolvedValue({
+  const file = {
     object,
     fileName,
     visibility: 'private',
     artifactVersionId: null,
     artifactVersion: null,
-  });
+  };
+  getToolBrokerFile.mockResolvedValue(file);
   return {
     context,
     object,
+    file,
     storageRoot,
     capabilities: ['storage:read'] as const,
     call: {
@@ -199,6 +204,18 @@ describe('bounded Office read preserves available text without claiming full-tex
       expect(parsed.warnings).toContain(
         '部分图表正文未完整提取；以下仅为已提取文字，不代表全文。',
       );
+      input.call.arguments.pages = [1];
+      const compatible = await executeRiceTool({
+        ...input,
+        capabilities: [...input.capabilities],
+      });
+      expect(JSON.parse(compatible.modelContent)).toEqual({
+        ...parsed,
+        warnings: [
+          ...parsed.warnings,
+          expect.stringContaining('本次未执行分页渲染检查'),
+        ],
+      });
       const claim = {
         revisionId: randomUUID(),
         token: randomUUID(),
@@ -215,6 +232,149 @@ describe('bounded Office read preserves available text without claiming full-tex
       );
     },
   );
+});
+
+describe('Office page argument compatibility through the Tool Broker', () => {
+  it.each([undefined, true])(
+    'bounds the body and units by 24,000 characters with includeStructure=%s',
+    async (includeStructure) => {
+      // A structured heading can outgrow the remaining character budget.
+      const length = includeStructure ? 23_985 : 25_000;
+      const bytes = await Packer.toBuffer(
+        new Document({
+          sections: [
+            {
+              children: [
+                new Paragraph('原稿正文 '.padEnd(length, 'a')),
+                new Paragraph('超出原字符上限的内容'),
+              ],
+            },
+          ],
+        }),
+      );
+      const input = await inputFor('review.pdf', {
+        bytes,
+        mediaType: officeMediaTypes.docx,
+      });
+      const args = {
+        objectId: input.object.id,
+        pages: [1],
+        includeStructure,
+        maxCharacters: 300_000,
+      };
+      const result = await readWorkspaceDocument({
+        input: { ...input, capabilities: [...input.capabilities] },
+        arguments: args,
+      });
+      const parsed = JSON.parse(result.modelContent);
+      expect(parsed).toMatchObject({
+        kind: 'docx',
+        truncated: true,
+        text: expect.stringContaining('原稿正文'),
+        warnings: expect.arrayContaining([
+          expect.stringContaining('已忽略仅适用于 PDF 的 pages 参数'),
+          expect.stringContaining('本次未执行分页渲染检查'),
+        ]),
+      });
+      expect(parsed.text.length).toBeLessThanOrEqual(24_000);
+      expect(parsed.text.length).toBeGreaterThan(23_000);
+      expect(result.modelContent).not.toContain('超出原字符上限的内容');
+      expect(getToolBrokerFile).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it('rejects invalid pages, non-Office MIME and unsupported local reads before storage', async () => {
+    const office = await inputFor('review.docx', {
+      bytes: Buffer.from('Office fixture'),
+      mediaType: officeMediaTypes.docx,
+    });
+    const text = await inputFor('looks-like-office.docx', {
+      bytes: Buffer.from('Text fixture'),
+      mediaType: 'text/plain',
+    });
+    const get = vi.spyOn(LocalStorageAdapter.prototype, 'get');
+    try {
+      getToolBrokerFile.mockResolvedValue(office.file);
+      for (const pages of [[], [0], [-1], [1.5], ['1'], Array(11).fill(1)]) {
+        const args = { objectId: office.object.id, pages };
+        await expect(
+          executeRiceTool({
+            ...office,
+            call: { ...office.call, arguments: args },
+            capabilities: [...office.capabilities],
+          }),
+        ).rejects.toMatchObject({
+          code: 'TOOL_INPUT_INVALID',
+          fields: ['pages'],
+        });
+      }
+      await expect(
+        executeRiceTool({
+          ...office,
+          call: {
+            ...office.call,
+            arguments: {
+              objectId: office.object.id,
+              pages: [1],
+              location: 'local',
+            },
+          },
+          capabilities: [...office.capabilities],
+        }),
+      ).rejects.toMatchObject({ code: 'TOOL_LOCATION_UNSUPPORTED' });
+      await expect(
+        executeRiceTool({
+          ...office,
+          call: {
+            ...office.call,
+            arguments: {
+              objectId: office.object.id,
+              pages: [1],
+              location: ['local'],
+            },
+          },
+          capabilities: [...office.capabilities],
+        }),
+      ).rejects.toMatchObject({ code: 'TOOL_INPUT_INVALID' });
+      getToolBrokerFile.mockResolvedValue(text.file);
+      text.call.arguments.pages = [1];
+      await expect(
+        executeRiceTool({ ...text, capabilities: [...text.capabilities] }),
+      ).rejects.toMatchObject({
+        code: 'TOOL_INPUT_INVALID',
+        fields: ['pages'],
+        message: expect.stringContaining('请省略 pages'),
+      });
+      expect(get).not.toHaveBeenCalled();
+    } finally {
+      get.mockRestore();
+    }
+  });
+
+  it('blocks compatibility output if access or checksum changes after parsing', async () => {
+    const bytes = await Packer.toBuffer(
+      new Document({ sections: [{ children: [new Paragraph('受保护正文')] }] }),
+    );
+    const input = await inputFor('review.docx', {
+      bytes,
+      mediaType: officeMediaTypes.docx,
+    });
+    input.call.arguments.pages = [1];
+    const request = { ...input, capabilities: [...input.capabilities] };
+    const denied = Error('authorization_denied');
+    getToolBrokerFile
+      .mockResolvedValueOnce(input.file)
+      .mockRejectedValueOnce(denied);
+    await expect(executeRiceTool(request)).rejects.toBe(denied);
+    getToolBrokerFile.mockResolvedValueOnce(input.file).mockResolvedValueOnce({
+      ...input.file,
+      object: { ...input.object, checksum: `sha256:${'0'.repeat(64)}` },
+    });
+    await expect(executeRiceTool(request)).rejects.toMatchObject({
+      code: 'TOOL_SOURCE_CHANGED',
+    });
+    expect(getToolBrokerFile).toHaveBeenCalledTimes(4);
+  });
 });
 
 describe('PDF through the existing read-only Tool Broker', () => {
@@ -276,6 +436,14 @@ describe('PDF through the existing read-only Tool Broker', () => {
     await expect(
       executeRiceTool({ ...input, capabilities: [...input.capabilities] }),
     ).rejects.toMatchObject({ code: 'TOOL_SOURCE_CHANGED' });
+  });
+
+  it('rejects a requested page past the end of the PDF', async () => {
+    const input = await inputFor();
+    input.call.arguments.pages = [999];
+    await expect(
+      executeRiceTool({ ...input, capabilities: [...input.capabilities] }),
+    ).rejects.toMatchObject({ code: 'PDF_PAGE_OUT_OF_RANGE' });
   });
 
   it('keeps capability and source authorization failures before parsing', async () => {

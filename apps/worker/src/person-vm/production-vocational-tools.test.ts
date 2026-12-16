@@ -270,6 +270,35 @@ it('publishes the D-Entry export parent contract and admits a summary on creatio
   ).toThrow('parentObjectId');
 });
 
+it('publishes the PDF-only pages contract and keeps exact page validation', () => {
+  const tool = vocationalTools.find(
+    ({ ref }) => ref === 'workspace.document.read',
+  )!;
+  expect(tool.description).toContain('DOCX、XLSX、PPTX 必须省略 pages');
+  expect(tool.description).toContain('includeStructure: true');
+  expect(tool.parameters).toMatchObject({
+    properties: {
+      pages: {
+        description: expect.stringContaining('仅 PDF 文档支持按页读取'),
+      },
+    },
+  });
+  const validate = new AjvJsonSchemaValidator().getValidator(tool.parameters);
+  const objectId = '882a9d77-ce63-4f46-89d1-631a41ee9f15';
+  for (const args of [
+    { objectId, includeStructure: true },
+    { objectId, pages: [1] },
+  ]) {
+    expect(validate(args).valid).toBe(true);
+    expect(() => validateVocationalToolInput(tool.name, args)).not.toThrow();
+  }
+  for (const pages of [[], [0], [-1], [1.5], ['1'], Array(11).fill(1)]) {
+    const args = { objectId, pages };
+    expect(validate(args).valid).toBe(false);
+    expect(() => validateVocationalToolInput(tool.name, args)).toThrow('pages');
+  }
+});
+
 it('fuzzes published and admitted arguments for all 13 managed vocational tools', () => {
   const id = '882a9d77-ce63-4f46-89d1-631a41ee9f15';
   const nil = '00000000-0000-0000-0000-000000000000';

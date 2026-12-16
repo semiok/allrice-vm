@@ -23,6 +23,7 @@ import {
 } from '@allrice/contracts';
 import {
   createDEntryTaskQueue,
+  MAX_ADMITTED_STEERS_PER_TURN,
   DEntryA2WriteFrozenError,
   DataAccessError,
   dispatchReplayedKey,
@@ -37,6 +38,7 @@ import {
   dEntryBusinessRootDigest,
   dEntryTeamReturnRequestId,
   getDatabase,
+  hasUnsettledDEntryRootEffects,
   recordDEntryA2ModelSync,
   settleDEntryA2ModelSync,
   readDEntryEmployeeSessionOrigin,
@@ -137,6 +139,21 @@ const ownerSkipDispatchMs = 3_000;
 const nativeInboxOfferMs = 8_000;
 const turnPreparationExpired = 'D_ENTRY_ACCOUNT_TURN_PREPARATION_EXPIRED';
 const stageTurnReply = accountTurnPreparationWire(z).staged;
+const settlementInboxFacts = inboxFacts.extend({
+  coldReminder: z.literal(true).optional(),
+  interruptedSteers: z
+    .array(
+      z.strictObject({
+        taskId: z.uuid(),
+        requestId: nativeId,
+        scopeId: z.uuid(),
+        messageId: nativeId,
+        cursor: z.int().nonnegative(),
+      }),
+    )
+    .max(MAX_ADMITTED_STEERS_PER_TURN)
+    .optional(),
+});
 const steerReconcileTimeoutMs = 3_000;
 
 export class AccountSteerUnconfirmedError extends Error {
@@ -435,7 +452,19 @@ export function createAccountHostTaskRuntime(
       typeof readAccountDispatchReceipt
     >[0] = async (root, wanted, signal) => {
       await assertAttached(signal);
-      const fact = await readInbox(entry, root, wanted, signal, owner);
+      const fact = wanted.settlement
+        ? settlementInboxFacts
+            .nullable()
+            .parse(
+              await call(
+                entry,
+                'read-inbox',
+                { id: root, ...wanted },
+                signal,
+                owner,
+              ),
+            )
+        : await readInbox(entry, root, wanted, signal, owner);
       await assertAttached(signal);
       return fact;
     };
@@ -573,6 +602,15 @@ export function createAccountHostTaskRuntime(
     const observeCurrentTask = createAccountTaskObserver({
       host: entry.host,
       readInbox: readCurrentInbox,
+      // A detached A5 Run can still own the original terminal attestation.
+      // Leave the Session cold until that attestation has settled its effects.
+      mayAttachForReminder: (task, signal) =>
+        withDatabaseShortRead(
+          signal,
+          async (tx) => !(await hasUnsettledDEntryRootEffects(tx, task)),
+        ),
+      requeueInterruptedSteers: (task, receipts, signal) =>
+        steerQueue.requeueInterruptedSteers(entry.host, task, receipts, signal),
       async readCheckpoint(task, acceptance, signal) {
         if (!(await readAccountRecoveryDecision(entry.host, task))) return null;
         const teamReturn = task.input.teamReturnToLead === true;
@@ -1369,7 +1407,7 @@ export function createAccountHostTaskRuntime(
                     true,
                   );
                   preparedRoute = route;
-                }, 'exact-job');
+                }, 'prepare-exact-job');
               }
               if (modelSync) {
                 stage = 'model-route';
@@ -1405,7 +1443,7 @@ export function createAccountHostTaskRuntime(
                     };
                     return { route, loginDeadline };
                   },
-                  'exact-job',
+                  'prepare-exact-job',
                 );
                 preparedRoute = route;
                 const selected = route.selected;

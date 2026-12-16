@@ -1,4 +1,7 @@
+import { setTimeout as delay } from 'node:timers/promises';
+import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';
+import type { Agent } from '@deepseek-ai/dsh-agent';
 import type {} from '@deepseek-ai/dsh-compaction/types';
 import type {
   GenerateOptions,
@@ -32,7 +35,20 @@ type Facts = Readonly<{
   observedCursor: number;
   terminal: 'succeeded' | 'failed' | null;
   terminalTurn?: number;
+  coldReminder?: true;
+  interruptedSteers?: InterruptedSteerReceipt[];
 }>;
+
+type SteerAdmission = Readonly<{
+  taskId: string;
+  requestId: string;
+  scopeId: string;
+}>;
+export type InterruptedSteerReceipt = SteerAdmission &
+  Readonly<{
+    messageId: string;
+    cursor: number;
+  }>;
 
 export type NativeInboxLookup = (
   | Readonly<{
@@ -48,7 +64,17 @@ export type NativeInboxLookup = (
       scopeId?: string;
     }>
 ) &
-  Readonly<{ teamReturn?: true; steered?: true; terminalDetails?: true }>;
+  Readonly<{
+    teamReturn?: true;
+    steered?: true;
+    terminalDetails?: true;
+    settlement?: {
+      cursor: number;
+      dispatchScopeId?: string;
+      attach?: true;
+      steers?: readonly SteerAdmission[];
+    };
+  }>;
 
 export type NativeDelegationInboxLookup = Readonly<
   | { requestId: string; scopeId: string; messageId?: never; legacy?: never }
@@ -321,6 +347,407 @@ type NativeJournalContext = Pick<Context, 'sessionPersistence'> & {
   sessions: Pick<SessionStore, 'get' | 'flush'>;
 };
 
+function terminalReminderIds(
+  journal: NativeInboxInspection,
+  fact: Facts,
+  dispatchScopeId?: string,
+): ReadonlyMap<string, number> {
+  const { events, inheritedEventCount } = journal;
+  const offered = events[fact.cursor];
+  if (
+    offered?.type !== 'agent/inbox/spliced' ||
+    offered.seq < inheritedEventCount ||
+    !offered.data.inserted.some(
+      ({ id, source }) =>
+        id === fact.messageId &&
+        (dispatchScopeId === undefined ||
+          nativeRequestScope(source) === dispatchScopeId),
+    ) ||
+    events.some((event, index) => event.seq !== index)
+  )
+    return new Map();
+  const input = events.find(
+    (event) =>
+      event.type === 'user/message' && event.data.id === fact.messageId,
+  );
+  if (
+    !input ||
+    input.seq <= fact.cursor ||
+    events.some(
+      (event) =>
+        event.seq > input.seq &&
+        event.type === 'user/message' &&
+        event.data.id === fact.messageId,
+    )
+  )
+    return new Map();
+  return remindersAfterInput(events, input.seq, fact.terminalTurn);
+}
+
+function remindersAfterInput(
+  events: NativeInboxInspection['events'],
+  inputSeq: number,
+  turn: number | undefined,
+): ReadonlyMap<string, number> {
+  const ids = new Map<string, number>();
+  for (let index = inputSeq + 1; index < events.length; index++) {
+    const event = events[index]!;
+    if (event.type === 'turn/start') return new Map();
+    if (event.type === 'turn/end') {
+      if (event.data.turn !== turn || event.data.reason.kind === 'interrupted')
+        return new Map();
+      break;
+    }
+    const result = events[index - 1]!;
+    // rc.2 appends the result, then each additional context, synchronously.
+    // The repeat plugin prepends its notice. The result itself stores no IDs.
+    if (
+      result.type !== 'tool/result' ||
+      result.data.turn !== turn ||
+      event.type !== 'agent/inbox/spliced' ||
+      event.data.target !== 'next-step' ||
+      event.data.removedCount ||
+      event.data.inserted.length !== 1
+    )
+      continue;
+    const message = event.data.inserted[0]!;
+    if (
+      message.source?.kind !== 'repeat-tool-reminder' ||
+      message.source.form !== 'notice'
+    )
+      continue;
+    const callSeq = result.sourceEventSeqs?.[0];
+    const call = callSeq === undefined ? undefined : events[callSeq];
+    if (
+      call?.type === 'tool/call' &&
+      call.seq > inputSeq &&
+      call.seq < result.seq &&
+      call.data.turn === result.data.turn &&
+      call.data.step === result.data.step &&
+      call.data.callId === result.data.message.toolCallId
+    )
+      ids.set(message.id, event.seq);
+  }
+  if (ids.size) {
+    // A reused ID or a reminder already delivered into history is ambiguous.
+    for (const event of events) {
+      if (event.type === 'user/message') ids.delete(event.data.id);
+      if (event.type === 'agent/inbox/spliced')
+        for (const { id } of event.data.inserted)
+          if (ids.has(id) && ids.get(id) !== event.seq) ids.delete(id);
+    }
+  }
+  return ids;
+}
+
+function hasRepeatNotice(agent: Agent) {
+  return agent.inbox.nextStep.some(
+    ({ source }) =>
+      source?.kind === 'repeat-tool-reminder' && source.form === 'notice',
+  );
+}
+
+function isAdmittedSteer(
+  message: UserMessage,
+  admission: SteerAdmission,
+  target: string,
+) {
+  const { source } = message;
+  return (
+    matchesNativeRequest(source, admission) &&
+    source.kind === 'user' &&
+    'rpcId' in source &&
+    source.principal?.kind === 'allrice-d-entry' &&
+    'steerTargetMessageId' in source.principal &&
+    source.principal.steerTargetMessageId === target
+  );
+}
+
+function isInterruptedSteer(
+  message: UserMessage,
+  receipt: InterruptedSteerReceipt,
+) {
+  const { source } = message;
+  return (
+    source.kind === 'user' &&
+    'rpcId' in source &&
+    source.principal?.kind === 'allrice-d-entry' &&
+    'interruptedSteer' in source.principal &&
+    source.principal.interruptedSteer === receipt.taskId
+  );
+}
+
+/** Read a one-way transfer from the stopped turn back to its original A4
+ * ticket. Claiming, editing or ordinary inbox cancellation grants no retry. */
+function interruptedSteerCuts(
+  journal: NativeInboxInspection,
+  fact: Facts,
+  admitted: readonly SteerAdmission[],
+) {
+  const pending = {
+    'next-turn': [] as UserMessage[],
+    'next-step': [] as UserMessage[],
+  };
+  const byScope = new Map(admitted.map((steer) => [steer.scopeId, steer]));
+  const cuts = new Map<
+    string,
+    {
+      receipt: InterruptedSteerReceipt;
+      marked: boolean;
+      transferred: boolean;
+    }
+  >();
+  if (fact.terminal !== 'failed' || !admitted.length) return cuts;
+  const { events, inheritedEventCount } = journal;
+  if (events.some(({ seq }, index) => seq !== index)) return cuts;
+  const root = events.find(
+    (event) =>
+      event.seq > fact.cursor &&
+      event.type === 'user/message' &&
+      event.data.id === fact.messageId,
+  );
+  if (!root) return cuts;
+  const end = events.find(
+    (event) =>
+      event.seq > root.seq &&
+      (event.type === 'turn/start' || event.type === 'turn/end'),
+  );
+  if (
+    end?.type !== 'turn/end' ||
+    end.data.turn !== fact.terminalTurn ||
+    end.data.reason.kind !== 'aborted'
+  )
+    return cuts;
+  const seen = new Set<string>();
+  const seenScopes = new Map<string, string>();
+  for (const event of events) {
+    if (event.type === 'user/message') cuts.delete(event.data.id);
+    if (event.type !== 'agent/inbox/spliced') continue;
+    const { target, start, removedCount = 0, inserted, outcome } = event.data;
+    const queue = pending[target];
+    if (start < 0 || start + removedCount > queue.length) return new Map();
+    const removed = queue.splice(start, removedCount, ...inserted);
+    const replacement =
+      removed.length === 1 &&
+      inserted.length === 1 &&
+      removed[0]?.id === inserted[0]?.id
+        ? inserted[0]
+        : undefined;
+    const replacing = replacement && cuts.get(replacement.id);
+    const marker =
+      replacement &&
+      replacing &&
+      !replacing.marked &&
+      event.seq > end.seq &&
+      target === 'next-step' &&
+      outcome === 'canceled' &&
+      isDeepStrictEqual(replacement.content, removed[0]?.content) &&
+      isAdmittedSteer(replacement, replacing.receipt, fact.messageId) &&
+      isInterruptedSteer(replacement, replacing.receipt)
+        ? replacement
+        : undefined;
+    if (marker && replacing) {
+      replacing.marked = true;
+      continue;
+    }
+    for (const message of removed) {
+      const cut = cuts.get(message.id);
+      if (!cut) continue;
+      if (
+        cut.marked &&
+        event.seq > end.seq &&
+        outcome === 'canceled' &&
+        target === 'next-step' &&
+        !inserted.length
+      )
+        cut.transferred = true;
+      else cuts.delete(message.id);
+    }
+    for (const message of inserted) {
+      if (seen.has(message.id)) {
+        cuts.delete(message.id);
+        continue;
+      }
+      seen.add(message.id);
+      if (
+        target !== 'next-step' ||
+        event.seq <= root.seq ||
+        event.seq >= end.seq ||
+        event.seq < inheritedEventCount
+      )
+        continue;
+      const admitting = byScope.get(nativeRequestScope(message.source) ?? '');
+      if (!admitting || !isAdmittedSteer(message, admitting, fact.messageId))
+        continue;
+      const prior = seenScopes.get(admitting.scopeId);
+      if (prior) {
+        cuts.delete(prior);
+        continue;
+      }
+      seenScopes.set(admitting.scopeId, message.id);
+      cuts.set(message.id, {
+        receipt: { ...admitting, messageId: message.id, cursor: event.seq },
+        marked: false,
+        transferred: false,
+      });
+    }
+  }
+  return cuts;
+}
+
+function markInterruptedSteer(
+  agent: Agent,
+  message: UserMessage,
+  taskId: string,
+) {
+  const { source } = message;
+  if (
+    source.kind !== 'user' ||
+    !('rpcId' in source) ||
+    source.principal?.kind !== 'allrice-d-entry'
+  )
+    return false;
+  return agent.inbox.replace(message.id, {
+    ...message,
+    source: {
+      ...source,
+      principal: { ...source.principal, interruptedSteer: taskId },
+    } as typeof source,
+  });
+}
+
+async function transferInterruptedSteers(
+  ctx: Parameters<typeof retireNativeReminders>[0],
+  agent: Agent | undefined,
+  journal: NativeInboxInspection,
+  fact: Facts,
+  steers: readonly SteerAdmission[],
+  signal: AbortSignal,
+) {
+  const receipts: InterruptedSteerReceipt[] = [];
+  const cuts = interruptedSteerCuts(journal, fact, steers);
+  let cursor = fact.observedCursor;
+  for (const cut of cuts.values()) {
+    if (cut.transferred) {
+      receipts.push(cut.receipt);
+      continue;
+    }
+    if (
+      !agent ||
+      agent.status !== 'idle' ||
+      ctx.agents.get(agent.id) !== agent ||
+      ctx.sessions.get(agent.id) !== agent.session ||
+      agent.session.seq !== cursor + 1
+    )
+      continue;
+    const message = agent.inbox.nextStep.find(
+      ({ id }) => id === cut.receipt.messageId,
+    );
+    if (!message || !isAdmittedSteer(message, cut.receipt, fact.messageId))
+      continue;
+    signal.throwIfAborted();
+    if (!cut.marked) {
+      if (!markInterruptedSteer(agent, message, cut.receipt.taskId)) continue;
+      cursor++;
+    }
+    if (
+      agent.status !== 'idle' ||
+      ctx.agents.get(agent.id) !== agent ||
+      ctx.sessions.get(agent.id) !== agent.session ||
+      agent.session.seq !== cursor + 1 ||
+      !agent.inbox.remove(message.id)
+    )
+      break;
+    cursor++;
+    receipts.push(cut.receipt);
+  }
+  if (
+    agent &&
+    cursor !== fact.observedCursor &&
+    !(await ctx.sessions.flush(agent.session))
+  )
+    throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
+  return receipts;
+}
+
+async function retireNativeReminders(
+  ctx: NativeJournalContext & Pick<Context, 'agents'>,
+  agent: Agent,
+  observedCursor: number,
+  ids: ReadonlyMap<string, number>,
+) {
+  const { id, session } = agent;
+  if (
+    agent !== ctx.agents.get(id) ||
+    agent.status !== 'idle' ||
+    session !== ctx.sessions.get(id) ||
+    session.seq !== observedCursor + 1
+  )
+    return false;
+  let cursor = observedCursor;
+  for (const message of agent.inbox.nextStep) {
+    if (agent.status !== 'idle' || session.seq !== cursor + 1) break;
+    if (
+      ids.has(message.id) &&
+      message.source?.kind === 'repeat-tool-reminder' &&
+      message.source.form === 'notice' &&
+      agent.inbox.remove(message.id)
+    )
+      cursor++;
+  }
+  if (cursor !== observedCursor && !(await ctx.sessions.flush(session)))
+    throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
+  return ctx.sessions.get(id) === session;
+}
+
+/** Goal and child owners may be waiting for their own inbox to empty before
+ * they can produce an A4 receipt. Retire only this live driver's last turn's
+ * persisted notice. Ordinary root settlement uses the A4 witness instead. */
+async function retireOwnedTerminalReminders(
+  ctx: NativeJournalContext & Pick<Context, 'agents'>,
+  agent: Agent,
+  signal: AbortSignal,
+) {
+  const parentId = agent.session.header.parentSession;
+  const parent = parentId && ctx.agents.get(parentId);
+  const child = parent && ctx.agents.isOwnedBy(agent.id, parent);
+  const { events, inheritedEventCount } = await readNativeDelegationJournal(
+    ctx,
+    agent.id,
+    signal,
+  );
+  if (events.some(({ seq }, index) => seq !== index)) return;
+  const boundaries = events.filter(
+    (event) =>
+      event.seq >= inheritedEventCount &&
+      (event.type === 'turn/start' || event.type === 'turn/end'),
+  );
+  const end = boundaries.at(-1);
+  const start = boundaries.at(-2);
+  if (
+    end?.type !== 'turn/end' ||
+    start?.type !== 'turn/start' ||
+    end.data.turn !== start.data.turn ||
+    end.data.reason.kind === 'interrupted'
+  )
+    return;
+  const input = events
+    .slice(start.seq + 1, end.seq)
+    .find(
+      (event) =>
+        event.type === 'user/message' &&
+        (child || event.data.source.kind === 'goal'),
+    );
+  if (!input) return;
+  const ids = remindersAfterInput(events, input.seq, end.data.turn);
+  signal.throwIfAborted();
+  if (
+    ids.size &&
+    !(await retireNativeReminders(ctx, agent, events.at(-1)!.seq, ids))
+  )
+    throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
+}
+
 export async function readNativeDelegationJournal(
   ctx: NativeJournalContext,
   id: SessionId,
@@ -342,29 +769,144 @@ export async function readNativeDelegationJournal(
 }
 
 export async function readAccountNativeInbox(
-  ctx: NativeJournalContext & Pick<Context, 'sessionController'>,
+  ctx: NativeJournalContext & Pick<Context, 'agents' | 'sessionController'>,
   args: NativeInboxLookup & { id: string },
   signal: AbortSignal,
-) {
+): Promise<Facts | null> {
   const id = args.id as SessionId;
-  // A cold inspect fills interrupted turns for display. Only the original
-  // persisted events can establish a delegation terminal.
-  if (args.source === 'delegation')
-    return nativeInboxFacts(
-      await readNativeDelegationJournal(ctx, id, signal),
-      args,
-    );
+  const settlement = args.settlement;
   const live = ctx.sessions.get(id);
-  const snapshot = await ctx.sessionController.inspect(id, signal);
+  // A cold inspect fills interrupted turns for display. Only the original
+  // persisted events can establish a delegation or cold settlement terminal.
+  const raw = args.source === 'delegation' || (settlement && !live);
+  const snapshot = raw
+    ? await readNativeDelegationJournal(ctx, id, signal)
+    : await ctx.sessionController.inspect(id, signal);
   const facts = nativeInboxFacts(snapshot, args);
   if (!facts) return null;
   if (
+    !raw &&
     live &&
     (!(await ctx.sessions.flush(live)) || live !== ctx.sessions.get(id))
   )
     throw Error('D_ENTRY_ACCOUNT_NATIVE_INBOX_UNCONFIRMED');
   signal.throwIfAborted();
-  return facts;
+  if (
+    !settlement ||
+    args.messageId !== facts.messageId ||
+    settlement.cursor !== facts.cursor ||
+    facts.terminalTurn === undefined
+  )
+    return facts;
+
+  const sameTerminal = (journal: NativeInboxInspection) => {
+    const current = nativeInboxFacts(journal, args);
+    return current &&
+      current.cursor === facts.cursor &&
+      current.terminalTurn === facts.terminalTurn &&
+      current.terminal === facts.terminal
+      ? current
+      : null;
+  };
+  let agent = ctx.agents.get(id);
+  if (
+    agent &&
+    (agent.status !== 'idle' ||
+      (!hasRepeatNotice(agent) && !settlement.steers?.length))
+  )
+    return facts;
+  let journal = raw
+    ? snapshot
+    : await readNativeDelegationJournal(ctx, id, signal);
+  let persisted = sameTerminal(journal);
+  if (!persisted) return null;
+  let ids = terminalReminderIds(journal, persisted, settlement.dispatchScopeId);
+  let coldReminder = false;
+  if (!agent) {
+    const candidates = new Set([
+      ...ids.keys(),
+      ...Array.from(
+        interruptedSteerCuts(
+          journal,
+          persisted,
+          settlement.steers ?? [],
+        ).values(),
+      )
+        .filter((cut) => !cut.transferred)
+        .map(({ receipt }) => receipt.messageId),
+    ]);
+    // Attach only to repair the exact pending items proven by the raw cut.
+    if (candidates.size) {
+      const view = await ctx.sessionController.projections(
+        { sessionId: id },
+        signal,
+      );
+      const inbox = view?.kind === 'sequenced' ? view.values.inbox : undefined;
+      const attachable =
+        view?.kind === 'sequenced' &&
+        view.asOfSeq === persisted.observedCursor &&
+        inbox &&
+        !inbox['next-turn'].length &&
+        inbox['next-step'].length > 0 &&
+        inbox['next-step'].every(
+          (item) =>
+            item &&
+            typeof item === 'object' &&
+            !Array.isArray(item) &&
+            typeof item.id === 'string' &&
+            candidates.has(item.id),
+        ) &&
+        !ctx.sessions.get(id);
+      if (attachable && settlement.attach === true) {
+        signal.throwIfAborted();
+        const attached = await ctx.sessionController.resolveAgent(id);
+        signal.throwIfAborted();
+        if ('error' in attached) return null;
+        agent = attached.agent;
+        journal = await readNativeDelegationJournal(ctx, id, signal);
+        persisted = sameTerminal(journal);
+        if (!persisted) return null;
+        ids = terminalReminderIds(
+          journal,
+          persisted,
+          settlement.dispatchScopeId,
+        );
+        if (
+          agent.inbox.nextTurn.length ||
+          agent.inbox.nextStep.some(({ id }) => !candidates.has(id))
+        )
+          agent = undefined;
+      } else if (attachable) coldReminder = true;
+    }
+  }
+  signal.throwIfAborted();
+  if (agent && ids.size) {
+    if (
+      !(await retireNativeReminders(ctx, agent, persisted.observedCursor, ids))
+    )
+      return null;
+    if (settlement.steers?.length) {
+      journal = await readNativeDelegationJournal(ctx, id, signal);
+      persisted = sameTerminal(journal);
+      if (!persisted) return null;
+    }
+  }
+  const interruptedSteers = settlement.steers?.length
+    ? await transferInterruptedSteers(
+        ctx,
+        agent,
+        journal,
+        persisted,
+        settlement.steers,
+        signal,
+      )
+    : [];
+  signal.throwIfAborted();
+  return {
+    ...persisted,
+    ...(coldReminder && { coldReminder: true }),
+    ...(interruptedSteers.length && { interruptedSteers }),
+  };
 }
 
 /** A complete, flushed journal can attest absence after the original wire
@@ -597,6 +1139,67 @@ export function accountEmployeeDispatchTools(request: GenerateOptions) {
 }
 
 export function installAccountEmployeeDispatchProof(ctx: Context) {
+  const reminderLifetime = new AbortController();
+  const reminderChecks = new Map<Agent, Promise<void>>();
+  ctx.effect(() => async () => {
+    reminderLifetime.abort();
+    await Promise.allSettled(reminderChecks.values());
+  });
+  ctx.on(
+    'agent/status',
+    ({ agent, status }) => {
+      if (
+        status !== 'idle' ||
+        !hasRepeatNotice(agent) ||
+        reminderChecks.has(agent)
+      )
+        return;
+      // This module is also compiled against the reduced Web session service.
+      const sessions: unknown = ctx.get('sessions');
+      if (
+        !sessions ||
+        typeof sessions !== 'object' ||
+        !('get' in sessions) ||
+        typeof sessions.get !== 'function' ||
+        !('flush' in sessions) ||
+        typeof sessions.flush !== 'function'
+      )
+        return;
+      const native = {
+        sessions: sessions as NativeJournalContext['sessions'],
+        agents: ctx.agents,
+        sessionPersistence: ctx.sessionPersistence,
+      };
+      const { signal } = reminderLifetime;
+      const check = (async () => {
+        while (
+          !signal.aborted &&
+          ctx.agents.get(agent.id) === agent &&
+          agent.status === 'idle' &&
+          hasRepeatNotice(agent)
+        ) {
+          try {
+            await retireOwnedTerminalReminders(native, agent, signal);
+            return;
+          } catch {
+            // A failed persistence read can leave a child or Goal waiting
+            // even though there will be no further driver event to wake it.
+            if (signal.aborted) return;
+            await delay(1_000, undefined, { signal, ref: false }).catch(
+              () => {},
+            );
+          }
+        }
+      })()
+        .catch(() => {
+          if (!signal.aborted)
+            ctx.logger.warn('D_ENTRY_ACCOUNT_NATIVE_REMINDER_UNCONFIRMED');
+        })
+        .finally(() => reminderChecks.delete(agent));
+      reminderChecks.set(agent, check);
+    },
+    { global: true },
+  );
   ctx.on(
     'llm/stream',
     async function* (request, next) {

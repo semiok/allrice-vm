@@ -1,5 +1,6 @@
 import {
   isCurrentDEntryInboxDispatch,
+  readAdmittedSteers,
   type DEntryTaskClaim,
   type DEntryTaskHost,
   type DEntryTaskNativeAcceptance,
@@ -9,7 +10,10 @@ import type {
   DEntryTaskInboxReceipt,
   DEntryTaskNativeInbox,
 } from './employee-task-queue.js';
-import type { NativeInboxLookup } from './account-guest-control.js';
+import type {
+  InterruptedSteerReceipt,
+  NativeInboxLookup,
+} from './account-capabilities/native-proof.js';
 import { sameDEntryAccountHost } from '@allrice/contracts';
 
 type ReadInbox = (
@@ -21,6 +25,8 @@ type ReadInbox = (
   cursor: number;
   terminal: 'succeeded' | 'failed' | null;
   terminalTurn?: number;
+  coldReminder?: true;
+  interruptedSteers?: InterruptedSteerReceipt[];
 } | null>;
 
 export async function readAccountDispatchReceipt(
@@ -60,6 +66,15 @@ export async function readAccountDispatchReceipt(
 export function createAccountTaskObserver(input: {
   host: DEntryTaskHost;
   readInbox: ReadInbox;
+  mayAttachForReminder?(
+    task: DEntryTaskClaim,
+    signal: AbortSignal,
+  ): Promise<boolean>;
+  requeueInterruptedSteers?(
+    task: DEntryTaskClaim,
+    receipts: readonly InterruptedSteerReceipt[],
+    signal: AbortSignal,
+  ): Promise<boolean>;
   readCheckpoint(
     task: DEntryTaskClaim,
     acceptance: DEntryTaskNativeAcceptance,
@@ -100,24 +115,77 @@ export function createAccountTaskObserver(input: {
       !attempt.receiptId
     )
       return { kind: 'unknown' };
+    if (
+      task.source === 'delegation' &&
+      attempt.operation === 'dispatch' &&
+      task.input.nativeDispatchScopeId !== undefined &&
+      task.input.nativeDispatchScopeId !== attempt.attemptId
+    )
+      return { kind: 'unknown' };
     const root = task.nativeSessionId;
-    const fact = await input.readInbox(
-      root,
-      {
-        messageId: attempt.messageId,
-        source: task.source,
-        terminalDetails: true,
-        ...(task.source !== 'schedule' && { requestId: task.requestId }),
-        ...(task.input.teamReturnToLead === true && {
-          teamReturn: true as const,
-        }),
-      },
-      signal,
-    );
+    // Adopted claims carry the successor generation with the predecessor's
+    // immutable acceptance. The Host writer has already fenced that claim.
+    const currentClaim =
+      task.generation === input.host.generation &&
+      task.personId === input.host.personId &&
+      task.organizationId === input.host.organizationId &&
+      task.vmId === input.host.vmId &&
+      (attempt.generation !== input.host.generation ||
+        sameDEntryAccountHost(input.host, { ...task, ...attempt }));
+    const steers =
+      input.requeueInterruptedSteers && task.source === 'prompt'
+        ? readAdmittedSteers(task.input).map(
+            ({ taskId, requestId, scopeId }) => ({
+              taskId,
+              requestId,
+              scopeId,
+            }),
+          )
+        : [];
+    const settlement = currentClaim
+      ? {
+          cursor: attempt.cursor,
+          ...(steers.length && { steers }),
+          ...(attempt.operation === 'dispatch' &&
+            (task.source === 'prompt' ||
+              task.input.nativeDispatchScopeId === attempt.attemptId) && {
+              dispatchScopeId: attempt.attemptId,
+            }),
+        }
+      : undefined;
+    const wanted: NativeInboxLookup = {
+      messageId: attempt.messageId,
+      source: task.source,
+      terminalDetails: true,
+      ...(task.source !== 'schedule' && { requestId: task.requestId }),
+      ...(task.input.teamReturnToLead === true && { teamReturn: true }),
+      ...(settlement && { settlement }),
+    };
+    let fact = await input.readInbox(root, wanted, signal);
+    if (
+      fact?.coldReminder &&
+      settlement &&
+      (await input.mayAttachForReminder?.(task, signal))
+    )
+      fact = await input.readInbox(
+        root,
+        { ...wanted, settlement: { ...settlement, attach: true } },
+        signal,
+      );
     if (
       !fact ||
       fact.cursor !== attempt.cursor ||
       fact.messageId !== attempt.messageId
+    )
+      return { kind: 'unknown' };
+    if (
+      fact.interruptedSteers?.length &&
+      (fact.terminal !== 'failed' ||
+        !(await input.requeueInterruptedSteers?.(
+          task,
+          fact.interruptedSteers,
+          signal,
+        )))
     )
       return { kind: 'unknown' };
     const accepted = {
@@ -149,13 +217,27 @@ export function createAccountTaskObserver(input: {
         ? 'task-settlement'
         : undefined,
     );
+    if (!activity.complete || activity.work.size) return { kind: 'unknown' };
+    if (steers.length && fact.terminal === 'failed') {
+      // A concurrent sweep can finish the durable transfer while the
+      // activity probe is running. Read that receipt before closing A4.
+      const confirmed = await input.readInbox(root, wanted, signal);
+      if (
+        confirmed?.messageId !== fact.messageId ||
+        confirmed.cursor !== fact.cursor ||
+        confirmed.terminalTurn !== fact.terminalTurn ||
+        confirmed.terminal !== fact.terminal ||
+        confirmed.interruptedSteers?.some(
+          ({ scopeId }) =>
+            !fact?.interruptedSteers?.some(
+              (prior) => prior.scopeId === scopeId,
+            ),
+        )
+      )
+        return { kind: 'unknown' };
+    }
     const teamAfter = await input.readTeam(root, signal);
-    if (
-      !activity.complete ||
-      activity.work.size > 0 ||
-      teamAfter.busy ||
-      teamBefore.revision !== teamAfter.revision
-    )
+    if (teamAfter.busy || teamBefore.revision !== teamAfter.revision)
       return { kind: 'unknown' };
     return {
       kind: fact.terminal,

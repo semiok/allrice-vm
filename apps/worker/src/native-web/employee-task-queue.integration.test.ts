@@ -23,7 +23,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { channel } from 'node:diagnostics_channel';
 import { EventEmitter, once } from 'node:events';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import {
   type ClientRequest,
@@ -141,18 +141,25 @@ import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry, { assembleContextFor } from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
+import AgentDefaultModel from '@deepseek-ai/dsh-agent-default-model';
+import { SessionController } from '@deepseek-ai/dsh-api-session-controller';
+import { GoalId } from '@deepseek-ai/dsh-goal';
 import { TYPERT_REMOTE as NativeSession } from '@deepseek-ai/dsh-api-session-controller/remote';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import LlmRuntime, {
+  LlmAdapter,
   LlmError,
   createAssistantMessage,
   createToolResultMessage,
   createUserMessage,
   type GenerateOptions,
+  type StreamChunk,
 } from '@deepseek-ai/dsh-llm';
 import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
 import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import SqliteSessionQueryEngine from '@deepseek-ai/dsh-session-query-sqlite';
+import * as RepeatToolReminder from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import {
   createEveryScheduleRecord,
@@ -168,7 +175,8 @@ import {
 } from '@deepseek-ai/dsh-session';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime from '@deepseek-ai/dsh-tools';
+import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools';
+import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import {
   afterAll,
   beforeAll,
@@ -235,6 +243,11 @@ import {
 import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
 import type * as ProductionGuest from './account-guest-control.js';
 import { nativeInboxFacts } from './account-guest-control.js';
+import {
+  installAccountEmployeeDispatchProof,
+  readAccountNativeInbox,
+} from './account-capabilities/native-proof.js';
+import { installAccountToolFailureBudget } from './account-tool-failure-budget.js';
 import type * as AccountTerminalProvider from './account-terminal-provider.js';
 import type { createAccountVocationalTools } from './account-capabilities/registry.js';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
@@ -307,6 +320,7 @@ import {
 } from './account-host/turn-context.js';
 import type { NativeWebModelAdapter } from './launch.js';
 import { createAccountUpgradeReaders } from '../person-vm/host-lifecycle/account-upgrade-read.js';
+import { readAccountUpgradeBatch } from '../person-vm/host-lifecycle/account-upgrade-drain.js';
 import {
   createEmployeeSessionAuthority,
   type EmployeeInboxTransaction,
@@ -2447,6 +2461,642 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(await a.finish()).toBe(true);
     expect(await f.state(a.task.id)).toBe('succeeded');
     expect(await stage()).toEqual([{ stage: 'finished' }]);
+  });
+
+  it.for([
+    'identical',
+    'different',
+    'follow-up',
+    'cold reattach',
+    'orphan steer on takeover',
+    'goal owner',
+    'child owner',
+  ] as const)(
+    'settles a real DSH tool fuse and its accepted fence (%s)',
+    { timeout: 30_000 },
+    async (scenario, test) => {
+      const f = await setup({ productionFence: true });
+      let host = f.initial;
+      const { db } = isolated;
+      const execution = await f.prompt(f.a);
+      const id = SessionId(f.a.nativeSessionId);
+      const root = await mkdtemp(join(tmpdir(), 'allrice-terminal-fuse-'));
+      const original = new Context();
+      let ctx = original;
+      const thirdTool = deferred();
+      const releaseThird = deferred();
+      const name = 'mcp__fixture__lookup';
+      const parameters: number[] = [];
+      let runtime: ReturnType<typeof createAccountTaskRuntime> | undefined;
+      async function mountNativeSession(path: string) {
+        await ctx.plugin(AgentRegistry);
+        await ctx.plugin(jsonlPersistence, { root: path, compression: 'none' });
+        await ctx.plugin(SessionStore);
+        await ctx.plugin(SessionProjectionRegistry);
+        await ctx.plugin(SystemPrompt, {});
+        await ctx.plugin(ToolRuntime, {});
+        await ctx.plugin(LlmRuntime);
+        await ctx.plugin(AgentLoop, {});
+        await ctx.plugin(RepeatToolReminder, {
+          thresholds: [3, 5, 8],
+          include: [name],
+        });
+        await ctx.plugin(TypertRegistry);
+        await ctx.plugin(AgentDefaultModel, {
+          provider: 'fixture',
+          model: 'test',
+        });
+        await ctx.plugin(SqliteSessionQueryEngine, {
+          path: ':memory:',
+          openAt: 'never',
+        });
+        ctx.provide('fileUploads', {
+          registerAgentResolver: () => () => {},
+        } as unknown as Context['fileUploads']);
+        installAccountEmployeeDispatchProof(ctx);
+        return new SessionController(ctx, { nativeOpen: false });
+      }
+      try {
+        const originalDisk = join(root, 'original');
+        let controller = await mountNativeSession(originalDisk);
+        installAccountToolFailureBudget(ctx);
+        ctx.tools.register(
+          defineTool({
+            name,
+            description: 'Fixture lookup',
+            parameters: { page: { type: 'number', required: true } },
+            output: {
+              schema: { type: 'string' },
+              render: (_args, text) => [{ type: 'text', text }],
+            },
+            async execute({ page }) {
+              parameters.push(page);
+              if (parameters.length === 3) {
+                thirdTool.resolve();
+                await releaseThird.promise;
+              }
+              throw Error('Lookup failed');
+            },
+          }),
+        );
+        let providerCalls = 0;
+        class FixtureModel extends LlmAdapter {
+          async *stream({
+            signal,
+          }: GenerateOptions): AsyncGenerator<StreamChunk> {
+            signal?.throwIfAborted();
+            providerCalls++;
+            if (providerCalls > 3) {
+              yield { type: 'finish', reason: { kind: 'stop' } };
+              return;
+            }
+            const page = scenario === 'different' ? providerCalls : 1;
+            const args = JSON.stringify({ page });
+            const call = {
+              id: ToolCallId(randomUUID()),
+              name,
+              arguments: args,
+            };
+            yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+            yield {
+              type: 'tool-call-delta',
+              index: 0,
+              id: call.id,
+              name,
+              argumentsDelta: args,
+            };
+            yield {
+              type: 'block-end',
+              index: 0,
+              block: { type: 'tool-call', ...call },
+            };
+            yield { type: 'finish', reason: { kind: 'tool-calls' } };
+          }
+        }
+        ctx.llm.registerAdapter(['fixture'], new FixtureModel());
+        const { agent, dispose } = await ctx.agents.create({
+          sessionId: id,
+          meta: { cwd: root },
+          agentOptions: { provider: 'fixture', model: 'test' },
+        });
+        if (scenario === 'goal owner' || scenario === 'child owner') {
+          const child =
+            scenario === 'child owner' &&
+            (
+              await ctx.agents.create({
+                sessionId: SessionId(randomUUID()),
+                parentAgent: agent,
+                meta: {
+                  cwd: root,
+                  parentSession: agent.id,
+                  origin: 'subagent',
+                },
+                agentOptions: { provider: 'fixture', model: 'test' },
+              })
+            ).agent;
+          const driver = child || agent;
+          driver.send(
+            createUserMessage({
+              source: child
+                ? { kind: 'user' }
+                : {
+                    kind: 'goal',
+                    goalId: GoalId(randomUUID()),
+                    revision: 1,
+                    round: 1,
+                  },
+              content: [{ type: 'text', text: 'Autonomous lookup' }],
+            }),
+            'next-turn',
+            true,
+          );
+          await waitForPromptFact(thirdTool.promise, test.signal);
+          const rename = vi.fn(() =>
+            driver.session.append('session/title', {
+              title: 'Concurrent rename',
+              messageSeqs: [],
+              source: { kind: 'user' },
+            }),
+          );
+          if (scenario === 'goal owner') {
+            const storage = ctx.sessionPersistence;
+            const open = storage.open.bind(storage);
+            vi.spyOn(storage, 'open').mockImplementation(
+              async (sessionId, access, options) => {
+                const handle = await open(sessionId, access, options);
+                if (
+                  sessionId === driver.id &&
+                  access === 'read' &&
+                  !rename.mock.calls.length
+                ) {
+                  const close = handle.close.bind(handle);
+                  vi.spyOn(handle, 'close').mockImplementationOnce(async () => {
+                    await close();
+                    rename();
+                  });
+                }
+                return handle;
+              },
+            );
+          }
+          releaseThird.resolve();
+          await waitForPromptFact(driver.whenIdle(), test.signal);
+          await expect
+            .poll(() => driver.inbox.nextStep, { timeout: 3_000 })
+            .toEqual([]);
+          expect(providerCalls).toBe(3);
+          if (scenario === 'goal owner') expect(rename).toHaveBeenCalledOnce();
+          const timeline = driver.session.snapshotEvents();
+          const inserted = timeline.find(
+            (event) =>
+              event.type === 'agent/inbox/spliced' &&
+              event.data.inserted.some(
+                ({ source }) => source.kind === 'repeat-tool-reminder',
+              ),
+          );
+          expect(inserted).toBeDefined();
+          expect(timeline.at(-1)).toMatchObject({
+            type: 'agent/inbox/spliced',
+            data: {
+              target: 'next-step',
+              outcome: 'canceled',
+              removedCount: 1,
+              inserted: [],
+            },
+          });
+          return;
+        }
+        const readInbox = (
+          rootId: string,
+          wanted: NativeInboxLookup,
+          active: AbortSignal,
+        ) =>
+          readAccountNativeInbox(
+            {
+              agents: ctx.agents,
+              sessions: ctx.sessions,
+              sessionPersistence: ctx.sessionPersistence,
+              sessionController: controller,
+            },
+            { ...wanted, id: rootId },
+            active,
+          );
+        const readTeam = vi.fn(async () => ({ busy: false, revision: 0 }));
+        const mayAttachForReminder = vi.fn(async () => true);
+        const redeliver = vi.fn(
+          (
+            task: DEntryTaskClaim,
+            receipts: Parameters<typeof f.queue.requeueInterruptedSteers>[2],
+            active: AbortSignal,
+          ) => f.queue.requeueInterruptedSteers(host, task, receipts, active),
+        );
+        const observer = () =>
+          createAccountTaskObserver({
+            host,
+            readInbox,
+            mayAttachForReminder,
+            requeueInterruptedSteers: redeliver,
+            readCheckpoint: async () => null,
+            readTeam,
+            readActivity: (rootId, active, purpose) =>
+              readNativeProfileActivity(
+                {
+                  sessions: async () => [
+                    {
+                      sessionId: id,
+                      agentAvailable: !!ctx.agents.get(id),
+                      running: ctx.agents.get(id)?.status === 'running',
+                      blank: false,
+                      updatedAt: 1,
+                    },
+                  ],
+                  jobs: async () => ({ type: 'rows', jobs: [] }),
+                  projections: (sessionId, checking) =>
+                    controller.projections({ sessionId }, checking),
+                  goal: async () => undefined,
+                },
+                active,
+                SessionId(rootId),
+                purpose,
+              ),
+          });
+        f.observe.mockImplementation(observer());
+        f.send.mockImplementationOnce(async (task) => {
+          const message = createUserMessage({
+            source: {
+              kind: 'user',
+              rpcId: task.requestId as SessionRequestId,
+              principal: {
+                kind: 'allrice-d-entry',
+                scopeId: task.attempt!.attemptId,
+              },
+            },
+            content: [{ type: 'text', text: 'Run lookup' }],
+          });
+          const cursor = agent.session.seq;
+          agent.send(message, 'next-turn', true);
+          return { ...acceptance(task), messageId: message.id, cursor };
+        });
+        const worker = f.worker(host);
+        expect(await worker.dispatchOne(test.signal)).toBe(true);
+        const [task] = await f.queue.readActiveAttempts(host);
+        const readQueueAndFence = () => db`
+          select q.state, f.stage from allrice_d_entry_task_queue q
+          join allrice_d_entry_account_execution_fences f on f.execution_id=q.id
+            and f.generation=${host.generation} where q.id=${execution.id}`;
+        await waitForPromptFact(thirdTool.promise, test.signal);
+        expect(await readQueueAndFence()).toEqual([
+          { state: 'running', stage: 'accepted' },
+        ]);
+        await expect(
+          readAccountUpgradeBatch(db, test.signal, [host]),
+        ).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+
+        const followUps = ['First follow-up', 'Second follow-up'].map((text) =>
+          createUserMessage({
+            source: { kind: 'user' },
+            content: [{ type: 'text', text }],
+          }),
+        );
+        let steeringTaskId: string | undefined;
+        let orphan:
+          | {
+              requestId: string;
+              scopeId: string;
+              messageId: string;
+              cursor: number;
+            }
+          | undefined;
+        if (
+          scenario === 'follow-up' ||
+          scenario === 'orphan steer on takeover'
+        ) {
+          let steeringContext = f.context;
+          if (scenario === 'follow-up') {
+            const login = randomUUID();
+            await db`insert into allrice_sessions (id,user_id,token_hash,expires_at)
+              values (${login},${host.personId},${randomBytes(32).toString('hex')},clock_timestamp()+interval '1 day')`;
+            steeringContext = { ...f.context, sessionId: login };
+          }
+          if (scenario === 'follow-up')
+            for (const followUp of followUps)
+              agent.send(followUp, 'next-step', false);
+          const requested = await f.prompt(
+            f.a,
+            randomUUID(),
+            'Recoverable steer',
+          );
+          const steer = await f.queue.beginSteerQueued(
+            host,
+            steeringContext,
+            requested.id,
+            f.a.threadId,
+          );
+          if (steer.kind !== 'armed') throw Error('Expected an admitted steer');
+          const prompt = createUserMessage({
+            source: {
+              kind: 'user',
+              rpcId: steer.task.requestId as SessionRequestId,
+              principal: {
+                kind: 'allrice-d-entry',
+                scopeId: steer.attempt.attemptId,
+                steerTargetMessageId: steer.target.messageId,
+              } as { kind: 'allrice-d-entry'; scopeId: string },
+            },
+            content: [{ type: 'text', text: 'Recoverable steer' }],
+          });
+          const cursor = agent.session.seq;
+          agent.steer(prompt);
+          if (scenario === 'follow-up') {
+            expect(
+              await f.queue.commitSteerQueued(
+                host,
+                requested.id,
+                steer.attempt.attemptId,
+                {
+                  receiptId: prompt.id,
+                  messageId: prompt.id,
+                  cursor,
+                },
+              ),
+            ).toBe(true);
+            redeliver.mockResolvedValueOnce(false);
+          } else {
+            orphan = {
+              requestId: steer.task.requestId,
+              scopeId: steer.attempt.attemptId,
+              messageId: prompt.id,
+              cursor,
+            };
+          }
+          steeringTaskId = requested.id;
+        }
+        releaseThird.resolve();
+        await waitForPromptFact(agent.whenIdle(), test.signal);
+        expect(providerCalls).toBe(3);
+        expect(parameters).toEqual(
+          scenario === 'different' ? [1, 2, 3] : [1, 1, 1],
+        );
+        const events = agent.session.snapshotEvents();
+        expect(
+          events.filter(({ type }) => type === 'tool/result'),
+        ).toHaveLength(3);
+        expect(events.at(-1)).toMatchObject({
+          type: 'turn/end',
+          data: {
+            reason: {
+              kind: 'aborted',
+              reason: { reason: 'ACCOUNT_TOOL_FAILURE_LIMIT' },
+            },
+          },
+        });
+        const reminders = agent.inbox.nextStep.filter(
+          ({ source }) => source.kind === 'repeat-tool-reminder',
+        );
+        expect(reminders).toHaveLength(scenario === 'different' ? 0 : 1);
+
+        // A different acceptance cursor or prompt scope cannot retire a notice.
+        const attempt = task!.attempt!;
+        const wanted = {
+          source: 'prompt',
+          requestId: task!.requestId,
+          messageId: attempt.messageId!,
+          terminalDetails: true,
+        } as const;
+        for (const settlement of [
+          { cursor: attempt.cursor! + 1 },
+          { cursor: attempt.cursor!, dispatchScopeId: randomUUID() },
+        ])
+          await readInbox(id, { ...wanted, settlement }, test.signal);
+        expect(
+          agent.inbox.nextStep.filter(
+            ({ source }) => source.kind === 'repeat-tool-reminder',
+          ),
+        ).toEqual(reminders);
+
+        if (scenario === 'cold reattach' || orphan) {
+          // A graceful DSH teardown clears its inbox. Continue from the exact
+          // persisted prefix a replacement would see after a lost owner.
+          const retainedDisk = join(root, 'retained');
+          await cp(originalDisk, retainedDisk, { recursive: true });
+          await dispose();
+          ctx = new Context();
+          controller = await mountNativeSession(retainedDisk);
+          expect(ctx.agents.get(id)).toBeUndefined();
+          if (!orphan)
+            await expect(
+              readInbox(
+                id,
+                {
+                  ...wanted,
+                  settlement: {
+                    cursor: attempt.cursor!,
+                    dispatchScopeId: attempt.attemptId,
+                  },
+                },
+                test.signal,
+              ),
+            ).resolves.toMatchObject({ coldReminder: true });
+          host = await f.takeover(true);
+          const [candidate] = await f.hostStore.readRecoveryCandidates(host);
+          expect(candidate?.executionId).toBe(execution.id);
+          await f.hostStore.recordRecovery(host, candidate!, {
+            state: 'needs-reconciliation',
+          });
+          if (orphan) {
+            // Force the successor's orphan ACK to commit before A4 adopts R.
+            const fact = await readInbox(
+              id,
+              {
+                source: 'prompt',
+                requestId: orphan.requestId,
+                scopeId: orphan.scopeId,
+                steered: true,
+              },
+              test.signal,
+            );
+            expect(fact).toMatchObject({
+              messageId: orphan.messageId,
+              cursor: orphan.cursor,
+            });
+            expect(
+              await f.queue.commitSteerQueued(
+                host,
+                steeringTaskId!,
+                orphan.scopeId,
+                {
+                  receiptId: fact!.messageId,
+                  messageId: fact!.messageId,
+                  cursor: fact!.cursor,
+                },
+              ),
+            ).toBe(true);
+            expect(
+              await db`select native_generation from allrice_d_entry_task_queue where id=${steeringTaskId!}`,
+            ).toEqual([{ native_generation: host.generation }]);
+          }
+          f.observe.mockImplementation(observer());
+        }
+        if (scenario === 'identical') {
+          await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+            values (${execution.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+          await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+            values (${execution.id},${db.json({ employee: { session: f.a, rootNativeSessionId: id } })})`;
+          const deferred = vi.fn();
+          expect(
+            await f.queue.terminal(
+              host,
+              task!,
+              'failed',
+              attempt.receiptId!,
+              undefined,
+              undefined,
+              deferred,
+            ),
+          ).toBe(false);
+          expect(deferred).toHaveBeenCalledExactlyOnceWith(
+            'a5-or-external-effects-pending',
+          );
+        }
+        readTeam.mockClear();
+        if (scenario === 'cold reattach' || orphan) {
+          expect(await f.worker(host).recoverOne(test.signal)).toBe(true);
+          expect(mayAttachForReminder).toHaveBeenCalledOnce();
+          expect(ctx.agents.get(id)?.inbox.nextStep).toEqual([]);
+        } else await worker.observeRunning(test.signal);
+        if (scenario === 'follow-up') {
+          expect(await f.state(steeringTaskId!)).toBe('succeeded');
+          expect(agent.inbox.nextStep).toEqual(followUps);
+          expect(await readQueueAndFence()).toEqual([
+            { state: 'running', stage: 'accepted' },
+          ]);
+          await worker.observeRunning(test.signal);
+          expect(redeliver).toHaveBeenCalledTimes(2);
+          await expect(redeliver.mock.results[1]!.value).resolves.toBe(true);
+          expect(await f.state(steeringTaskId!)).toBe('queued');
+          expect(readTeam).toHaveBeenCalledOnce();
+          expect(agent.inbox.nextStep).toEqual(followUps);
+          expect(await readQueueAndFence()).toEqual([
+            { state: 'running', stage: 'accepted' },
+          ]);
+          await expect(
+            readAccountUpgradeBatch(db, test.signal, [host]),
+          ).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+          // The waiting turn still belongs to the user. Remove it explicitly
+          // as the fixture user so a later observer can see a quiet Session.
+          for (const followUp of followUps) agent.inbox.remove(followUp.id);
+          await worker.observeRunning(test.signal);
+        } else if (scenario === 'identical') {
+          expect(agent.inbox.nextStep).toEqual([]);
+          expect(await readQueueAndFence()).toEqual([
+            { state: 'running', stage: 'accepted' },
+          ]);
+          const deny = async () => {
+            throw new Error('unexpected offer');
+          };
+          runtime = createAccountTaskRuntime({
+            host,
+            lifetime: test.signal,
+            store: f.hostStore,
+            authorizePrompt: deny,
+            businessProof: {
+              assertSource: deny,
+              assertBuiltinModule: deny,
+              assertScheduleAdmission: deny,
+            },
+            ports: {
+              sessionAuthority: f.sessionAuthority,
+              sessionNative: f.sessionNative,
+              recoveryAuthority: { withCurrent: deny },
+              nativeInbox: { send: deny, observe: f.observe, resume: deny },
+            },
+          });
+          // A5 settles independently. The live reconciliation loop releases A4.
+          await db`update allrice_runs set state='canceled' where id=${execution.id}`;
+          await expect
+            .poll(readQueueAndFence, { timeout: 7_000 })
+            .toEqual([{ state: 'failed', stage: 'finished' }]);
+        }
+        expect(await readQueueAndFence()).toEqual([
+          { state: 'failed', stage: 'finished' },
+        ]);
+        const stages = vi.fn();
+        expect(
+          await f.queue.terminal(
+            host,
+            task!,
+            'failed',
+            attempt.receiptId!,
+            undefined,
+            undefined,
+            stages,
+          ),
+        ).toBe(false);
+        expect(stages).toHaveBeenLastCalledWith('already-settled');
+        expect(
+          await f.queue.terminal(
+            host,
+            { ...task!, attempt: { ...attempt, attemptId: randomUUID() } },
+            'failed',
+            attempt.receiptId!,
+            undefined,
+            undefined,
+            stages,
+          ),
+        ).toBe(false);
+        expect(stages).toHaveBeenLastCalledWith('evidence-changed');
+        await expect(
+          readAccountUpgradeBatch(db, test.signal, [host]),
+        ).resolves.toMatchObject([host]);
+        expect(providerCalls).toBe(3);
+        if (steeringTaskId) {
+          expect(await f.state(steeringTaskId)).toBe('queued');
+          expect(
+            await db`select login_session_id from allrice_d_entry_task_queue where id=${steeringTaskId}`,
+          ).toEqual([{ login_session_id: f.context.sessionId }]);
+          expect(await f.worker(host).dispatchOne(test.signal)).toBe(true);
+          expect(f.send.mock.lastCall?.[0].id).toBe(steeringTaskId);
+        }
+      } finally {
+        releaseThird.resolve();
+        await runtime?.close();
+        if (ctx !== original) await original.fiber.dispose();
+        await ctx.fiber.dispose();
+        await rm(root, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('reuses the exact preset for model preparation and inspects again before offering', async (test) => {
+    const f = await setup({ productionFence: true });
+    await openModelGate(test);
+    const inspect = vi.spyOn(f.sessionNative, 'inspect');
+    const authority = createEmployeeSessionAuthority(
+      f.sessionNative,
+      f.initial,
+      true,
+      {
+        jobId: f.jobId,
+        readHost: f.hostStore.read,
+        assertAttached: async (active) => active.throwIfAborted(),
+      },
+    );
+    const prepared = await authority.prepareDispatch(
+      f.context,
+      f.initial,
+      f.a,
+      f.a.nativeSessionId,
+      test.signal,
+    );
+    const prepareRoute = vi.fn(async () => {});
+    const offer = vi.fn(async () => {});
+    expect(inspect).toHaveBeenCalledTimes(1);
+    await prepared.withInboxAuthority(prepareRoute, 'prepare-exact-job');
+    expect(prepareRoute).toHaveBeenCalledOnce();
+    expect(inspect).toHaveBeenCalledTimes(1);
+    await prepared.withInboxAuthority(offer, 'exact-job');
+    expect(offer).toHaveBeenCalledOnce();
+    expect(inspect).toHaveBeenCalledTimes(2);
   });
 
   it('shares N across employees and schedules, admits the oldest eligible task and serializes a Session', async () => {
