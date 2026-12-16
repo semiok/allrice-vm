@@ -314,26 +314,28 @@ export function createGuestTurnContext(input: {
     claim(agent: Agent, message: NativeInput, turn: number) {
       if (isNativeTurnAdvisory(message)) return;
       const prior = currentClaim(agent);
-      const pending = staged.get(agent.session.id);
+      const occurrence = staged.get(agent.session.id);
       const managed = isManagedOccurrence(message);
       const expired =
-        pending?.expiresAt !== undefined &&
-        pending.expiresAt <= performance.now();
-      const matching =
-        pending &&
+        occurrence?.expiresAt !== undefined &&
+        occurrence.expiresAt <= performance.now();
+      const pending =
+        occurrence &&
         !expired &&
-        matchesAgent(pending, agent) &&
-        matchesOccurrence(pending.candidate, message) &&
-        (!managed || pending.messageId === message.id);
+        matchesAgent(occurrence, agent) &&
+        (!managed || occurrence.messageId === message.id)
+          ? occurrence.candidate
+          : undefined;
+      const matching = pending && matchesOccurrence(pending, message);
       const rejected =
         managed && !matching
-          ? pending
+          ? occurrence
             ? accountTurnBindingMismatch
             : preparationMissing
           : undefined;
       if (matching || expired) staged.delete(agent.session.id);
       const preparation = matching
-        ? { candidate: pending.candidate, messageId: message.id }
+        ? { candidate: pending, messageId: message.id }
         : undefined;
       if (prior?.turn === turn) {
         // A turn with more than one claimed input has its own read path.

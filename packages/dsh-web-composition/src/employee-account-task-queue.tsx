@@ -458,23 +458,29 @@ export function bindEmployeeAccountTaskQueue(
     const receipt =
       durablePrompt?.requestId === requestId ? durablePrompt : undefined;
     const eventSource = active && ctx.sessions.binding(sessionId)?.eventSource;
-    const received = useSyncExternalStore(
+    const nativePrompt = useSyncExternalStore(
       eventSource ? (listener) => eventSource.subscribe(listener) : noSubscribe,
-      () =>
-        Boolean(
-          requestId &&
-          eventSource &&
-          eventSource
-            .getSnapshot()
-            .entries.some(
-              ({ event }) =>
-                event.type === 'user/message' &&
-                event.data.source.kind === 'user' &&
-                'rpcId' in event.data.source &&
-                event.data.source.rpcId === requestId,
-            ),
-        ),
+      () => {
+        if (!requestId || !eventSource) return;
+        let received = false;
+        for (const { event } of eventSource.getSnapshot().entries) {
+          if (received) {
+            if (event.type === 'turn/start') break;
+            if (event.type === 'turn/end')
+              return event.data.reason.kind === 'error' ? 'failed' : 'received';
+          } else if (
+            event.type === 'user/message' &&
+            event.data.source.kind === 'user' &&
+            'rpcId' in event.data.source &&
+            event.data.source.rpcId === requestId
+          ) {
+            received = true;
+          }
+        }
+        return received ? 'received' : undefined;
+      },
     );
+    const received = nativePrompt !== undefined;
     const phase = accountFirstPromptDisplayPhase(
       localPrompt ?? undefined,
       receipt,
@@ -618,7 +624,7 @@ export function bindEmployeeAccountTaskQueue(
           </FirstPromptDisplay>
         )}
         {(phase === 'checking' ||
-          phase === 'failed' ||
+          (phase === 'failed' && nativePrompt !== 'failed') ||
           (!received && phase === 'accepted')) && (
           <FirstPromptDisplay phase={phase}>
             {!received &&
