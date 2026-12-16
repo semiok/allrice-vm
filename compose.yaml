@@ -18,7 +18,7 @@ services:
     restart: unless-stopped
 
   postgres:
-    image: pgvector/pgvector:pg17
+    image: mirror.gcr.io/pgvector/pgvector:pg17
     environment:
       POSTGRES_DB: ${POSTGRES_DB:-allrice}
       POSTGRES_USER: ${POSTGRES_USER:-allrice}
@@ -174,7 +174,7 @@ services:
     restart: unless-stopped
 
   proxy:
-    image: caddy:2-alpine
+    image: mirror.gcr.io/library/caddy:2-alpine
     depends_on:
       web:
         condition: service_healthy
