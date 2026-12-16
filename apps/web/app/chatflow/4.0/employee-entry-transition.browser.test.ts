@@ -1,8 +1,11 @@
 import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
-import { describe, expect, it, vi } from 'vitest';
-import type { chromium as Chromium } from '../../../../worker/node_modules/playwright-core/index.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type {
+  Browser,
+  chromium as Chromium,
+} from '../../../../worker/node_modules/playwright-core/index.js';
 import { appearanceScript } from '../../../lib/theme/theme-script';
 import { GET as account } from './account/route';
 import EmployeeNativeEntryPage from './page';
@@ -50,7 +53,11 @@ const suite =
     : describe.skip;
 
 suite('4.1 single-document workbench entry', () => {
-  it('keeps the waiting dialog centered when the page reserves a scrollbar gutter', async () => {
+  let browser: Browser;
+  let entryScript: string;
+  let entryStyles: string;
+
+  beforeAll(async () => {
     const require = createRequire(import.meta.url);
     const { build } = createRequire(require.resolve('tsx'))('esbuild');
     const {
@@ -101,17 +108,22 @@ suite('4.1 single-document workbench entry', () => {
       define: { 'process.env.NODE_ENV': '"production"' },
       loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
     });
-    const script = outputFiles.find(({ path }) => path.endsWith('.js'))!;
-    const styles = outputFiles.find(({ path }) => path.endsWith('.css'))!;
+    entryScript = outputFiles.find(({ path }) => path.endsWith('.js'))!.text;
+    entryStyles = outputFiles.find(({ path }) => path.endsWith('.css'))!.text;
     const { chromium }: { chromium: typeof Chromium } = createRequire(
       new URL('../../../../worker/package.json', import.meta.url),
     )('playwright-core');
-    const browser = await chromium.launch({
+    browser = await chromium.launch({
       executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
       ignoreDefaultArgs: ['--hide-scrollbars'],
     });
-    try {
-      for (const width of [1440, 390]) {
+  }, 30_000);
+
+  afterAll(() => browser?.close());
+
+  describe('first-entry layout and recovery', () => {
+    describe.each([1440, 390])('%i px viewport', (width) => {
+      it('keeps the waiting dialog centered when the page reserves a scrollbar gutter', async () => {
         const page = await browser.newPage({
           viewport: { width, height: 800 },
           colorScheme: 'light',
@@ -259,12 +271,12 @@ suite('4.1 single-document workbench entry', () => {
             if (path === '/entry.js')
               return route.fulfill({
                 contentType: 'text/javascript',
-                body: script.text,
+                body: entryScript,
               });
             if (path === '/entry.css')
               return route.fulfill({
                 contentType: 'text/css',
-                body: styles.text,
+                body: entryStyles,
               });
             return route.fulfill({
               contentType: 'text/html; charset=utf-8',
@@ -504,8 +516,12 @@ suite('4.1 single-document workbench entry', () => {
         } finally {
           await page.close();
         }
-      }
+      }, 30_000);
+    });
+  });
 
+  describe('bare account URL', () => {
+    it('recovers through discovery and preparation', async () => {
       const page = await browser.newPage();
       let origin: string;
       let ready = false;
@@ -562,7 +578,7 @@ suite('4.1 single-document workbench entry', () => {
               'content-type',
               loadScript ? 'text/javascript' : 'text/css',
             );
-            return outgoing.end(loadScript ? script.text : styles.text);
+            return outgoing.end(loadScript ? entryScript : entryStyles);
           }
           outgoing.writeHead(404).end();
         })().catch((error: unknown) => {
@@ -592,8 +608,6 @@ suite('4.1 single-document workbench entry', () => {
         await page.close();
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }
-    } finally {
-      await browser.close();
-    }
-  }, 30_000);
+    }, 30_000);
+  });
 });
