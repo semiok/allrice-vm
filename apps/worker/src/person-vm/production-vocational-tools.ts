@@ -60,6 +60,7 @@ import {
   VocationalOperationStatus,
 } from '../tool-broker/d-entry-vocational-backends.js';
 import {
+  maximumVocationalResultBytes,
   researchToolArgumentSchemas,
   riceToolDefinitions,
 } from '../tool-broker/definitions.js';
@@ -110,7 +111,7 @@ const vocationalToolSpecifications: Partial<
   },
   'workspace.document.read': {
     description:
-      '读取本次用户已选文件或同一次执行的成果。返回有界正文；Office 可用 includeStructure 检查结构，PDF 可按页读取。',
+      '读取本次用户已选文件或同一次执行的成果，返回有界正文。仅 PDF 可用 pages 按页读取。DOCX、XLSX、PPTX 必须省略 pages，检查结构请使用 includeStructure: true。',
     schema: dEntryDocumentReadArguments,
   },
   'workspace.reconciliation.export': {
@@ -1059,7 +1060,10 @@ export async function executeVocationalCall(input: {
     result.status === 'unknown'
   )
     return { outcome: 'unknown' as const, text };
-  if (typeof text !== 'string' || Buffer.byteLength(text) > 128_000)
+  if (
+    typeof text !== 'string' ||
+    Buffer.byteLength(text) > maximumVocationalResultBytes
+  )
     return {
       outcome: 'unknown' as const,
       text: 'The result exceeded the delivery limit. Check the original operation before retrying.',

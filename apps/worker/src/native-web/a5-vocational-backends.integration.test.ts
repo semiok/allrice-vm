@@ -19,6 +19,7 @@ import {
   type BrowserObservation,
   cloudPlatform,
   cloudToolchainImageV1,
+  type StorageObject,
 } from '@allrice/contracts';
 import {
   authenticateSession,
@@ -61,6 +62,7 @@ import {
 } from '@allrice/database';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import { LocalStorageAdapter } from '@allrice/storage';
+import { Document, Packer, Paragraph } from 'docx';
 import { unzipSync } from 'fflate';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
@@ -68,6 +70,7 @@ import { transactionRetryCounts } from '../../../../packages/database/src/core/t
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import {
   createRuntimeFixtureDatabase,
+  runFixture,
   runtimeFixtureStorage,
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
@@ -85,7 +88,9 @@ import {
   stopCloudProjectServices,
 } from '../cloud-runner/executor.js';
 import type { runManagedBrowserTask } from '../managed-browser.js';
+import { officeMediaTypes } from '../office/package.js';
 import { reconciliationWorkbook } from '../reconciliation-workbook.js';
+import { executeRiceTool } from '../tool-broker.js';
 import { prepareDEntryVocationalBackend } from '../tool-broker/d-entry-vocational-backends.js';
 import { exportDEntryWorkspaceData } from '../tool-broker/handlers/delivery.js';
 import { readAccountGuestSession } from './account-host/sessions.js';
@@ -100,6 +105,12 @@ function deferred<T = void>() {
     resolve = done;
   });
   return { promise, resolve };
+}
+
+function wordFixture(text: string) {
+  return Packer.toBuffer(
+    new Document({ sections: [{ children: [new Paragraph(text)] }] }),
+  );
 }
 function witness(task: DEntryTaskClaim) {
   return {
@@ -1119,6 +1130,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               },
             };
           };
+          const documentCall = (args: Record<string, unknown>) =>
+            callTool('workspace.document.read', args);
           const slideArgs = {
             format: 'pptx',
             fileName: '季度总结 (完成).pptx',
@@ -1466,6 +1479,36 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               );
               expect(Buffer.from(files[file]!).toString()).toContain(text);
             }
+            // All six reads use the same witnessed turn and new tool-call IDs.
+            for (const includeStructure of [undefined, true]) {
+              for (const [kind, objectId, marker, label] of [
+                ['docx', word.objectId, '42', /^正文段落 /],
+                ['xlsx', workbook.objectId, '季度数据', /!A/],
+                ['pptx', presentation.objectId, '季度交付', /^幻灯片 /],
+              ] as const) {
+                const read = await executeVocationalCall(
+                  documentCall({
+                    objectId,
+                    pages: [1],
+                    ...(includeStructure && { includeStructure }),
+                  }),
+                );
+                expect(read.outcome).toBe('result');
+                const parsed = JSON.parse(read.text);
+                expect(parsed).toMatchObject({
+                  source: { objectId },
+                  kind,
+                  text: expect.stringContaining(marker),
+                  warnings: expect.arrayContaining([
+                    expect.stringContaining('已忽略仅适用于 PDF 的 pages 参数'),
+                    expect.stringContaining('includeStructure=true'),
+                    expect.stringContaining('本次未执行分页渲染检查'),
+                  ]),
+                });
+                if (includeStructure)
+                  expect(parsed.units[0].label).toMatch(label);
+              }
+            }
             expect(warnings).not.toHaveBeenCalledWith(
               '[person-vm.vocational] failed',
               expect.objectContaining({
@@ -1476,8 +1519,6 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           } finally {
             warnings.mockRestore();
           }
-          const documentCall = (args: Record<string, unknown>) =>
-            callTool('workspace.document.read', args);
           await expect(
             executeVocationalCall(
               callTool('workspace.skill.read', {
@@ -1526,22 +1567,185 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               revision: expect.stringMatching(/^sha256:/u),
             },
           });
+          const plain = await executeVocationalCall(
+            callTool('workspace.export.create', {
+              format: 'text',
+              fileName: 'non-paginated.txt',
+              content: '普通文本',
+            }),
+          );
+          expect(plain.outcome).toBe('result');
+          const longWord = await wordFixture(
+            '中文开头' + '文'.repeat(22_000) + '末尾标记',
+          );
+          const pdfBytes = await readFile(
+            new URL(
+              '../../../../tests/fixtures/pdf/02-ruled-invoice-table.pdf',
+              import.meta.url,
+            ),
+          );
+          const [longInput, pdfInput] = await publishDEntryVocationalInputs(
+            {
+              session: f.a,
+              taskId: queued.id,
+              taskClaimId: reserved.claimId,
+              runId,
+              messageId: accepted.messageId,
+              requestId,
+              signal,
+              files: (
+                [
+                  ['long-review.docx', longWord],
+                  ['review.pdf', pdfBytes],
+                ] as const
+              ).map(([name, bytes]) => ({
+                name,
+                checksum:
+                  'sha256:' + createHash('sha256').update(bytes).digest('hex'),
+                data: bytes.toString('base64'),
+              })),
+            },
+            storage,
+            (tx, active, work) =>
+              withDEntryBusinessAuthority(
+                { address: f.a, host: f.initial, source },
+                active,
+                () => work(),
+                (use) => use(tx),
+              ),
+            db,
+          );
+          for (const includeStructure of [undefined, true]) {
+            const read = await executeVocationalCall(
+              documentCall({
+                objectId: longInput!.objectId,
+                pages: [1],
+                ...(includeStructure && { includeStructure }),
+              }),
+            );
+            expect(read.outcome).toBe('result');
+            expect(Buffer.byteLength(read.text)).toBeLessThanOrEqual(128_000);
+            expect(read.text).not.toContain('末尾标记');
+            expect(JSON.parse(read.text)).toMatchObject({
+              kind: 'docx',
+              source: {
+                objectId: longInput!.objectId,
+                checksum: longInput!.checksum,
+              },
+              text: expect.stringContaining('中文开头'),
+              truncated: true,
+              units: [
+                expect.objectContaining({
+                  label: includeStructure ? '正文段落 1' : '正文',
+                  text: expect.stringContaining('中文开头'),
+                }),
+              ],
+              warnings: expect.arrayContaining([
+                expect.stringContaining('已忽略仅适用于 PDF 的 pages 参数'),
+                expect.stringContaining('达到传输字节上限'),
+              ]),
+            });
+          }
+          await expect(
+            executeVocationalCall(
+              documentCall({ objectId: pdfInput!.objectId, pages: [999] }),
+            ),
+          ).resolves.toMatchObject({
+            outcome: 'rejected',
+            code: 'PDF_PAGE_OUT_OF_RANGE',
+            fields: ['pages'],
+          });
+          const [wordRow] = await db<
+            { object_key: string; checksum: string }[]
+          >`
+            select object_key,checksum from allrice_storage_objects where id=${word.objectId}
+          `;
+          const wordBytes = await readFile(
+            join(isolated.storageRoot, wordRow!.object_key),
+          );
+          const unselectedWord = async (
+            context: typeof f.context,
+            workspaceId: string,
+            threadId: string,
+          ) => {
+            const { object } = await createStorageMetadata(context, {
+              id: randomUUID(),
+              workspaceId,
+              category: 'uploads',
+              mediaType: officeMediaTypes.docx,
+              sizeBytes: wordBytes.length,
+              checksum: wordRow!.checksum,
+              visibility: 'private',
+              immutable: true,
+              retentionUntil: null,
+            });
+            await storage.put(
+              object,
+              new Blob([new Uint8Array(wordBytes)]).stream(),
+            );
+            await markStorageReady(context, object.id);
+            await db`insert into allrice_file_references(organization_id,workspace_id,session_id,owner_id,object_id,file_name)
+              values(${context.organizationId},${workspaceId},${threadId},${context.actor.id},${object.id},'unselected.docx')`;
+            return object.id;
+          };
+          const unselected = await unselectedWord(
+            f.context,
+            workspaceId,
+            threadId,
+          );
+          const other = await createRunAuthorityFixture(db, {
+            configure: false,
+          });
+          const otherLogin = await createSession(other.user);
+          const otherContext = await authenticateSession(otherLogin.token, {
+            organizationId: other.org,
+            workspaceId: other.workspace,
+          });
+          if (!otherContext) throw Error('fixture_login');
+          const foreign = await unselectedWord(
+            otherContext,
+            other.workspace,
+            other.session,
+          );
+          const storageRead = LocalStorageAdapter.prototype.get;
           const readStorage = vi.spyOn(LocalStorageAdapter.prototype, 'get');
           try {
+            for (const pages of [
+              [],
+              [0],
+              [-1],
+              [1.5],
+              ['1'],
+              Array(11).fill(1),
+            ]) {
+              await expect(
+                executeVocationalCall(
+                  documentCall({ objectId: word.objectId, pages }),
+                ),
+              ).resolves.toMatchObject({
+                outcome: 'rejected',
+                code: 'TOOL_INPUT_INVALID',
+                fields: ['pages'],
+              });
+            }
             await expect(
               executeVocationalCall(
-                documentCall({ objectId: word.objectId, pages: [1] }),
+                documentCall({
+                  objectId: JSON.parse(plain.text).objectId,
+                  pages: [1],
+                }),
               ),
-            ).resolves.toEqual({
+            ).resolves.toMatchObject({
               outcome: 'rejected',
               code: 'TOOL_INPUT_INVALID',
-              text: 'pages 仅适用于 PDF 文档',
+              fields: ['pages'],
+              text: expect.stringContaining('请省略 pages'),
             });
-            await expect(
-              executeVocationalCall(
-                documentCall({ objectId: randomUUID(), pages: [1] }),
-              ),
-            ).rejects.toThrow();
+            for (const objectId of [randomUUID(), unselected, foreign]) {
+              await expect(
+                executeVocationalCall(documentCall({ objectId, pages: [1] })),
+              ).rejects.toMatchObject({ code: 'cloud_input_not_authorized' });
+            }
             expect(readStorage).not.toHaveBeenCalled();
             const correctedCall = documentCall({ objectId: word.objectId });
             const corrected = await executeVocationalCall(correctedCall);
@@ -1555,6 +1759,72 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               'D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE',
             );
             expect(readStorage).toHaveBeenCalledOnce();
+
+            const changedBytes = new Uint8Array(wordBytes);
+            changedBytes[0] = changedBytes[0]! ^ 1;
+            readStorage.mockResolvedValueOnce(
+              new Blob([changedBytes]).stream(),
+            );
+            await expect(
+              executeVocationalCall(
+                documentCall({ objectId: word.objectId, pages: [1] }),
+              ),
+            ).rejects.toMatchObject({ code: 'content_changed' });
+
+            const realBegin = db.begin;
+            const recheck = vi.spyOn(db, 'begin');
+            readStorage.mockImplementationOnce(async function (
+              this: LocalStorageAdapter,
+              ...args
+            ) {
+              const stream = await storageRead.apply(this, args);
+              // Immutable rows cannot change in this schema. Alter only the
+              // second receipt after real authorization to test the fence.
+              recheck.mockImplementationOnce((async (...options: unknown[]) => {
+                const current = (await Reflect.apply(
+                  realBegin,
+                  db,
+                  options,
+                )) as StorageObject;
+                expect(current).toMatchObject({
+                  id: word.objectId,
+                  checksum: wordRow!.checksum,
+                });
+                return { ...current, checksum: `sha256:${'f'.repeat(64)}` };
+              }) as typeof db.begin);
+              return stream;
+            });
+            try {
+              await expect(
+                executeVocationalCall(
+                  documentCall({ objectId: word.objectId, pages: [1] }),
+                ),
+              ).rejects.toMatchObject({ code: 'TOOL_SOURCE_CHANGED' });
+            } finally {
+              recheck.mockRestore();
+            }
+
+            // Expire the exact source after the first authorization and before
+            // the already-open storage stream supplies its verified bytes.
+            readStorage.mockImplementationOnce(async function (
+              this: LocalStorageAdapter,
+              ...args
+            ) {
+              const stream = await storageRead.apply(this, args);
+              await db`update allrice_storage_objects set retention_until=clock_timestamp()
+                where id=${word.objectId}`;
+              return stream;
+            });
+            try {
+              await expect(
+                executeVocationalCall(
+                  documentCall({ objectId: word.objectId, pages: [1] }),
+                ),
+              ).rejects.toMatchObject({ code: 'cloud_input_not_authorized' });
+              expect(readStorage).toHaveBeenCalledTimes(4);
+            } finally {
+              await db`update allrice_storage_objects set retention_until=null where id=${word.objectId}`;
+            }
           } finally {
             readStorage.mockRestore();
           }
@@ -3387,6 +3657,103 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     },
     15_000, // The preview deliberately crosses the original six-second A5 claim.
   );
+
+  it('checks ordinary Office source retention both before storage and at delivery', async () => {
+    const { db } = isolated;
+    const fixture = await runFixture(db);
+    const { organizationId, workspaceId } = fixture.task.scope;
+    const { actor } = fixture.context;
+    if (actor.type !== 'user') throw Error('fixture_user_required');
+    const login = await createSession(actor.id);
+    const principal = await authenticateSession(login.token, {
+      organizationId,
+      workspaceId,
+    });
+    if (!principal) throw Error('fixture_login');
+    const bytes = await wordFixture('仅供授权期间读取的正文');
+    const { object } = await createStorageMetadata(principal, {
+      id: randomUUID(),
+      workspaceId,
+      category: 'uploads',
+      mediaType: officeMediaTypes.docx,
+      sizeBytes: bytes.length,
+      checksum: 'sha256:' + createHash('sha256').update(bytes).digest('hex'),
+      visibility: 'private',
+      immutable: true,
+      retentionUntil: null,
+    });
+    await runtimeFixtureStorage(db).put(
+      object,
+      new Blob([new Uint8Array(bytes)]).stream(),
+    );
+    await markStorageReady(principal, object.id);
+    const now = new Date();
+    const read = () =>
+      executeRiceTool({
+        context: {
+          executionId: randomUUID(),
+          runId: fixture.task.runId,
+          jobId: fixture.worker.jobId,
+          worker: { type: 'worker', id: fixture.worker.workerId },
+          delegatedBy: actor,
+          organizationId,
+          workspaceId,
+          startedAt: now.toISOString(),
+          policySnapshot: {
+            id: randomUUID(),
+            organizationId,
+            subjectId: actor.id,
+            version: 1,
+            issuedAt: now.toISOString(),
+            expiresAt: new Date(now.getTime() + 60_000).toISOString(),
+            memberships: principal.memberships,
+            grants: [
+              {
+                action: 'resource:read',
+                resourceType: 'storage_object',
+                workspaceId,
+              },
+            ],
+          },
+        },
+        storageRoot: isolated.storageRoot,
+        capabilities: ['storage:read'],
+        call: {
+          id: randomUUID(),
+          name: 'workspace.document.read',
+          arguments: {
+            objectId: object.id,
+            pages: [1],
+            includeStructure: true,
+          },
+        },
+      });
+    await expect(read()).resolves.toMatchObject({
+      modelContent: expect.stringContaining('仅供授权期间读取的正文'),
+    });
+    const expire = () => db`update allrice_storage_objects
+      set retention_until=clock_timestamp() where id=${object.id}`;
+    const get = LocalStorageAdapter.prototype.get;
+    const storageRead = vi.spyOn(LocalStorageAdapter.prototype, 'get');
+    try {
+      await expire();
+      await expect(read()).rejects.toMatchObject({ code: 'not_found' });
+      expect(storageRead).not.toHaveBeenCalled();
+      await db`update allrice_storage_objects set retention_until=null where id=${object.id}`;
+      storageRead.mockImplementationOnce(async function (
+        this: LocalStorageAdapter,
+        ...args
+      ) {
+        const stream = await get.apply(this, args);
+        await expire();
+        return stream;
+      });
+      await expect(read()).rejects.toMatchObject({ code: 'not_found' });
+      expect(storageRead).toHaveBeenCalledOnce();
+    } finally {
+      storageRead.mockRestore();
+    }
+  });
 
   it('hides disabled cloud/browser tools from Guest advertisement without breaking sibling local tools', async () => {
     const { db } = isolated;

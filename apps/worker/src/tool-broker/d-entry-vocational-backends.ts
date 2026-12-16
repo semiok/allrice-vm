@@ -33,11 +33,10 @@ import {
   ProjectServiceControlInputSchema,
   ToolObjectIdSchema,
   NewExportParentSchema,
+  WorkspaceDocumentReadArgsSchema,
 } from '@allrice/contracts';
 import { LocalStorageAdapter } from '@allrice/storage';
 import { runManagedBrowserTask } from '../managed-browser.js';
-import { inspectOffice } from '../office/inspect.js';
-import { officeMediaTypes, type OfficeFormat } from '../office/package.js';
 import { runDEntryBrowserOperation } from '../browser-control/d-entry-run.js';
 import { verifyDEntryStaticBrowser } from '../browser-control/d-entry-static.js';
 import {
@@ -64,10 +63,25 @@ import {
 } from './handlers/delivery.js';
 import { exportDEntryReconciliation } from './handlers/reconciliation.js';
 import { managedBrowserUntrustedContent } from './managed-browser-input.js';
-import { researchToolArgumentSchemas } from './definitions.js';
+import {
+  documentPagesDescription,
+  documentPagesUnsupported,
+  maximumVocationalDocumentCharacters,
+  maximumVocationalResultBytes,
+  researchToolArgumentSchemas,
+} from './definitions.js';
 import { executeResearchTool } from './handlers/research.js';
+import {
+  limitOfficeDocumentView,
+  officeDocumentFormat,
+  officePagesIgnoredWarning,
+  parseWorkspaceDocument,
+} from './handlers/workspace.js';
 import { stringValue } from './input-values.js';
-import { maximumDocumentBytes, parseDocument } from '../document-reader.js';
+import {
+  maximumDocumentBytes,
+  type ParsedDocument,
+} from '../document-reader.js';
 import { validateWechatArticleUrl } from '../wechat-articles.js';
 import { z } from 'zod';
 
@@ -116,8 +130,14 @@ export const dEntryProjectArguments = z.union([
 
 export const dEntryDocumentReadArguments = z.strictObject({
   objectId: ToolObjectIdSchema,
-  maxCharacters: z.int().min(1_000).max(24_000).optional(),
-  pages: z.array(z.int().min(1)).min(1).max(10).optional(),
+  maxCharacters: z
+    .int()
+    .min(1_000)
+    .max(maximumVocationalDocumentCharacters)
+    .optional(),
+  pages: WorkspaceDocumentReadArgsSchema.shape.pages.describe(
+    documentPagesDescription,
+  ),
   includeStructure: z.boolean().optional(),
   location: z.enum(['auto', 'cloud']).optional(),
 });
@@ -166,7 +186,7 @@ export const dEntryBrowserRunArguments = z.strictObject({
 
 type Dispatch = () => Promise<unknown>;
 
-/** Produced only by checks that precede the backend operation. */
+/** Known input errors with no backend side effects. */
 export class DEntryVocationalInputError extends HandlerError {
   constructor(
     message: string,
@@ -176,6 +196,41 @@ export class DEntryVocationalInputError extends HandlerError {
   ) {
     super(code, message, false);
   }
+}
+
+function boundVocationalOfficeDocument<T extends ParsedDocument>(document: T) {
+  const fits = (value: T) =>
+    Buffer.byteLength(JSON.stringify(value)) <= maximumVocationalResultBytes;
+  if (fits(document)) return document;
+  const warning = '文档结果达到传输字节上限，已截断。';
+  const bounded = {
+    ...document,
+    truncated: true,
+    warnings: [...document.warnings, warning],
+  };
+  let result = limitOfficeDocumentView(bounded, 0);
+  if (!fits(result)) {
+    bounded.warnings = [
+      officePagesIgnoredWarning,
+      warning,
+      '解析告警本身超过传输上限，本次省略解析告警。',
+    ];
+    result = limitOfficeDocumentView(bounded, 0);
+  }
+  // Fit both views and their JSON overhead without running the parser again.
+  let low = 1;
+  let high = document.text.length;
+  while (low <= high) {
+    const middle = Math.floor((low + high) / 2);
+    const candidate = limitOfficeDocumentView(bounded, middle);
+    if (fits(candidate)) {
+      result = candidate;
+      low = middle + 1;
+    } else {
+      high = middle - 1;
+    }
+  }
+  return result;
 }
 
 /** Only known validation failures or confirmed SQL rollbacks reach this
@@ -444,36 +499,54 @@ export async function prepareDEntryVocationalBackend(
       );
     return async () => {
       const file = await authorize();
-      if (args.pages && file.mediaType !== 'application/pdf')
-        throw new DEntryVocationalInputError('pages 仅适用于 PDF 文档');
+      const officeFormat = officeDocumentFormat(file.mediaType);
+      if (args.pages && !officeFormat && file.mediaType !== 'application/pdf')
+        throw new DEntryVocationalInputError(
+          documentPagesUnsupported,
+          'TOOL_INPUT_INVALID',
+          undefined,
+          ['pages'],
+        );
       const bytes = await readArtifactBytes(
         storage,
         file,
         maximumDocumentBytes,
       );
       signal.throwIfAborted();
-      const limit = args.maxCharacters ?? 24_000;
-      const format = (Object.keys(officeMediaTypes) as OfficeFormat[]).find(
-        (kind) => officeMediaTypes[kind] === file.mediaType,
-      );
-      const parsed =
-        args.includeStructure && format
-          ? await inspectOffice(bytes, format, limit)
-          : await parseDocument({
-              bytes,
-              mediaType: file.mediaType,
-              fileName: file.id,
-              maximumCharacters: limit,
-              pages: args.pages,
-              includeStructure: args.includeStructure,
-            });
+      const parsed = await parseWorkspaceDocument({
+        bytes,
+        mediaType: file.mediaType,
+        fileName: file.id,
+        maximumCharacters:
+          args.maxCharacters ?? maximumVocationalDocumentCharacters,
+        pages: args.pages,
+        includeStructure: args.includeStructure,
+        officeFormat,
+      }).catch((error: unknown) => {
+        if (
+          file.mediaType === 'application/pdf' &&
+          error instanceof HandlerError &&
+          error.code === 'PDF_PAGE_OUT_OF_RANGE'
+        )
+          return new DEntryVocationalInputError(
+            error.message,
+            error.code,
+            undefined,
+            ['pages'],
+          );
+        throw error;
+      });
       const current = await authorize();
       if (current.checksum !== file.checksum)
         throw new HandlerError('TOOL_SOURCE_CHANGED', '文档版本已变更', false);
-      return {
+      if (parsed instanceof DEntryVocationalInputError) throw parsed;
+      const document = {
         source: { objectId: file.id, checksum: file.checksum },
         ...parsed,
       };
+      return officeFormat && args.pages
+        ? boundVocationalOfficeDocument(document)
+        : document;
     };
   }
   if (claim.tool === 'workspace.skill.read') {
