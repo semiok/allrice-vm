@@ -1079,6 +1079,7 @@ async function assertTeamStop(
   revealCatalog: () => void,
   replaceMemberRoot: (available: boolean) => Promise<void>,
   releaseTurnEnd: () => void,
+  switchLeadAndReturn: () => Promise<void>,
 ) {
   const trigger = page.getByRole('button', { name: '智能体团队', exact: true });
   const menu = page.getByRole('dialog', { name: '智能体团队' });
@@ -1195,7 +1196,9 @@ async function assertTeamStop(
       expect(
         await pane.getByRole('button', { name: '正在停止…' }).isDisabled(),
       ).toBe(true);
+      await switchLeadAndReturn();
       await trigger.click();
+      await task.getByRole('button', { name: '正在停止…' }).waitFor();
       expect(
         await task.getByRole('button', { name: '正在停止…' }).isDisabled(),
       ).toBe(true);
@@ -1223,7 +1226,11 @@ async function assertTeamStop(
     .getByRole('button', { name: '正在停止…' })
     .waitFor({ state: 'hidden' });
   expect(requests).toEqual([fixture.colleague.nativeSessionId]);
-  expect(page.url()).toBe(main);
+  if (drawerFirst)
+    expect(new URL(page.url()).searchParams.get('threadId')).toBe(
+      fixture.first.threadId,
+    );
+  else expect(page.url()).toBe(main);
   expect(await editor.textContent()).toBe('保留负责人的草稿');
 }
 
@@ -1967,7 +1974,7 @@ suite(
                 fixture.bootstrap.initial = fixture.selection(
                   fixture.colleague,
                 );
-              if (restoring) {
+              if (restoring || mode === 'teamStopDrawer') {
                 const directory = fixture.bootstrap.directory;
                 directory.roots.push(unrelated);
                 directory.workspace.sessions.push({
@@ -2483,6 +2490,7 @@ suite(
                   continue;
                 }
                 if (stopping) {
+                  release.resolve();
                   await assertTeamStop(
                     page,
                     fixture,
@@ -2518,8 +2526,33 @@ suite(
                       );
                     },
                     () => turnEnd.resolve(),
+                    async () => {
+                      for (const target of [unrelated, first]) {
+                        await page
+                          .locator(
+                            `[data-row-key="session:${target.threadId}"]`,
+                          )
+                          .click();
+                        await composer(page, target.nativeSessionId).waitFor();
+                        await page.waitForURL(
+                          (url) =>
+                            url.searchParams.get('threadId') ===
+                            target.threadId,
+                        );
+                      }
+                    },
                   );
-                  expect(selects).toEqual([]);
+                  expect(
+                    selects.map(
+                      (call) =>
+                        (call as { selection: { threadId: string } }).selection
+                          .threadId,
+                    ),
+                  ).toEqual(
+                    mode === 'teamStopDrawer'
+                      ? [unrelated.threadId, first.threadId]
+                      : [],
+                  );
                   expect(pageErrors).toEqual([]);
                   continue;
                 }

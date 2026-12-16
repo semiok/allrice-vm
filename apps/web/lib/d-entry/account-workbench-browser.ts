@@ -1016,6 +1016,7 @@ export function createAccountWorkbenchBrowser(
   const delegationListeners = new Set<() => void>();
   const unavailableDelegations = new Set<string>();
   const observedDelegationTasks = new Set<string>();
+  const pendingTeamRosters = new Set<Promise<void>>();
   const delegationUnavailable = new DelegationStatusUnavailable(
     'Delegation unavailable',
   );
@@ -2823,6 +2824,7 @@ export function createAccountWorkbenchBrowser(
     delegationRequests.clear();
     unavailableDelegations.clear();
     observedDelegationTasks.clear();
+    pendingTeamRosters.clear();
     previous.abort(new DOMException('Session unavailable', 'AbortError'));
     delegationListeners.forEach((notify) => notify());
   }
@@ -2905,6 +2907,15 @@ export function createAccountWorkbenchBrowser(
     try {
       if (!ids.length) return;
       await confirmDelegationRoot(root.target, active);
+      // A status read queued behind an unfinished roster must obtain its
+      // own authority after that roster. Earlier dispatched reads already
+      // belong to the roster's set of observed task ids.
+      if (pendingTeamRosters.size)
+        await waitForAcknowledgement(
+          Promise.all(pendingTeamRosters).then(() => {}),
+          active,
+        );
+      assertDelegationSelection(root, active);
       const reply = await request(
         'delegation',
         {
@@ -3612,47 +3623,74 @@ export function createAccountWorkbenchBrowser(
         delegationView.signal,
       ]);
       await confirmDelegationRoot(root, active);
-      const observed = new Set([
-        ...observedDelegationTasks,
-        ...delegationRequests.keys(),
-      ]);
-      const reply = await request(
-        'delegation?metrics=1',
-        {
-          workspaceId: root.workspaceId,
-          threadId: root.threadId,
-        },
-        active,
+      let finish!: () => void;
+      const settled = new Promise<void>((resolve) => {
+        finish = resolve;
+      });
+      pendingTeamRosters.add(settled);
+      const withdrawn = new Set<string>();
+      const off = directory.subscribeWithdrawals(({ target }) =>
+        withdrawn.add(target.threadId),
       );
-      assertDelegationSelection(lead, active);
-      if (reply.status === 403 || reply.status === 404) {
-        invalidateDelegationReads();
-        throw new DelegationStatusUnavailable('Team unavailable');
-      }
-      if (!reply.ok) throw Error('Team unavailable');
-      const team = DEntryDelegationTeamSchema.parse(await reply.json());
-      assertDelegationSelection(lead, active);
-      const tasks = new Set(team.tasks.map(({ id }) => id.toLowerCase()));
-      withdrawDelegations([...observed].filter((id) => !tasks.has(id)));
-      for (const id of tasks) observedDelegationTasks.add(id);
-      // A newly delegated root can reach the team read before the account
-      // directory. Read the directory without changing the focused session.
-      if (
-        [team.lead, ...team.tasks].some(
-          (member) =>
-            directory.isWorkspace(member) &&
-            !directory.isUncoveredSelection(member) &&
-            !findAccountWorkbenchRoot(
-              directory.principal,
-              directory.getDirectory(),
-              member,
-            ),
-        )
-      ) {
-        await refreshDirectory(active).catch(() => {});
+      try {
+        const observed = new Set([
+          ...observedDelegationTasks,
+          ...delegationRequests.keys(),
+        ]);
+        const reply = await request(
+          'delegation?metrics=1',
+          {
+            workspaceId: root.workspaceId,
+            threadId: root.threadId,
+          },
+          active,
+        );
         assertDelegationSelection(lead, active);
+        if (reply.status === 403 || reply.status === 404) {
+          invalidateDelegationReads();
+          throw new DelegationStatusUnavailable('Team unavailable');
+        }
+        if (!reply.ok) throw Error('Team unavailable');
+        const team = DEntryDelegationTeamSchema.parse(await reply.json());
+        const members = [team.lead, ...team.tasks];
+        const assertCurrent = () => {
+          assertDelegationSelection(lead, active);
+          if (
+            members.some(
+              (member) =>
+                member.workspaceId === root.workspaceId &&
+                withdrawn.has(member.threadId),
+            )
+          )
+            throw Error('Team membership changed during roster read');
+        };
+        assertCurrent();
+        const tasks = new Set(team.tasks.map(({ id }) => id.toLowerCase()));
+        withdrawDelegations([...observed].filter((id) => !tasks.has(id)));
+        for (const id of tasks) observedDelegationTasks.add(id);
+        // A newly delegated root can reach the team read before the account
+        // directory. Read the directory without changing the focused session.
+        if (
+          members.some(
+            (member) =>
+              directory.isWorkspace(member) &&
+              !directory.isUncoveredSelection(member) &&
+              !findAccountWorkbenchRoot(
+                directory.principal,
+                directory.getDirectory(),
+                member,
+              ),
+          )
+        ) {
+          await refreshDirectory(active).catch(() => {});
+          assertCurrent();
+        }
+        return team;
+      } finally {
+        off();
+        pendingTeamRosters.delete(settled);
+        finish();
       }
-      return team;
     },
     onSelectionStarted,
     onSelectionFocused: focusSelection,

@@ -940,6 +940,89 @@ describe('account workbench browser focus', () => {
     }
   });
 
+  it.each(['unchanged', 'member-replaced'] as const)(
+    'fences an overlapping new receipt and first roster with %s directory authority',
+    async (authority) => {
+      const {
+        workbench,
+        first,
+        next,
+        delegationBatches,
+        publishDirectory,
+        cancel,
+      } = fixture();
+      const signal = new AbortController().signal;
+      let enter!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        enter = resolve;
+      });
+      let reply!: (response: Response) => void;
+      const response = new Promise<Response>((resolve) => {
+        reply = resolve;
+      });
+      const upstream = fetch;
+      vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
+        if (!path.endsWith('/delegation?metrics=1'))
+          return upstream(path, init);
+        enter();
+        return response;
+      });
+      const member = (root: typeof first) => ({
+        workspaceId: root.workspaceId,
+        employeeInstanceId: root.employeeInstanceId,
+        threadId: root.threadId,
+        nativeSessionId: root.nativeSessionId,
+        employeeName: '同事',
+      });
+      const roster = {
+        lead: member(first),
+        leadRunning: false,
+        tasks: [
+          {
+            ...member(next),
+            id: crypto.randomUUID(),
+            state: 'running',
+            description: '原授权',
+          },
+        ],
+      };
+      try {
+        const initial = workbench.readDelegationTeam!(first, signal);
+        const verified =
+          authority === 'member-replaced'
+            ? expect(initial).rejects.toThrow(
+                'Team membership changed during roster read',
+              )
+            : expect(initial).resolves.toEqual(roster);
+        await entered;
+        vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+        const newTask = {
+          id: crypto.randomUUID(),
+          workspaceId: crypto.randomUUID(),
+          employeeInstanceId: crypto.randomUUID(),
+          threadId: crypto.randomUUID(),
+          state: 'succeeded',
+        };
+        const fresh = workbench.readDelegation!(newTask.id, signal);
+        await vi.advanceTimersByTimeAsync(20);
+        expect(delegationBatches).toHaveLength(0);
+        vi.useRealTimers();
+        if (authority === 'member-replaced')
+          await publishDirectory([first], next.threadId);
+        await publishDirectory([first, next]);
+        reply(Response.json(roster));
+        await verified;
+        await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
+        expect(delegationBatches[0]!.ids).toEqual([newTask.id]);
+        delegationBatches[0]!.reply(Response.json({ statuses: [newTask] }));
+        await expect(fresh).resolves.toEqual(newTask);
+      } finally {
+        vi.useRealTimers();
+        cancel();
+      }
+    },
+  );
+
   it.each([
     'accepted-pending',
     'response-lost',

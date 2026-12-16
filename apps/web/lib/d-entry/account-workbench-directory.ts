@@ -49,12 +49,17 @@ export function createAccountDirectory(
     vmId: bootstrap.vmId,
   };
   const listeners = new Set<() => void>();
+  const withdrawals = new Set<(root: AccountWorkbenchRoot) => void>();
   let snapshot: AccountWorkbenchDirectory | null = null;
   let roots: LiveRoot[] = [];
   // A loaded page authorizes new lookups. An omitted page can preserve the
   // lifetime of an already open binding, but does not publish a lookup grant.
   const uncovered = new Map<string, LiveRoot>();
   const held = new Map<AccountWorkbenchRoot, Set<AbortSignal>>();
+  function withdraw(root: LiveRoot) {
+    root.controller.abort();
+    withdrawals.forEach((listener) => listener(root));
+  }
   let revision = -1;
   const withdrawnThrough = new Map<string, { mark: number; keepRow?: true }>();
   const withdrawnEmployees = new Map<
@@ -155,7 +160,7 @@ export function createAccountDirectory(
       workspace: { ...snapshot.workspace, employees, sessions },
       roots,
     };
-    for (const root of withdrawn) root.controller.abort();
+    for (const root of withdrawn) withdraw(root);
     return true;
   }
 
@@ -341,20 +346,22 @@ export function createAccountDirectory(
     roots = next;
     snapshot = { workspace, roots };
     uncovered.clear();
+    const pagedOut = new Set<LiveRoot>();
     for (const [id, root] of byThread) {
       if (
         nextCursor &&
         !renewed &&
         !replaced.has(root) &&
-        held.has(root) &&
         !sessionVersions.has(id) &&
         !blockedThread(id) &&
         employeeVersions.get(root.target.employeeInstanceId) ===
           root.employeeVersion &&
         !withdrawnEmployees.has(root.target.employeeInstanceId)
       ) {
-        uncovered.set(id, root);
-        byThread.delete(id);
+        if (held.has(root)) {
+          uncovered.set(id, root);
+          byThread.delete(id);
+        } else pagedOut.add(root);
       }
     }
     if (renewed) earlyTaskStatus = undefined;
@@ -364,7 +371,10 @@ export function createAccountDirectory(
       if (revision === pending.revision)
         mergeTaskStatus(pending.updates, revision);
     }
-    for (const root of byThread.values()) root.controller.abort();
+    for (const root of byThread.values()) {
+      if (pagedOut.has(root)) root.controller.abort();
+      else withdraw(root);
+    }
     listeners.forEach((listener) => listener());
     return true;
   }
@@ -383,6 +393,7 @@ export function createAccountDirectory(
       roots = [];
       listeners.forEach((listener) => listener());
       listeners.clear();
+      withdrawals.clear();
     },
     { once: true },
   );
@@ -416,7 +427,7 @@ export function createAccountDirectory(
             },
         roots,
       };
-      current.controller.abort();
+      withdraw(current);
       listeners.forEach((listener) => listener());
     },
     isUncovered(root: AccountWorkbenchRoot) {
@@ -467,6 +478,10 @@ export function createAccountDirectory(
     },
     getDirectory: () => snapshot,
     getCursor: () => snapshot && nextCursor,
+    subscribeWithdrawals(listener: (root: AccountWorkbenchRoot) => void) {
+      withdrawals.add(listener);
+      return () => withdrawals.delete(listener);
+    },
     subscribeDirectory(listener: () => void) {
       listeners.add(listener);
       return () => listeners.delete(listener);

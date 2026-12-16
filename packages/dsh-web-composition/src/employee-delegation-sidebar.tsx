@@ -114,6 +114,9 @@ type TeamStop = {
   turn?: number;
   dispatching?: true;
 };
+type DispatchedStop = {
+  phase: 'stopping' | 'finished';
+};
 type ObservedGrant = {
   epoch?: string;
   retired: Set<string>;
@@ -235,6 +238,12 @@ export function bindEmployeeDelegationSidebar(
   read: NonNullable<EmployeeAccountWorkbenchPort['readDelegationTeam']>,
 ) {
   const teams = new WeakMap<EmployeeAccountActiveRoot, SourceTeam>();
+  // Keep the dispatch receipt across selections in this account document.
+  // It carries no session reference, roster data or permission to dispatch.
+  const dispatchedStops = new Map<string, DispatchedStop>();
+  lifetime.addEventListener('abort', () => dispatchedStops.clear(), {
+    once: true,
+  });
   const grants = new WeakMap<EmployeeAccountActiveRoot, ObservedGrant>();
   const histories = new WeakMap<ConversationTab, TeamHistory>();
   const attachments = 'conversation.input.attachments';
@@ -458,6 +467,29 @@ export function bindEmployeeDelegationSidebar(
     );
   }
 
+  function stopKey(source: EmployeeAccountActiveRoot, task: Task) {
+    const lead = source.root.target;
+    return JSON.stringify([
+      lead.organizationId,
+      lead.personId,
+      lead.workspaceId,
+      lead.threadId,
+      lead.nativeSessionId,
+      task.id,
+      task.workspaceId,
+      task.employeeInstanceId,
+      task.threadId,
+      task.nativeSessionId,
+    ]);
+  }
+
+  function teamStopStatus(source: EmployeeAccountActiveRoot, task: Task) {
+    return (
+      dispatchedStops.get(stopKey(source, task))?.phase ??
+      teams.get(source)?.stops.get(task.id)?.phase
+    );
+  }
+
   function memberInTeam(
     source: EmployeeAccountActiveRoot,
     roster: readonly Member[],
@@ -536,6 +568,10 @@ export function bindEmployeeDelegationSidebar(
       return;
     state.board = { ...receipt, tasks };
     state.roster = [receipt.lead, ...tasks];
+    if (dispatchedStops.size)
+      for (const task of tasks)
+        if (terminalTeamTask(task.state))
+          dispatchedStops.delete(stopKey(source, task));
     for (const [id, attempt] of state.stops) {
       if (
         tasks.some(
@@ -1116,6 +1152,8 @@ export function bindEmployeeDelegationSidebar(
     if (!state || !current || !sameMember(task, current)) return;
     const prior = state.stops.get(task.id);
     if (prior && prior.phase !== 'failed') return;
+    const key = stopKey(source, task);
+    if (dispatchedStops.has(key)) return;
     const id = task.nativeSessionId as SessionReference['sessionId'];
     const knownBinding = ctx.sessions.binding(id);
     const knownTurn = latestSessionTurn(knownBinding);
@@ -1158,7 +1196,7 @@ export function bindEmployeeDelegationSidebar(
         findRoot(task, state) === root
       );
     };
-    let dispatched = false;
+    let sent: DispatchedStop | undefined;
     let binding: SessionBinding | undefined;
     let turn: ReturnType<typeof runningSessionTurn>;
     const refresh = () => void readTeam(source, owner).catch(() => {});
@@ -1169,6 +1207,7 @@ export function bindEmployeeDelegationSidebar(
       const history =
         tab && tab !== 'read-failed' ? histories.get(tab) : undefined;
       let reference: SessionReference;
+      let route: unknown;
       if (
         tab &&
         tab !== 'read-failed' &&
@@ -1176,7 +1215,7 @@ export function bindEmployeeDelegationSidebar(
         !history.stop.signal.aborted &&
         runningSessionTurn(history.reference.binding) !== undefined
       ) {
-        port.retainTeamHistory?.(source.root.target, id, active);
+        route = port.retainTeamHistory?.(source.root.target, id, active);
         reference = holdHistory(tab, id, active);
       } else {
         // Stop owns a short native reference independent of the drawer's
@@ -1192,7 +1231,7 @@ export function bindEmployeeDelegationSidebar(
           if (!matches() || !ctx.sessions.list.getSnapshot().ids.includes(id))
             return;
         }
-        port.retainTeamHistory?.(source.root.target, id, active);
+        route = port.retainTeamHistory?.(source.root.target, id, active);
         reference = ctx.sessions.retain(id, {
           source: 'allriceTeamStop',
           signal: active,
@@ -1224,7 +1263,10 @@ export function bindEmployeeDelegationSidebar(
       await readTeam(source, acquisition);
       acquisition.throwIfAborted();
       if (!matches() || runningSessionTurn(binding)?.seq !== turn.seq) return;
-      dispatched = true;
+      if (route instanceof AbortSignal) route.throwIfAborted();
+      if (dispatchedStops.has(key)) return;
+      sent = { phase: 'stopping' };
+      dispatchedStops.set(key, sent);
       attempt.dispatching = true;
       const result = await waitForSidebarRead(
         binding.session.cancel(),
@@ -1232,6 +1274,7 @@ export function bindEmployeeDelegationSidebar(
       );
       attempt.dispatching = undefined;
       if (!result.ok && result.error.code === 'session/not-found') {
+        if (dispatchedStops.get(key) === sent) dispatchedStops.delete(key);
         attempt.phase = 'failed';
         refresh();
       }
@@ -1240,9 +1283,9 @@ export function bindEmployeeDelegationSidebar(
       // task and turn pending until the original turn or roster settles.
     } finally {
       attempt.dispatching = undefined;
-      if (!dispatched && attempt.phase === 'stopping') attempt.phase = 'failed';
+      if (!sent && attempt.phase === 'stopping') attempt.phase = 'failed';
       if (
-        dispatched &&
+        sent &&
         attempt.phase === 'stopping' &&
         binding &&
         turn &&
@@ -1255,6 +1298,7 @@ export function bindEmployeeDelegationSidebar(
             AbortSignal.any([active, AbortSignal.timeout(6000)]),
           );
           attempt.phase = 'finished';
+          sent.phase = 'finished';
         } catch {
           // The visible drawer or popover continues reading the original task.
         }
@@ -1327,7 +1371,7 @@ export function bindEmployeeDelegationSidebar(
         );
         const stopStatus = useSyncExternalStore(subscribe, () =>
           stopTaskInDrawer && member
-            ? teams.get(member.source)?.stops.get(stopTaskInDrawer.id)?.phase
+            ? teamStopStatus(member.source, stopTaskInDrawer)
             : undefined,
         );
         const historyGeneration = useSyncExternalStore(
@@ -1466,8 +1510,7 @@ export function bindEmployeeDelegationSidebar(
       const current = currentTask(source, task.nativeSessionId, task.id);
       return !!current && sameMember(current, task);
     },
-    stopStatus: (source: EmployeeAccountActiveRoot, task: Task) =>
-      teams.get(source)?.stops.get(task.id)?.phase,
+    stopStatus: teamStopStatus,
     stopTask,
     readTeam,
     subscribe,
