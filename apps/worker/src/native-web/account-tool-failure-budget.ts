@@ -20,7 +20,8 @@ function failureCategory(exec: ToolExecution, result: ToolExecutionResult) {
       code === 'ABORTED_BEFORE_DISPATCH' ||
       code === 'CANCELLED' ||
       code === 'DENIED' ||
-      code === 'AUTHORIZATION_DENIED'
+      code === 'AUTHORIZATION_DENIED' ||
+      (exec.name === 'skill' && code === 'SKILL_ALREADY_LOADED')
     )
       return undefined;
     // MCP failures do not always carry structured metadata. Their detail may

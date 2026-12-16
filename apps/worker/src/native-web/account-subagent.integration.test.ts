@@ -317,12 +317,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         result: deferred<number>(),
         childId: '',
       };
-      const fuse = {
-        active: false,
-        rootCalls: 0,
-        childCalls: 0,
-        callIds: Array.from({ length: 10 }, () => ToolCallId(randomUUID())),
-      };
+      let skillBatch:
+        | {
+            missing: boolean;
+            rootCalls: number;
+            childCalls: number;
+            callIds: ToolCallId[];
+          }
+        | undefined;
       const restoredReply = '热重装最终答案：4';
       const waitingForChild = '已收到热重装子级中继。';
       const storedLabel = '受技能来源保护的子级标签 ' + randomUUID();
@@ -864,18 +866,35 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(call.native.parentSessionId).toBe(root.nativeSessionId);
               expect(children.has(call.native.sessionId)).toBe(true);
               childCalls.push(call);
-              if (fuse.active) {
+              if (skillBatch) {
+                const { missing, callIds } = skillBatch;
                 expect(call.native.sessionId).toBe(reinstallation.childId);
                 expect(schemas).toContain('skill');
                 expect(messages).toContain(market.name);
-                expect(++fuse.childCalls).toBe(1);
-                chunks = fuse.callIds.map((id, index) => ({
-                  type: 'tool-call-delta',
-                  index,
-                  id,
-                  name: 'skill',
-                  argumentsDelta: JSON.stringify({ name: market.name }),
-                }));
+                if (++skillBatch.childCalls === 1) {
+                  chunks = callIds.map((id, index) => ({
+                    type: 'tool-call-delta',
+                    index,
+                    id,
+                    name: 'skill',
+                    argumentsDelta: JSON.stringify({
+                      name:
+                        missing && index > 0
+                          ? 'missing-fixture-skill'
+                          : market.name,
+                    }),
+                  }));
+                } else {
+                  expect(missing).toBe(false);
+                  expect(skillBatch.childCalls).toBe(2);
+                  chunks = [
+                    {
+                      type: 'text-delta',
+                      index: 0,
+                      text: '市场技能核对完成。',
+                    },
+                  ];
+                }
               } else if (reinstallation.active) {
                 const phase = reinstallation;
                 phase.childId = call.native.sessionId;
@@ -997,8 +1016,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     { type: 'text-delta', index: 0, text: ordinaryReply },
                   ];
                 }
-              } else if (fuse.active) {
-                if (++fuse.rootCalls === 1) {
+              } else if (skillBatch) {
+                const { missing, callIds } = skillBatch;
+                if (++skillBatch.rootCalls === 1) {
                   chunks = [
                     toolCall('send_message', {
                       agent_id: reinstallation.childId,
@@ -1007,28 +1027,43 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   ];
                 } else {
                   await expect
-                    .poll(async () =>
-                      readControl(
-                        'fixture-subagent-turn',
-                        {
-                          id: reinstallation.childId,
-                          toolCallId: fuse.callIds[0],
-                          skillResults: true,
-                        },
-                        active,
-                      ),
+                    .poll(
+                      () =>
+                        readControl(
+                          'fixture-subagent-turn',
+                          {
+                            id: reinstallation.childId,
+                            toolCallId: callIds[0],
+                            skillResults: true,
+                          },
+                          active,
+                        ),
+                      { timeout: 8_000 },
                     )
                     .toMatchObject({
-                      reason: {
-                        kind: 'aborted',
-                        reason: { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
-                      },
-                      skillResults: fuse.callIds.map((callId, index) =>
+                      reason: missing
+                        ? {
+                            kind: 'aborted',
+                            reason: {
+                              kind: 'hook',
+                              reason: 'SKILL_LOAD_LIMIT',
+                            },
+                          }
+                        : { kind: 'completed' },
+                      skillResults: callIds.map((callId, index) =>
                         expect.objectContaining({
                           callId,
                           isError: index > 0,
+                          ...(!missing &&
+                            index > 0 && {
+                              code: 'SKILL_ALREADY_LOADED',
+                            }),
                         }),
                       ),
+                    })
+                    .catch((cause: unknown) => {
+                      error.reject(cause);
+                      throw cause;
                     });
                   chunks = [
                     { type: 'text-delta', index: 0, text: ordinaryReply },
@@ -1433,7 +1468,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     terminal?.reason ===
                       (candidate.runId === task.id
                         ? terminalReason
-                        : fuse.active &&
+                        : skillBatch?.missing &&
                             candidate.attempt.sessionId ===
                               reinstallation.childId
                           ? 'aborted'
@@ -1773,46 +1808,57 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await db`select state from allrice_runs where id=${armed!.id}`,
       ).toEqual([{ state: 'canceled' }]);
       blockedCompaction.armed = false;
-      const beforeFuse = childCalls.length;
-      fuse.active = true;
-      await prompt('请原来的子智能体再核对一次市场技能。');
-      fuse.active = false;
-      expect(fuse.childCalls).toBe(1);
-      const fused = childCalls.slice(beforeFuse);
-      expect(fused).toHaveLength(1);
-      const fusedLedger =
-        await db`select c.binding->'native'->>'attemptKind' as kind,
+      for (const missing of [false, true]) {
+        const beforeBatch = childCalls.length;
+        const batch = {
+          missing,
+          rootCalls: 0,
+          childCalls: 0,
+          callIds: Array.from({ length: missing ? 3 : 10 }, () =>
+            ToolCallId(randomUUID()),
+          ),
+        };
+        skillBatch = batch;
+        await prompt('请原来的子智能体再核对一次市场技能。');
+        skillBatch = undefined;
+        const expectedCalls = missing ? 1 : 2;
+        expect(batch.childCalls).toBe(expectedCalls);
+        const calls = childCalls.slice(beforeBatch);
+        expect(calls).toHaveLength(expectedCalls);
+        const ledger =
+          await db`select c.binding->'native'->>'attemptKind' as kind,
           c.native_key like '%:authority' as reservation,
           a.id is not null as attempted, a.receipt, slot.attempt_id is not null as held
           from allrice_model_gateway_calls c
           left join allrice_model_gateway_attempts a on a.call_id=c.id
           left join allrice_model_gateway_slots slot on slot.attempt_id=a.id
-          where c.binding->'execution'->>'runId'=${fused[0]!.execution.runId}
+          where c.binding->'execution'->>'runId'=${calls[0]!.execution.runId}
             and c.binding->'native'->>'sessionId'=${reinstallation.childId}
           order by reservation desc`;
-      expect(fusedLedger).toEqual([
-        // The gateway reserves authority before creating its metered call.
-        {
-          kind: 'assistant',
-          reservation: true,
-          attempted: false,
-          receipt: null,
-          held: false,
-        },
-        {
-          kind: 'assistant',
-          reservation: false,
-          attempted: true,
-          receipt: expect.objectContaining({
-            outcome: 'closed',
-            usage: expect.objectContaining({
-              totalTokens: 22,
-              usageComplete: true,
+        expect(ledger).toEqual([
+          // The gateway reserves authority before creating each metered call.
+          ...Array.from({ length: expectedCalls }, () => ({
+            kind: 'assistant',
+            reservation: true,
+            attempted: false,
+            receipt: null,
+            held: false,
+          })),
+          ...Array.from({ length: expectedCalls }, () => ({
+            kind: 'assistant',
+            reservation: false,
+            attempted: true,
+            receipt: expect.objectContaining({
+              outcome: 'closed',
+              usage: expect.objectContaining({
+                totalTokens: 22,
+                usageComplete: true,
+              }),
             }),
-          }),
-          held: false,
-        },
-      ]);
+            held: false,
+          })),
+        ]);
+      }
     } finally {
       try {
         for (const close of cleanup.reverse()) await close();

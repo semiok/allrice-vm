@@ -1568,9 +1568,18 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
     };
     const first = (await load()).result;
     expect(first, JSON.stringify(first)).toMatchObject({ isError: false });
-    for (let count = 2; count <= 3; count++) {
+    for (let count = 2; count <= 6; count++) {
       h.invalidateSkillCatalog();
-      const { result } = await load();
+      const { result, outbound } = await load();
+      if (count === 4)
+        expect(outbound.messages).toContainEqual(
+          expect.objectContaining({
+            source: expect.objectContaining({
+              kind: 'repeat-tool-reminder',
+              summary: 'skill × 3',
+            }),
+          }),
+        );
       expect(result).toMatchObject({
         isError: true,
         error: { info: { code: 'SKILL_ALREADY_LOADED' } },
@@ -1582,27 +1591,7 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
         },
       ]);
     }
-    const fourth = await load();
-    expect(fourth.outbound.messages).toContainEqual(
-      expect.objectContaining({
-        source: expect.objectContaining({
-          kind: 'repeat-tool-reminder',
-          summary: 'skill × 3',
-        }),
-      }),
-    );
-    expect(fourth.result).toMatchObject({
-      error: { info: { code: 'SKILL_LOAD_LIMIT' } },
-    });
-    expect(h.agent.cancel).toHaveBeenCalledExactlyOnceWith(
-      { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
-      { keepInbox: true },
-    );
-    const restart = () => {
-      session.append('turn/end', { turn, reason: { kind: 'completed' } });
-      session.append('turn/start', { turn: ++turn });
-    };
-    restart();
+    expect(h.agent.cancel).not.toHaveBeenCalled();
     // When the result is absent from the active context the skill can reload.
     expect((await load([])).result).toMatchObject({ isError: false });
     h.changeSkillVersion();
@@ -1615,19 +1604,29 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
       isError: true,
       error: { info: { code: 'SKILL_ALREADY_LOADED' } },
     });
+    expect(h.agent.cancel).not.toHaveBeenCalled();
     expect((await load([])).result).toMatchObject({
       error: { info: { code: 'SKILL_LOAD_LIMIT' } },
     });
-    restart();
-    session.append(
-      'user/message',
-      createUserMessage({
-        content: [{ type: 'text', text: '检查下一份。' }],
-        source: { kind: 'user' },
-      }),
-      { surfaceOp: 'append' },
+    expect(h.agent.cancel).toHaveBeenCalledExactlyOnceWith(
+      { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
+      { keepInbox: true },
     );
+    session.append('turn/end', { turn, reason: { kind: 'completed' } });
+    session.append('turn/start', { turn: ++turn });
     expect((await load()).result).toMatchObject({ isError: false });
+    const notice = createUserMessage({
+      content: [{ type: 'text', text: '团队任务已经完成，请汇总。' }],
+      source: { kind: 'user' },
+    });
+    session.append('user/message', notice, { surfaceOp: 'append' });
+    messages.push(notice);
+    expect((await load()).result).toMatchObject({ isError: false });
+    expect((await load()).result).toMatchObject({
+      isError: true,
+      error: { info: { code: 'SKILL_ALREADY_LOADED' } },
+    });
+    expect(h.agent.cancel).toHaveBeenCalledOnce();
     h.disableSkill();
     const revoked = (await load()).result;
     expect(revoked).toMatchObject({ isError: true });

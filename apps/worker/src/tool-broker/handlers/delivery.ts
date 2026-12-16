@@ -58,8 +58,14 @@ export const dEntryWorkspaceExportArguments = z.strictObject({
     'pptx',
     'pdf',
   ]),
-  parentObjectId: NewExportParentSchema,
-  changeSummary: z.string().max(2_000).optional(),
+  parentObjectId: NewExportParentSchema.describe(
+    '新建成果时省略。修订已有成果时，填写当前会话中同格式成果最新版本的真实 objectId。',
+  ),
+  changeSummary: z
+    .string()
+    .max(2_000)
+    .optional()
+    .describe('新建或修订成果的简短说明。'),
 });
 
 export class ExportResultUnconfirmed extends HandlerError {
@@ -85,19 +91,6 @@ export async function exportDEntryWorkspaceData(
   } = {},
 ) {
   const args = dEntryWorkspaceExportArguments.parse(authority.arguments);
-  if (
-    args.changeSummary !== undefined &&
-    args.parentObjectId === undefined &&
-    authority.arguments &&
-    typeof authority.arguments === 'object' &&
-    'parentObjectId' in authority.arguments &&
-    authority.arguments.parentObjectId === nilObjectId
-  )
-    throw new HandlerError(
-      'EXPORT_PARENT_INVALID',
-      '更新成果需要真实的 parentObjectId。',
-      false,
-    );
   authority.signal.throwIfAborted();
   let recovered = options.recovery;
   if (recovered) {

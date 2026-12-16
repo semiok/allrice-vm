@@ -37,6 +37,7 @@ type CommittedLoad = {
 type SkillAttempts = {
   settled: Promise<void>;
   calls: Set<string | symbol>;
+  attemptCount: number;
   failed: Map<string | symbol, ToolExecutionFailure>;
   revision?: string;
   loaded?: { assistantId: string; managed: boolean; revision: string };
@@ -413,8 +414,8 @@ export function installSkillLoadGuard(
           }),
       };
     },
-    /** Reserve an attempt before the employee authority read. Each native
-     * Agent/session is pinned to one employee by the account session guard. */
+    /** Serialize the employee authority read and load by native Agent and skill,
+     * including calls that fail before reaching the loader. */
     async execute(
       exec: ToolDispatchExecution,
       invocation: AbortSignal,
@@ -451,14 +452,32 @@ export function installSkillLoadGuard(
       const lane = attempts.skills.get(key) ?? {
         settled: Promise.resolve(),
         calls: new Set<string | symbol>(),
+        attemptCount: 0,
         failed: new Map<string | symbol, ToolExecutionFailure>(),
       };
       attempts.skills.set(key, lane);
+      const priorLoad = () => {
+        const original =
+          request?.sessionId === agent.id && !exec.parent
+            ? current.committed.get(name)
+            : undefined;
+        const visible =
+          original &&
+          request?.messages.find(
+            (message) =>
+              message.role === 'tool' && message.id === original.messageId,
+          );
+        if (original && visible && digest(visible.content) === original.content)
+          return original;
+        if (assistantId && lane.loaded?.assistantId === assistantId)
+          return lane.loaded;
+      };
       const previous = lane.settled;
       let release!: () => void;
       lane.settled = new Promise<void>((done) => {
         release = done;
       });
+      let repeat: ToolExecutionResult | undefined;
       try {
         await previous;
         if (!sameContext()) return invalid();
@@ -474,12 +493,24 @@ export function installSkillLoadGuard(
             lane.failed.get(call) ??
             loadFailure('该次技能调用已处理。', 'SKILL_CALL_REPLAY')
           );
-        if (lane.calls.size >= attemptLimit)
+        // At the limit, only a potential hit can enter the authority read.
+        if (lane.attemptCount >= attemptLimit && !priorLoad())
           return stopTurn(agent, budgetMessage);
         lane.calls.add(call);
-        return await authorize((next) =>
-          executeCurrent(agent, current, call, next),
-        );
+        let result: ToolExecutionResult | undefined;
+        try {
+          result = await authorize((next) =>
+            executeCurrent(agent, current, call, next),
+          );
+          return result;
+        } finally {
+          // The authorized path also checks authority on its way out.
+          if (!result || result !== repeat) {
+            if (lane.attemptCount < attemptLimit) lane.attemptCount++;
+            else if (sameContext() && !attempts.stopped && !invocation.aborted)
+              stopTurn(agent, budgetMessage);
+          }
+        }
       } finally {
         release();
       }
@@ -514,25 +545,8 @@ export function installSkillLoadGuard(
             lane.revision = revision;
           }
         };
-        const original =
-          request?.sessionId === agent.id && !exec.parent
-            ? current.committed.get(name)
-            : undefined;
-        const visible =
-          original &&
-          request?.messages.find(
-            (message) =>
-              message.role === 'tool' && message.id === original.messageId,
-          );
         let lookup: SkillLookup | undefined;
-        const parallel =
-          assistantId && lane.loaded?.assistantId === assistantId
-            ? lane.loaded
-            : undefined;
-        const prior =
-          original && visible && digest(visible.content) === original.content
-            ? original
-            : parallel;
+        const prior = priorLoad();
         if (skills && workingDirectory && prior) {
           lookup = {
             cwd: await workingDirectory.ensure(agent, signal),
@@ -554,10 +568,14 @@ export function installSkillLoadGuard(
           if (!sameContext()) return invalid();
           if (attempts.stopped)
             return loadFailure(attempts.stopped, 'SKILL_LOAD_LIMIT');
-          if (revision === prior.revision)
-            return loadFailure(repeatMessage, 'SKILL_ALREADY_LOADED');
+          if (revision === prior.revision) {
+            repeat = loadFailure(repeatMessage, 'SKILL_ALREADY_LOADED');
+            return repeat;
+          }
           current.committed.delete(name);
         }
+        if (lane.attemptCount >= attemptLimit)
+          return stopTurn(agent, budgetMessage);
         const result = await next();
         if (!sameContext() || signal.aborted) return result;
         if (result.isError) {

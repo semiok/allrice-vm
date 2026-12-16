@@ -802,6 +802,8 @@ Run `9620a5c1` 的本地五分钟等待截止只能证明没有新的归一化�
 
 DSH rc.2 继续负责当前 Agent 的技能发现、优先级、`skill` 正文解析和原生回合终态。AllRice 门卫使用接收方原生输入绑定的技能目录与精确版本，并在模型首次发送和受保护响应入队时复核。相同 Agent 当前回合第二次确定的同名加载失败调用公开 `Agent.cancel({ kind: 'hook', reason: 'SKILL_LOAD_LIMIT' }, { keepInbox: true })`，由 DSH 保留待处理输入和已有结果。失败去重随当前回合结束释放，压缩保留计数。普通模型响应保持原生 NDJSON 帧顺序。首个有效帧立即发送，后续同一事件循环中已就绪的帧在 64 KiB 批量预算内共享一次撤权校验和同步入队。网络背压在事务外等待。依据为 2026-12-14 HF-1 请求及审计 C1。MET-225 更新当前技能授权差异行。
 
+MET-308 PR-12A 将通过现权、正文上下文和精确版本校验的 `SKILL_ALREADY_LOADED` 作为幂等命中。两层工具预算均跳过该结果，DSH 原生重复调用提醒仍可引导模型继续。真实加载和授权读取失败仍按原有上限处理，技能确实缺失或不可调用时仍沿用两次确认后的取消。团队回递沿用 DSH 原生输入与回合事件。此项对应 MET-225 既有技能授权差异行。
+
 ## MET192 public SDK / approved new roots (0.2.1-rc.2)
 
 `allrice-jsonrpc-lifecycle-v1` now composes the public SDK through `allrice-sdk-root.mjs`. One process Host owns one business root; only the SDK owns and releases its AgentHandles. Existing MET193 bounded drain governs recovery/close failures. No private SDK session map or creation methods are accessed.

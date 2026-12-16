@@ -14,6 +14,7 @@ import {
   BrowserProfileSchema,
   encodeEmployeeFileMention,
   BrowserObservationSchema,
+  nilObjectId,
   staticBrowserImageV1,
   type BrowserObservation,
   cloudPlatform,
@@ -705,6 +706,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               fileName:
                 outcome === 'native_ingress' ? 'summary.docx' : 'summary.txt',
               content: '42',
+              ...(outcome === 'native_ingress' && {
+                parentObjectId: nilObjectId,
+                changeSummary: '首次交付 Word',
+              }),
             },
             tool: 'workspace.export.create',
             skill: 'scientific-analysis',
@@ -1089,6 +1094,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           expect(word).toMatchObject({
             fileName: 'summary.docx',
             objectId: expect.any(String),
+            version: 1,
           });
           let confirmedExport = call.fact.callId;
           const callTool = (
@@ -1157,7 +1163,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 await finishWrite.promise;
                 return put.apply(this, args);
               });
-            const slideCall = callTool('workspace.export.create', slideArgs);
+            const slideCall = callTool('workspace.export.create', {
+              ...slideArgs,
+              parentObjectId: nilObjectId,
+              changeSummary: '首次交付汇报',
+            });
             const publishing = executeVocationalCall(slideCall);
             try {
               expect(await Promise.race([writing.promise, publishing])).toBe(
@@ -1194,7 +1204,68 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             expect(presentation).toMatchObject({
               fileName: slideArgs.fileName,
               downloadUrl: expect.stringContaining('%28'),
+              version: 1,
             });
+
+            const sheet = await executeVocationalCall(
+              callTool('workspace.export.create', {
+                format: 'xlsx',
+                fileName: '季度数据.xlsx',
+                content: JSON.stringify([{ period: '季度数据', count: 42 }]),
+                parentObjectId: nilObjectId,
+                changeSummary: '首次交付表格',
+              }),
+            );
+            expect(sheet.outcome).toBe('result');
+            const workbook = JSON.parse(sheet.text);
+            expect(workbook).toMatchObject({
+              version: 1,
+              fileName: '季度数据.xlsx',
+            });
+
+            const revise = (parentObjectId: string) =>
+              callTool('workspace.export.create', {
+                ...args,
+                parentObjectId,
+                content: '43',
+                changeSummary: '修订数据',
+              });
+            const revisionCall = revise(word.objectId);
+            const revised = await executeVocationalCall(revisionCall);
+            expect(revised.outcome).toBe('result');
+            expect(JSON.parse(revised.text)).toMatchObject({ version: 2 });
+            confirmedExport = revisionCall.fact.callId;
+            await expect(
+              executeVocationalCall(revise(word.objectId)),
+            ).resolves.toMatchObject({
+              outcome: 'rejected',
+              code: 'EXPORT_PARENT_STALE',
+            });
+            await expect(
+              executeVocationalCall(revise(randomUUID())),
+            ).resolves.toMatchObject({
+              outcome: 'rejected',
+              code: 'EXPORT_PARENT_UNAVAILABLE',
+            });
+            expect(
+              await db`
+              select version,parent_version_id,change_summary from allrice_deliverable_versions
+              where session_id=${threadId} and series_id=(
+                select series_id from allrice_deliverable_versions where id=${word.versionId}
+              ) order by version
+            `,
+            ).toEqual([
+              {
+                version: 1,
+                parent_version_id: null,
+                change_summary: '首次交付 Word',
+              },
+              {
+                version: 2,
+                parent_version_id: word.versionId,
+                change_summary: '修订数据',
+              },
+            ]);
             const originalBegin = db.begin;
             const afterStaging = (
               replace: (args: unknown[]) => Promise<unknown>,
@@ -1290,7 +1361,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 fileName: lostReceipt
                   ? 'receipt-later.pptx'
                   : 'receipt-now.pptx',
-                parentObjectId: '00000000-0000-0000-0000-000000000000',
+                parentObjectId: nilObjectId,
+                changeSummary: '首次发布待核对成果',
               };
               const original = callTool(
                 'workspace.export.create',
@@ -1366,7 +1438,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               callTool('workspace.export.create', {
                 ...slideArgs,
                 fileName: 'receipt-later.pptx',
-                parentObjectId: '00000000-0000-0000-0000-000000000000',
+                parentObjectId: nilObjectId,
+                changeSummary: '首次发布待核对成果',
               }),
             );
             expect(sameContent.outcome).toBe('result');
@@ -1380,6 +1453,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             for (const [objectId, file, text] of [
               [word.objectId, 'word/document.xml', '42'],
               [presentation.objectId, 'ppt/slides/slide1.xml', '季度交付'],
+              [workbook.objectId, 'xl/sharedStrings.xml', '季度数据'],
             ]) {
               const [stored] = await db<
                 { object_key: string; state: string }[]
@@ -3549,14 +3623,18 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           format: 'html',
           fileName: '发票审核原型.html',
           content: '<html><body>空态原型</body></html>',
+          changeSummary: '首次发布原型',
         },
         workerId: randomUUID(),
         storageRoot: isolated.storageRoot,
         signal,
       });
       expect(exported.outcome).toBe('result');
-      const saved = JSON.parse(exported.text) as { objectId: string };
-      expect(saved.objectId).toBeTruthy();
+      const saved = JSON.parse(exported.text) as {
+        objectId: string;
+        version: number;
+      };
+      expect(saved).toMatchObject({ objectId: expect.any(String), version: 1 });
 
       const readBack = await executeVocationalCall({
         admission: admission!,

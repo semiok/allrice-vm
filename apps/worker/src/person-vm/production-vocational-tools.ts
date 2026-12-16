@@ -105,7 +105,7 @@ const vocationalToolSpecifications: Partial<
   ),
   'workspace.export.create': {
     description:
-      '将用户要求的内容发布为当前工作区的正式成果。支持文字、HTML、JSON、Word、Excel、PowerPoint 和 PDF。更新已有成果时提供原对象 ID 以创建新版本。',
+      '将用户要求的内容发布为当前工作区的正式成果。支持文字、HTML、JSON、Word、Excel、PowerPoint 和 PDF。新建成果时省略 parentObjectId。仅在修订已有成果时填写其最新版本的真实 objectId。',
     schema: dEntryWorkspaceExportArguments,
   },
   'workspace.document.read': {
@@ -281,6 +281,7 @@ const diagnosticCodes = new Set([
   'TOOL_SOURCE_CHANGED',
   'TOOL_RESPONSE_TOO_LARGE',
   'OFFICE_EXPORT_RENDER_FAILED',
+  'EXPORT_PARENT_INVALID',
   'EXPORT_PARENT_UNAVAILABLE',
   'EXPORT_PARENT_STALE',
   'EXPORT_SIZE_INVALID',
@@ -289,6 +290,8 @@ const diagnosticCodes = new Set([
   'EXPORT_AUTHORITY_UNAVAILABLE',
   'EXPORT_TEMPORARILY_BUSY',
   'EXPORT_RESULT_UNCONFIRMED',
+  'EXPORT_RECEIPT_NOT_ACCEPTED',
+  'd_entry_export_replay_conflict',
   '55P03',
   '57014',
   'CONNECTION_CLOSED',
