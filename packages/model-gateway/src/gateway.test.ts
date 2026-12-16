@@ -21,6 +21,7 @@ import {
   MODEL_BRAND_MEDIA_MEMORY_HEADER,
   MODEL_GATEWAY_CONTRACT_VERSION,
 } from './contract.ts';
+import { createModelGateway } from './gateway.ts';
 import { runGatewayAdmission } from './admission.ts';
 import { createDshGatewayProvider } from './dsh-provider.ts';
 import type {
@@ -55,6 +56,83 @@ afterEach(async () => {
     for (const close of cleanup.splice(0).reverse()) await close();
   } finally {
     vi.unstubAllGlobals();
+  }
+});
+
+it('keeps an unfinished permit at close until the exact Gateway transport is stopped', async () => {
+  const admission = new FixtureAdmission();
+  const store = new FixtureStore();
+  const binding = modelBinding();
+  const ownerId = randomUUID();
+  const proof = vi
+    .fn()
+    .mockRejectedValueOnce(new ModelGatewayError('AUTHORIZATION_DENIED'))
+    .mockResolvedValue('exact closed dispatcher');
+  const settle = vi.spyOn(store, 'reconcileOwner');
+  const recover = vi.fn(
+    async (permit: Parameters<typeof admission.finish>[0]) => {
+      admission.failFinish = false;
+      await admission.finish(permit);
+    },
+  );
+  const classify = vi.fn();
+  const gateway = createModelGateway({
+    ownerId,
+    store,
+    provider: {
+      classify,
+      stream: vi.fn(() => {
+        throw Error('provider must stay idle');
+      }),
+    },
+    authority: {
+      async assertCall() {},
+      async authorizeUsage() {
+        return {
+          personId: binding.vm.personId,
+          organizationId: binding.vm.organizationId,
+        };
+      },
+      async confirmOwnerStopped() {
+        throw new ModelGatewayError('AUTHORIZATION_DENIED');
+      },
+    },
+    admission: { ...admission.injection, recoverStoppedPermit: recover },
+    confirmTransportStopped: proof,
+  });
+  const signal = AbortSignal.timeout(2000);
+  const issue = vi.fn(async () => 'joined reference');
+  try {
+    admission.failFinish = true;
+    await expect(
+      gateway.issueReference!(binding, signal, issue),
+    ).rejects.toMatchObject({
+      code: 'LEDGER_UNAVAILABLE',
+    });
+    const [permit] = admission.finishCalls;
+    await expect(gateway.close()).rejects.toMatchObject({
+      code: 'LEDGER_UNAVAILABLE',
+    });
+    await expect(gateway.reconcileClosedOwner!(signal)).rejects.toMatchObject({
+      code: 'AUTHORIZATION_DENIED',
+    });
+    expect(recover).not.toHaveBeenCalled();
+    expect(settle).not.toHaveBeenCalled();
+    expect(admission.records.has(permit!)).toBe(true);
+
+    await expect(gateway.reconcileClosedOwner!(signal)).resolves.toBe(0);
+    await expect(gateway.close()).resolves.toBeUndefined();
+    expect(recover).toHaveBeenCalledExactlyOnceWith(permit, signal);
+    expect(settle).toHaveBeenCalledExactlyOnceWith(
+      ownerId,
+      'exact closed dispatcher',
+    );
+    expect(admission.records.size).toBe(0);
+    expect(issue).toHaveBeenCalledOnce();
+    expect(classify).not.toHaveBeenCalled();
+    expect(store.calls.size).toBe(0);
+  } finally {
+    await gateway.close().catch(() => {});
   }
 });
 

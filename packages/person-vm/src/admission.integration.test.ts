@@ -2430,6 +2430,119 @@ suite(
       }
     });
 
+    it('recovers an activated Gateway permit after both initial row-lock attempts time out', async () => {
+      const writer = factory('joined-gateway');
+      const h = await setup(() => {
+        const sql = writer.open();
+        sql.options.connection.lock_timeout = 75;
+        return sql;
+      });
+      const active = await h.host.withGatewayPreparation(
+        h.rc,
+        { binding: h.binding, request: signal(), async prepare() {} },
+        () => permit(h, 'gateway'),
+      );
+      const sibling = await permit(h, 'gateway');
+      const callback = vi.fn(async () => 'joined');
+      await expect(h.host.activate(active, callback, signal())).resolves.toBe(
+        'joined',
+      );
+      const beforeRelease = writer.names.length;
+      const lock = await db.reserve();
+      await lock`begin`;
+      try {
+        await lock`select 1 from person_virtual_machines
+          where person_id=${h.binding.personId} for update`;
+        await expect(h.host.finish(active)).rejects.toMatchObject({
+          code: '55P03',
+        });
+        // Both initial attempts and the bounded immediate recovery rolled
+        // back their first row lock. The callback was already joined.
+        const attempts = writer.names.slice(beforeRelease);
+        expect(attempts).toHaveLength(4);
+        for (const name of attempts) {
+          expect(writer.events).toContain(name + ':rollback');
+          expect(writer.events).toContain(name + ':end');
+          expect(writer.events).not.toContain(name + ':delete');
+        }
+        expect(await counts(h.binding.personId)).toEqual([
+          { count: 1, disposition: 'active' },
+          { count: 1, disposition: 'queued' },
+        ]);
+      } finally {
+        await lock`rollback`;
+        lock.release();
+      }
+      await h.peer.recoverAllJoinedPermits(signal());
+      expect(await counts(h.binding.personId)).toHaveLength(2);
+      await h.host.recoverAllJoinedPermits(signal());
+      expect(
+        await db`select permit_id from person_vm_admission_permits
+        where person_id=${h.binding.personId}`,
+      ).toEqual([{ permit_id: sibling.permitId }]);
+      expect(callback).toHaveBeenCalledOnce();
+    });
+
+    it('confirms an activated Gateway delete with a lost commit reply without another revision', async () => {
+      let lose = false;
+      const lost = vi.fn(() => {
+        throw Error('joined Gateway delete reply lost');
+      });
+      const writer = factory('joined-ack', async () => {
+        if (!lose) return;
+        lose = false;
+        lost();
+      });
+      const h = await setup(writer.open);
+      const active = await permit(h, 'gateway');
+      const work = vi.fn(async () => 'joined');
+      await h.host.activate(active, work, signal());
+      const revision = async () => {
+        const [row] =
+          await db`select admission_revision from person_virtual_machines
+          where person_id=${h.binding.personId}`;
+        return BigInt(row!.admission_revision);
+      };
+      const before = await revision();
+      lose = true;
+      await expect(h.host.finish(active)).resolves.toBeUndefined();
+      await h.host.recoverAllJoinedPermits(signal());
+      expect(lost).toHaveBeenCalledOnce();
+      expect(work).toHaveBeenCalledOnce();
+      expect(await revision()).toBe(before + 1n);
+      expect(await counts(h.binding.personId)).toEqual([]);
+    });
+
+    it('a joined Gateway retry across an epoch change releases only its original record', async () => {
+      const h = await setup();
+      const active = await permit(h, 'gateway');
+      await h.host.activate(active, async () => {}, signal());
+      const error = 'hold exact permit for a new physical epoch';
+      await db.unsafe(`create function fixture_block_delete() returns trigger language plpgsql
+        as $$ begin raise exception '${error}'; end; $$`);
+      await db.unsafe(`create trigger fixture_block_delete before delete on person_vm_admission_permits
+        for each row execute function fixture_block_delete()`);
+      await expect(h.host.finish(active)).rejects.toThrow(error);
+      await db.unsafe(
+        'drop trigger fixture_block_delete on person_vm_admission_permits',
+      );
+      const instanceId = randomUUID(),
+        nextPermit = randomUUID();
+      await db.begin(async (tx) => {
+        await tx`update person_virtual_machines set instance_id=${instanceId},lease_epoch=lease_epoch+1
+          where person_id=${h.binding.personId}`;
+        await tx`insert into person_vm_admission_permits
+          (permit_id,person_id,vm_id,organization_id,instance_id,lease_epoch,participant,operation_id,owner_ref,disposition)
+          select ${nextPermit},person_id,vm_id,organization_id,${instanceId},lease_epoch+1,participant,operation_id,${randomUUID()},'active'
+          from person_vm_admission_permits where permit_id=${active.permitId}`;
+      });
+      await h.host.recoverAllJoinedPermits(signal());
+      expect(
+        await db`select permit_id from person_vm_admission_permits
+        where person_id=${h.binding.personId}`,
+      ).toEqual([{ permit_id: nextPermit }]);
+    });
+
     it('joins a stopped Gateway permit whose finish committed before the VM row was removed', async () => {
       const lost = Error('fixture lost the finish commit acknowledgement');
       let loseFinish = false;

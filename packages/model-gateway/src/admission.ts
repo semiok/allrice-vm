@@ -231,7 +231,13 @@ async function ownGatewayPermit<T>(
     try {
       await boundary.finish(permit);
     } catch (cleanupError) {
-      unfinished?.(permit);
+      // The shared Host owns retries for a joined release. Retain only
+      // permits that still need the Gateway's dispatcher stop proof.
+      if (
+        !(boundary instanceof PersonVmAdmissionHost) ||
+        !boundary.isPermitJoined(permit)
+      )
+        unfinished?.(permit);
       cleanupFailed = true;
       cleanupFailure = cleanupError;
     } finally {

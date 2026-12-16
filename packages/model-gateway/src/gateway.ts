@@ -1,4 +1,7 @@
-import { createLinkedAbortSignal } from '@allrice/person-vm';
+import {
+  createLinkedAbortSignal,
+  PersonVmAdmissionHost,
+} from '@allrice/person-vm';
 import { randomUUID } from 'node:crypto';
 import { ModelGatewayError } from './contract.ts';
 import type { ModelGatewayPort } from './contract.ts';
@@ -39,6 +42,11 @@ export function createModelGateway(
       await recover(permit, signal);
       unfinishedPermits.delete(permit);
     }
+  }
+  async function releaseJoinedPermits(signal: AbortSignal) {
+    const boundary = options.admission.boundary;
+    if (boundary instanceof PersonVmAdmissionHost)
+      await boundary.recoverAllJoinedPermits(signal);
   }
   const unconfirmedJoins = new Map<string, UnconfirmedModelJoin>();
   function incompleteJoin(record: UnconfirmedModelJoin) {
@@ -132,6 +140,7 @@ export function createModelGateway(
       signal.throwIfAborted();
       if (!evidence.trim()) throw new ModelGatewayError('AUTHORIZATION_DENIED');
       await releaseStoppedPermits(signal);
+      await releaseJoinedPermits(signal);
       const released = await options.store.reconcileOwner(
         options.ownerId,
         evidence,
@@ -152,7 +161,10 @@ export function createModelGateway(
       signal.throwIfAborted();
       if (!evidence.evidenceRef.trim())
         throw new ModelGatewayError('AUTHORIZATION_DENIED');
-      if (recoveringClosedOwner) await releaseStoppedPermits(signal);
+      if (recoveringClosedOwner) {
+        await releaseStoppedPermits(signal);
+        await releaseJoinedPermits(signal);
+      }
       const released = await options.store.reconcileOwner(
         ownerId,
         evidence.evidenceRef,
@@ -180,6 +192,9 @@ export function createModelGateway(
           [...unconfirmedJoins.values()].map(incompleteJoin),
           'Model gateway join unconfirmed',
         );
+      if (unfinishedPermits.size)
+        throw new ModelGatewayError('LEDGER_UNAVAILABLE');
+      await releaseJoinedPermits(AbortSignal.timeout(3000));
       uninstall();
     },
     ledger: {

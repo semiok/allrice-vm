@@ -608,6 +608,11 @@ it('binds upgrade maintenance to the authenticated operator, Worker boot and exa
         expect.any(Function),
       );
     }
+    maintain.mockRejectedValueOnce(new PersonVmError('ACTIVITY_UNKNOWN'));
+    expect(await call('/handoff-confirmed-inactive')).toMatchObject({
+      status: 409,
+      body: { code: 'ACTIVITY_UNKNOWN', requestId: context.requestId },
+    });
   } finally {
     await socket.close();
   }

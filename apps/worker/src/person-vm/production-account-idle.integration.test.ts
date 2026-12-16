@@ -110,6 +110,10 @@ import {
   withAccountUpgradeAuthority,
 } from './host-lifecycle/account-upgrade-drain.js';
 import {
+  createAccountUpgradeMaintenance,
+  reclaimStoppedAccountPermits,
+} from './host-lifecycle/account-upgrade-maintenance.js';
+import {
   createAccountUpgradeReaders,
   sampleAccountUpgrade,
 } from './host-lifecycle/account-upgrade-read.js';
@@ -3163,8 +3167,9 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       expect(proof).toMatchObject({ kind: 'vm-stopped', host });
       expect(await account.confirmStopped(proof!)).toBe(true);
     }
-    vm.createAdmissionHost({ openSql });
+    const admission = vm.createAdmissionHost({ openSql });
     async function drain(options?: {
+      recoverPermits?: true;
       authorize?: () => Promise<void>;
       beforeDispatch?: () => void | Promise<void>;
       signal?: AbortSignal;
@@ -3182,6 +3187,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
           binding,
           signal: options?.signal ?? vmSignal(),
           withBrowserFence: idle.withUpgradeBrowserFence,
+          ...(options?.recoverPermits && { admission }),
           authorize: options?.authorize ?? (async () => {}),
           ...(options?.recoverDetachedVm && {
             recoverDetachedVm: options.recoverDetachedVm,
@@ -3211,6 +3217,7 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       idle,
       store,
       vm,
+      admission,
       drain,
       native,
       inspectAccountGuestJob,
@@ -3231,6 +3238,209 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
       },
     };
   }
+
+  async function predecessorGatewayPermit(
+    f: Awaited<ReturnType<typeof setup>>,
+  ) {
+    const permitId = randomUUID();
+    const owner = randomUUID();
+    const { personId, organizationId, vmId, instanceId, leaseEpoch } =
+      f.binding;
+    await f.db`insert into person_vm_admission_permits
+      (permit_id,owner_ref,person_id,organization_id,vm_id,instance_id,lease_epoch,
+        participant,operation_id,disposition)
+      values (${permitId},${owner},${personId},${organizationId},${vmId},
+        ${instanceId},${leaseEpoch},'gateway',${randomUUID()},'active')`;
+    return { permitId, owner };
+  }
+
+  it.each(['job joined', 'VM stopped'] as const)(
+    'recovers an exact orphan Gateway permit with %s evidence and commits its original owner audit',
+    async (evidence) => {
+      const f = await setup({ predecessor: true });
+      const permit = await predecessorGatewayPermit(f);
+      if (evidence === 'VM stopped') {
+        f.h.states.set(f.binding.vmId, 'stopped');
+      } else {
+        f.inspectAccountGuestJob.mockRejectedValueOnce(
+          Error('Guest control closed 1006'),
+        );
+        await expect(f.drain({ recoverPermits: true })).rejects.toMatchObject({
+          code: 'ACTIVITY_UNKNOWN',
+        });
+        expect(await f.account.readPhysicalStop(f.host)).toBeNull();
+        expect(
+          await f.db`select 1 from person_vm_admission_permits
+          where permit_id=${permit.permitId}`,
+        ).toHaveLength(1);
+        expect(f.h.log).not.toContain('native:stop');
+      }
+      await f.drain({ recoverPermits: true });
+      expect(
+        await f.db`select 1 from person_vm_admission_permits
+        where permit_id=${permit.permitId}`,
+      ).toHaveLength(0);
+      expect(await f.account.readPhysicalStop(f.host)).toMatchObject({
+        kind: 'vm-stopped',
+        host: f.host,
+      });
+      expect(
+        await f.db`select reason, metadata from allrice_audit_events
+        where resource_id=${f.binding.vmId} and action='person_vm.admission.reclaim-predecessor'`,
+      ).toEqual([
+        {
+          reason: evidence === 'job joined' ? 'job-joined' : 'vm-stopped',
+          metadata: expect.objectContaining({
+            host: f.host,
+            permits: [
+              expect.objectContaining({
+                ...permit,
+                participant: 'gateway',
+                disposition: 'active',
+              }),
+            ],
+            ...(evidence === 'job joined' && { receiptId: f.jobId }),
+          }),
+        },
+      ]);
+    },
+  );
+
+  it('keeps the exact predecessor permit while a closed_at provider receipt is still unjoined', async () => {
+    const f = await setup({ predecessor: true });
+    const permit = await predecessorGatewayPermit(f);
+    const call = randomUUID(),
+      attempt = randomUUID(),
+      modelOwner = randomUUID();
+    await f.db`insert into allrice_model_gateway_calls
+      (id,native_key,person_id,organization_id,binding,request_digest)
+      values (${call},${call},${f.binding.personId},${f.binding.organizationId},
+        ${f.db.json({ vm: f.binding })},${call})`;
+    await f.db`insert into allrice_model_gateway_attempts
+      (id,call_id,person_id,owner_id,kind,protocol,receipt,closed_at)
+      values (${attempt},${call},${f.binding.personId},${modelOwner},'model','opaque',
+        '{"outcome":"unknown"}',clock_timestamp())`;
+    await f.db`insert into allrice_model_gateway_slots(person_id,slot,owner_id,attempt_id)
+      values (${f.binding.personId},1,${modelOwner},${attempt})`;
+    await expect(f.drain({ recoverPermits: true })).rejects.toMatchObject({
+      code: 'ACTIVITY_UNKNOWN',
+    });
+    expect(f.h.log).not.toContain('native:stop');
+    expect(
+      await f.db`select permit_id from person_vm_admission_permits
+      where person_id=${f.binding.personId}`,
+    ).toEqual([{ permit_id: permit.permitId }]);
+    expect(
+      await f.db`select receipt,recovery_evidence_ref from allrice_model_gateway_attempts
+      where id=${attempt}`,
+    ).toEqual([
+      { receipt: { outcome: 'unknown' }, recovery_evidence_ref: null },
+    ]);
+    expect(
+      await f.db`select attempt_id from allrice_model_gateway_slots
+      where owner_id=${modelOwner}`,
+    ).toEqual([{ attempt_id: attempt }]);
+  });
+
+  it('keeps a Gateway permit from another epoch even with exact current Guest join', async () => {
+    const f = await setup({ predecessor: true });
+    const permit = await predecessorGatewayPermit(f);
+    await f.db`update person_vm_admission_permits set lease_epoch=lease_epoch-1
+      where permit_id=${permit.permitId}`;
+    await expect(f.drain({ recoverPermits: true })).rejects.toMatchObject({
+      code: 'VM_ACTIVE',
+    });
+    expect(
+      await f.db`select 1 from person_vm_admission_permits
+      where permit_id=${permit.permitId}`,
+    ).toHaveLength(1);
+    expect(f.h.log).not.toContain('native:stop');
+    expect(await f.account.readPhysicalStop(f.host)).toBeNull();
+  });
+
+  it('maintenance needs a real stop receipt before it reclaims a terminal VM permit', async () => {
+    const f = await setup({ predecessor: true });
+    const [user] =
+      await f.db`select email from allrice_users where id=${f.host.personId}`;
+    const login = await createSession(f.host.personId);
+    const context = { ...f.context, sessionId: login.id };
+    vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', user!.email);
+    try {
+      const ports = (await f.store.read(f.binding.personId))!.gatewayPorts;
+      const withPredecessorFence = vi.fn<
+        Parameters<
+          typeof createAccountUpgradeMaintenance
+        >[0]['withPredecessorFence']
+      >(async (binding, fencedPorts, signal, work) => {
+        expect(binding).toMatchObject(f.binding);
+        expect(fencedPorts).toEqual(ports);
+        signal.throwIfAborted();
+        return work();
+      });
+      const recoverPredecessor = vi.fn(async () => {
+        throw new PersonVmError('ACTIVITY_UNKNOWN');
+      });
+      const maintain = createAccountUpgradeMaintenance({
+        database: f.db,
+        vm: f.store,
+        admission: f.admission,
+        withPredecessorFence,
+        recoverPredecessor,
+      });
+      const publish = vi.fn();
+      const target = {
+        bootId: randomUUID(),
+        personId: f.host.personId,
+        vmId: f.host.vmId,
+        generation: f.host.generation,
+        operation: 'handoff-confirmed-inactive' as const,
+      };
+      await f.drain({ recoverPermits: true });
+      const permit = await predecessorGatewayPermit(f);
+      const [savedStop] =
+        await f.db`delete from person_vm_audit where vm_id=${f.host.vmId}
+        and action='stop' and result='succeeded' returning request_id`;
+      // The durable phase and empty egress alone do not certify reclamation.
+      await expect(
+        maintain(context, target, vmSignal(), publish),
+      ).rejects.toMatchObject({
+        code: 'ACTIVITY_UNKNOWN',
+      });
+      expect(publish).not.toHaveBeenCalled();
+      expect(recoverPredecessor).not.toHaveBeenCalled();
+      expect(
+        await f.db`select 1 from person_vm_admission_permits
+        where permit_id=${permit.permitId}`,
+      ).toHaveLength(1);
+      await f.db`insert into person_vm_audit
+        (vm_id,person_id,organization_id,lease_epoch,action,result,request_id)
+        values (${f.host.vmId},${f.host.personId},${f.host.organizationId},
+          ${f.host.leaseEpoch},'stop','succeeded',${savedStop!.request_id})`;
+      const signal = vmSignal();
+      await reconcileAccountUpgradeReceipts(f.db, signal, {
+        withFence: withPredecessorFence,
+        reclaim: (tx, proof) =>
+          reclaimStoppedAccountPermits(f.admission, tx, context, proof, signal),
+      });
+      expect(
+        await f.db`select 1 from person_vm_admission_permits
+        where permit_id=${permit.permitId}`,
+      ).toHaveLength(0);
+      await maintain(context, target, vmSignal(), publish);
+      expect(publish).toHaveBeenCalledWith(
+        expect.objectContaining({
+          host: expect.objectContaining({ phase: 'stopped' }),
+          blockers: expect.objectContaining({ permits: false }),
+        }),
+      );
+      expect(
+        await f.db`select metadata->>'receiptId' as receipt from allrice_audit_events
+        where resource_id=${f.host.vmId} and action='person_vm.admission.reclaim-predecessor'`,
+      ).toEqual([{ receipt: savedStop!.request_id }]);
+    } finally {
+      await revokeSession(login.token);
+    }
+  });
 
   describe('crash before physical stop with a detached retained image', () => {
     afterEach(() =>
@@ -3287,6 +3497,36 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
         );
       return { ...f, disk, ps, recover, recoverForDrain };
     }
+
+    it('reclaims the exact Gateway permit before detached crash publication in one transaction', async () => {
+      const f = await crashed();
+      const permit = await predecessorGatewayPermit(f);
+      await f.drain({
+        recoverDetachedVm: f.recoverForDrain,
+        recoverPermits: true,
+      });
+      expect(
+        await f.db`select 1 from person_vm_admission_permits
+        where permit_id=${permit.permitId}`,
+      ).toHaveLength(0);
+      expect(await f.store.read(f.binding.personId)).toMatchObject({
+        phase: 'stopped',
+        leaseOwner: null,
+        egressReceipt: null,
+      });
+      expect(
+        await f.db`select reason, metadata from allrice_audit_events
+        where resource_id=${f.host.vmId} and action='person_vm.admission.reclaim-predecessor'`,
+      ).toEqual([
+        {
+          reason: 'detached',
+          metadata: expect.objectContaining({
+            host: f.host,
+            permits: [expect.objectContaining(permit)],
+          }),
+        },
+      ]);
+    });
 
     async function recordPriorHostJoin(f: Awaited<ReturnType<typeof crashed>>) {
       const receiptId = randomUUID();
