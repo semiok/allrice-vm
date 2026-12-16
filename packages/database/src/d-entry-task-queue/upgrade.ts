@@ -181,24 +181,42 @@ export async function readDEntryUpgradeQueue(
   host: DEntryAccountHostKey,
   joinedHost = false,
 ) {
-  const rows = await tx<DEntryUpgradeQueueItem[]>`
-    select classified.* from (
-      select ${host.personId}::uuid as person_id, ${host.organizationId}::uuid as organization_id,
-        ${host.vmId}::uuid as vm_id, ${host.instanceId}::uuid as instance_id,
-        ${host.leaseEpoch}::bigint as lease_epoch, ${host.generation}::uuid as generation,
-        ${joinedHost}::boolean as joined
-    ) scope cross join lateral (${classifyUpgradeQueue(tx)}) classified
-    order by case disposition when 'unconfirmed' then 0 when 'active' then 1 else 2 end, "executionId", generation
-    limit 50`;
+  const tasks = await readClassifiedUpgradeTasks(tx, host, joinedHost, false);
   const returns = await readDEntryTeamReturns(tx, host, undefined, {
     limit: 16,
   });
   return {
-    tasks: rows,
+    tasks,
     pendingReturns: returns.map(({ runId, nativeSessionId, members }) => ({
       runId,
       nativeSessionId,
       members: members.map(({ id, requestId }) => ({ id, requestId })),
     })),
   };
+}
+
+export function readDEntryUpgradeQueueBlockers(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  joinedHost = false,
+) {
+  return readClassifiedUpgradeTasks(tx, host, joinedHost, true);
+}
+
+function readClassifiedUpgradeTasks(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  joinedHost: boolean,
+  blockersOnly: boolean,
+) {
+  return tx<DEntryUpgradeQueueItem[]>`
+    select classified.* from (
+      select ${host.personId}::uuid as person_id, ${host.organizationId}::uuid as organization_id,
+        ${host.vmId}::uuid as vm_id, ${host.instanceId}::uuid as instance_id,
+        ${host.leaseEpoch}::bigint as lease_epoch, ${host.generation}::uuid as generation,
+        ${joinedHost}::boolean as joined
+    ) scope cross join lateral (${classifyUpgradeQueue(tx)}) classified
+    ${blockersOnly ? tx`where disposition in ('active','unconfirmed')` : tx``}
+    order by case disposition when 'unconfirmed' then 0 when 'active' then 1 else 2 end, "executionId", generation
+    limit 50`;
 }

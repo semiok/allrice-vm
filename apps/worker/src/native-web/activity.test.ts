@@ -202,6 +202,64 @@ describe('public DSH activity sightings', () => {
     expect(cancelled).toHaveBeenCalledOnce();
   });
 
+  it('joins two independent Sessions and stops probing as soon as work is seen', async () => {
+    const sessions = [
+      root,
+      { ...root, sessionId: 'other' as SessionSummary['sessionId'] },
+      {
+        ...root,
+        sessionId: 'unneeded' as SessionSummary['sessionId'],
+      },
+    ];
+    const other = sessions[1]!;
+    const roster = vi.fn(async () => sessions);
+    const joined = vi.fn();
+    const projections = vi.fn(
+      async (id: SessionSummary['sessionId'], active: AbortSignal) => {
+        if (id !== root.sessionId) return emptyView;
+        await new Promise<void>((resolve) => {
+          active.addEventListener(
+            'abort',
+            () => {
+              joined();
+              resolve();
+            },
+            { once: true },
+          );
+        });
+        active.throwIfAborted();
+        return emptyView;
+      },
+    );
+    const goal = vi.fn(
+      async (id: SessionSummary['sessionId']): Promise<GoalView | undefined> =>
+        id === other.sessionId
+          ? {
+              id: 'work' as GoalView['id'],
+              phase: 'active',
+              activation: 'armed',
+              revision: 1,
+              objective: 'fixture',
+              maxGoalRounds: 1,
+              roundsStarted: 0,
+              createdAt: 1,
+              updatedAt: 1,
+            }
+          : undefined,
+    );
+    const sample = await readNativeProfileActivity(
+      reads({ sessions: roster, projections, goal }),
+      AbortSignal.timeout(1_000),
+    );
+    expect(sample).toEqual({ work: new Set(['goal']), complete: false });
+    expect(joined).toHaveBeenCalledOnce();
+    expect(roster).toHaveBeenCalledOnce();
+    expect(projections.mock.calls.map(([id]) => id)).toEqual([
+      root.sessionId,
+      other.sessionId,
+    ]);
+  });
+
   it.each(['schedule', 'goal'] as const)(
     'reads already queued %s work from a native projection',
     async (kind) => {

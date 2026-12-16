@@ -151,7 +151,9 @@ export async function readNativeProfileActivity(
     ...sessions.filter(({ agentAvailable }) => agentAvailable),
     ...sessions.filter(({ agentAvailable }) => !agentAvailable),
   ];
-  for (const session of ordered) {
+  // At most two Sessions (six native reads) per census. A positive fact
+  // cancels and joins the whole batch before any further probes.
+  for (let offset = 0; offset < ordered.length; offset += 2) {
     signal.throwIfAborted();
     const settled = new AbortController();
     using link = createLinkedAbortSignal([signal, settled.signal]);
@@ -161,23 +163,25 @@ export async function readNativeProfileActivity(
       work.add(kind);
       settled.abort();
     }
-    const reads = await Promise.allSettled([
-      read.jobs(session.sessionId, current).then((frame) => {
-        if (hasActiveJob(frame)) found('job');
-      }),
-      read.projections(session.sessionId, current).then((view) => {
-        if (view?.kind !== 'sequenced')
-          throw new TypeError('Native projections unavailable');
-        found(pendingWork(view.values.inbox));
-        if (view.values.subagentTiming?.active) found('subagent');
-      }),
-      session.agentAvailable
-        ? read.goal(session.sessionId, current).then((goal) => {
-            if (goal?.phase === 'active' && goal.activation === 'armed')
-              found('goal');
-          })
-        : undefined,
-    ]);
+    const reads = await Promise.allSettled(
+      ordered.slice(offset, offset + 2).flatMap((session) => [
+        read.jobs(session.sessionId, current).then((frame) => {
+          if (hasActiveJob(frame)) found('job');
+        }),
+        read.projections(session.sessionId, current).then((view) => {
+          if (view?.kind !== 'sequenced')
+            throw new TypeError('Native projections unavailable');
+          found(pendingWork(view.values.inbox));
+          if (view.values.subagentTiming?.active) found('subagent');
+        }),
+        session.agentAvailable
+          ? read.goal(session.sessionId, current).then((goal) => {
+              if (goal?.phase === 'active' && goal.activation === 'armed')
+                found('goal');
+            })
+          : undefined,
+      ]),
+    );
     signal.throwIfAborted();
     if (work.size) return { work, complete: false };
     if (reads.some(({ status }) => status === 'rejected')) complete = false;

@@ -163,7 +163,8 @@ const dispatchCheckTimeoutMs = 3_000;
 /** A8 binds this to the actual native inbox and A3 supervisor. Use task.id as
  * execution identity and task.attempt.attemptId for the exact attempted write.
  * A failed transport, timeout or lost caller is never a not-accepted receipt.
- * observe is read-only; not-accepted requires positive no-effect proof. A
+ * observe may retire native helper reminders with exact terminal evidence;
+ * not-accepted requires positive no-effect proof. A
  * recovery accepted means hosted by the current generation. A
  * checkpoint must prove the durable native position and resolved side effects.
  * resume continues that checkpoint without replaying the original input. */
@@ -176,7 +177,7 @@ type PromptAuthority = Pick<
   sessionStarted?: boolean;
   withInboxAuthority?<T>(
     send: (active: AbortSignal, tx: EmployeeInboxTransaction) => Promise<T>,
-    offer?: 'exact-job',
+    offer?: 'exact-job' | 'prepare-exact-job',
   ): Promise<T>;
 };
 
@@ -349,6 +350,7 @@ export function createEmployeeTaskDispatcher(input: {
     { ticket: DEntryTaskClaim; proof: DEntryTaskNoAcceptance }
   >();
   const offering = new Set<string>();
+  const terminalPhases = new Map<string, string>();
   const dispatchChecks = new Map<
     string,
     {
@@ -533,13 +535,43 @@ export function createEmployeeTaskDispatcher(input: {
     proof: DEntryTaskNoAcceptance,
   ) {
     return proof.receiptId && !proof.retryable
-      ? queue.terminal(host, task, 'failed', proof.receiptId)
+      ? settleTerminal(task, 'failed', proof.receiptId)
       : queue.unsent(
           host,
           task,
           proof.retryable && task.input[dispatchReplayedKey] !== true,
           proof.receiptId ?? undefined,
         );
+  }
+
+  async function settleTerminal(
+    task: DEntryTaskClaim,
+    outcome: 'succeeded' | 'failed',
+    receiptId: string,
+    acceptance?: DEntryTaskNativeAcceptance,
+    terminalTurn?: number,
+  ) {
+    const attemptId = task.attempt?.attemptId;
+    const settled = await queue.terminal(
+      host,
+      task,
+      outcome,
+      receiptId,
+      acceptance,
+      terminalTurn,
+      (stage) => {
+        const phase = `${attemptId}:${stage}`;
+        if (terminalPhases.get(task.id) === phase) return;
+        terminalPhases.set(task.id, phase);
+        console.info('[person-vm] account task terminal deferred', {
+          executionId: task.id,
+          attemptId,
+          stage,
+        });
+      },
+    );
+    if (settled) terminalPhases.delete(task.id);
+    return settled;
   }
 
   async function observeInbox(
@@ -783,8 +815,7 @@ export function createEmployeeTaskDispatcher(input: {
         if (retired) {
           assertWitness(armed, retired);
           assertDEntryTaskNativeAcceptance(retired.acceptance);
-          await queue.terminal(
-            host,
+          await settleTerminal(
             armed,
             retired.kind,
             retired.receiptId,
@@ -998,8 +1029,7 @@ export function createEmployeeTaskDispatcher(input: {
         case 'succeeded':
         case 'failed':
           assertDEntryTaskNativeAcceptance(observed.acceptance);
-          await queue.terminal(
-            host,
+          await settleTerminal(
             task,
             observed.kind,
             observed.receiptId,
@@ -1050,8 +1080,7 @@ export function createEmployeeTaskDispatcher(input: {
     if (observed.kind !== 'succeeded' && observed.kind !== 'failed') return;
     assertWitness(task, observed);
     assertDEntryTaskNativeAcceptance(observed.acceptance);
-    await queue.terminal(
-      host,
+    await settleTerminal(
       task,
       observed.kind,
       observed.receiptId,
@@ -1168,6 +1197,11 @@ export function createEmployeeTaskDispatcher(input: {
             task.state === 'uncertain' ||
             (task.source === 'delegation' && task.state === 'dispatching')),
       );
+      if (!wantedIds && terminalPhases.size) {
+        const observing = new Set(observedAttempts.map(({ id }) => id));
+        for (const id of terminalPhases.keys())
+          if (!observing.has(id)) terminalPhases.delete(id);
+      }
       async function observe(task: DEntryTaskClaim, active: AbortSignal) {
         active.throwIfAborted();
         if (offering.has(task.id)) return;
@@ -1315,8 +1349,7 @@ export function createEmployeeTaskDispatcher(input: {
       if (receipt.kind !== 'succeeded' && receipt.kind !== 'failed')
         throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
       assertDEntryTaskNativeAcceptance(receipt.acceptance);
-      return queue.terminal(
-        host,
+      return settleTerminal(
         task,
         receipt.kind,
         receipt.receiptId,

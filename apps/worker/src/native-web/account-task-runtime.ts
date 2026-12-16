@@ -980,7 +980,18 @@ export function createAccountTaskRuntime(input: {
       const checking = receiptWait.signal;
       const wake = createTaskWake();
       let waiters: Set<Wake> | undefined;
+      function subscribe(id: string) {
+        const firstWaiter = receipts.size === 0;
+        const registered = receipts.get(id) ?? new Set<Wake>();
+        receipts.set(id, registered);
+        registered.add(wake);
+        if (firstWaiter) receiptWake.pulse();
+        return registered;
+      }
       try {
+        // A ticket just returned by enqueue is ours to subscribe to before
+        // reading. Reconnect lookups first prove the caller's access to it.
+        if (!options?.lookup && taskId) waiters = subscribe(taskId);
         for (;;) {
           checking.throwIfAborted();
           const revision = wake.snapshot();
@@ -1009,11 +1020,7 @@ export function createAccountTaskRuntime(input: {
               result,
             });
           if (!waiters) {
-            const firstWaiter = receipts.size === 0;
-            waiters = receipts.get(taskId) ?? new Set<Wake>();
-            receipts.set(taskId, waiters);
-            waiters.add(wake);
-            if (firstWaiter) receiptWake.pulse();
+            waiters = subscribe(taskId);
             // Re-read after subscribing to cover an acceptance committed
             // between discovery of the task and registration of this waiter.
             continue;

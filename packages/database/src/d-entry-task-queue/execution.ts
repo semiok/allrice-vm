@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type { ISql, TransactionSql } from 'postgres';
 import {
   D_ENTRY_DELEGATION_ACTIVE_TASK_LIMIT,
@@ -43,8 +44,28 @@ import type {
 } from './types.ts';
 
 import { dispatchReplayedKey } from './types.ts';
-import { steerAttemptKey } from './steer.ts';
+import {
+  readAdmittedSteers,
+  readSteerAttempt,
+  readSteeredInto,
+  steerAttemptKey,
+  steeredIntoKey,
+} from './steer.ts';
 import { stageDEntryTaskWake } from './wakeups.ts';
+
+type TerminalDeferred =
+  | 'already-settled'
+  | 'evidence-changed'
+  | 'a5-or-external-effects-pending'
+  | 'a2-writes-pending';
+
+type InterruptedSteer = {
+  taskId: string;
+  requestId: string;
+  scopeId: string;
+  messageId: string;
+  cursor: number;
+};
 
 function predecessorTasks(sql: ISql, host: DEntryTaskHost) {
   return sql`from allrice_d_entry_task_queue
@@ -109,6 +130,7 @@ export function createExecutionMethods(
     ticket: DEntryTaskClaim,
     { from, to }: QueueTransition,
     options: TransitionOptions = {},
+    deferTerminal?: (stage: TerminalDeferred) => void,
   ) {
     return hostTransaction(host, async (writer, quotaLimit) => {
       const { tx } = writer;
@@ -124,7 +146,19 @@ export function createExecutionMethods(
         options,
         quotaLimit,
       );
-      if (!previous) return null;
+      if (!previous) {
+        if (deferTerminal && ticket.attempt) {
+          const [settled] = await tx`select 1 from allrice_d_entry_task_queue
+            where id=${ticket.id} and person_id=${host.personId}
+              and organization_id=${host.organizationId} and vm_id=${host.vmId}
+              and native_session_id=${ticket.nativeSessionId}
+              and native_attempt_id=${ticket.attempt.attemptId}
+              and native_generation=${ticket.attempt.generation}
+              and state in ('succeeded','failed','cancelled')`;
+          if (settled) deferTerminal('already-settled');
+        }
+        return null;
+      }
       if (
         options.unconfirmedDispatch &&
         ((previous.source !== 'prompt' && previous.source !== 'delegation') ||
@@ -151,6 +185,16 @@ export function createExecutionMethods(
         !matchesCurrentUncertainDispatch(previous, host)
       )
         return null;
+      if (
+        options.matchAttemptOnly &&
+        options.acceptance &&
+        previous.source === 'prompt' &&
+        !isDeepStrictEqual(
+          readAdmittedSteers(previous.input),
+          readAdmittedSteers(ticket.input),
+        )
+      )
+        return null;
       if (options.confirmExternalEffects) {
         const [
           { hasUnsettledDEntryRootEffects },
@@ -170,24 +214,31 @@ export function createExecutionMethods(
           current.noAcceptance?.retryable === false &&
           current.noAcceptance.receiptId === options.receiptId;
         if (
-          (await hasUnsettledDEntryRootEffects(
+          await hasUnsettledDEntryRootEffects(
             tx,
             current,
             to === 'succeeded' &&
               (previous.source === 'prompt' ||
                 previous.source === 'delegation') &&
               previous.state === 'running',
-          )) ||
-          (!rejectedBeforeAcceptance &&
-            (await hasUnfinishedDEntryTaskWrites(
-              tx,
-              host,
-              current,
-              options.closeUnconfirmedDispatch === true ||
-                isCurrentDEntryInboxDispatch(host, current),
-            )))
-        )
+          )
+        ) {
+          deferTerminal?.('a5-or-external-effects-pending');
           return null;
+        }
+        if (
+          !rejectedBeforeAcceptance &&
+          (await hasUnfinishedDEntryTaskWrites(
+            tx,
+            host,
+            current,
+            options.closeUnconfirmedDispatch === true ||
+              isCurrentDEntryInboxDispatch(host, current),
+          ))
+        ) {
+          deferTerminal?.('a2-writes-pending');
+          return null;
+        }
       }
       if (
         options.acceptance &&
@@ -617,6 +668,7 @@ export function createExecutionMethods(
       receiptId: string,
       acceptance?: DEntryTaskNativeAcceptance,
       terminalTurn?: number,
+      onDeferred?: (stage: TerminalDeferred) => void,
     ) {
       if (
         terminalTurn !== undefined &&
@@ -626,18 +678,142 @@ export function createExecutionMethods(
       if (!ticket.attempt || !receiptId || receiptId.length > 256)
         throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
       if (acceptance) assertDEntryTaskNativeAcceptance(acceptance);
-      return Boolean(
-        await change(host, ticket, queueTransitions[outcome], {
-          receiptId,
-          acceptance,
-          matchAttemptOnly: true,
-          confirmExternalEffects: true,
-          clearCheckpoint: true,
-          ...(terminalTurn !== undefined && {
-            terminalTurn,
-          }),
-        }),
+      let deferred: TerminalDeferred = 'evidence-changed';
+      const settled = Boolean(
+        await change(
+          host,
+          ticket,
+          queueTransitions[outcome],
+          {
+            receiptId,
+            acceptance,
+            matchAttemptOnly: true,
+            confirmExternalEffects: true,
+            clearCheckpoint: true,
+            ...(terminalTurn !== undefined && {
+              terminalTurn,
+            }),
+          },
+          onDeferred &&
+            ((stage) => {
+              deferred = stage;
+            }),
+        ),
       );
+      if (!settled) onDeferred?.(deferred);
+      return settled;
+    },
+
+    /** Return a witnessed unclaimed steer to its original queue item. The
+     * stopped parent still owns the Session slot until normal A4 settlement. */
+    async requeueInterruptedSteers(
+      host: DEntryTaskHost,
+      ticket: DEntryTaskClaim,
+      receipts: readonly InterruptedSteer[],
+      signal: AbortSignal,
+    ) {
+      signal.throwIfAborted();
+      const original = ticket.attempt;
+      if (
+        ticket.source !== 'prompt' ||
+        !original?.messageId ||
+        !receipts.length ||
+        receipts.some(({ taskId }) => taskId === ticket.id)
+      )
+        return false;
+      const ids = [ticket.id, ...receipts.map(({ taskId }) => taskId)];
+      const result = await hostTransaction(
+        host,
+        async ({ tx }) => {
+          const rows = await tx<Row[]>`select * from allrice_d_entry_task_queue
+          where id in ${tx(ids)} and person_id=${host.personId}
+            and organization_id=${host.organizationId} and vm_id=${host.vmId}
+            and native_session_id=${ticket.nativeSessionId} and source='prompt'
+          order by id for update`;
+          const byId = new Map(rows.map((row) => [row.id, row]));
+          const target = byId.get(ticket.id);
+          if (
+            !target ||
+            target.claim_id !== ticket.claimId ||
+            target.claim_generation !== host.generation ||
+            target.claim_instance_id !== host.instanceId ||
+            Number(target.claim_epoch) !== host.leaseEpoch ||
+            target.native_attempt_id !== original.attemptId ||
+            target.native_generation !== original.generation ||
+            target.native_instance_id !== original.instanceId ||
+            Number(target.native_epoch) !== original.leaseEpoch ||
+            target.native_message_id !== original.messageId ||
+            target.native_cursor === null ||
+            Number(target.native_cursor) !== original.cursor
+          )
+            return null;
+          const admitted = readAdmittedSteers(target.input);
+          const restore: string[] = [];
+          for (const proof of receipts) {
+            const row = byId.get(proof.taskId);
+            const admission = admitted.find(
+              (item) =>
+                item.taskId === proof.taskId &&
+                item.requestId === proof.requestId &&
+                item.scopeId === proof.scopeId,
+            );
+            if (
+              !row ||
+              row.request_id !== proof.requestId ||
+              !admission ||
+              !row.login_session_id
+            )
+              return null;
+            const pending = readSteerAttempt(row.input);
+            const committed = readSteeredInto(row.input);
+            if (
+              row.state === 'cancelled' ||
+              (row.state === 'queued' && !pending && !row.native_attempt_id)
+            )
+              continue;
+            if (
+              !(
+                row.state === 'queued' &&
+                pending?.attemptId === proof.scopeId &&
+                pending.targetTaskId === ticket.id &&
+                pending.targetGeneration === original.generation &&
+                pending.loginSessionId === admission.loginSessionId &&
+                pending.targetMessageId === original.messageId
+              ) &&
+              // A successor writer can commit an orphaned steer ACK. The
+              // original admission scope and native splice still own it.
+              !(
+                row.state === 'succeeded' &&
+                row.native_attempt_id === proof.scopeId &&
+                committed?.taskId === ticket.id &&
+                committed.messageId === proof.messageId &&
+                committed.cursor === proof.cursor &&
+                row.native_message_id === proof.messageId &&
+                Number(row.native_cursor) === proof.cursor
+              )
+            )
+              return null;
+            restore.push(row.id);
+          }
+          if (!restore.length) return 'unchanged';
+          await tx`update allrice_d_entry_task_queue set state='queued', eligible_at='-infinity',
+            native_attempt_id=null, native_operation=null, native_instance_id=null, native_epoch=null,
+            native_generation=null, native_receipt_id=null, native_message_id=null, native_cursor=null,
+            input=input - ${steerAttemptKey}::text - ${steeredIntoKey}::text - 'teamReturnDismissed',
+            updated_at=clock_timestamp()
+          where id in ${tx(restore)}`;
+          await stageDEntryTaskWake(tx, {
+            personId: host.personId,
+            kind: 'ready',
+          });
+          return 'restored';
+        },
+        {
+          assertCommit: () => signal.throwIfAborted(),
+          shouldTouch: (result) => result === 'restored',
+        },
+      );
+      return result !== null;
     },
 
     /** A3 has fenced the predecessor before publishing this Host generation.
