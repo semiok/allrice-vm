@@ -92,10 +92,10 @@ type NativeInboxInspection = Pick<
   'events' | 'inheritedEventCount'
 >;
 
-function failedClaimedInput(
+function failedClaimedTurn(
   events: NativeInboxInspection['events'],
   messageId: string,
-  compactionAfter?: number,
+  prompt?: { after: number; managed: boolean },
 ) {
   const inbox = {
     'next-turn': [] as string[],
@@ -107,7 +107,7 @@ function failedClaimedInput(
   let stepped = false;
   let compactedBeforeStep = false;
   for (const event of events) {
-    if (compactionAfter !== undefined && event.type === 'session/end-seed') {
+    if (prompt && event.type === 'session/end-seed') {
       // Restoring the owner closes any old turn and keeps the pending inbox.
       // A recovered dispatch keeps its original message and acceptance cursor.
       turn = undefined;
@@ -122,9 +122,7 @@ function failedClaimedInput(
     }
     if (event.type === 'step/start' && event.data.turn === turn) stepped = true;
     if (
-      compactionAfter !== undefined &&
       event.type === 'compaction/start' &&
-      event.data.compactionId &&
       event.data.turn === turn &&
       claimed === turn &&
       claims === 1 &&
@@ -134,23 +132,37 @@ function failedClaimedInput(
     if (event.type === 'turn/end' && event.data.turn === turn) {
       if (claimed === turn) {
         const reason = event.data.reason.kind;
-        return compactionAfter === undefined
+        const managedBeforeStep = prompt?.managed && !stepped;
+        const abortedClaim =
+          reason === 'aborted' &&
+          managedBeforeStep &&
+          !inbox['next-turn'].includes(messageId) &&
+          !inbox['next-step'].includes(messageId) &&
+          !events.some(
+            (later) =>
+              later.seq > event.seq &&
+              later.type === 'agent/inbox/spliced' &&
+              later.data.inserted.some(({ id }) => id === messageId),
+          );
+        const failed = !prompt
           ? reason !== 'completed' && reason !== 'interrupted'
-          : compactedBeforeStep &&
-              (reason === 'aborted' ||
-                reason === 'error' ||
-                reason === 'blocked');
+          : claims === 1 &&
+            (abortedClaim ||
+              (compactedBeforeStep && reason === 'aborted') ||
+              ((compactedBeforeStep || managedBeforeStep) &&
+                (reason === 'error' || reason === 'blocked')));
+        return failed ? turn : undefined;
       }
       turn = undefined;
     }
     if (
       event.type !== 'agent/inbox/spliced' ||
-      (compactionAfter === undefined && event.data.target !== 'next-turn')
+      (!prompt && event.data.target !== 'next-turn')
     )
       continue;
     const { target, start, removedCount = 0, inserted, outcome } = event.data;
     const pending = inbox[target];
-    if (start < 0 || start + removedCount > pending.length) return false;
+    if (start < 0 || start + removedCount > pending.length) return;
     const removed = pending.splice(
       start,
       removedCount,
@@ -169,12 +181,11 @@ function failedClaimedInput(
       if (
         removed.length === 1 &&
         removed[0] === messageId &&
-        (compactionAfter === undefined || event.seq > compactionAfter)
+        (!prompt || event.seq > prompt.after)
       )
         claimed = turn;
     }
   }
-  return false;
 }
 
 export function nativeInboxFacts(
@@ -271,18 +282,31 @@ export function nativeInboxFacts(
       if (wanted.terminalDetails) terminalTurn = ended.data.turn;
     }
   } else if (messageId) {
-    if (
-      (wanted.source === 'delegation' &&
-        wanted.teamReturn === true &&
-        failedClaimedInput(events, messageId)) ||
-      (wanted.source === 'prompt' &&
-        insertion?.type === 'agent/inbox/spliced' &&
-        insertion.data.inserted.some(
-          (entry) => matchesInput(entry) && nativeRequestScope(entry.source),
-        ) &&
-        failedClaimedInput(inspection.events, messageId, accepted.seq))
-    )
+    let failedTurn: number | undefined;
+    if (wanted.source === 'delegation' && wanted.teamReturn === true)
+      failedTurn = failedClaimedTurn(events, messageId);
+    else if (
+      wanted.source === 'prompt' &&
+      insertion?.type === 'agent/inbox/spliced'
+    ) {
+      const source = insertion.data.inserted.find(matchesInput)?.source;
+      if (
+        source?.kind === 'user' &&
+        'rpcId' in source &&
+        nativeRequestScope(source)
+      )
+        failedTurn = failedClaimedTurn(inspection.events, messageId, {
+          after: insertion.seq,
+          managed:
+            !!source.principal &&
+            'managedTurn' in source.principal &&
+            source.principal.managedTurn === 2,
+        });
+    }
+    if (failedTurn !== undefined) {
       terminal = 'failed';
+      if (wanted.terminalDetails) terminalTurn = failedTurn;
+    }
   }
   return {
     messageId,

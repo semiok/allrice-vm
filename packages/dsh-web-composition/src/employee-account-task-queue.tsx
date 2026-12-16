@@ -16,7 +16,10 @@ import { NativeTaskQueueStatus } from '../../../apps/web/app/chatflow/4.0/native
 import { useNativeTaskQueue } from '../../../apps/web/lib/d-entry/use-native-task-queue';
 import type { EmployeeAccountSelection } from './employee-account-workbench';
 import type { AccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench';
-import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
+import {
+  accountFirstPromptDisplayPhase,
+  type AccountFirstPromptTracker,
+} from '../../../apps/web/lib/d-entry/account-first-prompt';
 import { Button, StatusNotice } from '@allrice/ui/workbench';
 import css from './employee-session-display.module.css';
 import { FirstPromptDisplay } from './employee-session-display';
@@ -452,6 +455,8 @@ export function bindEmployeeAccountTaskQueue(
       queueReady.add(active.root);
     }, [active, firstPrompt, durablePrompt, queue.view]);
     const requestId = localPrompt?.requestId ?? durablePrompt?.requestId;
+    const receipt =
+      durablePrompt?.requestId === requestId ? durablePrompt : undefined;
     const eventSource = active && ctx.sessions.binding(sessionId)?.eventSource;
     const received = useSyncExternalStore(
       eventSource ? (listener) => eventSource.subscribe(listener) : noSubscribe,
@@ -464,18 +469,16 @@ export function bindEmployeeAccountTaskQueue(
             .entries.some(
               ({ event }) =>
                 event.type === 'user/message' &&
+                event.data.source.kind === 'user' &&
                 'rpcId' in event.data.source &&
                 event.data.source.rpcId === requestId,
             ),
         ),
     );
-    const phase =
-      durablePrompt?.requestId === requestId &&
-      durablePrompt?.state === 'failed'
-        ? durablePrompt.nativeNotAccepted
-          ? 'rejected'
-          : 'failed'
-        : (localPrompt?.phase ?? (durablePrompt ? 'checking' : undefined));
+    const phase = accountFirstPromptDisplayPhase(
+      localPrompt ?? undefined,
+      receipt,
+    );
     useEffect(() => {
       if (!active || !firstPrompt || !localPrompt || !received) return;
       if (localPrompt.phase !== 'failed')
@@ -499,12 +502,12 @@ export function bindEmployeeAccountTaskQueue(
       };
     }, [active, firstPrompt, localPrompt]);
     const restored = useRef<string | undefined>(undefined);
-    const rejectedText = localPrompt?.text ?? durablePrompt?.text;
+    const promptText = localPrompt?.text ?? receipt?.text;
     useEffect(() => {
       if (
         !active ||
         phase !== 'rejected' ||
-        !rejectedText ||
+        !promptText ||
         restored.current === requestId
       )
         return;
@@ -523,7 +526,7 @@ export function bindEmployeeAccountTaskQueue(
           return;
         if (
           input.requestDraftInitialization(binding, {
-            prompt: rejectedText,
+            prompt: promptText,
           }) !== 'blocked'
         )
           restored.current = requestId;
@@ -536,7 +539,7 @@ export function bindEmployeeAccountTaskQueue(
         closed = true;
         off();
       };
-    }, [active, ctx, firstPrompt, phase, rejectedText, requestId, sessionId]);
+    }, [active, ctx, firstPrompt, phase, promptText, requestId, sessionId]);
     useLayoutEffect(() => {
       if (
         active &&
@@ -614,43 +617,39 @@ export function bindEmployeeAccountTaskQueue(
             </StatusNotice>
           </FirstPromptDisplay>
         )}
-        {!received &&
-          (phase === 'failed' ||
-            phase === 'checking' ||
-            phase === 'accepted') && (
-            <FirstPromptDisplay phase={phase}>
-              {!pendingSubmissions.some(
+        {(phase === 'checking' ||
+          phase === 'failed' ||
+          (!received && phase === 'accepted')) && (
+          <FirstPromptDisplay phase={phase}>
+            {!received &&
+              !pendingSubmissions.some(
                 (row) => row.requestId === requestId,
-              ) && (
-                <p data-role="user">
-                  {localPrompt?.text || durablePrompt?.text || '含附件的消息'}
-                </p>
+              ) && <p data-role="user">{promptText || '含附件的消息'}</p>}
+            <StatusNotice
+              className={css.promptNotice}
+              tone={phase === 'failed' ? 'danger' : 'neutral'}
+            >
+              {phase === 'failed'
+                ? '首条消息处理失败。'
+                : phase === 'checking'
+                  ? '正在核对首条消息…'
+                  : '消息已接收。'}
+              {phase === 'checking' && (
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => {
+                    if (active && firstPrompt)
+                      void firstPrompt.reconcile(active.root, active.signal);
+                    void refreshNow();
+                  }}
+                >
+                  核对状态
+                </Button>
               )}
-              <StatusNotice
-                className={css.promptNotice}
-                tone={phase === 'failed' ? 'danger' : 'neutral'}
-              >
-                {phase === 'failed'
-                  ? '首条消息处理失败。'
-                  : phase === 'checking'
-                    ? '正在核对首条消息…'
-                    : '消息已接收。'}
-                {phase === 'checking' && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    onClick={() => {
-                      if (active && firstPrompt)
-                        void firstPrompt.reconcile(active.root, active.signal);
-                      void refreshNow();
-                    }}
-                  >
-                    核对状态
-                  </Button>
-                )}
-              </StatusNotice>
-            </FirstPromptDisplay>
-          )}
+            </StatusNotice>
+          </FirstPromptDisplay>
+        )}
         <NativeTaskQueueStatus
           queue={queue}
           threadId={target.threadId}

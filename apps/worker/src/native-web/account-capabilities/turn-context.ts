@@ -42,6 +42,7 @@ type InvokedModel = {
 type ClaimedPreparation = {
   candidate: AccountTurnCandidate;
   messageId: string;
+  verified?: Promise<void>;
   caller?: AbortSignal;
   entered?: true;
   dispatched?: 'push' | 'pull';
@@ -54,10 +55,24 @@ type Claim = {
   session: Agent['session'];
   turn: number;
   preparation?: ClaimedPreparation;
-  preparationRejected?: true;
+  managed?: ClaimedPreparation;
+  preparationRejected?: string;
 };
-const stagedPreparationMs = 6_000;
+const legacyPreparationMs = 6_000;
 const stagedPreparationLimit = 32;
+const preparationMissing = 'D_ENTRY_ACCOUNT_TURN_PREPARATION_MISSING';
+export const accountTurnBindingMismatch =
+  'D_ENTRY_ACCOUNT_TURN_BINDING_MISMATCH';
+
+function isManagedOccurrence({ source }: NativeInput) {
+  return (
+    source.kind === 'user' &&
+    'rpcId' in source &&
+    source.principal?.kind === 'allrice-d-entry' &&
+    'managedTurn' in source.principal &&
+    source.principal.managedTurn === 2
+  );
+}
 
 function matchesOccurrence(
   candidate: AccountTurnCandidate,
@@ -104,6 +119,10 @@ export function createGuestTurnContext(input: {
     id: string,
     active: AbortSignal,
   ): Promise<LegacyBinding | null>;
+  readClaimBinding(
+    locator: AccountTurnLocator,
+    active: AbortSignal,
+  ): Promise<Binding>;
 }) {
   const prep = new WeakMap<Assembly, Preparation>();
   const legacyTurns = new WeakMap<
@@ -111,14 +130,16 @@ export function createGuestTurnContext(input: {
     Pick<Turn, 'agent' | 'session'>
   >();
   const dispatch = new AsyncLocalStorage<Dispatch>();
-  // One candidate per root, including a cold Session before DSH opens its
-  // Agent. A canceled offer can leave no native event to clear that candidate.
+  // Managed preparation belongs to an offer until DSH inserts it, then to
+  // that exact inbox message until claim/discard. The sender drops unsent
+  // offers. The optional legacy optimization still expires before a pull.
   const staged = new Map<
     string,
     {
-      expiresAt: number;
+      expiresAt?: number;
       agent?: Agent;
       session?: Agent['session'];
+      messageId?: string;
       candidate: AccountTurnCandidate;
     }
   >();
@@ -132,19 +153,14 @@ export function createGuestTurnContext(input: {
     return claim?.session === agent.session ? claim : undefined;
   }
 
-  function stagedFor(agent: Agent) {
-    const id = agent.session.id;
-    const pending = staged.get(id);
-    if (!pending) return;
-    if (
-      pending.expiresAt <= performance.now() ||
-      (pending.agent &&
-        (pending.agent !== agent || pending.session !== agent.session))
-    ) {
-      staged.delete(id);
-      return;
-    }
-    return pending.candidate;
+  function matchesAgent(
+    pending: NonNullable<ReturnType<typeof staged.get>>,
+    agent: Agent,
+  ) {
+    return (
+      !pending.agent ||
+      (pending.agent === agent && pending.session === agent.session)
+    );
   }
 
   function needsCurrentModel(wantsModel?: boolean) {
@@ -204,6 +220,30 @@ export function createGuestTurnContext(input: {
     return current;
   }
 
+  async function verifyClaim(turn: Turn, claim: Claim | undefined) {
+    if (claim?.preparationRejected) throw Error(claim.preparationRejected);
+    const prepared = claim?.managed;
+    if (!prepared || !('authority' in prepared.candidate)) return;
+    const { candidate } = prepared;
+    const binding = candidate.preparation.sessionBinding.binding;
+    input.assertCarrier?.(candidate);
+    input.assertBinding(turn.agent, binding);
+    prepared.verified ??= (async () => {
+      const current = await input.readClaimBinding(
+        candidate.locator,
+        turn.active,
+      );
+      if (!isDeepStrictEqual(current, binding))
+        throw Error(accountTurnBindingMismatch);
+    })();
+    await prepared.verified;
+    assertTurn(turn);
+    if (currentClaim(turn.agent) !== claim)
+      throw Error(accountTurnBindingMismatch);
+    input.assertCarrier?.(candidate);
+    input.assertBinding(turn.agent, binding);
+  }
+
   return {
     stage(
       agent: Agent | undefined,
@@ -218,11 +258,12 @@ export function createGuestTurnContext(input: {
         locator.sessionId !== binding.nativeSessionId ||
         (agent && locator.sessionId !== agent.session.id)
       )
-        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+        throw Error(accountTurnBindingMismatch);
       if (agent) input.assertBinding(agent, binding);
       const now = performance.now();
       for (const [id, pending] of staged)
-        if (pending.expiresAt <= now) staged.delete(id);
+        if (pending.expiresAt !== undefined && pending.expiresAt <= now)
+          staged.delete(id);
       const existing = staged.get(locator.sessionId);
       if (
         existing?.candidate.locator.scopeId === locator.scopeId ||
@@ -230,10 +271,16 @@ export function createGuestTurnContext(input: {
           currentClaim(agent)?.preparation?.candidate.locator.scopeId ===
             locator.scopeId)
       )
-        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-      if (!existing && staged.size >= stagedPreparationLimit) return false;
+        throw Error(accountTurnBindingMismatch);
+      if (
+        existing?.messageId ||
+        (!existing && staged.size >= stagedPreparationLimit)
+      )
+        return false;
       staged.set(locator.sessionId, {
-        expiresAt: now + stagedPreparationMs,
+        ...(!('authority' in candidate) && {
+          expiresAt: now + legacyPreparationMs,
+        }),
         agent,
         session: agent?.session,
         candidate,
@@ -241,43 +288,75 @@ export function createGuestTurnContext(input: {
       return true;
     },
     drop(locator: AccountTurnLocator) {
-      const pending = staged.get(locator.sessionId)?.candidate;
+      const pending = staged.get(locator.sessionId);
       if (
-        pending?.locator.scopeId === locator.scopeId &&
-        pending.locator.requestId === locator.requestId
+        pending &&
+        !pending.messageId &&
+        pending.candidate.locator.scopeId === locator.scopeId &&
+        pending.candidate.locator.requestId === locator.requestId
       )
         staged.delete(locator.sessionId);
+    },
+    inserted(agent: Agent, message: NativeInput) {
+      const pending = staged.get(agent.session.id);
+      if (
+        !pending ||
+        !('authority' in pending.candidate) ||
+        pending.messageId ||
+        !matchesAgent(pending, agent) ||
+        !matchesOccurrence(pending.candidate, message)
+      )
+        return;
+      pending.agent = agent;
+      pending.session = agent.session;
+      pending.messageId = message.id;
     },
     claim(agent: Agent, message: NativeInput, turn: number) {
       if (isNativeTurnAdvisory(message)) return;
       const prior = currentClaim(agent);
-      const pending = stagedFor(agent);
-      const matching = pending && matchesOccurrence(pending, message);
-      const source = message.source;
-      // The authenticated native inbox source survives both staging eviction
-      // and a retained-log restart. Absence of the candidate is a rejection.
+      const pending = staged.get(agent.session.id);
+      const managed = isManagedOccurrence(message);
+      const expired =
+        pending?.expiresAt !== undefined &&
+        pending.expiresAt <= performance.now();
+      const matching =
+        pending &&
+        !expired &&
+        matchesAgent(pending, agent) &&
+        matchesOccurrence(pending.candidate, message) &&
+        (!managed || pending.messageId === message.id);
       const rejected =
-        !matching &&
-        source.kind === 'user' &&
-        'rpcId' in source &&
-        source.principal?.kind === 'allrice-d-entry' &&
-        'managedTurn' in source.principal &&
-        source.principal.managedTurn === 2;
-      if (matching) staged.delete(agent.session.id);
+        managed && !matching
+          ? pending
+            ? accountTurnBindingMismatch
+            : preparationMissing
+          : undefined;
+      if (matching || expired) staged.delete(agent.session.id);
+      const preparation = matching
+        ? { candidate: pending.candidate, messageId: message.id }
+        : undefined;
       if (prior?.turn === turn) {
         // A turn with more than one claimed input has its own read path.
         prior.preparation = undefined;
-        prior.preparationRejected = undefined;
+        prior.preparationRejected ??= rejected;
+        if (managed && preparation) {
+          if (prior.managed)
+            prior.preparationRejected ??= accountTurnBindingMismatch;
+          else prior.managed = preparation;
+        }
         return;
       }
       claimed.set(agent, {
         session: agent.session,
         turn,
-        ...(rejected && { preparationRejected: true }),
-        preparation: matching
-          ? { candidate: pending, messageId: message.id }
-          : undefined,
+        ...(rejected && { preparationRejected: rejected }),
+        preparation,
+        ...(managed && { managed: preparation }),
       });
+    },
+    async verifyClaim(agent: Agent, turn: number, caller: AbortSignal) {
+      const claim = currentClaim(agent);
+      if (claim?.turn === turn) await verifyClaim(begin(agent, caller), claim);
     },
     enter(
       agent: Agent,
@@ -356,8 +435,7 @@ export function createGuestTurnContext(input: {
       model: InvokedModel,
     ) {
       const claim = currentClaim(agent);
-      if (claim?.preparationRejected)
-        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      if (claim?.preparationRejected) throw Error(claim.preparationRejected);
       const prepared = claim?.preparation;
       if (
         !prepared ||
@@ -400,9 +478,19 @@ export function createGuestTurnContext(input: {
       };
     },
     discard(agent: Agent, message: NativeInput) {
-      const pending = stagedFor(agent);
-      if (pending && matchesOccurrence(pending, message))
+      const pending = staged.get(agent.session.id);
+      if (
+        pending &&
+        matchesAgent(pending, agent) &&
+        (!pending.messageId || pending.messageId === message.id) &&
+        matchesOccurrence(pending.candidate, message)
+      )
         staged.delete(agent.session.id);
+    },
+    retire(agent: Agent) {
+      if (staged.get(agent.session.id)?.agent === agent)
+        staged.delete(agent.session.id);
+      claimed.delete(agent);
     },
     finishTurn(agent: Agent, turn: number) {
       if (currentClaim(agent)?.turn === turn) claimed.delete(agent);
@@ -425,8 +513,7 @@ export function createGuestTurnContext(input: {
       }
       const turn = begin(agent, signal, owner);
       const claim = currentClaim(agent);
-      if (claim?.preparationRejected)
-        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      await verifyClaim(turn, claim);
       const candidate = claim?.preparation;
       const pushed =
         candidate &&
@@ -563,6 +650,7 @@ export function createGuestTurnContext(input: {
     ) {
       if (!input.eligible(agent)) return finish(await configure());
       const turn = { ...begin(agent, signal, owner), configuring: true };
+      await verifyClaim(turn, currentClaim(agent));
       let config: T;
       try {
         config = await dispatch.run(turn, configure);
@@ -573,8 +661,7 @@ export function createGuestTurnContext(input: {
       // Complete binding and model authorization after inner configuration.
       assertTurn(turn);
       const claim = currentClaim(agent);
-      if (claim?.preparationRejected)
-        throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+      if (claim?.preparationRejected) throw Error(claim.preparationRejected);
       const prepared = claim?.preparation;
       const pushed =
         prepared?.caller === signal &&

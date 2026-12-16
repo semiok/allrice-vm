@@ -174,6 +174,56 @@ it('retains the accepted native tool scope after PostgreSQL loses the transactio
   await vi.waitFor(() => expect(closeActivity).toHaveBeenCalledOnce());
 });
 
+it('keeps the original scope through both a lost offer reply and observer disconnect', async () => {
+  const native = deferredPromptFact<'ended'>();
+  const journal = deferredPromptFact<void>();
+  const closeActivity = vi.fn(async () => {});
+  const closeObserver = vi.fn(async () => {});
+  const { signal } = new AbortController();
+  const owner = {
+    modelAdapterId: 'fixture-model',
+    revoked: signal,
+    acquirePrincipal: () => ({ run: async () => ({}), close: closeActivity }),
+    observeAccountPrompt: () => ({
+      ready: Promise.resolve(),
+      settled: native.promise,
+      close: closeObserver,
+    }),
+  } as unknown as Parameters<typeof withAccountPromptScope>[0];
+  const send = vi.fn<Parameters<typeof withAccountPromptScope>[6]>(
+    async (_scope, _observer, _accepted, begin, retain) => {
+      begin(signal);
+      retain();
+      throw Error('fixture lost the offer ACK');
+    },
+  );
+  await expect(
+    withAccountPromptScope(
+      owner,
+      {
+        access: 'execute',
+        scopeId: 'original-scope',
+        root: { nativeSessionId: 'fixture-root' },
+      } as DEntryPrincipalIssue,
+      {} as RequestContext,
+      'original-request',
+      { memory: true },
+      signal,
+      send,
+      signal,
+      journal.promise,
+    ),
+  ).rejects.toThrow('fixture lost the offer ACK');
+  native.reject(Error('fixture observation disconnected'));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  expect(closeActivity).not.toHaveBeenCalled();
+  expect(closeObserver).not.toHaveBeenCalled();
+  journal.resolve();
+  await vi.waitFor(() => expect(closeActivity).toHaveBeenCalledOnce());
+  expect(closeObserver).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledOnce();
+});
+
 it.each(['scope', 'observer'] as const)(
   'opens both preparations and waits for the %s before offering the prompt',
   async (last) => {

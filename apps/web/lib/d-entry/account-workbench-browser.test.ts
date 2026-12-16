@@ -889,29 +889,37 @@ describe('account workbench browser focus', () => {
         });
       });
       vi.stubGlobal('fetch', send);
-      const response = await transport.fetch('api/session/prompt', {
-        method: 'POST',
-        body: JSON.stringify({
-          type: 'client-request',
-          method: 'session/prompt',
-          rpcId: 'prompt-rpc',
-          payload: { args: { request } },
-        }),
-      });
-      expect(response.status).toBe(200);
-      expect(await response.json()).toMatchObject({
-        result: { value: { accepted: true } },
-      });
-      if (tracked)
-        expect(workbench.firstPrompt!.read(root)).toMatchObject({
-          requestId,
-          phase: 'accepted',
+      const timers = vi.spyOn(globalThis, 'setTimeout');
+      try {
+        const response = await transport.fetch('api/session/prompt', {
+          method: 'POST',
+          body: JSON.stringify({
+            type: 'client-request',
+            method: 'session/prompt',
+            rpcId: 'prompt-rpc',
+            payload: { args: { request } },
+          }),
         });
-      expect(send).toHaveBeenCalledTimes(2);
-      expect(
-        JSON.parse(JSON.parse(String(send.mock.calls[0]![1].body)).envelope)
-          .payload.args.request,
-      ).toEqual(request);
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({
+          result: { value: { accepted: true } },
+        });
+        if (tracked)
+          expect(workbench.firstPrompt!.read(root)).toMatchObject({
+            requestId,
+            phase: 'accepted',
+          });
+        expect(send).toHaveBeenCalledTimes(2);
+        expect(
+          JSON.parse(JSON.parse(String(send.mock.calls[0]![1].body)).envelope)
+            .payload.args.request,
+        ).toEqual(request);
+        expect(timers.mock.calls.some(([, ms]) => ms === 1_000)).toBe(
+          result === 'response-lost' || result === 'proxy-timeout',
+        );
+      } finally {
+        timers.mockRestore();
+      }
     },
   );
 

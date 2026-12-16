@@ -451,10 +451,12 @@ const inputs = {
   select: accountSelectSchema.extend({
     organizationId,
     portalExpiresAt: z.int().positive().optional(),
+    timingId: z.uuidv4().optional(),
   }),
   rpc: accountRpcSchema.safeExtend({
     organizationId,
     workspaceId: UuidSchema.optional(),
+    timingId: z.uuidv4().optional(),
   }),
   'session-change': accountSessionChangeSchema.extend({
     portalExpiresAt: z.int().positive().optional(),
@@ -583,9 +585,10 @@ export interface DEntryAccountDocument {
       assertLive: () => void,
     ) => void,
   ): Promise<z.infer<typeof DEntryDelegationTeamSchema>>;
+  readonly selectionChecksCurrent?: true;
   select(
     context: RequestContext,
-    input: z.infer<typeof accountSelectSchema>,
+    input: z.infer<typeof accountSelectSchema> & { timingId?: string },
     signal: AbortSignal,
     publish?: (
       receipt: z.infer<typeof accountSelectReceiptSchema>,
@@ -1069,6 +1072,7 @@ export function createDEntryAccountWorkbenchHandlers(
       caller: AbortSignal,
       options?: { observe: true } | { recordActivity: true },
       project?: AccountMuxProjection,
+      selecting = false,
     ) {
       using checkLink = createLinkedAbortSignal([active, caller]);
       const check = checkLink.signal;
@@ -1099,6 +1103,10 @@ export function createDEntryAccountWorkbenchHandlers(
         current.actor.id !== document!.personId
       )
         throw denied();
+      if (selecting && document!.selectionChecksCurrent && !project) {
+        check.throwIfAborted();
+        return current;
+      }
       try {
         if (project)
           await document!.assertCurrent(
@@ -1191,6 +1199,7 @@ export function createDEntryAccountWorkbenchHandlers(
     )
       return false;
     const receivedAtPeerEpoch = peerEpoch;
+    const receivedAt = performance.now();
     const attachmentRequestId = upload ? randomUUID() : undefined;
     const renewable =
       operation === 'rpc' ||
@@ -1766,6 +1775,22 @@ export function createDEntryAccountWorkbenchHandlers(
           ? createLinkedAbortSignal([service], { timeoutMs: 60_000 })
           : undefined;
       const promptRpc = rpc?.endpoint === 'session/prompt';
+      const timingId =
+        selectionRequest?.timingId ?? (promptRpc ? rpc.timingId : undefined);
+      const measure = (checkpoint: string, status?: number) => {
+        if (timingId)
+          console.info('[d-entry.action-timing]', {
+            timingId,
+            stage: promptRpc
+              ? rpc.promptReceipt
+                ? 'worker-lookup'
+                : 'worker-prompt'
+              : 'worker-select',
+            checkpoint,
+            elapsedMs: Math.round(performance.now() - receivedAt),
+            ...(status !== undefined && { status }),
+          });
+      };
       // Leave time within the HTTP budget for final authorization/publication.
       const promptReceiptDeadline = promptRpc
         ? performance.now() + 8_000
@@ -1838,7 +1863,15 @@ export function createDEntryAccountWorkbenchHandlers(
       if (renewable) loss = { revoked: document.revoked, renew };
       const authorize = (checking: AbortSignal) =>
         current(checking, observedNavigation ? { observe: true } : undefined);
-      const login = await authorize(active);
+      const login = selectionRequest
+        ? await current(
+            active,
+            observedNavigation ? { observe: true } : undefined,
+            undefined,
+            true,
+          )
+        : await authorize(active);
+      measure('authorized');
       if (
         requestedWorkspace &&
         requestedWorkspace !== document.scope.workspaceId
@@ -2143,11 +2176,13 @@ export function createDEntryAccountWorkbenchHandlers(
           }
         }
       } else if (selectionRequest) {
-        const { accountId, selection, operationId } = selectionRequest;
+        const { accountId, selection, operationId, timingId } =
+          selectionRequest;
         const input = {
           accountId,
           selection,
           operationId,
+          ...(timingId && { timingId }),
           ...(navigation && { navigation }),
         };
         if (input.selection.workspaceId !== document.scope.workspaceId)
@@ -2186,6 +2221,7 @@ export function createDEntryAccountWorkbenchHandlers(
                     throw accountWorkbenchClientDisconnected;
                   focus.assert();
                   commitSelection();
+                  measure('publication-ready');
                 },
               },
             );
@@ -2383,6 +2419,7 @@ export function createDEntryAccountWorkbenchHandlers(
           promptReceiptDeadline === undefined
             ? await document.rpc(login, rpc, active)
             : await document.rpc(login, rpc, active, promptReceiptDeadline);
+        measure('receipt', reply.status);
         if (teamRead) teamRead.phase = 'delivery';
         const guard = accountResponseGuard.get(reply);
         let writing = false;
@@ -2419,6 +2456,7 @@ export function createDEntryAccountWorkbenchHandlers(
                 'cache-control': 'private, no-store',
               })
               .end(body, guard ? release : undefined);
+            measure('published', reply.status);
             writing = Boolean(guard);
           };
           const previewGuard =

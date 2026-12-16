@@ -1,5 +1,8 @@
 import { afterEach, expect, it, vi } from 'vitest';
-import { createAccountFirstPromptTracker } from './account-first-prompt';
+import {
+  accountFirstPromptDisplayPhase,
+  createAccountFirstPromptTracker,
+} from './account-first-prompt';
 import type { AccountWorkbenchRoot } from './account-workbench';
 
 function fixture(
@@ -139,6 +142,112 @@ it('does not restore a duplicate draft when the native message beats a lost send
   expect(tracker.finish(root, 'original')).toBe(true);
   expect(tracker.read(root)).toBeUndefined();
 });
+
+it('keeps a received first question eligible for receipt checking until its same request fails', async () => {
+  const { tracker, root } = fixture();
+  tracker.restore(root, {
+    requestId: 'original',
+    text: '确认首条消息结果',
+    state: 'running',
+    nativeAccepted: true,
+  });
+  tracker.restore(root, {
+    requestId: 'original',
+    text: '确认首条消息结果',
+    state: 'uncertain',
+    nativeAccepted: true,
+  });
+  tracker.observed(root, 'original');
+  tracker.restore(root, {
+    requestId: 'unrelated',
+    text: '其他任务',
+    state: 'failed',
+    nativeAccepted: true,
+  });
+  expect(tracker.read(root)).toMatchObject({
+    requestId: 'original',
+    phase: 'checking',
+  });
+  const fetch = vi.fn(async () =>
+    Response.json({
+      receipt: { requestId: 'original', state: 'failed', nativeAccepted: true },
+    }),
+  );
+  vi.stubGlobal('fetch', fetch);
+  await tracker.reconcile(root, new AbortController().signal);
+  expect(tracker.read(root)).toMatchObject({
+    requestId: 'original',
+    phase: 'failed',
+    confirmedFailure: true,
+  });
+  for (const state of ['uncertain', 'running'] as const) {
+    expect(
+      accountFirstPromptDisplayPhase(tracker.read(root), {
+        requestId: 'original',
+        state,
+        nativeAccepted: true,
+      }),
+    ).toBe('failed');
+  }
+  expect(tracker.wasAccepted(root)).toBe(true);
+  expect(fetch).toHaveBeenCalledOnce();
+});
+
+it.each(['uncertain', 'recovering'] as const)(
+  'keeps the same first prompt under %s receipt checking when its late send response arrives',
+  async (state) => {
+    const { tracker, root } = fixture();
+    let resolveReply!: (response: Response) => void;
+    const reply = new Promise<Response>((resolve) => {
+      resolveReply = resolve;
+    });
+    const send = vi.fn(() => reply);
+    const text = '保留同一条首问';
+    expect(tracker.begin(root, 'original', text)).toBe(true);
+    const dispatched = tracker.dispatch(root, 'original', 'rpc', send);
+    tracker.observed(root, 'original');
+    tracker.restore(root, {
+      requestId: 'original',
+      text,
+      state,
+      nativeAccepted: true,
+    });
+    const duringSend = tracker.read(root)?.phase;
+    resolveReply(
+      Response.json({
+        type: 'server-response',
+        rpcId: 'rpc',
+        result: { ok: true, value: { accepted: true } },
+      }),
+    );
+    await dispatched;
+    expect(duringSend).toBe('checking');
+    expect(tracker.finish(root, 'original')).toBe(true);
+    expect(tracker.read(root)).toMatchObject({
+      requestId: 'original',
+      phase: 'checking',
+    });
+
+    const fetch = vi.fn(async () =>
+      Response.json({
+        receipt: {
+          requestId: 'original',
+          state: 'failed',
+          nativeAccepted: true,
+        },
+      }),
+    );
+    vi.stubGlobal('fetch', fetch);
+    await tracker.reconcile(root, new AbortController().signal);
+    expect(tracker.read(root)).toMatchObject({
+      requestId: 'original',
+      phase: 'failed',
+      confirmedFailure: true,
+    });
+    expect(send).toHaveBeenCalledOnce();
+    expect(fetch).toHaveBeenCalledOnce();
+  },
+);
 
 it('withdraws a recovered body with the queue grant and refuses to restore it again', () => {
   const { tracker, root } = fixture();

@@ -373,6 +373,7 @@ export async function readDEntryAccountDirectory(
   signal: AbortSignal,
   options: {
     allowArchivedAnchor?: boolean;
+    requireActiveAnchor?: true;
     retainThreadId?: string;
     transaction?: TransactionSql;
     cursor?: string;
@@ -381,21 +382,27 @@ export async function readDEntryAccountDirectory(
   } = {},
 ) {
   const sql = options.transaction ?? getDatabase();
+  const accountWorkspaceOnly =
+    options.allowArchivedAnchor || options.requireActiveAnchor;
+  if (
+    accountWorkspaceOnly &&
+    (!selection.threadId || context.actor.type !== 'user')
+  )
+    throw denied();
   if (options.allowArchivedAnchor) {
     // A document can still show its directory after archiving its current
     // thread. The anchor must still name the original private A1 root.
-    if (!selection.threadId || context.actor.type !== 'user') throw denied();
     const [origin] = await sql`select thread_id
       from allrice_d_entry_employee_sessions where vm_id=${vmId}
         and organization_id=${context.organizationId} and person_id=${context.actor.id}
         and workspace_id=${selection.workspaceId} and employee_instance_id=${selection.employeeInstanceId}
-        and thread_id=${selection.threadId} and parent_native_session_id is null`;
+        and thread_id=${selection.threadId!} and parent_native_session_id is null`;
     if (!origin) throw new DataAccessError('not_found');
   }
   const { workspace, roots, nextCursor } =
     await readDEntryEmployeeDirectoryProjection(
       context,
-      options.allowArchivedAnchor
+      accountWorkspaceOnly
         ? {
             workspaceId: selection.workspaceId,
             employeeInstanceId: selection.employeeInstanceId,
@@ -404,7 +411,7 @@ export async function readDEntryAccountDirectory(
       signal,
       {
         accountVmId: vmId,
-        accountWorkspaceOnly: options.allowArchivedAnchor,
+        accountWorkspaceOnly,
         anchorThreadId: selection.threadId ?? null,
         retainThreadId: options.retainThreadId,
         transaction: options.transaction,
@@ -414,6 +421,17 @@ export async function readDEntryAccountDirectory(
       },
     );
   signal.throwIfAborted();
+  // The selection page already joins current authorized roots to the exact
+  // thread. Only the separate archived-anchor path needs its own origin read.
+  if (
+    options.requireActiveAnchor &&
+    !roots.some(
+      (root) =>
+        root.threadId === selection.threadId &&
+        root.employeeInstanceId === selection.employeeInstanceId,
+    )
+  )
+    throw new DataAccessError('not_found');
   return {
     workspace: {
       ...workspace,

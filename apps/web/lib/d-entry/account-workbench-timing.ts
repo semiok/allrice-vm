@@ -1,7 +1,11 @@
 type WorkbenchClientTimingPhase =
-  'workbench-init' | 'ws-admitted' | 'composer-editable' | 'selection';
+  | 'workbench-init'
+  | 'ws-admitted'
+  | 'composer-editable'
+  | 'selection'
+  | 'action';
 
-type SelectionCheckpoint = 'navigation' | 'receipt' | 'directory';
+type SelectionCheckpoint = 'intent' | 'navigation' | 'receipt' | 'directory';
 type SelectionOutcome = 'committed' | 'failed' | 'cancelled';
 
 type RpcEndpointTiming = {
@@ -225,9 +229,12 @@ export type AccountWorkbenchTimingTracker = {
   onWsAdmit(): void;
   onRpcStart(endpoint: string): (outcome: WorkbenchRpcTimingOutcome) => void;
   onSelectStart(kind: 'switch' | 'new'): {
+    timingId?: string;
     mark(phase: SelectionCheckpoint): void;
     finish(outcome: SelectionOutcome): void;
+    watchEditable(root: AbortSignal, nativeSessionId: string): void;
   };
+  onFirstPrompt(root: AbortSignal): ReturnType<typeof startPromptTiming>;
 };
 
 /** Zero-PII post-navigation sub-phase instrumentation for /chatflow/4.0/account.
@@ -396,6 +403,21 @@ export function createAccountWorkbenchTiming(
   }
 
   startComposerObserver();
+  if (typeof window !== 'undefined' && !signal.aborted) {
+    window.addEventListener('click', recordNewSessionClick, {
+      capture: true,
+      signal,
+    });
+    signal.addEventListener(
+      'abort',
+      () => {
+        const actions = accountActionTimings();
+        actions.click = undefined;
+        actions.pending = undefined;
+      },
+      { once: true },
+    );
+  }
 
   return {
     onBootstrap() {
@@ -514,6 +536,16 @@ export function createAccountWorkbenchTiming(
     },
     onSelectStart(kind) {
       const started = safeNow();
+      const actions = accountActionTimings();
+      const action =
+        kind === 'new'
+          ? (actions.pending ?? actions.click ?? actionTiming(started))
+          : undefined;
+      if (action) {
+        actions.pending = undefined;
+        actions.click = undefined;
+        action.mark('browser', 'select');
+      }
       const startup = !editableRecorded;
       if (startup) {
         selectCount++;
@@ -522,8 +554,10 @@ export function createAccountWorkbenchTiming(
       const checkpoints: Partial<Record<SelectionCheckpoint, number>> = {};
       let finished = false;
       return {
+        timingId: action?.id,
         mark(phase) {
           if (!finished) checkpoints[phase] ??= roundMs(safeNow() - started);
+          action?.mark('browser', phase);
         },
         finish(outcome) {
           if (finished) return;
@@ -535,14 +569,137 @@ export function createAccountWorkbenchTiming(
             outcome,
             startup,
             durationMs: roundMs(ended - started),
+            intentReadyMs: checkpoints.intent,
             navigationReadyMs: checkpoints.navigation,
             hostReceiptMs: checkpoints.receipt,
             directoryPublishedMs: checkpoints.directory,
           });
         },
+        watchEditable(root, nativeSessionId) {
+          if (!action || signal.aborted || root.aborted) return;
+          const active = AbortSignal.any([signal, root]);
+          actions.roots.set(root, action);
+          watchRootEditable(active, nativeSessionId, () =>
+            action.mark('browser', 'editable'),
+          );
+        },
       };
     },
+    onFirstPrompt: startPromptTiming,
   };
+}
+
+function actionTiming(start: number) {
+  const id = globalThis.crypto?.randomUUID?.();
+  const recorded = new Set<string>();
+  return {
+    id,
+    mark(stage: 'browser' | 'prompt', checkpoint: string, from = start) {
+      if (!id || recorded.has(stage + checkpoint)) return;
+      recorded.add(stage + checkpoint);
+      emitWorkbenchClientTiming('action', {
+        timingId: id,
+        stage,
+        checkpoint,
+        elapsedMs: roundMs(safeNow() - from),
+      });
+    },
+  };
+}
+
+type ActionTiming = ReturnType<typeof actionTiming>;
+type AccountActionTimings = {
+  click?: ActionTiming;
+  pending?: ActionTiming;
+  roots: WeakMap<AbortSignal, ActionTiming>;
+};
+const actionTimingKey = Symbol.for('allrice.account-workbench.action-timing');
+const nonBrowserTimings: AccountActionTimings = { roots: new WeakMap() };
+
+function accountActionTimings() {
+  if (typeof window === 'undefined') return nonBrowserTimings;
+  // Selection and its UI can be loaded by separate browser bundles.
+  const page = window as Window & { [actionTimingKey]?: AccountActionTimings };
+  return (page[actionTimingKey] ??= { roots: new WeakMap() });
+}
+
+function recordNewSessionClick(event: MouseEvent) {
+  if (
+    event.isTrusted &&
+    event.target instanceof Element &&
+    event.target.closest('button[aria-label$=" 开新会话"]')
+  ) {
+    const click = actionTiming(safeNow());
+    accountActionTimings().click = click;
+    click.mark('browser', 'click');
+  } else accountActionTimings().click = undefined;
+}
+
+function watchRootEditable(
+  signal: AbortSignal,
+  nativeSessionId: string,
+  ready: () => void,
+) {
+  if (
+    typeof document === 'undefined' ||
+    typeof document.getElementById !== 'function' ||
+    typeof MutationObserver === 'undefined'
+  )
+    return;
+  const mount = document.getElementById('app');
+  if (!mount || typeof mount.querySelectorAll !== 'function') return;
+  const app = mount;
+  const observer = new MutationObserver(check);
+  const timeout = setTimeout(stop, COMPOSER_OBSERVER_MAX_WAIT_MS);
+  function stop() {
+    clearTimeout(timeout);
+    observer.disconnect();
+    signal.removeEventListener('abort', stop);
+  }
+  function check() {
+    if (signal.aborted) return;
+    const content = [
+      ...app.querySelectorAll<HTMLElement>('[data-conversation-session]'),
+    ].find(
+      (element) =>
+        element.dataset.conversationSession === nativeSessionId &&
+        isComposerEditableInApp(element),
+    );
+    if (!content) return;
+    stop();
+    ready();
+  }
+  observer.observe(app, {
+    childList: true,
+    subtree: true,
+    attributes: true,
+    attributeFilter: [
+      'class',
+      'style',
+      'hidden',
+      'contenteditable',
+      'data-conversation-session',
+      'data-composer-input',
+      'inert',
+      'aria-disabled',
+    ],
+  });
+  signal.addEventListener('abort', stop, { once: true });
+  check();
+}
+
+export function noteAccountGuidePreparation(root: AbortSignal) {
+  accountActionTimings().roots.get(root)?.mark('browser', 'guide-prefetch');
+}
+
+function startPromptTiming(root: AbortSignal) {
+  const began = safeNow();
+  const timing = accountActionTimings().roots.get(root) ?? actionTiming(began);
+  const mark = (
+    checkpoint: 'send' | 'submit' | 'pending' | 'lookup' | 'admission',
+  ) => timing.mark('prompt', checkpoint, began);
+  mark('send');
+  return { id: timing.id, mark };
 }
 
 let viewTimingSequence = 0;
@@ -552,11 +709,22 @@ export function beginAccountViewTiming(
 ) {
   const start = safeNow();
   const viewSequence = ++viewTimingSequence;
-  return (checkpoint: 'native-open' | 'editable' | 'failed' | 'cancelled') =>
+  const actions = accountActionTimings();
+  const timing =
+    action === 'create' ? (actions.click ?? actionTiming(start)) : undefined;
+  if (timing) {
+    actions.click = undefined;
+    actions.pending = timing;
+  }
+  return (checkpoint: 'native-open' | 'editable' | 'failed' | 'cancelled') => {
+    if (actions.pending === timing) actions.pending = undefined;
+    if (checkpoint === 'native-open') timing?.mark('browser', checkpoint);
     emitWorkbenchClientTiming('selection', {
       action,
       checkpoint,
       viewSequence,
       elapsedMs: roundMs(safeNow() - start),
+      ...(timing && { timingId: timing.id }),
     });
+  };
 }

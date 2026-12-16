@@ -44,13 +44,35 @@ export function createAccountHostInbox(
   ) {
     const invoke = (command: string, args: object, signal: AbortSignal) =>
       call(entry, command, args, signal, owner);
+    const observation = z
+      .strictObject({
+        nativeSessionId: nativeId,
+        parentNativeSessionId: nativeId.nullable(),
+        nativeWorkspaceId: nativeId.optional(),
+        cwd: z.string().optional(),
+        agentPreset: nativeId.optional(),
+        liveAgentPreset: nativeId.nullish(),
+        started: z.boolean(),
+        subagent: z.boolean(),
+      })
+      .transform((value) => ({
+        ...value,
+        nativeWorkspaceId: value.nativeWorkspaceId,
+        cwd: value.cwd,
+        agentPreset: value.agentPreset,
+        liveAgentPreset: value.liveAgentPreset,
+      }));
     const sessions: DEntryEmployeeSessionNativePort = {
       async ensurePreset(preset, signal = owner.revoked) {
         z.null().parse(await invoke('ensure-preset', { preset }, signal));
       },
       async create(args) {
         return z
-          .object({ sessionId: nativeId, agentPreset: nativeId.optional() })
+          .object({
+            sessionId: nativeId,
+            agentPreset: nativeId.optional(),
+            observation: observation.optional(),
+          })
           .parse(await invoke('create-session', args, owner.revoked));
       },
       async inspect(id, workspaceId, signal, assertCurrent, liveModel) {
@@ -62,25 +84,7 @@ export function createAccountHostInbox(
           owner,
           assertCurrent,
         );
-        const value = z
-          .strictObject({
-            nativeSessionId: nativeId,
-            parentNativeSessionId: nativeId.nullable(),
-            nativeWorkspaceId: nativeId.optional(),
-            cwd: z.string().optional(),
-            agentPreset: nativeId.optional(),
-            liveAgentPreset: nativeId.nullish(),
-            started: z.boolean(),
-            subagent: z.boolean(),
-          })
-          .parse(raw);
-        return {
-          ...value,
-          nativeWorkspaceId: value.nativeWorkspaceId,
-          cwd: value.cwd,
-          agentPreset: value.agentPreset,
-          liveAgentPreset: value.liveAgentPreset,
-        };
+        return observation.parse(raw);
       },
       async selectBlankPreset(id, preset, signal = owner.revoked) {
         z.null().parse(

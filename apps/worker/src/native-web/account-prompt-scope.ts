@@ -16,7 +16,11 @@ import {
 
 export type AuthorizeNativeSend = (send: () => void) => Promise<void>;
 
-type PromptOfferWire = { error?: Error; authorize?: AuthorizeNativeSend };
+export type PromptOfferWire = {
+  error?: Error;
+  authorize: AuthorizeNativeSend;
+  destroyedBeforeWrite?: () => boolean;
+};
 const offerWire = new AsyncLocalStorage<PromptOfferWire>();
 
 export function scopedPromptSendAuthorization(path: string) {
@@ -40,6 +44,12 @@ function observeOfferRequest(event: unknown) {
   const record = (error: Error) => {
     wire.error ??= error;
   };
+  // Sample synchronously at end(). A destroyed request with no socket bytes
+  // can prove a local failure; a later transport error cannot prove absence.
+  wire.destroyedBeforeWrite = () =>
+    request.destroyed &&
+    !request.reusedSocket &&
+    (!request.socket || request.socket.bytesWritten === 0);
   let response: IncomingMessage | undefined;
   request.prependOnceListener('error', record);
   request.prependOnceListener('response', (incoming: IncomingMessage) => {
@@ -126,8 +136,10 @@ export async function withAccountPromptScope<
     observer: NativePromptObservation,
     markInboxAccepted: () => void,
     beginInboxOffer: (active: AbortSignal) => AbortSignal,
+    retainUnconfirmedOffer: () => void,
   ) => Promise<T>,
   preparationSignal = signal,
+  journalTerminal?: Promise<void>,
 ): Promise<T> {
   const adapterId = owner.modelAdapterId;
   if (!adapterId || issue.access !== 'execute')
@@ -138,6 +150,7 @@ export async function withAccountPromptScope<
   let observer: NativePromptObservation | undefined;
   let offered = false;
   let accepted = false;
+  let unconfirmed = false;
   try {
     observer = owner.observeAccountPrompt(
       {
@@ -192,15 +205,30 @@ export async function withAccountPromptScope<
         offered = true;
         return offering;
       },
+      () => {
+        unconfirmed = true;
+      },
     );
     if (receipt.kind === 'accepted') accepted = true;
     return receipt;
   } finally {
-    if (accepted && observer) {
-      // Once the Guest ACKs, a later PG or receipt failure cannot close
-      // this turn's native Skill/Memory scope before its terminal event.
-      void observer.settled
-        .then(activity.close, activity.close)
+    if ((accepted || unconfirmed) && observer) {
+      const retained = observer;
+      // A missing reply or failed observer is not proof the Guest is done.
+      // The caller can also settle this exact scope from the durable journal.
+      const observed = observer.settled.then(() => true);
+      const terminal = journalTerminal
+        ? Promise.any([observed, journalTerminal.then(() => false)])
+        : observed;
+      void waitForPromptFact(terminal, owner.revoked)
+        .catch(() => false)
+        .then(async (observed) => {
+          try {
+            if (!observed) await retained.close();
+          } finally {
+            await activity.close();
+          }
+        })
         .catch(() =>
           console.warn('[person-vm] native prompt principal join unconfirmed'),
         );

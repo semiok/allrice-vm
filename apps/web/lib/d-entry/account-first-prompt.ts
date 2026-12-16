@@ -10,6 +10,7 @@ export type FirstPrompt = Readonly<{
   requestId: string;
   text: string;
   phase: 'sending' | 'checking' | 'accepted' | 'failed' | 'rejected';
+  confirmedFailure?: true;
 }>;
 type Pending = {
   root: AccountWorkbenchRoot;
@@ -17,6 +18,7 @@ type Pending = {
   dispatched: boolean;
   finished?: true;
   witnessed?: true;
+  awaitingReceipt?: true;
   signal: AbortSignal;
   checking?: Promise<void>;
   forget(): void;
@@ -27,6 +29,34 @@ const receiptEnvelope = z.object({
 });
 type BlankPromptPhase = 'sending' | 'checking' | 'accepted' | 'retired';
 const pendingFirstPrompt = z.object({ requestId: DEntryPromptRequestIdSchema });
+
+type PromptReceipt = z.infer<typeof DEntryPromptReceiptSchema>;
+
+export function accountFirstPromptReceiptPhase(receipt: PromptReceipt) {
+  if (receipt.state === 'cancelled') return;
+  if (receipt.nativeNotAccepted) return 'rejected';
+  if (receipt.state === 'failed') return 'failed';
+  if (receipt.state === 'uncertain' || receipt.state === 'recovering')
+    return 'checking';
+  return receipt.nativeAccepted ? 'accepted' : 'checking';
+}
+
+export function accountFirstPromptDisplayPhase(
+  local: FirstPrompt | undefined,
+  receipt: PromptReceipt | undefined,
+) {
+  if (local?.confirmedFailure) return local.phase;
+  if (!receipt || (local && local.requestId !== receipt.requestId))
+    return local?.phase;
+  const phase = accountFirstPromptReceiptPhase(receipt);
+  if (
+    phase === 'checking' &&
+    receipt.state !== 'uncertain' &&
+    receipt.state !== 'recovering'
+  )
+    return local?.phase ?? phase;
+  return phase ?? local?.phase;
+}
 
 /** Track only the first native prompt of an admitted view, using the original
  * RPC identity. The POST is never replayed by this reconciliation. */
@@ -65,16 +95,33 @@ export function createAccountFirstPromptTracker(
     void recordBlank(record, 'retired');
     record.forget();
   }
-  function update(record: Pending, phase: FirstPrompt['phase']) {
+  function update(
+    record: Pending,
+    phase: FirstPrompt['phase'],
+    durable = false,
+  ) {
     const previous = record.value.phase;
+    const confirmedFailure =
+      durable && (phase === 'rejected' || phase === 'failed');
     if (
       get(record.root) !== record ||
-      previous === phase ||
+      (previous === phase &&
+        (!confirmedFailure || record.value.confirmedFailure)) ||
       previous === 'failed' ||
-      (previous === 'accepted' && phase !== 'failed')
+      (previous === 'accepted' && phase !== 'failed' && !durable)
     )
       return;
-    record.value = { ...record.value, phase };
+    if (phase === 'accepted' && !durable && record.awaitingReceipt) {
+      noteAcceptance(record);
+      return;
+    }
+    const { requestId, text } = record.value;
+    record.value = {
+      requestId,
+      text,
+      phase,
+      ...(confirmedFailure && { confirmedFailure: true }),
+    };
     if (phase === 'accepted') noteAcceptance(record);
     else if (phase === 'checking')
       void Promise.resolve(recordBlank(record, 'checking')).catch(() => {});
@@ -84,6 +131,19 @@ export function createAccountFirstPromptTracker(
     )
       void recordBlank(record, 'retired');
     publish();
+  }
+  function applyReceipt(record: Pending, receipt: PromptReceipt) {
+    if (receipt.requestId !== record.value.requestId) return;
+    if (receipt.nativeAccepted) noteAcceptance(record);
+    const phase = accountFirstPromptReceiptPhase(receipt);
+    if (!phase) retire(record);
+    else if (receipt.state === 'uncertain' || receipt.state === 'recovering') {
+      record.awaitingReceipt = true;
+      update(record, phase, true);
+    } else if (phase !== 'checking' || record.finished) {
+      if (phase !== 'checking') record.awaitingReceipt = undefined;
+      update(record, phase, true);
+    }
   }
   function get(root: AccountWorkbenchRoot) {
     const record = records.get(root.signal);
@@ -197,13 +257,18 @@ export function createAccountFirstPromptTracker(
       if (record?.value.requestId !== requestId) return false;
       if (!record.dispatched) update(record, 'rejected');
       record.finished = true;
-      if (record.witnessed) record.forget();
+      if (record.witnessed && record.value.phase === 'accepted')
+        record.forget();
       return record.value.phase !== 'rejected';
     },
     observed(root: AccountWorkbenchRoot, requestId: string) {
       const record = get(root);
       if (record?.value.requestId !== requestId) return;
       record.witnessed = true;
+      noteAcceptance(record);
+      // A user message proves intake. The exact task may still need a
+      // terminal readback, even after the native message is visible.
+      if (record.value.phase === 'checking') return;
       update(record, 'accepted');
       if (record.finished) record.forget();
     },
@@ -225,13 +290,7 @@ export function createAccountFirstPromptTracker(
           record.finished = true;
         }
       }
-      if (record?.value.requestId !== receipt.requestId) return;
-      if (receipt.nativeNotAccepted) update(record, 'rejected');
-      else if (receipt.nativeAccepted && receipt.state !== 'uncertain') {
-        noteAcceptance(record);
-        update(record, receipt.state === 'failed' ? 'failed' : 'accepted');
-      } else if (receipt.state === 'failed') update(record, 'failed');
-      else if (record.finished) update(record, 'checking');
+      if (record) applyReceipt(record, receipt);
     },
     async dispatch(
       root: AccountWorkbenchRoot,
@@ -283,7 +342,7 @@ export function createAccountFirstPromptTracker(
             body.result?.ok === false &&
             body.result.error?.message === 'ENTRY_PROMPT_NOT_ACCEPTED'
           ) {
-            update(record, 'rejected');
+            update(record, 'rejected', true);
           } else if (
             body?.type === 'server-response' &&
             body.rpcId === rpcId &&
@@ -334,7 +393,10 @@ export function createAccountFirstPromptTracker(
       const checking = readReceipt(root, requestId, signal)
         .then(async (receipt) => {
           if (!receipt || signal.aborted || ownsAnotherPrompt()) return;
-          if (receipt.nativeAccepted && receipt.state !== 'uncertain')
+          if (
+            receipt.nativeAccepted &&
+            accountFirstPromptReceiptPhase(receipt) !== 'checking'
+          )
             await blankState?.(root, 'accepted', requestId);
           else if (
             receipt.nativeNotAccepted ||
@@ -360,12 +422,7 @@ export function createAccountFirstPromptTracker(
       record.checking = readReceipt(root, record.value.requestId, signal)
         .then((receipt) => {
           if (!receipt || signal.aborted) return;
-          if (receipt.nativeNotAccepted) update(record, 'rejected');
-          else if (receipt.nativeAccepted && receipt.state !== 'uncertain') {
-            noteAcceptance(record);
-            update(record, receipt.state === 'failed' ? 'failed' : 'accepted');
-          } else if (receipt.state === 'failed') update(record, 'failed');
-          else if (receipt.state === 'cancelled') retire(record);
+          applyReceipt(record, receipt);
         })
         .catch(() => {})
         .finally(() => {
