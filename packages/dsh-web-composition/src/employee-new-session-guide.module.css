@@ -1129,7 +1129,7 @@
 }
 
 .preparingDraftFrame {
-  block-size: 104px;
+  block-size: 88px;
   border-radius: var(--dsw-radius-xl);
   background: var(--ar-surface-hover);
 }

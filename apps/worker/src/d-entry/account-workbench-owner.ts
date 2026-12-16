@@ -1185,7 +1185,15 @@ export function createStageAAccountWorkbenchOwner(input: {
             : await readThread();
         signal.throwIfAborted();
         measure?.('thread');
-        if (operationId && checked?.revoked && checked.sessions) {
+        const known = enrollment.employee;
+        const enrolled =
+          checked?.revoked &&
+          enrollment.lifetime === checked.revoked &&
+          known.employeeInstanceId === employee.employeeInstanceId &&
+          known.workspaceId === employee.workspaceId &&
+          known.employeeRevision === employee.employeeRevision &&
+          known.employeeVersionId === employee.employeeVersionId;
+        if ((operationId || enrolled) && checked?.revoked && checked.sessions) {
           using scope = createLinkedAbortSignal([
             signal,
             revoked,
@@ -1193,20 +1201,14 @@ export function createStageAAccountWorkbenchOwner(input: {
           ]);
           const active = scope.signal;
           active.throwIfAborted();
-          const known = enrollment.employee;
-          const nativeWorkspaceId =
-            enrollment.lifetime === checked.revoked &&
-            known.employeeInstanceId === employee.employeeInstanceId &&
-            known.workspaceId === employee.workspaceId &&
-            known.employeeRevision === employee.employeeRevision &&
-            known.employeeVersionId === employee.employeeVersionId
-              ? enrollment.nativeWorkspaceId
-              : checked.enrollEmployee
-                ? await checked.enrollEmployee(next, employee, active)
-                : await checked.employeeWorkspace(
-                    employee.employeeInstanceId,
-                    active,
-                  );
+          const nativeWorkspaceId = enrolled
+            ? enrollment.nativeWorkspaceId
+            : checked.enrollEmployee
+              ? await checked.enrollEmployee(next, employee, active)
+              : await checked.employeeWorkspace(
+                  employee.employeeInstanceId,
+                  active,
+                );
           active.throwIfAborted();
           if (!nativeWorkspaceId) throw new DEntryNativeUnavailable();
           measure?.('enrollment');
@@ -1617,14 +1619,10 @@ export function createStageAAccountWorkbenchOwner(input: {
               async (): ReturnType<
                 NonNullable<DEntryAccountDocument['changeSession']>
               > => {
-                await assertCurrent(next, signal);
-                const current = await runtime.runningControl(binding, signal);
-                if (
-                  !current.history ||
-                  !sameDEntryAccountHost(control.host, current.host) ||
-                  control.jobId !== current.jobId
-                )
-                  throw new DEntryNativeUnavailable();
+                // assertCurrent proves identity, binding and the exact Host/job.
+                // The metadata write still checks authority at dispatch and publication.
+                const current = await assertCurrent(next, signal);
+                if (!current?.history) throw new DEntryNativeUnavailable();
                 const history = current.history;
                 const session = () =>
                   authorizeSessionHistoryOwner(
@@ -1635,6 +1633,7 @@ export function createStageAAccountWorkbenchOwner(input: {
                 using operationLink = createLinkedAbortSignal([
                   signal,
                   revoked,
+                  ...(current.revoked ? [current.revoked] : []),
                 ]);
                 const active = operationLink.signal;
                 let result;

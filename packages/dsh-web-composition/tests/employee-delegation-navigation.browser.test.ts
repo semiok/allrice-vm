@@ -1136,9 +1136,23 @@ async function assertTeamRestored(
       (id) => window.__delegationNavigation.retained(id),
       colleague.nativeSessionId,
     );
+  const otherDraft = '保留在另一段对话中的草稿';
+  let visitedOther = false;
   const away = async () => {
     await row(unrelated.threadId).click();
-    await composer(page, unrelated.nativeSessionId).waitFor();
+    const otherEditor = composer(page, unrelated.nativeSessionId);
+    await otherEditor.waitFor();
+    if (!visitedOther) {
+      // The native blank row will remain available for later switches while
+      // it has unsent input, independently from the colleague's draft.
+      await page.waitForFunction(
+        (id) => window.__delegationNavigation.isSessionOpen(id),
+        unrelated.nativeSessionId,
+      );
+      expect(await otherEditor.textContent()).toBe('');
+      await otherEditor.fill(otherDraft);
+      visitedOther = true;
+    } else await expect.poll(() => otherEditor.textContent()).toBe(otherDraft);
     await page.waitForURL(
       (url) => url.searchParams.get('threadId') === unrelated.threadId,
     );

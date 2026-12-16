@@ -685,8 +685,10 @@ async function checkShortHomeBack(page: Page) {
     const guide = blankSessionGuide(page);
     const area = guide.locator('[data-allrice-guide-scroll]');
     const card = guide.getByRole('button', { name: /^使用指南/ });
-    await card.scrollIntoViewIfNeeded();
-    await card.focus();
+    await card.evaluate((node) => {
+      node.scrollIntoView({ block: 'center', behavior: 'instant' });
+      node.focus({ preventScroll: true });
+    });
     const originalTop = await area.evaluate((scroll) => scroll.scrollTop);
     expect(originalTop).toBeGreaterThan(0);
     await page.keyboard.press('Enter');
@@ -865,19 +867,16 @@ async function checkThreeCardLayout(
 
 async function checkLandscapeHeroAntiClip(page: Page) {
   const viewport = page.viewportSize()!;
-  const desktopEntryLabels = await page.evaluate(() =>
-    Array.from(
-      document.querySelectorAll<HTMLButtonElement>(
-        '[aria-label="工作台入口"] button',
-      ),
-      (button) => button.getAttribute('aria-label') ?? '',
-    ),
+  const header = page.locator('[data-phase="hero"] header[data-window-drag]');
+  await header.waitFor({ state: 'hidden' });
+  expect(
+    await page
+      .getByRole('button', { name: '打开右侧边栏', exact: true })
+      .count(),
+  ).toBe(0);
+  expect(await page.locator('[aria-label="工作台入口"]:visible').count()).toBe(
+    0,
   );
-  // The native guide has no workflow button without a workflow snapshot.
-  expect(desktopEntryLabels.map((label) => label.split('，')[0])).toEqual([
-    '交付成果',
-    '企业资料',
-  ]);
   try {
     for (const size of [
       { width: 740, height: 360 },
@@ -895,19 +894,13 @@ async function checkLandscapeHeroAntiClip(page: Page) {
         const scroll = document.querySelector<HTMLElement>(
           '[data-allrice-guide-scroll]',
         );
-        const entries = document.querySelector<HTMLElement>(
-          '[aria-label="工作台入口"]',
-        );
-        const menu = document.querySelector<HTMLElement>(
-          'button[aria-label="展开侧边栏"]',
-        );
-        const corner = document.querySelector<HTMLElement>(
-          '[data-conversation-header-corner]',
-        );
+        const menu = [
+          ...document.querySelectorAll<HTMLElement>(
+            'button[aria-label="展开侧边栏"]',
+          ),
+        ].find((node) => node.getClientRects().length);
         const headerRect = header?.getBoundingClientRect();
         const headingRect = heading?.getBoundingClientRect();
-        const menuRect = menu?.getBoundingClientRect();
-        const cornerRect = corner?.getBoundingClientRect();
         const overflowY = scroll ? getComputedStyle(scroll).overflowY : '';
         const scrollMax = scroll
           ? Math.max(0, scroll.scrollHeight - scroll.clientHeight)
@@ -921,19 +914,9 @@ async function checkLandscapeHeroAntiClip(page: Page) {
           scroll.scrollTop = 0;
         }
         return {
-          headerBottom: headerRect?.bottom ?? -1,
-          headerBorderBottom: header
-            ? getComputedStyle(header).borderBottomWidth
-            : '',
+          headerHeight: headerRect?.height ?? 0,
           headingTop: headingRect?.top ?? -1,
-          entryLabels: Array.from(
-            entries?.querySelectorAll<HTMLButtonElement>('button') ?? [],
-            (button) => button.getAttribute('aria-label') ?? '',
-          ),
-          hasMenu: !!menu && (menuRect?.width ?? 0) > 0,
-          menuRight: menuRect?.right ?? -1,
-          cornerLeft: cornerRect?.left ?? -1,
-          cornerRight: cornerRect?.right ?? -1,
+          hasIndependentMenu: Boolean(menu && !menu.closest('header')),
           overflowX: document.documentElement.scrollWidth > window.innerWidth,
           overflowY,
           scrollMax,
@@ -941,15 +924,9 @@ async function checkLandscapeHeroAntiClip(page: Page) {
           docScrollTop,
         };
       });
-      expect(metrics.headerBorderBottom).toBe('1px');
-      expect(metrics.headingTop).toBeGreaterThanOrEqual(
-        metrics.headerBottom - 0.5,
-      );
-      expect(metrics.entryLabels).toEqual(desktopEntryLabels);
-      expect(metrics.hasMenu).toBe(true);
-      expect(metrics.cornerLeft).toBeGreaterThan(metrics.menuRight + 40);
-      expect(metrics.cornerRight).toBeGreaterThanOrEqual(size.width - 24);
-      expect(metrics.cornerRight).toBeLessThanOrEqual(size.width - 2);
+      expect(metrics.headerHeight).toBe(0);
+      expect(metrics.headingTop).toBeGreaterThanOrEqual(-0.5);
+      expect(metrics.hasIndependentMenu).toBe(true);
       expect(metrics.overflowX).toBe(false);
       expect(metrics.overflowY).toBe('auto');
       if (metrics.scrollMax > 0) {

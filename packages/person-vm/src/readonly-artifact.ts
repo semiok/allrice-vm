@@ -115,6 +115,33 @@ type SealedLaunch = Readonly<
   }
 >;
 
+type VerifiedReadonlyVolume = Readonly<{ hostPath: string; identity: string }>;
+const launchVolumeIdentities = new WeakMap<
+  SealedLaunch,
+  readonly VerifiedReadonlyVolume[]
+>();
+
+/** Compare the assembled set again at handoff, without hashing under custody. */
+export async function assertResolvedReadonlyVolumes(
+  launch: SealedLaunch,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const volumes = launchVolumeIdentities.get(launch);
+  if (!volumes) invalid();
+  try {
+    const checked = await Promise.allSettled(
+      volumes.map(async ({ hostPath, identity }) => {
+        if (diskIdentity(await lstat(hostPath, { bigint: true })) !== identity)
+          invalid();
+      }),
+    );
+    if (checked.some((file) => file.status === 'rejected')) invalid();
+  } finally {
+    signal.throwIfAborted();
+  }
+}
+
 export const INDUSTRY_VM_MEMORY_MIB = PLATFORM_PERSON_VM_MEMORY_MAX_MIB;
 const INDUSTRY_VOLUME_ROOTS = Object.freeze(
   Object.values(PERSON_VM_INDUSTRY_VOLUME_MOUNT_ROOTS),
@@ -265,6 +292,173 @@ export const READONLY_GUEST_MOUNT_PROBE =
   GUEST_MOUNT_PROBE_DIRECTORY + '/mount-proof';
 
 /** Resolve selected artifacts only inside the Host publisher's content store. */
+export type ReadonlyVolumeTiming =
+  | {
+      phase: 'readonlyVolumeHash';
+      durationMs: number;
+      bytes: number;
+      cache: 'hit' | 'shared' | 'read';
+    }
+  | { phase: 'workDiskReceipt'; durationMs: number };
+
+/** Bound physical reads across profiles, including when startup prewarm and
+ * foreground preparation overlap. Each waiter still checks its own file. */
+function createReadonlyDiskHashCache() {
+  const verified = new Map<string, string>();
+  const inFlight = new Map<
+    string,
+    {
+      promise: Promise<void>;
+      controller: AbortController;
+      waiters: number;
+      bytes: number;
+    }
+  >();
+  const active = new Set<Promise<void>>();
+
+  async function waitForRead(task: Promise<void>, signal: AbortSignal) {
+    signal.throwIfAborted();
+    let cancel!: () => void;
+    try {
+      await new Promise<void>((resolve, reject) => {
+        cancel = () => reject(signal.reason);
+        signal.addEventListener('abort', cancel, { once: true });
+        void task.then(resolve, reject);
+      });
+    } finally {
+      signal.removeEventListener('abort', cancel);
+    }
+  }
+
+  async function hashDisk(
+    path: string,
+    sha256: string,
+    identity: string,
+    flight: { controller: AbortController; bytes: number },
+  ) {
+    const { signal } = flight.controller;
+    while (active.size >= 2) await waitForRead(Promise.race(active), signal);
+    signal.throwIfAborted();
+    const read = (async () => {
+      const fd = await open(
+        path,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        if (diskIdentity(await fd.stat({ bigint: true })) !== identity)
+          invalid();
+        const checksum = createHash('sha256');
+        for await (const chunk of fd.createReadStream({
+          autoClose: false,
+          signal,
+        })) {
+          checksum.update(chunk);
+          flight.bytes += chunk.length;
+        }
+        if (checksum.digest('hex') !== sha256)
+          throw new PersonVmAccountAttestationFailed();
+        if (
+          diskIdentity(await fd.stat({ bigint: true })) !== identity ||
+          diskIdentity(await lstat(path, { bigint: true })) !== identity
+        )
+          invalid();
+        signal.throwIfAborted();
+        verified.set(path, JSON.stringify([sha256, identity]));
+      } finally {
+        await fd.close();
+      }
+    })();
+    const settled = read.then(
+      () => {},
+      () => {},
+    );
+    active.add(settled);
+    try {
+      await read;
+    } finally {
+      active.delete(settled);
+    }
+  }
+
+  return async function verifyDisk(
+    path: string,
+    sha256: string,
+    signal: AbortSignal,
+    observe?: (sample: ReadonlyVolumeTiming) => void,
+    expectedSize?: bigint,
+  ) {
+    signal.throwIfAborted();
+    const before = await lstat(path, { bigint: true });
+    const identity = diskIdentity(before);
+    if (expectedSize !== undefined && expectedSize !== before.size)
+      throw new PersonVmAccountAttestationFailed();
+    const key = JSON.stringify([path, sha256, identity]);
+    const started = performance.now();
+    let cache: 'hit' | 'shared' | 'read' = 'hit';
+    let physicalRead: { bytes: number } | undefined;
+    try {
+      // Within a resolver, the digest is part of the path. The runtime
+      // verifier can use the same path with a new publisher digest.
+      if (verified.get(path) !== JSON.stringify([sha256, identity])) {
+        let flight = inFlight.get(key);
+        while (flight?.controller.signal.aborted) {
+          await waitForRead(
+            flight.promise.catch(() => {}),
+            signal,
+          );
+          flight = inFlight.get(key);
+        }
+        if (!flight) {
+          const controller = new AbortController();
+          const progress = { controller, bytes: 0 };
+          const promise = hashDisk(path, sha256, identity, progress);
+          const created = Object.assign(progress, { promise, waiters: 0 });
+          inFlight.set(key, created);
+          const clear = () => {
+            if (inFlight.get(key) === created) inFlight.delete(key);
+          };
+          void promise.then(clear, clear);
+          flight = created;
+          physicalRead = created;
+          cache = 'read';
+        } else cache = 'shared';
+        const task = flight;
+        task.waiters++;
+        try {
+          await waitForRead(task.promise, signal);
+        } finally {
+          if (--task.waiters === 0 && inFlight.get(key) === task) {
+            task.controller.abort();
+            await task.promise.catch(() => {});
+          }
+        }
+      }
+      const fd = await open(
+        path,
+        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+      );
+      try {
+        if (
+          diskIdentity(await fd.stat({ bigint: true })) !== identity ||
+          diskIdentity(await lstat(path, { bigint: true })) !== identity
+        )
+          invalid();
+        signal.throwIfAborted();
+      } finally {
+        await fd.close();
+      }
+    } finally {
+      observe?.({
+        phase: 'readonlyVolumeHash',
+        durationMs: performance.now() - started,
+        cache,
+        bytes: physicalRead?.bytes ?? 0,
+      });
+    }
+    return identity;
+  };
+}
+
 export function createReadonlyVolumeResolver(
   root: string,
   probeSha256: string,
@@ -277,11 +471,12 @@ export function createReadonlyVolumeResolver(
     /[:,\0\s]/.test(root)
   )
     invalid();
-  const verified = new Map<string, string>();
+  const verifyDisk = createReadonlyDiskHashCache();
   async function resolveDisk(
     artifactId: string,
     sha256: string,
     signal: AbortSignal,
+    observe?: (sample: ReadonlyVolumeTiming) => void,
   ) {
     signal.throwIfAborted();
     const artifact = join(root, artifactId);
@@ -289,33 +484,8 @@ export function createReadonlyVolumeResolver(
     const hostPath = join(directory, 'volume.ext4');
     await publishedDirectory(artifact);
     await publishedDirectory(directory);
-    const fd = await open(
-      hostPath,
-      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-    );
-    try {
-      const identity = diskIdentity(await fd.stat({ bigint: true }));
-      if (verified.get(hostPath) !== identity) {
-        const checksum = createHash('sha256');
-        for await (const chunk of fd.createReadStream({
-          autoClose: false,
-          signal,
-        }))
-          checksum.update(chunk);
-        if (checksum.digest('hex') !== sha256)
-          throw new PersonVmAccountAttestationFailed();
-      }
-      if (
-        diskIdentity(await fd.stat({ bigint: true })) !== identity ||
-        diskIdentity(await lstat(hostPath, { bigint: true })) !== identity
-      )
-        invalid();
-      signal.throwIfAborted();
-      verified.set(hostPath, identity);
-      return hostPath;
-    } finally {
-      await fd.close();
-    }
+    const identity = await verifyDisk(hostPath, sha256, signal, observe);
+    return { hostPath, identity };
   }
 
   return async (
@@ -332,42 +502,60 @@ export function createReadonlyVolumeResolver(
           owner: PersonVmWorkDiskOwner;
           mount: string;
         }>,
+    observe?: (sample: ReadonlyVolumeTiming) => void,
   ): Promise<SealedLaunch> => {
     try {
       profile = checkedPersonVmLaunchProfile(profile);
       await publishedDirectory(root);
       // Only the Host release builder supplies this digest. The sealed raw
       // control image contains the statically linked readonly-mount-probe.
-      const probe = await resolveDisk('.mount-probe', probeSha256, signal);
-      const readOnlyVolumes: ResolvedReadOnlyVolume[] = [];
-      for (const volume of profile.readOnlyVolumes)
-        readOnlyVolumes.push(
-          Object.freeze({
-            ...volume,
-            hostPath: await resolveDisk(
-              volume.artifactId,
-              volume.digest,
-              signal,
-            ),
-          }),
-        );
-      return Object.freeze({
-        ...profile,
-        mountProbe: Object.freeze({ hostPath: probe, sha256: probeSha256 }),
-        readOnlyVolumes: Object.freeze(readOnlyVolumes),
-        ...(work && {
-          workDisk:
-            'custody' in work
-              ? await verifyWorkDiskCustody(
-                  work.custody,
-                  work.binding,
-                  work.owner,
-                  work.mount,
-                  signal,
-                )
-              : await verifyWorkDisk(work.receipt, work.binding, signal),
-        }),
+      const requested = [
+        resolveDisk('.mount-probe', probeSha256, signal, observe),
+        ...profile.readOnlyVolumes.map((volume) =>
+          resolveDisk(volume.artifactId, volume.digest, signal, observe),
+        ),
+      ] as const;
+      // Drain the actual reads before leaving this operation's timing scope.
+      const [probe, ...volumes] = await Promise.allSettled(requested);
+      if (probe.status === 'rejected') throw probe.reason;
+      const verified = volumes.map((volume) => {
+        if (volume.status === 'rejected') throw volume.reason;
+        return volume.value;
       });
+      const readOnlyVolumes = profile.readOnlyVolumes.map((volume, index) =>
+        Object.freeze({ ...volume, hostPath: verified[index]!.hostPath }),
+      );
+      const workStarted = performance.now();
+      const workDisk =
+        work &&
+        (await (
+          'custody' in work
+            ? verifyWorkDiskCustody(
+                work.custody,
+                work.binding,
+                work.owner,
+                work.mount,
+                signal,
+              )
+            : verifyWorkDisk(work.receipt, work.binding, signal)
+        ).finally(() =>
+          observe?.({
+            phase: 'workDiskReceipt',
+            durationMs: performance.now() - workStarted,
+          }),
+        ));
+      const launch = Object.freeze({
+        ...profile,
+        mountProbe: Object.freeze({
+          hostPath: probe.value.hostPath,
+          sha256: probeSha256,
+        }),
+        readOnlyVolumes: Object.freeze(readOnlyVolumes),
+        ...(workDisk && { workDisk }),
+      });
+      launchVolumeIdentities.set(launch, [probe.value, ...verified]);
+      await assertResolvedReadonlyVolumes(launch, signal);
+      return launch;
     } catch (error) {
       signal.throwIfAborted();
       if (error instanceof PersonVmAccountAttestationFailed) throw error;
@@ -768,7 +956,7 @@ function diskIdentity(stat: BigIntStats) {
 /** Recheck the sealed file's identity at each use. Hash its bytes once per
  * immutable file identity, so retained starts avoid reading the whole disk. */
 export function createReadonlyDshDiskVerifier() {
-  let verified: string | undefined;
+  const verifyDisk = createReadonlyDiskHashCache();
   return async function verify(
     disk: ReadonlyDshRuntimeDisk,
     directory: ReadonlyDshDirectory,
@@ -824,38 +1012,13 @@ export function createReadonlyDshDiskVerifier() {
         })
       )
         invalid();
-      const fd = await open(
+      await verifyDisk(
         disk.diskPath,
-        constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+        disk.diskSha256,
+        signal,
+        undefined,
+        BigInt(imageDisk.bytes),
       );
-      try {
-        const stat = await fd.stat({ bigint: true });
-        const identity = diskIdentity(stat);
-        if (stat.size !== BigInt(imageDisk.bytes))
-          throw new PersonVmAccountAttestationFailed();
-        const dependency =
-          disk.diskPath + ':' + disk.diskSha256 + ':' + identity;
-        if (verified !== dependency) {
-          const checksum = createHash('sha256');
-          for await (const chunk of fd.createReadStream({
-            autoClose: false,
-            signal,
-          }))
-            checksum.update(chunk);
-          if (checksum.digest('hex') !== disk.diskSha256)
-            throw new PersonVmAccountAttestationFailed();
-        }
-        if (
-          identity !== diskIdentity(await fd.stat({ bigint: true })) ||
-          identity !==
-            diskIdentity(await lstat(disk.diskPath, { bigint: true }))
-        )
-          invalid();
-        signal.throwIfAborted();
-        verified = dependency;
-      } finally {
-        await fd.close();
-      }
       return {
         descriptorSha256: directory.sealedManifestSha256,
         sandboxSha256: source.bubblewrapElfSha256,

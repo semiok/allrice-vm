@@ -46,6 +46,8 @@ import {
   type EmployeeSidebarSnapshot,
 } from './employee-sidebar';
 import { createEmployeeSidebarStatus } from './employee-sidebar-status';
+import { isEmployeeSessionVisible } from '../../../apps/web/app/chatflow/employee-navigation';
+import type { HostObservable } from '@deepseek-ai/dsh-client-ui-slots';
 import type {
   BrandMediaCalendar,
   BrandMediaOpeningSeed,
@@ -56,7 +58,10 @@ import {
 } from './employee-session-keepalive';
 import { bindEmployeeSessionDisplay } from './employee-session-display';
 import { sessionHistoryDenied } from './employee-sidebar-history';
-import { beginAccountViewTiming } from '../../../apps/web/lib/d-entry/account-workbench-timing';
+import {
+  beginAccountViewTiming,
+  markAccountRootTiming,
+} from '../../../apps/web/lib/d-entry/account-workbench-timing';
 import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import { bindEmployeeBrandMedia } from './employee-brand-media';
 import { bindEmployeePluginCarrier } from './employee-plugin-carrier';
@@ -159,6 +164,16 @@ export interface EmployeeAccountWorkbenchPort {
     root: AccountWorkbenchRoot,
   ): Promise<BlankCreationPhase | undefined>;
   protectBlankDraft?(root: AccountWorkbenchRoot, occupied: boolean): void;
+  retainBlankView?(
+    root: AccountWorkbenchRoot,
+    signal: AbortSignal,
+    confirmBlank: () => boolean,
+  ): void;
+  confirmedSidebarTitle?(
+    root: AccountWorkbenchRoot,
+    directoryTitle: string,
+    liveTitle?: string,
+  ): string | undefined;
   retireBlankCreation?(root: AccountWorkbenchRoot): void;
   retireSessionAuthority?(root: AccountWorkbenchRoot): void;
   replaceNativeDocument?(target?: DEntrySelectionInput): void;
@@ -193,6 +208,7 @@ export interface EmployeeAccountWorkbenchPort {
       readonly create: boolean;
       readonly independent?: boolean;
       readonly historicalThreadId?: string;
+      readonly reusableBlank?: (root: AccountWorkbenchRoot) => boolean;
       readonly onCreationClaimed?: (threadId: string) => void;
       readonly signal: AbortSignal;
     },
@@ -371,6 +387,16 @@ export function bindEmployeeAccountWorkbench(
           selection,
         );
       const nativeSelection = trackEmployeePluginSelection(native);
+      const observedDrafts = new WeakMap<AccountWorkbenchRoot, boolean>();
+      const scheduleSeat = 'sidebar.session.row.leading';
+      type ScheduleSource = HostObservable<{
+        settled: boolean;
+        status: 'loading' | 'ready' | 'error';
+        records: readonly { sessionId: string; status: string }[];
+      }>;
+      let scheduleSource: ScheduleSource | undefined;
+      let scheduleReady = true;
+      let scheduled = new Set<string>();
       const sidebarStatus = createEmployeeSidebarStatus(
         {
           list: native.sessions.list,
@@ -380,6 +406,11 @@ export function bindEmployeeAccountWorkbench(
         port.getDirectory,
         port.firstPrompt,
         () => (active.aborted ? Promise.resolve() : native.sessions.refresh()),
+        (root) =>
+          !scheduleReady ||
+          scheduled.has(root.target.nativeSessionId) ||
+          observedDrafts.get(root),
+        port.confirmedSidebarTitle,
       );
       const keepalive = bindEmployeeSessionKeepalive(
         native,
@@ -769,7 +800,8 @@ export function bindEmployeeAccountWorkbench(
                   onEmployeeNavigate(employeeInstanceId) {
                     const candidates = sessions.filter(
                       (thread) =>
-                        sessionEmployeeKey(thread) === employeeInstanceId,
+                        sessionEmployeeKey(thread) === employeeInstanceId &&
+                        isEmployeeSessionVisible(thread, activeId),
                     );
                     const thread =
                       candidates.find(
@@ -1077,25 +1109,73 @@ export function bindEmployeeAccountWorkbench(
           port.onSelectionRetained?.(target, address, previousAuthority);
       }
 
+      function occupiedInput(
+        input: ReturnType<
+          ReturnType<
+            Context['conversation']['input']['for']
+          >['state']['getSnapshot']
+        >,
+      ) {
+        return Boolean(
+          input.draft ||
+          input.attachmentIds.length ||
+          input.occurrences.length ||
+          input.queue.length ||
+          input.phase === 'submitting' ||
+          input.phase === 'adjudicating',
+        );
+      }
+
       function watchBlankDraft(
         root: AccountWorkbenchRoot,
         binding: NonNullable<ReturnType<typeof native.sessions.binding>>,
         signal: AbortSignal,
       ) {
-        if (!port.protectBlankDraft) return;
         const input = native.conversation.input.for(binding.ctx).state;
-        let occupied = false;
         const protect = () => {
-          const { draft, attachmentIds } = input.getSnapshot();
-          const dirty = Boolean(draft || attachmentIds.length);
-          if (dirty !== occupied) {
-            occupied = dirty;
+          if (signal.aborted) return;
+          const dirty = occupiedInput(input.getSnapshot());
+          if (dirty !== observedDrafts.get(root)) {
+            observedDrafts.set(root, dirty);
             port.protectBlankDraft?.(root, dirty);
+            publish();
           }
         };
         const off = input.subscribe(protect);
         signal.addEventListener('abort', off, { once: true });
         protect();
+      }
+
+      function reusableBlank(root: AccountWorkbenchRoot) {
+        if (rootFor(root.target) !== root || observedDrafts.get(root) !== false)
+          return false;
+        const binding = native.sessions.binding(
+          root.target.nativeSessionId as SessionReference['sessionId'],
+        );
+        if (binding) {
+          const state = binding.session.getSnapshot();
+          if (
+            !state.blank ||
+            state.running ||
+            state.awaitingFirstTurn ||
+            state.promptAttempted ||
+            state.openState !== 'open' ||
+            occupiedInput(
+              native.conversation.input.for(binding.ctx).state.getSnapshot(),
+            )
+          )
+            return false;
+        }
+        const catalog = catalogTarget(root);
+        return (
+          catalog !== 'pending' &&
+          catalog !== 'unavailable' &&
+          sidebarStatus
+            .getSnapshot()
+            .sessions.some(
+              (row) => row.id === root.target.threadId && row.blank === true,
+            )
+        );
       }
 
       function observeNativeOpen(
@@ -1130,7 +1210,10 @@ export function bindEmployeeAccountWorkbench(
           if (current.openState === 'open' && !ready) {
             keepalive.authorize(root);
             ready = true;
+            if (current.blank)
+              port.retainBlankView?.(root, signal, () => reusableBlank(root));
             measure?.('native-open');
+            markAccountRootTiming(root.signal, 'historyOpen');
           }
           if (current.openState !== 'error' || retried) return;
           if (!ready) port.retireBlankCreation?.(root);
@@ -1535,7 +1618,10 @@ export function bindEmployeeAccountWorkbench(
         let dispatched = false;
         let openingSeed: BrandMediaOpeningSeed | undefined;
         const currentIntent = () =>
-          order === selectionOrder && !active.aborted && !caller?.aborted;
+          order === selectionOrder &&
+          request?.controller === current &&
+          !active.aborted &&
+          !caller?.aborted;
         const cancel = () => {
           resolveCreation?.();
           if (committing) return;
@@ -1588,18 +1674,20 @@ export function bindEmployeeAccountWorkbench(
         };
         if (signal.aborted) cancel();
         else signal.addEventListener('abort', cancel, { once: true });
-        let prepare: AccountWorkbenchRoot | undefined;
-        let prepared: AccountWorkbenchRoot | undefined;
+        let preparation:
+          { root: AccountWorkbenchRoot; opened: boolean } | undefined;
         let catalogTimer: ReturnType<typeof setTimeout> | undefined;
         let stopCatalogWait: (() => void) | undefined;
         let admittedRoot: AccountWorkbenchRoot | undefined;
         let resumeOpen: (() => void) | undefined;
+
         async function openBeforeMount(
-          root: AccountWorkbenchRoot,
+          opening: NonNullable<typeof preparation>,
           id: SessionReference['sessionId'],
         ) {
+          const { root } = opening;
           const stop = new AbortController();
-          const opening = AbortSignal.any([
+          const scope = AbortSignal.any([
             active,
             current.signal,
             root.signal,
@@ -1611,128 +1699,116 @@ export function bindEmployeeAccountWorkbench(
           };
           navigation?.addEventListener('abort', abandon, {
             once: true,
-            signal: opening,
+            signal: scope,
           });
+          const deadline = new AbortController();
+          const timeout = setTimeout(
+            () =>
+              deadline.abort(
+                new DOMException(
+                  'Session preparation timed out',
+                  'TimeoutError',
+                ),
+              ),
+            6000,
+          );
+          const preparing = AbortSignal.any([scope, deadline.signal]);
+          let reference: SessionReference | undefined;
+          const release = () => {
+            const held = reference;
+            reference = undefined;
+            held?.release();
+          };
           try {
-            for (const delay of [0, 300]) {
-              if (delay)
-                await new Promise<void>((resolve) =>
-                  setTimeout(resolve, delay),
-                );
-              opening.throwIfAborted();
-              const deadline = new AbortController();
-              const timeout = setTimeout(
-                () =>
-                  deadline.abort(
-                    new DOMException(
-                      'Session preparation timed out',
-                      'TimeoutError',
-                    ),
-                  ),
-                6000,
+            markAccountRootTiming(root.signal, 'retainStart');
+            reference = native.sessions.retain(id, {
+              source: 'allriceAccountOpening',
+              signal: preparing,
+            });
+            scope.addEventListener('abort', release, { once: true });
+            scope.throwIfAborted();
+            const guide = guideCatalog?.prepare(root, scope);
+            // The guide's admitted source takes over after mount. Readiness
+            // of its network response is independent of native history.
+            void guide?.catch(() => {});
+            const binding = await reference.ready;
+            preparing.throwIfAborted();
+            const state = binding.session.getSnapshot();
+            if (state.removed || sessionHistoryDenied(state.openError))
+              throw new DOMException(
+                'Session history withdrawn',
+                'NotAllowedError',
               );
-              const preparing = AbortSignal.any([opening, deadline.signal]);
-              const reference = native.sessions.retain(id, {
-                source: 'allriceAccountOpening',
-                signal: preparing,
-              });
-              const release = () => {
-                opening.removeEventListener('abort', release);
-                reference.release();
-              };
-              if (opening.aborted) release();
-              else opening.addEventListener('abort', release, { once: true });
-              let handoff = false;
-              try {
-                function assertOpen(binding: Awaited<typeof reference.ready>) {
-                  preparing.throwIfAborted();
-                  const state = binding.session.getSnapshot();
-                  if (state.removed || sessionHistoryDenied(state.openError))
-                    throw new DOMException(
-                      'Session history withdrawn',
-                      'NotAllowedError',
-                    );
-                  if (state.openState !== 'open')
-                    throw new DOMException(
-                      'Native history unavailable',
-                      'TimeoutError',
-                    );
-                }
-                const ready = reference.ready.then((binding) => {
-                  assertOpen(binding);
-                  return binding;
-                });
-                // open() already accepted the exact root. Guide reads use
-                // its own authority and can proceed while DSH reads history.
-                const guide = guideCatalog
-                  ? guideCatalog.prepare(root, preparing)
-                  : ready.then(() => {
-                      if (port.loginSessionId && !guideCatalog)
-                        throw new DOMException(
-                          'Guide unavailable',
-                          'TimeoutError',
-                        );
-                      return guideCatalog?.prepare(root, preparing);
-                    });
-                const [binding] = await Promise.all([ready, guide]);
-                assertOpen(binding);
-                if (rootFor(root.target) !== root) return;
-                handoff = true;
-                prepared = root;
-                prepare = undefined;
-                refreshed = false;
-                resumeOpen?.();
-                return;
-              } catch (error) {
-                if (opening.aborted) return;
-                if (sessionHistoryDenied(error)) {
-                  failed(error);
-                  return;
-                }
-                if (!deadline.signal.aborted && delay) break;
-              } finally {
-                clearTimeout(timeout);
-                if (!handoff) {
-                  deadline.abort();
-                  release();
-                }
-              }
+            if (state.openState !== 'open') {
+              const openError: unknown = state.openError;
+              if (
+                openError instanceof DOMException &&
+                openError.name === 'AbortError'
+              )
+                throw openError;
+              throw new DOMException(
+                'Native history unavailable',
+                'TimeoutError',
+              );
             }
-          } catch {
-            // Disposing the provisional reference is normal during navigation.
+            if (!currentIntent() || rootFor(root.target) !== root) return;
+            markAccountRootTiming(root.signal, 'historyOpen');
+            opening.opened = true;
+            resumeOpen?.();
+          } catch (error) {
+            if (!scope.aborted)
+              failed(deadline.signal.aborted ? deadline.signal.reason : error);
+          } finally {
+            clearTimeout(timeout);
+            if (!opening.opened || scope.aborted) {
+              scope.removeEventListener('abort', release);
+              release();
+            }
           }
-          if (!opening.aborted)
-            failed(
-              new DOMException('Native history unavailable', 'TimeoutError'),
-            );
         }
 
         function tryCommit(root: AccountWorkbenchRoot) {
           if (expectedRoot && root !== expectedRoot) return 'unavailable';
-          const id = catalogTarget(root);
-          if (id === 'pending') return id;
-          stopCatalogWait?.();
-          if (id === 'unavailable') {
+          const { nativeSessionId, nativeWorkspaceId } = root.target;
+          const workspaces = native.workspaces.list.getSnapshot();
+          if (
+            workspaces.archivedSessionIds.some((id) => id === nativeSessionId)
+          ) {
             keepalive.withdraw(root);
-            return id;
+            return 'unavailable';
           }
+          const member = workspaces.items.some(
+            (row) =>
+              row.workspaceId === nativeWorkspaceId &&
+              row.sessionIds.some((id) => id === nativeSessionId),
+          );
+          if (member) markAccountRootTiming(root.signal, 'workspaceMemberSeen');
+          const id = native.sessions.list
+            .getSnapshot()
+            .ids.find((id) => id === nativeSessionId);
+          if (!id) return 'pending';
+          markAccountRootTiming(root.signal, 'nativeSessionSeen');
           const binding = native.sessions.binding(id);
           if (binding && revokedBindings.has(binding)) {
             port.replaceNativeDocument?.(root.target);
             return 'unavailable';
           }
-          const recheck = authorized && !authorized();
-          if (
-            !recheck &&
-            (create || options.created === true) &&
-            prepared !== root
-          ) {
-            if (prepare !== root) {
+          const prepareNow = preparingNew && (!authorized || authorized());
+          if (prepareNow) {
+            if (port.isHostSelectionCurrent?.(root.target) === false)
+              return 'unavailable';
+            if (!preparation) {
               if (initial) native.layout.beginNavigation();
-              prepare = root;
-              void openBeforeMount(root, id);
+              const opening = { root, opened: false };
+              preparation = opening;
+              void openBeforeMount(opening, id);
             }
-            return 'opening';
+          }
+          if (!member) return 'pending';
+          stopCatalogWait?.();
+          if (prepareNow) {
+            if (preparation?.root !== root) return 'unavailable';
+            if (!preparation.opened) return 'opening';
           }
           committing = true;
           try {
@@ -1831,8 +1907,13 @@ export function bindEmployeeAccountWorkbench(
           block();
         }
         const failed = (reason?: unknown) => {
-          if (signal.aborted) return;
-          const root = admittedRoot ?? prepare;
+          if (signal.aborted || !currentIntent()) return;
+          if (reason instanceof DOMException && reason.name === 'AbortError') {
+            request?.measure('cancelled');
+            current.abort(reason);
+            return;
+          }
+          const root = admittedRoot;
           // A failed receipt can hide a committed create. Keep its operation
           // ID for readback. A failed native open has an admitted exact root.
           const denied = sessionHistoryDenied(reason);
@@ -1936,7 +2017,15 @@ export function bindEmployeeAccountWorkbench(
         function waitForCatalog() {
           if (catalogTimer !== undefined || signal.aborted) return;
           const refresh = () => {
-            if (signal.aborted || catalogRefresh) return;
+            if (
+              signal.aborted ||
+              !currentIntent() ||
+              catalogRefresh ||
+              native.sessions.list
+                .getSnapshot()
+                .ids.some((id) => id === admittedRoot?.target.nativeSessionId)
+            )
+              return;
             catalogRefresh = native.sessions
               .refresh()
               .catch(() => {})
@@ -2005,8 +2094,8 @@ export function bindEmployeeAccountWorkbench(
                 failed(
                   new DOMException('Session unavailable', 'NotAllowedError'),
                 );
-            } catch {
-              failed();
+            } catch (reason) {
+              failed(reason);
             }
           };
           resumeOpen = tryOpen;
@@ -2030,6 +2119,8 @@ export function bindEmployeeAccountWorkbench(
             !create &&
             !reselectingUnconfirmed &&
             root &&
+            (!preparingNew ||
+              port.isHostSelectionCurrent?.(root.target) !== false) &&
             !reauthorize.has(root.target.threadId) &&
             source !== 'plugin' &&
             source !== 'restore'
@@ -2066,6 +2157,7 @@ export function bindEmployeeAccountWorkbench(
                   ...(independent && { independent }),
                   ...(historicalThreadId && { historicalThreadId }),
                   ...(create && {
+                    reusableBlank,
                     onCreationClaimed(threadId) {
                       if (request?.controller !== current || signal.aborted)
                         return;
@@ -2114,8 +2206,8 @@ export function bindEmployeeAccountWorkbench(
               open(root, true);
             })
             .catch(failed);
-        } catch {
-          failed();
+        } catch (reason) {
+          failed(reason);
         }
         return completion;
       }
@@ -2377,6 +2469,44 @@ export function bindEmployeeAccountWorkbench(
         else publish();
       });
       const offStatus = sidebarStatus.subscribe(publish);
+      let offSchedule: (() => void) | undefined;
+      function syncScheduleSource() {
+        const entry = native.slots
+          .entriesOfSlot(scheduleSeat)
+          .find(({ options }) => options.id === 'schedule-mark');
+        const next = (
+          entry?.inject?.() as
+            { hooks?: { catalog?: ScheduleSource } } | undefined
+        )?.hooks?.catalog;
+        if (next === scheduleSource) return;
+        offSchedule?.();
+        scheduleSource = next;
+        const update = () => {
+          const snapshot = next?.getSnapshot();
+          scheduleReady =
+            !snapshot || (snapshot.settled && snapshot.status === 'ready');
+          scheduled = new Set(
+            snapshot?.records
+              .filter(({ status }) => status === 'active')
+              .map(({ sessionId }) => sessionId),
+          );
+          publish();
+        };
+        offSchedule = next?.subscribe(update);
+        update();
+      }
+      const offScheduleSlot = native.on('slots/changed', (name) => {
+        if (name === scheduleSeat) syncScheduleSource();
+      });
+      active.addEventListener(
+        'abort',
+        () => {
+          offScheduleSlot();
+          offSchedule?.();
+        },
+        { once: true },
+      );
+      syncScheduleSource();
       const offPrompt = port.firstPrompt?.subscribe(publish);
       const offMounted = nativeSelection.subscribe(notify);
       const offFailedFocus = port.subscribeFocusFailure?.((root) => {
@@ -2506,9 +2636,7 @@ export function bindEmployeeAccountWorkbench(
             const sidebar = teamSidebar;
             if (sidebar) {
               const generation = sidebar.grantGeneration(source);
-              const team = await sidebar
-                .readTeam(source, signal)
-                .catch(() => undefined);
+              const team = await sidebar.readTeam(source, signal);
               if (!current() || sidebar.grantGeneration(source) !== generation)
                 return;
               if (!canShowDelegation(target))

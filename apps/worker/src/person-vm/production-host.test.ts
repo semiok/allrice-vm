@@ -1690,7 +1690,7 @@ it.each(['failure', 'shutdown'] as const)(
         finish.release();
         await turn();
         expect(warn).toHaveBeenCalledWith(
-          '[person-vm] DSH runtime disk prewarm failed. Launch will verify the disk.',
+          '[person-vm] Static disk prewarm failed. Launch will verify the disk.',
           'PROVIDER_FAILED',
         );
         await host.close();

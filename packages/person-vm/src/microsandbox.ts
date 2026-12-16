@@ -59,6 +59,7 @@ import {
   assertNoUnsealedNativeMounts,
   assertReadonlyArtifactInspection,
   assertReadonlyGuestMounts,
+  assertResolvedReadonlyVolumes,
   checkedPersonVmLaunchProfile,
   checkedReadonlyCommandMemoryDirectory,
   checkedReadonlyDshDirectory,
@@ -68,6 +69,7 @@ import {
   guestHasA2PrivateMount,
   issuePersonVmWorkDisk,
   readonlyArtifactMounts,
+  type ReadonlyVolumeTiming,
   readonlyArtifactReference,
   READONLY_GUEST_MOUNT_PROBE,
   selectedReadonlyRuntimeDisk,
@@ -109,6 +111,33 @@ import {
   measurePersonVmStartupTiming,
   type PersonVmStartupTimingObserver,
 } from './startup-timing.ts';
+
+type ArtifactStep =
+  | ReadonlyVolumeTiming
+  | {
+      phase:
+        | 'readonlyVolumeResolve'
+        | 'runtimeDiskVerify'
+        | 'artifactReference'
+        | 'inspectJson'
+        | 'restartMemoryReserve'
+        | 'modifyMemory';
+      durationMs: number;
+    };
+type ArtifactBranch = 'create' | 'retained' | 'restart' | 'upgrade';
+
+function artifactStep<T>(
+  observe: ((step: ArtifactStep) => void) | undefined,
+  phase: ArtifactStep['phase'] &
+    Exclude<ArtifactStep['phase'], 'readonlyVolumeHash'>,
+  run: () => Promise<T>,
+): Promise<T> {
+  if (!observe) return run();
+  const startedAt = performance.now();
+  return run().finally(() =>
+    observe({ phase, durationMs: performance.now() - startedAt }),
+  );
+}
 
 // Only the proven Host process can have written this file inside the account
 // private volume. Extract the session credentials in the Guest; do not return
@@ -718,12 +747,45 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       );
   }
 
+  async prewarmReadonlyVolumes(
+    signal: AbortSignal,
+    organizationId?: string,
+  ): Promise<void> {
+    const selected =
+      organizationId === undefined
+        ? this.launch
+        : this.launchFor(organizationId);
+    if (selected) await this.resolveVolumes!(selected, signal);
+  }
+
+  private measureArtifactStartup<T>(
+    branch: ArtifactBranch,
+    run: (observe?: (step: ArtifactStep) => void) => Promise<T>,
+  ) {
+    const timing = this.options.onStartupTiming;
+    if (!hasActivePersonVmStartupTiming(timing)) return run();
+    const steps: ArtifactStep[] = [];
+    return measurePersonVmStartupTiming(
+      () => run((step) => steps.push(step)),
+      (durationMs) => {
+        const event = {
+          phase: 'workDiskAndArtifact' as const,
+          durationMs,
+          artifact: { branch, steps },
+        };
+        return event;
+      },
+      timing,
+    );
+  }
+
   private async artifact(
     binding: PersonVmBinding,
     signal: AbortSignal,
     create = false,
     paths = this.homes.get(binding.vmId),
     custody?: PersonVmWorkDiskCustody,
+    observe?: (step: ArtifactStep) => void,
   ) {
     const c = this.options.readonlyDshDirectory;
     const home = paths?.home;
@@ -742,23 +804,22 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     // The retained read path has verified its on-disk config even when this
     // process has not reconstructed the live home map yet.
     const selected = this.launchFor(binding.organizationId);
+    const mount = dirname(paths.config);
+    const work =
+      selected &&
+      owner &&
+      (custody
+        ? { custody, binding, owner, mount }
+        : {
+            receipt: await artifactStep(observe, 'workDiskReceipt', () =>
+              issuePersonVmWorkDisk(owner, binding, mount, signal),
+            ),
+            binding,
+          });
     const launch =
       selected &&
-      (await this.resolveVolumes!(
-        selected,
-        signal,
-        owner &&
-          (custody
-            ? { custody, binding, owner, mount: dirname(paths.config) }
-            : {
-                receipt: await issuePersonVmWorkDisk(
-                  owner,
-                  binding,
-                  dirname(paths.config),
-                  signal,
-                ),
-                binding,
-              }),
+      (await artifactStep(observe, 'readonlyVolumeResolve', () =>
+        this.resolveVolumes!(selected, signal, work || undefined, observe),
       ));
     const selectedDisk = await selectedReadonlyRuntimeDisk(
       home,
@@ -773,30 +834,35 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     const disk = replaceAbsentDisk ? undefined : selectedDisk;
     const artifact = !c
       ? undefined
-      : disk
-        ? await this.verifyRuntimeDisk(disk, c, this.options.image, signal)
-        : {
-            ...(await verifyReadonlyDshDirectory(
-              c,
-              this.options.image,
-              signal,
-            )),
-            cliSha256: undefined,
-          };
+      : await artifactStep(observe, 'runtimeDiskVerify', async () =>
+          disk
+            ? this.verifyRuntimeDisk(disk, c, this.options.image, signal)
+            : {
+                ...(await verifyReadonlyDshDirectory(
+                  c,
+                  this.options.image,
+                  signal,
+                )),
+                cliSha256: undefined,
+              },
+        );
     const controls = this.options.readonlyCommandMemoryDirectory;
-    if (controls) await verifyReadonlyCommandMemoryDirectory(controls, signal);
-    await readonlyArtifactReference(
-      home,
-      binding,
-      c,
-      create,
-      signal,
-      artifact?.descriptorSha256,
-      controls,
-      disk,
-      replaceAbsentDisk,
-      launch,
-    );
+    await artifactStep(observe, 'artifactReference', async () => {
+      if (controls)
+        await verifyReadonlyCommandMemoryDirectory(controls, signal);
+      await readonlyArtifactReference(
+        home,
+        binding,
+        c,
+        create,
+        signal,
+        artifact?.descriptorSha256,
+        controls,
+        disk,
+        replaceAbsentDisk,
+        launch,
+      );
+    });
     return {
       sandboxSha256: artifact?.sandboxSha256,
       cliSha256: artifact?.cliSha256,
@@ -925,6 +991,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     running: boolean,
     web?: PersonVmWebEndpointReceipt,
     account?: AccountArtifactScope,
+    observe?: (step: ArtifactStep) => void,
   ) {
     const c = this.options.readonlyDshDirectory;
     const paths = account?.paths ?? this.homes.get(binding.vmId);
@@ -1001,6 +1068,8 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       binding,
       signal,
       account?.paths,
+      undefined,
+      observe,
     );
     if (artifact.status === 'rejected') throw artifact.reason;
     if (inspection.status === 'rejected') throw inspection.reason;
@@ -1052,7 +1121,15 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     paths = this.homes.get(binding.vmId),
   ) {
     const owner = this.options.launch?.workDisk;
-    if (!owner) return operation(signal, async () => signal.throwIfAborted());
+    const run = async (
+      active: AbortSignal,
+      assertCurrent: () => Promise<void>,
+    ) => {
+      if (artifact?.launch)
+        await assertResolvedReadonlyVolumes(artifact.launch, active);
+      return operation(active, assertCurrent);
+    };
+    if (!owner) return run(signal, async () => signal.throwIfAborted());
     const disk = artifact?.launch?.workDisk;
     if (!disk || !paths) throw new PersonVmError('PROVIDER_FAILED');
     return withVerifiedPersonVmWorkDisk(
@@ -1061,7 +1138,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       dirname(paths.config),
       disk,
       signal,
-      operation,
+      run,
     );
   }
   private async readLiveMountReport(
@@ -1138,11 +1215,14 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     paths = this.homes.get(binding.vmId),
     custody?: PersonVmWorkDiskCustody,
+    observe?: (step: ArtifactStep) => void,
   ) {
     // Join both reads even if the sealed reference rejects before the CLI.
     return Promise.allSettled([
-      this.artifact(binding, signal, false, paths, custody),
-      this.inspectJson(binding, signal, paths),
+      this.artifact(binding, signal, false, paths, custody, observe),
+      artifactStep(observe, 'inspectJson', () =>
+        this.inspectJson(binding, signal, paths),
+      ),
     ]);
   }
   private configurationBytes(home: string, target: string, memoryMiB: number) {
@@ -1504,20 +1584,19 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     const paths = this.homes.get(binding.vmId);
     if (!paths) throw new PersonVmError('PROVIDER_FAILED');
     const timing = this.options.onStartupTiming;
-    const artifact = await measurePersonVmStartupTiming(
-      async () => {
+    const artifact = await this.measureArtifactStartup(
+      'create',
+      async (observe) => {
         if (web) await assertPreparedWebEndpoints(paths.home, binding, web);
         if ((await this.status(binding, signal)) !== 'absent')
           throw new PersonVmError('PROVIDER_FAILED');
-        await this.options.launch?.workDisk?.provisionFresh?.(
-          binding,
-          dirname(paths.config),
-          signal,
-        );
-        return this.artifact(binding, signal, true);
+        const owner = this.options.launch?.workDisk;
+        if (owner?.provisionFresh)
+          await artifactStep(observe, 'workDiskReceipt', async () =>
+            owner.provisionFresh!(binding, dirname(paths.config), signal),
+          );
+        return this.artifact(binding, signal, true, paths, undefined, observe);
       },
-      (durationMs) => ({ phase: 'workDiskAndArtifact', durationMs }),
-      timing,
     );
     const trackCache = hasActivePersonVmStartupTiming(timing);
     const cacheStartedAt = performance.now();
@@ -1910,12 +1989,16 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     if (policy === undefined) {
       // The default cap is also a cap: a cancelled modify may have persisted
       // a higher setting that only a start with new capacity may consume.
-      const artifact = await measurePersonVmStartupTiming(
-        async () => {
+      const artifact = await this.measureArtifactStartup(
+        'retained',
+        async (observe) => {
           const [verified, raw] = await this.inspectAndAssertArtifact(
             binding,
             signal,
             false,
+            undefined,
+            undefined,
+            observe,
           );
           const saved = raw as NativeMemoryInspection | null;
           if (
@@ -1928,8 +2011,6 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
             throw new PersonVmError('PROVIDER_FAILED');
           return verified;
         },
-        (durationMs) => ({ phase: 'workDiskAndArtifact', durationMs }),
-        timing,
       );
       await measurePersonVmStartupTiming(
         () =>
@@ -1955,13 +2036,19 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     const configured = this.restartMemoryPolicy(binding);
     const { memoryMiB } = configured;
     const name = this.name(binding);
-    const inspect = async (active: AbortSignal, running: boolean) => {
+    const inspect = async (
+      active: AbortSignal,
+      running: boolean,
+      observe?: (step: ArtifactStep) => void,
+    ) => {
       active.throwIfAborted();
       const [artifact, raw] = await this.inspectAndAssertArtifact(
         binding,
         active,
         running,
         running ? web : undefined,
+        undefined,
+        observe,
       );
       const value = raw as NativeMemoryInspection | null;
       const currentStatus = value?.status;
@@ -1975,34 +2062,37 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         throw new PersonVmError('PROVIDER_FAILED');
       return { value, artifact };
     };
-    const { fence, stopped } = await measurePersonVmStartupTiming(
-      async () => {
-        await inspect(signal, false);
-        const reserved = await this.reserveRestartMemory(
-          binding,
-          signal,
-          configured,
+    const { fence, stopped } = await this.measureArtifactStartup(
+      'restart',
+      async (observe) => {
+        await inspect(signal, false, observe);
+        const reserved = await artifactStep(
+          observe,
+          'restartMemoryReserve',
+          () => this.reserveRestartMemory(binding, signal, configured),
         );
         const { signal: active, assertCurrent: assertCapacity } = reserved;
 
         await assertCapacity();
-        let current = await inspect(active, false);
+        let current = await inspect(active, false, observe);
         if (!matchesNativeMemory(current.value.config, memoryMiB)) {
           await assertCapacity();
-          const result = await this.command(
-            binding,
-            [
-              'modify',
-              name,
-              '--memory',
-              `${memoryMiB}M`,
-              '--max-memory',
-              `${memoryMiB}M`,
-              '--next-start',
-              '--format',
-              'json',
-            ],
-            active,
+          const result = await artifactStep(observe, 'modifyMemory', () =>
+            this.command(
+              binding,
+              [
+                'modify',
+                name,
+                '--memory',
+                `${memoryMiB}M`,
+                '--max-memory',
+                `${memoryMiB}M`,
+                '--next-start',
+                '--format',
+                'json',
+              ],
+              active,
+            ),
           );
           active.throwIfAborted();
           const plan: {
@@ -2023,15 +2113,13 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
           )
             throw new PersonVmError('PROVIDER_FAILED');
           await assertCapacity();
-          current = await inspect(active, false);
+          current = await inspect(active, false, observe);
           if (!matchesNativeMemory(current.value.config, memoryMiB))
             throw new PersonVmError('PROVIDER_FAILED');
         }
         await assertCapacity();
         return { fence: reserved, stopped: current };
       },
-      (durationMs) => ({ phase: 'workDiskAndArtifact', durationMs }),
-      timing,
     );
     const { signal: active, assertCurrent: assertCapacity } = fence;
     await measurePersonVmStartupTiming(
@@ -2142,65 +2230,75 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     let capacity: NativeStartFence | void;
     if (state === 'absent') {
       const { artifact, reference, reserved } =
-        await measurePersonVmStartupTiming(
-          async () => {
-            const verified = await this.artifact(binding, signal, false);
-            if (verified?.launch) {
-              const saved: unknown = JSON.parse(
-                await this.command(
-                  binding,
-                  ['inspect', source, '--format', 'json'],
-                  signal,
+        await this.measureArtifactStartup('upgrade', async (observe) => {
+          const verified = await this.artifact(
+            binding,
+            signal,
+            false,
+            paths,
+            undefined,
+            observe,
+          );
+          if (verified?.launch) {
+            const saved: unknown = await artifactStep(
+              observe,
+              'inspectJson',
+              async () =>
+                JSON.parse(
+                  await this.command(
+                    binding,
+                    ['inspect', source, '--format', 'json'],
+                    signal,
+                  ),
                 ),
-              );
-              assertReadonlyArtifactInspection(
-                saved,
-                source,
-                this.options.readonlyDshDirectory,
-                false,
-                this.options.readonlyCommandMemoryDirectory,
-                verified.disk,
-                verified.launch,
-              );
-            }
-            const name = 'before-web-slots';
-            const snapReference = `${source}:${name}`;
-            const entries: unknown = JSON.parse(
-              await this.command(
-                binding,
-                ['snap', 'ls', '--group', source, '--format', 'json'],
-                signal,
-              ),
             );
-            if (!Array.isArray(entries))
-              throw new PersonVmError('PROVIDER_FAILED');
-            if (
-              !entries.some(
-                (entry) => entry?.name === name && entry?.group === source,
-              )
-            )
-              await this.command(
-                binding,
-                ['snap', 'create', name, '--sandbox', source, '--integrity'],
-                signal,
-              );
+            assertReadonlyArtifactInspection(
+              saved,
+              source,
+              this.options.readonlyDshDirectory,
+              false,
+              this.options.readonlyCommandMemoryDirectory,
+              verified.disk,
+              verified.launch,
+            );
+          }
+          const name = 'before-web-slots';
+          const snapReference = `${source}:${name}`;
+          const entries: unknown = JSON.parse(
             await this.command(
               binding,
-              ['snap', 'verify', snapReference],
+              ['snap', 'ls', '--group', source, '--format', 'json'],
+              signal,
+            ),
+          );
+          if (!Array.isArray(entries))
+            throw new PersonVmError('PROVIDER_FAILED');
+          if (
+            !entries.some(
+              (entry) => entry?.name === name && entry?.group === source,
+            )
+          )
+            await this.command(
+              binding,
+              ['snap', 'create', name, '--sandbox', source, '--integrity'],
               signal,
             );
-            const fence = memory
-              ? await this.reserveRestartMemory(binding, signal, memory)
-              : undefined;
-            return {
-              artifact: verified,
-              reference: snapReference,
-              reserved: fence,
-            };
-          },
-          (durationMs) => ({ phase: 'workDiskAndArtifact', durationMs }),
-          timing,
-        );
+          await this.command(
+            binding,
+            ['snap', 'verify', snapReference],
+            signal,
+          );
+          const fence = memory
+            ? await artifactStep(observe, 'restartMemoryReserve', () =>
+                this.reserveRestartMemory(binding, signal, memory),
+              )
+            : undefined;
+          return {
+            artifact: verified,
+            reference: snapReference,
+            reserved: fence,
+          };
+        });
       capacity = reserved;
       const active = capacity?.signal ?? signal;
       await capacity?.assertCurrent();

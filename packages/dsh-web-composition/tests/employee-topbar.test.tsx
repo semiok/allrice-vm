@@ -255,7 +255,7 @@ it('retains the native corner component/store/injection and routes the expand ge
   ).toBe(Native);
 });
 
-it('renders the same EmployeePanelsHeader alongside the native corner only in blank sessions without duplicating in active sessions', async () => {
+it('keeps the native corner and leaves employee entries to the active header', async () => {
   const { ctx } = setup();
   const owner = syntheticPanelsOwner();
   await bindEmployeePanels(ctx, owner.port);
@@ -306,7 +306,7 @@ it('renders the same EmployeePanelsHeader alongside the native corner only in bl
     [...blankHtml.matchAll(/<button\b[^>]*aria-label="([^"]+)"/g)].map(
       (match) => match[1],
     ),
-  ).toEqual(['交付成果，2 项新增', '企业资料', '打开右侧边栏']);
+  ).toEqual(['打开右侧边栏']);
 
   const activeHtml = renderWithBlank(false);
   expect(

@@ -2069,19 +2069,38 @@ export function createProductionPersonVmHost(input: {
           throw new ProductionAccountDiskPoolPauseFailed(cause);
         }
       }
-      if (providers.configuration.native.readonlyDshRuntimeDisk) {
+      const { readonlyDshRuntimeDisk, accountLaunch } =
+        providers.configuration.native;
+      if (readonlyDshRuntimeDisk || accountLaunch) {
         const native = providers.native;
         void own(async () => {
-          try {
-            await native.prewarmReadonlyDshRuntimeDisk(lifetime);
-          } catch (error) {
-            if (!lifetime.aborted)
+          const warm = (read: () => Promise<void>) =>
+            read().catch((error: unknown) => {
+              if (lifetime.aborted) return;
               console.warn(
-                '[person-vm] DSH runtime disk prewarm failed. Launch will verify the disk.',
+                '[person-vm] Static disk prewarm failed. Launch will verify the disk.',
                 error instanceof PersonVmError
                   ? error.code
                   : 'UNEXPECTED_ERROR',
               );
+            });
+          if (readonlyDshRuntimeDisk)
+            await warm(() => native.prewarmReadonlyDshRuntimeDisk(lifetime));
+          if (!accountLaunch || lifetime.aborted) return;
+          await warm(() => native.prewarmReadonlyVolumes(lifetime));
+          const profiles = new Map(
+            Object.entries(accountLaunch.industryVm?.organizations ?? {}).map(
+              ([organizationId, { industryId }]) => [
+                industryId,
+                organizationId,
+              ],
+            ),
+          );
+          for (const organizationId of profiles.values()) {
+            if (lifetime.aborted) return;
+            await warm(() =>
+              native.prewarmReadonlyVolumes(lifetime, organizationId),
+            );
           }
         });
       }

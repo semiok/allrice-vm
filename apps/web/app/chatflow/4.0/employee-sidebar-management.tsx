@@ -24,7 +24,10 @@ import {
 import { EmployeeDetailsDialog } from '../employee-details-dialog';
 import { saveEmployeeDetailsOpener } from '../employee-details-modal';
 import { useEmployeeArchive } from '../use-employee-archive';
-import { useSessionArchive } from '../use-session-archive';
+import {
+  useSessionArchive,
+  type SessionChangeReceipt,
+} from '../use-session-archive';
 
 const noop = () => {};
 
@@ -62,8 +65,12 @@ export interface EmployeeSidebarManagement {
     id: string,
     stopActivity: boolean,
   ) => Promise<Response> | undefined;
+  captureSessionChange?: (id: string) => SessionChangeReceipt;
   onEmployeeChanged(instance: EmployeeInstance): void;
-  onSessionChanged(session: Session): void | Promise<void>;
+  onSessionChanged(
+    session: Session,
+    change?: { title: string },
+  ): void | Promise<void>;
 }
 
 export function OpenEmployeeArchive({
@@ -145,6 +152,7 @@ export function useEmployeeSidebarManagement(
     acceptSessionChangeReply: management?.acceptSessionChangeReply,
     archiveActiveSession: management?.archiveActiveSession,
     onUpdated: management?.onSessionChanged ?? noop,
+    captureSessionChange: management?.captureSessionChange,
     onActivities: noop,
     onShowArchived: () => setShowArchive(true),
   });

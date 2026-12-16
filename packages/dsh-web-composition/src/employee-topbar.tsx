@@ -1,9 +1,9 @@
 import type { Context } from '@deepseek-ai/cordis';
+import { useEffect, type ComponentType } from 'react';
 import {
-  useSyncExternalStore,
-  type ComponentType,
-  type ReactElement,
-} from 'react';
+  Button,
+  IconChevronLeftOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { ExpandButtonProps } from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import type {
@@ -13,15 +13,10 @@ import type {
   StoreHandle,
 } from '@deepseek-ai/dsh-client-ui-slots';
 import {
-  EmployeePanelsHeader,
-  type EmployeePanelsBinding,
-} from './employee-panels';
-import {
   ConversationScrollToBottomPortal,
   type ScrollToBottomSnapshot,
   type ScrollToBottomStore,
 } from './employee-scroll-to-bottom';
-import css from './employee-panels.module.css';
 import mobileCss from './employee-mobile-shell.module.css';
 
 // StoredEntry deliberately erases its store's generic types. Recover only the
@@ -45,59 +40,10 @@ type CornerInjected = {
   };
 };
 
-type PanelsBindingSource = {
-  subscribe: (listener: () => void) => () => void;
-  getSnapshot: () => EmployeePanelsBinding | undefined;
-};
-
-const emptyBindingSource: PanelsBindingSource = {
-  subscribe: () => () => undefined,
-  getSnapshot: () => undefined,
-};
-
-function BlankCornerEntries({
-  ctx,
-  props,
-  native,
-  panels,
-}: {
-  ctx: Context;
-  props: ExpandButtonProps;
-  native: ReactElement;
-  panels: PanelsBindingSource;
-}) {
-  const sessionBlank = props.useSession(
-    (value) =>
-      value === undefined ||
-      (value.blank && !value.running && !value.promptAttempted),
-  );
-  const conversationBlank = props.useConversation(
-    (value) => value === undefined || value.activeTargets.size === 0,
-  );
-  const binding = useSyncExternalStore(
-    panels.subscribe,
-    panels.getSnapshot,
-    panels.getSnapshot,
-  );
-  const blank = sessionBlank && conversationBlank;
-  if (!blank || !binding) return native;
-  return (
-    <div className={css.blankCorner}>
-      <EmployeePanelsHeader
-        {...(props as unknown as PropsRuntime<'conversation.session.header.actions'>)}
-        ctx={ctx}
-        binding={binding}
-      />
-      {native}
-    </div>
-  );
-}
-
 /** Keep the shipped button, store and shortcuts; Start is a native page open. */
 export function nativeStartCorner(
   ctx: Context,
   Native: ComponentType<ExpandButtonProps>,
-  panels: PanelsBindingSource = emptyBindingSource,
   scrollStore?: ScrollToBottomStore,
 ) {
   return function StartCorner(props: ExpandButtonProps) {
@@ -115,23 +61,10 @@ export function nativeStartCorner(
         }}
       />
     );
-    if (
-      typeof props.useSession !== 'function' ||
-      typeof props.useConversation !== 'function'
-    )
-      return native;
-    const corner = (
-      <BlankCornerEntries
-        ctx={ctx}
-        props={props}
-        native={native}
-        panels={panels}
-      />
-    );
-    if (!scrollStore) return corner;
+    if (!scrollStore || typeof props.useSession !== 'function') return native;
     return (
       <>
-        {corner}
+        {native}
         <ConversationScrollToBottomPortal
           store={scrollStore}
           anchorClassName={mobileCss.scrollToBottomAnchor!}
@@ -510,42 +443,57 @@ export function apply(ctx: Context) {
     const root = document.documentElement;
     const body = document.body;
     const shell = mobileCss.workbenchShell!;
-    root?.classList?.add(shell);
+    root?.classList?.add(shell, 'allrice-account-workbench');
     body?.classList?.add(shell);
     const stopViewport = bindMobileViewportSync();
     const stopScrollToBottom = scrollController.start();
     return () => {
       stopScrollToBottom();
       stopViewport();
-      root?.classList?.remove(shell);
+      root?.classList?.remove(shell, 'allrice-account-workbench');
       body?.classList?.remove(shell);
     };
   });
+  ctx.inject(
+    ['allriceEmployeeSidebar', 'layout', 'sidebarRight', 'slots'],
+    (scope) => {
+      const name = 'conversation.hero.options';
+      function HeroSidebarEntry({ sessionId }: PropsRuntime<typeof name>) {
+        useEffect(() => {
+          // A blank page has no header contribution, but it still adopts the
+          // native right dock and may restore tabs from a retired release.
+          for (const tab of scope.sidebarRight.tabsIn(sessionId))
+            if (tab.kind === 'allrice-employee-panels.workflow')
+              scope.sidebarRight.closeIn(sessionId, tab.id);
+        }, [sessionId]);
+        return (
+          <div data-allrice-hero-sidebar="" className={mobileCss.panelMenuBar}>
+            <Button
+              size="sm"
+              variant="ghost"
+              type="button"
+              className={mobileCss.menuButton}
+              aria-label="展开侧边栏"
+              onClick={() => scope.layout.toggleSidebar()}
+            >
+              <IconChevronLeftOutlineRegular
+                className={mobileCss.menuIcon}
+                size={15}
+              />
+            </Button>
+          </div>
+        );
+      }
+      scope.slots.inject(name, () =>
+        scope.slots.register(
+          { name, id: 'allrice-mobile-hero-sidebar' },
+          HeroSidebarEntry,
+        ),
+      );
+    },
+  );
   ctx.inject(['slots', 'sidebarRight'], (scope) => {
     scope.effect(() => bindMobileCollapseFocus(scope.sidebarRight));
-    let currentPanels: EmployeePanelsBinding | undefined;
-    const listeners = new Set<() => void>();
-    const notifyPanels = () => {
-      for (const listener of listeners) listener();
-    };
-    const panels: PanelsBindingSource = {
-      subscribe(listener) {
-        listeners.add(listener);
-        return () => listeners.delete(listener);
-      },
-      getSnapshot: () => currentPanels,
-    };
-    scope.inject(['allriceEmployeePanels'], (panelScope) => {
-      currentPanels = panelScope.allriceEmployeePanels;
-      notifyPanels();
-      panelScope.effect(() => () => {
-        if (currentPanels === panelScope.allriceEmployeePanels) {
-          currentPanels = undefined;
-          notifyPanels();
-        }
-      });
-    });
-
     const name = 'conversation.session.header.corner';
     scope.slots.inject(name, () => {
       let active = true;
@@ -571,7 +519,6 @@ export function apply(ctx: Context) {
         const StartCorner = nativeStartCorner(
           scope,
           Native,
-          panels,
           scrollController.store,
         );
         remove = scope.slots.register(

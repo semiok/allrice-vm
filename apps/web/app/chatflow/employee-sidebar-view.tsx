@@ -21,6 +21,7 @@ import {
   employeeAccent,
   employeeAccentStyle,
   employeeGroups,
+  isEmployeeSessionVisible,
   employeePreferenceKey,
   employeeSessionPreview,
   employeeSessionPreviewLimit,
@@ -255,6 +256,7 @@ export function EmployeeSidebarView({
             for (const session of sessions) {
               if (
                 sessionEmployeeKey(session) !== group.key ||
+                !isEmployeeSessionVisible(session, activeId) ||
                 (archive?.filter !== 'show' &&
                   !!session.archivedAt !== (archive?.filter === 'only'))
               )
@@ -467,7 +469,15 @@ export function EmployeeSidebarView({
                   </div>
                 )}
                 {rows.map((node) => (
-                  <div key={node.id}>
+                  <div
+                    key={node.id}
+                    aria-busy={archive?.isArchiving?.(node.id) || undefined}
+                  >
+                    {archive?.isArchiving?.(node.id) && (
+                      <span role="status" className={css.empty}>
+                        正在归档…
+                      </span>
+                    )}
                     <SessionNodeItem
                       node={node}
                       leading={

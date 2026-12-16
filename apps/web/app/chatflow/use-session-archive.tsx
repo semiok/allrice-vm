@@ -40,10 +40,16 @@ type Page = {
     { nextCursor: string | null; loading: boolean; error: string }
   >;
 };
+export type SessionChangeReceipt = (
+  session: Session,
+  change?: { title: string },
+) => boolean;
+
 export function useSessionArchive({
   workspace,
   headers,
   onUpdated,
+  captureSessionChange,
   onActivities,
   selectedSession,
   initialFilter = 'default',
@@ -62,7 +68,11 @@ export function useSessionArchive({
   selectedSession?: Session;
   workspace: Workspace | null;
   headers: Record<string, string>;
-  onUpdated: (session: Session) => void | Promise<void>;
+  onUpdated: (
+    session: Session,
+    change?: { title: string },
+  ) => void | Promise<void>;
+  captureSessionChange?: (id: string) => SessionChangeReceipt;
   onActivities: (sessions: SessionActivity[], scope: string) => void;
   initialFilter?: ArchivedFilter;
   includeArchivedEmployeeHistory?: boolean;
@@ -118,6 +128,12 @@ export function useSessionArchive({
   const generation = useRef(0);
   const employeeRequests = useRef(new Map<string, symbol>());
   const pending = useRef(new Map<string, symbol>());
+  const [archiving, setArchiving] = useState<ReadonlyMap<string, string>>(
+    new Map(),
+  );
+  const documentScope = headers['x-allrice-account-id'] ?? scope;
+  const currentDocument = useRef(documentScope);
+  currentDocument.current = documentScope;
   const toastSeq = useRef(0);
   const workspaceId = workspace?.workspaceId;
   const refreshKey = workspace?.sessions
@@ -461,66 +477,103 @@ export function useSessionArchive({
     archived: boolean,
     stopActivity = false,
     employeeId?: string,
+    displayTitle?: string,
   ) {
     if (!workspaceId || pending.current.has(sessionId)) return;
     const operation = Symbol();
     pending.current.set(sessionId, operation);
+    if (archived)
+      setArchiving((old) => new Map(old).set(sessionId, documentScope));
     setError('');
+    const current = () =>
+      !lifetime?.aborted &&
+      currentScope.current === scope &&
+      currentDocument.current === documentScope;
+    const matches = (session?: Session): session is Session =>
+      session?.id === sessionId &&
+      Boolean(session.archivedAt) === archived &&
+      (!entry || session.ownerId === workspace?.viewerId);
     let settle: ReturnType<typeof beginEmployeePageWrite>;
     let confirmed = false;
     try {
+      const applyReceipt = captureSessionChange?.(sessionId);
       const handedOff = archived
         ? archiveActiveSession?.(sessionId, stopActivity)
         : undefined;
       const url = handedOff ? undefined : updateUrl(sessionId, employeeId);
       if (url) settle = beginEmployeePageWrite(document);
-      const response = await (handedOff ??
-        fetch(url!, {
-          method: 'PATCH',
-          headers: { ...headers, 'content-type': 'application/json' },
-          signal: lifetime,
-          body: JSON.stringify({
-            archived,
-            ...(stopActivity ? { stopActivity: true } : {}),
-          }),
-        }));
-      if (lifetime?.aborted || currentScope.current !== scope) return;
-      acceptSessionChangeReply?.(response);
-      confirmed = response.status >= 400 && response.status < 500;
-      if (response.status === 409) {
-        const body = await response.json();
-        if (body.error?.code === 'SESSION_ACTIVE') {
-          setRequest({
-            sessionId,
-            displayTitle:
-              sessions.find((s) => s.id === sessionId)?.title ?? '当前对话',
-            activity: body.error.activity,
-          });
-          return;
+      let session: Session | undefined;
+      try {
+        const response = await (handedOff ??
+          fetch(url!, {
+            method: 'PATCH',
+            headers: { ...headers, 'content-type': 'application/json' },
+            signal: lifetime,
+            body: JSON.stringify({
+              archived,
+              ...(stopActivity ? { stopActivity: true } : {}),
+            }),
+          }));
+        if (!current()) return;
+        acceptSessionChangeReply?.(response);
+        confirmed = response.status >= 400 && response.status < 500;
+        if (response.status === 409) {
+          const body = await response.json();
+          if (!current()) return;
+          if (body.error?.code === 'SESSION_ACTIVE') {
+            setRequest({
+              sessionId,
+              displayTitle:
+                displayTitle ||
+                sessions.find((row) => row.id === sessionId)?.title ||
+                '当前对话',
+              activity: body.error.activity,
+            });
+            return;
+          }
+          throw new Error(body.error?.message ?? '归档失败');
         }
-        throw new Error(body.error?.message ?? '归档失败');
+        const result = await readJson<{ session: Session }>(response, {
+          onAuthenticationRequired,
+        });
+        if (!matches(result.session))
+          throw new Error('工作记录响应无效，请重试');
+        session = result.session;
+      } catch (reason) {
+        if (!current()) return;
+        if (!entry || !url || confirmed) throw reason;
+        // An interrupted write can already have committed. Read the same
+        // authorized record and do not repeat the mutation.
+        const receipt = await fetch(url, {
+          headers,
+          cache: 'no-store',
+          signal: lifetime,
+        });
+        if (!current()) return;
+        acceptSessionChangeReply?.(receipt);
+        const { history } = await readJson<{ history?: { session?: Session } }>(
+          receipt,
+          {
+            onAuthenticationRequired,
+          },
+        );
+        if (!current()) return;
+        if (!matches(history?.session)) throw reason;
+        session = history.session;
       }
-      const result = await readJson<{ session: Session }>(response, {
-        onAuthenticationRequired,
-      });
-      confirmed =
-        result.session?.id === sessionId &&
-        Boolean(result.session.archivedAt) === archived;
-      if (!confirmed) throw new Error('工作记录响应无效，请重试');
-      if (handedOff || lifetime?.aborted || currentScope.current !== scope)
-        return;
+      confirmed = true;
+      if (handedOff || !current() || applyReceipt?.(session) === false) return;
       generation.current++;
-      await onUpdated(result.session);
-      if (lifetime?.aborted || currentScope.current !== scope) return;
+      employeeRequests.current.clear();
       setPage((old) =>
-        old
+        old?.scope === scope
           ? {
               ...old,
               sessions: old.sessions.map((s) =>
                 s.id === sessionId
                   ? {
                       ...s,
-                      ...result.session,
+                      ...session,
                       running: false,
                       activeRunIds: [],
                       pendingInteraction: undefined,
@@ -530,29 +583,49 @@ export function useSessionArchive({
             }
           : old,
       );
-      pending.current.delete(sessionId);
       if (archived)
         setToast({
           kind: stopActivity ? 'stoppedAndArchived' : 'archived',
           sessionId,
-          ...(entry && { employeeId: sessionEmployeeKey(result.session) }),
+          ...(entry && { employeeId: sessionEmployeeKey(session) }),
           seq: ++toastSeq.current,
         });
-      await load();
+      if (entry) {
+        void Promise.resolve()
+          .then(() => !applyReceipt && onUpdated(session))
+          .then(() => {
+            if (current()) void load();
+          })
+          .catch(() => {});
+      } else {
+        await onUpdated(session);
+        if (current()) await load();
+      }
     } finally {
       settle?.(confirmed);
-      if (
-        currentScope.current === scope &&
-        pending.current.get(sessionId) === operation
-      )
+      if (pending.current.get(sessionId) === operation) {
         pending.current.delete(sessionId);
+        if (archived)
+          setArchiving((old) => {
+            const next = new Map(old);
+            next.delete(sessionId);
+            return next;
+          });
+      }
     }
   }
-  const act = (id: string, archived: boolean, employeeId?: string) => {
-    void mutate(id, archived, false, employeeId).catch((cause) => {
-      if (!lifetime?.aborted && currentScope.current === scope)
-        setError(cause instanceof Error ? cause.message : '归档操作失败');
-    });
+  const act = (
+    id: string,
+    archived: boolean,
+    employeeId?: string,
+    displayTitle?: string,
+  ) => {
+    void mutate(id, archived, false, employeeId, displayTitle).catch(
+      (cause) => {
+        if (!lifetime?.aborted && currentScope.current === scope)
+          setError(cause instanceof Error ? cause.message : '归档操作失败');
+      },
+    );
   };
   async function editSession(
     id: string,
@@ -566,6 +639,7 @@ export function useSessionArchive({
     let settle: ReturnType<typeof beginEmployeePageWrite>;
     let confirmed = false;
     try {
+      const applyReceipt = captureSessionChange?.(id);
       const url = updateUrl(id);
       settle = beginEmployeePageWrite(document);
       const response = await fetch(url, {
@@ -588,7 +662,11 @@ export function useSessionArchive({
       if (!confirmed) throw new Error('工作记录响应无效，请重试');
       if (lifetime?.aborted || currentScope.current !== scope) return false;
       generation.current++;
-      await onUpdated(result.session);
+      const change =
+        update.title === undefined ? undefined : { title: update.title };
+      if (applyReceipt) {
+        if (!applyReceipt(result.session, change)) return true;
+      } else await onUpdated(result.session, change);
       if (lifetime?.aborted || currentScope.current !== scope) return false;
       setPage((old) =>
         old?.scope === scope
@@ -645,11 +723,13 @@ export function useSessionArchive({
       ((entry || session?.ownerId) && session?.ownerId !== workspace?.viewerId)
     )
       return null;
+    if (session && archiving.get(session.id) === documentScope) return null;
     const injected = {
       sessionId: props.sessionId,
       useArchived: <R,>(select: (value: ReadonlySet<string>) => R) =>
         select(archived),
-      archiveSession: (id: string) => act(id, true),
+      archiveSession: (id: string) =>
+        act(id, true, undefined, props.displayTitle),
       unarchiveSession: (id: string) => act(id, false),
       t: (...labels: Parameters<typeof employeeTranslate>) =>
         entry && labels[0] === 'menu.unarchiveSession'
@@ -704,7 +784,7 @@ export function useSessionArchive({
               setRename({
                 scope,
                 sessionId: session.id,
-                title: session.title,
+                title: props.displayTitle || session.title,
                 returnFocus: () => {
                   if (!row?.isConnected) return;
                   const newer = row.ownerDocument.activeElement?.closest(
@@ -743,6 +823,7 @@ export function useSessionArchive({
   };
   return {
     sessions,
+    isArchiving: (id: string) => archiving.get(id) === documentScope,
     acceptRuns: useCallback(
       (sessionId: string, runIds: string[]) => {
         if (!runIds.length || currentScope.current !== scope) return;

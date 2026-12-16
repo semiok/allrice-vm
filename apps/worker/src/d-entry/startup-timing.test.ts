@@ -74,6 +74,46 @@ describe('dEntryStartupTiming', () => {
     });
   });
 
+  it('reports overlapping artifact subphases without adding them to the wall clock sum', () => {
+    const info = vi.spyOn(console, 'info').mockImplementation(() => {});
+    const report = vi.fn();
+    const timing = dEntryStartupTiming('account-prepare', report);
+    const artifact = {
+      branch: 'restart',
+      steps: [
+        { phase: 'workDiskReceipt', durationMs: 25 },
+        { phase: 'readonlyVolumeResolve', durationMs: 60 },
+        {
+          phase: 'readonlyVolumeHash',
+          durationMs: 50,
+          cache: 'shared',
+          bytes: 0,
+        },
+        { phase: 'inspectJson', durationMs: 55 },
+      ],
+    };
+    const measured = {
+      phase: 'workDiskAndArtifact' as const,
+      durationMs: 80,
+      artifact,
+    };
+    timing.observePersonVm(measured);
+    timing.ready();
+    expect(info).toHaveBeenCalledExactlyOnceWith(
+      '[d-entry-startup-timing]',
+      expect.objectContaining({
+        workDiskAndArtifactDetails: JSON.stringify([artifact]),
+      }),
+    );
+    expect(report).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        phases: { workDiskAndArtifact: 80 },
+        phasesSumMs: 80,
+        workDiskAndArtifactDetails: [artifact],
+      }),
+    );
+  });
+
   it('aggregates all account-first-entry cold-start phases, counters, and splits guestAuth from guestReadyWait', () => {
     const info = vi.spyOn(console, 'info').mockImplementation(() => {});
     const reports: DEntryStartupTimingReport[] = [];

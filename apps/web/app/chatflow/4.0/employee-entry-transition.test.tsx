@@ -4,7 +4,7 @@ import {
   accountPrepareRequestTimeoutMs,
   waitForAccountPreparation,
   type AccountPreparationPollSample,
-} from './employee-entry-transition';
+} from '../../../lib/d-entry/account-workbench-timing';
 
 describe('waitForAccountPreparation adaptive retry (Opus P1-5)', () => {
   afterEach(() => {

@@ -4,6 +4,7 @@ import { useLayoutEffect, useRef } from 'react';
 import { StatusNotice, Button } from '@allrice/ui/workbench';
 import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
 import { accountEntryWaitingCss } from '../../../lib/d-entry/account-entry-waiting-style';
+import { accountPreparingText } from '../../../lib/d-entry/account-workbench-timing';
 import styles from './employee-entry-status.module.css';
 
 export type EmployeeEntryStatus =
@@ -30,7 +31,7 @@ export type EmployeeEntryStatus =
 
 const messages = {
   warming: ['正在打开对话', '马上就好。'],
-  'account-preparing': ['云端环境准备中', '准备好后会自动继续。'],
+  'account-preparing': accountPreparingText,
   'first-employee-creating': [
     'AI 员工创建中',
     '正在创建第一段对话，完成后会自动打开。',

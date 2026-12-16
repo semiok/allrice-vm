@@ -37,7 +37,7 @@ declare global {
     __f0Document: {
       publish(directory: AccountDirectory): void;
       withdraw(reason: 'revoked' | 'sign-in' | 'retired'): void;
-      reconnect(): void;
+      reconnect(code?: number): void;
       admitReplacement(directory: AccountDirectory): void;
       startFocusCheck(): void;
       currentTitle(threadId: string): string | undefined;
@@ -48,6 +48,10 @@ declare global {
       openReadScope(): Promise<void>;
       selection(): { native?: string; thread?: string };
       retainCount(id: string): number;
+      failHistoryOnce(id: string): void;
+      promptNative(id: string, text: string): Promise<{ ok: boolean }>;
+      renameNative(id: string, title: string): Promise<{ ok: boolean }>;
+      nativeTitle(id: string): string | undefined;
       queryStatus(): { pending: number; aborted: number; settled: string[] };
       releaseLate(): void;
       withdrawModule(): void;
@@ -281,6 +285,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           json: { tasks: [], activeLimit: 4, nextCursor: null },
         }),
       withFallback = false,
+      attested = false,
     ) {
       const page = await browser.newPage({
         storageState: storage,
@@ -292,7 +297,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       const deniedThreads = new Set<string>();
       try {
         await page.addInitScript({
-          content: `${bundle}\nwindow.installF0(${JSON.stringify(scenario.bootstrap)}, ${JSON.stringify(accountFramePrefix)}, ${JSON.stringify(loginSessionId)});`,
+          content: `${bundle}\nwindow.installF0(${JSON.stringify(scenario.bootstrap)}, ${JSON.stringify(accountFramePrefix)}, ${JSON.stringify(loginSessionId)}, ${attested});`,
         });
         const calls: Selection[] = [];
         const brandCalls: Selection[] = [];
@@ -632,9 +637,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           const nextRow = group
             .getByRole('treeitem')
             .filter({ hasText: title.b });
-          const firstRow = sidebar
-            .getByRole('treeitem')
-            .filter({ hasText: title.a });
+          const firstRow = sidebar.locator(
+            `[data-row-key="session:${first.root.threadId}"]`,
+          );
           const blockedComposer = `[data-conversation-session="${first.root.nativeSessionId}"] [data-composer-input][aria-disabled="true"]`;
           await recordClick(nextRow, blockedComposer);
           await nextRow.click();
@@ -951,14 +956,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
 
     it('replaces a superseded cold selection with the pending new session', async () => {
       const { page, first, next, calls, interceptSelect } = await open();
+      page.setDefaultTimeout(5_000);
       const release = Promise.withResolvers<void>();
-      const selecting = Promise.withResolvers<void>();
-      const creating = Promise.withResolvers<void>();
+      const before = calls.length;
       try {
         interceptSelect(async (route) => {
-          const { threadId } = calls.at(-1)!;
-          if (threadId === next.root.threadId) selecting.resolve();
-          if (!threadId) creating.resolve();
           await release.promise;
           await route.fulfill({ status: 403 }).catch(() => {});
         });
@@ -970,7 +972,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await group.getByText(name.b, { exact: true }).click();
         const row = group.getByRole('treeitem').filter({ hasText: title.b });
         await row.click();
-        await selecting.promise;
+        await expect
+          .poll(() => calls.slice(before))
+          .toContainEqual(next.selection);
         const loading = page
           .locator('[data-chat-flow]')
           .getByText('载入历史…', { exact: true });
@@ -981,11 +985,23 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             name: '和 ' + name.a + ' 开新会话',
           })
           .click();
-        await creating.promise;
+        await expect
+          .poll(() => calls.slice(before))
+          .toContainEqual({
+            workspaceId: first.selection.workspaceId,
+            employeeInstanceId: first.selection.employeeInstanceId,
+          });
         await page.locator('[data-allrice-new-session-pending]').waitFor();
         await sidebar
-          .getByRole('treeitem', { name: /^新建对话/, selected: true })
-          .waitFor();
+          .getByRole('treeitem', {
+            name: '新会话',
+            exact: true,
+            selected: true,
+          })
+          .waitFor()
+          .catch(async (cause: unknown) => {
+            throw Error(await sidebar.ariaSnapshot(), { cause });
+          });
         await loading.waitFor({ state: 'hidden' });
         expect(await row.getAttribute('aria-selected')).toBe('false');
         expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
@@ -1234,6 +1250,457 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await page.close();
       }
     }, 30_000);
+
+    it('reacquires the exact acknowledged new session before retrying its history', async () => {
+      const { page, bootstrap, first, next, calls, interceptSelect } =
+        await open();
+      let directory = bootstrap.directory;
+      let operationId: string | undefined;
+      let creates = 0;
+      try {
+        interceptSelect(async (route) => {
+          const { operationId: creating, selection } = route
+            .request()
+            .postDataJSON();
+          if (creating) {
+            creates++;
+            operationId = creating;
+            directory = {
+              ...directory,
+              workspace: {
+                ...directory.workspace,
+                sessions: [first.session, { ...next.session, id: creating }],
+              },
+              roots: [first.root, { ...next.root, threadId: creating }],
+            };
+          }
+          directory = { ...directory, revision: directory.revision + 1 };
+          await route.fulfill({
+            json: { threadId: creating ?? selection.threadId, directory },
+          });
+        });
+        await page.evaluate(
+          (id) => window.__f0.failHistoryOnce(id),
+          next.root.nativeSessionId,
+        );
+        await page
+          .getByRole('button', {
+            name: '和 ' + name.b + ' 开新会话',
+            exact: true,
+          })
+          .click();
+        const retry = page.getByRole('button', { name: '重试', exact: true });
+        await retry.waitFor({ timeout: 7_000 });
+        await expect.poll(() => calls.slice(1)).toContainEqual(first.selection);
+        await retry.click();
+        await page
+          .locator(
+            `[data-conversation-session="${next.root.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+          )
+          .waitFor({ timeout: 7_000 });
+        expect(creates).toBe(1);
+        expect(calls.at(-1)).toEqual({
+          ...next.selection,
+          threadId: operationId,
+        });
+        expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
+          operationId,
+        );
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it('hides a departed native blank, reuses its UUID from another anchor and paints the mobile entry outside the header', async () => {
+      const { page, bootstrap, first, next, third, interceptSelect } =
+        await open(undefined, true);
+      const made: string[] = [];
+      const sidebar = page.locator('#chat-sidebar');
+      const plus = sidebar.getByRole('button', {
+        name: '和 ' + name.b + ' 开新会话',
+        exact: true,
+      });
+      const row = (thread: string) =>
+        sidebar.locator(`[data-row-key="session:${thread}"]`);
+      let directory = bootstrap.directory;
+      try {
+        interceptSelect(async (route) => {
+          const { operationId, selection } = route.request().postDataJSON();
+          if (operationId) {
+            made.push(operationId);
+            directory = {
+              ...directory,
+              roots: [
+                first.root,
+                third.root,
+                { ...next.root, threadId: operationId },
+              ],
+              workspace: {
+                ...directory.workspace,
+                sessions: [
+                  first.session,
+                  third.session,
+                  {
+                    ...next.session,
+                    id: operationId,
+                    title: '新建对话',
+                  },
+                ],
+              },
+            };
+          }
+          directory = { ...directory, revision: directory.revision + 1 };
+          await route.fulfill({
+            json: { threadId: operationId ?? selection.threadId, directory },
+          });
+        });
+        // The native focus attestation of the initial history is complete.
+        await plus.click();
+        await expect.poll(() => made.length).toBe(1);
+        const id = made[0]!;
+        const hero = page.locator(
+          `[data-conversation-session="${next.root.nativeSessionId}"][data-content-phase="hero"]`,
+        );
+        await hero
+          .locator('[data-composer-input][contenteditable="true"]')
+          .waitFor();
+        await row(id).waitFor();
+        const header = page.locator(
+          '[data-phase="hero"] header[data-window-drag]',
+        );
+        await header.waitFor({ state: 'hidden' });
+        expect(
+          await header.evaluate((node) => node.getBoundingClientRect().height),
+        ).toBe(0);
+        expect(
+          await hero
+            .locator('[data-composer-input]')
+            .evaluate((node) => node.getBoundingClientRect().height),
+        ).toBeCloseTo(36, 0);
+        const group = sidebar.getByRole('region', {
+          name: name.c,
+          exact: true,
+        });
+        await group.getByText(name.c, { exact: true }).click();
+        await row(third.root.threadId).click();
+        await page.waitForFunction(
+          (thread) => window.__f0.selection().thread === thread,
+          third.root.threadId,
+        );
+        await row(id).waitFor({ state: 'detached' });
+        await plus.click();
+        await hero.waitFor();
+        await expect.poll(() => made).toEqual([id, id]);
+        await row(id).waitFor();
+        expect(await row(id).getAttribute('aria-selected')).toBe('true');
+        const viewport = { width: 390, height: 844 };
+        await page.setViewportSize(viewport);
+        const mobile = page.getByRole('button', {
+          name: '展开侧边栏',
+          exact: true,
+        });
+        await mobile.waitFor();
+        expect(
+          await mobile.evaluate(
+            (element) => element.closest('header') === null,
+          ),
+        ).toBe(true);
+        const composerBottom = await hero
+          .locator('[data-composer-card]')
+          .evaluate((card) => card.getBoundingClientRect().bottom);
+        expect(viewport.height - composerBottom).toBeCloseTo(30, 0);
+        expect((await mobile.boundingBox())!.y).toBeGreaterThanOrEqual(
+          composerBottom,
+        );
+        await hero.evaluate((content) => {
+          content.style.setProperty(
+            '--dsh-content-font-delta-secondary',
+            '-4px',
+          );
+        });
+        const smallFontComposerBottom = await hero
+          .locator('[data-composer-card]')
+          .evaluate((card) => card.getBoundingClientRect().bottom);
+        expect(viewport.height - smallFontComposerBottom).toBeCloseTo(30, 0);
+        expect((await mobile.boundingBox())!.y).toBeGreaterThanOrEqual(
+          smallFontComposerBottom,
+        );
+        await mobile.click();
+        await sidebar.getByRole('button', { name: '收起侧边栏' }).waitFor();
+        await header.waitFor({ state: 'hidden' });
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it('ignores a cancelled B receipt during a rapid A to B to A switch', async () => {
+      const { page, bootstrap, first, next, interceptSelect } = await open();
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const finished = Promise.withResolvers<void>();
+      const sidebar = page.locator('#chat-sidebar');
+      try {
+        const errors = await page.evaluateHandle(() => {
+          const found: string[] = [];
+          const observer = new MutationObserver(() => {
+            if (
+              document
+                .getElementById('chat-sidebar')
+                ?.innerText.includes('暂时无法打开会话。')
+            )
+              found.push('暂时无法打开会话。');
+          });
+          observer.observe(document.body, {
+            childList: true,
+            subtree: true,
+            characterData: true,
+          });
+          return { found, stop: () => observer.disconnect() };
+        });
+        interceptSelect(async (route) => {
+          const { threadId } = route.request().postDataJSON().selection;
+          if (threadId === next.root.threadId) {
+            entered.resolve();
+            await release.promise;
+            await route.fulfill({ status: 503 }).catch(() => {});
+            finished.resolve();
+            return;
+          }
+          await route.fulfill({
+            json: {
+              threadId,
+              directory: { ...bootstrap.directory, revision: 3 },
+            },
+          });
+        });
+        const colleague = sidebar.getByRole('region', {
+          name: name.b,
+          exact: true,
+        });
+        await colleague.getByText(name.b, { exact: true }).click();
+        await colleague
+          .getByRole('treeitem')
+          .filter({ hasText: title.b })
+          .click();
+        await entered.promise;
+        await sidebar
+          .locator(`[data-row-key="session:${first.root.threadId}"]`)
+          .click();
+        release.resolve();
+        await finished.promise;
+        const editor = page.locator(
+          `[data-conversation-session="${first.root.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+        );
+        await editor.waitFor();
+        expect(
+          await errors.evaluate((state) => {
+            state.stop();
+            return state.found;
+          }),
+        ).toEqual([]);
+        expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
+          first.root.threadId,
+        );
+      } finally {
+        release.resolve();
+        await page.close();
+      }
+    }, 30_000);
+
+    async function engageFirstHistory(page: Page, nativeSessionId: string) {
+      const conversation = page.locator(
+        `[data-conversation-content][data-conversation-session="${nativeSessionId}"]`,
+      );
+      if (
+        (await conversation.getAttribute('data-content-phase')) !== 'active'
+      ) {
+        await writeFile(join(host.root, 'fixture-plugin', 'release-a'), '');
+        const accepted = await page.evaluate(
+          (id) => window.__f0.promptNative(id, '建立会话标题与归档验收历史'),
+          nativeSessionId,
+        );
+        expect(accepted).toMatchObject({ ok: true });
+        await conversation
+          .getByText('A6-a-start A6-a-complete', { exact: false })
+          .waitFor();
+      }
+      await conversation
+        .and(page.locator('[data-content-phase="active"]'))
+        .waitFor();
+    }
+
+    it('reflects a title-only native update before the business directory changes', async () => {
+      const { page, first } = await open();
+      const row = page.locator(
+        `#chat-sidebar [data-row-key="session:${first.root.threadId}"]`,
+      );
+      try {
+        await engageFirstHistory(page, first.root.nativeSessionId);
+        // First establish agreement for the existing concrete directory title.
+        expect(
+          await page.evaluate(
+            ({ id, title }) => window.__f0.renameNative(id, title),
+            {
+              id: first.root.nativeSessionId,
+              title: first.session.title,
+            },
+          ),
+        ).toMatchObject({ ok: true });
+        await expect
+          .poll(() =>
+            page.evaluate(
+              (id) => window.__f0.nativeTitle(id),
+              first.root.nativeSessionId,
+            ),
+          )
+          .toBe(first.session.title);
+        const latest = '在目录刷新前显示的原生标题';
+        expect(
+          await page.evaluate(
+            ({ id, title }) => window.__f0.renameNative(id, title),
+            {
+              id: first.root.nativeSessionId,
+              title: latest,
+            },
+          ),
+        ).toMatchObject({ ok: true });
+        await row.getByText(latest, { exact: true }).waitFor();
+        expect(
+          await page.evaluate(
+            (id) => window.__f0Document.currentTitle(id),
+            first.session.id,
+          ),
+        ).toBe(first.session.title);
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
+
+    it('shows archive in progress and removes the row on the verified receipt while the directory read is held', async () => {
+      const { page, first, bootstrap } = await open(undefined, true);
+      const patch = Promise.withResolvers<void>();
+      const status = Promise.withResolvers<void>();
+      const row = page.locator(
+        `#chat-sidebar [data-row-key="session:${first.root.threadId}"]`,
+      );
+      let writes = 0;
+      let refreshes = 0;
+      try {
+        await engageFirstHistory(page, first.root.nativeSessionId);
+        await page.route(
+          '**/api/v1/sessions/' + first.session.id + '?*',
+          async (route) => {
+            expect(route.request().method()).toBe('PATCH');
+            expect(route.request().postDataJSON()).toEqual({ archived: true });
+            writes++;
+            await patch.promise;
+            await route.fulfill({
+              json: {
+                session: {
+                  ...first.session,
+                  archivedAt: '2026-12-04T01:00:00Z',
+                },
+              },
+            });
+          },
+        );
+        await page.route('**' + controls + 'status', async (route) => {
+          refreshes++;
+          await status.promise;
+          await route.fulfill({
+            json: { ...bootstrap.directory, revision: 2 },
+          });
+        });
+        await row.hover();
+        await row.getByRole('button', { name: /^会话.*的操作$/ }).click();
+        await page.getByText('归档会话', { exact: true }).click();
+        await page.getByText('正在归档…', { exact: true }).waitFor();
+        expect(await row.isVisible()).toBe(true);
+        expect(writes).toBe(1);
+        patch.resolve();
+        await row.waitFor({ state: 'detached' });
+        await page.getByRole('button', { name: '撤销', exact: true }).waitFor();
+        await expect.poll(() => refreshes).toBeGreaterThan(0);
+        expect(writes).toBe(1);
+      } finally {
+        patch.resolve();
+        status.resolve();
+        await page.close();
+      }
+    }, 30_000);
+
+    it('waits through 82 seconds of preparing and opens the original admitted target', async () => {
+      const { page, first, loginSessionId } = await open(
+        undefined,
+        false,
+        true,
+      );
+      let polls = 0;
+      let navigation: URL | undefined;
+      let started = 0;
+      const gates = Array.from({ length: 10 }, () =>
+        Promise.withResolvers<void>(),
+      );
+      try {
+        await page.clock.install();
+        await page.route('**' + controls + 'renew', (route) =>
+          route.fulfill({ status: 202, json: { state: 'preparing' } }),
+        );
+        await page.route('**' + controls + 'prepare', async (route) => {
+          const index = polls++;
+          expect(route.request().postDataJSON().selection).toEqual(
+            first.selection,
+          );
+          expect(
+            route.request().headers()['x-allrice-expected-session-id'],
+          ).toBe(loginSessionId);
+          if (index >= gates.length) return route.fulfill({ status: 500 });
+          await gates[index]!.promise;
+          await route.fulfill({
+            json: { state: index === gates.length - 1 ? 'ready' : 'preparing' },
+          });
+        });
+        await page.route('**/chatflow/4.0/account?*', async (route) => {
+          navigation = new URL(route.request().url());
+          await route.fulfill({
+            status: 302,
+            headers: { location: host.origin },
+          });
+        });
+        started = await page.evaluate(() => performance.now());
+        await page.evaluate(() => window.__f0Document.reconnect(1012));
+        const wait = page.getByRole('heading', { name: '正在启动工作空间…' });
+        await wait.waitFor();
+        for (const [index, gate] of gates.entries()) {
+          await expect.poll(() => polls).toBe(index + 1);
+          await page.clock.fastForward(8_200);
+          expect(await wait.isVisible()).toBe(true);
+          expect(navigation).toBeUndefined();
+          if (index === gates.length - 1)
+            expect(
+              (await page.evaluate(() => performance.now())) - started,
+            ).toBeGreaterThanOrEqual(82_000);
+          const reply = page.waitForResponse((response) =>
+            response.url().endsWith(controls + 'prepare'),
+          );
+          gate.resolve();
+          await reply;
+          await page.clock.runFor(500);
+        }
+        await expect
+          .poll(() => navigation?.searchParams.get('threadId'))
+          .toBe(first.selection.threadId);
+        await page
+          .locator(
+            `[data-conversation-session="${first.root.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+          )
+          .waitFor();
+        expect(await page.getByText('暂时无法打开会话。').count()).toBe(0);
+      } finally {
+        gates.forEach((gate) => gate.resolve());
+        await page.close();
+      }
+    }, 35_000);
 
     it('keeps an acknowledged root exact while waiting for the native lists', async () => {
       const { page, bootstrap, first, next, interceptSelect } = await open();

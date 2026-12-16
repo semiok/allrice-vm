@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import * as fs from 'node:fs/promises';
 import {
   chmod,
   mkdir,
@@ -25,6 +26,7 @@ import {
   assertNoUnsealedNativeMounts,
   assertReadonlyArtifactInspection,
   assertReadonlyGuestMounts,
+  assertResolvedReadonlyVolumes,
   ACCOUNT_WORK_DISK_NAME,
   checkedPersonVmLaunchProfile,
   createReadonlyVolumeResolver,
@@ -41,6 +43,11 @@ import {
   type ReadonlyDshDirectory,
   type ReadOnlyVolume,
 } from './readonly-artifact.ts';
+
+vi.mock('node:fs/promises', async (original) => {
+  const actual = await original<typeof fs>();
+  return { ...actual, open: vi.fn(actual.open) };
+});
 
 const dirs: string[] = [];
 afterEach(async () => {
@@ -229,6 +236,137 @@ it('pins both volumes by publisher ID, digest and physical path across native ge
       error instanceof PersonVmError &&
       !(error instanceof PersonVmAccountAttestationFailed),
   );
+});
+
+it('shares concurrent physical readonly hashes and rejects a changed sealed file after prewarm', async () => {
+  const f = await library();
+  const samples: { phase: string; cache?: string; bytes?: number }[] = [];
+  const observe = (sample: (typeof samples)[number]) => samples.push(sample);
+  const [first, second] = await Promise.all([
+    f.resolve(f.selected, signal, undefined, observe),
+    f.resolve(f.selected, signal, undefined, observe),
+  ]);
+  expect(first).toEqual(second);
+  const probeBytes = (await readFile(f.probePath)).length;
+  expect(
+    samples
+      .filter(({ cache }) => cache === 'read')
+      .map(({ bytes }) => bytes)
+      .sort((a, b) => a! - b!),
+  ).toEqual([1, 1, probeBytes]);
+  expect(samples.some(({ cache }) => cache === 'shared')).toBe(true);
+  samples.length = 0;
+  await expect(
+    f.resolve(f.selected, signal, undefined, observe),
+  ).resolves.toEqual(first);
+  expect(samples.map(({ cache, bytes }) => [cache, bytes])).toEqual([
+    ['hit', 0],
+    ['hit', 0],
+    ['hit', 0],
+  ]);
+  await chmod(f.pathA, 0o644);
+  await writeFile(f.pathA, 'x');
+  await chmod(f.pathA, 0o444);
+  await expect(f.resolve(f.selected, signal)).rejects.toBeInstanceOf(
+    PersonVmAccountAttestationFailed,
+  );
+});
+
+function gate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
+it('rejects a changed volume while its sibling is still hashing', async () => {
+  const f = await library();
+  await f.resolve(profile, signal);
+  const openFile = (await vi.importActual<typeof fs>('node:fs/promises')).open;
+  const pausedOpen = vi.mocked(fs.open);
+  const readA = gate();
+  const readB = gate();
+  pausedOpen.mockImplementation(async (file, flags, mode) => {
+    if (file === f.pathA) await readA.promise;
+    return openFile(file, flags, mode);
+  });
+  const launch = f.resolve(f.selected, signal, undefined, (sample) => {
+    if (sample.phase === 'readonlyVolumeHash' && sample.cache === 'read')
+      readB.resolve();
+  });
+  void launch.catch(() => {});
+  try {
+    // Only B can emit a completed physical read while A is held.
+    await readB.promise;
+    await chmod(f.pathB, 0o644);
+    await writeFile(f.pathB, 'different disk');
+    await chmod(f.pathB, 0o444);
+    readA.resolve();
+    await expect(launch).rejects.toMatchObject(failure);
+  } finally {
+    readA.resolve();
+    await launch.catch(() => {});
+    pausedOpen.mockReset();
+  }
+});
+
+it('rejects a verified launch when a volume changes before dispatch', async () => {
+  const f = await library();
+  const launch = await f.resolve(f.selected, signal);
+  await chmod(f.pathB, 0o644);
+  await writeFile(f.pathB, 'changed after assembly');
+  await chmod(f.pathB, 0o444);
+  await expect(
+    assertResolvedReadonlyVolumes(launch, signal),
+  ).rejects.toMatchObject(failure);
+});
+
+it('does not propagate one readonly caller cancellation into a joined validation', async () => {
+  const f = await library();
+  const entered = gate();
+  const release = gate();
+  const joined = gate();
+  const openFile = (await vi.importActual<typeof fs>('node:fs/promises')).open;
+  const pausedOpen = vi.mocked(fs.open);
+  pausedOpen.mockClear();
+  pausedOpen.mockImplementationOnce(async (path, flags, mode) => {
+    expect(path).toBe(f.probePath);
+    entered.resolve();
+    await release.promise;
+    return openFile(path, flags, mode);
+  });
+  const stop = new AbortController();
+  const live = new AbortController();
+  const subscribe = live.signal.addEventListener.bind(live.signal);
+  vi.spyOn(live.signal, 'addEventListener').mockImplementation((...args) => {
+    subscribe(...args);
+    joined.resolve();
+  });
+  let verify: Promise<unknown> | undefined;
+  const cancelled = f.resolve(profile, stop.signal);
+  void cancelled.catch(() => {});
+  try {
+    await entered.promise;
+    verify = f.resolve(profile, live.signal);
+    void verify.catch(() => {});
+    await joined.promise;
+    stop.abort();
+    await expect(cancelled).rejects.toMatchObject({ name: 'AbortError' });
+    release.resolve();
+    await expect(verify).resolves.toMatchObject({
+      mountProbe: { hostPath: f.probePath },
+    });
+    expect(pausedOpen.mock.calls.map(([path]) => path)).toEqual([
+      f.probePath,
+      f.probePath,
+    ]);
+  } finally {
+    release.resolve();
+    stop.abort();
+    await Promise.allSettled([cancelled, verify]);
+    pausedOpen.mockRestore();
+  }
 });
 
 function sealedConfig(

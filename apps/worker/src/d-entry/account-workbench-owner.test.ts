@@ -911,7 +911,7 @@ it('updates the carrier for a committed selection and a current status directory
   }
 });
 
-it('reuses the authenticated Guest enrollment for a new blank root until the employee revision changes', async () => {
+it('reuses the authenticated Guest enrollment for creation and selection until the employee revision changes', async () => {
   const enrollEmployee = vi.fn(async () => 'native-workspace');
   const control = {
     revoked: new AbortController().signal,
@@ -942,7 +942,12 @@ it('reuses the authenticated Guest enrollment for a new blank root until the emp
     },
   });
   try {
-    for (const [index, employeeRevision] of [1, 2].entries()) {
+    const selections = [
+      [1, true],
+      [1, false],
+      [2, true],
+    ] as const;
+    for (const [index, [employeeRevision, create]] of selections.entries()) {
       const created = {
         ...f.root,
         threadId: randomUUID(),
@@ -969,13 +974,16 @@ it('reuses the authenticated Guest enrollment for a new blank root until the emp
             selection: {
               workspaceId: f.root.workspaceId,
               employeeInstanceId: f.root.employeeInstanceId,
+              ...(!create && { threadId: created.threadId }),
             },
-            operationId: created.threadId,
+            ...(create && { operationId: created.threadId }),
           },
           f.lifetime,
         ),
       ).resolves.toMatchObject({ threadId: created.threadId });
-      expect(enrollEmployee).toHaveBeenCalledTimes(index);
+      expect(enrollEmployee).toHaveBeenCalledTimes(
+        employeeRevision === 2 ? 1 : 0,
+      );
       expect(open.mock.calls[index]?.[2]).toMatchObject({
         threadId: created.threadId,
         nativeWorkspaceId: f.root.nativeWorkspaceId,

@@ -6,6 +6,8 @@ import {
   dEntryDelegationStatusBatchLimit,
   accountAntCollabViewStateSchema,
   accountPromptPendingSchema,
+  accountPreparationResult,
+  DEntrySelectionInputSchema,
   DEntryPageUnarySchema,
   DEntryPromptRequestIdSchema,
   UuidSchema,
@@ -65,7 +67,14 @@ import {
 } from './schedule-directory';
 import statusCss from './account-workbench-status.module.css';
 import { createAccountWaitOverlay } from './account-workbench-loading';
-import { createAccountWorkbenchTiming } from './account-workbench-timing';
+import {
+  accountPreparingText,
+  accountPrepareRequestTimeoutMs,
+  createAccountWorkbenchTiming,
+  followAccountActionTiming,
+  readAccountReply,
+  waitForAccountPreparation,
+} from './account-workbench-timing';
 import {
   broadcastAuthEpoch,
   createAuthAuthoritySourceId,
@@ -86,6 +95,10 @@ const blankIntentSchema = z.object({
   requestId: DEntryPromptRequestIdSchema.optional(),
   draftOwners: z.array(UuidSchema).optional(),
   draftOwner: UuidSchema.optional(),
+  published: z.literal(true).optional(),
+  viewOwners: z
+    .array(z.object({ writer: UuidSchema, lease: UuidSchema }))
+    .optional(),
 });
 const blankIntentListSchema = z.array(blankIntentSchema);
 const blankIntentsSchema = z.union([blankIntentListSchema, blankIntentSchema]);
@@ -117,6 +130,20 @@ export function createAccountBlankIntents() {
     sessionStorage.setItem(tabKey, writer);
   } catch {
     // Native draft storage can be restricted independently of the page.
+  }
+  // Draft ownership survives reload. A live-view lease belongs to one
+  // document, even when two windows inherit the same sessionStorage.
+  const viewWriter = crypto.randomUUID();
+  const viewLeases = new Set<string>();
+  const ownsOtherView = (intent: BlankIntent) =>
+    intent.viewOwners?.some((view) => view.writer !== viewWriter);
+  function viewOwners(intent: BlankIntent, lease?: string) {
+    const live = (intent.viewOwners ?? []).filter(
+      (view) => view.writer !== viewWriter || viewLeases.has(view.lease),
+    );
+    return lease && !live.some((view) => view.lease === lease)
+      ? [...live, { writer: viewWriter, lease }]
+      : live;
   }
   const storageKey = (scope: string) => 'allrice:account-new:' + scope;
   function legacyEntries(key: string) {
@@ -235,30 +262,116 @@ export function createAccountBlankIntents() {
       anchor: string | undefined,
       independent: boolean,
       signal: AbortSignal,
-      usable: (id: string) => boolean,
+      usable: (id: string, crossAnchor: boolean) => boolean | 'unpublished',
       historicalThreadId?: string,
+      lease?: string,
     ) {
       const key = storageKey(scope);
+      if (lease) viewLeases.add(lease);
       return access(key, signal, (entries, replace) => {
         if (!independent) {
+          const eligible = (
+            intent: BlankIntent | undefined,
+            crossAnchor: boolean,
+          ) => {
+            if (
+              intent?.phase !== 'empty' ||
+              intent.requestId ||
+              intent.draftOwners?.length ||
+              intent.draftOwner ||
+              intent.id === historicalThreadId
+            )
+              return false;
+            const usableHere = usable(intent.id, crossAnchor);
+            // Two tabs may observe the same unacknowledged create UUID.
+            // Once published, the owning view must release it first.
+            return usableHere === 'unpublished'
+              ? !intent.published
+              : usableHere && !ownsOtherView(intent);
+          };
           const exact = entries.find(({ id }) => id === anchor);
-          const latest = entries.find(
+          const anchored = entries.find(
             (intent) =>
               intent.anchor === anchor && intent.id !== historicalThreadId,
           );
-          for (const intent of [exact, latest]) {
-            if (
-              intent?.phase === 'empty' &&
-              intent.id !== historicalThreadId &&
-              usable(intent.id)
-            )
-              return intent.id;
+          const found =
+            [exact, anchored].find((intent) => eligible(intent, false)) ??
+            (lease
+              ? entries.find((intent) => eligible(intent, true))
+              : undefined);
+          if (found) {
+            if (lease)
+              replace([
+                {
+                  ...found,
+                  anchor:
+                    found === exact || found === anchored
+                      ? found.anchor
+                      : anchor,
+                  viewOwners: viewOwners(found, lease),
+                },
+                ...entries.filter((intent) => intent !== found),
+              ]);
+            return found.id;
           }
         }
         const id = crypto.randomUUID();
-        replace([{ id, anchor, phase: 'empty' }, ...entries]);
+        replace([
+          {
+            id,
+            anchor,
+            phase: 'empty',
+            ...(lease && { viewOwners: [{ writer: viewWriter, lease }] }),
+          },
+          ...entries,
+        ]);
         return id;
+      }).catch((error: unknown) => {
+        if (lease) viewLeases.delete(lease);
+        throw error;
       });
+    },
+    occupy(
+      scope: string,
+      id: string,
+      lease: string,
+      hold: boolean,
+      signal: AbortSignal,
+      confirmBlank?: () => boolean,
+    ) {
+      if (hold) viewLeases.add(lease);
+      else viewLeases.delete(lease);
+      return access(storageKey(scope), signal, (entries, replace) => {
+        const current = entries.find((intent) => intent.id === id);
+        const viewing = hold && viewLeases.has(lease);
+        if (!current) {
+          if (viewing && confirmBlank?.())
+            replace([
+              {
+                id,
+                anchor: id,
+                phase: 'empty',
+                published: true,
+                viewOwners: [{ writer: viewWriter, lease }],
+              },
+              ...entries,
+            ]);
+          return;
+        }
+        if (current.phase === 'retired' || current.phase === 'accepted') return;
+        const owners = viewOwners(current, viewing ? lease : undefined);
+        replace(
+          entries.map((intent) =>
+            intent === current
+              ? {
+                  ...current,
+                  ...(viewing && { published: true }),
+                  viewOwners: owners,
+                }
+              : intent,
+          ),
+        );
+      }).catch(() => {});
     },
     readIntent(
       scope: string,
@@ -367,8 +480,7 @@ export function createAccountBlankIntents() {
             owners.delete(writer);
           else return;
           updated = {
-            id,
-            anchor: current.anchor,
+            ...current,
             phase: owners.size ? 'draft' : 'empty',
             draftOwners: [...owners],
           };
@@ -781,6 +893,7 @@ export function createAccountWorkbenchBrowser(
   let reconnectCheck: AbortController | undefined;
   let needsRenewal = false;
   let renewal: Promise<void> | undefined;
+  let recoveringSelection: DEntrySelectionInput | undefined;
   let focusCheck: AbortController | undefined;
   const authSourceId = createAuthAuthoritySourceId();
   const businessReads = new AbortController();
@@ -1397,7 +1510,11 @@ export function createAccountWorkbenchBrowser(
     fields: Record<string, unknown>,
     caller?: AbortSignal | null,
   ) {
-    const active = caller ? AbortSignal.any([signal, caller]) : signal;
+    const active = AbortSignal.any([
+      signal,
+      businessReads.signal,
+      ...(caller ? [caller] : []),
+    ]);
     active.throwIfAborted();
     const dispatchedAccount = accountId;
     const reply = await fetch(controls + path, {
@@ -1508,10 +1625,18 @@ export function createAccountWorkbenchBrowser(
     }
   }
 
-  function showRetiredStatus() {
+  let retiredShield: HTMLElement | undefined;
+  let hideObserver: MutationObserver | undefined;
+  function hideRetiredDocument(
+    [title, description]: readonly [string, string] = [
+      '正在重新连接…',
+      '准备好后会自动继续。',
+    ],
+  ) {
+    if (typeof document === 'undefined' || !document.body) return;
     const status = createAccountWaitOverlay(document, {
-      title: '正在重新连接…',
-      description: '准备好后会自动继续。',
+      title,
+      description,
       reconnect: 'shield',
       classes: {
         surface: statusCss.reconnectSurface,
@@ -1524,16 +1649,13 @@ export function createAccountWorkbenchBrowser(
         description: statusCss.waitDescription,
       },
     });
+    retiredShield?.remove();
+    retiredShield = status;
     document.body.append(status);
-    return status;
-  }
-
-  function hideRetiredDocument() {
-    if (typeof document === 'undefined' || !document.body) return;
-    const shield = showRetiredStatus();
     const hide = () => {
       for (const child of document.body.children) {
-        if (!(child instanceof HTMLElement) || child === shield) continue;
+        if (!(child instanceof HTMLElement) || child === retiredShield)
+          continue;
         if (
           child.style.display !== 'none' ||
           child.style.getPropertyPriority('display') !== 'important'
@@ -1543,7 +1665,9 @@ export function createAccountWorkbenchBrowser(
       }
     };
     hide();
+    if (hideObserver) return;
     const observer = new MutationObserver(hide);
+    hideObserver = observer;
     observer.observe(document.body, {
       childList: true,
       subtree: true,
@@ -1559,69 +1683,181 @@ export function createAccountWorkbenchBrowser(
       });
   }
 
+  function navigateAfterPreparation(
+    selection: DEntrySelectionInput,
+    result: 'ready' | 'failed' | 'changed',
+  ) {
+    if (signal.aborted) return;
+    const query = new URLSearchParams({
+      workspaceId: selection.workspaceId,
+      employeeInstanceId: selection.employeeInstanceId,
+      ...(selection.threadId && { threadId: selection.threadId }),
+    });
+    if (result === 'failed') query.set('openError', 'failed');
+    const path = result === 'ready' ? '/chatflow/4.0/account' : '/chatflow/4.0';
+    cancel();
+    if (typeof location.replace === 'function')
+      location.replace(new URL(path + '?' + query, location.href).href);
+  }
+
   function renewAccount() {
     if (signal.aborted) return;
-    // A mounted, attested Host owns all native bindings in this document.
-    // An expired carrier must restart from a fresh native entry.
-    if (lastHostGeneration) return replaceNativeDocument(catalogSelection);
-    needsRenewal = true;
     if (renewal) return renewal;
     const selection = catalogSelection;
     if (!selection.threadId || !knownRoot(selection)) return;
+    needsRenewal = true;
     const previousAccount = accountId;
     const selectionSignal = currentNavigation.signal;
-    const renewing = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+    const ended = new AbortController();
+    const active = AbortSignal.any([signal, selectionSignal, ended.signal]);
+    const renewing = AbortSignal.any([active, AbortSignal.timeout(15_000)]);
     const current = () =>
+      !active.aborted &&
       previousAccount === accountId &&
       selectionSignal === currentNavigation.signal &&
       sameSelection(selection, catalogSelection);
-    renewal = (async () => {
-      const reply = await fetch(controls + 'renew', {
-        method: 'POST',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        redirect: 'error',
-        headers,
-        signal: renewing,
-        body: JSON.stringify({
-          selection: selectionInput(selection),
-          vmId: bootstrap.vmId,
-          manifestSha256: profile.manifestSha256,
-        }),
+    function fenceDocument(preparing: boolean) {
+      recoveringSelection = selection;
+      hideRetiredDocument(preparing ? accountPreparingText : undefined);
+      hostRoot = undefined;
+      businessReads.abort();
+      navigationPeer.controller.abort();
+      invalidateStartupReadRpcs();
+      socket?.close();
+    }
+    const changedAddress = () => {
+      const parsed = DEntrySelectionInputSchema.safeParse(
+        Object.fromEntries(new URL(location.href).searchParams),
+      );
+      if (parsed.success && !sameSelection(parsed.data, selection)) {
+        currentNavigation.abort();
+        navigateAfterPreparation(parsed.data, 'changed');
+      }
+    };
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pagehide', () => cancel(), {
+        once: true,
+        signal: active,
       });
-      if (!current()) return;
-      acceptAccountReply(reply, renewing);
-      if (reply.status !== 200) return;
-      const next = accountBootstrapSchema.parse(await reply.json());
-      renewing.throwIfAborted();
-      if (!current() || !sameSelection(selection, next.initial)) return;
-      if (
-        next.vmId !== bootstrap.vmId ||
-        next.profile.manifestSha256 !== profile.manifestSha256
-      )
-        return;
-      const newCarrier = next.accountId !== accountId;
-      accountId = next.accountId;
-      needsRenewal = false;
-      if (newCarrier) {
-        accountDirectoryFloor = next.directory.revision;
-        navigationPeer.controller.abort();
-        socket?.close();
-        invalidateStartupReadRpcs();
-        catalogFocus?.stop.abort();
-        catalogFocus = undefined;
-      }
-      try {
-        publishDirectory(next.directory, undefined, newCarrier);
-        hostRoot = knownRoot(next.initial);
-      } catch {
-        cancel('denied');
-      }
-    })()
+      window.addEventListener('popstate', changedAddress, { signal: active });
+    }
+    const attested = Boolean(lastHostGeneration);
+    renewal = Promise.resolve()
+      .then(async () => {
+        if (attested) fenceDocument(false);
+        const reply = await fetch(controls + 'renew', {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          redirect: 'error',
+          headers,
+          signal: renewing,
+          body: JSON.stringify({
+            selection: selectionInput(selection),
+            vmId: bootstrap.vmId,
+            manifestSha256: profile.manifestSha256,
+          }),
+        });
+        renewing.throwIfAborted();
+        if (!current()) return;
+        acceptAccountReply(reply, renewing);
+        if (reply.status === 202) {
+          const state = accountPreparationResult.parse(
+            await reply.json(),
+          ).state;
+          if (!current()) return;
+          if (state === 'failed')
+            return navigateAfterPreparation(selection, 'failed');
+          if (state !== 'preparing')
+            throw Error('Account preparation response mismatch');
+          fenceDocument(true);
+          const prepared = await waitForAccountPreparation(
+            async () => {
+              const bounded = AbortSignal.any([
+                active,
+                AbortSignal.timeout(accountPrepareRequestTimeoutMs),
+              ]);
+              const response = await fetch(controls + 'prepare', {
+                method: 'POST',
+                credentials: 'same-origin',
+                cache: 'no-store',
+                redirect: 'error',
+                headers,
+                signal: bounded,
+                body: JSON.stringify({ selection: selectionInput(selection) }),
+              }).catch((error: unknown) => {
+                active.throwIfAborted();
+                if (bounded.aborted || error instanceof TypeError) return;
+                throw error;
+              });
+              active.throwIfAborted();
+              if (!response || response.status >= 500) return;
+              if (response.status === 401) cancel('sign-in');
+              if ([403, 404, 410].includes(response.status)) cancel('denied');
+              active.throwIfAborted();
+              if (!response.ok) throw Error('Account preparation unavailable');
+              return readAccountReply(
+                response,
+                accountPreparationResult,
+                active,
+              );
+            },
+            active,
+            false,
+          );
+          if (current())
+            navigateAfterPreparation(
+              selection,
+              prepared.state === 'ready' ? 'ready' : 'failed',
+            );
+          return;
+        }
+        if (reply.status !== 200) {
+          // A replacement Host can be healthy with a new manifest. The fresh
+          // entry has its own identity check and preparation wait.
+          if (attested)
+            navigateAfterPreparation(
+              selection,
+              reply.status >= 500 ? 'ready' : 'failed',
+            );
+          return;
+        }
+        const next = accountBootstrapSchema.parse(await reply.json());
+        renewing.throwIfAborted();
+        if (!current() || !sameSelection(selection, next.initial)) return;
+        if (
+          next.vmId !== bootstrap.vmId ||
+          next.profile.manifestSha256 !== profile.manifestSha256 ||
+          attested
+        ) {
+          if (attested) navigateAfterPreparation(selection, 'ready');
+          return;
+        }
+        const newCarrier = next.accountId !== accountId;
+        accountId = next.accountId;
+        needsRenewal = false;
+        if (newCarrier) {
+          accountDirectoryFloor = next.directory.revision;
+          navigationPeer.controller.abort();
+          socket?.close();
+          invalidateStartupReadRpcs();
+          catalogFocus?.stop.abort();
+          catalogFocus = undefined;
+        }
+        try {
+          publishDirectory(next.directory, undefined, newCarrier);
+          hostRoot = knownRoot(next.initial);
+        } catch {
+          cancel('denied');
+        }
+      })
       .catch(() => {
-        // Native transport owns the next reconnect attempt.
+        if (current() && recoveringSelection)
+          navigateAfterPreparation(selection, 'failed');
+        // Otherwise native transport owns the next reconnect attempt.
       })
       .finally(() => {
+        ended.abort();
         renewal = undefined;
       });
     return renewal;
@@ -1834,30 +2070,61 @@ export function createAccountWorkbenchBrowser(
     if (admission) await admission;
     const scope = options.create ? blankScope(selection) : undefined;
     if (options.create && !scope) throw Error('Session creation unavailable');
+    const lease = scope && crypto.randomUUID();
+    let reusedRoot: AccountWorkbenchRoot | undefined;
     const operationId = scope
       ? await blankIntents.claim(
           scope,
           anchor,
           options.independent === true,
           active,
-          (id) => {
+          (id, crossAnchor) => {
             const row = directory
               .getDirectory()
               ?.workspace.sessions.find((session) => session.id === id);
-            return (
-              !row ||
-              (!row.archivedAt &&
-                row.ownerId === viewerId &&
-                row.visibility === 'private' &&
-                !row.nativeTask &&
-                !row.running &&
-                sessionEmployeeKey(row) === selection.employeeInstanceId)
-            );
+            if (!row) return crossAnchor ? false : 'unpublished';
+            if (
+              row.archivedAt ||
+              row.ownerId !== viewerId ||
+              row.visibility !== 'private' ||
+              row.nativeTask ||
+              row.running ||
+              row.activeRunIds?.length ||
+              row.pendingInteraction ||
+              sessionEmployeeKey(row) !== selection.employeeInstanceId
+            )
+              return false;
+            if (!crossAnchor) return true;
+            const root = knownRoot({ ...selection, threadId: id });
+            if (!root || !options.reusableBlank?.(root)) return false;
+            reusedRoot = root;
+            return true;
           },
           options.historicalThreadId,
+          lease,
         )
       : undefined;
     selectTiming.mark('intent');
+    if (scope && operationId && lease) {
+      const release = () => {
+        active.removeEventListener('abort', release);
+        if (typeof window !== 'undefined')
+          window.removeEventListener('pagehide', release);
+        void blankIntents.occupy(
+          scope,
+          operationId,
+          lease,
+          false,
+          AbortSignal.timeout(1_000),
+        );
+      };
+      if (active.aborted) release();
+      else {
+        active.addEventListener('abort', release, { once: true });
+        if (typeof window !== 'undefined')
+          window.addEventListener('pagehide', release, { once: true });
+      }
+    }
     if (operationId) {
       active.throwIfAborted();
       options.onCreationClaimed?.(operationId);
@@ -1873,6 +2140,16 @@ export function createAccountWorkbenchBrowser(
         if (createId && scope !== blankScope(target))
           throw new DOMException(
             'Session creation scope changed',
+            'NotAllowedError',
+          );
+        if (
+          reusedRoot &&
+          createId === reusedRoot.target.threadId &&
+          (knownRoot(reusedRoot.target) !== reusedRoot ||
+            !options.reusableBlank?.(reusedRoot))
+        )
+          throw new DOMException(
+            'Blank session unavailable',
             'NotAllowedError',
           );
         selectTiming.mark('navigation');
@@ -1971,6 +2248,9 @@ export function createAccountWorkbenchBrowser(
         )
           throw Error('Session unavailable');
       }
+      if (scope && operationId && lease)
+        await blankIntents.occupy(scope, operationId, lease, true, active);
+      active.throwIfAborted();
       if (receipt.directory.revision < directoryRevision)
         throw Error('Session unavailable');
       publishDirectory(receipt.directory);
@@ -2108,6 +2388,7 @@ export function createAccountWorkbenchBrowser(
   function onSelectionStarted(caller: AbortSignal) {
     const navigation = AbortSignal.any([signal, caller]);
     if (navigation.aborted) return;
+    timing.stopSelectionObservation();
     if (catalogFocus?.failed) catalogFocus = undefined;
     let finish!: () => void;
     const completion = new Promise<void>((resolve) => {
@@ -2133,6 +2414,14 @@ export function createAccountWorkbenchBrowser(
     options,
   ) => {
     options.signal.throwIfAborted();
+    if (recoveringSelection) {
+      if (
+        !sameSelection(selection, recoveringSelection) &&
+        directory.isWorkspace(selection)
+      )
+        navigateAfterPreparation(selection, 'changed');
+      throw new DOMException('Account is preparing', 'AbortError');
+    }
     if (!openingThread) onSelectionStarted(options.signal);
     const { threadId } = selection;
     if (!options.create && threadId) {
@@ -2177,10 +2466,12 @@ export function createAccountWorkbenchBrowser(
       (error: unknown) => {
         if (catalogFocus?.stop === stop) {
           hostRoot = undefined;
-          // The current navigation and its scoped reads share this rejection
-          // until the user chooses a session again.
-          catalogFocus.failed = true;
-          if (!(error instanceof DOMException && error.name === 'AbortError')) {
+          if (error instanceof DOMException && error.name === 'AbortError') {
+            catalogFocus = undefined;
+          } else {
+            // The current navigation and its scoped reads share real failures
+            // until the user chooses a session again.
+            catalogFocus.failed = true;
             if (
               pendingAddress &&
               sameSelection(pendingAddress.root.target, selection)
@@ -2230,6 +2521,16 @@ export function createAccountWorkbenchBrowser(
     selection: DEntrySelectionInput,
     options?: { retainViewOnTemporaryFailure?: true },
   ) {
+    if (recoveringSelection) {
+      if (
+        !sameSelection(selection, recoveringSelection) &&
+        directory.isWorkspace(selection)
+      )
+        navigateAfterPreparation(selection, 'changed');
+      return Promise.reject(
+        new DOMException('Account is preparing', 'AbortError'),
+      );
+    }
     const changed = !sameSelection(selection, catalogSelection);
     catalogSelection = selection;
     if (teamReads.signal.aborted) teamReads = new AbortController();
@@ -2695,8 +2996,36 @@ export function createAccountWorkbenchBrowser(
   }
 
   let readStopBoundary: ((sessionId: string) => number | undefined) | undefined;
+  const confirmedTitles = new WeakMap<
+    AccountWorkbenchRoot,
+    { title: string; priorTitle?: string; revision: number; agreed: boolean }
+  >();
+  const sidebarListeners = new Set<() => void>();
   const workbench: EmployeeAccountWorkbenchPort = {
     ...directory,
+    subscribeDirectory(listener) {
+      const stop = directory.subscribeDirectory(listener);
+      sidebarListeners.add(listener);
+      return () => {
+        stop();
+        sidebarListeners.delete(listener);
+      };
+    },
+    confirmedSidebarTitle(root, dirTitle, liveTitle) {
+      const title = confirmedTitles.get(root);
+      if (!title || root.signal.aborted) return;
+      if (
+        dirTitle !== title.title &&
+        dirTitle === liveTitle &&
+        (title.agreed ||
+          (directoryRevision > title.revision && dirTitle !== title.priorTitle))
+      ) {
+        confirmedTitles.delete(root);
+        return;
+      }
+      title.agreed ||= title.title === dirTitle;
+      return title.title;
+    },
     signal,
     initial: bootstrap.initial,
     loginSessionId,
@@ -2727,6 +3056,35 @@ export function createAccountWorkbenchBrowser(
       if (intent?.phase === 'sending' && intent.requestId)
         firstPrompt.reconcileIntent(root, intent.requestId);
       return intent?.phase;
+    },
+    retainBlankView(root, viewing, confirmBlank) {
+      const scope = blankScope(root.target);
+      if (!scope || viewing.aborted || knownRoot(root.target) !== root) return;
+      const lease = crypto.randomUUID();
+      const active = AbortSignal.any([root.signal, viewing]);
+      void blankIntents.occupy(
+        scope,
+        root.target.threadId,
+        lease,
+        true,
+        active,
+        confirmBlank,
+      );
+      const release = () => {
+        active.removeEventListener('abort', release);
+        if (typeof window !== 'undefined')
+          window.removeEventListener('pagehide', release);
+        void blankIntents.occupy(
+          scope,
+          root.target.threadId,
+          lease,
+          false,
+          AbortSignal.timeout(1_000),
+        );
+      };
+      active.addEventListener('abort', release, { once: true });
+      if (typeof window !== 'undefined')
+        window.addEventListener('pagehide', release, { once: true });
     },
     protectBlankDraft: (root, occupied) =>
       updateBlankIntent(root, occupied ? 'draft' : 'clear'),
@@ -2799,16 +3157,51 @@ export function createAccountWorkbenchBrowser(
         },
         lifetime: signal,
         acceptSessionChangeReply: (reply) => acceptAccountReply(reply, signal),
-        async onSessionChanged(session?: Session) {
-          if (
-            session?.archivedAt &&
-            session.ownerId === viewerId &&
-            session.visibility === 'private'
-          )
-            await retireArchivedCreation(
-              sessionEmployeeKey(session),
-              session.id,
-            );
+        captureSessionChange(threadId: string) {
+          const findRoot = () =>
+            directory
+              .getDirectory()
+              ?.roots.find(
+                (root) =>
+                  root.target.threadId === threadId && !root.signal.aborted,
+              );
+          const dispatched = findRoot();
+          const revision = directoryRevision;
+          const priorTitle = directory
+            .getDirectory()
+            ?.workspace.sessions.find(({ id }) => id === threadId)?.title;
+          return (session: Session, change?: { title: string }) => {
+            if (
+              signal.aborted ||
+              session.id !== threadId ||
+              session.ownerId !== viewerId ||
+              session.visibility !== 'private'
+            )
+              return false;
+            invalidateStartupReadRpcs();
+            void refreshDirectory();
+            const current = findRoot();
+            if (current && current !== dispatched) return false;
+            if (session.archivedAt) {
+              void retireArchivedCreation(
+                sessionEmployeeKey(session),
+                session.id,
+              )?.catch(() => {});
+              if (current) directory.retire(current);
+            } else if (current && change?.title === session.title) {
+              confirmedTitles.set(current, {
+                title: change.title,
+                priorTitle,
+                revision,
+                agreed: false,
+              });
+              sidebarListeners.forEach((notify) => notify());
+            }
+            return true;
+          };
+        },
+        onSessionChanged() {
+          if (signal.aborted) return;
           invalidateStartupReadRpcs();
           void refreshDirectory();
         },
@@ -2918,8 +3311,12 @@ export function createAccountWorkbenchBrowser(
             ),
         )
       ) {
-        await refreshDirectory(active);
+        const synchronized = await refreshDirectory(active);
         active.throwIfAborted();
+        // A stale response is discarded behind a newer directory. A failed
+        // synchronization stays retryable for the team surface.
+        if (synchronized === undefined)
+          throw Error('Team directory unavailable');
       }
       return team;
     },
@@ -3061,7 +3458,8 @@ export function createAccountWorkbenchBrowser(
     // The normal mux projection or its reconnect restores current data.
     const peer = navigationPeer.controller.signal;
     const active = caller ? AbortSignal.any([peer, caller]) : peer;
-    return readDirectory(active).catch(() => undefined);
+    const refreshed = readDirectory(active);
+    return caller ? refreshed : refreshed.catch(() => undefined);
   }
 
   async function readScheduleCatalog(
@@ -3423,11 +3821,15 @@ export function createAccountWorkbenchBrowser(
                       'AbortError',
                     );
                   promptTiming?.mark('lookup');
+                  const lookupStarted = performance.now();
                   const reply = await requestRpc(receiptEnvelope, checking, {
                     taskId,
                   });
-                  if (reply.status === 202) await readPending(reply);
-                  else if (!transient(reply)) return finishPrompt(reply);
+                  if (reply.status === 202) {
+                    await readPending(reply);
+                    if (performance.now() - lookupStarted >= 1_000)
+                      backoff = false;
+                  } else if (!transient(reply)) return finishPrompt(reply);
                   else void reply.body?.cancel().catch(() => {});
                 } catch (error) {
                   active.throwIfAborted();
@@ -3563,6 +3965,7 @@ export function createAccountWorkbenchBrowser(
             sessionId?: string;
             open: string;
             journal?: true;
+            measure?: ReturnType<typeof followAccountActionTiming>;
             opened: boolean;
             reopen?: true;
           }
@@ -3622,6 +4025,14 @@ export function createAccountWorkbenchBrowser(
                   sessionId,
                   open: data,
                   journal: true,
+                  measure:
+                    sessionId && peer.connectionId
+                      ? followAccountActionTiming(
+                          sessionId,
+                          peer.connectionId,
+                          streamId,
+                        )
+                      : undefined,
                   opened: false,
                 });
             } else {
@@ -3698,6 +4109,7 @@ export function createAccountWorkbenchBrowser(
               const follow = frame && recoverableStreams.get(frame.streamId);
               if (follow && frame) {
                 if (frame.type === 'item') {
+                  if (!follow.opened) follow.measure?.('followFirstFrame');
                   follow.opened = true;
                 } else {
                   if (
@@ -3716,6 +4128,7 @@ export function createAccountWorkbenchBrowser(
                     takeFollowRetry(follow.address)
                   ) {
                     event.stopImmediatePropagation();
+                    follow.measure?.('followRetry');
                     // A live journal repairs its cursor. Shared projections
                     // must keep their DSH consumer, including after baseline.
                     if (follow.journal && follow.opened) {
