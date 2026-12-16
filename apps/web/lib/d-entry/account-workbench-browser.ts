@@ -1822,6 +1822,9 @@ export function createAccountWorkbenchBrowser(
     options,
   ) => {
     if (!directory.isWorkspace(selection)) throw Error('Workspace unavailable');
+    const selectTiming = timing.onSelectStart(
+      options.create ? 'new' : 'switch',
+    );
     const anchor = catalogSelection.threadId;
     const { active, withTicket, whenAdmitted } = beginSelection(
       selection,
@@ -1854,15 +1857,13 @@ export function createAccountWorkbenchBrowser(
           options.historicalThreadId,
         )
       : undefined;
+    selectTiming.mark('intent');
     if (operationId) {
       active.throwIfAborted();
       options.onCreationClaimed?.(operationId);
     }
     const threadId = selection.threadId ?? operationId;
     const observed = observeSelection(selection, threadId);
-    const selectTiming = timing.onSelectStart(
-      options.create ? 'new' : 'switch',
-    );
     let committed = false;
     async function readSelection(
       target: DEntrySelectionInput,
@@ -1880,6 +1881,7 @@ export function createAccountWorkbenchBrowser(
           {
             selection: selectionInput(target),
             navigation,
+            ...(selectTiming.timingId && { timingId: selectTiming.timingId }),
             ...(createId && { operationId: createId }),
           },
           active,
@@ -1978,6 +1980,10 @@ export function createAccountWorkbenchBrowser(
       if (!current || receipt.directory.revision < directoryRevision)
         throw Error('Session unavailable');
       hostRoot = current;
+      selectTiming.watchEditable(
+        current.signal,
+        current.target.nativeSessionId,
+      );
       invalidateStartupReadRpcs();
       publishSelectedAddress();
       committed = true;
@@ -3312,6 +3318,10 @@ export function createAccountWorkbenchBrowser(
               finishRpcTiming('local-error');
               return Promise.resolve(new Response(null, { status: 409 }));
             }
+            const promptTiming =
+              requestId && tracked?.requestId === requestId
+                ? timing.onFirstPrompt(root.signal)
+                : undefined;
             const submittedAccount = accountId;
             const active = AbortSignal.any([
               signal,
@@ -3330,6 +3340,7 @@ export function createAccountWorkbenchBrowser(
                 {
                   endpoint: 'session/prompt',
                   envelope,
+                  ...(promptTiming?.id && { timingId: promptTiming.id }),
                   ...(promptReceipt && { promptReceipt }),
                 },
                 caller,
@@ -3341,6 +3352,23 @@ export function createAccountWorkbenchBrowser(
                 );
               const originalRequestId = prompt.requestId;
               let taskId: string | undefined;
+              function finishPrompt(reply: Response) {
+                if (promptTiming && reply.ok)
+                  void reply
+                    .clone()
+                    .json()
+                    .then((body) => {
+                      if (
+                        body?.type === 'server-response' &&
+                        body.rpcId === envelope.rpcId &&
+                        body.result?.ok === true &&
+                        body.result.value?.accepted === true
+                      )
+                        promptTiming.mark('admission');
+                    })
+                    .catch(() => {});
+                return reply;
+              }
               function readPending(reply: Response) {
                 return reply.json().then((value: unknown) => {
                   const pending = accountPromptPendingSchema.parse(value);
@@ -3350,16 +3378,18 @@ export function createAccountWorkbenchBrowser(
                   )
                     throw Error('Prompt receipt mismatch');
                   taskId ??= pending.taskId;
+                  promptTiming?.mark('pending');
                 });
               }
               const transient = (reply: Response) =>
                 [502, 503, 504, 524].includes(reply.status);
               try {
-                const reply = await runMutatingWrite(() =>
-                  requestRpc(submittedEnvelope, active),
-                );
+                const reply = await runMutatingWrite(() => {
+                  promptTiming?.mark('submit');
+                  return requestRpc(submittedEnvelope, active);
+                });
                 if (reply.status === 202) await readPending(reply);
-                else if (!transient(reply)) return reply;
+                else if (!transient(reply)) return finishPrompt(reply);
                 else void reply.body?.cancel().catch(() => {});
               } catch {
                 active.throwIfAborted();
@@ -3370,28 +3400,34 @@ export function createAccountWorkbenchBrowser(
                 payload: { args: { request: prompt } },
               });
               const discovery = AbortSignal.timeout(18_000);
+              // A validated 202 already names the durable ticket. The first
+              // read can enter the Worker's receipt wait immediately.
+              let backoff = taskId === undefined;
               for (;;) {
                 const checking = taskId
                   ? active
                   : AbortSignal.any([active, discovery]);
                 let timer: ReturnType<typeof setTimeout> | undefined;
                 try {
-                  await waitForAcknowledgement(
-                    new Promise<void>((resolve) => {
-                      timer = setTimeout(resolve, 1_000);
-                    }),
-                    checking,
-                  );
+                  if (backoff)
+                    await waitForAcknowledgement(
+                      new Promise<void>((resolve) => {
+                        timer = setTimeout(resolve, 1_000);
+                      }),
+                      checking,
+                    );
+                  backoff = true;
                   if (submittedAccount !== accountId)
                     throw new DOMException(
                       'Superseded account carrier',
                       'AbortError',
                     );
+                  promptTiming?.mark('lookup');
                   const reply = await requestRpc(receiptEnvelope, checking, {
                     taskId,
                   });
                   if (reply.status === 202) await readPending(reply);
-                  else if (!transient(reply)) return reply;
+                  else if (!transient(reply)) return finishPrompt(reply);
                   else void reply.body?.cancel().catch(() => {});
                 } catch (error) {
                   active.throwIfAborted();

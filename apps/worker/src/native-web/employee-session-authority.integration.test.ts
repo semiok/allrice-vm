@@ -13,7 +13,10 @@ import {
   readDEntryEmployeeSessionOrigin,
   revokeSession,
 } from '@allrice/database';
-import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import {
+  createDEntryEmployeeSessionGate,
+  type DEntryEmployeeSessionNativePort,
+} from '@allrice/d-entry-principal/policy';
 import type { Context } from '@deepseek-ai/cordis';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
@@ -28,6 +31,86 @@ import { createNativeEmployeeSessionPort } from './employee-session-native.js';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
+
+it.each(['observed', 'legacy', 'misplaced'] as const)(
+  'verifies the %s create receipt against the real placement contract',
+  async (mode) => {
+    const sessionId = randomUUID();
+    const target = {
+      organizationId: randomUUID(),
+      personId: randomUUID(),
+      workspaceId: randomUUID(),
+      employeeInstanceId: randomUUID(),
+      vmId: randomUUID(),
+      threadId: randomUUID(),
+      nativeWorkspaceId: 'workspace',
+      cwd: '/work/employees/fixture',
+    };
+    const preset = {
+      employeeRevision: 1,
+      employeeVersionId: randomUUID(),
+      agentPreset: 'employee',
+      instructions: 'fixture',
+    };
+    const observation = {
+      nativeSessionId: sessionId,
+      parentNativeSessionId: null,
+      subagent: false,
+      started: false,
+      nativeWorkspaceId: target.nativeWorkspaceId,
+      cwd: target.cwd,
+      agentPreset: preset.agentPreset,
+      liveAgentPreset: undefined,
+    };
+    const assertCurrent = vi.fn(async () => {});
+    const inspect = vi.fn(async () => observation);
+    const create = vi.fn<DEntryEmployeeSessionNativePort['create']>(
+      async () => {
+        expect(assertCurrent).toHaveBeenCalledOnce();
+        return {
+          sessionId,
+          agentPreset: preset.agentPreset,
+          ...(mode !== 'legacy' && {
+            observation: {
+              ...observation,
+              ...(mode === 'misplaced' && { cwd: '/wrong/root' }),
+            },
+          }),
+        };
+      },
+    );
+    const gate = createDEntryEmployeeSessionGate({
+      ensurePreset: async () => {},
+      create,
+      inspect,
+      selectBlankPreset: async () => {},
+    });
+    const signal = new AbortController().signal;
+    const opened = gate.create(
+      target,
+      preset,
+      signal,
+      assertCurrent,
+      () => {},
+      sessionId,
+      true,
+    );
+    if (mode === 'misplaced')
+      await expect(opened).rejects.toThrow('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+    else
+      await expect(opened).resolves.toMatchObject({
+        ...target,
+        nativeSessionId: sessionId,
+      });
+    expect(create).toHaveBeenCalledExactlyOnceWith({
+      workspaceId: target.nativeWorkspaceId,
+      agentPreset: preset.agentPreset,
+      sessionId,
+      inspect: true,
+    });
+    expect(inspect).toHaveBeenCalledTimes(mode === 'legacy' ? 1 : 0);
+  },
+);
 
 it('reattaches a verified blank native birth instead of creating a second Session', async () => {
   const sessionId = randomUUID();

@@ -301,6 +301,10 @@ import {
   type DEntryAccountHostProcessPort,
 } from './account-host-supervisor.js';
 import { inboxFacts } from './account-host/wire.js';
+import {
+  readAccountTurnContext,
+  trackAccountTurnClaim,
+} from './account-host/turn-context.js';
 import type { NativeWebModelAdapter } from './launch.js';
 import { createAccountUpgradeReaders } from '../person-vm/host-lifecycle/account-upgrade-read.js';
 import {
@@ -2764,6 +2768,136 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     },
   );
 
+  it('rechecks the exact offered attempt and login when the Guest claims it', async (test) => {
+    const f = await setup({ productionFence: true });
+    await openModelGate(test);
+    async function armPrompt() {
+      await f.prompt(f.a, randomUUID());
+      const armed = await f.queue.arm(
+        f.initial,
+        (await f.queue.reserve(f.initial))!,
+        'dispatch',
+      );
+      if (!armed?.attempt) throw Error('Missing fixture prompt attempt');
+      return armed;
+    }
+    const armed = await armPrompt();
+    const host = { host: f.initial, stop: new AbortController() };
+    const settled = deferred();
+    const binding = { ...f.a, parentNativeSessionId: null };
+    function register(task: DEntryTaskClaim) {
+      const occurrence = {
+        requestId: task.requestId,
+        scopeId: task.attempt!.attemptId,
+      };
+      const release = trackAccountTurnClaim(
+        host,
+        {
+          locator: { sessionId: binding.nativeSessionId, ...occurrence },
+          preparation: {
+            sessionBinding: { binding, peerEmployeeIds: [] },
+            brandMediaGrant: null,
+            modelRoute: null,
+          },
+          authority: {
+            taskId: task.id,
+            loginSessionId: f.login.id,
+            employeeRevision: f.a.preset.employeeRevision,
+            employeeVersionId: f.a.preset.employeeVersionId,
+            route: null,
+            carrier: {
+              host: f.initial,
+              jobId: f.jobId,
+              worker: randomUUID(),
+              version: 2,
+              adapterId: 'a'.repeat(64),
+              carrier: randomUUID(),
+              offer: 'a'.repeat(43),
+            },
+          },
+        },
+        settled.promise,
+      );
+      return { occurrence, release };
+    }
+    const original = register(armed);
+    const read = (claim: typeof original.occurrence) =>
+      readAccountTurnContext(
+        host,
+        binding,
+        {
+          command: 'read-turn-dispatch',
+          generation: f.initial.generation,
+          args: {
+            id: binding.nativeSessionId,
+            model: false,
+            picker: true,
+            claim,
+          },
+        },
+        randomUUID(),
+        signal,
+        async (active, tx) => {
+          active.throwIfAborted();
+          expect(await f.hostStore.read(f.initial.personId, tx)).toMatchObject({
+            key: f.initial,
+            jobId: f.jobId,
+            phase: 'running',
+          });
+        },
+      );
+    try {
+      await expect(read(original.occurrence)).resolves.toMatchObject({
+        sessionBinding: { binding },
+        modelRoute: null,
+      });
+      await expect(f.queue.uncertain(f.initial, armed)).resolves.toBe(true);
+      const recovery = await f.queue.reconcileUncertain(f.initial, armed.id);
+      expect(recovery?.claimId).not.toBe(original.occurrence.scopeId);
+      expect(recovery).toMatchObject({
+        state: 'recovering',
+        attempt: { attemptId: original.occurrence.scopeId },
+      });
+      await expect(read(original.occurrence)).resolves.toMatchObject({
+        sessionBinding: { binding },
+      });
+      const nativeReceipt = acceptance(armed);
+      await expect(
+        f.queue.terminal(
+          f.initial,
+          recovery!,
+          'failed',
+          nativeReceipt.receiptId,
+          nativeReceipt,
+          1,
+        ),
+      ).resolves.toBe(true);
+      original.release();
+      await expect(read(original.occurrence)).rejects.toMatchObject({
+        code: 'STALE_BINDING',
+      });
+      const next = register(await armPrompt());
+      await expect(read(next.occurrence)).resolves.toMatchObject({
+        sessionBinding: { binding },
+      });
+      for (const stale of [
+        original.occurrence,
+        { ...next.occurrence, scopeId: original.occurrence.scopeId },
+        { ...next.occurrence, requestId: original.occurrence.requestId },
+      ]) {
+        await expect(read(stale)).rejects.toMatchObject({
+          code: 'STALE_BINDING',
+        });
+      }
+      await revokeSession(f.login.token);
+      await expect(read(next.occurrence)).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+    } finally {
+      settled.resolve();
+    }
+  });
+
   it('requeues before offering when the initial session origin read is blocked', async () => {
     const f = await setup({ productionFence: true });
     const task = await f.prompt(f.a);
@@ -3408,6 +3542,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         };
         const native = createAccountHostNative(hostInput, entries);
         let lostReceipt = false;
+        let unknownReads = 0;
         const disconnected = new AbortController();
         const receipts = vi.fn<typeof native.call>(async (...args) => {
           const [, command, data, , , pinned] = args;
@@ -3415,8 +3550,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             command === 'read-dispatch-inbox' &&
             plansById.get((data as { requestId: string }).requestId)?.fault ===
               'unknown'
-          )
+          ) {
+            unknownReads++;
             return { kind: 'unknown' };
+          }
           const reply = await native.call(...args);
           if (
             command === 'read-inbox' &&
@@ -3475,7 +3612,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               prompt(AbortSignal.any([active, disconnected.signal])),
             ).rejects.toMatchObject({ name: 'AbortError' });
           const response = await prompt(active);
-          expect(await response.json()).toMatchObject({
+          expect(await response.json(), plan.fault).toMatchObject({
             result:
               plan.fault === 'unknown'
                 ? { ok: false, error: { code: 'gateway/unavailable' } }
@@ -3531,6 +3668,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             .map(({ binding }) => binding.nativeSessionId)
             .sort(),
         );
+        if (width === 1) {
+          // The sixth original read is possible only if the expired
+          // observation budget left the inconclusive attempt active.
+          await expect
+            .poll(() => unknownReads, { timeout: 30_000 })
+            .toBeGreaterThanOrEqual(6);
+          expect(await f.state(tasks[3]!.id)).toBe('uncertain');
+          expect(plans[3]!.attempts).toHaveLength(1);
+        }
         expect(await f.queue.readHostActivity(host)).toEqual({
           queued: 0,
           active: 1,
@@ -3632,7 +3778,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     },
   );
 
-  it.each(['reply-lost', 'receipt-frozen', 'reply-lost-and-frozen'] as const)(
+  it.each([
+    'reply-lost',
+    'receipt-frozen',
+    'reply-lost-and-frozen',
+    'reply-lost-before-failed-pre-step',
+    'reply-lost-before-aborted-pre-step',
+  ] as const)(
     'adopts the exact native splice without replaying the prompt after %s',
     async (mode) => {
       const f = await setup({ productionFence: true });
@@ -3642,6 +3794,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const second = await f.prompt(f.a);
       const worker = f.worker(f.initial, undefined, vi.fn(), true);
       const events: SessionEvent[] = [];
+      const preStepAbort = mode === 'reply-lost-before-aborted-pre-step';
+      const preStepFailure =
+        mode === 'reply-lost-before-failed-pre-step' || preStepAbort;
+      const receiptFrozen =
+        mode === 'receipt-frozen' || mode === 'reply-lost-and-frozen';
       let message!: ReturnType<typeof createUserMessage>;
       const freeze = randomUUID();
       f.send.mockImplementationOnce(async (task) => {
@@ -3653,10 +3810,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             principal: {
               kind: 'allrice-d-entry',
               scopeId: task.attempt!.attemptId,
+              ...(preStepFailure && { managedTurn: 2 }),
             },
           },
         });
-        if (mode !== 'reply-lost')
+        if (receiptFrozen)
           await isolated.db`update person_virtual_machines set lease_owner=${freeze},
           lease_expires_at=clock_timestamp()+interval '30 seconds'
           where person_id=${f.initial.personId}`;
@@ -3679,12 +3837,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           readActivity: async () => ({ complete: true, work: new Set() }),
         }),
       );
-      const unsettled = mode === 'reply-lost' ? 'uncertain' : 'dispatching';
+      const unsettled = receiptFrozen ? 'dispatching' : 'uncertain';
       try {
         await expect(worker.dispatchOne(signal)).resolves.toBe(true);
         expect(await f.state(first.id)).toBe(unsettled);
       } finally {
-        if (mode !== 'reply-lost')
+        if (receiptFrozen)
           await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
           where person_id=${f.initial.personId} and lease_owner=${freeze}`;
       }
@@ -3699,20 +3857,63 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           data: { target: 'next-turn', start: 0, inserted: [message] },
         },
         { type: 'turn/start', seq: SessionSeq(1), time: 1, data: { turn: 1 } },
-        {
-          type: 'user/message',
-          seq: SessionSeq(2),
-          time: 2,
-          surfaceOp: 'append',
-          data: message,
-        },
+        preStepFailure
+          ? {
+              type: 'agent/inbox/spliced',
+              seq: SessionSeq(2),
+              time: 2,
+              data: {
+                target: 'next-turn',
+                start: 0,
+                removedCount: 1,
+                inserted: [],
+              },
+            }
+          : {
+              type: 'user/message',
+              seq: SessionSeq(2),
+              time: 2,
+              surfaceOp: 'append',
+              data: message,
+            },
         {
           type: 'turn/end',
           seq: SessionSeq(3),
           time: 3,
-          data: { turn: 1, reason: { kind: 'completed' } },
+          data: {
+            turn: 1,
+            reason: preStepAbort
+              ? { kind: 'aborted', reason: { kind: 'user' } }
+              : preStepFailure
+                ? { kind: 'blocked' }
+                : { kind: 'completed' },
+          },
         },
       );
+      if (preStepAbort) {
+        const wanted = {
+          source: 'prompt',
+          requestId,
+          scopeId: f.send.mock.calls[0]![0].attempt!.attemptId,
+          terminalDetails: true,
+        } as const;
+        const inheritedEventCount = SessionLogOffset(0);
+        expect(
+          nativeInboxFacts({ events, inheritedEventCount }, wanted),
+        ).toMatchObject({ terminal: 'failed', terminalTurn: 1 });
+        const requeued: SessionEvent = {
+          type: 'agent/inbox/spliced',
+          seq: SessionSeq(4),
+          time: 4,
+          data: { target: 'next-turn', start: 0, inserted: [message] },
+        };
+        expect(
+          nativeInboxFacts(
+            { events: [...events, requeued], inheritedEventCount },
+            wanted,
+          ),
+        ).toMatchObject({ terminal: null });
+      }
       await vi.waitFor(
         async () => {
           await worker.observeRunning(signal);
@@ -3721,7 +3922,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         { timeout: 3_000 },
       );
       await worker.observeRunning(signal);
-      expect(await f.state(first.id)).toBe('succeeded');
+      const finalState = preStepFailure ? 'failed' : 'succeeded';
+      expect(await f.state(first.id)).toBe(finalState);
+      await expect(
+        f.queue.readPromptAcceptance(
+          f.context,
+          f.a,
+          first.id,
+          requestId,
+          signal,
+        ),
+      ).resolves.toMatchObject({ state: finalState, nativeAccepted: true });
       await expect(worker.dispatchOne(signal)).resolves.toBe(true);
       expect(f.send.mock.calls.map(([task]) => task.id)).toEqual([
         first.id,

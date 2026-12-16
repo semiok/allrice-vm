@@ -34,11 +34,18 @@ export function accountTurnContextCommands(z: typeof Zod) {
     z.strictObject({
       command: z.literal('read-turn-dispatch'),
       generation: z.uuid(),
-      args: z.strictObject({
-        id,
-        model: z.boolean(),
-        picker: z.literal(true).optional(),
-      }),
+      args: z
+        .strictObject({
+          id,
+          model: z.boolean(),
+          picker: z.literal(true).optional(),
+          claim: z
+            .strictObject({ scopeId: z.uuid(), requestId: id })
+            .optional(),
+        })
+        .refine(
+          ({ claim, model, picker }) => !claim || (!model && picker === true),
+        ),
     }),
   ] as const;
 }

@@ -10,6 +10,7 @@ import {
   getDatabase,
   isDEntryAccountReadConflict,
   readContentPrincipal,
+  readCurrentPersonVmWakeEmployee,
   readDEntryA2WritePublicationEmployee,
   readDEntryEmployeeSessionOrigin,
   readDEntryLoginDispatchDeadline,
@@ -17,6 +18,7 @@ import {
   withDEntryAccountReadPublication,
   withDatabaseShortRead,
 } from '@allrice/database';
+import { EgressError } from '@allrice/egress-gateway';
 import {
   createLinkedAbortSignal,
   withLinkedAbortSignal,
@@ -54,6 +56,81 @@ export type AccountTurnContextCommand = Extract<
 >;
 
 export const accountTurnBindingBlocked = Symbol('account turn binding blocked');
+
+type ManagedCandidate = Extract<AccountTurnCandidate, { authority: unknown }>;
+type TurnHost = Pick<Entry, 'adapter' | 'stop' | 'host'>;
+const offeredTurns = new WeakMap<TurnHost, Map<string, ManagedCandidate>>();
+
+export function trackAccountTurnClaim(
+  entry: TurnHost,
+  candidate: ManagedCandidate,
+  settled: Promise<unknown>,
+) {
+  let turns = offeredTurns.get(entry);
+  if (!turns) offeredTurns.set(entry, (turns = new Map()));
+  const { sessionId } = candidate.locator;
+  turns.set(sessionId, candidate);
+  const release = () => {
+    if (turns.get(sessionId) === candidate) turns.delete(sessionId);
+  };
+  void settled.then(release, release);
+  return release;
+}
+
+async function assertClaimCurrent(
+  entry: TurnHost,
+  binding: DEntryEmployeeSessionBinding,
+  candidate: ManagedCandidate,
+  tx: Transaction,
+  signal: AbortSignal,
+) {
+  const { host } = entry;
+  const { locator, authority: expected } = candidate;
+  const [task] = await tx`select 1 from allrice_d_entry_task_queue
+    where id=${expected.taskId} and source='prompt'
+      and request_id=${locator.requestId} and login_session_id=${expected.loginSessionId}
+      and person_id=${binding.personId} and organization_id=${binding.organizationId}
+      and workspace_id=${binding.workspaceId} and employee_instance_id=${binding.employeeInstanceId}
+      and thread_id=${binding.threadId} and native_session_id=${locator.sessionId}
+      and vm_id=${binding.vmId} and state in ('dispatching','running','uncertain','recovering')
+      and native_operation='dispatch' and native_attempt_id=${locator.scopeId}
+      and no_acceptance_retryable is null
+      and claim_generation=${host.generation} and native_generation=${host.generation}
+      and claim_instance_id=${host.instanceId} and native_instance_id=${host.instanceId}
+      and claim_epoch=${host.leaseEpoch} and native_epoch=${host.leaseEpoch}`;
+  // A readback can rotate the queue claim under the same Host. The native
+  // attempt and its scope remain the identity of the occurrence being read.
+  if (!task) throw new EgressError('STALE_BINDING');
+  if (
+    !(
+      await readContentPrincipal(
+        {
+          actor: { type: 'user', id: binding.personId },
+          sessionId: expected.loginSessionId,
+          organizationId: binding.organizationId,
+          workspaceId: binding.workspaceId,
+        },
+        tx,
+      )
+    )?.writable
+  )
+    throw denied();
+  const employee = await readCurrentPersonVmWakeEmployee(
+    tx,
+    host,
+    binding.employeeInstanceId,
+    false,
+    signal,
+  );
+  if (!employee) throw denied();
+  if (
+    employee.workspaceId !== binding.workspaceId ||
+    employee.employeeRevision !== expected.employeeRevision ||
+    employee.employeeVersionId !== expected.employeeVersionId ||
+    offeredTurns.get(entry)?.get(locator.sessionId) !== candidate
+  )
+    throw new EgressError('STALE_BINDING');
+}
 
 /** Prepare from the committed arm before the caller opens its native inbox fence. */
 export async function pushAccountTurnPreparation(input: {
@@ -372,7 +449,7 @@ async function readPreparedVocational(
 }
 
 export function readAccountTurnContext(
-  entry: Pick<Entry, 'adapter' | 'stop' | 'host'>,
+  entry: TurnHost,
   binding: DEntryEmployeeSessionBinding,
   body: AccountTurnContextCommand,
   requestId: string,
@@ -391,6 +468,24 @@ export function readAccountTurnContext(
     async (active) => {
       const adapter = entry.adapter;
       const readBinding = turnBindingRead(binding, requestId);
+      // A picker proof without a model request is the binding-only claim
+      // check. The Host must still hold the identity registered by its offer.
+      const checkingClaim =
+        body.command === 'read-turn-dispatch' &&
+        !body.args.model &&
+        body.args.picker === true;
+      const occurrence = checkingClaim ? body.args.claim : undefined;
+      const claim = checkingClaim
+        ? offeredTurns.get(entry)?.get(body.args.id)
+        : undefined;
+      if (
+        checkingClaim &&
+        (!claim ||
+          !occurrence ||
+          claim.locator.scopeId !== occurrence.scopeId ||
+          claim.locator.requestId !== occurrence.requestId)
+      )
+        throw new EgressError('STALE_BINDING');
       const observed = await awaitAccountAuthorityRead(
         active,
         () =>
@@ -398,6 +493,8 @@ export function readAccountTurnContext(
             active,
             async (tx, checking) => {
               const sessionBinding = await readBinding(tx, checking);
+              if (claim)
+                await assertClaimCurrent(entry, binding, claim, tx, checking);
               if (body.command !== 'read-turn-prep') return { sessionBinding };
               // A4 owns the single admitted native occurrence for this root.
               // Rebuild the same intent after resume or when no push was staged.
@@ -432,6 +529,7 @@ export function readAccountTurnContext(
       if (observed === accountTurnBindingBlocked)
         return accountTurnBindingPending;
       const { sessionBinding, teamIntent } = observed;
+      if (claim) return { sessionBinding, modelRoute: null };
 
       const verifyBeforeModelRetry = async (
         active: AbortSignal,

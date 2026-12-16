@@ -78,6 +78,7 @@ function fixture(modelSelection = false) {
     binding: value.sessionBinding.binding,
     supportsTurnContext: true as const,
   }));
+  const readClaimBinding = vi.fn(async () => value.sessionBinding.binding);
   const watchBinding = vi.fn();
   const assertCarrier = vi.fn();
   const authority = createGuestTurnContext({
@@ -90,6 +91,7 @@ function fixture(modelSelection = false) {
     readPrep,
     readDispatch,
     readLegacyBinding,
+    readClaimBinding,
   });
   return {
     agent,
@@ -102,6 +104,7 @@ function fixture(modelSelection = false) {
     readPrep,
     readDispatch,
     readLegacyBinding,
+    readClaimBinding,
     assertCarrier,
     watchBinding,
   };
@@ -145,6 +148,7 @@ async function claim(
 ) {
   const message = nativeInput(pushed);
   f.authority.stage(f.agent, pushed, f.lifetime.signal);
+  f.authority.inserted(f.agent, message);
   f.authority.claim(f.agent, message, turn);
   await f.authority.withPrep(f.context, async (model) =>
     expect(model).toBe(pushed.preparation.modelRoute),
@@ -201,10 +205,9 @@ it('replaces the two reverse reads on an exact native turn and attaches its rece
   expect(f.readDispatch).toHaveBeenCalledOnce();
 });
 
-it('uses one adopted occurrence across two separately consumed selectable-model steps', async () => {
-  const f = fixture(true);
+function managedCandidate(f: Fixture) {
   const { personId, organizationId, vmId } = f.value.sessionBinding.binding;
-  const staged = accountTurnPreparationWire(z).candidate.parse({
+  return accountTurnPreparationWire(z).candidate.parse({
     ...candidate(f),
     preparation: f.value,
     authority: {
@@ -231,6 +234,11 @@ it('uses one adopted occurrence across two separately consumed selectable-model 
       },
     },
   });
+}
+
+it('uses one adopted occurrence across two separately consumed selectable-model steps', async () => {
+  const f = fixture(true);
+  const staged = managedCandidate(f);
   const time: NativeInput = {
     id: MessageId(randomUUID()),
     // The shipped time-context plugin extends DSH's source registry at runtime.
@@ -241,6 +249,7 @@ it('uses one adopted occurrence across two separately consumed selectable-model 
     } as unknown as NativeInput['source'],
   };
   const message = await claim(f, staged, 1, [time]);
+  expect(f.readClaimBinding).toHaveBeenCalledOnce();
   const selected = f.value.modelRoute!;
   const invocation = (step: number) =>
     f.authority.withDispatch(
@@ -339,7 +348,7 @@ it('uses one adopted occurrence across two separately consumed selectable-model 
   expect(take(4)).toBeUndefined();
 });
 
-it('rejects a durable v2 input whose candidate has been discarded', async () => {
+it('rejects a durable v2 input whose candidate is missing', async () => {
   const f = fixture(true);
   const message = nativeInput(candidate(f));
   const managed = {
@@ -351,7 +360,7 @@ it('rejects a durable v2 input whose candidate has been discarded', async () => 
   } as NativeInput;
   f.authority.claim(f.agent, managed, 1);
   await expect(f.authority.withPrep(f.context, async () => {})).rejects.toThrow(
-    'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+    'D_ENTRY_ACCOUNT_TURN_PREPARATION_MISSING',
   );
   expect(() =>
     f.authority.takeManagedReceipt(
@@ -360,9 +369,65 @@ it('rejects a durable v2 input whose candidate has been discarded', async () => 
       { turn: 1, step: 1 },
       f.value.modelRoute!,
     ),
-  ).toThrow('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+  ).toThrow('D_ENTRY_ACCOUNT_TURN_PREPARATION_MISSING');
   expect(f.readPrep).not.toHaveBeenCalled();
   expect(f.readLegacyBinding).not.toHaveBeenCalled();
+});
+
+it('keeps the exact managed occurrence past the former TTL and through a delayed claim', async () => {
+  const f = fixture(true);
+  const pushed = managedCandidate(f);
+  const clock = vi.spyOn(performance, 'now').mockReturnValue(0);
+  try {
+    expect(f.authority.stage(undefined, pushed, f.lifetime.signal)).toBe(true);
+    const message = nativeInput(pushed);
+    clock.mockReturnValue(7_500);
+    f.authority.inserted(f.agent, message);
+    // An offer cleanup can only drop an uninserted candidate.
+    f.authority.drop(pushed.locator);
+    clock.mockReturnValue(20_000);
+    f.authority.claim(f.agent, message, 1);
+    await f.authority.verifyClaim(f.agent, 1, f.turn.signal);
+    const assemble = vi.fn(async () => {});
+    await f.authority.withPrep(f.context, assemble);
+    expect(assemble).toHaveBeenCalledExactlyOnceWith(f.value.modelRoute);
+    expect(f.readClaimBinding).toHaveBeenCalledExactlyOnceWith(
+      pushed.locator,
+      expect.any(AbortSignal),
+    );
+    expect(f.readPrep).not.toHaveBeenCalled();
+  } finally {
+    clock.mockRestore();
+  }
+});
+
+it.each([
+  'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+  'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+])('fails closed on claim revalidation with %s', async (code) => {
+  const f = fixture(true);
+  const pushed = managedCandidate(f);
+  const message = nativeInput(pushed);
+  f.authority.stage(f.agent, pushed, f.lifetime.signal);
+  f.authority.inserted(f.agent, message);
+  f.authority.claim(f.agent, message, 1);
+  f.readClaimBinding.mockRejectedValueOnce(Error(code));
+  const assemble = vi.fn(async () => {});
+  await expect(f.authority.withPrep(f.context, assemble)).rejects.toThrow(code);
+  expect(assemble).not.toHaveBeenCalled();
+  expect(f.readPrep).not.toHaveBeenCalled();
+});
+
+it('refuses to transfer an inserted occurrence to a different native message', async () => {
+  const f = fixture(true);
+  const pushed = managedCandidate(f);
+  f.authority.stage(f.agent, pushed, f.lifetime.signal);
+  f.authority.inserted(f.agent, nativeInput(pushed));
+  f.authority.claim(f.agent, nativeInput(pushed), 1);
+  await expect(
+    f.authority.verifyClaim(f.agent, 1, f.turn.signal),
+  ).rejects.toThrow('D_ENTRY_ACCOUNT_TURN_BINDING_MISMATCH');
+  expect(f.readClaimBinding).not.toHaveBeenCalled();
 });
 
 it('checks picker changes after native ACK and after configuration on a selectable root', async () => {
@@ -811,6 +876,7 @@ it('limits an older Worker observation to the root that made it', async () => {
     readPrep: async (id) =>
       id === 'other' ? accountTurnProtocolUnconfirmed : f.value,
     readDispatch: f.readDispatch,
+    readClaimBinding: f.readClaimBinding,
     readLegacyBinding: legacy,
   });
   const configure = async () => 'configured';

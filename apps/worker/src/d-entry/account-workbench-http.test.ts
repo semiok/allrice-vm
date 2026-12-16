@@ -1991,6 +1991,65 @@ it('writes the final team catalog published by the account response guard', asyn
   expect(release).toHaveBeenCalledOnce();
 });
 
+it.for(['recovered', 'still unavailable', 'withdrawn'] as const)(
+  'rechecks authority before one fresh session catalog read (%s)',
+  async (outcome, t) => {
+    const f = await fixture(t);
+    const rpcId = randomUUID();
+    const failed = {
+      type: 'server-response',
+      rpcId,
+      result: {
+        ok: false,
+        error: {
+          code: 'gateway/internal',
+          message: 'PRINCIPAL_JOIN_UNKNOWN',
+          details: {},
+        },
+      },
+    };
+    const ready = {
+      type: 'server-response',
+      rpcId,
+      result: { ok: true, value: { items: [] } },
+    };
+    const checks = vi.fn(f.document.assertCurrent);
+    f.document.assertCurrent = checks;
+    let beforeRetry = 0;
+    f.rpc.mockImplementationOnce(async () => {
+      beforeRetry = checks.mock.calls.length;
+      if (outcome === 'withdrawn')
+        checks.mockRejectedValue(new DataAccessError('authorization_denied'));
+      return Response.json(failed);
+    });
+    f.rpc.mockImplementationOnce(async () => {
+      expect(checks.mock.calls.length).toBeGreaterThan(beforeRetry);
+      return Response.json(outcome === 'recovered' ? ready : failed);
+    });
+
+    const response = await f.post('rpc', {
+      endpoint: 'session/list',
+      envelope: JSON.stringify({
+        type: 'client-request',
+        rpcId,
+        method: 'session/list',
+        payload: { args: { _request: {} } },
+      }),
+    });
+    if (outcome === 'withdrawn') {
+      expect(response.ok).toBe(false);
+      expect(f.rpc).toHaveBeenCalledOnce();
+      return;
+    }
+    expect(response.status).toBe(200);
+    expect(await response.json()).toEqual(
+      outcome === 'recovered' ? ready : failed,
+    );
+    expect(f.rpc).toHaveBeenCalledTimes(2);
+    expect(f.rpc.mock.calls[1]?.[1]).toBe(f.rpc.mock.calls[0]?.[1]);
+  },
+);
+
 it('rechecks an independent catalog guard at the observed write', async () => {
   const f = await fixture({ onTestFinished });
   const root = {

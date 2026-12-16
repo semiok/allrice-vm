@@ -138,6 +138,7 @@ import {
   exerciseScienceGuide,
   installGuideBrandMedia,
   recordComposerFrames,
+  timeIdleNewSessionClick,
   recordGuidePaints,
   verifyComposerFrames,
 } from './new-session-guide.browser-cases';
@@ -4243,6 +4244,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             details?: unknown;
             wireOk?: boolean;
             wireFailure?: string;
+            catalogFailure?: string;
           }> = [];
           const recordReply = z.object({
             type: z.literal('server-response'),
@@ -4337,8 +4339,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (endpoint === 'session/modelCatalog' && reply.success)
               browserModelCatalog = reply.data.result;
             if (!reply.success) call.wireFailure = 'bad-envelope';
-            else if (!reply.data.result.ok)
+            else if (!reply.data.result.ok) {
               call.wireFailure = reply.data.result.error?.code;
+              if (endpoint === 'session/list')
+                call.catalogFailure = reply.data.result.error?.message.slice(
+                  0,
+                  160,
+                );
+            }
             call.wireOk =
               reply.success &&
               reply.data.rpcId === request.rpcId &&
@@ -10961,7 +10969,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await revokedSave.dispose();
           }
 
-          const selections: z.infer<typeof accountSelectSchema>[] = [];
+          const selections: (z.infer<typeof accountSelectSchema> & {
+            timingId?: string;
+          })[] = [];
           const selectPath = '/api/v1/d-entry/account/select';
           const selectUrl = origin + selectPath;
           const isCreation = (request: PlaywrightRequest) =>
@@ -11198,9 +11208,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const guideTeam = (url: URL) =>
             url.pathname ===
             `/api/v1/d-entry/panels/${employeeInstanceId}/team-task-plugin`;
-          let guideAttempts = 0;
-          const holdGuideRetry = async (route: Route) => {
-            if (++guideAttempts === 1) return route.fulfill({ status: 503 });
+          const holdGuideRead = async (route: Route) => {
             guideRecovery.resolve();
             await releaseGuide.promise;
             await route.fallback().catch(() => {});
@@ -11331,18 +11339,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await welcome.getAttribute('data-allrice-new-session-pending'),
             ).toBe('');
             expect(await editor(created).count()).toBe(0);
-            await page.route(guideTeam, holdGuideRetry);
-            holdNewWorkspace = undefined;
-            releaseWorkspace.resolve();
-            await waitForAccountFixture('guide retry', guideRecovery.promise);
-            expect(await welcome.isVisible()).toBe(true);
-            expect(
-              await welcome.getAttribute('data-allrice-new-session-pending'),
-            ).toBe('');
-            expect(await editor(created).count()).toBe(0);
             await page.setViewportSize(wideViewport);
             const pendingWidth = await pendingCardWidth();
             expect(pendingWidth).toBe(widePendingWidth);
+            await page.route(guideTeam, holdGuideRead);
+            holdNewWorkspace = undefined;
+            releaseWorkspace.resolve();
+            await waitForAccountFixture(
+              'held guide status',
+              guideRecovery.promise,
+            );
+            await editor(created).waitFor();
+            expect(await editor(created).isEditable()).toBe(true);
+            expect(await nativeTeam.count()).toBe(0);
             releaseGuide.resolve();
             await page.waitForURL(
               (url) => url.searchParams.get('threadId') === created.threadId,
@@ -11495,7 +11504,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             releaseWorkspace.resolve();
             releaseGuide.resolve();
             unlistedThread = undefined;
-            await page.unroute(guideTeam, holdGuideRetry);
+            await page.unroute(guideTeam, holdGuideRead);
             holdTeamRenewal = undefined;
             releaseTeamRead.resolve();
             heldGuideRefresh.release();
@@ -11543,6 +11552,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             connectionId: expect.any(String),
             sequence: expect.any(Number),
           });
+          expect(creationIntent?.timingId).toMatch(/^[\da-f-]{36}$/i);
           expect(recheckIntent?.navigation).toEqual({
             connectionId: navigation!.connectionId,
             sequence: navigation!.sequence + 1,
@@ -11553,10 +11563,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               navigation,
               selection: { workspaceId, employeeInstanceId },
               operationId: created.threadId,
+              timingId: creationIntent?.timingId,
             },
             {
               accountId: state.bootstrap.accountId,
               navigation: recheckIntent?.navigation,
+              timingId: creationIntent?.timingId,
               selection: {
                 workspaceId,
                 employeeInstanceId,
@@ -11682,6 +11694,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const rejectFirstPrompt = async (route: Route) => {
             const data = route.request().postDataJSON();
             if (data?.endpoint !== 'session/prompt') return route.fallback();
+            expect(data.timingId).toBe(creationIntent?.timingId);
             const { rpcId, payload } = JSON.parse(data.envelope);
             const request = payload.args.request;
             rejectedRequestId = request.requestId;
@@ -12017,6 +12030,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await heldPreference.dispose();
           }
           phase = 'model-refresh';
+          await navigateTo(createdUrl);
           expect((await page.reload())?.status()).toBe(200);
           await createdEditor.waitFor();
           await selectedModel.waitFor();
@@ -12387,8 +12401,60 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await writeFile(join(fixtureFiles, 'release-met308'), '');
             await taskForBrowserRpc.close();
           }
+          phase = 'warm-idle-new-session';
+          // Each completed conversation gives the plus action an idle,
+          // historical anchor and a new creation intent of its own.
+          const measureDistribution =
+            process.env.ALLRICE_RUN_IDLE_OPEN_SAMPLES === '1';
+          const warmRoots = [...cohortRoots.values()];
+          const teamReady = composerTeam.and(page.locator(':enabled'));
+          const durations: number[] = [];
+          for (const prior of measureDistribution
+            ? warmRoots
+            : warmRoots.slice(0, 1)) {
+            const address = new URL(createdUrl);
+            address.searchParams.set('threadId', prior.threadId);
+            await navigateTo(address.href);
+            await page.waitForFunction(
+              ([id, nativeId]) => {
+                const selected = window.__a6Observed?.inspect() as
+                  { account?: string; active?: string } | undefined;
+                return (
+                  selected?.account === id && selected?.active === nativeId
+                );
+              },
+              [prior.threadId, prior.nativeSessionId],
+            );
+            await editor(prior).waitFor();
+            await teamReady.waitFor();
+            const createdBeforeClick = explicitCreates.length;
+            durations.push(
+              await timeIdleNewSessionClick(
+                page,
+                page.getByRole('button', { name: /和 产品策划 开新会话/ }),
+                prior.nativeSessionId,
+              ),
+            );
+            expect(explicitCreates).toHaveLength(createdBeforeClick + 1);
+            // Let the new root finish its background Team read before
+            // establishing the next warm idle starting point.
+            await composerTeamState(false).waitFor();
+          }
+          const sorted = durations.toSorted((a, b) => a - b);
+          const p50 = sorted[Math.ceil(sorted.length * 0.5) - 1]!;
+          const p95 = sorted[Math.ceil(sorted.length * 0.95) - 1]!;
+          console.info('Warm idle new Session click to editable', {
+            durations,
+            p50,
+            p95,
+          });
+          if (measureDistribution) {
+            expect(p50).toBeLessThan(1_000);
+            expect(p95).toBeLessThan(1_500);
+          }
           await navigateTo(createdUrl);
           await createdEditor.waitFor();
+          await teamReady.waitFor();
           // Record the retired document's shield before the normal navigation.
           const retirementPrefix = 'A8 account retirement ';
           await page.evaluate((prefix) => {

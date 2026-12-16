@@ -77,6 +77,7 @@ import {
   withAccountPromptOfferWire,
   withAccountPromptScope,
   type AuthorizeNativeSend,
+  type PromptOfferWire,
 } from '../account-prompt-scope.js';
 import { accountControlDiagnostic } from '../startup-diagnostic.js';
 import {
@@ -99,6 +100,13 @@ import {
   type DEntryTaskNativeInbox,
 } from '../employee-task-queue.js';
 import type { NativeWebOwner } from '../owner.js';
+import { deferredPromptFact } from '../prompt-observation.js';
+import {
+  accountDiscardTurnPreparation,
+  accountStageTurnPreparation,
+  accountTurnPreparationWire,
+  type AccountTurnCandidate,
+} from '../account-capabilities/turn-context-wire.js';
 import {
   assertAccountHostJobAttached,
   type AccountHostNative,
@@ -108,6 +116,10 @@ import {
   resolveAccountTeamReturn,
 } from './delegation.js';
 import { currentOrigin } from './sessions.js';
+import {
+  pushAccountTurnPreparation,
+  trackAccountTurnClaim,
+} from './turn-context.js';
 import {
   address,
   denied,
@@ -123,6 +135,8 @@ import {
 
 const ownerSkipDispatchMs = 3_000;
 const nativeInboxOfferMs = 8_000;
+const turnPreparationExpired = 'D_ENTRY_ACCOUNT_TURN_PREPARATION_EXPIRED';
+const stageTurnReply = accountTurnPreparationWire(z).staged;
 const steerReconcileTimeoutMs = 3_000;
 
 export class AccountSteerUnconfirmedError extends Error {
@@ -291,6 +305,11 @@ const inboxErrorCodes = new Set([
   'PRINCIPAL_JOIN_UNKNOWN',
   'PRINCIPAL_REMOTE_RESULT_INVALID',
   'PRINCIPAL_SCOPE_CLOSED',
+  turnPreparationExpired,
+  'D_ENTRY_ACCOUNT_TURN_PREPARATION_MISSING',
+  'D_ENTRY_ACCOUNT_TURN_BINDING_MISMATCH',
+  'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+  'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
 ]);
 
 /** The transport and principal can both wrap an error. Keep its coded
@@ -385,6 +404,22 @@ export function createAccountHostTaskRuntime(
     if (!job) throw unavailable();
     const assertAttached = (signal: AbortSignal) =>
       assertAccountHostJobAttached(entries, entry, owner, job, signal);
+    const promptTerminals = new Map<
+      string,
+      {
+        done: ReturnType<typeof deferredPromptFact<void>>;
+        unconfirmed?: true;
+      }
+    >();
+    const revokedPromptAttempts = new Set<string>();
+    owner.revoked.addEventListener(
+      'abort',
+      () => {
+        for (const { done } of promptTerminals.values()) done.resolve();
+        revokedPromptAttempts.clear();
+      },
+      { once: true },
+    );
     const authority = createEmployeeSessionAuthority(
       guest.sessions,
       entry.host,
@@ -690,8 +725,10 @@ export function createAccountHostTaskRuntime(
               }
             },
           )
-        )
+        ) {
+          if (attempt) promptTerminals.get(attempt.attemptId)?.done.resolve();
           return { kind: 'unknown' } as const;
+        }
       }
       if (task.input.brandMediaAi)
         await reconcileAdoptedBrandMediaImage(entry.host, task, signal);
@@ -845,24 +882,34 @@ export function createAccountHostTaskRuntime(
       signal,
       joinedOffer,
     ) => {
+      const retained =
+        task.attempt && promptTerminals.get(task.attempt.attemptId);
+      const read = async (active: AbortSignal) => {
+        const observed = await observeNativeTask(task, active, joinedOffer);
+        if (observed.kind === 'failed' || observed.kind === 'succeeded')
+          retained?.done.resolve();
+        return observed;
+      };
       if (task.state === 'recovering')
-        return PostgresPersonVmStore.withDedicatedReads(() =>
-          observeNativeTask(task, signal),
-        );
-      if (!isUnconfirmedAccountDispatch(entry.host, task))
-        return observeNativeTask(task, signal);
+        return PostgresPersonVmStore.withDedicatedReads(() => read(signal));
+      if (!isUnconfirmedAccountDispatch(entry.host, task)) return read(signal);
       try {
         await assertObservationCurrent(task, signal);
-        const observed = await observeNativeTask(task, signal, joinedOffer);
+        const observed = await read(signal);
         if (observed.kind !== 'unknown')
           await assertObservationCurrent(task, signal);
         return observed;
       } catch (error) {
         if (
+          !signal.aborted &&
           error instanceof DataAccessError &&
           error.code === 'authorization_denied'
-        )
+        ) {
+          if (task.source === 'prompt' && task.attempt)
+            revokedPromptAttempts.add(task.attempt.attemptId);
+          retained?.done.resolve();
           return { kind: 'revoked' };
+        }
         throw error;
       }
     };
@@ -881,6 +928,15 @@ export function createAccountHostTaskRuntime(
         });
         let offered = false;
         let rejected = false;
+        let stagingSent = false;
+        let provedLocalFailure = false;
+        const terminal =
+          source === 'prompt'
+            ? {
+                done: deferredPromptFact<void>(),
+                unconfirmed: undefined as true | undefined,
+              }
+            : undefined;
         let modelSyncSent = false;
         let modelSyncConfirmed = false;
         let modelSyncJoined = true;
@@ -1035,6 +1091,7 @@ export function createAccountHostTaskRuntime(
             !task.input.brandMediaAi &&
             !report &&
             prompt.request.content.every((part) => part.type === 'text');
+          const carrier = prepareTurn ? owner.managedStreamCarrier : undefined;
           const needsPicker = accountModelSelectionEnabled(
             entry.adapter,
             binding.nativeSessionId,
@@ -1081,8 +1138,7 @@ export function createAccountHostTaskRuntime(
             {
               scopeId,
               access: 'execute',
-              ...(prepareTurn &&
-                owner.managedStreamCarrier && { managedTurn: 2 }),
+              ...(carrier && { managedTurn: 2 }),
               identity: {
                 organizationId: binding.organizationId,
                 workspaceId: binding.workspaceId,
@@ -1105,14 +1161,26 @@ export function createAccountHostTaskRuntime(
               vocational: Boolean(entry.adapter?.vocationalTools?.length),
               allowPreStepCompaction:
                 source === 'prompt' && task.input.brandMediaAi === undefined,
-              prepareTurn,
+              prepareTurn: prepareTurn && !carrier,
             },
             signal,
-            async (scope, observer, markInboxAccepted, beginInboxOffer) => {
-              const staged = await observer.preparation;
-              const managed = prepareTurn && owner.managedStreamCarrier;
-              if (managed && (!staged || !('authority' in staged)))
-                throw unavailable();
+            async (
+              scope,
+              observer,
+              markInboxAccepted,
+              beginInboxOffer,
+              retainUnconfirmedOffer,
+            ) => {
+              if (terminal) {
+                promptTerminals.set(scopeId, terminal);
+                void terminal.done.promise.then(() =>
+                  promptTerminals.delete(scopeId),
+                );
+                void observer.settled.then(
+                  () => terminal.done.resolve(),
+                  () => {},
+                );
+              }
               if (modelSyncPreparation) {
                 stage = 'prepare-model-sync';
                 modelSync = await modelSyncPreparation;
@@ -1120,10 +1188,11 @@ export function createAccountHostTaskRuntime(
               }
               let preparedRoute: AccountPreparedModelRoute | null =
                 previousModel?.route ?? null;
-              if (staged && 'authority' in staged) {
+              const assertPrepared = (staged: AccountTurnCandidate) => {
+                if (!('authority' in staged)) throw unavailable();
                 const { authority: proof, locator, preparation } = staged;
                 if (
-                  !isDeepStrictEqual(proof.carrier, managed) ||
+                  !isDeepStrictEqual(proof.carrier, carrier) ||
                   proof.taskId !== task.id ||
                   proof.loginSessionId !== authority.context.sessionId ||
                   proof.employeeRevision !== authority.employeeRevision ||
@@ -1152,7 +1221,8 @@ export function createAccountHostTaskRuntime(
                     throw denied();
                   preparedRoute = stagedRoute;
                 }
-              }
+                return staged;
+              };
               const checkDispatch = async (
                 active: AbortSignal,
                 tx: EmployeeInboxTransaction,
@@ -1174,7 +1244,7 @@ export function createAccountHostTaskRuntime(
                     binding,
                     task.id,
                   );
-                if (modelSync || (staged && 'authority' in staged))
+                if (modelSync || carrier)
                   await assertDEntryA2WriteOpen(tx, binding, {
                     pinRoot: true,
                     publication: true,
@@ -1474,14 +1544,54 @@ export function createAccountHostTaskRuntime(
                   assertAttached,
                 );
               }
+              if (carrier) {
+                stage = 'turn-preparation';
+                const candidate = await pushAccountTurnPreparation({
+                  entry,
+                  jobId: job.jobId,
+                  locator: {
+                    sessionId: binding.nativeSessionId,
+                    scopeId,
+                    requestId: task.requestId,
+                  },
+                  caller: preparing,
+                  carrier,
+                  async stage(candidate, active, beforeSend) {
+                    const staged = assertPrepared(candidate);
+                    const reply = stageTurnReply.parse(
+                      await call(
+                        entry,
+                        accountStageTurnPreparation,
+                        staged,
+                        active,
+                        owner,
+                        assertAttached,
+                        () => {
+                          beforeSend();
+                          stagingSent = true;
+                        },
+                      ),
+                    );
+                    if (reply.scopeId !== scopeId || !reply.staged)
+                      throw unavailable();
+                  },
+                });
+                if (!candidate || !terminal) throw unavailable();
+                trackAccountTurnClaim(
+                  entry,
+                  assertPrepared(candidate),
+                  terminal.done.promise,
+                );
+              }
               let joinedScope = false;
               const offer = (async () => {
                 stage = 'inbox-offer';
+                const deadline = AbortSignal.timeout(nativeInboxOfferMs);
                 const active = AbortSignal.any([
                   signal,
                   owner.revoked,
                   owner.jobExited,
-                  AbortSignal.timeout(nativeInboxOfferMs),
+                  deadline,
                 ]);
                 await assertAttached(active);
                 const offering = beginInboxOffer(active);
@@ -1499,12 +1609,16 @@ export function createAccountHostTaskRuntime(
                       );
                   },
                 );
-                const wire = {
-                  error: undefined as Error | undefined,
-                  authorize: (send: () => void) =>
+                const wire: PromptOfferWire = {
+                  authorize: (send) =>
                     authorize(() => {
                       offered = true;
-                      send();
+                      try {
+                        send();
+                      } finally {
+                        provedLocalFailure =
+                          wire.destroyedBeforeWrite?.() === true;
+                      }
                     }).catch((error: unknown) => {
                       if (!offered) rejectedBeforeSend = { error };
                       throw error;
@@ -1516,6 +1630,10 @@ export function createAccountHostTaskRuntime(
                   );
                   if (!offered) throw unavailable();
                 } catch (error) {
+                  if (!offered && deadline.aborted && stagingSent)
+                    throw Error(turnPreparationExpired, {
+                      cause: deadline.reason,
+                    });
                   if (!offered)
                     throw rejectedBeforeSend?.error ?? wire.error ?? error;
                   rejected =
@@ -1542,6 +1660,13 @@ export function createAccountHostTaskRuntime(
                       markInboxAccepted();
                       return receipt;
                     }
+                  }
+                  if (terminal && !provedLocalFailure) {
+                    // Preserve the original execute principal and let the
+                    // queue reconcile this attempt through its native proof.
+                    terminal.unconfirmed = true;
+                    retainUnconfirmedOffer();
+                    throw error;
                   }
                   // Keep the A4 attempt occupied until scope join or exact job exit.
                   joinedScope = await joinFailedAccountPrompt({
@@ -1632,6 +1757,7 @@ export function createAccountHostTaskRuntime(
                 if (!receipt) throw unavailable();
                 return receipt;
               } catch (error) {
+                if (terminal) terminal.unconfirmed = true;
                 reportInboxFailure(stage, error, signal);
                 if (source === 'prompt' && !signal.aborted) {
                   const receipt = await reconcileReceipt(
@@ -1645,6 +1771,7 @@ export function createAccountHostTaskRuntime(
               }
             },
             preparing,
+            terminal?.done.promise,
           );
         } catch (error) {
           if (offered && !rejected) {
@@ -1653,11 +1780,11 @@ export function createAccountHostTaskRuntime(
           }
           const timedOut = [error, signal.reason, preparing.reason].some(
             (reason) =>
-              reason instanceof DOMException && reason.name === 'TimeoutError',
+              (reason instanceof DOMException &&
+                reason.name === 'TimeoutError') ||
+              (reason instanceof Error &&
+                reason.message === turnPreparationExpired),
           );
-          const diagnostic = rejected
-            ? accountInboxFailureDiagnostic(error, signal)
-            : accountControlDiagnostic(error, signal);
           // A joined shutdown before a native offer leaves the original
           // ticket eligible for the next Host. A lost ACK took the branch above.
           const retryable =
@@ -1674,7 +1801,7 @@ export function createAccountHostTaskRuntime(
             executionId: task.id,
             stage,
             elapsedMs: Math.round(performance.now() - started),
-            ...diagnostic,
+            ...accountInboxFailureDiagnostic(error, signal),
             code:
               error instanceof PersonVmError
                 ? error.code
@@ -1684,6 +1811,32 @@ export function createAccountHostTaskRuntime(
           });
           return noAcceptance(retryable);
         } finally {
+          const discardUninserted = async () => {
+            if (stagingSent && !owner.revoked.aborted)
+              await call(
+                entry,
+                accountDiscardTurnPreparation,
+                {
+                  sessionId: task.nativeSessionId,
+                  scopeId: attempt.attemptId,
+                  requestId: task.requestId,
+                },
+                AbortSignal.any([
+                  owner.revoked,
+                  AbortSignal.timeout(nativePromptPreparationMs),
+                ]),
+                owner,
+                assertAttached,
+              ).catch((error: unknown) =>
+                reportInboxFailure('turn-preparation-discard', error, signal),
+              );
+          };
+          if (!offered || rejected || provedLocalFailure) {
+            terminal?.done.resolve();
+            await discardUninserted();
+          } else if (stagingSent && terminal?.unconfirmed) {
+            void terminal.done.promise.then(discardUninserted);
+          }
           await modelSyncPreparation?.catch(() => {});
           await settleModelSync();
         }
@@ -2150,7 +2303,31 @@ export function createAccountHostTaskRuntime(
     let inspectPriorGoals = true;
     entry.tasks = createAccountTaskRuntime({
       host: entry.host,
-      store: input.store,
+      store: {
+        ...input.store,
+        withWriter: (host, operation, assertCommit) =>
+          input.store.withWriter(
+            host,
+            (writer) =>
+              operation({
+                ...writer,
+                async advance(transition) {
+                  const attemptId = transition.previousAttempt?.attemptId;
+                  // Exhausting the observation budget is no evidence of
+                  // prompt failure. Roll back the queue and fence together.
+                  if (
+                    transition.source === 'prompt' &&
+                    transition.closeUnconfirmedDispatch &&
+                    (!attemptId || !revokedPromptAttempts.has(attemptId))
+                  )
+                    throw new DEntryAccountHostFenceError();
+                  if (attemptId) revokedPromptAttempts.delete(attemptId);
+                  await writer.advance(transition);
+                },
+              }),
+            assertCommit,
+          ),
+      },
       lifetime: owner.revoked,
       onTaskWake: (taskId) => notifyAccountToolGrantTaskWake(entry, taskId),
       reconcilePendingSteers,

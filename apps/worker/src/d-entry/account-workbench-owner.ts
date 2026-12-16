@@ -1165,6 +1165,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         signal: AbortSignal,
         observer?: 'brand-media' | 'navigation',
         checked?: typeof control,
+        measure?: (checkpoint: string) => void,
       ) {
         let target = selection;
         if (observer === 'brand-media' && !selection.threadId && !operationId) {
@@ -1183,6 +1184,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             ? await observeAccountRead(signal, readThread)
             : await readThread();
         signal.throwIfAborted();
+        measure?.('thread');
         if (operationId && checked?.revoked && checked.sessions) {
           using scope = createLinkedAbortSignal([
             signal,
@@ -1207,6 +1209,7 @@ export function createStageAAccountWorkbenchOwner(input: {
                   );
           active.throwIfAborted();
           if (!nativeWorkspaceId) throw new DEntryNativeUnavailable();
+          measure?.('enrollment');
           const address = {
             organizationId: employee.organizationId,
             personId: employee.personId,
@@ -1235,6 +1238,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             'workbench',
           );
           active.throwIfAborted();
+          measure?.('native-root');
           return {
             chosen,
             root: DEntryAccountWorkbenchRootSchema.parse({
@@ -1413,6 +1417,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           },
           projectDirectory: directory,
           didPublishDirectory: notePublished,
+          selectionChecksCurrent: true,
           async directory(next, signal, query) {
             using reserved = query ? undefined : reserveDirectoryRevision();
             const snapshot = await directory(
@@ -1429,13 +1434,24 @@ export function createStageAAccountWorkbenchOwner(input: {
           },
           async select(
             next,
-            { selection, operationId, navigation },
+            { selection, operationId, navigation, timingId },
             signal,
             publish,
           ) {
             const order = ++selectionOrder;
+            const began = performance.now();
+            const measure = (checkpoint: string) => {
+              if (timingId)
+                console.info('[d-entry.action-timing]', {
+                  timingId,
+                  stage: 'owner-select',
+                  checkpoint,
+                  elapsedMs: Math.round(performance.now() - began),
+                });
+            };
             const observe = navigation ? true : undefined;
             const checked = await assertCurrent(next, signal, observe);
+            measure('current-carrier');
             const prepared = await prepareRoot(
               next,
               selection,
@@ -1443,6 +1459,7 @@ export function createStageAAccountWorkbenchOwner(input: {
               signal,
               navigation ? 'navigation' : undefined,
               runtime.checkWorkbenchRoute ? checked : undefined,
+              measure,
             );
             // Reserve before reading so a newer directory publication wins.
             using reserved = reserveDirectoryRevision();
@@ -1467,7 +1484,7 @@ export function createStageAAccountWorkbenchOwner(input: {
                 {
                   transaction,
                   retainThreadId,
-                  ...(transaction && { allowArchivedAnchor: true }),
+                  ...(transaction && { requireActiveAnchor: true }),
                 },
               );
             let snapshot: Awaited<ReturnType<typeof read>> | undefined;
@@ -1492,6 +1509,7 @@ export function createStageAAccountWorkbenchOwner(input: {
               )
             )
               throw new DataAccessError('not_found');
+            measure('directory');
             const receipt = {
               threadId: prepared.chosen.threadId,
               directory: { revision: mark, ...snapshot },

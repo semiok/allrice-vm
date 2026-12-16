@@ -340,6 +340,39 @@ function browserPublication(
 const sessionListResult =
   SESSION_REMOTE.methods['session/list'].result.create();
 
+async function readSessionCatalog(
+  rpcId: string,
+  capture: CapturedPublication,
+  invoke: (recheck?: true) => Promise<Response>,
+) {
+  let proof = { ...capture, sources: [...capture.sources] };
+  let reply = await publicationCapture.run(proof, () => invoke());
+  let bytes: Buffer | undefined;
+  if (
+    reply.ok &&
+    reply.headers.get('content-type') === 'application/json' &&
+    !accountResponseGuard.has(reply)
+  ) {
+    bytes = Buffer.from(await reply.arrayBuffer());
+    const frame = serverResponseSchema.parse(
+      JSON.parse(bytes.toString('utf8')),
+    );
+    if (
+      frame.rpcId === rpcId &&
+      !frame.result.ok &&
+      frame.result.error.code === 'gateway/internal'
+    ) {
+      // Acquire a new catalog receipt using current authority. The failed
+      // read's sources cannot authorize publication of the new snapshot.
+      proof = { ...capture, sources: [...capture.sources] };
+      reply = await publicationCapture.run(proof, () => invoke(true));
+      bytes = undefined;
+    }
+  }
+  Object.assign(capture, proof);
+  return { reply, bytes };
+}
+
 async function writeObservedSessionList(
   bytes: Buffer,
   loginId: string | undefined,
@@ -451,10 +484,12 @@ const inputs = {
   select: accountSelectSchema.extend({
     organizationId,
     portalExpiresAt: z.int().positive().optional(),
+    timingId: z.uuidv4().optional(),
   }),
   rpc: accountRpcSchema.safeExtend({
     organizationId,
     workspaceId: UuidSchema.optional(),
+    timingId: z.uuidv4().optional(),
   }),
   'session-change': accountSessionChangeSchema.extend({
     portalExpiresAt: z.int().positive().optional(),
@@ -583,9 +618,10 @@ export interface DEntryAccountDocument {
       assertLive: () => void,
     ) => void,
   ): Promise<z.infer<typeof DEntryDelegationTeamSchema>>;
+  readonly selectionChecksCurrent?: true;
   select(
     context: RequestContext,
-    input: z.infer<typeof accountSelectSchema>,
+    input: z.infer<typeof accountSelectSchema> & { timingId?: string },
     signal: AbortSignal,
     publish?: (
       receipt: z.infer<typeof accountSelectReceiptSchema>,
@@ -1069,6 +1105,7 @@ export function createDEntryAccountWorkbenchHandlers(
       caller: AbortSignal,
       options?: { observe: true } | { recordActivity: true },
       project?: AccountMuxProjection,
+      selecting = false,
     ) {
       using checkLink = createLinkedAbortSignal([active, caller]);
       const check = checkLink.signal;
@@ -1099,6 +1136,10 @@ export function createDEntryAccountWorkbenchHandlers(
         current.actor.id !== document!.personId
       )
         throw denied();
+      if (selecting && document!.selectionChecksCurrent && !project) {
+        check.throwIfAborted();
+        return current;
+      }
       try {
         if (project)
           await document!.assertCurrent(
@@ -1191,6 +1232,7 @@ export function createDEntryAccountWorkbenchHandlers(
     )
       return false;
     const receivedAtPeerEpoch = peerEpoch;
+    const receivedAt = performance.now();
     const attachmentRequestId = upload ? randomUUID() : undefined;
     const renewable =
       operation === 'rpc' ||
@@ -1750,12 +1792,9 @@ export function createDEntryAccountWorkbenchHandlers(
       const rpc = operation === 'rpc' ? inputs.rpc.parse(body) : undefined;
       const delegation =
         operation === 'delegation' ? inputs.delegation.parse(body) : undefined;
-      if (
-        rpc &&
-        clientRequestSchema.parse(JSON.parse(rpc.envelope)).method !==
-          rpc.endpoint
-      )
-        throw denied();
+      const rpcMessage =
+        rpc && clientRequestSchema.parse(JSON.parse(rpc.envelope));
+      if (rpc && rpcMessage?.method !== rpc.endpoint) throw denied();
       if (rpc?.endpoint === 'allrice-ant-collab/read')
         teamRead = { began: performance.now(), phase: 'document' };
       // Join admitted session and appearance writes even if the browser leaves.
@@ -1766,6 +1805,22 @@ export function createDEntryAccountWorkbenchHandlers(
           ? createLinkedAbortSignal([service], { timeoutMs: 60_000 })
           : undefined;
       const promptRpc = rpc?.endpoint === 'session/prompt';
+      const timingId =
+        selectionRequest?.timingId ?? (promptRpc ? rpc.timingId : undefined);
+      const measure = (checkpoint: string, status?: number) => {
+        if (timingId)
+          console.info('[d-entry.action-timing]', {
+            timingId,
+            stage: promptRpc
+              ? rpc.promptReceipt
+                ? 'worker-lookup'
+                : 'worker-prompt'
+              : 'worker-select',
+            checkpoint,
+            elapsedMs: Math.round(performance.now() - receivedAt),
+            ...(status !== undefined && { status }),
+          });
+      };
       // Leave time within the HTTP budget for final authorization/publication.
       const promptReceiptDeadline = promptRpc
         ? performance.now() + 8_000
@@ -1838,7 +1893,15 @@ export function createDEntryAccountWorkbenchHandlers(
       if (renewable) loss = { revoked: document.revoked, renew };
       const authorize = (checking: AbortSignal) =>
         current(checking, observedNavigation ? { observe: true } : undefined);
-      const login = await authorize(active);
+      const login = selectionRequest
+        ? await current(
+            active,
+            observedNavigation ? { observe: true } : undefined,
+            undefined,
+            true,
+          )
+        : await authorize(active);
+      measure('authorized');
       if (
         requestedWorkspace &&
         requestedWorkspace !== document.scope.workspaceId
@@ -2143,11 +2206,13 @@ export function createDEntryAccountWorkbenchHandlers(
           }
         }
       } else if (selectionRequest) {
-        const { accountId, selection, operationId } = selectionRequest;
+        const { accountId, selection, operationId, timingId } =
+          selectionRequest;
         const input = {
           accountId,
           selection,
           operationId,
+          ...(timingId && { timingId }),
           ...(navigation && { navigation }),
         };
         if (input.selection.workspaceId !== document.scope.workspaceId)
@@ -2186,6 +2251,7 @@ export function createDEntryAccountWorkbenchHandlers(
                     throw accountWorkbenchClientDisconnected;
                   focus.assert();
                   commitSelection();
+                  measure('publication-ready');
                 },
               },
             );
@@ -2376,13 +2442,36 @@ export function createDEntryAccountWorkbenchHandlers(
           }
           throw steerError;
         }
-      } else if (rpc) {
+      } else if (rpc && rpcMessage) {
         // The Team control records its own phases while it owns the request.
         if (teamRead) teamRead.phase = undefined;
-        const reply =
-          promptReceiptDeadline === undefined
-            ? await document.rpc(login, rpc, active)
-            : await document.rpc(login, rpc, active, promptReceiptDeadline);
+        const { reply, bytes: catalogBytes } =
+          rpc.endpoint === 'session/list'
+            ? await readSessionCatalog(
+                rpcMessage.rpcId,
+                capture,
+                async (recheck) => {
+                  const checked = recheck
+                    ? await awaitAccountAuthorityRead(active, (reading) =>
+                        current(reading),
+                      )
+                    : login;
+                  return document.rpc(checked, rpc, active);
+                },
+              )
+            : {
+                reply:
+                  promptReceiptDeadline === undefined
+                    ? await document.rpc(login, rpc, active)
+                    : await document.rpc(
+                        login,
+                        rpc,
+                        active,
+                        promptReceiptDeadline,
+                      ),
+                bytes: undefined,
+              };
+        measure('receipt', reply.status);
         if (teamRead) teamRead.phase = 'delivery';
         const guard = accountResponseGuard.get(reply);
         let writing = false;
@@ -2400,7 +2489,7 @@ export function createDEntryAccountWorkbenchHandlers(
             !contentType.startsWith('multipart/form-data; boundary=')
           )
             throw unavailable();
-          const bytes = Buffer.from(await reply.arrayBuffer());
+          const bytes = catalogBytes ?? Buffer.from(await reply.arrayBuffer());
           const checked = await awaitAccountAuthorityRead(active, (reading) =>
             current(reading),
           );
@@ -2419,6 +2508,7 @@ export function createDEntryAccountWorkbenchHandlers(
                 'cache-control': 'private, no-store',
               })
               .end(body, guard ? release : undefined);
+            measure('published', reply.status);
             writing = Boolean(guard);
           };
           const previewGuard =

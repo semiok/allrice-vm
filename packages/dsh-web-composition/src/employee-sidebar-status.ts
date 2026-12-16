@@ -237,6 +237,7 @@ export function createEmployeeSidebarStatus(
         ['queued', 'reserved', 'dispatching', 'running', 'recovering'].includes(
           candidate.state,
         );
+      const queueUnconfirmed = candidate?.state === 'uncertain';
       const busy = running === true || Boolean(queueBusy);
       const began = busy && !run?.busy;
       const previousProvenTurn = began
@@ -312,12 +313,15 @@ export function createEmployeeSidebarStatus(
             : 'unknown'
           : undefined;
       const completionOutcome: Session['completionOutcome'] =
-        !queueReadable || queueBusy || running || pendingInteraction
+        !queueReadable ||
+        queueBusy ||
+        queueUnconfirmed ||
+        running ||
+        pendingInteraction
           ? undefined
           : (taskFailure ??
             (verified && verified !== 'succeeded' ? verified : undefined) ??
-            (!taskSucceeded &&
-            ['failed', 'rejected'].includes(prompt?.read(root)?.phase ?? '')
+            (!candidate && prompt?.read(root)?.confirmedFailure
               ? 'failed'
               : undefined) ??
             unread);

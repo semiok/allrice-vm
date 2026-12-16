@@ -309,6 +309,7 @@ export function createEmployeeSessionAuthority(
             dispatched = true;
           },
           delegatedOperationId,
+          mode === 'workbench' ? true : undefined,
         )
         .catch(async (error: unknown) => {
           if (!dispatched && fresh) {

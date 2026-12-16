@@ -122,10 +122,14 @@ import {
   createAccountDelegationToolFence,
   createAccountToolLeases,
 } from './account-capabilities/team-lease.js';
-import { createGuestTurnContext } from './account-capabilities/turn-context.js';
+import {
+  accountTurnBindingMismatch,
+  createGuestTurnContext,
+} from './account-capabilities/turn-context.js';
 import {
   accountDiscardTurnPreparation,
   accountStageTurnPreparation,
+  accountTurnContextReceipts,
   accountTurnPreparationCapability,
   accountTurnPreparationV2,
   accountTurnPreparationWire,
@@ -659,6 +663,8 @@ export async function apply(ctx: Context, config: Configuration) {
     readToolTurn?.(agent.id) === 'human';
   const turnReader =
     config.turnContext && createAccountGuestTurnReader(config, z);
+  const claimReply = accountTurnContextReceipts(z).dispatchReply;
+  const claimDenial = z.object({ code: z.enum(['DENIED', 'STALE_BINDING']) });
   const turnContext =
     turnReader &&
     createGuestTurnContext({
@@ -691,6 +697,49 @@ export async function apply(ctx: Context, config: Configuration) {
           picker,
         ),
       readDispatch: turnReader.readDispatch,
+      async readClaimBinding({ sessionId, scopeId, requestId }, signal) {
+        const active = AbortSignal.any([
+          signal,
+          AbortSignal.timeout(accountModelReadTimeoutMs),
+        ]);
+        try {
+          const reply = await postAccountGuestControl(
+            config,
+            'read-turn-dispatch',
+            {
+              id: sessionId,
+              model: false,
+              picker: true,
+              claim: { scopeId, requestId },
+            },
+            active,
+          );
+          if (reply.ok) {
+            const current = claimReply.parse(await reply.json());
+            active.throwIfAborted();
+            if (!('status' in current)) return current.sessionBinding.binding;
+          } else if (reply.status === 403) {
+            const denial = claimDenial.safeParse(await reply.json());
+            if (denial.success)
+              throw Error(
+                denial.data.code === 'STALE_BINDING'
+                  ? accountTurnBindingMismatch
+                  : 'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+              );
+          } else await reply.body?.cancel();
+          throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+        } catch (cause) {
+          signal.throwIfAborted();
+          if (
+            cause instanceof Error &&
+            (cause.message === accountTurnBindingMismatch ||
+              cause.message === 'D_ENTRY_ACCOUNT_GUEST_REVOKED' ||
+              cause.message === 'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE')
+          )
+            throw cause;
+          throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE', { cause });
+        }
+      },
       async readLegacyBinding(id, signal) {
         const session = await readSession(id, signal);
         return session && !session.revoked.aborted ? session : null;
@@ -924,6 +973,12 @@ export async function apply(ctx: Context, config: Configuration) {
     }
     toolLeases.watch(agent);
   };
+  if (turnContext)
+    ctx.on(
+      'agent/inbox/inserted',
+      ({ agent, message }) => turnContext.inserted(agent, message),
+      { global: true },
+    );
   ctx.on(
     'agent/inbox/claimed',
     ({ agent, message, turn }) => {
@@ -960,6 +1015,7 @@ export async function apply(ctx: Context, config: Configuration) {
     ctx.on(
       'agent/pre-step',
       async ({ agent, turn, signal }, next) => {
+        await turnContext.verifyClaim(agent, turn, signal);
         const decision = await next();
         if (decision.kind === 'enter')
           turnContext.enter(agent, turn, signal, decision.messages);
@@ -967,7 +1023,14 @@ export async function apply(ctx: Context, config: Configuration) {
       },
       { global: true, prepend: true },
     );
-  ctx.on('agent/disposed', ({ agent }) => toolLeases.retire(agent));
+  ctx.on(
+    'agent/disposed',
+    ({ agent }) => {
+      turnContext?.retire(agent);
+      toolLeases.retire(agent);
+    },
+    { global: true },
+  );
   ctx.effect(() => async () => {
     closing.abort();
     await toolLeases.close();
@@ -1336,13 +1399,20 @@ export async function apply(ctx: Context, config: Configuration) {
       return null;
     },
     'create-session': async (
-      args: Parameters<typeof guest.sessions.create>[0],
+      { inspect, ...args }: Parameters<typeof guest.sessions.create>[0],
       signal: AbortSignal,
     ) => {
       signal.throwIfAborted();
       const created = await guest.sessions.create(args);
       signal.throwIfAborted();
-      return created;
+      if (inspect !== true) return created;
+      const observation = await guest.sessions.inspect(
+        created.sessionId,
+        args.workspaceId,
+        signal,
+      );
+      signal.throwIfAborted();
+      return { ...created, observation };
     },
     'inspect-session': (
       args: { id: string; workspaceId: string; liveModel?: true },

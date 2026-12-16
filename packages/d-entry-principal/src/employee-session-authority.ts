@@ -27,9 +27,11 @@ export type DEntryEmployeeSessionNativePort = Readonly<{
     workspaceId: string;
     agentPreset: string;
     sessionId?: string;
+    inspect?: true;
   }): Promise<{
     sessionId: string;
     agentPreset?: string;
+    observation?: DEntryNativeEmployeeSessionObservation;
   }>;
   inspect(
     sessionId: string,
@@ -119,6 +121,7 @@ export function createDEntryEmployeeSessionGate(
       assertCurrent: () => Promise<void>,
       onDispatch: () => void,
       sessionId?: string,
+      inspectOnCreate?: true,
     ): Promise<DEntryEmployeeSessionBinding> {
       signal.throwIfAborted();
       await native.ensurePreset(snapshot, signal);
@@ -129,7 +132,9 @@ export function createDEntryEmployeeSessionGate(
         workspaceId: target.nativeWorkspaceId,
         agentPreset: snapshot.agentPreset,
         ...(sessionId && { sessionId }),
+        ...(inspectOnCreate && { inspect: true }),
       });
+      signal.throwIfAborted();
       const preset = {
         agentPreset: snapshot.agentPreset,
         employeeRevision: snapshot.employeeRevision,
@@ -144,10 +149,14 @@ export function createDEntryEmployeeSessionGate(
       if (
         !reply.sessionId ||
         (sessionId !== undefined && reply.sessionId !== sessionId) ||
-        reply.agentPreset !== preset.agentPreset ||
-        !presetMatches(binding, await inspect(binding, signal))
+        reply.agentPreset !== preset.agentPreset
       )
         return deny();
+      // Newer Guests inspect on the same command. A Guest that only returns
+      // the create ACK still requires the original read of that exact ID.
+      const observed = reply.observation ?? (await inspect(binding, signal));
+      assertPlacement(binding, observed);
+      if (!presetMatches(binding, observed)) return deny();
       return binding;
     },
 

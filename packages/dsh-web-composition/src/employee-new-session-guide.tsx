@@ -9,6 +9,7 @@ import {
 } from '@allrice/contracts';
 import { subagentPlugin } from '@allrice/contracts/employee-application-plugin';
 import { BackButton, Button } from '@allrice/ui/workbench';
+import { noteAccountGuidePreparation } from '../../../apps/web/lib/d-entry/account-workbench-timing';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
@@ -57,7 +58,6 @@ import {
   employeePanelsSnapshot,
 } from './employee-panels-model';
 import { vocationalSkillsPanel } from './employee-vocational-skills';
-import { panelReadDenied } from './employee-vocational-panel-cache';
 import css from './employee-new-session-guide.module.css';
 
 const cards = {
@@ -158,30 +158,8 @@ export function bindEmployeeNewSessionGuide(
   employeeName: (employeeId: string) => string | undefined,
   sources: GuideSources,
 ) {
-  const loadedIndustry = new WeakSet<readonly IndustryPackGuide[]>();
-  const preparedTeams = new WeakMap<AbortSignal, boolean>();
-  const cacheOwners = new WeakMap<
-    AbortSignal,
-    {
-      controller: AbortController;
-      signal: AbortSignal;
-    }
-  >();
-  function cacheScope(target: DEntrySelectionInput, signal: AbortSignal) {
-    const scope = sources.catalogScope(target, signal);
-    if (!scope) return;
-    let owner = cacheOwners.get(scope.signal);
-    if (!owner || owner.signal.aborted) {
-      const controller = new AbortController();
-      owner = {
-        controller,
-        signal: AbortSignal.any([scope.signal, controller.signal]),
-      };
-      cacheOwners.set(scope.signal, owner);
-    }
-    return { key: scope.key, ...owner };
-  }
-  const mountedSources: GuideSources = { ...sources, catalogScope: cacheScope };
+  const preloads = new WeakMap<AbortSignal, () => void>();
+  const releasePreload = (root: AbortSignal) => preloads.get(root)?.();
   const cache = createGuideCatalogCache((scope, signal, update, visibility) => {
     const pluginScope = { ...scope, loginSessionId: sources.loginSessionId };
     watchGuideBrandMedia(
@@ -192,7 +170,24 @@ export function bindEmployeeNewSessionGuide(
       (brandInstalled) => update({ brandInstalled }),
       (brandMedia) => update({ brandMedia }),
     );
-    if (!sources.teamTasks)
+    const teamTasks = sources.teamTasks;
+    if (teamTasks) {
+      const updateTeam = () => {
+        const team = teamTasks.getSnapshot();
+        const target = team?.root?.root.target;
+        if (
+          target?.organizationId === scope.organizationId &&
+          target.personId === scope.personId &&
+          target.workspaceId === scope.workspaceId &&
+          target.employeeInstanceId === scope.employeeInstanceId &&
+          !team.busy
+        )
+          update({ teamInstalled: team.installed });
+      };
+      const stop = teamTasks.subscribe(updateTeam);
+      signal.addEventListener('abort', stop, { once: true });
+      updateTeam();
+    } else
       watchGuidePluginInstallation(
         teamTaskPluginClient,
         pluginScope,
@@ -208,10 +203,7 @@ export function bindEmployeeNewSessionGuide(
         update({ subagentInstalled, subagentAllowed }),
       visibility,
     );
-    sources.watchIndustry(scope, signal, (industry) => {
-      loadedIndustry.add(industry);
-      update({ industry });
-    });
+    sources.watchIndustry(scope, signal, (industry) => update({ industry }));
   });
   const ownerKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
   let lastOwnerKey = 0;
@@ -245,7 +237,6 @@ export function bindEmployeeNewSessionGuide(
           key = ++lastOwnerKey;
           ownerKeys.set(root, key);
         }
-        const scope = cacheScope(root.root.target, root.signal);
         return (
           <NewSessionGuide
             key={key}
@@ -253,9 +244,9 @@ export function bindEmployeeNewSessionGuide(
             root={root}
             selection={selection}
             employeeName={employeeName}
-            sources={mountedSources}
+            sources={sources}
             cache={cache}
-            preparedTeam={scope && preparedTeams.get(root.root.signal)}
+            releasePreload={releasePreload}
             {...props}
           />
         );
@@ -263,80 +254,27 @@ export function bindEmployeeNewSessionGuide(
     ),
   );
   return {
-    prepare(root: EmployeeAccountActiveRoot['root'], signal: AbortSignal) {
+    async prepare(
+      root: EmployeeAccountActiveRoot['root'],
+      signal: AbortSignal,
+    ) {
       const { target } = root;
-      const scope = cacheScope(target, signal);
-      if (!scope)
-        return Promise.reject(
-          new DOMException('Guide unavailable', 'TimeoutError'),
-        );
-      const active = AbortSignal.any([signal, scope.signal]);
-      active.throwIfAborted();
+      const scope = sources.catalogScope(target, signal);
+      if (!scope || signal.aborted || scope.signal.aborted) return;
+      noteAccountGuidePreparation(root.signal);
       const stop = cache.watch(scope.key, scope.signal, target);
-      return new Promise<void>((resolve, reject) => {
-        let settled = false;
-        const finish = () => {
-          if (settled) return false;
-          settled = true;
-          off();
-          stop?.();
-          active.removeEventListener('abort', cancelled);
-          return true;
-        };
-        const cancelled = () => {
-          if (!finish()) return;
-          if (
-            !scope.signal.aborted &&
-            active.reason instanceof DOMException &&
-            active.reason.name === 'TimeoutError'
-          )
-            scope.controller.abort();
-          reject(active.reason);
-        };
-        const ready = () => {
-          const catalog = cache.get(scope.key, scope.signal);
-          if (
-            !loadedIndustry.has(catalog.industry) ||
-            catalog.brandInstalled === undefined ||
-            catalog.subagentInstalled === undefined ||
-            (sources.teamTasks
-              ? !preparedTeams.has(root.signal)
-              : catalog.teamInstalled === undefined)
-          )
-            return;
-          finish();
-          resolve();
-        };
-        const off = cache.subscribe(ready);
-        active.addEventListener('abort', cancelled, { once: true });
-        if (active.aborted) cancelled();
-        else {
-          ready();
-          if (
-            !settled &&
-            sources.teamTasks &&
-            !preparedTeams.has(root.signal)
-          ) {
-            void teamTaskPluginClient
-              .request(
-                { ...target, loginSessionId: sources.loginSessionId },
-                active,
-              )
-              .then(({ installed }) => {
-                if (active.aborted || settled) return;
-                preparedTeams.set(root.signal, installed);
-                ready();
-              })
-              .catch((error: unknown) => {
-                if (active.aborted || settled) return;
-                if (panelReadDenied(error)) {
-                  preparedTeams.set(root.signal, false);
-                  ready();
-                } else if (finish()) reject(error);
-              });
-          }
-        }
-      });
+      if (!stop) return;
+      releasePreload(root.signal);
+      const active = AbortSignal.any([signal, scope.signal]);
+      const release = () => {
+        preloads.delete(root.signal);
+        active.removeEventListener('abort', release);
+        stop();
+      };
+      preloads.set(root.signal, release);
+      if (active.aborted) release();
+      else active.addEventListener('abort', release, { once: true });
+      // The mounted guide takes over this watch when history is ready.
     },
     dispose() {
       removeGuide();
@@ -387,7 +325,7 @@ function NewSessionGuide({
   employeeName,
   sources,
   cache,
-  preparedTeam,
+  releasePreload,
   sessionId,
   inputActions,
 }: InputDock & {
@@ -397,7 +335,7 @@ function NewSessionGuide({
   employeeName: (employeeId: string) => string | undefined;
   sources: GuideSources;
   cache: ReturnType<typeof createGuideCatalogCache>;
-  preparedTeam?: boolean;
+  releasePreload(root: AbortSignal): void;
 }) {
   const name = useSyncExternalStore(selection.subscribe, () =>
     employeeName(root.root.target.employeeInstanceId),
@@ -416,9 +354,11 @@ function NewSessionGuide({
     cache.get(catalogKey, catalogAuthority),
   );
   useEffect(() => {
-    if (catalogKey && catalogAuthority)
-      return cache.watch(catalogKey, catalogAuthority, root.root.target);
-  }, [cache, catalogKey, catalogAuthority, root]);
+    if (!catalogKey || !catalogAuthority) return;
+    const stop = cache.watch(catalogKey, catalogAuthority, root.root.target);
+    releasePreload(root.root.signal);
+    return stop;
+  }, [cache, catalogKey, catalogAuthority, releasePreload, root]);
   const team = useSyncExternalStore(
     sources.teamTasks?.subscribe ?? subscribeNoTeam,
     sources.teamTasks?.getSnapshot ?? noTeam,
@@ -466,11 +406,8 @@ function NewSessionGuide({
 
   const brand = brandMedia || brandInstalled;
   const subagent = subagentInstalled;
-  const teamInstallation = sources.teamTasks
-    ? team?.root === root && !team.busy
-      ? team.installed
-      : preparedTeam
-    : teamInstalled;
+  const teamInstallation =
+    team?.root === root && !team.busy ? team.installed : teamInstalled;
   const pages = newSessionGuidePages(
     industry,
     Boolean(brand || teamInstallation || subagent),

@@ -325,6 +325,11 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           state,
         );
         await bRow.locator(dot('done')).waitFor({ state: 'hidden' });
+        if (state === 'uncertain')
+          await bRow
+            .locator('[data-session-outcome]')
+            .waitFor({ state: 'hidden' });
+        else await bRow.locator(`[data-session-outcome="${state}"]`).waitFor();
       }
       await page.evaluate(() => window.__setSidebarTaskOutcome('succeeded'));
       await bRow.locator(dot('done')).waitFor();

@@ -393,6 +393,16 @@ export async function controlAccountWorkbench(
   request: Request,
   operation: string,
 ) {
+  const started = performance.now();
+  function measure(timingId: string | undefined, checkpoint: string) {
+    if (timingId)
+      console.info('[d-entry.action-timing]', {
+        timingId,
+        stage: operation === 'select' ? 'web-select' : 'web-prompt',
+        checkpoint,
+        elapsedMs: Math.round(performance.now() - started),
+      });
+  }
   try {
     if (!sameOriginBrowserWrite(request))
       throw new DataAccessError('authorization_denied');
@@ -646,7 +656,9 @@ export async function controlAccountWorkbench(
         return reply(Response.json(directory));
       }
       case 'select': {
-        const fields = accountSelectSchema.parse(await request.json());
+        const fields = accountSelectSchema
+          .extend({ timingId: z.uuidv4().optional() })
+          .parse(await request.json());
         if (
           input.context.workspaceId &&
           input.context.workspaceId !== fields.selection.workspaceId
@@ -657,6 +669,7 @@ export async function controlAccountWorkbench(
           input.context,
           fields.selection.workspaceId,
         );
+        measure(fields.timingId, 'forward');
         const upstream = await requestAccountWorkbench(input, operation, {
           ...fields,
           portalExpiresAt,
@@ -698,14 +711,23 @@ export async function controlAccountWorkbench(
           )
         )
           throw new DataAccessError('authorization_denied');
+        measure(fields.timingId, 'verified-reply');
         return reply(Response.json(receipt));
       }
       case 'rpc':
       case 'bundle': {
         const body: unknown = await request.json();
-        const fields = (
-          operation === 'rpc' ? accountRpcSchema : accountBundleSchema
-        ).parse(body);
+        const fields =
+          operation === 'rpc'
+            ? accountRpcSchema
+                .safeExtend({ timingId: z.uuidv4().optional() })
+                .parse(body)
+            : accountBundleSchema.parse(body);
+        const timingId =
+          'timingId' in fields && fields.endpoint === 'session/prompt'
+            ? fields.timingId
+            : undefined;
+        measure(timingId, 'forward');
         const upstream = await requestAccountWorkbench(
           input,
           operation,
@@ -747,6 +769,7 @@ export async function controlAccountWorkbench(
           );
           payload = new TextEncoder().encode(JSON.stringify(frame));
         } else bindBrowserReply(request, upstream, input, fields);
+        measure(timingId, 'verified-reply');
         return reply(
           new Response([204, 304].includes(upstream.status) ? null : payload, {
             status: upstream.status,
