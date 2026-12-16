@@ -62,6 +62,13 @@ export const researchToolArgumentSchemas = {
 };
 export type RiceToolRisk = AllRiceToolRisk;
 
+export const maximumVocationalDocumentCharacters = 24_000;
+export const maximumVocationalResultBytes = 128_000;
+export const documentPagesDescription =
+  '仅 PDF 文档支持按页读取；DOCX/XLSX/PPTX 等非 PDF 文档请勿传入 pages';
+export const documentPagesUnsupported =
+  'pages 仅适用于 PDF 文档。请省略 pages 后重试。';
+
 // Visibility is not authorization. Native DSH selects these adapters, but every
 // invocation requires its own durable exact-input approval before execution.
 export const nativeGovernedToolNames: ReadonlySet<string> = new Set([
@@ -245,7 +252,8 @@ export const riceToolDefinitions = [
           minItems: 1,
           maxItems: 10,
           description:
-            '仅 PDF：从 1 开始的物理页码，默认前 10 页；去重并按页序返回。',
+            documentPagesDescription +
+            '。从 1 开始的物理页码，默认前 10 页；去重并按页序返回。',
         },
         includeStructure: {
           type: 'boolean',

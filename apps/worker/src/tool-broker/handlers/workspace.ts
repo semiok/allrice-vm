@@ -21,15 +21,24 @@ import {
   RememberPersonalMemoryInputSchema,
   type ExecutionContext,
   type RequestContext,
+  type StorageObject,
 } from '@allrice/contracts';
 import { LocalStorageAdapter } from '@allrice/storage';
 
 import { inspectOffice } from '../../office/inspect.js';
 import { officeMediaTypes, type OfficeFormat } from '../../office/package.js';
-import { parseDocument } from '../../document-reader.js';
+import {
+  maximumDocumentBytes,
+  parseDocument,
+  type ParsedDocument,
+} from '../../document-reader.js';
 import { readPdfLocally } from '../../document-read-local.js';
 import { managedFileDownloadUrl } from '../../config.js';
 import { confirmToolFailure, HandlerError } from '../../errors.js';
+import {
+  documentPagesUnsupported,
+  maximumVocationalDocumentCharacters,
+} from '../definitions.js';
 import { limitValue, stringValue } from '../input-values.js';
 import type { RiceToolExecutionInput, RiceToolHandler } from '../types.js';
 
@@ -229,53 +238,132 @@ export const readWorkspaceFile: RiceToolHandler = async ({
   };
 };
 
+export function officeDocumentFormat(mediaType: string) {
+  return (Object.keys(officeMediaTypes) as OfficeFormat[]).find(
+    (format) => officeMediaTypes[format] === mediaType,
+  );
+}
+
+export const officePagesIgnoredWarning =
+  '当前文件为 Office 文档，已忽略仅适用于 PDF 的 pages 参数，并按字符上限读取正文。检查结构请使用 includeStructure=true。本次未执行分页渲染检查。';
+
+export function limitOfficeDocumentView<T extends ParsedDocument>(
+  parsed: T,
+  maximumCharacters: number,
+): T {
+  // Keep the unit view inside the same text window as the bounded body.
+  const end = Math.min(parsed.text.length, maximumCharacters);
+  const last = parsed.text.charCodeAt(end - 1);
+  const text = parsed.text.slice(
+    0,
+    last >= 0xd800 && last <= 0xdbff ? end - 1 : end,
+  );
+  const units: typeof parsed.units = [];
+  let remaining = text.length;
+  for (const unit of parsed.units) {
+    const separator = units.length ? '\n\n' : '';
+    remaining -= `${separator}## ${unit.label}\n\n`.length;
+    if (remaining < 0) break;
+    const unitText = unit.text.slice(0, remaining);
+    units.push({ ...unit, text: unitText });
+    remaining -= unitText.length;
+  }
+  return {
+    ...parsed,
+    text,
+    truncated: parsed.truncated || text.length < parsed.text.length,
+    units,
+  };
+}
+
+export async function parseWorkspaceDocument({
+  officeFormat,
+  ...args
+}: Parameters<typeof parseDocument>[0] & {
+  officeFormat?: OfficeFormat;
+  maximumCharacters: number;
+}) {
+  const ignorePages = officeFormat !== undefined && args.pages !== undefined;
+  const maximumCharacters = ignorePages
+    ? Math.min(args.maximumCharacters, maximumVocationalDocumentCharacters)
+    : args.maximumCharacters;
+  const parsed =
+    officeFormat && args.includeStructure
+      ? await inspectOffice(args.bytes, officeFormat, maximumCharacters)
+      : await parseDocument(
+          ignorePages
+            ? {
+                ...args,
+                fileName: `document.${officeFormat}`,
+                maximumCharacters,
+                pages: undefined,
+              }
+            : args,
+        );
+  if (!ignorePages) return parsed;
+  return {
+    ...limitOfficeDocumentView(parsed, maximumCharacters),
+    warnings: [...parsed.warnings, officePagesIgnoredWarning],
+  };
+}
+
+function assertOfficeSourceAvailable(object: StorageObject) {
+  if (
+    object.deletedAt ||
+    (object.retentionUntil && Date.parse(object.retentionUntil) <= Date.now())
+  )
+    throw new DataAccessError('not_found');
+}
+
 export const readWorkspaceDocument: RiceToolHandler = async ({
   input,
   arguments: args,
 }) => {
-  const file = await getToolBrokerFile(
-    input.context,
-    stringValue(args.objectId, 'objectId'),
-  );
+  const objectId = stringValue(args.objectId, 'objectId');
+  const authorize = () => getToolBrokerFile(input.context, objectId);
+  const file = await authorize();
+  const officeFormat = officeDocumentFormat(file.object.mediaType);
+  const ignoreOfficePages =
+    officeFormat !== undefined && args.pages !== undefined;
+  if (ignoreOfficePages) {
+    assertOfficeSourceAvailable(file.object);
+    input.signal?.throwIfAborted();
+  }
   const isPdf =
-    file.object.mediaType === 'application/pdf' ||
-    file.fileName.toLowerCase().endsWith('.pdf');
-  if (
-    args.location !== undefined &&
-    !['auto', 'local', 'cloud'].includes(String(args.location))
-  )
+    !ignoreOfficePages &&
+    (file.object.mediaType === 'application/pdf' ||
+      file.fileName.toLowerCase().endsWith('.pdf'));
+  const location = WorkspaceDocumentReadArgsSchema.shape.location.safeParse(
+    args.location,
+  );
+  if (!location.success)
     throw new HandlerError(
       'TOOL_INPUT_INVALID',
       'location 必须是 auto、local 或 cloud',
       false,
     );
-  if (!isPdf && args.location === 'local')
+  if (!isPdf && location.data === 'local')
     throw new HandlerError(
       'TOOL_LOCATION_UNSUPPORTED',
       '本地文档阅读目前仅支持 PDF；Office 和文本继续使用云端读取。',
       false,
     );
-  if (args.pages !== undefined && !isPdf) {
-    throw new HandlerError(
-      'TOOL_INPUT_INVALID',
-      'pages 仅适用于 PDF 文档',
-      false,
+  const pages = WorkspaceDocumentReadArgsSchema.shape.pages.safeParse(
+    args.pages,
+  );
+  if (!pages.success || (pages.data && !isPdf && !ignoreOfficePages)) {
+    throw Object.assign(
+      new HandlerError(
+        'TOOL_INPUT_INVALID',
+        pages.success
+          ? documentPagesUnsupported
+          : 'pages 必须包含 1 到 10 个从 1 开始的正整数页码',
+        false,
+      ),
+      { fields: ['pages'] },
     );
   }
-  if (
-    args.pages !== undefined &&
-    (!Array.isArray(args.pages) ||
-      args.pages.length === 0 ||
-      args.pages.length > 10 ||
-      args.pages.some((page) => !Number.isSafeInteger(page) || page < 1))
-  ) {
-    throw new HandlerError(
-      'TOOL_INPUT_INVALID',
-      'PDF 页码必须是从 1 开始的正整数，每次最多指定 10 页',
-      false,
-    );
-  }
-  if (file.object.sizeBytes > 20 * 1024 * 1024) {
+  if (file.object.sizeBytes > maximumDocumentBytes) {
     throw new HandlerError(
       'TOOL_FILE_TOO_LARGE',
       '文档超过 20 MB 的安全解析上限',
@@ -305,7 +393,7 @@ export const readWorkspaceDocument: RiceToolHandler = async ({
       const chunk = await reader.read();
       if (chunk.done) break;
       size += chunk.value.byteLength;
-      if (size > 20 * 1024 * 1024) {
+      if (size > maximumDocumentBytes) {
         throw new HandlerError(
           'TOOL_FILE_TOO_LARGE',
           '文档超过 20 MB 的安全解析上限',
@@ -319,36 +407,35 @@ export const readWorkspaceDocument: RiceToolHandler = async ({
   }
   const bytes = Buffer.concat(chunks);
   if (
-    (isPdf || 'companyReference' in file) &&
+    (isPdf || ignoreOfficePages || 'companyReference' in file) &&
     (bytes.length !== file.object.sizeBytes ||
       `sha256:${createHash('sha256').update(bytes).digest('hex')}` !==
         file.object.checksum)
   ) {
     throw new HandlerError(
       'TOOL_SOURCE_CHANGED',
-      '源 PDF 与记录的版本或校验值不一致，请重新选择文件',
+      '文档与记录的版本或校验值不一致，请重新选择文件',
       false,
     );
   }
-  const maximumCharacters = limitValue(args.maxCharacters, 120_000, 300_000);
-  const format = !isPdf
-    ? (Object.keys(officeMediaTypes) as OfficeFormat[]).find(
-        (format) => officeMediaTypes[format] === file.object.mediaType,
-      )
-    : undefined;
-  const parsed =
-    args.includeStructure === true && format
-      ? await inspectOffice(bytes, format, maximumCharacters)
-      : await parseDocument({
-          bytes,
-          mediaType: file.object.mediaType,
-          fileName: file.fileName,
-          maximumCharacters,
-          pages: args.pages as number[] | undefined,
-          includeStructure: args.includeStructure === true,
-        });
+  const parsed = await parseWorkspaceDocument({
+    bytes,
+    mediaType: file.object.mediaType,
+    fileName: file.fileName,
+    maximumCharacters: limitValue(args.maxCharacters, 120_000, 300_000),
+    pages: pages.data,
+    includeStructure: args.includeStructure === true,
+    officeFormat: isPdf ? undefined : officeFormat,
+  });
   if ('companyReference' in file)
     await markCompanyMaterialRead(input.context, file.object.id);
+  if (ignoreOfficePages) {
+    const current = await authorize();
+    assertOfficeSourceAvailable(current.object);
+    if (current.object.checksum !== file.object.checksum)
+      throw new HandlerError('TOOL_SOURCE_CHANGED', '文档版本已变更', false);
+    input.signal?.throwIfAborted();
+  }
   return workspaceDocumentResult(
     file,
     parsed,
