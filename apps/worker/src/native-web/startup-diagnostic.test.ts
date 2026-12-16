@@ -35,6 +35,17 @@ it.each([
   [new AccountAuthorityLeaseBusy(), 'authority_lease_busy'],
   [Error('D_ENTRY_ACCOUNT_MODEL_POLICY_BUSY'), 'authority_lease_busy'],
   [
+    Object.assign(
+      Error('could not obtain lock on row in relation "private fixture"'),
+      { code: '55P03' },
+    ),
+    'authority_lease_busy',
+  ],
+  [
+    Object.assign(Error('private server capacity'), { code: '53300' }),
+    'pool_wait',
+  ],
+  [
     Object.assign(Error('private checkout'), {
       code: 'DATABASE_SHORT_READ_WAIT_TIMEOUT',
     }),

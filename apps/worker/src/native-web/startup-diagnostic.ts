@@ -218,13 +218,17 @@ export function nativeFirstWriteDiagnostic(
         message === 'D_ENTRY_ACCOUNT_HOST_FENCE'
       )
         return 'authorization_denied';
-      if (code === '55P03') return 'lock_timeout';
+      if (code === '55P03')
+        return message.startsWith('could not obtain lock on ')
+          ? 'authority_lease_busy'
+          : 'lock_timeout';
       if (code === '57014')
         return message === 'canceling statement due to statement timeout'
           ? 'statement_timeout'
           : 'cancelled';
       const pool = postgresShortReadErrorCode(current);
-      if (pool && pool !== 'DATABASE_SHORT_READ_DEADLINE') return 'pool_wait';
+      if (code === '53300' || (pool && pool !== 'DATABASE_SHORT_READ_DEADLINE'))
+        return 'pool_wait';
       if (current.name === 'AbortError' || code === 'ABORT_ERR')
         cancelled = true;
       current = Object.getOwnPropertyDescriptor(current, 'cause')?.value;

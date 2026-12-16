@@ -335,7 +335,8 @@ function diagnosticCode(error: unknown): string {
 }
 
 function firstWriteReason(error: unknown): ModelFirstWriteReason | undefined {
-  switch (diagnosticCode(error)) {
+  const code = diagnosticCode(error);
+  switch (code) {
     case 'D_ENTRY_FOLLOW_AUTHORITY_PENDING':
       return 'proof_pending';
     case 'D_ENTRY_FOLLOW_AUTHORITY_EXPIRED':
@@ -351,20 +352,25 @@ function firstWriteReason(error: unknown): ModelFirstWriteReason | undefined {
     case 'DATABASE_SHORT_READ_WAIT_TIMEOUT':
       return 'pool_wait';
     case '55P03':
-      return 'lock_timeout';
     case '57014': {
       const seen = new Set<Error>();
       while (error instanceof Error && !seen.has(error)) {
         seen.add(error);
-        if (
-          'code' in error &&
-          error.code === '57014' &&
-          error.message === 'canceling statement due to statement timeout'
-        )
-          return 'statement_timeout';
+        if ('code' in error && error.code === code) {
+          if (
+            code === '55P03' &&
+            error.message.startsWith('could not obtain lock on ')
+          )
+            return 'authority_lease_busy';
+          if (
+            code === '57014' &&
+            error.message === 'canceling statement due to statement timeout'
+          )
+            return 'statement_timeout';
+        }
         error = error.cause;
       }
-      return 'cancelled';
+      return code === '55P03' ? 'lock_timeout' : 'cancelled';
     }
     case 'D_ENTRY_BUSINESS_ATTRIBUTION_DENIED':
     case 'AUTHORIZATION_DENIED':
@@ -385,6 +391,24 @@ function projectFirstWriteProof(proof: ReturnType<ModelFirstWriteProof>) {
     remainingMs: proof.remainingMs,
     pending: proof.pending,
     changePending: proof.changePending,
+  };
+}
+
+function projectFirstWriteAttempt(
+  id: unknown,
+  stage: ModelFirstWriteFailure['stage'],
+) {
+  if (typeof id !== 'string') return {};
+  const nativeAttemptDigest = createHash('sha256').update(id).digest('hex');
+  // The connector diagnostic already exposes the native UUID and attempt
+  // counter. Preserve that bounded format for its existing consumers.
+  const connectorId =
+    stage === 'socket-connect' &&
+    /^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}:[1-9]\d{0,14}$/.exec(id)?.[0] ===
+      id;
+  return {
+    nativeAttemptId: connectorId ? id : nativeAttemptDigest,
+    nativeAttemptDigest,
   };
 }
 
@@ -414,11 +438,7 @@ export function createModelTurnHandler(
     let purpose = binding.native.attemptKind ?? 'assistant';
     const firstWriteEvidence = (firstWrite: ModelFirstWriteFailure) => ({
       purpose,
-      ...(typeof binding.native.attemptId === 'string' && {
-        nativeAttemptId: createHash('sha256')
-          .update(binding.native.attemptId)
-          .digest('hex'),
-      }),
+      ...projectFirstWriteAttempt(binding.native.attemptId, firstWrite.stage),
       attemptId: firstWrite.attemptId,
       firstWriteStage: firstWrite.stage,
       preparationEntered: firstWrite.preparationEntered,
