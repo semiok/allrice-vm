@@ -520,10 +520,7 @@ it('retains the login redirect for a bare account navigation', async () => {
   const original = new Request('https://allrice.test/chatflow/4.0/account');
   const response = await account(original);
   expect(response.status).toBe(307);
-  const redirect = new URL(
-    response.headers.get('location')!,
-    original.url,
-  );
+  const redirect = new URL(response.headers.get('location')!, original.url);
   expect(redirect.pathname).toBe('/login');
   expect(redirect.searchParams.get('next')).toBe('/chatflow/4.0?');
   expect(requestAccount).not.toHaveBeenCalled();

@@ -11399,39 +11399,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             unlistedThread = undefined;
             directory.revision++;
             await publishFixtureDirectory(browserDirectory());
-            // The Automation panel has no previously visible Composer
-            // column. Compare the new local draft with the mounted native guide.
-            const nativeCards = guide.locator('[data-guide-pages]');
-            const readyWidth = (await nativeCards.boundingBox())!.width;
-            await page.setViewportSize(compactViewport);
-            await page.locator('[data-sidebar-collapsed]').first().waitFor();
-            await page
-              .getByRole('button', { name: '展开侧边栏', exact: true })
-              .click();
-            const plus = page.getByRole('button', {
-              name: /和 产品策划 开新会话/,
-            });
-            await plus.waitFor();
-            const compactReadyWidth = (await nativeCards.boundingBox())!.width;
-            expect(readyWidth - compactReadyWidth).toBeGreaterThan(100);
-            const openingDraft = '会话就绪后写下这条草稿';
-            await editor(created).fill(openingDraft);
-            await timeIdleNewSessionClick(page, plus);
-            const local = localSessionDraft(page);
-            const localCards = local.locator('[data-guide-pages]');
-            await expect
-              .poll(async () =>
-                Math.abs(
-                  (await localCards.boundingBox())!.width - compactReadyWidth,
-                ),
-              )
-              .toBeLessThanOrEqual(0.5);
-            expect(await local.getByRole('textbox').inputValue()).toBe('');
-            expect(explicitCreates).toHaveLength(1);
-            await sessionRow(created.threadId).click();
-            await editor(created).waitFor();
-            expect(await editor(created).textContent()).toBe(openingDraft);
-            await clearGuideDraft(editor(created));
             await page.evaluate(
               ({ key, previous }) => {
                 if (previous === null) localStorage.removeItem(key);
@@ -11553,6 +11520,40 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             JSON.stringify(selectionEvents),
           );
           await closeTeamGuide();
+          // Compare the native and local guide with the same viewport and sidebar.
+          await page.setViewportSize(wideViewport);
+          const nativeCards = guide.locator('[data-guide-pages]');
+          const readyWidth = (await nativeCards.boundingBox())!.width;
+          await page.setViewportSize(compactViewport);
+          await page.locator('[data-sidebar-collapsed]').first().waitFor();
+          await page
+            .getByRole('button', { name: '展开侧边栏', exact: true })
+            .click();
+          const plus = page.getByRole('button', {
+            name: /和 产品策划 开新会话/,
+          });
+          await plus.waitFor();
+          const compactReadyWidth = (await nativeCards.boundingBox())!.width;
+          expect(readyWidth - compactReadyWidth).toBeGreaterThan(100);
+          const openingDraft = '会话就绪后写下这条草稿';
+          await editor(created).fill(openingDraft);
+          await timeIdleNewSessionClick(page, plus);
+          const local = localSessionDraft(page);
+          const localCards = local.locator('[data-guide-pages]');
+          await expect
+            .poll(async () =>
+              Math.abs(
+                (await localCards.boundingBox())!.width - compactReadyWidth,
+              ),
+            )
+            .toBeLessThanOrEqual(0.5);
+          expect(await local.getByRole('textbox').inputValue()).toBe('');
+          expect(explicitCreates).toHaveLength(1);
+          await sessionRow(created.threadId).click();
+          await editor(created).waitFor();
+          expect(await editor(created).textContent()).toBe(openingDraft);
+          await clearGuideDraft(editor(created));
+          await page.setViewportSize(originalViewport);
           await composerTeamState(false).waitFor();
           expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
             true,
