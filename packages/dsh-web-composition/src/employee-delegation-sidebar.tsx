@@ -86,6 +86,7 @@ type ConversationTab = {
   root: AccountWorkbenchRoot | undefined;
   source: EmployeeAccountActiveRoot;
   label: string;
+  historyGeneration: number;
   stop: AbortController;
 };
 type TabEntry = ConversationTab | 'read-failed' | null;
@@ -126,6 +127,8 @@ type TeamHistory = {
 const withdrawnText = '这段会话已失去访问权限。';
 const noHistory = AbortSignal.abort();
 const teamRetryDelay = sidebarRetryDelay.slice(0, 1);
+const terminalTeamTask = (state: Task['state']) =>
+  state === 'succeeded' || state === 'failed' || state === 'cancelled';
 
 function ConversationStatus({
   children,
@@ -285,7 +288,11 @@ export function bindEmployeeDelegationSidebar(
       port.getDirectory(),
       member,
     );
-    if (root?.target.nativeSessionId === member.nativeSessionId) return root;
+    if (
+      root?.target.nativeSessionId === member.nativeSessionId &&
+      !root.signal.aborted
+    )
+      return root;
     const held = state?.roots.get(member.threadId)?.root;
     if (
       held &&
@@ -394,6 +401,7 @@ export function bindEmployeeDelegationSidebar(
         root,
         source,
         label,
+        historyGeneration: 0,
         stop: new AbortController(),
       };
       tabs.set(member.threadId, target);
@@ -467,29 +475,57 @@ export function bindEmployeeDelegationSidebar(
   function reconcileBoard(
     source: EmployeeAccountActiveRoot,
     state: SourceTeam,
+    fresh = false,
   ) {
     const receipt = state.receipt;
     if (!receipt) return;
     const archived = ctx.workspaces.list.getSnapshot().archivedSessionIds;
-    const tasks = receipt.tasks.filter((task) => {
+    const withdrawn = new Set<string>();
+    for (const task of receipt.tasks) {
+      const previous = state.roots.get(task.threadId);
       if (
-        archived.includes(task.nativeSessionId as SessionReference['sessionId'])
+        archived.includes(
+          task.nativeSessionId as SessionReference['sessionId'],
+        ) ||
+        (previous && previous.root !== findRoot(task, state))
       )
-        return false;
+        withdrawn.add(task.threadId);
+    }
+    const tasks = withdrawn.size
+      ? receipt.tasks.filter((task) => !withdrawn.has(task.threadId))
+      : receipt.tasks;
+    if (withdrawn.size) {
+      // Losing a member grant invalidates the receipt for that member and
+      // any roster still in flight under the old directory authority.
+      state.receipt = { ...receipt, tasks };
+      if (!fresh) {
+        const pending = state.reading;
+        state.reading = undefined;
+        pending?.stop.abort();
+      }
+      for (const id of withdrawn) {
+        const hold = state.roots.get(id);
+        state.roots.delete(id);
+        hold?.stop.abort();
+      }
+    }
+    for (const task of tasks) {
       const root = findRoot(task, state);
       const previous = state.roots.get(task.threadId);
-      if (!root) return !previous || !sameMember(task, previous.root.target);
-      if (previous?.root !== root) {
+      if (root && !previous) {
         const stop = new AbortController();
         state.roots.set(task.threadId, { root, stop });
         port.holdDirectoryRoot?.(
           root,
           AbortSignal.any([stop.signal, state.stop.signal, source.signal]),
         );
-        previous?.stop.abort();
+        root.signal.addEventListener(
+          'abort',
+          () => reconcileBoard(source, state),
+          { once: true, signal: stop.signal },
+        );
       }
-      return true;
-    });
+    }
     const previous = state.board;
     if (
       previous?.lead === receipt.lead &&
@@ -505,7 +541,7 @@ export function bindEmployeeDelegationSidebar(
         tasks.some(
           (task) =>
             task.id === id &&
-            task.state === 'running' &&
+            !terminalTeamTask(task.state) &&
             sameMember(task, attempt.task),
         )
       )
@@ -560,7 +596,7 @@ export function bindEmployeeDelegationSidebar(
           state.roots.delete(id);
           hold.stop.abort();
         }
-        reconcileBoard(source, state);
+        reconcileBoard(source, state, true);
         for (const tab of ctx.sidebarRight.openTabs.getSnapshot()) {
           if (
             tab.kind !== tabKind ||
@@ -827,7 +863,11 @@ export function bindEmployeeDelegationSidebar(
         },
         { once: true },
       );
-      port.retainTeamHistory?.(target.source.root.target, id, stop.signal);
+      const route: unknown = port.retainTeamHistory?.(
+        target.source.root.target,
+        id,
+        stop.signal,
+      );
       const reference = ctx.sessions.retain(id, {
         source: 'allriceTeamConversation',
         signal: stop.signal,
@@ -837,6 +877,18 @@ export function bindEmployeeDelegationSidebar(
       });
       const history: TeamHistory = { reference, stop, readers: 0 };
       histories.set(target, history);
+      if (route instanceof AbortSignal)
+        route.addEventListener(
+          'abort',
+          () => {
+            if (stop.signal.aborted) return;
+            histories.delete(target);
+            stop.abort();
+            target.historyGeneration++;
+            publish();
+          },
+          { once: true },
+        );
       return history;
     } catch (error) {
       stop.abort();
@@ -853,7 +905,7 @@ export function bindEmployeeDelegationSidebar(
     history.readers++;
     const release = () => {
       if (--history.readers !== 0) return;
-      histories.delete(target);
+      if (histories.get(target) === history) histories.delete(target);
       history.stop.abort();
     };
     if (signal.aborted) {
@@ -918,7 +970,7 @@ export function bindEmployeeDelegationSidebar(
     recovering: boolean,
   ) {
     const id = target.member.nativeSessionId as SessionReference['sessionId'];
-    if (recovering) {
+    if (recovering || target.historyGeneration > 0) {
       await readTeam(target.source, signal);
     }
     if (!(await waitForMember(target, signal))) return;
@@ -959,7 +1011,7 @@ export function bindEmployeeDelegationSidebar(
         !attempt.dispatching ||
         attempt.stop.signal.aborted ||
         attempt.turn === undefined ||
-        runningSessionTurn(attempt.binding) !== attempt.turn
+        runningSessionTurn(attempt.binding)?.seq !== attempt.turn
       )
         continue;
       const task = currentTask(source, nativeId, attempt.task.id);
@@ -968,17 +1020,27 @@ export function bindEmployeeDelegationSidebar(
     return false;
   }
 
-  async function waitForTurnChange(
+  async function waitForTurnEnd(
     binding: SessionBinding,
-    seq: number,
+    turn: NonNullable<ReturnType<typeof runningSessionTurn>>,
     signal: AbortSignal,
   ) {
     let off: (() => void) | undefined;
     try {
       const settled = new Promise<void>((resolve) => {
         const settle = () => {
-          const turn = latestSessionTurn(binding);
-          if (turn && turn.seq > seq) resolve();
+          if (
+            binding.eventSource
+              .getSnapshot()
+              .entries.some(
+                ({ type, event }) =>
+                  type === 'event' &&
+                  event.type === 'turn/end' &&
+                  event.seq > turn.seq &&
+                  event.data.turn === turn.data.turn,
+              )
+          )
+            resolve();
         };
         off = binding.eventSource.subscribe(settle);
         settle();
@@ -996,28 +1058,52 @@ export function bindEmployeeDelegationSidebar(
   ) {
     const off: (() => void)[] = [];
     try {
-      const proof = new Promise<number | undefined>((resolve) => {
-        const inspect = () => {
-          const turn = latestSessionTurn(binding);
-          const current = runningSessionTurn(binding);
-          if (current !== undefined)
-            resolve(
-              expected === undefined || current === expected
-                ? current
-                : undefined,
-            );
-          else if (
-            turn?.type === 'turn/end' ||
-            binding.session.getSnapshot().removed
-          )
-            resolve(undefined);
-        };
-        off.push(
-          binding.eventSource.subscribe(inspect),
-          binding.session.subscribe(inspect),
-        );
-        inspect();
-      });
+      const proof = new Promise<ReturnType<typeof runningSessionTurn>>(
+        (resolve, reject) => {
+          let paging = false;
+          let requestedBase: number | null | undefined;
+          const inspect = () => {
+            const turn = latestSessionTurn(binding);
+            const current = runningSessionTurn(binding);
+            const { openState, removed, hasMore, loadingOlder } =
+              binding.session.getSnapshot();
+            if (current)
+              return resolve(
+                expected === undefined || current.seq === expected
+                  ? current
+                  : undefined,
+              );
+            if (turn?.type === 'turn/end' || removed) return resolve(undefined);
+            if (
+              signal.aborted ||
+              openState !== 'open' ||
+              !hasMore ||
+              loadingOlder ||
+              paging
+            )
+              return;
+            // A long active turn may start outside the initial native window.
+            // Stop paging when the public cursor ceases to make progress.
+            const base =
+              binding.eventSource
+                .getSnapshot()
+                .entries.find(({ type }) => type === 'event')?.event.seq ??
+              null;
+            if (requestedBase === base) return;
+            requestedBase = base;
+            paging = true;
+            void binding.session.loadOlder().then(() => {
+              paging = false;
+              inspect();
+            }, reject);
+          };
+          off.push(
+            binding.eventSource.subscribe(inspect),
+            binding.session.subscribe(inspect),
+          );
+          inspect();
+        },
+      );
       return await waitForSidebarRead(proof, signal);
     } finally {
       for (const unsubscribe of off) unsubscribe();
@@ -1072,8 +1158,9 @@ export function bindEmployeeDelegationSidebar(
         findRoot(task, state) === root
       );
     };
-    let accepted = false;
     let dispatched = false;
+    let binding: SessionBinding | undefined;
+    let turn: ReturnType<typeof runningSessionTurn>;
     const refresh = () => void readTeam(source, owner).catch(() => {});
     publish();
     try {
@@ -1089,6 +1176,7 @@ export function bindEmployeeDelegationSidebar(
         !history.stop.signal.aborted &&
         runningSessionTurn(history.reference.binding) !== undefined
       ) {
+        port.retainTeamHistory?.(source.root.target, id, active);
         reference = holdHistory(tab, id, active);
       } else {
         // Stop owns a short native reference independent of the drawer's
@@ -1113,16 +1201,16 @@ export function bindEmployeeDelegationSidebar(
           once: true,
         });
       }
-      const binding = await waitForSidebarRead(reference.ready, acquisition);
-      const turn = await waitForRunningTurn(binding, expected, acquisition);
-      if (
-        turn === undefined ||
-        (expected !== undefined && expected !== turn) ||
-        (attempt.turn !== undefined && attempt.turn !== turn)
-      )
+      binding = await waitForSidebarRead(reference.ready, acquisition);
+      turn = await waitForRunningTurn(
+        binding,
+        expected ?? prior?.turn,
+        acquisition,
+      );
+      if (!turn || (attempt.turn !== undefined && attempt.turn !== turn.seq))
         return;
       attempt.binding = binding;
-      attempt.turn = turn;
+      attempt.turn = turn.seq;
 
       // A roster read that began before the native turn proof is unsuitable.
       // Re-read only the same team, then let the Worker's exact occurrence
@@ -1135,7 +1223,7 @@ export function bindEmployeeDelegationSidebar(
       if (!matches()) return;
       await readTeam(source, acquisition);
       acquisition.throwIfAborted();
-      if (!matches() || runningSessionTurn(binding) !== turn) return;
+      if (!matches() || runningSessionTurn(binding)?.seq !== turn.seq) return;
       dispatched = true;
       attempt.dispatching = true;
       const result = await waitForSidebarRead(
@@ -1143,29 +1231,36 @@ export function bindEmployeeDelegationSidebar(
         acquisition,
       );
       attempt.dispatching = undefined;
-      if (!result.ok || !result.value.accepted)
-        throw Error('Team stop rejected');
-      accepted = true;
-      await waitForTurnChange(
-        binding,
-        turn,
-        AbortSignal.any([active, AbortSignal.timeout(6000)]),
-      );
-      attempt.phase = 'finished';
-      refresh();
-    } catch (error) {
-      if (!owner.aborted && !attempt.stop.signal.aborted) {
-        if (accepted || (dispatched && acquisition.aborted)) {
-          // A lost acknowledgement cannot authorize a second stop.
-          refresh();
-        } else {
-          attempt.phase = 'failed';
-          if (sessionHistoryDenied(error)) refresh();
-        }
+      if (!result.ok && result.error.code === 'session/not-found') {
+        attempt.phase = 'failed';
+        refresh();
       }
+    } catch {
+      // After dispatch a transport error is an unknown result. Keep the same
+      // task and turn pending until the original turn or roster settles.
     } finally {
       attempt.dispatching = undefined;
       if (!dispatched && attempt.phase === 'stopping') attempt.phase = 'failed';
+      if (
+        dispatched &&
+        attempt.phase === 'stopping' &&
+        binding &&
+        turn &&
+        !active.aborted
+      ) {
+        try {
+          await waitForTurnEnd(
+            binding,
+            turn,
+            AbortSignal.any([active, AbortSignal.timeout(6000)]),
+          );
+          attempt.phase = 'finished';
+        } catch {
+          // The visible drawer or popover continues reading the original task.
+        }
+        refresh();
+      }
+      attempt.binding = undefined;
       attempt.stop.abort();
       if (owner.aborted && state.stops.get(task.id) === attempt)
         state.stops.delete(task.id);
@@ -1235,6 +1330,10 @@ export function bindEmployeeDelegationSidebar(
             ? teams.get(member.source)?.stops.get(stopTaskInDrawer.id)?.phase
             : undefined,
         );
+        const historyGeneration = useSyncExternalStore(
+          subscribe,
+          () => member?.historyGeneration,
+        );
         const authority = useMemo(
           () =>
             tab.visible && member
@@ -1246,8 +1345,40 @@ export function bindEmployeeDelegationSidebar(
                   ...(member.root ? [member.root.signal] : []),
                 ])
               : noHistory,
-          [member, tab.signal, tab.visible, tab.navigation.revision],
+          [
+            member,
+            tab.signal,
+            tab.visible,
+            tab.navigation.revision,
+            historyGeneration,
+          ],
         );
+        useEffect(() => {
+          if (!member || authority.aborted) return;
+          const stop = new AbortController();
+          const signal = AbortSignal.any([authority, stop.signal]);
+          let timer: ReturnType<typeof setTimeout>;
+          async function refresh() {
+            if (!member || signal.aborted) return;
+            let again = true;
+            try {
+              const team = await readTeam(member.source, signal);
+              again = team.tasks.some(
+                (task) =>
+                  sameMember(task, member.member) &&
+                  !terminalTeamTask(task.state),
+              );
+            } catch (error) {
+              again = !sessionHistoryDenied(error);
+            }
+            if (again && !signal.aborted) timer = setTimeout(refresh, 2000);
+          }
+          timer = setTimeout(refresh, 2000);
+          return () => {
+            stop.abort();
+            clearTimeout(timer);
+          };
+        }, [authority, member]);
         const { history, retry } = useSidebarHistory(
           member,
           authority,

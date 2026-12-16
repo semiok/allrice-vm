@@ -192,7 +192,7 @@ export function bindEmployeeSessionKeepalive(
       return;
     }
     void subtle
-      .digest('SHA-256', new TextEncoder().encode(lease.identity))
+      .digest('SHA-256', new TextEncoder().encode(lease.binding.sessionId))
       .then(
         (bytes) =>
           console.debug('[d-entry] account keepalive lease released', {

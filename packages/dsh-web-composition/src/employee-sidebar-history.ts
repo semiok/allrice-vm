@@ -40,7 +40,7 @@ export function runningSessionTurn(binding: SessionBinding | undefined) {
     !session.removed &&
     turn?.type === 'turn/start'
   )
-    return turn.seq;
+    return turn;
 }
 
 export function useNoProgressStop(binding: SessionBinding | undefined) {

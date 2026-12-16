@@ -90,15 +90,11 @@ export function bindEmployeeSessionDisplay(
         return (
           <>
             <span hidden ref={setAnchor} />
-            {!failed &&
-              noProgressStop &&
-              flow &&
-              createPortal(
-                <ToolFlowStatus as="div" className={css.openNotice}>
-                  {noProgressStopText}
-                </ToolFlowStatus>,
-                flow,
-              )}
+            {!failed && noProgressStop && (
+              <ToolFlowStatus as="div" className={css.openNotice}>
+                {noProgressStopText}
+              </ToolFlowStatus>
+            )}
             {failed &&
               flow &&
               createPortal(

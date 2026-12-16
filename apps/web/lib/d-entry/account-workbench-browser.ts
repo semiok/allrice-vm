@@ -83,7 +83,7 @@ import {
 import {
   accountHistoryPageRequest,
   createAccountSessionHistoryCache,
-  readCacheableAccountHistoryPage,
+  inspectAccountHistoryReply,
   type AccountSessionHistoryScope,
 } from './account-session-history-cache';
 
@@ -883,10 +883,14 @@ async function accountTraceRef(value: string | undefined) {
   ).join('');
 }
 
-function parseAccountPageEnvelope(envelope: string) {
+function parseAccountHistoryEnvelope(envelope: string) {
   try {
     const result = dEntryNativeRequestEnvelope.safeParse(JSON.parse(envelope));
-    if (result.success && result.data.method === 'session/page')
+    if (
+      result.success &&
+      (result.data.method === 'session/page' ||
+        result.data.method === 'session/attachment')
+    )
       return result.data;
   } catch {
     // The ordinary RPC parser decides how to report invalid frames.
@@ -1011,7 +1015,7 @@ export function createAccountWorkbenchBrowser(
   const teamGrantEpochs = new WeakMap<AccountWorkbenchRoot, string>();
   const delegationListeners = new Set<() => void>();
   const unavailableDelegations = new Set<string>();
-  let knownTeamTasks = new Set<string>();
+  const observedDelegationTasks = new Set<string>();
   const delegationUnavailable = new DelegationStatusUnavailable(
     'Delegation unavailable',
   );
@@ -2818,7 +2822,7 @@ export function createAccountWorkbenchBrowser(
     queuedDelegations = undefined;
     delegationRequests.clear();
     unavailableDelegations.clear();
-    knownTeamTasks.clear();
+    observedDelegationTasks.clear();
     previous.abort(new DOMException('Session unavailable', 'AbortError'));
     delegationListeners.forEach((notify) => notify());
   }
@@ -2920,8 +2924,11 @@ export function createAccountWorkbenchBrowser(
         await reply.json(),
       );
       assertDelegationSelection(root, active);
-      for (const view of statuses)
-        if (!unavailableDelegations.has(view.id)) result.set(view.id, view);
+      for (const view of statuses) {
+        if (unavailableDelegations.has(view.id)) continue;
+        observedDelegationTasks.add(view.id);
+        result.set(view.id, view);
+      }
       retryable = new Set(retryableIds);
       withdrawDelegations(
         ids.filter((id) => !result.has(id) && !retryable.has(id)),
@@ -3158,41 +3165,31 @@ export function createAccountWorkbenchBrowser(
     historyCache.removeWhere(({ nativeSessionId }) => nativeSessionId === id);
   }
 
-  async function readAccountHistoryPage(
+  async function readAccountHistory(
     fields: { endpoint: string; envelope: string },
     caller?: AbortSignal | null,
   ) {
     caller?.throwIfAborted();
     const peer = navigationPeer;
     const root = hostRoot;
-    const native = parseAccountPageEnvelope(fields.envelope);
+    const native = parseAccountHistoryEnvelope(fields.envelope);
     const id = native && historySessionId(native);
     const follow = id ? peer.history.get(id) : undefined;
-    const page =
-      native &&
-      accountHistoryPageRequest.safeParse(native.payload.args.request);
+    const parsedPage =
+      native?.method === 'session/page'
+        ? accountHistoryPageRequest.safeParse(native.payload.args.request)
+        : undefined;
+    const page = parsedPage?.success ? parsedPage.data : undefined;
     const scope =
       root &&
       follow &&
-      page?.success &&
+      page &&
       id === root.target.nativeSessionId &&
-      page.data.throughSeq === follow.cut &&
-      page.data.beforeSeq <= follow.cut &&
+      page.throughSeq === follow.cut &&
+      page.beforeSeq <= follow.cut &&
       historyScope(root, peer, follow.authGen);
-    const dispatch = async () => {
-      const reply = await request('rpc', fields, caller);
-      if (
-        id &&
-        follow &&
-        (reply.status === 403 || reply.status === 404) &&
-        peer === navigationPeer &&
-        peer.history.get(id) === follow
-      )
-        dropHistoryFollow(peer, id);
-      return reply;
-    };
-    if (!scope || !page?.success || !native || !root || !follow)
-      return dispatch();
+    if (!native || !id || !follow || !root)
+      return request('rpc', fields, caller);
 
     const active = AbortSignal.any([
       signal,
@@ -3203,18 +3200,19 @@ export function createAccountWorkbenchBrowser(
     ]);
     const epoch = historyEpoch;
     const terminal = follow.terminalTurn;
+    const currentFollow = () =>
+      peer === navigationPeer && peer.history.get(id) === follow;
     const admitted = () =>
       !active.aborted &&
       !openingThread &&
       !inFlightMutatingWrites &&
       epoch === historyEpoch &&
-      peer === navigationPeer &&
+      currentFollow() &&
       isHostSelectionCurrent(root.target) &&
-      peer.history.get(scope.nativeSessionId) === follow &&
       follow.terminalTurn === terminal &&
       historyScope(root, peer, follow.authGen) !== undefined;
-    const pageKey = JSON.stringify(page.data);
-    if (admitted()) {
+    const pageKey = page && JSON.stringify(page);
+    if (scope && pageKey && admitted()) {
       const saved = historyCache.get(scope, pageKey);
       if (saved)
         return new Response(
@@ -3231,19 +3229,19 @@ export function createAccountWorkbenchBrowser(
           },
         );
     }
-    const reply = await dispatch();
-    if (admitted()) {
-      void readCacheableAccountHistoryPage(
-        reply,
-        native.rpcId,
-        page.data,
-        active,
-      )
-        .then((result) => {
-          if (result && admitted()) historyCache.put(scope, pageKey, result);
-        })
-        .catch(() => {});
-    }
+    const reply = await request('rpc', fields, caller);
+    const proof = currentFollow()
+      ? await inspectAccountHistoryReply(
+          reply,
+          native.rpcId,
+          active,
+          scope && admitted() ? page : undefined,
+        )
+      : undefined;
+    if (proof?.kind === 'denied' && currentFollow())
+      dropHistoryFollow(peer, id);
+    if (proof?.kind === 'page' && scope && pageKey && admitted())
+      historyCache.put(scope, pageKey, proof.result);
     return reply;
   }
   const streamOpen = z
@@ -3446,14 +3444,7 @@ export function createAccountWorkbenchBrowser(
         lifetime: signal,
         acceptSessionChangeReply: (reply) => acceptAccountReply(reply, signal),
         captureSessionChange(threadId: string) {
-          const findRoot = () =>
-            directory
-              .getDirectory()
-              ?.roots.find(
-                (root) =>
-                  root.target.threadId === threadId && !root.signal.aborted,
-              );
-          const dispatched = findRoot();
+          const dispatched = directory.sessionChangeRoot(threadId);
           const revision = directoryRevision;
           const priorTitle = directory
             .getDirectory()
@@ -3468,14 +3459,14 @@ export function createAccountWorkbenchBrowser(
               return false;
             invalidateStartupReadRpcs();
             void refreshDirectory();
-            const current = findRoot();
+            const current = directory.sessionChangeRoot(threadId);
             if (current && current !== dispatched) return false;
             if (session.archivedAt) {
               void retireArchivedCreation(
                 sessionEmployeeKey(session),
                 session.id,
               )?.catch(() => {});
-              if (current) directory.retire(current);
+              if (dispatched) directory.retire(dispatched);
             } else if (current && change?.title === session.title) {
               confirmedTitles.set(current, {
                 title: change.title,
@@ -3573,6 +3564,7 @@ export function createAccountWorkbenchBrowser(
         },
         { once: true },
       );
+      return scoped;
     },
     readDelegation: Object.assign(readDelegation, {
       subscribe(listener: () => void) {
@@ -3593,8 +3585,21 @@ export function createAccountWorkbenchBrowser(
       isTargetUncovered(target: DEntryDelegationStatus) {
         return directory.isUncoveredSelection(target);
       },
+      async coverTarget(target: DEntryDelegationStatus, caller: AbortSignal) {
+        // The card is still authorized while this page is absent. Load only
+        // on navigation, so ordinary background reads keep their page budget.
+        while (directory.isUncoveredSelection(target)) {
+          const cursor = directory.getCursor();
+          if (!cursor || !(await readDirectory(caller, cursor))) return;
+          if (directory.getCursor() === cursor) return;
+        }
+      },
     }),
     async readDelegationTeam(root, caller) {
+      const waiting = AbortSignal.any([signal, caller, businessReads.signal]);
+      while (openingThread)
+        await waitForAcknowledgement(openingThread, waiting);
+      waiting.throwIfAborted();
       const lead = knownRoot(root);
       if (!lead || !sameAccountWorkbenchRoot(lead.target, root))
         throw new DOMException('Team unavailable', 'NotAllowedError');
@@ -3607,6 +3612,10 @@ export function createAccountWorkbenchBrowser(
         delegationView.signal,
       ]);
       await confirmDelegationRoot(root, active);
+      const observed = new Set([
+        ...observedDelegationTasks,
+        ...delegationRequests.keys(),
+      ]);
       const reply = await request(
         'delegation?metrics=1',
         {
@@ -3623,6 +3632,9 @@ export function createAccountWorkbenchBrowser(
       if (!reply.ok) throw Error('Team unavailable');
       const team = DEntryDelegationTeamSchema.parse(await reply.json());
       assertDelegationSelection(lead, active);
+      const tasks = new Set(team.tasks.map(({ id }) => id.toLowerCase()));
+      withdrawDelegations([...observed].filter((id) => !tasks.has(id)));
+      for (const id of tasks) observedDelegationTasks.add(id);
       // A newly delegated root can reach the team read before the account
       // directory. Read the directory without changing the focused session.
       if (
@@ -3640,9 +3652,6 @@ export function createAccountWorkbenchBrowser(
         await refreshDirectory(active).catch(() => {});
         assertDelegationSelection(lead, active);
       }
-      const tasks = new Set(team.tasks.map(({ id }) => id.toLowerCase()));
-      withdrawDelegations([...knownTeamTasks].filter((id) => !tasks.has(id)));
-      knownTeamTasks = tasks;
       return team;
     },
     onSelectionStarted,
@@ -4278,8 +4287,12 @@ export function createAccountWorkbenchBrowser(
           );
         }
         const team = teamHttpScope(fields.endpoint, fields.envelope);
-        if (fields.endpoint === 'session/page' && !team)
-          return trackRpc(readAccountHistoryPage(fields, init.signal));
+        if (
+          !team &&
+          (fields.endpoint === 'session/page' ||
+            fields.endpoint === 'session/attachment')
+        )
+          return trackRpc(readAccountHistory(fields, init.signal));
         const dispatch = () =>
           request(
             'rpc',

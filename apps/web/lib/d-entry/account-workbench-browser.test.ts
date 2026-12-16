@@ -491,8 +491,12 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
     async publishDirectory(
       roots: AccountBootstrap['directory']['roots'],
       hiddenThread?: string,
+      nextCursor?: string,
     ) {
-      latestDirectory = directoryAt(latestDirectory.revision + 1, roots);
+      latestDirectory = {
+        ...directoryAt(latestDirectory.revision + 1, roots),
+        nextCursor,
+      };
       if (hiddenThread)
         latestDirectory.workspace.sessions =
           latestDirectory.workspace.sessions.filter(
@@ -862,6 +866,78 @@ describe('account workbench browser focus', () => {
     delegationBatches[2]!.reply(Response.json({ statuses: [status(sibling)] }));
     await expect(recovered).resolves.toEqual(status(sibling));
     unsubscribe.forEach((off) => off());
+  });
+
+  it('withdraws previously displayed receipts and in-flight reads omitted by the first roster', async () => {
+    const { workbench, first, delegationBatches, cancel } = fixture();
+    const read = workbench.readDelegation! as NonNullable<
+      typeof workbench.readDelegation
+    > & {
+      getSnapshot(id: string): AbortSignal;
+      subscribe(listener: () => void): () => void;
+    };
+    const signal = new AbortController().signal;
+    const member = (id: string) => ({
+      id,
+      workspaceId: crypto.randomUUID(),
+      threadId: crypto.randomUUID(),
+      employeeInstanceId: crypto.randomUUID(),
+    });
+    const removed = member(crypto.randomUUID());
+    const remaining = member(crypto.randomUUID());
+    const statuses = [removed, remaining].map((task) => ({
+      ...task,
+      state: 'succeeded',
+    }));
+    const upstream = fetch;
+    vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
+      path.endsWith('/delegation?metrics=1')
+        ? Promise.resolve(
+            Response.json({
+              lead: {
+                workspaceId: first.workspaceId,
+                threadId: first.threadId,
+                employeeInstanceId: first.employeeInstanceId,
+                nativeSessionId: first.nativeSessionId,
+                employeeName: '负责人',
+              },
+              leadRunning: false,
+              tasks: [
+                {
+                  ...remaining,
+                  state: 'succeeded',
+                  description: '保留授权',
+                  nativeSessionId: 'remaining-member',
+                  employeeName: '同事',
+                },
+              ],
+            }),
+          )
+        : upstream(path, init),
+    );
+    try {
+      const results = Promise.all(statuses.map(({ id }) => read(id, signal)));
+      await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
+      delegationBatches[0]!.reply(Response.json({ statuses }));
+      await expect(results).resolves.toEqual(statuses);
+      const copies = Array.from({ length: 2 }, () =>
+        vi.fn(() => read.getSnapshot(removed.id).aborted),
+      );
+      const unsubscribe = copies.map((notify) => read.subscribe(notify));
+      expect(read.getSnapshot(removed.id).aborted).toBe(false);
+      const late = expect(read(removed.id, signal)).rejects.toMatchObject({
+        name: 'DelegationStatusUnavailable',
+      });
+      await vi.waitFor(() => expect(delegationBatches).toHaveLength(2));
+      await workbench.readDelegationTeam!(first, signal);
+      for (const notify of copies) expect(notify).toHaveReturnedWith(true);
+      expect(read.getSnapshot(remaining.id).aborted).toBe(false);
+      delegationBatches[1]!.reply(Response.json({ statuses: [statuses[0]] }));
+      await late;
+      unsubscribe.forEach((off) => off());
+    } finally {
+      cancel();
+    }
   });
 
   it.each([
@@ -1601,6 +1677,32 @@ describe('account workbench browser focus', () => {
     ).toBe(false);
     expect(restored!.signal.aborted).toBe(false);
     expect(workbench.getDirectory()!.roots).toContain(restored);
+  });
+
+  it('retires the exact archived root even if a directory page no longer covers it', async () => {
+    const { first, next, bootstrap, workbench, publishDirectory, cancel } =
+      fixture();
+    try {
+      const member = workbench
+        .getDirectory()!
+        .roots.find(({ target }) => target.threadId === next.threadId)!;
+      workbench.holdDirectoryRoot!(member, workbench.signal);
+      const confirmArchive = workbench.sidebar.management!
+        .captureSessionChange!(next.threadId);
+      await publishDirectory([first], next.threadId, 'next-page');
+      expect(workbench.isDirectoryRootUncovered!(member)).toBe(true);
+      expect(member.signal.aborted).toBe(false);
+      expect(
+        confirmArchive({
+          ...bootstrap.directory.workspace.sessions[1]!,
+          archivedAt: '2026-12-04T01:00:00Z',
+        }),
+      ).toBe(true);
+      expect(member.signal.aborted).toBe(true);
+      expect(workbench.isDirectoryRootUncovered!(member)).toBe(false);
+    } finally {
+      cancel();
+    }
   });
 
   it('lets a second caller finish when a sibling waiting for the same focus times out', async () => {
@@ -4915,130 +5017,181 @@ it('consumes reclaim notices on the reserved native-compatible mux stream', () =
   }
 });
 
-it('reuses an authorized completed native page and drops it on another cursor denial', async () => {
-  const account = fixture(true, true, false);
-  const socket = account.mux();
-  const snapshot = {
-    ...account.initialProjection,
-    revision: account.initialProjection.revision + 1,
-    workspace: {
-      ...account.initialProjection.workspace,
-      sessions: account.initialProjection.workspace.sessions.map((row) => ({
-        ...row,
-        nativeTask: { state: 'succeeded' as const, terminalTurn: 2 },
-      })),
-    },
-  };
-  account.publishMux(
-    socket,
-    account.connectionId,
-    snapshot,
-    crypto.randomUUID(),
-  );
-  const address = { kind: 'session', sessionId: account.first.nativeSessionId };
-  const value = {
-    hasMore: false,
-    records: [
-      {
-        type: 'event',
-        event: {
-          type: 'user/message',
-          seq: 2,
-          time: 0,
-          surfaceOp: 'append',
-          data: {
-            role: 'user',
-            id: 'past-user-message',
-            source: { kind: 'user' },
-            content: [{ type: 'text', text: '历史纯文本' }],
-          },
-        },
+it.each(['http', 'native-page', 'native-attachment'] as const)(
+  'reuses an authorized completed native page and drops it on a %s denial',
+  async (denial) => {
+    const account = fixture(true, true, false);
+    const socket = account.mux();
+    const snapshot = {
+      ...account.initialProjection,
+      revision: account.initialProjection.revision + 1,
+      workspace: {
+        ...account.initialProjection.workspace,
+        sessions: account.initialProjection.workspace.sessions.map((row) => ({
+          ...row,
+          nativeTask: { state: 'succeeded' as const, terminalTurn: 2 },
+        })),
       },
-    ],
-  };
-  const upstream = fetch;
-  const nativeRead = vi.fn(
-    (body: {
-      rpcId: string;
-      payload: { args: { request: { beforeSeq: number } } };
-    }) => {
-      if (body.payload.args.request.beforeSeq === 4)
-        return new Response(null, { status: 403 });
-      return Response.json({
-        type: 'server-response',
-        rpcId: body.rpcId,
-        result: { ok: true, value },
-      });
-    },
-  );
-  vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
-    const body = JSON.parse(String(init.body));
-    return path.endsWith('/rpc') && body.endpoint === 'session/page'
-      ? Promise.resolve(nativeRead(JSON.parse(body.envelope)))
-      : upstream(path, init);
-  });
-  const deliver = (item: unknown) =>
-    socket.dispatchEvent(
-      new MessageEvent('message', { data: JSON.stringify(item) }),
+    };
+    account.publishMux(
+      socket,
+      account.connectionId,
+      snapshot,
+      crypto.randomUUID(),
     );
-  const streamId = 'cached-page-live-follow';
-  const request = { address };
-  socket.send(
-    JSON.stringify({
-      type: 'open',
-      endpoint: 'session/follow',
-      streamId,
-      payload: { args: { request } },
-    }),
-  );
-  deliver({
-    type: 'item',
-    streamId,
-    value: {
-      type: 'snapshot',
-      header: { id: address.sessionId },
-      cursor: 8,
+    const address = {
+      kind: 'session',
+      sessionId: account.first.nativeSessionId,
+    };
+    const value = {
+      hasMore: false,
       records: [
         {
           type: 'event',
           event: {
-            type: 'turn/end',
-            seq: 8,
-            data: { turn: 2, reason: { kind: 'completed' } },
+            type: 'agent/inbox/spliced',
+            seq: 1,
+            time: 0,
+            data: {
+              target: 'next-turn',
+              start: 0,
+              removedCount: 1,
+              inserted: [],
+            },
+          },
+        },
+        {
+          type: 'event',
+          event: {
+            type: 'user/message',
+            seq: 2,
+            time: 0,
+            surfaceOp: 'append',
+            data: {
+              role: 'user',
+              id: 'past-user-message',
+              source: { kind: 'user' },
+              content: [{ type: 'text', text: '历史纯文本' }],
+            },
           },
         },
       ],
-    },
-  });
-  const page = (rpcId: string, beforeSeq = 5) =>
-    account.transport.fetch('api/session/page', {
-      method: 'POST',
-      body: rpcEnvelope('session/page', rpcId, {
-        request: { address, throughSeq: 8, beforeSeq },
-      }),
-    });
-  try {
-    expect((await (await page('initial')).json()).result.value).toEqual(value);
-    await vi.waitFor(async () => {
-      const calls = nativeRead.mock.calls.length;
-      const cached = await (await page('cached')).json();
-      expect(cached).toEqual({
-        type: 'server-response',
-        rpcId: 'cached',
-        result: { ok: true, value },
-      });
-      expect(nativeRead).toHaveBeenCalledTimes(calls);
-    });
-    expect((await page('denied', 4)).status).toBe(403);
-    const prior = nativeRead.mock.calls.length;
-    expect((await (await page('after-denial')).json()).result.value).toEqual(
-      value,
+    };
+    const upstream = fetch;
+    const nativeRead = vi.fn(
+      (body: {
+        method: string;
+        rpcId: string;
+        payload: { args: { request: { beforeSeq: number } } };
+      }) => {
+        if (
+          body.payload.args.request.beforeSeq === 4 ||
+          body.method === 'session/attachment'
+        ) {
+          return denial === 'http'
+            ? new Response(null, { status: 403 })
+            : Response.json({
+                type: 'server-response',
+                rpcId: body.rpcId,
+                result: {
+                  ok: false,
+                  error: { code: 'session/not-found', message: 'Deleted' },
+                },
+              });
+        }
+        return Response.json({
+          type: 'server-response',
+          rpcId: body.rpcId,
+          result: { ok: true, value },
+        });
+      },
     );
-    expect(nativeRead).toHaveBeenCalledTimes(prior + 1);
-  } finally {
-    account.cancel();
-  }
-});
+    vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      return path.endsWith('/rpc') &&
+        (body.endpoint === 'session/page' ||
+          body.endpoint === 'session/attachment')
+        ? Promise.resolve(nativeRead(JSON.parse(body.envelope)))
+        : upstream(path, init);
+    });
+    const deliver = (item: unknown) =>
+      socket.dispatchEvent(
+        new MessageEvent('message', { data: JSON.stringify(item) }),
+      );
+    const streamId = 'cached-page-live-follow';
+    const request = { address };
+    socket.send(
+      JSON.stringify({
+        type: 'open',
+        endpoint: 'session/follow',
+        streamId,
+        payload: { args: { request } },
+      }),
+    );
+    deliver({
+      type: 'item',
+      streamId,
+      value: {
+        type: 'snapshot',
+        header: { id: address.sessionId },
+        cursor: 8,
+        records: [
+          {
+            type: 'event',
+            event: {
+              type: 'turn/end',
+              seq: 8,
+              data: { turn: 2, reason: { kind: 'completed' } },
+            },
+          },
+        ],
+      },
+    });
+    const page = (rpcId: string, beforeSeq = 5) =>
+      account.transport.fetch('api/session/page', {
+        method: 'POST',
+        body: rpcEnvelope('session/page', rpcId, {
+          request: { address, throughSeq: 8, beforeSeq },
+        }),
+      });
+    try {
+      expect((await (await page('initial')).json()).result.value).toEqual(
+        value,
+      );
+      await vi.waitFor(async () => {
+        const calls = nativeRead.mock.calls.length;
+        const cached = await (await page('cached')).json();
+        expect(cached).toEqual({
+          type: 'server-response',
+          rpcId: 'cached',
+          result: { ok: true, value },
+        });
+        expect(nativeRead).toHaveBeenCalledTimes(calls);
+      });
+      const denied =
+        denial === 'native-attachment'
+          ? await account.transport.fetch('api/session/attachment', {
+              method: 'POST',
+              body: rpcEnvelope('session/attachment', 'denied', {
+                request: {
+                  sessionId: address.sessionId,
+                  attachmentId: 'revoked',
+                },
+              }),
+            })
+          : await page('denied', 4);
+      if (denial === 'http') expect(denied.status).toBe(403);
+      else expect((await denied.json()).result).toMatchObject({ ok: false });
+      const prior = nativeRead.mock.calls.length;
+      expect((await (await page('after-denial')).json()).result.value).toEqual(
+        value,
+      );
+      expect(nativeRead).toHaveBeenCalledTimes(prior + 1);
+    } finally {
+      account.cancel();
+    }
+  },
+);
 
 it('bounds cached history by session count, byte size and the exact authority key', () => {
   const cache = createAccountSessionHistoryCache();

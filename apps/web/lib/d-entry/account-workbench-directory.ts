@@ -390,6 +390,12 @@ export function createAccountDirectory(
   return {
     principal,
     publish,
+    sessionChangeRoot(threadId: string) {
+      return (
+        roots.find((entry) => entry.target.threadId === threadId) ??
+        uncovered.get(threadId)
+      );
+    },
     retire(root: AccountWorkbenchRoot, keepRow?: true) {
       const current =
         roots.find((entry) => entry === root) ??

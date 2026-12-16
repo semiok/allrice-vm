@@ -59,6 +59,10 @@ type DelegationReader = ((
     signal: AbortSignal,
   ): AbortSignal | undefined;
   isTargetUncovered?(target: DEntryDelegationStatus): boolean;
+  coverTarget?(
+    target: DEntryDelegationStatus,
+    signal: AbortSignal,
+  ): Promise<void>;
 };
 
 type ConversationNotice = 'workspace' | 'unavailable';
@@ -265,6 +269,8 @@ export function bindEmployeeDelegationCard(
       setNotice(undefined);
       try {
         cancelIfWithdrawn();
+        signal.throwIfAborted();
+        await read.coverTarget?.(visible, signal);
         signal.throwIfAborted();
         const value = await open(visible, signal, followWorkspace);
         if (value && !signal.aborted)

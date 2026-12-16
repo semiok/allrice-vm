@@ -3,6 +3,7 @@ import { z } from 'zod';
 const sessionLimit = 20;
 const byteLimit = 4 * 1024 * 1024;
 const responseLimit = 256 * 1024;
+const denialLimit = 16 * 1024;
 
 export type AccountSessionHistoryScope = Readonly<{
   loginIdentity: string;
@@ -72,6 +73,15 @@ const pageEvent = z.discriminatedUnion('type', [
   event.extend({ type: z.literal('step/start'), data: step }),
   event.extend({ type: z.literal('step/end'), data: step }),
   event.extend({
+    type: z.literal('agent/inbox/spliced'),
+    data: z.strictObject({
+      target: z.enum(['next-turn', 'next-step']),
+      start: seq,
+      removedCount: seq,
+      inserted: z.tuple([]),
+    }),
+  }),
+  event.extend({
     type: z.literal('user/message'),
     surfaceOp: z.literal('append'),
     data: userMessage,
@@ -106,15 +116,31 @@ const pageReply = z.strictObject({
   rpcId: z.string(),
   result: z.strictObject({ ok: z.literal(true), value: readOnlyPage }),
 });
+const deniedReply = z.object({
+  type: z.literal('server-response'),
+  rpcId: z.string(),
+  result: z.object({
+    ok: z.literal(false),
+    error: z.object({
+      code: z.enum([
+        'gateway/forbidden',
+        'session/not-found',
+        'remote-access/denied',
+      ]),
+    }),
+  }),
+});
 
 /** Native pages with tool data, control objects, replay state or attachments
  * stay on the authorized RPC path. Bound the copy even for a large response. */
-export async function readCacheableAccountHistoryPage(
+export async function inspectAccountHistoryReply(
   response: Response,
   rpcId: string,
-  request: z.infer<typeof accountHistoryPageRequest>,
   signal: AbortSignal,
+  request?: z.infer<typeof accountHistoryPageRequest>,
 ) {
+  if (response.status === 403 || response.status === 404)
+    return { kind: 'denied' } as const;
   if (
     response.status !== 200 ||
     !response.headers.get('content-type')?.startsWith('application/json') ||
@@ -126,7 +152,7 @@ export async function readCacheableAccountHistoryPage(
   const cancel = () => void reader.cancel().catch(() => {});
   signal.addEventListener('abort', cancel, { once: true });
   try {
-    const bytes = new Uint8Array(responseLimit);
+    const bytes = new Uint8Array(request ? responseLimit : denialLimit);
     let used = 0;
     for (;;) {
       const { value, done } = await reader.read();
@@ -139,14 +165,22 @@ export async function readCacheableAccountHistoryPage(
       bytes.set(value, used);
       used += value.length;
     }
-    const parsed = pageReply.safeParse(
-      JSON.parse(new TextDecoder().decode(bytes.subarray(0, used))),
+    const decoded: unknown = JSON.parse(
+      new TextDecoder().decode(bytes.subarray(0, used)),
     );
+    const denied = deniedReply.safeParse(decoded);
+    if (denied.success && denied.data.rpcId === rpcId)
+      return { kind: 'denied' } as const;
+    if (!request) return;
+    const parsed = pageReply.safeParse(decoded);
     if (!parsed.success || parsed.data.rpcId !== rpcId) return;
     const { value } = parsed.data.result;
     if (value.records.some(({ event }) => event.seq >= request.beforeSeq))
       return;
-    return JSON.stringify(parsed.data.result);
+    return {
+      kind: 'page',
+      result: JSON.stringify(parsed.data.result),
+    } as const;
   } catch {
     return;
   } finally {
