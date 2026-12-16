@@ -1568,9 +1568,18 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
     };
     const first = (await load()).result;
     expect(first, JSON.stringify(first)).toMatchObject({ isError: false });
-    for (let count = 2; count <= 3; count++) {
+    for (let count = 2; count <= 6; count++) {
       h.invalidateSkillCatalog();
-      const { result } = await load();
+      const { result, outbound } = await load();
+      if (count === 4)
+        expect(outbound.messages).toContainEqual(
+          expect.objectContaining({
+            source: expect.objectContaining({
+              kind: 'repeat-tool-reminder',
+              summary: 'skill × 3',
+            }),
+          }),
+        );
       expect(result).toMatchObject({
         isError: true,
         error: { info: { code: 'SKILL_ALREADY_LOADED' } },
@@ -1582,27 +1591,7 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
         },
       ]);
     }
-    const fourth = await load();
-    expect(fourth.outbound.messages).toContainEqual(
-      expect.objectContaining({
-        source: expect.objectContaining({
-          kind: 'repeat-tool-reminder',
-          summary: 'skill × 3',
-        }),
-      }),
-    );
-    expect(fourth.result).toMatchObject({
-      error: { info: { code: 'SKILL_LOAD_LIMIT' } },
-    });
-    expect(h.agent.cancel).toHaveBeenCalledExactlyOnceWith(
-      { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
-      { keepInbox: true },
-    );
-    const restart = () => {
-      session.append('turn/end', { turn, reason: { kind: 'completed' } });
-      session.append('turn/start', { turn: ++turn });
-    };
-    restart();
+    expect(h.agent.cancel).not.toHaveBeenCalled();
     // When the result is absent from the active context the skill can reload.
     expect((await load([])).result).toMatchObject({ isError: false });
     h.changeSkillVersion();
@@ -1615,19 +1604,29 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
       isError: true,
       error: { info: { code: 'SKILL_ALREADY_LOADED' } },
     });
+    expect(h.agent.cancel).not.toHaveBeenCalled();
     expect((await load([])).result).toMatchObject({
       error: { info: { code: 'SKILL_LOAD_LIMIT' } },
     });
-    restart();
-    session.append(
-      'user/message',
-      createUserMessage({
-        content: [{ type: 'text', text: '检查下一份。' }],
-        source: { kind: 'user' },
-      }),
-      { surfaceOp: 'append' },
+    expect(h.agent.cancel).toHaveBeenCalledExactlyOnceWith(
+      { kind: 'hook', reason: 'SKILL_LOAD_LIMIT' },
+      { keepInbox: true },
     );
+    session.append('turn/end', { turn, reason: { kind: 'completed' } });
+    session.append('turn/start', { turn: ++turn });
     expect((await load()).result).toMatchObject({ isError: false });
+    const notice = createUserMessage({
+      content: [{ type: 'text', text: '团队任务已经完成，请汇总。' }],
+      source: { kind: 'user' },
+    });
+    session.append('user/message', notice, { surfaceOp: 'append' });
+    messages.push(notice);
+    expect((await load()).result).toMatchObject({ isError: false });
+    expect((await load()).result).toMatchObject({
+      isError: true,
+      error: { info: { code: 'SKILL_ALREADY_LOADED' } },
+    });
+    expect(h.agent.cancel).toHaveBeenCalledOnce();
     h.disableSkill();
     const revoked = (await load()).result;
     expect(revoked).toMatchObject({ isError: true });
@@ -1637,6 +1636,77 @@ it('keeps the native reminder visible on a delegated turn and suppresses only co
     await h.close();
   }
 });
+
+it.each(['authority', 'post-execute'])(
+  'loads the skill again after %s rejects its first result in the same assistant batch',
+  async (rejection) => {
+    const h = await managedFixture('read-only', undefined, undefined, true);
+    try {
+      const { session } = h.agent;
+      const calls = Array.from({ length: 3 }, () => ToolCallId(randomUUID()));
+      const args = { name: h.skill.name };
+      const failure = 'Skill result rejected before delivery.';
+      session.append('turn/start', { turn: 1 });
+      session.append(
+        'assistant/message',
+        {
+          message: createAssistantMessage({
+            source: { provider: 'fixture', model: 'fixture' },
+            content: calls.map((id) => ({
+              type: 'tool-call',
+              id,
+              name: 'skill',
+              arguments: JSON.stringify(args),
+            })),
+          }),
+          turn: 1,
+          step: 1,
+          stream: [],
+        },
+        { surfaceOp: 'append' },
+      );
+      if (rejection === 'authority') {
+        h.readCurrent
+          .mockImplementationOnce(h.readCurrent.getMockImplementation()!)
+          .mockRejectedValueOnce(Error(failure));
+      } else {
+        h.ctx.on('tools/post-execute', async (exec, result, next) => {
+          if (exec.callId !== calls[0]) return next();
+          expect(result).toMatchObject({ isError: false });
+          return {
+            kind: 'block',
+            feedback: [{ type: 'text', text: failure }],
+          };
+        });
+      }
+      const load = (callId: ToolCallId) =>
+        h.ctx.tools.execute({
+          agent: h.agent,
+          name: 'skill',
+          callId,
+          arguments: args,
+          signal: new AbortController().signal,
+        });
+      const rejected = await load(calls[0]!);
+      expect(rejected).toMatchObject({
+        isError: true,
+        error: { message: expect.stringContaining(failure) },
+      });
+      expect(JSON.stringify(rejected)).not.toContain(h.skill.content);
+      expect(await load(calls[1]!)).toMatchObject({
+        isError: false,
+        value: { name: h.skill.name, content: h.skill.content },
+      });
+      expect(await load(calls[2]!)).toMatchObject({
+        isError: true,
+        error: { info: { code: 'SKILL_ALREADY_LOADED' } },
+      });
+      expect(h.agent.cancel).not.toHaveBeenCalled();
+    } finally {
+      await h.close();
+    }
+  },
+);
 
 it('blocks the registered employee tools when a BrandMedia root owns the turn', async () => {
   const fixture = await managedFixture('read-only', undefined, true);

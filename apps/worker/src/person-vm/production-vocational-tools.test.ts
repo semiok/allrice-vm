@@ -1,5 +1,5 @@
 import { AjvJsonSchemaValidator } from '@modelcontextprotocol/sdk/validation/ajv';
-import { vocationalManagedToolNames } from '@allrice/contracts';
+import { nilObjectId, vocationalManagedToolNames } from '@allrice/contracts';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   ArtifactReviewError,
@@ -90,6 +90,9 @@ describe('production vocational tool feature gates and diagnostics', () => {
     const browserTool = vocationalTools.find(
       ({ ref }) => ref === 'browser.workspace',
     )!;
+    const exportTool = vocationalTools.find(
+      ({ ref }) => ref === 'workspace.export.create',
+    )!;
     const signal = new AbortController().signal;
 
     const vettedCases: [string, unknown, string][] = [
@@ -169,6 +172,25 @@ describe('production vocational tool feature gates and diagnostics', () => {
         new HandlerError('TOOL_SOURCE_CHANGED', 'changed', false),
         'TOOL_SOURCE_CHANGED',
       ],
+      [
+        exportTool.name,
+        new HandlerError('EXPORT_PARENT_INVALID', 'invalid parent', false),
+        'EXPORT_PARENT_INVALID',
+      ],
+      [
+        exportTool.name,
+        new HandlerError(
+          'EXPORT_RECEIPT_NOT_ACCEPTED',
+          'invalid receipt',
+          false,
+        ),
+        'EXPORT_RECEIPT_NOT_ACCEPTED',
+      ],
+      [
+        exportTool.name,
+        new RuntimePolicyError('d_entry_export_replay_conflict'),
+        'd_entry_export_replay_conflict',
+      ],
     ];
 
     for (const [toolName, error, expectedCode] of vettedCases) {
@@ -214,6 +236,38 @@ describe('production vocational tool feature gates and diagnostics', () => {
       aborted: true,
     });
   });
+});
+
+it('publishes the D-Entry export parent contract and admits a summary on creation', () => {
+  const tool = vocationalTools.find(
+    ({ ref }) => ref === 'workspace.export.create',
+  )!;
+  expect(tool.description).toContain('新建成果时省略 parentObjectId');
+  expect(tool.parameters).toMatchObject({
+    properties: {
+      parentObjectId: {
+        description: expect.stringContaining('最新版本的真实 objectId'),
+      },
+      changeSummary: { description: expect.stringContaining('新建或修订') },
+    },
+  });
+  const validate = new AjvJsonSchemaValidator().getValidator(tool.parameters);
+  const create = {
+    fileName: 'summary.docx',
+    format: 'docx',
+    content: 'First draft',
+    changeSummary: 'Initial publication',
+  };
+  for (const args of [create, { ...create, parentObjectId: nilObjectId }]) {
+    expect(validate(args).valid).toBe(true);
+    expect(() => validateVocationalToolInput(tool.name, args)).not.toThrow();
+  }
+  expect(() =>
+    validateVocationalToolInput(tool.name, {
+      ...create,
+      parentObjectId: 'invalid',
+    }),
+  ).toThrow('parentObjectId');
 });
 
 it('fuzzes published and admitted arguments for all 13 managed vocational tools', () => {

@@ -2819,7 +2819,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: 'skill',
             args: { name: market.name },
           })),
-          stopSkillLoopAfter: 4,
         },
         signal,
       );
@@ -2834,9 +2833,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(await queue.accepted(host, repeatedTask, acceptedRecipient)).toBe(
         true,
       );
-      expect((await finishTurn(recipient)).reason).toBe('aborted');
+      expect((await finishTurn(recipient)).reason).toBe('completed');
       expect(recipient.turn.nativeResults).toEqual([
         { isError: false, text: expect.stringContaining(instructions) },
+        repeatedSkillResult,
+        repeatedSkillResult,
         repeatedSkillResult,
         repeatedSkillResult,
       ]);
@@ -2853,8 +2854,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
             active,
           );
-          if (receipt?.terminal !== 'failed')
-            throw Error('Missing native abort terminal');
+          if (receipt?.terminal !== 'succeeded')
+            throw Error('Missing native success terminal');
           expect(receipt.messageId).toBe(recipient.ack.messageId);
           expect(receipt.cursor).toBe(acceptedRecipient.cursor);
           return {
@@ -2870,7 +2871,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
         },
       );
-      const cancelledRecipient = createEmployeeTaskDispatcher({
+      const recipientDispatcher = createEmployeeTaskDispatcher({
         host,
         queue,
         lifetime: signal,
@@ -2885,16 +2886,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
       });
       await expect(
-        cancelledRecipient.observeRunning(signal, [repeatedTask.id]),
+        recipientDispatcher.observeRunning(signal, [repeatedTask.id]),
       ).resolves.toBe(true);
       expect(observeRecipient).toHaveBeenCalledOnce();
-      await expect(cancelledRecipient.dispatchOne(signal)).resolves.toBe(false);
+      await expect(recipientDispatcher.dispatchOne(signal)).resolves.toBe(
+        false,
+      );
       expect(await queue.reserve(host)).toBeNull();
       expect(
         await db`select state from allrice_d_entry_task_queue
         where native_session_id=${repeated.root.nativeSessionId}
           and source='delegation'`,
-      ).toEqual([{ state: 'failed' }]);
+      ).toEqual([{ state: 'succeeded' }]);
       await change('disable', colleague.id);
       const {
         confirmEmployeePanelAuthoredSkill,
@@ -3356,16 +3359,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         repeatedSkillResult,
         repeatedSkillResult,
       ]);
-      const capped = await prompt(false, false, loadSkill, {
+      const continued = await prompt(false, false, loadSkill, {
         moreCalls: [loadSkill, loadSkill, loadSkill, loadSkill],
-        stopSkillLoopAfter: 4,
       });
-      expect(capped.terminal.reason).toBe('aborted');
-      expect(capped.result).toMatchObject({
+      expect(continued.terminal.reason).toBe('completed');
+      expect(continued.result).toMatchObject({
         isError: false,
         text: expect.stringContaining(marker),
       });
-      expect(capped.results.slice(1)).toEqual([
+      expect(continued.results.slice(1)).toEqual([
+        repeatedSkillResult,
+        repeatedSkillResult,
         repeatedSkillResult,
         repeatedSkillResult,
       ]);
