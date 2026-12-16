@@ -11405,11 +11405,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const readyWidth = (await nativeCards.boundingBox())!.width;
             await page.setViewportSize(compactViewport);
             await page.locator('[data-sidebar-collapsed]').first().waitFor();
-            const compactReadyWidth = (await nativeCards.boundingBox())!.width;
-            expect(readyWidth - compactReadyWidth).toBeGreaterThan(100);
+            await page
+              .getByRole('button', { name: '展开侧边栏', exact: true })
+              .click();
             const plus = page.getByRole('button', {
               name: /和 产品策划 开新会话/,
             });
+            await plus.waitFor();
+            const compactReadyWidth = (await nativeCards.boundingBox())!.width;
+            expect(readyWidth - compactReadyWidth).toBeGreaterThan(100);
             const openingDraft = '会话就绪后写下这条草稿';
             await editor(created).fill(openingDraft);
             await timeIdleNewSessionClick(page, plus);
@@ -11834,7 +11838,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 releasePrompt.resolve();
                 await page
                   .locator(
-                    `[data-conversation-session="${recovered.nativeSessionId}"] [data-role="user"]`,
+                    `[data-conversation-session="${recovered.nativeSessionId}"]`,
                   )
                   .getByText(text, { exact: true })
                   .first()

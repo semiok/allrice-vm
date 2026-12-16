@@ -1174,12 +1174,12 @@
   box-sizing: border-box;
   min-inline-size: 0;
   field-sizing: content;
-  padding: var(--ar-space-1) 0;
+  padding-inline: 0;
   border: 0;
   resize: none;
   color: var(--ar-text);
   background: transparent;
-  font: var(--ar-font-reading);
+  font: var(--ar-font-label);
 }
 
 .draftControls,
