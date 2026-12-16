@@ -368,7 +368,10 @@ export function createEmployeeSidebarStatus(
           titleAgreement.get(root) === thread.title)
           ? (liveTitle ?? thread.title)
           : thread.title);
-      const pendingTitle = root && firstMessageTitle?.(root);
+      const pendingTitle =
+        root && id && !prompt?.readAuthority(root).aborted
+          ? firstMessageTitle?.(root)
+          : undefined;
       const title =
         pendingTitle &&
         !manualTitle &&

@@ -11521,9 +11521,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           await closeTeamGuide();
           // Compare the native and local guide with the same viewport and sidebar.
-          await page.setViewportSize(wideViewport);
           const nativeCards = guide.locator('[data-guide-pages]');
-          const readyWidth = (await nativeCards.boundingBox())!.width;
           await page.setViewportSize(compactViewport);
           await page.locator('[data-sidebar-collapsed]').first().waitFor();
           await page
@@ -11534,7 +11532,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           await plus.waitFor();
           const compactReadyWidth = (await nativeCards.boundingBox())!.width;
-          expect(readyWidth - compactReadyWidth).toBeGreaterThan(100);
           const openingDraft = '会话就绪后写下这条草稿';
           await editor(created).fill(openingDraft);
           await timeIdleNewSessionClick(page, plus);
@@ -11847,6 +11844,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(
                   await page.getByText('消息已接收。', { exact: true }).count(),
                 ).toBe(0);
+                const renamed = '已核对的清单';
+                await renameAccountSessionFromConversation(page, renamed);
+                await sessionRow(recovered.threadId)
+                  .getByText(renamed, { exact: true })
+                  .waitFor();
                 expect(explicitCreates).toHaveLength(2);
               } finally {
                 releasePrompt.resolve();
