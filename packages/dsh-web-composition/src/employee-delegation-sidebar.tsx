@@ -8,7 +8,10 @@ import {
   useSyncExternalStore,
 } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
-import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client';
+import type {
+  SessionBinding,
+  SessionReference,
+} from '@deepseek-ai/dsh-api-session-controller/client';
 import type {} from '@deepseek-ai/dsh-client-ui-chat/client';
 import type {
   ComposerAttachmentsProps,
@@ -39,8 +42,12 @@ import type {
 import type { EmployeeTeamTaskDock } from './employee-ant-collab';
 import {
   sessionHistoryDenied,
+  latestSessionTurn,
+  noProgressStopText,
+  runningSessionTurn,
   sidebarRetryDelay,
   useSidebarHistory,
+  useNoProgressStop,
   waitForSidebarRead,
 } from './employee-sidebar-history';
 import { childTaskTitle } from './child-pane.cjs';
@@ -49,6 +56,7 @@ import css from './employee-delegation-sidebar.module.css';
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
     allriceTeamConversation: unknown;
+    allriceTeamStop: unknown;
     allriceChildHistory: unknown;
   }
 }
@@ -72,6 +80,7 @@ const unavailableText = '暂时无法查看这段会话。';
 export const EmployeeDelegationReadOnly = createContext(false);
 
 type Member = DEntryDelegationTeam['lead'];
+type Task = DEntryDelegationTeam['tasks'][number];
 type ConversationTab = {
   member: Member;
   root: AccountWorkbenchRoot | undefined;
@@ -89,7 +98,20 @@ type SourceTeam = {
   tabs: Map<string, TabEntry>;
   stop: AbortController;
   roster?: readonly Member[];
+  receipt?: DEntryDelegationTeam;
+  board?: DEntryDelegationTeam;
+  denied?: true;
+  roots: Map<string, { root: AccountWorkbenchRoot; stop: AbortController }>;
+  stops: Map<string, TeamStop>;
   reading?: TeamRead;
+};
+type TeamStop = {
+  readonly task: Task;
+  readonly stop: AbortController;
+  phase: 'stopping' | 'failed' | 'finished';
+  binding?: SessionBinding;
+  turn?: number;
+  dispatching?: true;
 };
 type ObservedGrant = {
   epoch?: string;
@@ -131,11 +153,9 @@ function Conversation({
   reference,
   SessionProvider,
   renderSlot,
-  canStop,
   retry,
 }: PropsRenderSlots<'allrice.team.conversation'> & {
   reference: SessionReference;
-  canStop(): boolean;
   retry(): void;
 }) {
   const binding = reference.binding;
@@ -152,14 +172,7 @@ function Conversation({
     (listener) => chat?.subscribe(listener) ?? (() => {}),
     () => (chat?.getSnapshot()?.order.length ?? 0) > 0,
   );
-  const [stopping, setStopping] = useState(false);
-  const [stopFailed, setStopFailed] = useState(false);
-  useEffect(() => {
-    if (!running) {
-      setStopping(false);
-      setStopFailed(false);
-    }
-  }, [running]);
+  const noProgressStop = useNoProgressStop(binding);
   if (removed) return <ConversationStatus>{withdrawnText}</ConversationStatus>;
   if (openState === 'error')
     return (
@@ -171,34 +184,10 @@ function Conversation({
     return <ConversationStatus>这段会话还没有消息。</ConversationStatus>;
   return (
     <EmployeeDelegationReadOnly.Provider value={true}>
-      {running && canStop() && (
-        <header className={css.stopToolbar}>
-          {stopFailed && <span role="alert">停止失败，请重试。</span>}
-          <Button
-            type="button"
-            size="sm"
-            variant="outline"
-            tone="danger"
-            startIcon={<IconStopFillRegular size={14} />}
-            disabled={stopping}
-            onClick={async () => {
-              if (stopping || !canStop() || !session.getSnapshot().running)
-                return;
-              setStopping(true);
-              setStopFailed(false);
-              try {
-                const result = await session.cancel();
-                if (result.ok) return;
-              } catch {
-                // Keep reading the member's live status if the command fails.
-              }
-              setStopping(false);
-              setStopFailed(true);
-            }}
-          >
-            {stopping ? '正在停止…' : '停止生成'}
-          </Button>
-        </header>
+      {noProgressStop && (
+        <p className={css.stopNotice} role="status">
+          {noProgressStopText}
+        </p>
       )}
       {running && (blank || !hasMessages) ? (
         <ConversationStatus loading>
@@ -229,7 +218,12 @@ export function bindEmployeeDelegationSidebar(
   ctx: Context,
   port: Pick<
     EmployeeAccountWorkbenchPort,
-    'getDirectory' | 'subscribeDirectory' | 'principal' | 'retainTeamHistory'
+    | 'getDirectory'
+    | 'subscribeDirectory'
+    | 'principal'
+    | 'retainTeamHistory'
+    | 'holdDirectoryRoot'
+    | 'isDirectoryRootUncovered'
   >,
   selection: EmployeeAccountSelection,
   dock: EmployeeTeamTaskDock,
@@ -285,15 +279,20 @@ export function bindEmployeeDelegationSidebar(
     }
   }
 
-  const findRoot = (member: Member) => {
+  const findRoot = (member: Member, state?: SourceTeam) => {
     const root = findAccountWorkbenchRoot(
       port.principal,
       port.getDirectory(),
       member,
     );
-    return root?.target.nativeSessionId === member.nativeSessionId
-      ? root
-      : undefined;
+    if (root?.target.nativeSessionId === member.nativeSessionId) return root;
+    const held = state?.roots.get(member.threadId)?.root;
+    if (
+      held &&
+      sameMember(member, held.target) &&
+      port.isDirectoryRootUncovered?.(held)
+    )
+      return held;
   };
   function currentRoot(sessionId?: string) {
     const current = selection.getSnapshot();
@@ -351,7 +350,7 @@ export function bindEmployeeDelegationSidebar(
       target &&
       target !== 'read-failed' &&
       target.root &&
-      target.root !== findRoot(target.member)
+      target.root !== findRoot(target.member, teams.get(current))
     )
       return null;
     return target;
@@ -360,14 +359,20 @@ export function bindEmployeeDelegationSidebar(
   function teamFor(source: EmployeeAccountActiveRoot) {
     const existing = teams.get(source);
     if (existing) return existing;
-    const team: SourceTeam = { tabs: new Map(), stop: new AbortController() };
+    const team: SourceTeam = {
+      tabs: new Map(),
+      roots: new Map(),
+      stops: new Map(),
+      stop: new AbortController(),
+    };
     teams.set(source, team);
     return team;
   }
 
   function remember(source: EmployeeAccountActiveRoot, member: Member) {
-    const { tabs } = teamFor(source);
-    const root = findRoot(member);
+    const state = teamFor(source);
+    const { tabs } = state;
+    const root = findRoot(member, state);
     const existing = tabs.get(member.threadId);
     if (existing && existing !== 'read-failed') {
       if (existing.root === root) return;
@@ -409,9 +414,13 @@ export function bindEmployeeDelegationSidebar(
       const { ids, phase } = ctx.sessions.list.getSnapshot();
       const present = ids.includes(id);
       if (
-        (target.root && target.root !== findRoot(target.member)) ||
+        (target.root &&
+          target.root !== findRoot(target.member, teams.get(target.source))) ||
         ctx.workspaces.list.getSnapshot().archivedSessionIds.includes(id) ||
-        (seen && phase === 'ready' && !present)
+        (seen &&
+          phase === 'ready' &&
+          !present &&
+          !(target.root && port.isDirectoryRootUncovered?.(target.root)))
       ) {
         forget(target);
         return;
@@ -455,6 +464,75 @@ export function bindEmployeeDelegationSidebar(
     );
   }
 
+  function reconcileBoard(
+    source: EmployeeAccountActiveRoot,
+    state: SourceTeam,
+  ) {
+    const receipt = state.receipt;
+    if (!receipt) return;
+    const archived = ctx.workspaces.list.getSnapshot().archivedSessionIds;
+    const tasks = receipt.tasks.filter((task) => {
+      if (
+        archived.includes(task.nativeSessionId as SessionReference['sessionId'])
+      )
+        return false;
+      const root = findRoot(task, state);
+      const previous = state.roots.get(task.threadId);
+      if (!root) return !previous || !sameMember(task, previous.root.target);
+      if (previous?.root !== root) {
+        const stop = new AbortController();
+        state.roots.set(task.threadId, { root, stop });
+        port.holdDirectoryRoot?.(
+          root,
+          AbortSignal.any([stop.signal, state.stop.signal, source.signal]),
+        );
+        previous?.stop.abort();
+      }
+      return true;
+    });
+    const previous = state.board;
+    if (
+      previous?.lead === receipt.lead &&
+      previous.leadRunning === receipt.leadRunning &&
+      previous.tasks.length === tasks.length &&
+      previous.tasks.every((task, index) => task === tasks[index])
+    )
+      return;
+    state.board = { ...receipt, tasks };
+    state.roster = [receipt.lead, ...tasks];
+    for (const [id, attempt] of state.stops) {
+      if (
+        tasks.some(
+          (task) =>
+            task.id === id &&
+            task.state === 'running' &&
+            sameMember(task, attempt.task),
+        )
+      )
+        continue;
+      state.stops.delete(id);
+      attempt.stop.abort();
+    }
+    for (const target of state.tabs.values())
+      if (
+        target &&
+        target !== 'read-failed' &&
+        !state.roster.some((member) => sameMember(member, target.member))
+      )
+        forget(target);
+    publish();
+  }
+
+  function clearBoard(state: SourceTeam) {
+    state.roster = undefined;
+    state.receipt = undefined;
+    state.board = undefined;
+    for (const hold of state.roots.values()) hold.stop.abort();
+    state.roots.clear();
+    for (const attempt of state.stops.values()) attempt.stop.abort();
+    state.stops.clear();
+  }
+
   function beginRead(source: EmployeeAccountActiveRoot, state: SourceTeam) {
     const stop = new AbortController();
     const signal = AbortSignal.any([
@@ -474,7 +552,15 @@ export function bindEmployeeDelegationSidebar(
       .then((team) => {
         signal.throwIfAborted();
         if (selected() !== source) throw Error('Team unavailable');
-        state.roster = [team.lead, ...team.tasks];
+        state.receipt = team;
+        state.denied = undefined;
+        const threads = new Set(team.tasks.map(({ threadId }) => threadId));
+        for (const [id, hold] of state.roots) {
+          if (threads.has(id)) continue;
+          state.roots.delete(id);
+          hold.stop.abort();
+        }
+        reconcileBoard(source, state);
         for (const tab of ctx.sidebarRight.openTabs.getSnapshot()) {
           if (
             tab.kind !== tabKind ||
@@ -485,7 +571,7 @@ export function bindEmployeeDelegationSidebar(
           if (id && !state.tabs.has(id)) state.tabs.set(id, 'read-failed');
         }
         for (const [id, target] of state.tabs) {
-          const member = memberInTeam(source, state.roster, id);
+          const member = state.roster && memberInTeam(source, state.roster, id);
           if (target === 'read-failed') {
             if (member) remember(source, member);
             else {
@@ -495,7 +581,7 @@ export function bindEmployeeDelegationSidebar(
           } else if (target && (!member || !sameMember(member, target.member)))
             forget(target);
         }
-        return team;
+        return state.board ?? team;
       })
       .catch((error: unknown) => {
         if (
@@ -503,7 +589,8 @@ export function bindEmployeeDelegationSidebar(
           selected() === source &&
           sessionHistoryDenied(error)
         ) {
-          state.roster = undefined;
+          clearBoard(state);
+          state.denied = true;
           for (const [id, target] of state.tabs) {
             if (target && target !== 'read-failed') forget(target);
             else state.tabs.set(id, null);
@@ -659,6 +746,7 @@ export function bindEmployeeDelegationSidebar(
     teams.delete(source);
     grantFor(source).generation++;
     state.stop.abort();
+    clearBoard(state);
     for (const target of state.tabs.values())
       if (target && target !== 'read-failed') target.stop.abort();
     publish();
@@ -667,7 +755,21 @@ export function bindEmployeeDelegationSidebar(
   ctx.effect(() => {
     const withdraw = () => {
       const current = currentRoot();
-      if (current && !hasTeam(current)) withdrawTeam(current);
+      if (!current) return;
+      if (!hasTeam(current)) withdrawTeam(current);
+      else {
+        const state = teams.get(current);
+        if (!state) return;
+        reconcileBoard(current, state);
+        if (
+          !state.reading &&
+          [...state.stops.values()].some(
+            (attempt) =>
+              attempt.phase === 'stopping' && attempt.stop.signal.aborted,
+          )
+        )
+          void readTeam(current, current.signal).catch(() => {});
+      }
     };
     const offDock = dock.subscribe(() => {
       const { root } = dock.getSnapshot();
@@ -675,9 +777,11 @@ export function bindEmployeeDelegationSidebar(
       if (!hasTeam(root)) withdrawTeam(root);
     });
     const offDirectory = port.subscribeDirectory(withdraw);
+    const offWorkspaces = ctx.workspaces.list.subscribe(withdraw);
     return () => {
       offDock();
       offDirectory();
+      offWorkspaces();
     };
   });
 
@@ -773,7 +877,7 @@ export function bindEmployeeDelegationSidebar(
         state?.tabs.get(member.threadId) !== target ||
         !current ||
         !sameMember(current, member) ||
-        (target.root && target.root !== findRoot(member)) ||
+        (target.root && target.root !== findRoot(member, state)) ||
         ctx.workspaces.list.getSnapshot().archivedSessionIds.includes(id)
       )
         throw new DOMException('Team history withdrawn', 'NotAllowedError');
@@ -822,30 +926,251 @@ export function bindEmployeeDelegationSidebar(
     return holdHistory(target, id, signal);
   }
 
-  function canStop(nativeSessionId: string) {
+  function currentTask(
+    source: EmployeeAccountActiveRoot,
+    nativeId: string,
+    id?: string,
+  ) {
+    const state = teams.get(source);
+    const board = state?.board;
+    if (
+      !board ||
+      selected() !== source ||
+      !sameMember(board.lead, source.root.target) ||
+      board.lead.nativeSessionId === nativeId
+    )
+      return;
+    return board.tasks.find(
+      (task) =>
+        task.nativeSessionId === nativeId &&
+        task.state === 'running' &&
+        (id === undefined || task.id === id) &&
+        (task.workspaceId !== board.lead.workspaceId || findRoot(task, state)),
+    );
+  }
+
+  function canStop(nativeId: string) {
     const source = selected();
     if (!source) return false;
-    const team = teams.get(source);
-    if (
-      team?.roster?.[0]?.nativeSessionId !== source.root.target.nativeSessionId
-    )
-      return false;
-    for (const target of team.tabs.values()) {
+    for (const attempt of teams.get(source)?.stops.values() ?? []) {
       if (
-        !target ||
-        target === 'read-failed' ||
-        target.stop.signal.aborted ||
-        target.member.nativeSessionId !== nativeSessionId
+        attempt.task.nativeSessionId !== nativeId ||
+        attempt.phase !== 'stopping' ||
+        !attempt.dispatching ||
+        attempt.stop.signal.aborted ||
+        attempt.turn === undefined ||
+        runningSessionTurn(attempt.binding) !== attempt.turn
       )
         continue;
-      const history = histories.get(target);
-      return (
-        !!history &&
-        !history.stop.signal.aborted &&
-        history.reference.binding.session.getSnapshot().running
-      );
+      const task = currentTask(source, nativeId, attempt.task.id);
+      if (task && sameMember(task, attempt.task)) return true;
     }
     return false;
+  }
+
+  async function waitForTurnChange(
+    binding: SessionBinding,
+    seq: number,
+    signal: AbortSignal,
+  ) {
+    let off: (() => void) | undefined;
+    try {
+      const settled = new Promise<void>((resolve) => {
+        const settle = () => {
+          const turn = latestSessionTurn(binding);
+          if (turn && turn.seq > seq) resolve();
+        };
+        off = binding.eventSource.subscribe(settle);
+        settle();
+      });
+      await waitForSidebarRead(settled, signal);
+    } finally {
+      off?.();
+    }
+  }
+
+  async function waitForRunningTurn(
+    binding: SessionBinding,
+    expected: number | undefined,
+    signal: AbortSignal,
+  ) {
+    const off: (() => void)[] = [];
+    try {
+      const proof = new Promise<number | undefined>((resolve) => {
+        const inspect = () => {
+          const turn = latestSessionTurn(binding);
+          const current = runningSessionTurn(binding);
+          if (current !== undefined)
+            resolve(
+              expected === undefined || current === expected
+                ? current
+                : undefined,
+            );
+          else if (
+            turn?.type === 'turn/end' ||
+            binding.session.getSnapshot().removed
+          )
+            resolve(undefined);
+        };
+        off.push(
+          binding.eventSource.subscribe(inspect),
+          binding.session.subscribe(inspect),
+        );
+        inspect();
+      });
+      return await waitForSidebarRead(proof, signal);
+    } finally {
+      for (const unsubscribe of off) unsubscribe();
+    }
+  }
+
+  async function stopTask(source: EmployeeAccountActiveRoot, task: Task) {
+    const state = teams.get(source);
+    const current = currentTask(source, task.nativeSessionId, task.id);
+    if (!state || !current || !sameMember(task, current)) return;
+    const prior = state.stops.get(task.id);
+    if (prior && prior.phase !== 'failed') return;
+    const id = task.nativeSessionId as SessionReference['sessionId'];
+    const knownBinding = ctx.sessions.binding(id);
+    const knownTurn = latestSessionTurn(knownBinding);
+    if (
+      knownTurn?.type === 'turn/end' &&
+      knownBinding?.session.getSnapshot().openState === 'open'
+    )
+      return;
+    const expected =
+      knownTurn?.type === 'turn/start' ? knownTurn.seq : undefined;
+    if (
+      prior?.turn !== undefined &&
+      expected !== undefined &&
+      prior.turn !== expected
+    )
+      return;
+    const root = findRoot(task, state);
+    const attempt: TeamStop = {
+      task,
+      stop: new AbortController(),
+      phase: 'stopping',
+      turn: prior?.turn,
+    };
+    state.stops.set(task.id, attempt);
+    const owner = AbortSignal.any([
+      source.signal,
+      state.stop.signal,
+      lifetime,
+      ...(root ? [root.signal] : []),
+    ]);
+    const active = AbortSignal.any([owner, attempt.stop.signal]);
+    const acquisition = AbortSignal.any([active, AbortSignal.timeout(6000)]);
+    const matches = () => {
+      const latest = currentTask(source, id, task.id);
+      return (
+        !active.aborted &&
+        latest &&
+        sameMember(latest, task) &&
+        state.stops.get(task.id) === attempt &&
+        findRoot(task, state) === root
+      );
+    };
+    let accepted = false;
+    let dispatched = false;
+    const refresh = () => void readTeam(source, owner).catch(() => {});
+    publish();
+    try {
+      acquisition.throwIfAborted();
+      const tab = state.tabs.get(task.threadId);
+      const history =
+        tab && tab !== 'read-failed' ? histories.get(tab) : undefined;
+      let reference: SessionReference;
+      if (
+        tab &&
+        tab !== 'read-failed' &&
+        history &&
+        !history.stop.signal.aborted &&
+        runningSessionTurn(history.reference.binding) !== undefined
+      ) {
+        reference = holdHistory(tab, id, active);
+      } else {
+        // Stop owns a short native reference independent of the drawer's
+        // presentation state. rc.2 can retain an ordinary session once its
+        // authorized identity has appeared in the native catalog.
+        if (
+          !ctx.sessions.binding(id) &&
+          !ctx.sessions.list.getSnapshot().ids.includes(id)
+        ) {
+          await readTeam(source, acquisition);
+          if (!matches()) return;
+          await waitForSidebarRead(ctx.sessions.refresh(), acquisition);
+          if (!matches() || !ctx.sessions.list.getSnapshot().ids.includes(id))
+            return;
+        }
+        port.retainTeamHistory?.(source.root.target, id, active);
+        reference = ctx.sessions.retain(id, {
+          source: 'allriceTeamStop',
+          signal: active,
+        });
+        active.addEventListener('abort', () => reference.release(), {
+          once: true,
+        });
+      }
+      const binding = await waitForSidebarRead(reference.ready, acquisition);
+      const turn = await waitForRunningTurn(binding, expected, acquisition);
+      if (
+        turn === undefined ||
+        (expected !== undefined && expected !== turn) ||
+        (attempt.turn !== undefined && attempt.turn !== turn)
+      )
+        return;
+      attempt.binding = binding;
+      attempt.turn = turn;
+
+      // A roster read that began before the native turn proof is unsuitable.
+      // Re-read only the same team, then let the Worker's exact occurrence
+      // and turn sequence guard validate the native cancel at dispatch.
+      if (state.reading)
+        await waitForSidebarRead(state.reading.promise, acquisition).catch(
+          () => {},
+        );
+      acquisition.throwIfAborted();
+      if (!matches()) return;
+      await readTeam(source, acquisition);
+      acquisition.throwIfAborted();
+      if (!matches() || runningSessionTurn(binding) !== turn) return;
+      dispatched = true;
+      attempt.dispatching = true;
+      const result = await waitForSidebarRead(
+        binding.session.cancel(),
+        acquisition,
+      );
+      attempt.dispatching = undefined;
+      if (!result.ok || !result.value.accepted)
+        throw Error('Team stop rejected');
+      accepted = true;
+      await waitForTurnChange(
+        binding,
+        turn,
+        AbortSignal.any([active, AbortSignal.timeout(6000)]),
+      );
+      attempt.phase = 'finished';
+      refresh();
+    } catch (error) {
+      if (!owner.aborted && !attempt.stop.signal.aborted) {
+        if (accepted || (dispatched && acquisition.aborted)) {
+          // A lost acknowledgement cannot authorize a second stop.
+          refresh();
+        } else {
+          attempt.phase = 'failed';
+          if (sessionHistoryDenied(error)) refresh();
+        }
+      }
+    } finally {
+      attempt.dispatching = undefined;
+      if (!dispatched && attempt.phase === 'stopping') attempt.phase = 'failed';
+      attempt.stop.abort();
+      if (owner.aborted && state.stops.get(task.id) === attempt)
+        state.stops.delete(task.id);
+      publish();
+    }
   }
 
   ctx.effect(() =>
@@ -900,6 +1225,16 @@ export function bindEmployeeDelegationSidebar(
           target === undefined || target === 'read-failed',
         );
         const member = target && target !== 'read-failed' ? target : undefined;
+        const stopTaskInDrawer = useSyncExternalStore(
+          subscribe,
+          () =>
+            member && currentTask(member.source, member.member.nativeSessionId),
+        );
+        const stopStatus = useSyncExternalStore(subscribe, () =>
+          stopTaskInDrawer && member
+            ? teams.get(member.source)?.stops.get(stopTaskInDrawer.id)?.phase
+            : undefined,
+        );
         const authority = useMemo(
           () =>
             tab.visible && member
@@ -921,6 +1256,24 @@ export function bindEmployeeDelegationSidebar(
         );
         return (
           <div className={css.transcript} data-team-conversation="">
+            {member && stopTaskInDrawer && stopStatus !== 'finished' && (
+              <header className={css.stopToolbar}>
+                {stopStatus === 'failed' && (
+                  <span role="alert">停止失败，请重试。</span>
+                )}
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  tone="danger"
+                  startIcon={<IconStopFillRegular size={14} />}
+                  disabled={stopStatus === 'stopping'}
+                  onClick={() => void stopTask(member.source, stopTaskInDrawer)}
+                >
+                  {stopStatus === 'stopping' ? '正在停止…' : '停止生成'}
+                </Button>
+              </header>
+            )}
             {target === null || history?.phase === 'denied' ? (
               <ConversationStatus>{withdrawnText}</ConversationStatus>
             ) : target === 'read-failed' ? (
@@ -936,10 +1289,6 @@ export function bindEmployeeDelegationSidebar(
                 {...slots}
                 reference={history.reference}
                 retry={retry}
-                canStop={() =>
-                  !history.signal.aborted &&
-                  canStop(history.reference.sessionId)
-                }
               />
             ) : (
               <ConversationStatus loading>{loadingText}</ConversationStatus>
@@ -978,6 +1327,17 @@ export function bindEmployeeDelegationSidebar(
 
   return {
     canStop,
+    currentTeam: (source: EmployeeAccountActiveRoot) =>
+      selected() === source ? teams.get(source)?.board : undefined,
+    teamDenied: (source: EmployeeAccountActiveRoot) =>
+      teams.get(source)?.denied === true,
+    canStopTask(source: EmployeeAccountActiveRoot, task: Task) {
+      const current = currentTask(source, task.nativeSessionId, task.id);
+      return !!current && sameMember(current, task);
+    },
+    stopStatus: (source: EmployeeAccountActiveRoot, task: Task) =>
+      teams.get(source)?.stops.get(task.id)?.phase,
+    stopTask,
     readTeam,
     subscribe,
     grantGeneration,
@@ -1009,7 +1369,7 @@ export function bindEmployeeDelegationSidebar(
         !!current &&
         !!teams.get(current)?.roster?.some((row) => sameMember(row, member)) &&
         (member.workspaceId !== current.root.target.workspaceId ||
-          !!findRoot(member))
+          !!findRoot(member, teams.get(current)))
       );
     },
     open(member: Member) {
@@ -1024,7 +1384,7 @@ export function bindEmployeeDelegationSidebar(
         .get(current)
         ?.roster?.find((row) => sameMember(row, member));
       if (!verified) return;
-      const root = findRoot(verified);
+      const root = findRoot(verified, teams.get(current));
       if (verified.workspaceId === current.root.target.workspaceId && !root)
         return;
       if (root === current.root) {

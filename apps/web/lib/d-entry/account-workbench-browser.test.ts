@@ -20,6 +20,7 @@ import {
   createAccountWorkbenchBrowser,
 } from './account-workbench-browser';
 import { AccountThreadDataUnavailable } from './account-workbench';
+import { createAccountSessionHistoryCache } from './account-session-history-cache';
 import {
   AUTH_AUTHORITY_CHANNEL,
   AUTH_AUTHORITY_STORAGE_KEY,
@@ -395,6 +396,7 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
     socket: WebSocket,
     id = connectionId,
     snapshot = latestDirectory,
+    hostGeneration?: string,
   ) {
     socket.dispatchEvent(
       new MessageEvent('message', {
@@ -404,6 +406,7 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
             type: 'directory',
             directory: snapshot,
             brandMediaConnectionId: id,
+            hostGeneration,
           }),
       }),
     );
@@ -734,34 +737,50 @@ describe('account workbench browser focus', () => {
     },
   );
 
-  it('aborts late delegation batches on navigation and clears inflight results after a denial', async () => {
-    const { workbench, delegationBatches, start, first, publishDirectory } =
-      fixture();
-    const read = (id = crypto.randomUUID()) =>
-      workbench.readDelegation!(id, new AbortController().signal);
-    const old = expect(read()).rejects.toMatchObject({ name: 'AbortError' });
-    await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
-    const navigating = new AbortController();
-    start(navigating.signal);
-    await old;
-    expect(delegationBatches[0]!.signal.aborted).toBe(true);
-    delegationBatches[0]!.reply(Response.json({ statuses: [] }));
-    navigating.abort();
-    await Promise.resolve();
-    const denied = expect(read()).rejects.toMatchObject({
-      name: 'DelegationStatusUnavailable',
-    });
-    await vi.waitFor(() => expect(delegationBatches).toHaveLength(2));
-    delegationBatches[1]!.reply(new Response(null, { status: 403 }));
-    await denied;
-    await publishDirectory([first]);
-    const fresh = expect(read()).rejects.toMatchObject({
-      name: 'DelegationStatusUnavailable',
-    });
-    await vi.waitFor(() => expect(delegationBatches).toHaveLength(3));
-    delegationBatches[2]!.reply(new Response(null, { status: 404 }));
-    await fresh;
-  });
+  it.each([403, 404])(
+    'ignores a late %i from an abandoned selection and keeps a current batch through directory updates',
+    async (status) => {
+      const { workbench, delegationBatches, start, first, publishDirectory } =
+        fixture();
+      const id = crypto.randomUUID();
+      const read = () =>
+        workbench.readDelegation!(id, new AbortController().signal);
+      const old = expect(read()).rejects.toMatchObject({ name: 'AbortError' });
+      await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
+      const navigating = new AbortController();
+      start(navigating.signal);
+      await old;
+      expect(delegationBatches[0]!.signal.aborted).toBe(true);
+      navigating.abort();
+      await Promise.resolve();
+      const fresh = read();
+      await vi.waitFor(() => expect(delegationBatches).toHaveLength(2));
+      await publishDirectory([first]);
+      expect(delegationBatches[1]!.signal.aborted).toBe(false);
+      delegationBatches[0]!.reply(new Response(null, { status }));
+      const current = {
+        id,
+        state: 'succeeded',
+        threadId: first.threadId,
+        workspaceId: first.workspaceId,
+        employeeInstanceId: first.employeeInstanceId,
+      };
+      delegationBatches[1]!.reply(Response.json({ statuses: [current] }));
+      await expect(fresh).resolves.toEqual(current);
+
+      const denied = expect(read()).rejects.toMatchObject({
+        name: 'DelegationStatusUnavailable',
+      });
+      await vi.waitFor(() => expect(delegationBatches).toHaveLength(3));
+      delegationBatches[2]!.reply(new Response(null, { status: 404 }));
+      await denied;
+      await publishDirectory([first]);
+      await expect(read()).rejects.toMatchObject({
+        name: 'DelegationStatusUnavailable',
+      });
+      expect(delegationBatches).toHaveLength(3);
+    },
+  );
 
   it('starts a new batch for a receipt whose only waiter cancelled before dispatch', async () => {
     const { workbench, first, delegationBatches } = fixture();
@@ -1939,12 +1958,8 @@ it('binds a read-only team stop to the retained member and exact running turn', 
   });
 
   member.abort();
-  await stop();
-  const retired = JSON.parse(String(request.mock.calls[1]![1].body));
-  expect(retired).not.toHaveProperty('teamThreadId');
-  expect(JSON.parse(retired.envelope).payload.args).not.toHaveProperty(
-    'allriceTurnStart',
-  );
+  expect((await stop()).status).toBe(403);
+  expect(request).toHaveBeenCalledOnce();
 });
 
 it('honors account denial while a replacement socket is still awaiting its ticket', async () => {
@@ -4812,7 +4827,7 @@ it('reserves front interaction slots and holds closing streams until Worker recl
   mux.forward('stream-0', 'cancel', 'cancel-background');
   mux.observe('stream-1', 'end');
   expect(sent.at(-1)).toBe('cancel-background');
-  expect(mux.seats(background)).toBe(56);
+  expect(mux.seats(background)).toBe(58);
   mux.release('stream-0');
   expect(sent.at(-1)).toBe('open-foreground');
   mux.open('terminal', undefined, 'open-terminal');
@@ -4820,6 +4835,24 @@ it('reserves front interaction slots and holds closing streams until Worker recl
   expect(sent.at(-1)).toBe('open-foreground');
   mux.release('stream-1');
   expect(sent.slice(-2)).toEqual(['open-terminal', 'first-terminal-input']);
+});
+
+it('recovers all idle headroom after a burst of opens and counts each live open once', () => {
+  const mux = createAccountMuxSeats(vi.fn(), vi.fn());
+  const retained = new Set<string>();
+  mux.admit();
+  for (let i = 0; i < 24; i++) mux.open(`burst-${i}`, undefined, 'open');
+  expect(mux.budget(retained)).toMatchObject({
+    opening: 24,
+    available: 40,
+  });
+  for (let i = 0; i < 24; i++) {
+    mux.observe(`burst-${i}`, 'item');
+    mux.observe(`burst-${i}`, 'end');
+  }
+  expect(mux.budget(retained)).toMatchObject({ closing: 24, available: 40 });
+  for (let i = 0; i < 24; i++) mux.release(`burst-${i}`);
+  expect(mux.seats(retained)).toBe(63);
 });
 
 it('keeps pre-admission cancellations occupied until capability and reclaim arrive', () => {
@@ -4864,13 +4897,240 @@ it('consumes reclaim notices on the reserved native-compatible mux stream', () =
     );
     deliver({ type: 'item', streamId, value: 'native output' });
     socket.send(JSON.stringify({ type: 'cancel', streamId }));
-    expect(budget()).toBe(62);
+    expect(
+      account.workbench.sessionMuxBudget!.budget?.(new Set()),
+    ).toMatchObject({
+      closing: 1,
+      available: 63,
+    });
     control({ type: 'stream-released', streamId });
     expect(budget()).toBe(63);
+    expect(
+      account.workbench.sessionMuxBudget!.budget?.(new Set())?.closing,
+    ).toBe(0);
     expect(downstream).toHaveBeenCalledTimes(1);
     expect(account.workbench.signal.aborted).toBe(false);
   } finally {
     account.cancel();
+  }
+});
+
+it('reuses an authorized completed native page and drops it on another cursor denial', async () => {
+  const account = fixture(true, true, false);
+  const socket = account.mux();
+  const snapshot = {
+    ...account.initialProjection,
+    revision: account.initialProjection.revision + 1,
+    workspace: {
+      ...account.initialProjection.workspace,
+      sessions: account.initialProjection.workspace.sessions.map((row) => ({
+        ...row,
+        nativeTask: { state: 'succeeded' as const, terminalTurn: 2 },
+      })),
+    },
+  };
+  account.publishMux(
+    socket,
+    account.connectionId,
+    snapshot,
+    crypto.randomUUID(),
+  );
+  const address = { kind: 'session', sessionId: account.first.nativeSessionId };
+  const value = {
+    hasMore: false,
+    records: [
+      {
+        type: 'event',
+        event: {
+          type: 'user/message',
+          seq: 2,
+          time: 0,
+          surfaceOp: 'append',
+          data: {
+            role: 'user',
+            id: 'past-user-message',
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: '历史纯文本' }],
+          },
+        },
+      },
+    ],
+  };
+  const upstream = fetch;
+  const nativeRead = vi.fn(
+    (body: {
+      rpcId: string;
+      payload: { args: { request: { beforeSeq: number } } };
+    }) => {
+      if (body.payload.args.request.beforeSeq === 4)
+        return new Response(null, { status: 403 });
+      return Response.json({
+        type: 'server-response',
+        rpcId: body.rpcId,
+        result: { ok: true, value },
+      });
+    },
+  );
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
+    const body = JSON.parse(String(init.body));
+    return path.endsWith('/rpc') && body.endpoint === 'session/page'
+      ? Promise.resolve(nativeRead(JSON.parse(body.envelope)))
+      : upstream(path, init);
+  });
+  const deliver = (item: unknown) =>
+    socket.dispatchEvent(
+      new MessageEvent('message', { data: JSON.stringify(item) }),
+    );
+  const streamId = 'cached-page-live-follow';
+  const request = { address };
+  socket.send(
+    JSON.stringify({
+      type: 'open',
+      endpoint: 'session/follow',
+      streamId,
+      payload: { args: { request } },
+    }),
+  );
+  deliver({
+    type: 'item',
+    streamId,
+    value: {
+      type: 'snapshot',
+      header: { id: address.sessionId },
+      cursor: 8,
+      records: [
+        {
+          type: 'event',
+          event: {
+            type: 'turn/end',
+            seq: 8,
+            data: { turn: 2, reason: { kind: 'completed' } },
+          },
+        },
+      ],
+    },
+  });
+  const page = (rpcId: string, beforeSeq = 5) =>
+    account.transport.fetch('api/session/page', {
+      method: 'POST',
+      body: rpcEnvelope('session/page', rpcId, {
+        request: { address, throughSeq: 8, beforeSeq },
+      }),
+    });
+  try {
+    expect((await (await page('initial')).json()).result.value).toEqual(value);
+    await vi.waitFor(async () => {
+      const calls = nativeRead.mock.calls.length;
+      const cached = await (await page('cached')).json();
+      expect(cached).toEqual({
+        type: 'server-response',
+        rpcId: 'cached',
+        result: { ok: true, value },
+      });
+      expect(nativeRead).toHaveBeenCalledTimes(calls);
+    });
+    expect((await page('denied', 4)).status).toBe(403);
+    const prior = nativeRead.mock.calls.length;
+    expect((await (await page('after-denial')).json()).result.value).toEqual(
+      value,
+    );
+    expect(nativeRead).toHaveBeenCalledTimes(prior + 1);
+  } finally {
+    account.cancel();
+  }
+});
+
+it('bounds cached history by session count, byte size and the exact authority key', () => {
+  const cache = createAccountSessionHistoryCache();
+  const scope = {
+    loginIdentity: 'login',
+    organizationId: 'organization',
+    personId: 'person',
+    workspaceId: 'workspace',
+    employeeInstanceId: 'employee',
+    employeeVersion: 'employee-version',
+    sessionVersion: 'session-version',
+    threadId: 'thread',
+    nativeSessionId: 'native',
+    hostGeneration: 'host',
+    authorizationGeneration: 1,
+  };
+  const page = 'page-key';
+  cache.put(scope, page, 'page');
+  for (const [field, value] of Object.entries(scope)) {
+    const other = {
+      ...scope,
+      [field]: typeof value === 'number' ? value + 1 : value + '-changed',
+    };
+    expect(cache.get(other, page)).toBeUndefined();
+  }
+  for (let index = 0; index < 20; index++)
+    cache.put({ ...scope, nativeSessionId: `native-${index}` }, page, 'other');
+  expect(cache.get(scope, page)).toBeUndefined();
+  expect(cache.get({ ...scope, nativeSessionId: 'native-19' }, page)).toBe(
+    'other',
+  );
+
+  cache.clear();
+  const large = 'a'.repeat(1024 * 1024);
+  const second = { ...scope, nativeSessionId: 'second' };
+  cache.put(scope, page, large);
+  cache.put(second, page, large);
+  expect(cache.get(scope, page)).toBeUndefined();
+  expect(cache.get(second, page)).toBe(large);
+});
+
+it('routes only a bounded team stop while any authorized history hold remains', async () => {
+  const { workbench, transport, first, next, start, cancel } = fixture();
+  const upstream = fetch;
+  const dispatched = vi.fn();
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
+    if (!path.endsWith('/rpc')) return upstream(path, init);
+    const body = JSON.parse(String(init.body));
+    const wire = JSON.parse(body.envelope);
+    dispatched(body.teamThreadId, wire.payload.args);
+    return Promise.resolve(
+      Response.json({
+        type: 'server-response',
+        rpcId: wire.rpcId,
+        result: { ok: true, value: { accepted: true } },
+      }),
+    );
+  });
+  const request = { sessionId: next.nativeSessionId };
+  const stop = () =>
+    transport.fetch('api/session/cancel', {
+      method: 'POST',
+      body: rpcEnvelope('session/cancel', crypto.randomUUID(), { request }),
+    });
+  const drawer = new AbortController();
+  const temporary = new AbortController();
+  const navigation = new AbortController();
+  let boundary: number | undefined;
+  const off = workbench.bindStopBoundary!(() => boundary);
+  try {
+    workbench.retainTeamHistory!(first, next.nativeSessionId, drawer.signal);
+    workbench.retainTeamHistory!(first, next.nativeSessionId, temporary.signal);
+    expect((await stop()).status).toBe(403);
+    expect(dispatched).not.toHaveBeenCalled();
+
+    temporary.abort();
+    boundary = 17;
+    expect((await (await stop()).json()).result.value.accepted).toBe(true);
+    expect(dispatched).toHaveBeenCalledExactlyOnceWith(first.threadId, {
+      request,
+      allriceTurnStart: boundary,
+    });
+
+    start(navigation.signal);
+    expect((await stop()).status).toBe(403);
+    expect(dispatched).toHaveBeenCalledOnce();
+  } finally {
+    navigation.abort();
+    temporary.abort();
+    drawer.abort();
+    off();
+    cancel();
   }
 });
 

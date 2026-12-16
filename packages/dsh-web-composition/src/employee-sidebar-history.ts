@@ -1,5 +1,8 @@
-import { useEffect, useState } from 'react';
-import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client';
+import { useCallback, useEffect, useState, useSyncExternalStore } from 'react';
+import type {
+  SessionBinding,
+  SessionReference,
+} from '@deepseek-ai/dsh-api-session-controller/client';
 import { beginAccountViewTiming } from '../../../apps/web/lib/d-entry/account-workbench-timing';
 
 export function sessionHistoryDenied(error: unknown) {
@@ -15,6 +18,48 @@ export function sessionHistoryDenied(error: unknown) {
 }
 
 export const sidebarRetryDelay = [400, 1000, 2000] as const;
+export const noProgressStopText =
+  '同一步骤连续 12 次没有进展，已停止本次任务。请检查工具权限或调整任务。';
+
+export function latestSessionTurn(binding: SessionBinding | undefined) {
+  return binding?.eventSource
+    .getSnapshot()
+    .entries.findLast(
+      ({ type, event }) =>
+        type === 'event' &&
+        (event.type === 'turn/start' || event.type === 'turn/end'),
+    )?.event;
+}
+
+export function runningSessionTurn(binding: SessionBinding | undefined) {
+  if (!binding) return;
+  const session = binding.session.getSnapshot();
+  const turn = latestSessionTurn(binding);
+  if (
+    session.openState === 'open' &&
+    !session.removed &&
+    turn?.type === 'turn/start'
+  )
+    return turn.seq;
+}
+
+export function useNoProgressStop(binding: SessionBinding | undefined) {
+  return useSyncExternalStore(
+    useCallback(
+      (listener) => binding?.eventSource.subscribe(listener) ?? (() => {}),
+      [binding],
+    ),
+    () => {
+      const turn = latestSessionTurn(binding);
+      const reason = turn?.type === 'turn/end' ? turn.data.reason : undefined;
+      return (
+        reason?.kind === 'aborted' &&
+        reason.reason?.kind === 'hook' &&
+        reason.reason.reason === 'ACCOUNT_STEP_NO_PROGRESS'
+      );
+    },
+  );
+}
 
 export function waitForSidebarRead<T>(read: Promise<T>, signal: AbortSignal) {
   return new Promise<T>((resolve, reject) => {

@@ -18,6 +18,13 @@
   font: var(--ar-font-caption);
 }
 
+.stopNotice {
+  margin: 0;
+  padding: var(--ar-space-2) var(--ar-space-3);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+
 .conversationStatus {
   display: flex;
   flex: 1;

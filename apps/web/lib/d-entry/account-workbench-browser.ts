@@ -80,6 +80,12 @@ import {
   createAuthAuthoritySourceId,
   subscribeAuthEpoch,
 } from './auth-authority-broadcast';
+import {
+  accountHistoryPageRequest,
+  createAccountSessionHistoryCache,
+  readCacheableAccountHistoryPage,
+  type AccountSessionHistoryScope,
+} from './account-session-history-cache';
 
 const controls = '/api/v1/d-entry/account/';
 const missingThreadReply = z.object({
@@ -516,14 +522,24 @@ export function createAccountMuxSeats(
   const streams = new Map<string, Stream>();
   const waiting = new Map<string, Pending>();
   let mode: 'pending' | 'managed' | 'legacy' = 'pending';
-  let peakOpening = 1;
   let opening = 0;
+  let closing = 0;
 
   function open(streamId: string, stream: Stream, data: string) {
     streams.set(streamId, stream);
     opening++;
-    peakOpening = Math.max(peakOpening, opening);
     send(data);
+    changed();
+  }
+
+  function close(streamId: string, stream: Stream) {
+    if (stream.phase === 'closing') return;
+    if (stream.phase === 'opening') opening--;
+    if (mode === 'legacy') streams.delete(streamId);
+    else {
+      stream.phase = 'closing';
+      closing++;
+    }
     changed();
   }
 
@@ -553,17 +569,15 @@ export function createAccountMuxSeats(
     forward(streamId: string, type: string, data: string) {
       const pending = waiting.get(streamId);
       if (pending) {
-        if (type === 'cancel') waiting.delete(streamId);
-        else pending.frames.push(data);
+        if (type === 'cancel') {
+          waiting.delete(streamId);
+          changed();
+        } else pending.frames.push(data);
         return;
       }
       if (type === 'cancel') {
         const stream = streams.get(streamId);
-        if (stream) {
-          if (stream.phase === 'opening') opening--;
-          if (mode !== 'legacy') stream.phase = 'closing';
-          else streams.delete(streamId);
-        }
+        if (stream) close(streamId, stream);
       }
       send(data);
       if (type === 'cancel' && mode === 'legacy' && waiting.size) drain();
@@ -583,33 +597,53 @@ export function createAccountMuxSeats(
         mode = 'legacy';
         for (const [id, entry] of streams)
           if (entry.phase === 'closing') streams.delete(id);
+        closing = 0;
       }
-      if (stream.phase === 'opening') opening--;
-      if (type === 'item') stream.phase = 'open';
-      else if (mode === 'managed') stream.phase = 'closing';
-      else streams.delete(streamId);
+      if (type !== 'item') close(streamId, stream);
+      else if (stream.phase === 'opening') {
+        opening--;
+        stream.phase = 'open';
+        changed();
+      }
       if (mode === 'legacy' && waiting.size) drain();
     },
     release(streamId: string) {
       const stream = streams.get(streamId);
       if (mode !== 'managed' || !stream) return;
       if (stream.phase === 'opening') opening--;
+      if (stream.phase === 'closing') closing--;
       streams.delete(streamId);
       drain();
     },
-    seats(retained: ReadonlySet<string>) {
-      if (mode !== 'managed') return 0;
+    budget(retained: ReadonlySet<string>) {
       const background = [...streams.values()].filter(
         ({ sessionId, phase }) =>
           sessionId && phase === 'open' && retained.has(sessionId),
       ).length;
-      return Math.max(
-        0,
-        ACCOUNT_MUX_LIMIT -
-          (streams.size - background) -
-          peakOpening -
-          waiting.size,
-      );
+      const live = streams.size - opening - closing;
+      // Opens already occupy seats. Keep one spare when idle. Closing streams
+      // cover future demand in the eviction calculation, but drain still
+      // waits for the Worker's physical release receipt before sending.
+      const reserved = Math.max(closing, waiting.size + Number(opening === 0));
+      const available =
+        mode === 'managed'
+          ? Math.max(
+              0,
+              ACCOUNT_MUX_LIMIT - (live + opening - background) - reserved,
+            )
+          : 0;
+      return {
+        mode,
+        live,
+        opening,
+        closing,
+        waiting: waiting.size,
+        background,
+        available,
+      };
+    },
+    seats(retained: ReadonlySet<string>) {
+      return this.budget(retained).available;
     },
   };
 }
@@ -812,6 +846,53 @@ function directoryMateriallyChanged(
   return false;
 }
 
+type HistoryFollow = {
+  readonly streamId: string;
+  readonly authGen: number;
+  readonly root: AccountWorkbenchRoot;
+  readonly cut: number;
+  terminalTurn: number | undefined;
+};
+const followSnapshot = z.object({
+  type: z.literal('snapshot'),
+  header: z.object({ id: z.string() }),
+  cursor: z.int().nonnegative(),
+  records: z.array(z.unknown()),
+});
+const followTurn = z.object({
+  type: z.literal('event'),
+  event: z.object({
+    type: z.enum(['turn/start', 'turn/end']),
+    data: z.object({ turn: z.int().nonnegative() }),
+  }),
+});
+
+function readFollowTurn(value: unknown) {
+  const result = followTurn.safeParse(value);
+  return result.success ? result.data.event : undefined;
+}
+
+async function accountTraceRef(value: string | undefined) {
+  if (!value || !globalThis.crypto?.subtle) return;
+  const digest = await crypto.subtle.digest(
+    'SHA-256',
+    new TextEncoder().encode(value),
+  );
+  return Array.from(new Uint8Array(digest, 0, 8), (byte) =>
+    byte.toString(16).padStart(2, '0'),
+  ).join('');
+}
+
+function parseAccountPageEnvelope(envelope: string) {
+  try {
+    const result = dEntryNativeRequestEnvelope.safeParse(JSON.parse(envelope));
+    if (result.success && result.data.method === 'session/page')
+      return result.data;
+  } catch {
+    // The ordinary RPC parser decides how to report invalid frames.
+  }
+}
+
 function createNavigationPeer() {
   let admit!: () => void;
   const ready = new Promise<void>((resolve) => {
@@ -823,6 +904,7 @@ function createNavigationPeer() {
     admit,
     connectionId: undefined as string | undefined,
     hostGeneration: undefined as string | undefined,
+    history: new Map<string, HistoryFollow>(),
     sequence: 0,
     taskRecoveryRevision: -1,
     recoveringTaskDirectory: false,
@@ -904,6 +986,9 @@ export function createAccountWorkbenchBrowser(
     updateBlankIntent,
   );
   let navigationPeer = createNavigationPeer();
+  const historyCache = createAccountSessionHistoryCache();
+  let historyEpoch = 0;
+  let historyFollowGen = 0;
   let lastHostGeneration: string | undefined;
   let brandReads: AbortSignal | undefined;
   let currentNavigation = new AbortController();
@@ -922,8 +1007,11 @@ export function createAccountWorkbenchBrowser(
   let openingThread: Promise<void> | undefined;
   let teamReads = new AbortController();
   let delegationView = new AbortController();
+  let delegationRoot = hostRoot;
+  const teamGrantEpochs = new WeakMap<AccountWorkbenchRoot, string>();
   const delegationListeners = new Set<() => void>();
   const unavailableDelegations = new Set<string>();
+  let knownTeamTasks = new Set<string>();
   const delegationUnavailable = new DelegationStatusUnavailable(
     'Delegation unavailable',
   );
@@ -971,6 +1059,14 @@ export function createAccountWorkbenchBrowser(
     readonly expiresAt: number;
     readonly settled: Extract<SettledStartupRpcResult, { kind: 'ok-envelope' }>;
   };
+  function clearHistoryCache() {
+    historyEpoch++;
+    historyCache.clear();
+  }
+  signal.addEventListener('abort', clearHistoryCache, { once: true });
+  businessReads.signal.addEventListener('abort', clearHistoryCache, {
+    once: true,
+  });
   let startupReadRpcGeneration = 0;
   let inFlightMutatingWrites = 0;
   const startupReadRpcEndpointGeneration: Record<
@@ -1006,6 +1102,7 @@ export function createAccountWorkbenchBrowser(
 
   async function runMutatingWrite<T>(task: () => Promise<T>): Promise<T> {
     inFlightMutatingWrites++;
+    clearHistoryCache();
     invalidateStartupReadRpcs();
     try {
       return await task();
@@ -1841,6 +1938,7 @@ export function createAccountWorkbenchBrowser(
           navigationPeer.controller.abort();
           socket?.close();
           invalidateStartupReadRpcs();
+          invalidateDelegationReads();
           catalogFocus?.stop.abort();
           catalogFocus = undefined;
         }
@@ -2716,20 +2814,62 @@ export function createAccountWorkbenchBrowser(
   function invalidateDelegationReads() {
     const previous = delegationView;
     delegationView = new AbortController();
+    delegationRoot = knownRoot(catalogSelection);
     queuedDelegations = undefined;
     delegationRequests.clear();
     unavailableDelegations.clear();
+    knownTeamTasks.clear();
     previous.abort(new DOMException('Session unavailable', 'AbortError'));
     delegationListeners.forEach((notify) => notify());
   }
 
-  function withdrawDelegations(ids: string[]) {
-    if (!ids.length) return;
-    for (const id of ids) unavailableDelegations.add(id);
-    delegationListeners.forEach((notify) => notify());
+  function withdrawDelegations(ids: Iterable<string>, batch?: DelegationBatch) {
+    let changed = false;
+    for (const id of ids) {
+      if (
+        (batch && delegationRequests.get(id) !== batch) ||
+        unavailableDelegations.has(id)
+      )
+        continue;
+      unavailableDelegations.add(id);
+      changed = true;
+    }
+    if (changed) delegationListeners.forEach((notify) => notify());
   }
 
-  directory.subscribeDirectory(() => invalidateDelegationReads());
+  let delegationWritable = directory.getDirectory()?.workspace.writable;
+  directory.subscribeDirectory(() => {
+    const writable = directory.getDirectory()?.workspace.writable;
+    if (
+      delegationRoot !== knownRoot(catalogSelection) ||
+      delegationWritable !== writable
+    )
+      invalidateDelegationReads();
+    delegationWritable = writable;
+    historyCache.removeWhere((scope) => {
+      const root = knownRoot(scope);
+      return (
+        !root ||
+        root.target.nativeSessionId !== scope.nativeSessionId ||
+        !historyScope(root, navigationPeer, scope.authorizationGeneration)
+      );
+    });
+  });
+  businessReads.signal.addEventListener('abort', invalidateDelegationReads, {
+    once: true,
+  });
+
+  function assertDelegationSelection(
+    root: AccountWorkbenchRoot,
+    active: AbortSignal,
+  ) {
+    active.throwIfAborted();
+    if (
+      knownRoot(catalogSelection) !== root ||
+      !isHostSelectionCurrent(root.target)
+    )
+      throw new DOMException('Session unavailable', 'AbortError');
+  }
 
   async function confirmDelegationRoot(
     root: DEntryAccountWorkbenchRoot,
@@ -2770,21 +2910,22 @@ export function createAccountWorkbenchBrowser(
         },
         active,
       );
+      assertDelegationSelection(root, active);
       if (reply.status === 403 || reply.status === 404) {
-        withdrawDelegations(ids);
+        withdrawDelegations(ids, batch);
         throw delegationUnavailable;
       }
       if (!reply.ok) throw Error('Delegation unavailable');
       const { statuses, retryableIds } = DEntryDelegationStatusesSchema.parse(
         await reply.json(),
       );
-      active.throwIfAborted();
-      if (!isHostSelectionCurrent(root.target))
-        throw new DOMException('Session unavailable', 'AbortError');
-      for (const view of statuses) result.set(view.id, view);
+      assertDelegationSelection(root, active);
+      for (const view of statuses)
+        if (!unavailableDelegations.has(view.id)) result.set(view.id, view);
       retryable = new Set(retryableIds);
       withdrawDelegations(
         ids.filter((id) => !result.has(id) && !retryable.has(id)),
+        batch,
       );
     } catch (error) {
       problem = error;
@@ -2812,10 +2953,11 @@ export function createAccountWorkbenchBrowser(
       if (!root || signal.aborted || teamReads.signal.aborted)
         throw new DOMException('Session unavailable', 'AbortError');
       let batch = delegationRequests.get(id);
-      if (!batch || batch.signal.aborted) {
+      if (!batch || batch.root !== root || batch.signal.aborted) {
         batch = queuedDelegations;
         if (
           !batch ||
+          batch.root !== root ||
           batch.signal.aborted ||
           batch.waiters.size >= dEntryDelegationStatusBatchLimit
         ) {
@@ -2921,7 +3063,7 @@ export function createAccountWorkbenchBrowser(
 
   const teamSessions = new Map<
     string,
-    { threadId: string; signal: AbortSignal }
+    Set<{ threadId: string; signal: AbortSignal }>
   >();
   const historyAddress = z.object({
     payload: z.object({
@@ -2938,16 +3080,17 @@ export function createAccountWorkbenchBrowser(
       }),
     }),
   });
-  const nativeHistory = (request: unknown) => {
+  const historySessionId = (request: unknown) => {
     const parsed = historyAddress.safeParse(request);
     if (!parsed.success) return;
     const address = parsed.data.payload.args.request;
-    const id =
-      'address' in address ? address.address.sessionId : address.sessionId;
-    const scope = teamSessions.get(id);
-    if (scope && !scope.signal.aborted) return scope.threadId;
+    return 'address' in address ? address.address.sessionId : address.sessionId;
   };
-  function teamHttpThread(endpoint: string, envelope: string) {
+  function teamHistoryScope(id: string) {
+    for (const scope of teamSessions.get(id) ?? [])
+      if (!scope.signal.aborted) return scope;
+  }
+  function teamHttpScope(endpoint: string, envelope: string) {
     if (
       !teamSessions.size ||
       (endpoint !== 'session/page' &&
@@ -2956,10 +3099,152 @@ export function createAccountWorkbenchBrowser(
     )
       return;
     try {
-      return nativeHistory(JSON.parse(envelope));
+      const id = historySessionId(JSON.parse(envelope));
+      if (id) return teamHistoryScope(id);
     } catch {
       // A malformed envelope is still rejected by the normal RPC parser.
     }
+  }
+
+  function historyScope(
+    root: AccountWorkbenchRoot,
+    peer: typeof navigationPeer,
+    authGen: number,
+  ): AccountSessionHistoryScope | undefined {
+    const { target } = root;
+    const workspace = directory.getDirectory()?.workspace;
+    const employeeVersion =
+      workspace &&
+      employeeChoice(workspace, target.employeeInstanceId)?.currentVersion.id;
+    const row = workspace?.sessions.find(({ id }) => id === target.threadId);
+    const follow = peer.history.get(target.nativeSessionId);
+    if (
+      root.signal.aborted ||
+      peer.controller.signal.aborted ||
+      !peer.hostGeneration ||
+      !employeeVersion ||
+      !row ||
+      row.archivedAt !== null ||
+      row.nativeTask?.state !== 'succeeded' ||
+      row.nativeTask.terminalTurn === undefined ||
+      follow?.authGen !== authGen ||
+      follow.root !== root ||
+      follow.terminalTurn !== row.nativeTask.terminalTurn
+    )
+      return;
+    return {
+      loginIdentity: loginSessionId,
+      organizationId: target.organizationId,
+      personId: target.personId,
+      workspaceId: target.workspaceId,
+      employeeInstanceId: target.employeeInstanceId,
+      employeeVersion,
+      sessionVersion: row.employeeVersionId,
+      threadId: target.threadId,
+      nativeSessionId: target.nativeSessionId,
+      hostGeneration: peer.hostGeneration,
+      authorizationGeneration: authGen,
+    };
+  }
+
+  function dropHistoryFollow(
+    peer: typeof navigationPeer,
+    id: string,
+    streamId?: string,
+  ) {
+    const follow = peer.history.get(id);
+    if (streamId !== undefined && follow?.streamId !== streamId) return;
+    peer.history.delete(id);
+    historyCache.removeWhere(({ nativeSessionId }) => nativeSessionId === id);
+  }
+
+  async function readAccountHistoryPage(
+    fields: { endpoint: string; envelope: string },
+    caller?: AbortSignal | null,
+  ) {
+    caller?.throwIfAborted();
+    const peer = navigationPeer;
+    const root = hostRoot;
+    const native = parseAccountPageEnvelope(fields.envelope);
+    const id = native && historySessionId(native);
+    const follow = id ? peer.history.get(id) : undefined;
+    const page =
+      native &&
+      accountHistoryPageRequest.safeParse(native.payload.args.request);
+    const scope =
+      root &&
+      follow &&
+      page?.success &&
+      id === root.target.nativeSessionId &&
+      page.data.throughSeq === follow.cut &&
+      page.data.beforeSeq <= follow.cut &&
+      historyScope(root, peer, follow.authGen);
+    const dispatch = async () => {
+      const reply = await request('rpc', fields, caller);
+      if (
+        id &&
+        follow &&
+        (reply.status === 403 || reply.status === 404) &&
+        peer === navigationPeer &&
+        peer.history.get(id) === follow
+      )
+        dropHistoryFollow(peer, id);
+      return reply;
+    };
+    if (!scope || !page?.success || !native || !root || !follow)
+      return dispatch();
+
+    const active = AbortSignal.any([
+      signal,
+      businessReads.signal,
+      root.signal,
+      peer.controller.signal,
+      ...(caller ? [caller] : []),
+    ]);
+    const epoch = historyEpoch;
+    const terminal = follow.terminalTurn;
+    const admitted = () =>
+      !active.aborted &&
+      !openingThread &&
+      !inFlightMutatingWrites &&
+      epoch === historyEpoch &&
+      peer === navigationPeer &&
+      isHostSelectionCurrent(root.target) &&
+      peer.history.get(scope.nativeSessionId) === follow &&
+      follow.terminalTurn === terminal &&
+      historyScope(root, peer, follow.authGen) !== undefined;
+    const pageKey = JSON.stringify(page.data);
+    if (admitted()) {
+      const saved = historyCache.get(scope, pageKey);
+      if (saved)
+        return new Response(
+          '{"type":"server-response","rpcId":' +
+            JSON.stringify(native.rpcId) +
+            ',"result":' +
+            saved +
+            '}',
+          {
+            headers: {
+              'content-type': 'application/json',
+              'cache-control': 'private, no-store',
+            },
+          },
+        );
+    }
+    const reply = await dispatch();
+    if (admitted()) {
+      void readCacheableAccountHistoryPage(
+        reply,
+        native.rpcId,
+        page.data,
+        active,
+      )
+        .then((result) => {
+          if (result && admitted()) historyCache.put(scope, pageKey, result);
+        })
+        .catch(() => {});
+    }
+    return reply;
   }
   const streamOpen = z
     .object({
@@ -3095,11 +3380,14 @@ export function createAccountWorkbenchBrowser(
     replaceNativeDocument,
     sessionMuxBudget: {
       seats: (retained) => muxSeats?.seats(retained) ?? 0,
+      budget: (retained) => muxSeats?.budget(retained),
       subscribe(listener) {
         muxListeners.add(listener);
         return () => muxListeners.delete(listener);
       },
     },
+    holdDirectoryRoot: directory.holdRoot,
+    isDirectoryRootUncovered: directory.isUncovered,
     queryReadAuthority: () => businessReads.signal,
     sessionDisplayAuthority() {
       const { controller, hostGeneration } = navigationPeer;
@@ -3218,6 +3506,7 @@ export function createAccountWorkbenchBrowser(
         throw Error('Session unavailable');
       const active = AbortSignal.any([signal, caller]);
       const dispatchedAccount = accountId;
+      const archivedRoot = knownRoot(selection);
       const query = new URLSearchParams({
         entry: '4.0',
         workspaceId,
@@ -3243,8 +3532,15 @@ export function createAccountWorkbenchBrowser(
       const { session } = (await reply.json()) as {
         session?: { id?: string; archivedAt?: string };
       };
+      active.throwIfAborted();
+      if (dispatchedAccount !== accountId)
+        throw new DOMException('Superseded account carrier', 'AbortError');
       if (session?.id !== selection.threadId || !session.archivedAt)
         throw Error('Session unavailable');
+      historyCache.removeWhere(
+        ({ threadId }) => threadId === selection.threadId,
+      );
+      if (archivedRoot) directory.retire(archivedRoot);
       await retireArchivedCreation(
         selection.employeeInstanceId,
         selection.threadId,
@@ -3253,16 +3549,27 @@ export function createAccountWorkbenchBrowser(
     },
     openBrandMedia,
     retainTeamHistory(root, nativeSessionId, caller) {
-      const scoped = AbortSignal.any([signal, caller]);
+      const lead = knownRoot(root);
+      if (!lead || !isHostSelectionCurrent(root))
+        throw new DOMException('Team unavailable', 'NotAllowedError');
+      const scoped = AbortSignal.any([
+        signal,
+        caller,
+        lead.signal,
+        teamReads.signal,
+        delegationView.signal,
+        businessReads.signal,
+      ]);
       scoped.throwIfAborted();
-      if (!isHostSelectionCurrent(root)) throw Error('Team unavailable');
       const view = { threadId: root.threadId, signal: scoped };
-      teamSessions.set(nativeSessionId, view);
+      const holds = teamSessions.get(nativeSessionId) ?? new Set<typeof view>();
+      holds.add(view);
+      teamSessions.set(nativeSessionId, holds);
       scoped.addEventListener(
         'abort',
         () => {
-          if (teamSessions.get(nativeSessionId) === view)
-            teamSessions.delete(nativeSessionId);
+          holds.delete(view);
+          if (!holds.size) teamSessions.delete(nativeSessionId);
         },
         { once: true },
       );
@@ -3273,16 +3580,31 @@ export function createAccountWorkbenchBrowser(
         return () => delegationListeners.delete(listener);
       },
       getSnapshot: (id: string) =>
+        signal.aborted ||
+        businessReads.signal.aborted ||
         unavailableDelegations.has(id)
           ? unavailableDelegation
           : delegationView.signal,
+      holdTarget(target: DEntryDelegationStatus, caller: AbortSignal) {
+        const root = knownRoot(target);
+        if (root) directory.holdRoot(root, caller);
+        return root?.signal;
+      },
+      isTargetUncovered(target: DEntryDelegationStatus) {
+        return directory.isUncoveredSelection(target);
+      },
     }),
     async readDelegationTeam(root, caller) {
+      const lead = knownRoot(root);
+      if (!lead || !sameAccountWorkbenchRoot(lead.target, root))
+        throw new DOMException('Team unavailable', 'NotAllowedError');
       const active = AbortSignal.any([
         signal,
         caller,
+        lead.signal,
         teamReads.signal,
         businessReads.signal,
+        delegationView.signal,
       ]);
       await confirmDelegationRoot(root, active);
       const reply = await request(
@@ -3293,17 +3615,21 @@ export function createAccountWorkbenchBrowser(
         },
         active,
       );
-      if (reply.status === 403 || reply.status === 404)
+      assertDelegationSelection(lead, active);
+      if (reply.status === 403 || reply.status === 404) {
+        invalidateDelegationReads();
         throw new DelegationStatusUnavailable('Team unavailable');
+      }
       if (!reply.ok) throw Error('Team unavailable');
       const team = DEntryDelegationTeamSchema.parse(await reply.json());
-      active.throwIfAborted();
+      assertDelegationSelection(lead, active);
       // A newly delegated root can reach the team read before the account
       // directory. Read the directory without changing the focused session.
       if (
         [team.lead, ...team.tasks].some(
           (member) =>
             directory.isWorkspace(member) &&
+            !directory.isUncoveredSelection(member) &&
             !findAccountWorkbenchRoot(
               directory.principal,
               directory.getDirectory(),
@@ -3311,13 +3637,12 @@ export function createAccountWorkbenchBrowser(
             ),
         )
       ) {
-        const synchronized = await refreshDirectory(active);
-        active.throwIfAborted();
-        // A stale response is discarded behind a newer directory. A failed
-        // synchronization stays retryable for the team surface.
-        if (synchronized === undefined)
-          throw Error('Team directory unavailable');
+        await refreshDirectory(active).catch(() => {});
+        assertDelegationSelection(lead, active);
       }
+      const tasks = new Set(team.tasks.map(({ id }) => id.toLowerCase()));
+      withdrawDelegations([...knownTeamTasks].filter((id) => !tasks.has(id)));
+      knownTeamTasks = tasks;
       return team;
     },
     onSelectionStarted,
@@ -3403,6 +3728,7 @@ export function createAccountWorkbenchBrowser(
       if (!rootOwner || !sameAccountWorkbenchRoot(root, rootOwner.target))
         throw new DOMException('Team employee unavailable', 'NotAllowedError');
       const owned = AbortSignal.any([active, rootOwner.signal]);
+      const observedDelegations = delegationView;
       const endpoint = state
         ? 'allrice-ant-collab/set'
         : 'allrice-ant-collab/read';
@@ -3428,17 +3754,34 @@ export function createAccountWorkbenchBrowser(
           },
           owned,
         );
-        if (reply.status === 403 || reply.status === 404)
+        if (reply.status === 403 || reply.status === 404) {
+          if (
+            observedDelegations === delegationView &&
+            knownRoot(catalogSelection) === rootOwner &&
+            teamGrantEpochs.delete(rootOwner)
+          )
+            invalidateDelegationReads();
           throw new DOMException(
             'Ant collaboration unavailable',
             'NotAllowedError',
           );
+        }
         if (!reply.ok) throw Error('Ant collaboration unavailable');
         const wire = await reply.json();
         owned.throwIfAborted();
         if (wire.rpcId !== rpcId || wire.result?.ok !== true)
           throw Error('Ant collaboration unavailable');
-        return accountAntCollabViewStateSchema.parse(wire.result.value);
+        const next = accountAntCollabViewStateSchema.parse(wire.result.value);
+        if (
+          observedDelegations === delegationView &&
+          knownRoot(catalogSelection) === rootOwner
+        ) {
+          const previous = teamGrantEpochs.get(rootOwner);
+          teamGrantEpochs.set(rootOwner, next.grantEpoch);
+          if (previous && previous !== next.grantEpoch)
+            invalidateDelegationReads();
+        }
+        return next;
       };
       return state ? runMutatingWrite(dispatch) : dispatch();
     },
@@ -3721,6 +4064,8 @@ export function createAccountWorkbenchBrowser(
                 ? timing.onFirstPrompt(root.signal)
                 : undefined;
             const submittedAccount = accountId;
+            const historyFollow = navigationPeer.history.get(prompt.sessionId);
+            if (historyFollow) historyFollow.terminalTurn = undefined;
             const active = AbortSignal.any([
               signal,
               root.signal,
@@ -3870,7 +4215,7 @@ export function createAccountWorkbenchBrowser(
           }
         }
         let envelope = init.body;
-        if (endpoint.data === 'session/cancel' && readStopBoundary) {
+        if (endpoint.data === 'session/cancel') {
           try {
             const parsed = dEntryNativeRequestEnvelope.safeParse(
               JSON.parse(envelope),
@@ -3881,8 +4226,17 @@ export function createAccountWorkbenchBrowser(
                 .object({ sessionId: z.string() })
                 .safeParse(args.request);
               const allriceTurnStart = request.success
-                ? readStopBoundary(request.data.sessionId)
+                ? readStopBoundary?.(request.data.sessionId)
                 : undefined;
+              if (
+                request.success &&
+                request.data.sessionId !== hostRoot?.target.nativeSessionId &&
+                (!teamHistoryScope(request.data.sessionId) ||
+                  allriceTurnStart === undefined)
+              ) {
+                finishRpcTiming('local-error');
+                return Promise.resolve(new Response(null, { status: 403 }));
+              }
               if (allriceTurnStart !== undefined)
                 envelope = JSON.stringify({
                   ...parsed.data,
@@ -3923,12 +4277,19 @@ export function createAccountWorkbenchBrowser(
             () => outcome,
           );
         }
-        const teamThreadId = teamHttpThread(fields.endpoint, fields.envelope);
+        const team = teamHttpScope(fields.endpoint, fields.envelope);
+        if (fields.endpoint === 'session/page' && !team)
+          return trackRpc(readAccountHistoryPage(fields, init.signal));
         const dispatch = () =>
           request(
             'rpc',
-            teamThreadId ? { ...fields, teamThreadId } : fields,
-            init.signal,
+            team ? { ...fields, teamThreadId: team.threadId } : fields,
+            team
+              ? AbortSignal.any([
+                  team.signal,
+                  ...(init.signal ? [init.signal] : []),
+                ])
+              : init.signal,
           );
         return trackRpc(
           isMutatingRpc ? runMutatingWrite(dispatch) : dispatch(),
@@ -3958,19 +4319,60 @@ export function createAccountWorkbenchBrowser(
           // The deployed gateway uses this wire option to attest Host generation.
           displaySnapshots: '1',
         }).toString();
-        const recoverableStreams = new Map<
-          string,
-          {
-            address: string;
-            sessionId?: string;
-            open: string;
-            journal?: true;
-            measure?: ReturnType<typeof followAccountActionTiming>;
-            opened: boolean;
-            reopen?: true;
-          }
-        >();
+        type RecoverableStream = {
+          address: string;
+          sessionId?: string;
+          open: string;
+          journal?: true;
+          measure?: ReturnType<typeof followAccountActionTiming>;
+          started?: number;
+          firstFrameMs?: number;
+          refs?: Promise<(string | undefined)[]>;
+          root?: AccountWorkbenchRoot;
+          threadId?: string;
+          leadThreadId?: string;
+          teamSignal?: AbortSignal;
+          opened: boolean;
+          reopen?: true;
+        };
+        const recoverableStreams = new Map<string, RecoverableStream>();
         let managedSeats = false;
+        const socketTraceId = crypto.randomUUID();
+        function traceFollow(
+          streamId: string,
+          stream: RecoverableStream,
+          phase: 'first-frame' | 'closed' | 'retry',
+          cause?: string,
+          closeCode?: number,
+        ) {
+          if (!stream.sessionId || stream.started === undefined) return;
+          const ticket = peer.connectionId ?? socketTraceId;
+          const elapsedMs = Math.round(performance.now() - stream.started);
+          const firstFrameMs = stream.firstFrameMs;
+          stream.refs ??= Promise.all([
+            accountTraceRef(ticket),
+            accountTraceRef(JSON.stringify([ticket, streamId])),
+            accountTraceRef(stream.sessionId),
+            accountTraceRef(stream.threadId),
+            accountTraceRef(stream.leadThreadId),
+          ]);
+          void stream.refs
+            .then(([connectionRef, streamRef, sessionRef, rootRef, leadRef]) =>
+              console.debug('[d-entry] account history follow', {
+                phase,
+                connectionRef,
+                streamRef,
+                sessionRef,
+                rootRef,
+                leadRef,
+                firstFrameMs,
+                elapsedMs,
+                cause,
+                closeCode,
+              }),
+            )
+            .catch(() => {});
+        }
         const frameHeader = z.object({
           type: z.string(),
           streamId: z.string().min(1).max(256),
@@ -3992,27 +4394,35 @@ export function createAccountWorkbenchBrowser(
             if (!header.success) return super.send(data);
             const { type, streamId } = header.data;
             if (type !== 'open') {
-              if (type === 'cancel') recoverableStreams.delete(streamId);
+              if (type === 'cancel') {
+                const follow = recoverableStreams.get(streamId);
+                if (follow) {
+                  traceFollow(streamId, follow, 'closed', 'client-cancel');
+                  if (follow.sessionId)
+                    dropHistoryFollow(peer, follow.sessionId, streamId);
+                }
+                recoverableStreams.delete(streamId);
+              }
               return seats.forward(streamId, type, data);
             }
             let sessionId: string | undefined;
             const frame = streamOpen.safeParse(decoded);
             if (frame.success) {
-              const parsed = historyAddress.safeParse(frame.data);
-              if (parsed.success) {
-                const { request } = parsed.data.payload.args;
-                sessionId =
-                  'address' in request
-                    ? request.address.sessionId
-                    : request.sessionId;
-              }
+              sessionId = historySessionId(frame.data);
               const { request } = frame.data.payload.args;
-              const teamThreadId =
-                teamSessions.size && nativeHistory(frame.data);
-              if (teamThreadId)
+              const team = sessionId && teamHistoryScope(sessionId);
+              const root = directory
+                .getDirectory()
+                ?.roots.find(
+                  (current) => current.target.nativeSessionId === sessionId,
+                );
+              if (team)
                 data = JSON.stringify({
                   ...frame.data,
-                  payload: { ...frame.data.payload, teamThreadId },
+                  payload: {
+                    ...frame.data.payload,
+                    teamThreadId: team.threadId,
+                  },
                 });
               if (
                 request &&
@@ -4023,6 +4433,11 @@ export function createAccountWorkbenchBrowser(
                 recoverableStreams.set(streamId, {
                   address: JSON.stringify(request.address),
                   sessionId,
+                  started: performance.now(),
+                  threadId: root?.target.threadId,
+                  root,
+                  leadThreadId: team ? team.threadId : undefined,
+                  teamSignal: team ? team.signal : undefined,
                   open: data,
                   journal: true,
                   measure:
@@ -4055,6 +4470,7 @@ export function createAccountWorkbenchBrowser(
         const replacement = socket !== undefined;
         if (replacement) {
           navigationPeer.controller.abort();
+          clearHistoryCache();
           navigationPeer = createNavigationPeer();
         }
         const peer = navigationPeer;
@@ -4072,7 +4488,10 @@ export function createAccountWorkbenchBrowser(
               return;
             if (
               event.data.slice(0, 128).includes(accountMuxSeatStream) ||
-              seats.needsReceipt(event.data)
+              seats.needsReceipt(event.data) ||
+              (peer.history.size > 0 &&
+                (event.data.includes('"turn/start"') ||
+                  event.data.includes('"turn/end"')))
             ) {
               let frame;
               try {
@@ -4091,7 +4510,20 @@ export function createAccountWorkbenchBrowser(
                       const { streamId } = control.data;
                       seats.release(streamId);
                       const retry = recoverableStreams.get(streamId);
-                      if (
+                      if (retry?.reopen && retry.teamSignal?.aborted) {
+                        traceFollow(
+                          streamId,
+                          retry,
+                          'closed',
+                          'authority-ended',
+                        );
+                        recoverableStreams.delete(streamId);
+                        connecting.dispatchEvent(
+                          new MessageEvent('message', {
+                            data: JSON.stringify({ type: 'end', streamId }),
+                          }),
+                        );
+                      } else if (
                         retry?.reopen &&
                         connecting.readyState === WebSocket.OPEN
                       ) {
@@ -4109,9 +4541,69 @@ export function createAccountWorkbenchBrowser(
               const follow = frame && recoverableStreams.get(frame.streamId);
               if (follow && frame) {
                 if (frame.type === 'item') {
-                  if (!follow.opened) follow.measure?.('followFirstFrame');
+                  if (!follow.opened) {
+                    follow.measure?.('followFirstFrame');
+                    if (follow.started !== undefined) {
+                      follow.firstFrameMs = Math.round(
+                        performance.now() - follow.started,
+                      );
+                      traceFollow(frame.streamId, follow, 'first-frame');
+                    }
+                    if (
+                      follow.sessionId &&
+                      follow.root &&
+                      !follow.root.signal.aborted &&
+                      !follow.leadThreadId
+                    ) {
+                      const opened = followSnapshot.safeParse(frame.value);
+                      if (
+                        opened.success &&
+                        opened.data.header.id === follow.sessionId
+                      ) {
+                        let terminalTurn: number | undefined;
+                        for (
+                          let i = opened.data.records.length - 1;
+                          i >= 0;
+                          i--
+                        ) {
+                          const boundary = readFollowTurn(
+                            opened.data.records[i],
+                          );
+                          if (!boundary) continue;
+                          if (boundary.type === 'turn/end')
+                            terminalTurn = boundary.data.turn;
+                          break;
+                        }
+                        dropHistoryFollow(peer, follow.sessionId);
+                        peer.history.set(follow.sessionId, {
+                          streamId: frame.streamId,
+                          authGen: ++historyFollowGen,
+                          root: follow.root,
+                          cut: opened.data.cursor,
+                          terminalTurn,
+                        });
+                      }
+                    }
+                  } else if (follow.sessionId) {
+                    const proof = peer.history.get(follow.sessionId);
+                    if (proof?.streamId === frame.streamId) {
+                      const boundary = readFollowTurn(frame.value);
+                      if (boundary) {
+                        proof.terminalTurn =
+                          boundary.type === 'turn/end'
+                            ? boundary.data.turn
+                            : undefined;
+                        historyCache.removeWhere(
+                          ({ nativeSessionId }) =>
+                            nativeSessionId === follow.sessionId,
+                        );
+                      }
+                    }
+                  }
                   follow.opened = true;
                 } else {
+                  if (follow.sessionId)
+                    dropHistoryFollow(peer, follow.sessionId, frame.streamId);
                   if (
                     frame.type === 'error' &&
                     frame.error.code === 'gateway/unavailable' &&
@@ -4125,10 +4617,17 @@ export function createAccountWorkbenchBrowser(
                           'follow-pin-expired',
                           'follow-host-busy',
                         ].includes(String(frame.error.details.stage)))) &&
+                    !follow.teamSignal?.aborted &&
                     takeFollowRetry(follow.address)
                   ) {
                     event.stopImmediatePropagation();
                     follow.measure?.('followRetry');
+                    traceFollow(
+                      frame.streamId,
+                      follow,
+                      'retry',
+                      String(frame.error.details.stage),
+                    );
                     // A live journal repairs its cursor. Shared projections
                     // must keep their DSH consumer, including after baseline.
                     if (follow.journal && follow.opened) {
@@ -4149,6 +4648,12 @@ export function createAccountWorkbenchBrowser(
                     }
                     return;
                   }
+                  traceFollow(
+                    frame.streamId,
+                    follow,
+                    'closed',
+                    frame.type === 'end' ? 'remote-end' : frame.error.code,
+                  );
                   recoverableStreams.delete(frame.streamId);
                 }
               }
@@ -4208,8 +4713,23 @@ export function createAccountWorkbenchBrowser(
           connecting.addEventListener(
             'close',
             (event) => {
+              const cause =
+                event.code === 4401
+                  ? 'sign-in-required'
+                  : event.code === 4403
+                    ? 'authority-ended'
+                    : event.code === 1012
+                      ? 'host-restart'
+                      : signal.aborted
+                        ? 'document-closed'
+                        : 'socket-closed';
+              for (const [streamId, follow] of recoverableStreams)
+                traceFollow(streamId, follow, 'closed', cause, event.code);
+              recoverableStreams.clear();
+              peer.history.clear();
               if (socket === connecting) {
                 muxSeats = undefined;
+                clearHistoryCache();
                 notifyMuxBudget();
                 peer.controller.abort();
                 if (connectingAccount === accountId) {

@@ -122,6 +122,61 @@ describe('account workbench directory', () => {
     expect(state.getDirectory()?.roots).toHaveLength(0);
   });
 
+  it('holds only an already retained root across partial coverage and reuses it on the next page', () => {
+    const { state, root } = fixture();
+    const original = root()!;
+    const hold = new AbortController();
+    state.holdRoot(original, hold.signal);
+    const firstPage: AccountDirectory = {
+      ...projection,
+      revision: 2,
+      nextCursor: 'page2',
+      roots: [],
+      workspace: { ...projection.workspace, sessions: [] },
+    };
+    expect(state.publish(firstPage)).toBe(true);
+    expect(original.signal.aborted).toBe(false);
+    expect(state.isUncovered(original)).toBe(true);
+    expect(root()).toBeUndefined();
+    expect(
+      state.publish({ ...projection, revision: 2, nextCursor: null }, 'page2'),
+    ).toBe(true);
+    expect(root()).toBe(original);
+    expect(state.isUncovered(original)).toBe(false);
+    hold.abort();
+    expect(original.signal.aborted).toBe(false);
+  });
+
+  it.each(['explicit withdrawal', 'complete coverage', 'release last hold'])(
+    'retires an uncovered grant on %s',
+    (reason) => {
+      const { state, root } = fixture();
+      const original = root()!;
+      const hold = new AbortController();
+      state.holdRoot(original, hold.signal);
+      const firstPage: AccountDirectory = {
+        ...projection,
+        revision: 2,
+        nextCursor: 'page2',
+        roots: [],
+        workspace: { ...projection.workspace, sessions: [] },
+      };
+      state.publish(firstPage);
+      expect(state.isUncovered(original)).toBe(true);
+      if (reason === 'explicit withdrawal')
+        state.publish({
+          ...firstPage,
+          taskStatusFor: [original.target.nativeSessionId],
+        });
+      else if (reason === 'complete coverage')
+        state.publish({ ...firstPage, nextCursor: null }, 'page2');
+      else hold.abort();
+      expect(original.signal.aborted).toBe(true);
+      expect(state.isUncovered(original)).toBe(false);
+      expect(root()).toBeUndefined();
+    },
+  );
+
   it('applies task status delivered before the matching directory without exposing a retired grant', () => {
     const { state, root } = fixture();
     const original = root();

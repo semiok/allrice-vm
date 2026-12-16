@@ -1,3 +1,4 @@
+import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { NextRequest } from 'next/server';
 import {
@@ -234,7 +235,7 @@ function withTarget(
   return { ...fields, ...target };
 }
 
-function hasLostUploadAuthority(error: unknown) {
+function hasLostBrandMediaAuthority(error: unknown) {
   return (
     error instanceof EmployeeModuleError ||
     (error instanceof IdentityError &&
@@ -578,7 +579,7 @@ export async function uploadEmployeeBrandMediaFile(
       {
         signal: request.signal,
         async discardInterrupted(error) {
-          if (hasLostUploadAuthority(error)) return true;
+          if (hasLostBrandMediaAuthority(error)) return true;
           if (!request.signal.aborted) return false;
           // A disconnected caller can retry the same bytes while its grant is
           // still current. Re-read authority independently of that connection.
@@ -588,7 +589,7 @@ export async function uploadEmployeeBrandMediaFile(
             await assertBinding(signal);
             return false;
           } catch (failure) {
-            return hasLostUploadAuthority(failure);
+            return hasLostBrandMediaAuthority(failure);
           }
         },
         async current(tx) {
@@ -615,6 +616,30 @@ export async function observeEmployeeBrandMedia(
   request: Request,
   route: PanelRoute,
 ) {
+  const started = performance.now();
+  const streamRef = randomBytes(8).toString('hex');
+  let rootRef: string | undefined;
+  let firstFrameMs: number | undefined;
+  type CloseCause =
+    | 'authority-revoked'
+    | 'authority-feed-ended'
+    | 'request-aborted'
+    | 'reader-cancelled';
+  const trace = (
+    phase: 'ready' | 'closed',
+    cause?: CloseCause | 'setup-failed',
+    status?: number,
+  ) => {
+    console.info('[d-entry] brand media authority stream', {
+      phase,
+      streamRef,
+      rootRef,
+      firstFrameMs,
+      elapsedMs: Math.round(performance.now() - started),
+      cause,
+      status,
+    });
+  };
   try {
     const { scope, current, assertBinding } = await brandMediaRequest(
       request,
@@ -622,6 +647,10 @@ export async function observeEmployeeBrandMedia(
       false,
     );
     const { context, access } = await current();
+    rootRef = createHash('sha256')
+      .update(access.identity.threadId!)
+      .digest('hex')
+      .slice(0, 16);
     const authority = await watchDEntryNativeAuthority(
       context,
       scope.selection,
@@ -636,16 +665,27 @@ export async function observeEmployeeBrandMedia(
     );
     const { revoked } = authority;
     let remove: (() => void) | undefined;
-    function close() {
+    let closing: Promise<void> | undefined;
+    function close(cause: CloseCause) {
+      if (closing) return closing;
       remove?.();
-      return authority.close();
+      trace('closed', cause);
+      return (closing = Promise.resolve().then(() => authority.close()));
     }
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         function revoke() {
           controller.close();
-          void close().catch((error) => {
-            console.error('BrandMedia authority cleanup failed', error);
+          const cause = request.signal.aborted
+            ? 'request-aborted'
+            : hasLostBrandMediaAuthority(revoked.reason)
+              ? 'authority-revoked'
+              : 'authority-feed-ended';
+          void close(cause).catch(() => {
+            console.error('[d-entry] brand media authority cleanup failed', {
+              streamRef,
+              rootRef,
+            });
           });
         }
         if (revoked.aborted) {
@@ -657,17 +697,27 @@ export async function observeEmployeeBrandMedia(
         controller.enqueue(
           new TextEncoder().encode('event: ready\ndata: {}\n\n'),
         );
+        firstFrameMs = Math.round(performance.now() - started);
+        trace('ready');
       },
-      cancel: close,
+      cancel: () =>
+        close(request.signal.aborted ? 'request-aborted' : 'reader-cancelled'),
     });
     return new Response(body, {
       headers: {
         ...workbenchFileHeaders,
         'Content-Type': 'text/event-stream; charset=utf-8',
         'X-Accel-Buffering': 'no',
+        'X-AllRice-Stream-Ref': streamRef,
       },
     });
   } catch (error) {
-    return errorResponse(error);
+    const reply = errorResponse(error);
+    trace(
+      'closed',
+      request.signal.aborted ? 'request-aborted' : 'setup-failed',
+      reply.status,
+    );
+    return reply;
   }
 }

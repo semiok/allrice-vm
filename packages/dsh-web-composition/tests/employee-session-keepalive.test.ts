@@ -91,6 +91,7 @@ function fixture(count = 7) {
   const budget = source(count);
   const releases: number[] = [];
   const lifetime = new AbortController();
+  const uncovered = new Set<(typeof roots)[number]>();
   let host = new AbortController();
   let hostGeneration = 'host-1';
   const retain = vi.fn((id: (typeof ids)[number]) => {
@@ -132,6 +133,8 @@ function fixture(count = 7) {
       },
       getDirectory: directory.getSnapshot,
       subscribeDirectory: directory.subscribe,
+      isDirectoryRootUncovered: (root) =>
+        roots.some((entry) => entry === root && uncovered.has(entry)),
       sessionDisplayAuthority: () => ({
         login: 'login-1',
         hostGeneration,
@@ -152,6 +155,24 @@ function fixture(count = 7) {
     releases,
     main,
     background,
+    omitFromPage(index: number) {
+      const root = roots[index]!;
+      uncovered.add(root);
+      const current = directory.getSnapshot();
+      directory.publish({
+        roots: current.roots.filter((entry) => entry !== root),
+        workspace: {
+          ...current.workspace,
+          sessions: current.workspace.sessions.filter(
+            ({ id }) => id !== root.target.threadId,
+          ),
+        },
+      });
+      catalog.publish({
+        phase: 'ready',
+        ids: ids.filter((id) => id !== ids[index]),
+      });
+    },
     start: (next: number, previous?: number) =>
       keepalive.beginHandoff(
         roots[next]!,
@@ -256,4 +277,30 @@ it('releases a changed employee version and skips incomplete native histories', 
     },
   });
   expect(f.has(0)).toBe(false);
+});
+
+it('keeps an uncovered live binding until its grant is actually withdrawn', async () => {
+  const f = fixture();
+  const diagnostics = vi.spyOn(console, 'debug').mockImplementation(() => {});
+  try {
+    f.switch(1, 0);
+    f.omitFromPage(0);
+    expect(f.has(0)).toBe(true);
+    expect(f.releases).toEqual([]);
+    f.grants[0]!.abort();
+    expect(f.releases).toEqual([0]);
+    expect(f.has(0)).toBe(false);
+    await vi.waitFor(() =>
+      expect(diagnostics).toHaveBeenCalledWith(
+        '[d-entry] account keepalive lease released',
+        expect.objectContaining({
+          reason: 'authority-revoked',
+          sessionRef: expect.stringMatching(/^[a-f0-9]{16}$/),
+        }),
+      ),
+    );
+  } finally {
+    f.lifetime.abort();
+    diagnostics.mockRestore();
+  }
 });

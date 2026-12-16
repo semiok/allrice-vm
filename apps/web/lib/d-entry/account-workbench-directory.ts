@@ -51,6 +51,10 @@ export function createAccountDirectory(
   const listeners = new Set<() => void>();
   let snapshot: AccountWorkbenchDirectory | null = null;
   let roots: LiveRoot[] = [];
+  // A loaded page authorizes new lookups. An omitted page can preserve the
+  // lifetime of an already open binding, but does not publish a lookup grant.
+  const uncovered = new Map<string, LiveRoot>();
+  const held = new Map<AccountWorkbenchRoot, Set<AbortSignal>>();
   let revision = -1;
   const withdrawnThrough = new Map<string, { mark: number; keepRow?: true }>();
   const withdrawnEmployees = new Map<
@@ -88,6 +92,24 @@ export function createAccountDirectory(
         withdrawnEmployees.has(root.target.employeeInstanceId),
       ),
     );
+    for (const [id, root] of uncovered) {
+      const nativeId = root.target.nativeSessionId;
+      const status = updates.get(nativeId);
+      if (
+        (employeeVersions &&
+          employeeVersions.get(root.target.employeeInstanceId) !==
+            root.employeeVersion) ||
+        (updates.has(nativeId) &&
+          (!status ||
+            !sameAccountWorkbenchRoot(root.target, status.target) ||
+            status.employeeVersion !== root.employeeVersion ||
+            status.employeeVersionId !== root.sessionVersion))
+      ) {
+        uncovered.delete(id);
+        withdrawnThrough.set(id, { mark });
+        withdrawn.add(root);
+      }
+    }
     const withdrawnAssignments = new Set(
       [...withdrawnEmployees.values()].map(({ assignmentId }) => assignmentId),
     );
@@ -238,7 +260,8 @@ export function createAccountDirectory(
       if (directory.revision < revision) return false;
       if (directory.revision === revision) return true;
     }
-    const byThread = new Map(roots.map((root) => [root.target.threadId, root]));
+    const byThread = new Map(uncovered);
+    for (const root of roots) byThread.set(root.target.threadId, root);
     const employeeVersions = new Map(
       workspace.employees.map((employee) => [
         employeeKey(employee),
@@ -283,6 +306,7 @@ export function createAccountDirectory(
         employeeVersionId,
       ]),
     );
+    const replaced = new Set<LiveRoot>();
     const next = targets.flatMap((target) => {
       if (
         withdrawnEmployees.has(target.employeeInstanceId) ||
@@ -302,6 +326,7 @@ export function createAccountDirectory(
         byThread.delete(target.threadId);
         return existing;
       }
+      if (existing) replaced.add(existing);
       const controller = new AbortController();
       return {
         target,
@@ -315,6 +340,23 @@ export function createAccountDirectory(
     nextCursor = directory.nextCursor;
     roots = next;
     snapshot = { workspace, roots };
+    uncovered.clear();
+    for (const [id, root] of byThread) {
+      if (
+        nextCursor &&
+        !renewed &&
+        !replaced.has(root) &&
+        held.has(root) &&
+        !sessionVersions.has(id) &&
+        !blockedThread(id) &&
+        employeeVersions.get(root.target.employeeInstanceId) ===
+          root.employeeVersion &&
+        !withdrawnEmployees.has(root.target.employeeInstanceId)
+      ) {
+        uncovered.set(id, root);
+        byThread.delete(id);
+      }
+    }
     if (renewed) earlyTaskStatus = undefined;
     else if (earlyTaskStatus && revision >= earlyTaskStatus.revision) {
       const pending = earlyTaskStatus;
@@ -335,6 +377,9 @@ export function createAccountDirectory(
       withdrawnThrough.clear();
       withdrawnEmployees.clear();
       for (const root of roots) root.controller.abort();
+      for (const root of uncovered.values()) root.controller.abort();
+      uncovered.clear();
+      held.clear();
       roots = [];
       listeners.forEach((listener) => listener());
       listeners.clear();
@@ -346,10 +391,13 @@ export function createAccountDirectory(
     principal,
     publish,
     retire(root: AccountWorkbenchRoot, keepRow?: true) {
-      const current = roots.find((entry) => entry === root);
-      if (!snapshot || !current) return;
+      const current =
+        roots.find((entry) => entry === root) ??
+        uncovered.get(root.target.threadId);
+      if (!snapshot || current !== root) return;
       withdrawnThrough.set(root.target.threadId, { mark: revision, keepRow });
       roots = roots.filter((entry) => entry !== current);
+      uncovered.delete(root.target.threadId);
       const workspace = snapshot.workspace;
       snapshot = {
         workspace: keepRow
@@ -364,6 +412,49 @@ export function createAccountDirectory(
       };
       current.controller.abort();
       listeners.forEach((listener) => listener());
+    },
+    isUncovered(root: AccountWorkbenchRoot) {
+      return (
+        uncovered.get(root.target.threadId) === root && !root.signal.aborted
+      );
+    },
+    isUncoveredSelection(selection: DEntrySelectionInput) {
+      const root = selection.threadId && uncovered.get(selection.threadId);
+      return (
+        !!root &&
+        !root.signal.aborted &&
+        root.target.workspaceId === selection.workspaceId &&
+        root.target.employeeInstanceId === selection.employeeInstanceId
+      );
+    },
+    holdRoot(root: AccountWorkbenchRoot, active: AbortSignal) {
+      if (
+        active.aborted ||
+        root.signal.aborted ||
+        (!roots.some((entry) => entry === root) &&
+          uncovered.get(root.target.threadId) !== root)
+      )
+        return;
+      const holds = held.get(root) ?? new Set<AbortSignal>();
+      if (holds.has(active)) return;
+      holds.add(active);
+      held.set(root, holds);
+      AbortSignal.any([active, root.signal]).addEventListener(
+        'abort',
+        () => {
+          holds.delete(active);
+          if (!holds.size) {
+            held.delete(root);
+            const id = root.target.threadId;
+            const missing = uncovered.get(id);
+            if (missing === root) {
+              uncovered.delete(id);
+              missing.controller.abort();
+            }
+          }
+        },
+        { once: true },
+      );
     },
     isWorkspace(selection: DEntrySelectionInput) {
       return selection.workspaceId === workspaceId;
