@@ -1,4 +1,5 @@
 import { randomUUID } from 'node:crypto';
+import { addAbortListener } from 'node:events';
 import type postgres from 'postgres';
 import { PersonVmError, type PersonVmBinding } from './contract.ts';
 import { createLinkedAbortSignal } from './linked-abort-signal.ts';
@@ -111,6 +112,8 @@ function readAdmissionState(
 
 /** Only this PG projection owns gate/permit facts. Local handles never count as authority. */
 export class PostgresPersonVmAdmissionStore {
+  private readonly mutations = new Map<string, Promise<void>>();
+
   constructor(
     private readonly openSql: PersonVmSqlFactory,
     private readonly projectBinding?: AdmissionBindingProjection,
@@ -164,10 +167,92 @@ export class PostgresPersonVmAdmissionStore {
     allowDeleted = false,
     bounded = false,
     retryInitialRowLock?: () => Promise<void>,
-    permitRelease?: PermitRelease,
+    permit?: true | PermitRelease,
   ): Promise<T> {
+    const attempt = () =>
+      this.transactionAttempt(
+        personId,
+        signal,
+        work,
+        allowDeleted,
+        bounded,
+        retryInitialRowLock !== undefined,
+        permit === true ? undefined : permit,
+      );
+    const result = permit
+      ? await this.inPermitQueue(personId, signal, attempt)
+      : await attempt();
+    if ('value' in result) return result.value;
+    // A busy initial row was rolled back and joined before reauthorization.
     signal.throwIfAborted();
-    const session = new VmSqlSession(this.openSql(), !!retryInitialRowLock);
+    await retryInitialRowLock!();
+    return this.transaction(
+      personId,
+      signal,
+      work,
+      allowDeleted,
+      bounded,
+      undefined,
+      permit,
+    );
+  }
+
+  private async inPermitQueue<T>(
+    personId: string,
+    signal: AbortSignal,
+    attempt: () => Promise<T>,
+  ): Promise<T> {
+    // person_id is the VM row key, including when the physical epoch changes.
+    // Serialize permits before opening a client. Lifecycle transactions still
+    // arbitrate in PG, so a committed freeze is visible even if its ACK stalls.
+    const key = personId.toLowerCase();
+    signal.throwIfAborted();
+    const previous = this.mutations.get(key);
+    let resolve!: () => void;
+    const turn = new Promise<void>((done) => {
+      resolve = done;
+    });
+    this.mutations.set(key, turn);
+    const release = () => {
+      resolve();
+      if (this.mutations.get(key) === turn) this.mutations.delete(key);
+    };
+    let waiting = Boolean(previous);
+    try {
+      if (previous) {
+        let cancelled: Disposable | undefined;
+        try {
+          await Promise.race([
+            previous,
+            new Promise<never>((_, reject) => {
+              cancelled = addAbortListener(signal, () => reject(signal.reason));
+            }),
+          ]);
+          waiting = false;
+        } finally {
+          cancelled?.[Symbol.dispose]();
+        }
+      }
+      return await attempt();
+    } finally {
+      // Cancellation of a queued call cannot advance its successor past an
+      // already-running transaction.
+      if (waiting) void previous!.then(release);
+      else release();
+    }
+  }
+
+  private async transactionAttempt<T>(
+    personId: string,
+    signal: AbortSignal,
+    work: (tx: AdmissionTransaction) => Promise<T>,
+    allowDeleted: boolean,
+    bounded: boolean,
+    retryInitialRowLock: boolean,
+    permitRelease?: PermitRelease,
+  ): Promise<{ value: T } | { retry: true }> {
+    signal.throwIfAborted();
+    const session = new VmSqlSession(this.openSql(), retryInitialRowLock);
     let rollbackNeeded = false;
     let acquiringVmRow = false;
     let startedAt = 0;
@@ -314,7 +399,7 @@ export class PostgresPersonVmAdmissionStore {
       });
       if (committed.command !== 'COMMIT')
         throw new Error('VM_ADMISSION_COMMIT_NOT_CONFIRMED');
-      return value;
+      return { value };
     } catch (error) {
       const code = (error as { code?: unknown } | null)?.code;
       clearTimeout(lockSample);
@@ -353,19 +438,7 @@ export class PostgresPersonVmAdmissionStore {
     } finally {
       await session.end();
     }
-    // An exact busy VM row stopped this transaction before its owner ran.
-    // Recheck authority after rollback and join, then acquire it once more.
-    signal.throwIfAborted();
-    await retryInitialRowLock();
-    return this.transaction(
-      personId,
-      signal,
-      work,
-      allowDeleted,
-      bounded,
-      undefined,
-      permitRelease,
-    );
+    return { retry: true };
   }
 
   async counts(

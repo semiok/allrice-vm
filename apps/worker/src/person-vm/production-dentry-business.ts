@@ -7,6 +7,7 @@ import {
 } from '@allrice/contracts';
 import {
   assertDEntryBusinessRunOrigin,
+  capDEntryAccountWriteTransaction,
   dEntryBusinessRootDigest,
   readDEntryBusinessDelivery,
   readDEntryBusinessFileMention,
@@ -71,7 +72,9 @@ export async function withAccountModelDispatchTransaction(
   const active = activeLink.signal;
   let writer: Promise<void> | undefined;
   try {
-    await getDatabase().begin((tx) => {
+    await getDatabase().begin(async (tx) => {
+      active.throwIfAborted();
+      await capDEntryAccountWriteTransaction(tx);
       active.throwIfAborted();
       return (writer = dispatch(tx, active));
     });
@@ -384,10 +387,17 @@ export function createProductionDEntryBusiness(input: {
         withTransaction: (active) => (write) =>
           input.withHostWriter
             ? input.withHostWriter(write, active)
-            : withRetryableTransaction(getDatabase(), write, {
-                site: 'd_entry_model_issue',
-                signal: active,
-              }),
+            : withRetryableTransaction(
+                getDatabase(),
+                async (tx) => {
+                  await capDEntryAccountWriteTransaction(tx);
+                  return write(tx);
+                },
+                {
+                  site: 'd_entry_model_issue',
+                  signal: active,
+                },
+              ),
       },
     );
   }

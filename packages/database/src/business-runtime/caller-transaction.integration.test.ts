@@ -683,9 +683,12 @@ suite('host caller transaction bindings with original SQL owners', () => {
           AbortSignal.timeout(5_000),
           async (tx, active) => {
             const [row] = await tx<
-              { pid: number }[]
-            >`select pg_backend_pid() as pid`;
+              { pid: number; lifetime: string; idle: string }[]
+            >`select pg_backend_pid() as pid,
+              current_setting('transaction_timeout') as lifetime,
+              current_setting('idle_in_transaction_session_timeout') as idle`;
             if (!row) throw Error('Actual dedicated backend required');
+            expect(row).toMatchObject({ lifetime: '5s', idle: '1s' });
             if (priorError)
               await expect(tx`select 1 / 0`).rejects.toMatchObject({
                 code: '22012',

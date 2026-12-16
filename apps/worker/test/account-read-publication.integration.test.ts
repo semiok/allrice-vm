@@ -1515,7 +1515,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     });
 
-    it('does not publish after a marker outlives its business connection', async () => {
+    it('drains the witness outside PG and rejects a lost business connection before send', async () => {
       const f = await setup();
       const active = new AbortController();
       const applicationName = 'authority-liveness-' + randomUUID();
@@ -1529,6 +1529,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
       });
       const finalProbe = vi.fn();
+      const reachedProbe = deferred<void>();
+      const resumeProbe = deferred<void>();
       const callbackFinished = deferred<void>();
       const originalBegin = readDb.begin.bind(readDb);
       vi.spyOn(readDb, 'begin').mockImplementation(((
@@ -1539,8 +1541,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             return await read(
               new Proxy(tx, {
                 apply(target, receiver, args) {
-                  if (args[0]?.[0] === 'select 1') finalProbe();
-                  return Reflect.apply(target, receiver, args);
+                  if (args[0]?.[0] !== 'select 1')
+                    return Reflect.apply(target, receiver, args);
+                  finalProbe();
+                  reachedProbe.resolve();
+                  return resumeProbe.promise.then(() =>
+                    Reflect.apply(target, receiver, args),
+                  );
                 },
               }),
             );
@@ -1548,8 +1555,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             callbackFinished.resolve();
           }
         }).catch(async (error: unknown) => {
-          // Withhold the begin rejection until the marker resumes the original
-          // callback. The socket may die before its close event fences delivery.
+          // The socket may die before the driver reports the failed begin.
+          // Let the callback reach its own before-send liveness check first.
           await callbackFinished.promise;
           throw error;
         })) as typeof originalBegin);
@@ -1574,15 +1581,19 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const watch = reverse.run();
       void watch.catch(() => {});
       try {
-        await reachedMarker.promise;
-        const [backend] = await f.db<{ pid: number }[]>`
+        const transactions = () => f.db<{ pid: number }[]>`
           select pid from pg_stat_activity where application_name=${applicationName}
             and state='idle in transaction' and datname=current_database()`;
+        await Promise.race([reachedMarker.promise, watch]);
+        expect(await transactions()).toEqual([]);
+        confirmMarker.resolve();
+        await Promise.race([reachedProbe.promise, watch]);
+        const [backend] = await transactions();
         expect(backend).toBeDefined();
         await expect(
           f.db`select pg_terminate_backend(${backend!.pid},1000) as ended`,
         ).resolves.toEqual([{ ended: true }]);
-        confirmMarker.resolve();
+        resumeProbe.resolve();
         await expect(watch).rejects.toMatchObject({
           code: expect.stringMatching(/^(CONNECTION_CLOSED|57P01)$/),
         });
@@ -1591,6 +1602,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       } finally {
         active.abort();
         confirmMarker.resolve();
+        resumeProbe.resolve();
         await Promise.allSettled([watch]);
         observe.mockRestore();
         useDatabase.mockReturnValue(f.db);

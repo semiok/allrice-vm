@@ -27,6 +27,7 @@ import { createStageAAccountWorkbenchOwner } from './account-workbench-owner.js'
 import { dEntryHttpProblem, sendDEntryHttpProblem } from './http.js';
 import { DEntryNativeUnavailable } from './native-owner.js';
 import { deferred } from './native-entry.fixture.js';
+import * as sessionAuthority from '../native-web/employee-session-authority.js';
 
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof database>()),
@@ -49,6 +50,13 @@ vi.mock('@allrice/database', async (original) => ({
 type WorkbenchOwnerRuntime = Parameters<
   typeof createStageAAccountWorkbenchOwner
 >[0]['runtime'];
+type WorkbenchControl = Awaited<
+  ReturnType<WorkbenchOwnerRuntime['runningControl']>
+>;
+type FixtureControl = Pick<WorkbenchControl, 'host' | 'jobId'> &
+  Partial<Omit<WorkbenchControl, 'host' | 'jobId' | 'history'>> & {
+    history?: Partial<NonNullable<WorkbenchControl['history']>>;
+  };
 
 async function fixture(
   waitForStartupMemory?: VmStartupMemoryWait,
@@ -67,6 +75,7 @@ async function fixture(
     mux?: DEntryAccountDocument['mux'];
     publishedDirectoryRootIds?: () => string[];
     checkWorkbenchRoute?: WorkbenchOwnerRuntime['checkWorkbenchRoute'];
+    control?: Partial<FixtureControl>;
   },
 ) {
   const root: DEntryAccountWorkbenchRoot = {
@@ -134,7 +143,11 @@ async function fixture(
   const read = vi.fn<() => Promise<{ phase: string } | null>>(async () => ({
     phase: 'running',
   }));
-  const runningControl = vi.fn(async () => ({ host, jobId }));
+  const runningControl = vi.fn<() => Promise<FixtureControl>>(async () => ({
+    host,
+    jobId,
+    ...options?.control,
+  }));
   const openWorkbenchRoot = vi.fn<WorkbenchOwnerRuntime['openWorkbenchRoot']>(
     async () => root,
   );
@@ -894,6 +907,85 @@ it('updates the carrier for a committed selection and a current status directory
       status,
     ]);
   } finally {
+    await f.owner.close();
+  }
+});
+
+it('reuses the authenticated Guest enrollment for a new blank root until the employee revision changes', async () => {
+  const enrollEmployee = vi.fn(async () => 'native-workspace');
+  const control = {
+    revoked: new AbortController().signal,
+    sessions: {} as WorkbenchControl['sessions'],
+    enrollEmployee,
+  };
+  const open = vi.fn();
+  const create = vi
+    .spyOn(sessionAuthority, 'createEmployeeSessionAuthority')
+    .mockReturnValue({ open } as unknown as ReturnType<
+      typeof sessionAuthority.createEmployeeSessionAuthority
+    >);
+  const f = await fixture(undefined, undefined, {
+    control,
+    checkWorkbenchRoute: async (
+      { host, jobId },
+      _binding,
+      active,
+      check,
+      _observe,
+      read,
+    ) => {
+      await check(
+        { ...control, host, jobId } as unknown as WorkbenchControl,
+        active,
+      );
+      if (read) await read({} as Parameters<typeof read>[0], active);
+    },
+  });
+  try {
+    for (const [index, employeeRevision] of [1, 2].entries()) {
+      const created = {
+        ...f.root,
+        threadId: randomUUID(),
+        nativeSessionId: 'blank-' + index,
+      };
+      vi.mocked(database.prepareDEntryAccountThread).mockResolvedValueOnce({
+        chosen: created,
+        identity: {
+          ...f.identity,
+          threadId: created.threadId,
+          employeeRevision,
+        },
+      });
+      vi.mocked(database.readDEntryAccountDirectory).mockResolvedValueOnce({
+        ...f.directory,
+        roots: [f.root, created],
+      });
+      open.mockResolvedValueOnce({ nativeSessionId: created.nativeSessionId });
+      await expect(
+        f.document.select(
+          f.context,
+          {
+            accountId: f.accountId,
+            selection: {
+              workspaceId: f.root.workspaceId,
+              employeeInstanceId: f.root.employeeInstanceId,
+            },
+            operationId: created.threadId,
+          },
+          f.lifetime,
+        ),
+      ).resolves.toMatchObject({ threadId: created.threadId });
+      expect(enrollEmployee).toHaveBeenCalledTimes(index);
+      expect(open.mock.calls[index]?.[2]).toMatchObject({
+        threadId: created.threadId,
+        nativeWorkspaceId: f.root.nativeWorkspaceId,
+      });
+    }
+    expect(create).toHaveBeenLastCalledWith(control.sessions, f.host, true);
+    expect(f.openWorkbenchRoot).toHaveBeenCalledOnce();
+    expect(f.runningControl).toHaveBeenCalledOnce();
+  } finally {
+    create.mockRestore();
     await f.owner.close();
   }
 });

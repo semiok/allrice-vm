@@ -92,6 +92,7 @@ import {
 } from '../production-scheduled-model.js';
 import {
   AccountAuthorityLeaseBusy,
+  accountAuthorityTemporarilyUnavailable,
   awaitAccountAuthorityRead,
 } from './authority-read.js';
 import {
@@ -1412,6 +1413,7 @@ export function createProductionAccountModel(
     ) {
       const allowSucceeded = allowSucceededTerminal && kind === 'session-title';
       let written: Promise<void> | undefined;
+      let publishing = false;
       let retrying = false;
       const canceled = new AbortController();
       using responseSignalLink = createLinkedAbortSignal([
@@ -1420,79 +1422,120 @@ export function createProductionAccountModel(
       ]);
       const responseSignal = responseSignalLink.signal;
       try {
-        await awaitAccountAuthorityRead(signal, async () => {
-          if (written) return denied();
-          const warm = retrying;
-          retrying = true;
-          const queueResponse = async () => {
-            const disconnected = new AbortController();
-            const pinned = firstWrite.getStore()?.signal;
-            using activeLink = createLinkedAbortSignal([
-              signal,
-              disconnected.signal,
-              guest.revoked,
-              ...(pinned ? [pinned] : []),
-            ]);
-            const active = activeLink.signal;
-            let locked: Promise<void> | undefined;
-            try {
-              await getDatabase().begin((tx) => (locked = authorize(tx)));
-            } catch (error) {
-              disconnected.abort(error);
-              if (written) canceled.abort(error);
-              await Promise.allSettled([locked]);
-              throw error;
-            }
-
-            async function authorize(tx: BusinessTransaction) {
-              await boundBusinessFirstWrite(tx);
-              // Team return has separate Guest preference and attribution
-              // pins. Ordinary frames reuse the live stream authority checked
-              // by the gateway at enqueue, then pin the exact disclosure rows.
-              let assertCurrent: (() => void) | undefined;
-              if (teamReturnTask || teamMemberTask) {
-                if (
-                  !(await readPersonVmWakeRoster(
-                    tx,
-                    binding,
-                    [identity],
-                    'dispatch',
-                  ))
-                )
-                  return denied();
-                if (teamReturnTask)
-                  assertCurrent = await lockAdmission(
-                    active,
-                    tx,
-                    undefined,
-                    allowSucceeded,
-                    'delivery',
-                  );
-                else await lockTaskAdmission(active, tx, allowSucceeded);
+        await awaitAccountAuthorityRead(
+          signal,
+          async (reading, remainingMs) => {
+            const warm = retrying;
+            retrying = true;
+            const queueResponse = async () => {
+              const disconnected = new AbortController();
+              const pinned = firstWrite.getStore()?.signal;
+              using activeLink = createLinkedAbortSignal([
+                reading,
+                disconnected.signal,
+                guest.revoked,
+                ...(pinned ? [pinned] : []),
+              ]);
+              const active = activeLink.signal;
+              let locked: Promise<void> | undefined;
+              try {
+                active.throwIfAborted();
+                remainingMs();
+                const transaction = getDatabase().begin((tx) => {
+                  // A queued BEGIN can arrive after its caller stopped waiting.
+                  active.throwIfAborted();
+                  remainingMs();
+                  return (locked = authorize(tx));
+                });
+                await waitForDEntryAccountRead(transaction, active).catch(
+                  (error: unknown) => {
+                    // Once authorization starts, join it and its COMMIT or
+                    // ROLLBACK, even if the read deadline has since expired.
+                    if (locked) return transaction;
+                    throw error;
+                  },
+                );
+              } catch (error) {
+                disconnected.abort(error);
+                if (publishing) canceled.abort(error);
+                await Promise.allSettled([locked]);
+                throw error;
               }
-              const [running] = await tx`select id from allrice_runs
+
+              async function authorize(tx: BusinessTransaction) {
+                const remaining = remainingMs();
+                const [settings] = await tx<{ lifetime: string }[]>`
+                  with limits as materialized (
+                    select setting as lifetime from pg_catalog.pg_settings
+                    where name='transaction_timeout'
+                  ) select lifetime,
+                    set_config('transaction_timeout', least(nullif(lifetime::int, 0), ${remaining}::int)::text, true),
+                    set_config('lock_timeout', ${String(Math.min(500, remaining))}, true),
+                    set_config('statement_timeout', ${String(Math.min(1500, remaining))}, true)
+                  from limits`;
+                if (!settings) return denied();
+                active.throwIfAborted();
+                // Team return has separate Guest preference and attribution
+                // pins. Ordinary frames reuse the live stream authority checked
+                // by the gateway at enqueue, then pin the exact disclosure rows.
+                let assertCurrent: (() => void) | undefined;
+                if (teamReturnTask || teamMemberTask) {
+                  if (
+                    !(await readPersonVmWakeRoster(
+                      tx,
+                      binding,
+                      [identity],
+                      'dispatch',
+                    ))
+                  )
+                    return denied();
+                  if (teamReturnTask)
+                    assertCurrent = await lockAdmission(
+                      active,
+                      tx,
+                      undefined,
+                      allowSucceeded,
+                      'delivery',
+                    );
+                  else await lockTaskAdmission(active, tx, allowSucceeded);
+                }
+                active.throwIfAborted();
+                const [running] = await tx`select id from allrice_runs
             where id=${runId} and organization_id=${identity.organizationId}
               and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
               and ${allowSucceeded ? tx`state in ('running', 'succeeded')` : tx`state='running'`} for share`;
-              if (!running) return denied();
-              const deadline = await readDEntryLoginDispatchDeadline(
-                tx,
-                context,
-              );
-              await assertSkillContext(active, tx);
-              active.throwIfAborted();
-              assertCurrent?.();
-              if (performance.now() >= deadline) return denied();
-              // The gateway calls response.write synchronously. Join any
-              // downstream drain after releasing the disclosure row locks.
-              written = write(responseSignal);
-              void written.catch(() => {});
-            }
-          };
-          if (teamReturnTask)
-            await withTeamFirstWrite(signal, queueResponse, warm);
-          else await queueResponse();
-        });
+                if (!running) return denied();
+                active.throwIfAborted();
+                const deadline = await readDEntryLoginDispatchDeadline(
+                  tx,
+                  context,
+                );
+                await assertSkillContext(active, tx);
+                active.throwIfAborted();
+                remainingMs();
+                // A published frame's commit receipt has its original
+                // lifetime. Restore it before the synchronous enqueue.
+                await tx`select set_config('transaction_timeout', ${settings.lifetime}, true),
+                  set_config('lock_timeout', '500ms', true),
+                  set_config('statement_timeout', '1500ms', true)`;
+                active.throwIfAborted();
+                assertCurrent?.();
+                if (performance.now() >= deadline) return denied();
+                remainingMs();
+                publishing = true;
+                // The gateway calls response.write synchronously. Join any
+                // downstream drain after releasing the disclosure row locks.
+                written = write(responseSignal);
+                void written.catch(() => {});
+              }
+            };
+            if (teamReturnTask)
+              await withTeamFirstWrite(reading, queueResponse, warm);
+            else await queueResponse();
+          },
+          (error) =>
+            !publishing && accountAuthorityTemporarilyUnavailable(error),
+        );
       } catch (error) {
         canceled.abort(error);
         await Promise.allSettled([written]);

@@ -39,6 +39,7 @@ import {
   DEntryAccountModelPolicyBusy,
   DEntryAccountPublicationSourceDenied,
   DEntryAccountPublicationStale,
+  DEntryAccountPublicationUnavailable,
   type DEntryAccountPublicationSource,
   DEntryDelegationHistoryUnavailable,
   getDatabase,
@@ -791,10 +792,10 @@ export function createProductionAccountCarrier(
 
     async function directory(
       context: RequestContext,
-      signal: AbortSignal,
+      caller: AbortSignal,
       nativeSessionIds?: readonly string[],
     ) {
-      return awaitAccountAuthorityRead(signal, () =>
+      return awaitAccountAuthorityRead(caller, (signal) =>
         withDatabaseShortRead(
           signal,
           async (tx, active) => {
@@ -1589,8 +1590,8 @@ export function createProductionAccountCarrier(
         },
       );
       if (!checkCarrier && !options?.carrierVerified)
-        await awaitAccountAuthorityRead(signal, () =>
-          native.assertCurrent(context, signal),
+        await awaitAccountAuthorityRead(signal, (reading) =>
+          native.assertCurrent(context, reading),
         );
       return target;
     }
@@ -1633,13 +1634,17 @@ export function createProductionAccountCarrier(
           native.revoked,
           undefined,
           (checking) =>
-            awaitAccountAuthorityRead(checking, async () => {
-              await native.assertCurrent(context, checking);
+            awaitAccountAuthorityRead(checking, async (reading) => {
+              await native.assertCurrent(context, reading);
+              reading.throwIfAborted();
               if (
-                await hasDEntryAccountSourcesA2Freeze(
+                await withDatabaseShortRead(
+                  reading,
+                  (tx) =>
+                    hasDEntryAccountSourcesA2Freeze(tx, proof.identity, [
+                      proof.identity.employeeInstanceId,
+                    ]),
                   getDatabase(),
-                  proof.identity,
-                  [proof.identity.employeeInstanceId],
                 )
               )
                 throw new DEntryA2WriteFrozenError();
@@ -1978,8 +1983,8 @@ export function createProductionAccountCarrier(
     ) {
       if (carrierChecked) native.revoked.throwIfAborted();
       else
-        await awaitAccountAuthorityRead(signal, () =>
-          native.assertCurrent(context, signal),
+        await awaitAccountAuthorityRead(signal, (reading) =>
+          native.assertCurrent(context, reading),
         );
       const issue: DEntryScopeIssue = {
         scopeId: randomUUID(),
@@ -2207,16 +2212,18 @@ export function createProductionAccountCarrier(
               changed.signal,
               ...(leadAuthority ? [leadAuthority.revoked] : []),
             ]);
-            const messageId = await awaitAccountVmShortRead(current, () =>
-              withDatabaseShortRead(
-                current,
-                async (tx, checking) => {
-                  if (
-                    delegated &&
-                    !(await readTeamTaskPluginGrant(tx, selected))
-                  )
-                    throw denied();
-                  const [task] = await tx<{ native_message_id: string }[]>`
+            const messageId = await awaitAccountVmShortRead(
+              current,
+              (reading) =>
+                withDatabaseShortRead(
+                  reading,
+                  async (tx, checking) => {
+                    if (
+                      delegated &&
+                      !(await readTeamTaskPluginGrant(tx, selected))
+                    )
+                      throw denied();
+                    const [task] = await tx<{ native_message_id: string }[]>`
                   select q.native_message_id from allrice_d_entry_task_queue q
                   where q.organization_id=${target.organizationId}
                     and q.person_id=${target.personId} and q.workspace_id=${target.workspaceId}
@@ -2264,11 +2271,11 @@ export function createProductionAccountCarrier(
                         )
                       )
                     )`;
-                  checking.throwIfAborted();
-                  return task?.native_message_id;
-                },
-                getDatabase(),
-              ),
+                    checking.throwIfAborted();
+                    return task?.native_message_id;
+                  },
+                  getDatabase(),
+                ),
             );
             if (!messageId)
               throw new RemoteError(
@@ -3083,8 +3090,8 @@ export function createProductionAccountCarrier(
               try {
                 const office = accountOfficePreviewRequest(method, payload);
                 if (office.method === 'officeToPdf/generation') {
-                  await awaitAccountAuthorityRead(signal, () =>
-                    native.assertCurrent(context, signal),
+                  await awaitAccountAuthorityRead(signal, (reading) =>
+                    native.assertCurrent(context, reading),
                   );
                 } else {
                   const authorized = await native.authorizePreview(
@@ -3783,6 +3790,7 @@ export function createProductionAccountCarrier(
                   assertObserved?: () => void,
                   publish?: (write: () => void) => Promise<void>,
                   sources = source,
+                  terminal?: true,
                 ) => {
                   if (value.type !== 'item') {
                     if (terminalStarted) return Promise.resolve();
@@ -3790,7 +3798,7 @@ export function createProductionAccountCarrier(
                   }
                   const serialized = JSON.stringify(value);
                   const delivery =
-                    endpoint === 'session/follow' &&
+                    (endpoint === 'session/follow' || terminal) &&
                     value.type !== 'item' &&
                     socket.finishFollow
                       ? socket.finishFollow(serialized, browserCancel.signal)
@@ -3812,10 +3820,37 @@ export function createProductionAccountCarrier(
                             browserCancel.signal,
                             publish,
                             socket.publication ? sources : undefined,
+                            value.type === 'item' ? streamId : undefined,
                           );
                   return delivery.catch((error: unknown) => {
                     if (!browserCancel.signal.aborted) throw error;
                   });
+                };
+                const sendFailure = (error: unknown, reportLoss: boolean) => {
+                  const publicationLoss =
+                    error instanceof DEntryAccountPublicationUnavailable &&
+                    socket.finishFollow !== undefined &&
+                    !browserCancel.signal.aborted;
+                  if (!publicationLoss && !reportLoss) return;
+                  // The transient publication failure is unsent. The exact
+                  // account fence can deliver a source-free, scoped terminal.
+                  return send(
+                    {
+                      type: 'error',
+                      streamId,
+                      error: publicationLoss
+                        ? {
+                            code: 'gateway/unavailable',
+                            message: error.message,
+                            details: { stage: 'publication-read-unavailable' },
+                          }
+                        : pageRemoteFailure(error),
+                    },
+                    undefined,
+                    undefined,
+                    [],
+                    publicationLoss ? true : undefined,
+                  );
                 };
                 const joined = (async () => {
                   let { payload } = frame;
@@ -5381,16 +5416,8 @@ export function createProductionAccountCarrier(
                       !child.aborted ||
                       (record.reportLoss && !signal.aborted)
                     )
-                      await send(
-                        {
-                          type: 'error',
-                          streamId,
-                          error: pageRemoteFailure(error),
-                        },
-                        undefined,
-                        undefined,
-                        [],
-                      );
+                      await sendFailure(error, true);
+                    else await sendFailure(error, false);
                   })
                   .finally(async () => {
                     record.inputReady?.reject(

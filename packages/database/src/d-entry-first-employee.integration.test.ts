@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createConnection, createServer, type Socket } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import * as database from './core/client.ts';
@@ -164,7 +166,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(await readDEntryLoginDispatchDeadline(tx, one)).toBeGreaterThan(
           performance.now(),
         );
-        await tx`update allrice_sessions set expires_at=clock_timestamp()+interval '2 seconds'
+        await tx`update allrice_sessions set expires_at=clock_timestamp()+interval '450 milliseconds'
           where id=${one.sessionId}`;
         await withDEntryAccountFirstModelDispatch(
           one,
@@ -173,7 +175,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           async (assertLoginCurrent) => {
             if (!assertLoginCurrent) throw Error('missing login guard');
             expect(assertLoginCurrent).not.toThrow();
-            await delay(2050);
+            await delay(500);
             expect(assertLoginCurrent).toThrow('authorization_denied');
           },
           tx,
@@ -182,6 +184,61 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           'authorization_denied',
         );
       });
+      // A legacy sender can be backpressured after handing bytes to its
+      // socket. Keep the login row pinned through the actual flush.
+      const listener = createServer({ pauseOnConnect: true });
+      listener.listen(0, '127.0.0.1');
+      await once(listener, 'listening');
+      const listenerAddress = listener.address();
+      if (!listenerAddress || typeof listenerAddress === 'string')
+        throw Error('Missing port');
+      const accepted = once(listener, 'connection') as Promise<[Socket]>;
+      const wire = createConnection(listenerAddress.port, '127.0.0.1');
+      const [receiver] = await accepted;
+      let markQueued!: () => void;
+      let rejectQueue!: (error: unknown) => void;
+      const queued = new Promise<void>((resolve, reject) => {
+        markQueued = resolve;
+        rejectQueue = reject;
+      });
+      let flushed = false;
+      try {
+        const dispatch = withDEntryAccountFirstModelDispatch(
+          two,
+          target,
+          signal,
+          async (assertCurrent) => {
+            expect(assertCurrent).toBeTypeOf('function');
+            assertCurrent!();
+            await new Promise<void>((resolve, reject) => {
+              wire.write(Buffer.alloc(16 * 1024 * 1024), (error) => {
+                if (error) reject(error);
+                else resolve();
+              });
+              markQueued();
+            });
+            flushed = true;
+          },
+        );
+        void dispatch.catch(rejectQueue);
+        try {
+          await queued;
+          await delay(1_200);
+          expect(flushed).toBe(false);
+          await expect(
+            db`select id from allrice_sessions where id=${two.sessionId} for update nowait`,
+          ).rejects.toMatchObject({ code: '55P03' });
+        } finally {
+          receiver.resume();
+          await dispatch;
+        }
+        expect(flushed).toBe(true);
+      } finally {
+        wire.destroy();
+        receiver.destroy();
+        await new Promise<void>((resolve) => listener.close(() => resolve()));
+      }
+      await db`select id from allrice_sessions where id=${two.sessionId} for update nowait`;
       await revokeSession(logins[0]!.token);
       await expect(
         withDEntryAccountFirstModelDispatch(one, target, signal, firstWrite),

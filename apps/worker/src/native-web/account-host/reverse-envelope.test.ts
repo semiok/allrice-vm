@@ -281,3 +281,82 @@ it('reconciles the original unstarted attempt after the registration commit or b
   expect(register).toHaveBeenCalledTimes(2);
   expect(ledger.has(early)).toBe(false);
 });
+
+it.each(['watch-tool-grants', 'read-model'] as const)(
+  'passes the %s authority deadline to a stalled PG checkout',
+  async (command) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const host = {
+      organizationId: randomUUID(),
+      personId: randomUUID(),
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+      generation: randomUUID(),
+    };
+    const entry: Entry = {
+      host,
+      secret: 'a'.repeat(64),
+      launch: {} as Entry['launch'],
+      web: {} as Entry['web'],
+      stop: new AbortController(),
+      profiles: new Map(),
+      job: {
+        binding: host,
+        jobId: randomUUID(),
+        wait: vi.fn(),
+        cancelAndWait: vi.fn(),
+      },
+    };
+    const checkout = deferredPromptFact<AbortSignal>();
+    vi.spyOn(database, 'getDatabase').mockReturnValue(
+      {} as ReturnType<typeof database.getDatabase>,
+    );
+    const read = vi
+      .spyOn(database, 'withDatabaseShortRead')
+      .mockImplementation((checking) => {
+        checkout.resolve(checking);
+        return new Promise<never>((_, reject) => {
+          checking.addEventListener('abort', () => reject(checking.reason), {
+            once: true,
+          });
+        });
+      });
+    const assertExact = vi.fn<AccountHostNative['assertExact']>();
+    const dispatch =
+      vi.fn<Parameters<typeof createAccountHostReverseService>[2]>();
+    const service = createAccountHostReverseService(
+      new Map([[host.personId, entry]]),
+      { assertExact },
+      dispatch,
+    );
+    const raw = new IncomingMessage(new Socket());
+    raw.headers = { 'x-allrice-account-control': entry.secret };
+    raw.push(
+      JSON.stringify({
+        command,
+        generation: host.generation,
+        args: { id: randomUUID() },
+      }),
+    );
+    raw.push(null);
+    const outer = new AbortController();
+    const request = service.resolve(raw, host, outer.signal);
+    void request.catch(() => {});
+    try {
+      const checking = await checkout.promise;
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(checking.aborted).toBe(true);
+      expect(outer.signal.aborted).toBe(false);
+      await expect(request).rejects.toMatchObject({ name: 'TimeoutError' });
+      expect(read).toHaveBeenCalledOnce();
+      expect(assertExact).not.toHaveBeenCalled();
+      expect(dispatch).not.toHaveBeenCalled();
+    } finally {
+      outer.abort();
+      await request.catch(() => {});
+      raw.socket.destroy();
+      vi.useRealTimers();
+    }
+  },
+);

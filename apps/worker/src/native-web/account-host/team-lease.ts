@@ -8,7 +8,6 @@ import {
   createDEntryAccountReadBudget,
   getDatabase,
   isDEntryAccountReadConflict,
-  readCurrentPersonVmWakeEmployee,
   subscribeDEntryScopedChanges,
   withDEntryAccountReadPublication,
 } from '@allrice/database';
@@ -257,6 +256,8 @@ export async function streamAccountToolGrants(
         binding.threadId,
         false,
         true,
+        undefined,
+        true,
       );
       if (signal.aborted) subscription.close();
       else scoped = subscription;
@@ -294,6 +295,11 @@ export async function streamAccountToolGrants(
       });
       const current = currentLink.signal;
       using budget = createDEntryAccountReadBudget(current);
+      // Drain already-committed hints before taking any row locks. The
+      // publication below still pins the Host, root, and grants through send.
+      await scoped!.throughCommit(budget.signal);
+      budget.remaining();
+      if (before !== revision) continue;
       await withDEntryAccountReadPublication(
         getDatabase(),
         current,
@@ -304,18 +310,11 @@ export async function streamAccountToolGrants(
             job.jobId,
             locked,
           );
-          // Pin the rows the A2 revokers lock before publishing a freeze:
-          // employee instance, deployment, and organization membership.
-          const employee = await readCurrentPersonVmWakeEmployee(
-            tx,
-            binding,
-            binding.employeeInstanceId,
-            'publication',
-            locked,
-          );
-          if (employee?.workspaceId !== binding.workspaceId) throw denied();
+          // Pin the employee, exact root and A2 scope keys through send. A
+          // revoker can publish a pending freeze before changing roster rows.
           await assertDEntryA2WriteOpen(tx, binding, {
             pinRoot: true,
+            publication: true,
             signal: locked,
           });
           const delegation = await readActiveDelegationState(tx, binding);
@@ -391,10 +390,8 @@ export async function streamAccountToolGrants(
               }),
           } satisfies AccountToolLeaseFrame;
           const bytes = JSON.stringify(frame) + '\n';
-          await scoped!.throughCommit(locked);
-          check();
-          // The LISTEN connection orders notifications. The original
-          // transaction still has to own the Host and plugin locks.
+          // The independent commit witness cannot attest that this business
+          // transaction still owns the rows used for publication.
           await tx`select 1`;
           if (entry.job !== job || entry.unpublished) throw denied();
           if (before !== revision || expiresAt <= performance.now()) return;

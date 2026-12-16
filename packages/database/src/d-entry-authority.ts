@@ -364,10 +364,21 @@ async function readAuthorityHintSchema(
   const [row] = semanticVm
     ? await sql<{ schema: string; scoped_vm: boolean }[]>`
         select current_schema() schema, exists (
-          select 1 from pg_trigger
-          where tgrelid=to_regclass('person_virtual_machines')
-            and tgname='allrice_d_entry_vm_route_changed'
-            and tgenabled in ('O','A')
+          select 1 from pg_catalog.pg_trigger t
+          where t.tgrelid=to_regclass(format('%I.person_virtual_machines', current_schema()))
+            and t.tgname='allrice_d_entry_vm_route_changed'
+            and t.tgfoid=to_regprocedure(format('%I.allrice_d_entry_authority_changed()', current_schema()))
+            and t.tgtype=29 -- AFTER INSERT OR UPDATE OR DELETE FOR EACH ROW
+            and t.tgnargs=0 and t.tgqual is null and not t.tgisinternal
+            and t.tgenabled in ('O','A')
+            and (t.tgattr=''::int2vector or array[
+              'person_id','organization_id','vm_id','instance_id','lease_epoch','phase',
+              'disk_retained','native_created','lease_owner','lease_expires_at',
+              'egress_receipt','gateway_ports','holds','admission_state'
+            ] <@ array(
+              select a.attname::text from pg_catalog.pg_attribute a
+              where a.attrelid=t.tgrelid and a.attnum=any(t.tgattr)
+            ))
         ) scoped_vm`
     : await sql<{ schema: string; scoped_vm?: boolean }[]>`
         select current_schema() schema`;
@@ -426,11 +437,12 @@ export async function subscribeDEntryScopedChanges(
   threadId?: DEntryIdentity['threadId'],
   includeOfficialSkillChanges = false,
   accountTeam = false,
-  skillSetup?: AbortSignal,
+  setup?: AbortSignal,
+  semanticVm = setup !== undefined,
 ) {
-  const row = skillSetup
-    ? await withQueuedDatabaseRead(skillSetup, () =>
-        readAuthorityHintSchema(getDatabase(), skillSetup, true),
+  const row = semanticVm
+    ? await withQueuedDatabaseRead(setup ?? signal, () =>
+        readAuthorityHintSchema(getDatabase(), setup ?? signal, true),
       )
     : await readAuthorityHintSchema(getDatabase(), signal, false);
   const feed = defaultFeed();
@@ -442,10 +454,10 @@ export async function subscribeDEntryScopedChanges(
           change.table === 'person_virtual_machines' &&
           change.schema === '*'
         ) {
-          // The skill observer consumes the 0275 semantic VM hints. Existing
-          // raw observers and schemas pending migration still fence on them.
+          // Verified 0275 observers receive semantic changes on the scoped
+          // channel. Keep the raw fence during migration overlap.
           if (
-            (!skillSetup || !row.scoped_vm) &&
+            (!semanticVm || !row.scoped_vm) &&
             change.personId === identity.personId
           )
             changed(change);
@@ -509,7 +521,7 @@ export async function subscribeDEntryScopedChanges(
       lost,
     },
     signal,
-    skillSetup,
+    setup,
   );
   return { close, throughCommit: feed.observeThroughCommit };
 }

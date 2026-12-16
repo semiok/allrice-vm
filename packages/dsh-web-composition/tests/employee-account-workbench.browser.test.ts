@@ -11709,15 +11709,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await rejected.waitFor();
             expect(await rejected.getAttribute('data-tone')).toBe('danger');
 
-            let failedId: string | undefined;
+            const creationAttempts: string[] = [];
             const failOpen = async (route: Route) => {
-              if (!isCreation(route.request()) || failedId)
-                return route.fallback();
-              failedId = route.request().postDataJSON().operationId;
+              if (!isCreation(route.request())) return route.fallback();
+              const operationId: string = route
+                .request()
+                .postDataJSON().operationId;
+              creationAttempts.push(operationId);
+              // Hide both the committed create and its one automatic readback.
+              if (creationAttempts.length > 2) return route.fallback();
               const committed = await route.fetch();
               expect(committed.status()).toBe(200);
               expect(await committed.json()).toMatchObject({
-                threadId: failedId,
+                threadId: operationId,
               });
               await route.fulfill({ status: 503 });
             };
@@ -11727,7 +11731,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await sidebar
                 .getByText('暂时无法打开会话。', { exact: true })
                 .waitFor();
+              const [failedId] = creationAttempts;
               expect(failedId).toEqual(expect.any(String));
+              expect(creationAttempts).toEqual([failedId, failedId]);
               expect(failedId).not.toBe(created.threadId);
               expect(explicitCreates).toHaveLength(2);
               const start = performance.now();
@@ -11741,6 +11747,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 Math.round(performance.now() - start),
               );
               expect(recovered.threadId).toBe(failedId);
+              expect(creationAttempts).toEqual([failedId, failedId, failedId]);
               expect(recovered.employeeInstanceId).toBe(
                 created.employeeInstanceId,
               );

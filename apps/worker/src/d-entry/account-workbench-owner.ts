@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   sameDEntryAccountHost,
+  DEntryAccountWorkbenchRootSchema,
   DEntryPageRpcRequestSchema,
   type DEntryAccountBootstrap,
   type DEntryAccountDirectory,
@@ -33,6 +34,7 @@ import {
   requireDEntryNativeIdentity,
   subscribeDEntryEmployeeArchive,
   subscribeDEntryTaskWakeups,
+  waitForDEntryAccountRead,
   writeDEntryAccountSessionMetadata,
 } from '@allrice/database';
 import { EgressError } from '@allrice/egress-gateway';
@@ -53,6 +55,7 @@ import type { VmStartupMemoryWait } from '../memory-gate.js';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 import { awaitAccountAuthorityRead } from './account-stream-authority.js';
 import { joinsAccountPresentationWrite } from '../native-web/account-presentation-rpc.js';
+import { createEmployeeSessionAuthority } from '../native-web/employee-session-authority.js';
 import { encodeResult } from './principal-page-rpc.js';
 import {
   AccountWorkbenchHostLost,
@@ -988,6 +991,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             throw error;
           }
         };
+        let checked: typeof control | undefined;
         const checkCarrier = async (
           current: typeof control,
           checking: AbortSignal,
@@ -1002,6 +1006,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           }
           await carrier.assertCurrent(next, checking);
           checking.throwIfAborted();
+          checked = current;
         };
         for (let retried = false; ; retried = true) {
           let bindingFailure: unknown;
@@ -1078,6 +1083,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           }
         }
         active.throwIfAborted();
+        return checked;
       }
 
       let revision = 0;
@@ -1097,7 +1103,33 @@ export function createStageAAccountWorkbenchOwner(input: {
       }
       let activeSelection: DEntrySelectionInput = initial;
       let activeRoot = root;
+      // Workspace placement is fixed on this authenticated Guest. A change
+      // of control lifetime or employee revision requires fresh enrollment.
+      let enrollment = {
+        employee: identity,
+        nativeWorkspaceId: root.nativeWorkspaceId,
+        lifetime: control.revoked,
+      };
       let creationSourceThread: string | undefined;
+      function readDirectory(
+        next: RequestContext,
+        signal: AbortSignal,
+        query?: { cursor?: string; nativeSessionIds?: readonly string[] },
+        transaction?: BusinessTransaction,
+      ) {
+        return readDEntryAccountDirectory(
+          next,
+          activeSelection,
+          binding.vmId,
+          signal,
+          {
+            ...query,
+            retainThreadId: query ? undefined : creationSourceThread,
+            allowArchivedAnchor: true,
+            transaction,
+          },
+        );
+      }
       async function directory(
         next: RequestContext,
         signal: AbortSignal,
@@ -1111,18 +1143,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             : reserveDirectoryRevision();
         const mark = reservedMark ?? reserved?.mark ?? publishedRevision;
         const read = (active: AbortSignal, transaction?: BusinessTransaction) =>
-          readDEntryAccountDirectory(
-            next,
-            activeSelection,
-            binding.vmId,
-            active,
-            {
-              ...query,
-              retainThreadId: query ? undefined : creationSourceThread,
-              allowArchivedAnchor: true,
-              transaction,
-            },
-          );
+          readDirectory(next, active, query, transaction);
         if (runtime.checkWorkbenchRoute) {
           let result:
             Awaited<ReturnType<typeof readDEntryAccountDirectory>> | undefined;
@@ -1143,6 +1164,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         operationId: string | undefined,
         signal: AbortSignal,
         observer?: 'brand-media' | 'navigation',
+        checked?: typeof control,
       ) {
         let target = selection;
         if (observer === 'brand-media' && !selection.threadId && !operationId) {
@@ -1156,20 +1178,95 @@ export function createStageAAccountWorkbenchOwner(input: {
         }
         const readThread = () =>
           prepareDEntryAccountThread(next, target, operationId, signal);
-        const { chosen, identity } =
+        const { chosen, identity: employee } =
           observer && !operationId
             ? await observeAccountRead(signal, readThread)
             : await readThread();
         signal.throwIfAborted();
+        if (operationId && checked?.revoked && checked.sessions) {
+          using scope = createLinkedAbortSignal([
+            signal,
+            revoked,
+            checked.revoked,
+          ]);
+          const active = scope.signal;
+          active.throwIfAborted();
+          const known = enrollment.employee;
+          const nativeWorkspaceId =
+            enrollment.lifetime === checked.revoked &&
+            known.employeeInstanceId === employee.employeeInstanceId &&
+            known.workspaceId === employee.workspaceId &&
+            known.employeeRevision === employee.employeeRevision &&
+            known.employeeVersionId === employee.employeeVersionId
+              ? enrollment.nativeWorkspaceId
+              : checked.enrollEmployee
+                ? await checked.enrollEmployee(next, employee, active)
+                : await checked.employeeWorkspace(
+                    employee.employeeInstanceId,
+                    active,
+                  );
+          active.throwIfAborted();
+          if (!nativeWorkspaceId) throw new DEntryNativeUnavailable();
+          const address = {
+            organizationId: employee.organizationId,
+            personId: employee.personId,
+            vmId: binding.vmId,
+            workspaceId: employee.workspaceId,
+            employeeInstanceId: employee.employeeInstanceId,
+            threadId: chosen.threadId,
+            nativeWorkspaceId,
+          };
+          // The native root authority rechecks the login, employee preset,
+          // cutover and exact Host in SQL before creating or pinning the root.
+          const stored = await createEmployeeSessionAuthority(
+            checked.sessions,
+            checked.host,
+            true,
+          ).open(
+            next,
+            binding,
+            {
+              ...address,
+              cwd: '/work/employees/' + employee.employeeInstanceId,
+            },
+            active,
+            undefined,
+            undefined,
+            'workbench',
+          );
+          active.throwIfAborted();
+          return {
+            chosen,
+            root: DEntryAccountWorkbenchRootSchema.parse({
+              ...address,
+              nativeSessionId: stored.nativeSessionId,
+            }),
+            enrollment: {
+              employee,
+              nativeWorkspaceId,
+              lifetime: checked.revoked,
+            },
+          };
+        }
         const root = await runtime.openWorkbenchRoot(
           next,
           binding,
-          identity,
+          employee,
           signal,
           observer ? true : undefined,
           'workbench',
         );
-        return { chosen, root };
+        return {
+          chosen,
+          root,
+          ...(checked?.revoked && {
+            enrollment: {
+              employee,
+              nativeWorkspaceId: root.nativeWorkspaceId,
+              lifetime: checked.revoked,
+            },
+          }),
+        };
       }
       function selectPrepared(
         prepared: Awaited<ReturnType<typeof prepareRoot>>,
@@ -1180,6 +1277,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           creationSourceThread = retainThreadId;
         activeSelection = prepared.chosen;
         activeRoot = prepared.root;
+        if (prepared.enrollment) enrollment = prepared.enrollment;
         carrier.setSelection?.(prepared.root, mark);
       }
 
@@ -1310,7 +1408,11 @@ export function createStageAAccountWorkbenchOwner(input: {
             },
           }),
           retire,
-          assertCurrent,
+          async assertCurrent(next, signal, observe, read) {
+            await assertCurrent(next, signal, observe, read);
+          },
+          projectDirectory: directory,
+          didPublishDirectory: notePublished,
           async directory(next, signal, query) {
             using reserved = query ? undefined : reserveDirectoryRevision();
             const snapshot = await directory(
@@ -1333,13 +1435,14 @@ export function createStageAAccountWorkbenchOwner(input: {
           ) {
             const order = ++selectionOrder;
             const observe = navigation ? true : undefined;
-            await assertCurrent(next, signal, observe);
+            const checked = await assertCurrent(next, signal, observe);
             const prepared = await prepareRoot(
               next,
               selection,
               operationId,
               signal,
               navigation ? 'navigation' : undefined,
+              runtime.checkWorkbenchRoute ? checked : undefined,
             );
             // Reserve before reading so a newer directory publication wins.
             using reserved = reserveDirectoryRevision();
@@ -1658,15 +1761,23 @@ export function createStageAAccountWorkbenchOwner(input: {
           bundle: (request, active) => carrier.bundle(request, active),
           async mux(request) {
             const publishDirectory = AsyncResource.bind(async () => {
-              const current = await request.current(request.signal, {
-                observe: true,
-              });
               using reserved = reserveDirectoryRevision();
-              const snapshot = awaitAccountAuthorityRead(request.signal, () =>
-                directory(current, request.signal, undefined, reserved.mark),
+              let projected:
+                Awaited<ReturnType<typeof readDirectory>> | undefined;
+              const current = await request.current(
+                request.signal,
+                { observe: true },
+                async (next, tx, active) => {
+                  projected = await readDirectory(next, active, undefined, tx);
+                },
               );
-              await request.publish(snapshot);
-              notePublished(await snapshot);
+              const snapshot = projected
+                ? { revision: reserved.mark, ...projected }
+                : await awaitAccountAuthorityRead(request.signal, (reading) =>
+                    directory(current, reading, undefined, reserved.mark),
+                  );
+              const published = await request.publish(snapshot);
+              if (published !== null) notePublished(published ?? snapshot);
             });
             const unsubscribe = await subscribeDEntryEmployeeArchive(
               identity,
@@ -1679,8 +1790,8 @@ export function createStageAAccountWorkbenchOwner(input: {
               const reserved = revision;
               // A reserved revision is not ready for incremental refresh
               // until its full directory has finished reading.
-              await awaitAccountAuthorityRead(request.signal, () =>
-                Promise.all(directoryReads),
+              await awaitAccountAuthorityRead(request.signal, (reading) =>
+                waitForDEntryAccountRead(Promise.all(directoryReads), reading),
               );
               if (revision !== reserved) return true;
               const mark = publishedRevision;
@@ -1699,8 +1810,8 @@ export function createStageAAccountWorkbenchOwner(input: {
                 const nativeSessionIds = roots.slice(start, start + 200);
                 const snapshot = await awaitAccountAuthorityRead(
                   request.signal,
-                  () =>
-                    directory(current, request.signal, { nativeSessionIds }),
+                  (reading) =>
+                    directory(current, reading, { nativeSessionIds }),
                 );
                 if (
                   revision !== reserved ||

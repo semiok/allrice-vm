@@ -12,6 +12,7 @@ import {
 } from 'vitest';
 import { createRuntimeFixtureDatabase } from '../../database/src/runtime.fixture.ts';
 import { createDedicatedDatabase } from '../../database/src/core/client.ts';
+import { createDEntryAccountHostStore } from '../../database/src/d-entry-account-host.ts';
 import {
   createDEntryAuthorityFeed,
   watchPersonVmEntryAdmission,
@@ -2212,6 +2213,222 @@ suite(
     async function counts(personId: string) {
       return db`select disposition,count(*)::int as count from person_vm_admission_permits where person_id=${personId} group by disposition order by disposition`;
     }
+
+    it('keeps 13 operations concurrent and queues their permit releases before connecting behind an issuance pin', async () => {
+      const f = await setup(undefined, undefined, async () => ({
+        signal: signal(),
+        async close() {},
+      }));
+      const hostKey = { ...f.binding, generation: randomUUID() };
+      const {
+        personId,
+        organizationId,
+        vmId,
+        instanceId,
+        leaseEpoch,
+        generation,
+      } = hostKey;
+      await db`insert into allrice_d_entry_account_hosts
+        (person_id,organization_id,vm_id,instance_id,lease_epoch,generation,phase,job_id,last_activity_at)
+        values (${personId},${organizationId},${vmId},${instanceId},${leaseEpoch},${generation},'running','issuance-fixture',now())`;
+      const store = createDEntryAccountHostStore(db);
+      const permits = await Promise.all(
+        Array.from({ length: 13 }, async () => {
+          const item = await f.host.withGatewayPreparation(
+            f.rc,
+            {
+              binding: f.binding,
+              request: signal(),
+              async prepare() {},
+            },
+            () =>
+              f.host.admit(
+                f.rc,
+                f.binding,
+                {
+                  participant: 'gateway',
+                  operationId: randomUUID(),
+                },
+                signal(),
+              ),
+          );
+          handles.push([f.host, item]);
+          return item;
+        }),
+      );
+      const entering = permits.map(() => latch());
+      const join = latch();
+      const operations = permits.map((item, i) =>
+        own(
+          f.host.activate(
+            item,
+            async () => {
+              entering[i]!.resolve();
+              await join.promise;
+            },
+            signal(),
+          ),
+        ),
+      );
+      await Promise.all(entering.map(({ promise }) => promise));
+      expect(await counts(personId)).toEqual([
+        { disposition: 'active', count: 13 },
+      ]);
+
+      const issuing = latch();
+      const commit = latch();
+      const issue = own(
+        store.withModelIssueWriter(
+          hostKey,
+          async (tx) => {
+            await tx`select 1`;
+            issuing.resolve();
+            await commit.promise;
+          },
+          signal(),
+        ),
+      );
+      try {
+        await issuing.promise;
+        // Another independent issuance can share the running generation.
+        await store.withModelIssueWriter(
+          hostKey,
+          async (tx) => {
+            await tx`select 1`;
+          },
+          signal(),
+        );
+        await expect(db`select person_id from allrice_d_entry_account_hosts
+          where person_id=${personId} for update nowait`).rejects.toMatchObject(
+          { code: '55P03' },
+        );
+        join.resolve();
+        await Promise.all(operations);
+        const opened = f.physical.names.length;
+        const finishing = permits.map((item) => own(f.host.finish(item)));
+        await vi.waitFor(
+          async () => {
+            const rows = await admin`select pid from pg_stat_activity
+            where application_name like ${prefix + '%'}
+              and wait_event_type='Lock' and query like '%person_virtual_machines%for update%'`;
+            expect(rows).toHaveLength(1);
+          },
+          { interval: 5, timeout: 500 },
+        );
+        expect(f.physical.names.length - opened).toBe(1);
+        commit.resolve();
+        await Promise.all(finishing);
+        expect(await counts(personId)).toEqual([]);
+      } finally {
+        commit.resolve();
+        join.resolve();
+        await issue;
+      }
+    });
+
+    it('shares one binding read and one later invalidation across exact managed gateway permits', async () => {
+      const watchers = new Set<() => void>();
+      const f = await setup(undefined, undefined, async (_person, change) => {
+        watchers.add(change);
+        return {
+          signal: new AbortController().signal,
+          async close() {
+            watchers.delete(change);
+          },
+        };
+      });
+      const owners = Array.from({ length: 13 }, () => new AbortController());
+      const permits = await Promise.all(
+        owners.map(async (owner) => {
+          const item = await f.host.withGatewayPreparation(
+            f.rc,
+            {
+              binding: f.binding,
+              request: owner.signal,
+              async prepare() {},
+            },
+            () =>
+              f.host.admit(
+                f.rc,
+                f.binding,
+                {
+                  participant: 'gateway',
+                  operationId: randomUUID(),
+                },
+                owner.signal,
+              ),
+          );
+          handles.push([f.host, item]);
+          return item;
+        }),
+      );
+      const entering = permits.map(() => latch());
+      const joined = latch();
+      const activeOwners: AbortSignal[] = [];
+      const operations = permits.map((item, index) =>
+        own(
+          f.host.activate(
+            item,
+            async (active) => {
+              activeOwners[index] = active;
+              entering[index]!.resolve();
+              await joined.promise;
+            },
+            signal(),
+          ),
+        ),
+      );
+      await Promise.all(entering.map(({ promise }) => promise));
+      const entered = latch();
+      const allowResult = latch();
+      const store = PostgresPersonVmAdmissionStore.prototype;
+      const readBinding = store.readBinding;
+      const read = vi
+        .spyOn(store, 'readBinding')
+        .mockImplementationOnce(async function (
+          this: PostgresPersonVmAdmissionStore,
+          id,
+          active,
+        ) {
+          const observed = await readBinding.call(this, id, active);
+          entered.resolve();
+          await allowResult.promise;
+          expect(active.aborted).toBe(false);
+          return observed;
+        });
+      const notify = () => watchers.forEach((change) => change());
+      try {
+        notify();
+        await entered.promise;
+        expect(read).toHaveBeenCalledOnce();
+        const cancelled = Error('one permit cancelled');
+        owners[0]!.abort(cancelled);
+        expect(activeOwners[0]?.reason).toBe(cancelled);
+        expect(activeOwners.slice(1).every((active) => !active.aborted)).toBe(
+          true,
+        );
+        // Commit a new admission source while the older read result is still
+        // in flight, then deliver the raw hints to every permit observer.
+        const newSource = randomUUID();
+        await db`update person_virtual_machines
+          set admission_state=jsonb_set(admission_state,'{sourceId}',to_jsonb(${newSource}::text)),
+              admission_revision=admission_revision+1
+          where person_id=${f.binding.personId}`;
+        notify();
+        notify();
+        allowResult.resolve();
+        await vi.waitFor(() => {
+          for (const active of activeOwners.slice(1))
+            expect(active.reason).toMatchObject({ code: 'LEASE_LOST' });
+        });
+        expect(read).toHaveBeenCalledTimes(2);
+      } finally {
+        allowResult.resolve();
+        joined.resolve();
+        await Promise.allSettled(operations);
+        read.mockRestore();
+      }
+    });
 
     it('joins a stopped Gateway permit whose finish committed before the VM row was removed', async () => {
       const lost = Error('fixture lost the finish commit acknowledgement');

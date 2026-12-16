@@ -1,5 +1,5 @@
 import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
-import { brandMediaRelease } from '@allrice/contracts';
+import { accountMuxSeatStream, brandMediaRelease } from '@allrice/contracts';
 import { IdentityError } from '@allrice/database';
 import { pluginCarrierFixture } from '../../../../packages/dsh-web-composition/tests/fixtures/employee-plugin-carrier';
 import { createAccountReadLifetime } from '../../../../packages/dsh-web-composition/src/employee-account-read-lifetime';
@@ -602,6 +602,79 @@ it('silently repairs two transient history follows and keeps the next failure re
   });
   expect(socket.readyState).toBe(WebSocket.OPEN);
 });
+
+it.each(['session/follow', '$events'])(
+  'reopens the %s read on its released seat and leaves its sibling open',
+  (endpoint) => {
+    const f = fixture();
+    const socket = f.socket();
+    const visible = vi.fn();
+    socket.addEventListener('message', visible);
+    const receive = (frame: object) =>
+      socket.dispatchEvent(
+        new MessageEvent('message', { data: JSON.stringify(frame) }),
+      );
+    const control = (value: object) =>
+      receive({ type: 'item', streamId: accountMuxSeatStream, value });
+    control({ type: 'mux-seats', limit: 64 });
+    const open = (streamId: string) => ({
+      type: 'open',
+      endpoint: 'session/follow',
+      streamId,
+      payload: {
+        args: {
+          request: {
+            address: { kind: 'session', sessionId: f.first.nativeSessionId },
+          },
+        },
+      },
+    });
+    const opening = { ...open('opening'), endpoint };
+    const sibling = open('sibling');
+    socket.send(JSON.stringify(opening));
+    socket.send(JSON.stringify(sibling));
+    if (endpoint === '$events') {
+      receive({
+        type: 'item',
+        streamId: opening.streamId,
+        value: { type: 'ready' },
+      });
+      expect(visible).toHaveBeenCalledOnce();
+      visible.mockClear();
+    }
+    const failure = (streamId: string) =>
+      receive({
+        type: 'error',
+        streamId,
+        error: {
+          code: 'gateway/unavailable',
+          message: 'ENTRY_ACTION_UNAVAILABLE',
+          details: { stage: 'publication-read-unavailable' },
+        },
+      });
+    failure(opening.streamId);
+    expect(visible).not.toHaveBeenCalled();
+    expect(f.frames).toEqual([opening, sibling]);
+    control({ type: 'stream-released', streamId: opening.streamId });
+    expect(f.frames).toEqual([opening, sibling, opening]);
+    failure(opening.streamId);
+    socket.send(JSON.stringify({ type: 'cancel', streamId: opening.streamId }));
+    control({ type: 'stream-released', streamId: opening.streamId });
+    expect(f.frames).toEqual([
+      opening,
+      sibling,
+      opening,
+      { type: 'cancel', streamId: opening.streamId },
+    ]);
+    receive({
+      type: 'item',
+      streamId: sibling.streamId,
+      value: { stillOpen: true },
+    });
+    expect(visible).toHaveBeenCalledOnce();
+    expect(socket.readyState).toBe(WebSocket.OPEN);
+  },
+);
 
 it('retries an unavailable settings refresh after the first read and returns authority errors directly', async () => {
   vi.useFakeTimers();
@@ -1447,12 +1520,18 @@ describe('account workbench browser focus', () => {
     const created = { ...next, threadId: pending[0]!.operationId! };
     await publishDirectory([first, created]);
     pending[0]!.loseReceipt();
-    await firstTry;
-
-    const secondTry = expect(attempt()).rejects.toThrow('Session unavailable');
     await vi.waitFor(() => expect(pending).toHaveLength(2));
     expect(pending[1]!.operationId).toBe(created.threadId);
     pending[1]!.loseReceipt();
+    await firstTry;
+
+    const secondTry = expect(attempt()).rejects.toThrow('Session unavailable');
+    await vi.waitFor(() => expect(pending).toHaveLength(3));
+    expect(pending[2]!.operationId).toBe(created.threadId);
+    pending[2]!.loseReceipt();
+    await vi.waitFor(() => expect(pending).toHaveLength(4));
+    expect(pending[3]!.operationId).toBe(created.threadId);
+    pending[3]!.loseReceipt();
     await secondTry;
     await workbench.sidebar.management!.onSessionChanged({
       ...bootstrap.directory.workspace.sessions[0]!,
@@ -1462,10 +1541,10 @@ describe('account workbench browser focus', () => {
     await publishDirectory([first]);
 
     const thirdTry = attempt();
-    await vi.waitFor(() => expect(pending).toHaveLength(3));
-    const replacement = pending[2]!.operationId!;
+    await vi.waitFor(() => expect(pending).toHaveLength(5));
+    const replacement = pending[4]!.operationId!;
     expect(replacement).not.toBe(created.threadId);
-    pending[2]!.acknowledge(replacement, 100, [
+    pending[4]!.acknowledge(replacement, 100, [
       first,
       { ...next, threadId: replacement },
     ]);

@@ -1942,7 +1942,17 @@ export function createAccountWorkbenchBrowser(
       return { receipt, confirmed };
     }
     try {
-      let { receipt, confirmed } = await readSelection(selection, operationId);
+      let { receipt, confirmed } = await readSelection(
+        selection,
+        operationId,
+      ).catch((error: unknown) => {
+        active.throwIfAborted();
+        if (!operationId || !(error instanceof TemporarySelectionFailure))
+          throw error;
+        // The original UUID is also the persisted thread ID. A lost reply
+        // must read back this intent, never claim a second blank thread.
+        return readSelection(selection, operationId);
+      });
       active.throwIfAborted();
       if (receipt.directory.revision < directoryRevision) {
         // A newer catalog might omit an intervening withdrawal. Ask the Host
@@ -2652,6 +2662,14 @@ export function createAccountWorkbenchBrowser(
       payload: z.object({ args: z.looseObject({}) }),
     })
     .loose();
+  const projectionStream = z.object({
+    endpoint: z.enum([
+      '$events',
+      'workspace/follow',
+      'session/control',
+      'remoteAccess/follow',
+    ]),
+  });
 
   // Shared across the physical socket replacement for an opening follow.
   const followRetries = new Map<string, { until: number; attempts: number }>();
@@ -3502,7 +3520,18 @@ export function createAccountWorkbenchBrowser(
           // The deployed gateway uses this wire option to attest Host generation.
           displaySnapshots: '1',
         }).toString();
-        const follows = new Map<string, { address: string; opened: boolean }>();
+        const recoverableStreams = new Map<
+          string,
+          {
+            address: string;
+            sessionId?: string;
+            open: string;
+            journal?: true;
+            opened: boolean;
+            reopen?: true;
+          }
+        >();
+        let managedSeats = false;
         const frameHeader = z.object({
           type: z.string(),
           streamId: z.string().min(1).max(256),
@@ -3524,7 +3553,7 @@ export function createAccountWorkbenchBrowser(
             if (!header.success) return super.send(data);
             const { type, streamId } = header.data;
             if (type !== 'open') {
-              if (type === 'cancel') follows.delete(streamId);
+              if (type === 'cancel') recoverableStreams.delete(streamId);
               return seats.forward(streamId, type, data);
             }
             let sessionId: string | undefined;
@@ -3539,22 +3568,33 @@ export function createAccountWorkbenchBrowser(
                     : request.sessionId;
               }
               const { request } = frame.data.payload.args;
-              if (
-                request &&
-                typeof request === 'object' &&
-                'address' in request &&
-                request.address
-              )
-                follows.set(streamId, {
-                  address: JSON.stringify(request.address),
-                  opened: false,
-                });
               const teamThreadId =
                 teamSessions.size && nativeHistory(frame.data);
               if (teamThreadId)
                 data = JSON.stringify({
                   ...frame.data,
                   payload: { ...frame.data.payload, teamThreadId },
+                });
+              if (
+                request &&
+                typeof request === 'object' &&
+                'address' in request &&
+                request.address
+              )
+                recoverableStreams.set(streamId, {
+                  address: JSON.stringify(request.address),
+                  sessionId,
+                  open: data,
+                  journal: true,
+                  opened: false,
+                });
+            } else {
+              const projection = projectionStream.safeParse(decoded);
+              if (projection.success)
+                recoverableStreams.set(streamId, {
+                  address: projection.data.endpoint,
+                  open: data,
+                  opened: false,
                 });
             }
             return seats.open(streamId, sessionId, data);
@@ -3597,8 +3637,21 @@ export function createAccountWorkbenchBrowser(
                   if (frame.type !== 'item') return;
                   const control = muxSeatControl.safeParse(frame.value);
                   if (control.success) {
-                    if (control.data.type === 'mux-seats') seats.admit();
-                    else seats.release(control.data.streamId);
+                    if (control.data.type === 'mux-seats') {
+                      managedSeats = true;
+                      seats.admit();
+                    } else {
+                      const { streamId } = control.data;
+                      seats.release(streamId);
+                      const retry = recoverableStreams.get(streamId);
+                      if (
+                        retry?.reopen &&
+                        connecting.readyState === WebSocket.OPEN
+                      ) {
+                        delete retry.reopen;
+                        seats.open(streamId, retry.sessionId, retry.open);
+                      }
+                    }
                   }
                   return;
                 }
@@ -3606,29 +3659,31 @@ export function createAccountWorkbenchBrowser(
               } catch {
                 // DSH still owns carrier protocol failures.
               }
-              const follow = frame && follows.get(frame.streamId);
+              const follow = frame && recoverableStreams.get(frame.streamId);
               if (follow && frame) {
                 if (frame.type === 'item') {
                   follow.opened = true;
                 } else {
-                  follows.delete(frame.streamId);
                   if (
                     frame.type === 'error' &&
                     frame.error.code === 'gateway/unavailable' &&
                     frame.error.message === 'ENTRY_ACTION_UNAVAILABLE' &&
                     'stage' in frame.error.details &&
-                    [
-                      'follow-claim-timeout',
-                      'follow-pin-expired',
-                      'follow-host-busy',
-                    ].includes(String(frame.error.details.stage)) &&
+                    (frame.error.details.stage ===
+                      'publication-read-unavailable' ||
+                      (follow.journal &&
+                        [
+                          'follow-claim-timeout',
+                          'follow-pin-expired',
+                          'follow-host-busy',
+                        ].includes(String(frame.error.details.stage)))) &&
                     takeFollowRetry(follow.address)
                   ) {
                     event.stopImmediatePropagation();
-                    // An established DSH journal repairs its own cursor on
-                    // stream loss. Before its baseline, use DSH's carrier
-                    // reconnect to get a fresh authenticated opening read.
-                    if (follow.opened)
+                    // A live journal repairs its cursor. Shared projections
+                    // must keep their DSH consumer, including after baseline.
+                    if (follow.journal && follow.opened) {
+                      recoverableStreams.delete(frame.streamId);
                       connecting.dispatchEvent(
                         new MessageEvent('message', {
                           data: JSON.stringify({
@@ -3637,9 +3692,15 @@ export function createAccountWorkbenchBrowser(
                           }),
                         }),
                       );
-                    else connecting.close(4000, 'follow reconnect');
+                    } else if (managedSeats) {
+                      follow.reopen = true;
+                    } else {
+                      recoverableStreams.delete(frame.streamId);
+                      connecting.close(4000, 'follow reconnect');
+                    }
                     return;
                   }
+                  recoverableStreams.delete(frame.streamId);
                 }
               }
             }

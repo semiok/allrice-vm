@@ -18,6 +18,12 @@ export class AccountAuthorityLeaseBusy extends PersonVmError {
   }
 }
 
+export class AccountAuthorityReadDeadline extends DOMException {
+  constructor() {
+    super('Account authority read deadline', 'TimeoutError');
+  }
+}
+
 function authorityConnectionBusy(error: unknown) {
   if (isModelConnectionClosed(error) || postgresShortReadErrorCode(error))
     return true;
@@ -72,24 +78,42 @@ export function accountAuthorityTemporarilyUnavailable(error: unknown) {
 
 export function awaitAccountAuthorityRead<T>(
   signal: AbortSignal,
-  read: () => Promise<T>,
+  read: (active: AbortSignal, remainingMs: () => number) => Promise<T>,
   retry = accountAuthorityTemporarilyUnavailable,
 ) {
   return withConnectionReadRetryBudget(async (spend) => {
-    let waiting = signal;
+    // One lifetime across checkout, retries and the connection retry budget.
+    // Match the short-read operation bound and inherit any earlier caller abort.
+    const timeoutMs = 5_000;
+    const deadline = performance.now() + timeoutMs;
+    const expired = new AccountAuthorityReadDeadline();
+    using lifetime = createLinkedAbortSignal([signal], {
+      timeoutMs,
+      timeoutReason: expired,
+    });
+    let waiting = lifetime.signal;
     let budget: ModelDispatchRetryBudget | undefined;
     let retryLifetime: LinkedAbortSignal | undefined;
+    const remainingMs = () => {
+      waiting.throwIfAborted();
+      budget?.assertCurrent();
+      const ms = Math.ceil(deadline - performance.now());
+      if (ms <= 0) throw expired;
+      return ms;
+    };
     try {
       for (;;) {
-        waiting.throwIfAborted();
-        budget?.assertCurrent();
+        remainingMs();
         try {
-          const result = await read();
+          const result = await read(waiting, remainingMs);
+          // The owner must check the budget before publishing. A commit
+          // witness can settle later and still describes the original result.
           signal.throwIfAborted();
           return result;
         } catch (error) {
           signal.throwIfAborted();
           if (!retry(error)) throw error;
+          remainingMs();
           if (isModelConnectionClosed(error) && !spend()) throw error;
           if (
             !budget &&
@@ -97,10 +121,12 @@ export function awaitAccountAuthorityRead<T>(
             error.retryBudget
           ) {
             budget = error.retryBudget;
-            retryLifetime = createLinkedAbortSignal([signal, budget.signal]);
+            retryLifetime = createLinkedAbortSignal([
+              lifetime.signal,
+              budget.signal,
+            ]);
             waiting = retryLifetime.signal;
-            waiting.throwIfAborted();
-            budget.assertCurrent();
+            remainingMs();
           }
           // These reads have no side effects. Recheck the exact grant after the
           // temporary deadline or physical lease, without forwarding any bytes.
@@ -124,17 +150,25 @@ export function awaitAccountAuthorityRead<T>(
  * rejected authority to the caller. */
 export function awaitAccountVmShortRead<T>(
   signal: AbortSignal,
-  read: () => Promise<T>,
+  read: (active: AbortSignal) => Promise<T>,
 ) {
   let retryAvailable = true;
-  return awaitAccountAuthorityRead(signal, read, (error) => {
-    if (
-      !retryAvailable ||
-      accountVmShortReadPoolBusy(error) ||
-      !authorityConnectionBusy(error)
-    )
-      return false;
-    retryAvailable = false;
-    return true;
-  });
+  return awaitAccountAuthorityRead(
+    signal,
+    async (active, remainingMs) => {
+      const result = await read(active);
+      remainingMs();
+      return result;
+    },
+    (error) => {
+      if (
+        !retryAvailable ||
+        accountVmShortReadPoolBusy(error) ||
+        !authorityConnectionBusy(error)
+      )
+        return false;
+      retryAvailable = false;
+      return true;
+    },
+  );
 }
