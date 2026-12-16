@@ -32,6 +32,12 @@ export function installAccountUnknownToolOutcomeGuard(ctx: Context) {
     { number: number; agents: WeakMap<Agent, InFlightTools> }
   >();
 
+  function noteOutcome(exec: ToolExecution, result: ToolExecutionResult) {
+    if (!exec.agent || !outcomeUnknown(exec, result)) return;
+    const tools = turns.get(exec.agent.session)?.agents.get(exec.agent);
+    if (tools?.pending.has(exec.token)) tools.unknown = true;
+  }
+
   ctx.on(
     'session/event',
     (session, event) => {
@@ -71,7 +77,7 @@ export function installAccountUnknownToolOutcomeGuard(ctx: Context) {
       const result = await next();
       // Parallel dispatch can finish before the native scheduler publishes
       // results in call order. Block dispatch as soon as uncertainty is known.
-      if (outcomeUnknown(exec, result)) tools.unknown = true;
+      noteOutcome(exec, result);
       return result;
     },
     { prepend: true },
@@ -95,4 +101,5 @@ export function installAccountUnknownToolOutcomeGuard(ctx: Context) {
     },
     { global: true },
   );
+  return noteOutcome;
 }

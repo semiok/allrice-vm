@@ -540,8 +540,8 @@ async function lockHistoricalDisclosures(
   signal: AbortSignal,
 ) {
   signal.throwIfAborted();
-  const allowedMembers = new Set<string>();
-  if (!members.length) return allowedMembers;
+  const decisions = new Map<string, 'allowed' | 'frozen'>();
+  if (!members.length) return decisions;
   // Only the login varies across reports. Its live row is pinned separately.
   const principal = await readContentPrincipal(
     {
@@ -552,7 +552,7 @@ async function lockHistoricalDisclosures(
     tx,
     true,
   );
-  if (!principal?.writable) return allowedMembers;
+  if (!principal?.writable) return decisions;
 
   const workspaces = [
     ...new Set(members.map(({ workspaceId }) => workspaceId)),
@@ -577,19 +577,22 @@ async function lockHistoricalDisclosures(
     nativeIds,
     signal,
   );
-  if (frozenIds.length) throw new DEntryA2WriteFrozenError();
   const allowed = new Set(allowedIds);
+  const frozen = new Set(frozenIds);
   for (const member of members) {
     const bound = roots.get(member.nativeSessionId);
     if (
-      allowed.has(member.nativeSessionId) &&
-      bound?.threadId === member.threadId &&
-      bound.workspaceId === member.workspaceId &&
-      bound.employeeInstanceId === member.employeeInstanceId
+      bound?.threadId !== member.threadId ||
+      bound.workspaceId !== member.workspaceId ||
+      bound.employeeInstanceId !== member.employeeInstanceId
     )
-      allowedMembers.add(member.id);
+      continue;
+    if (allowed.has(member.nativeSessionId))
+      decisions.set(member.id, 'allowed');
+    else if (frozen.has(member.nativeSessionId))
+      decisions.set(member.id, 'frozen');
   }
-  return allowedMembers;
+  return decisions;
 }
 
 async function pinHistoricalAuthority(
@@ -602,18 +605,14 @@ async function pinHistoricalAuthority(
   signal: AbortSignal,
   currentLoginSessionId: string | undefined,
   deny: () => never,
-  precheckedLoginDeadline?: number,
 ) {
   signal.throwIfAborted();
   let currentLoginDeadline: number | undefined;
   if (reports.length && currentLoginSessionId) {
-    currentLoginDeadline =
-      precheckedLoginDeadline ??
-      (
-        await lockHistoricalLoginDeadlines(tx, host.personId, [
-          currentLoginSessionId,
-        ])
-      ).get(currentLoginSessionId);
+    const deadlines = await lockHistoricalLoginDeadlines(tx, host.personId, [
+      currentLoginSessionId,
+    ]);
+    currentLoginDeadline = deadlines.get(currentLoginSessionId);
     // A revoked caller cannot revoke otherwise sound historical provenance.
     if (currentLoginDeadline === undefined) return deny();
   }
@@ -670,7 +669,7 @@ async function pinHistoricalAuthority(
           },
         ];
   });
-  const allowed = await lockHistoricalDisclosures(
+  const decisions = await lockHistoricalDisclosures(
     tx,
     host,
     root,
@@ -678,11 +677,15 @@ async function pinHistoricalAuthority(
     signal,
   );
   const authorized = new Map<TeamHistoryReturn, HistoryAuthority>();
-  for (const { report, members, deadline, loginSessionId } of candidates)
-    if (members.every(({ id }) => allowed.has(id)))
-      authorized.set(report, { deadline, loginSessionId });
+  const frozen = new Set<TeamHistoryReturn>();
+  for (const { report, members, deadline, loginSessionId } of candidates) {
+    const verdicts = members.map(({ id }) => decisions.get(id));
+    if (verdicts.includes(undefined)) continue;
+    if (verdicts.includes('frozen')) frozen.add(report);
+    else authorized.set(report, { deadline, loginSessionId });
+  }
   signal.throwIfAborted();
-  return { currentLoginDeadline, authorized, subjects };
+  return { currentLoginDeadline, authorized, frozen, subjects };
 }
 
 /** Revalidate one sealed report through the same transaction and lock order
@@ -695,9 +698,8 @@ export async function assertHistoricalAccountTeamReturn(
   report: TeamHistoryReturn,
   signal: AbortSignal,
   currentLoginSessionId?: string,
-  precheckedLoginDeadline?: number,
 ) {
-  const { authorized } = await pinHistoricalAuthority(
+  const { authorized, frozen } = await pinHistoricalAuthority(
     tx,
     host,
     root,
@@ -707,8 +709,8 @@ export async function assertHistoricalAccountTeamReturn(
     signal,
     currentLoginSessionId,
     historyDenied,
-    precheckedLoginDeadline,
   );
+  if (frozen.has(report)) throw new DEntryA2WriteFrozenError();
   const authority = authorized.get(report);
   if (!authority || performance.now() >= authority.deadline)
     return historyDenied();
@@ -817,7 +819,7 @@ export async function lockAccountTeamHistory(
   }
   const uniqueSubjects = [...new Set(history.subjects)].sort();
   const reports = history.returns ?? [];
-  const { authorized, currentLoginDeadline, subjects } =
+  const { authorized, currentLoginDeadline, frozen, subjects } =
     await pinHistoricalAuthority(
       tx,
       host,
@@ -836,6 +838,7 @@ export async function lockAccountTeamHistory(
   const deadlines: { runId: string; deadline: number }[] = [];
   const historyLogins = new Set<string>();
   for (const report of reports) {
+    if (frozen.has(report)) continue;
     const authority = authorized.get(report);
     if (!authority) recordRevocation('returns', report.runId);
     else {
@@ -845,6 +848,8 @@ export async function lockAccountTeamHistory(
     }
   }
   signal.throwIfAborted();
+  // Retry temporary freezes while publishing confirmed exclusions from other runs.
+  if (frozen.size) throw new DEntryA2WriteFrozenError();
   if (rejected) return deny();
   if (transactionLoginId) {
     historyLogins.add(transactionLoginId);

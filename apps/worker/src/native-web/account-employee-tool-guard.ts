@@ -1397,7 +1397,7 @@ export function installAccountEmployeeToolGuard(
     writes?: AccountEmployeeWriteObservation;
   } & AssemblyReads,
 ) {
-  if (options) installAccountUnknownToolOutcomeGuard(ctx);
+  const noteToolOutcome = options && installAccountUnknownToolOutcomeGuard(ctx);
   const writes = options?.writes;
   const scheduleDefinition =
     options && writes?.registerSchedule && writes.discard
@@ -2909,7 +2909,7 @@ export function installAccountEmployeeToolGuard(
         if (approved(exec.agent, exec.name)?.definition !== access.definition)
           throw Error(unavailable);
       };
-      const dispatch = () => {
+      const dispatch = async () => {
         exec.signal.throwIfAborted();
         active.throwIfAborted();
         // DSH passes an absolute path to ShellExecutor after resolving the
@@ -2943,7 +2943,11 @@ export function installAccountEmployeeToolGuard(
           if ('timeoutMs' in args)
             assertShellTimeout(args.timeoutMs, options.shellInputError);
         }
-        return load ? load(next) : next();
+        const result = await (load ? load(next) : next());
+        // A delivery-time denial can hide the result from the model but
+        // cannot turn an uncertain side effect into a safe retry.
+        noteToolOutcome?.(exec, result);
+        return result;
       };
       if (vocational || epoch || (access.ant && usesToolLease(access.agent))) {
         // This capability check and dispatch share the read above. Supervision

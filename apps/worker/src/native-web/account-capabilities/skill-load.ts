@@ -441,11 +441,42 @@ export function installSkillLoadGuard(
       lane.settled = new Promise<void>((done) => {
         release = done;
       });
+      let repeatedManagedRevision: string | undefined;
       try {
         await previous;
         if (!sameContext()) return invalid();
         invocation.throwIfAborted();
-        return await authorize((next) => executeCurrent(agent, current, next));
+        const result = await authorize((next) =>
+          executeCurrent(agent, current, next),
+        );
+        if (
+          !repeatedManagedRevision ||
+          !result.isError ||
+          result.error.info?.code !== 'SKILL_ALREADY_LOADED'
+        )
+          return result;
+        // The outer authority check may have awaited a binding or capability
+        // read. The principal treats a repeat as an error and does not recheck it.
+        const live = await ctx
+          .get('allricePrincipal')
+          ?.skills.readCurrent(agent, invocation);
+        invocation.throwIfAborted();
+        if (
+          !sameContext() ||
+          !live ||
+          live.changed.aborted ||
+          !live.entries.some(
+            (entry) =>
+              entry.name === name &&
+              entry.modelInvocable &&
+              entry.revision === repeatedManagedRevision,
+          )
+        )
+          return loadFailure(
+            '技能版本或授权已变化，请核对当前技能目录后重新加载。',
+            'SKILL_LOAD_CONTEXT',
+          );
+        return result;
       } finally {
         release();
       }
@@ -498,8 +529,10 @@ export function installSkillLoadGuard(
                   proof.local === (managed ? undefined : true) &&
                   proof.revision === revision,
               )
-            )
+            ) {
+              if (managed) repeatedManagedRevision = revision;
               return loadFailure(repeatMessage, 'SKILL_ALREADY_LOADED');
+            }
           }
         }
 

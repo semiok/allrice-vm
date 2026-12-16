@@ -27,6 +27,7 @@ import {
   createSession,
   dEntryReleasePolicyKey,
   dEntryTeamReturnRequestId,
+  DEntryA2WriteFrozenError,
   isDEntryNativeRunJournalCurrent,
   listDEntryNativeRunCandidates,
   manageOfficialVocationalSkill,
@@ -924,6 +925,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   }));
                 } else {
                   expect(skillBatch.childCalls).toBe(2);
+                  if (missing)
+                    for (const toolCallId of callIds.slice(1))
+                      expect(input.messages).toContainEqual(
+                        expect.objectContaining({
+                          role: 'tool',
+                          toolCallId,
+                          isError: true,
+                          content: [
+                            expect.objectContaining({
+                              text: expect.stringContaining(
+                                'skill "missing-fixture-skill" is unknown or no longer available',
+                              ),
+                            }),
+                          ],
+                        }),
+                      );
                   chunks = [
                     {
                       type: 'text-delta',
@@ -2064,6 +2081,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         userInvocable: true,
         modelInvocable: true,
       }));
+      let revokeDuringDelivery = false;
+      let authorityReadsDuringRace = 0;
       const reads: string[] = [];
       function skillScope(scopeId: string, participant: typeof lead) {
         const abort = new AbortController();
@@ -2140,6 +2159,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           active.throwIfAborted();
           const binding = bindings.get(agent.id);
           if (!binding) throw Error('Unknown Team fixture agent');
+          if (revokeDuringDelivery && ++authorityReadsDuringRace === 2) {
+            catalog[0]!.modelInvocable = false;
+            for (const scope of scopes.values())
+              scope.skills.receive({ type: 'skills-changed' });
+          }
           return { binding, revoked: lifetime.signal };
         },
         linux: {
@@ -2158,6 +2182,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       const loaded = names.map(() => ToolCallId(randomUUID()));
       const repeated = names.map(() => ToolCallId(randomUUID()));
+      const racingCall = ToolCallId(randomUUID());
       const returns: GatewayModelInput[] = [];
       let leadRequests = 0;
       const upstreamError = deferred<never>();
@@ -2178,7 +2203,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ? loaded
               : requestNumber === 3
                 ? repeated
-                : undefined;
+                : requestNumber === 5
+                  ? [racingCall]
+                  : undefined;
           const frames = callIds
             ? callIds.flatMap((id, index) => {
                 const call = {
@@ -2516,6 +2543,51 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       );
       expect(reads).toEqual(names);
 
+      revokeDuringDelivery = true;
+      const racePrompt = 'Recheck the first skill';
+      const race = await queue.enqueuePrompt(
+        context,
+        lead.binding,
+        {
+          requestId: randomUUID(),
+          input: { text: racePrompt },
+        },
+        signal,
+      );
+      const raceTask = await arm(race.id);
+      const raceReceipt = await offer(raceTask, leadAgent, lead, racePrompt);
+      await runState(raceTask, 'succeeded');
+      expect(
+        await queue.terminal(
+          host,
+          raceTask,
+          'succeeded',
+          raceReceipt.receiptId,
+          raceReceipt,
+        ),
+      ).toBe(true);
+      expect(authorityReadsDuringRace).toBe(2);
+      expect(reads).toEqual(names);
+      expect(
+        leadAgent.session
+          .snapshotEvents()
+          .find(
+            (event) =>
+              event.type === 'tool/result' &&
+              event.data.message.toolCallId === racingCall,
+          ),
+      ).toMatchObject({
+        data: {
+          message: { isError: true },
+          error: { code: 'SKILL_LOAD_CONTEXT' },
+        },
+      });
+      expect(returns.at(-1)?.messages).not.toContainEqual(
+        expect.objectContaining({
+          toolCallId: loaded[0],
+        }),
+      );
+
       // The first sample uses the real accepted report above. Seed more terminal
       // histories with distinct run/member pairs and two original login sessions.
       const anotherLogin = await createSession(user);
@@ -2652,6 +2724,26 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ['returns', dismissed.runId],
         ['returns', changed.runId],
       ]);
+      const frozen = extra[2]!;
+      const frozenEmployee = member.binding.employeeInstanceId;
+      await db`insert into allrice_d_entry_a2_revocation_freezes
+        (organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+        values (${org},'instance',${workspace},${frozenEmployee},1,clock_timestamp()+interval '1 minute')`;
+      try {
+        for (const pair of [
+          [dismissed, frozen],
+          [frozen, dismissed],
+        ]) {
+          exclude.mockClear();
+          await expect(checkHistory(pair, { exclude })).rejects.toBeInstanceOf(
+            DEntryA2WriteFrozenError,
+          );
+          expect(exclude.mock.calls).toEqual([['returns', dismissed.runId]]);
+        }
+      } finally {
+        await db`delete from allrice_d_entry_a2_revocation_freezes
+          where organization_id=${org} and scope_kind='instance' and subject_id=${frozenEmployee}`;
+      }
       await checkHistory([prepared.history, extra[2]!], {
         currentLoginSessionId: loginId,
       });

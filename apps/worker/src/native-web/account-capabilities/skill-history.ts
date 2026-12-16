@@ -910,6 +910,14 @@ export function projectSkillHistory(
       const pair = pending.get(message.toolCallId);
       if (!pair) continue;
       pair.blocked ||= !visible(message);
+      const skillLoad = message.id && history.skillLoads.get(message.id);
+      if (
+        skillLoad &&
+        (skillLoad.callId !== message.toolCallId ||
+          skillLoad.assistantId !== pair.skill?.assistantId ||
+          skillCallName(pair.skill.arguments) !== skillLoad.name)
+      )
+        pair.blocked = true;
       const receipt = message.id && history.replayableSchedules.get(message.id);
       if (
         pair.blocked &&
@@ -978,26 +986,28 @@ export function projectSkillHistory(
       continue;
     }
     const pair = results.get(message);
-    if (!visible(message) || pair?.blocked) {
+    const receipt =
+      message.role === 'tool' && message.id
+        ? history.skillLoads.get(message.id)
+        : undefined;
+    if (!visible(message) || pair?.blocked || (receipt && !pair)) {
       messages ??= request.messages.slice(0, index);
       continue;
     }
     if (
+      receipt &&
       message.role === 'tool' &&
+      message.id &&
       !message.isError &&
-      pair?.skill &&
-      message.id
-    ) {
-      const receipt = history.skillLoads.get(message.id);
-      if (
-        receipt &&
-        receipt.callId === message.toolCallId &&
-        receipt.assistantId === pair.skill.assistantId &&
-        skillCallName(pair.skill.arguments) === receipt.name &&
-        skillContentDigest(message.content) === receipt.digest
-      )
-        skillLoads.set(message.id, receipt);
-    }
+      // The Host may rewrite file locators before sending provider bytes.
+      !message.content.some(
+        (block) =>
+          block.type === 'text' &&
+          block.text.includes('[allrice-file:v1:'),
+      ) &&
+      skillContentDigest(message.content) === receipt.digest
+    )
+      skillLoads.set(message.id, receipt);
     if (
       message.role === 'assistant' &&
       message.content.some(

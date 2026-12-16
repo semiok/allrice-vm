@@ -5044,7 +5044,8 @@ it('reads a vocational binding once before dispatch and rechecks before delivery
   await ctx.plugin(SystemPrompt, {});
   await ctx.plugin(ToolRuntime, {});
   const id = SessionId('vocational-root');
-  const agent = { id, session: { id, header: {} } } as unknown as Agent;
+  const cancel = vi.fn();
+  const agent = { id, session: { id, header: {} }, cancel } as unknown as Agent;
   const lifetime = new AbortController();
   let revoked = new AbortController();
   const binding = {
@@ -5132,6 +5133,44 @@ it('reads a vocational binding once before dispatch and rechecks before delivery
     });
     expect(readCurrent).toHaveBeenCalledTimes(2);
     expect(execute).toHaveBeenCalledTimes(2);
+    // A rejected protected delivery must not erase an unknown write outcome.
+    ctx.emit('session/event', agent.session, {
+      type: 'turn/start',
+      data: { turn: 1 },
+    } as SessionEvent);
+    const checkingDelivery = deferred();
+    const rejectDelivery = deferred();
+    try {
+      execute.mockRejectedValueOnce(
+        new HarnessError('verify the existing write', 'TOOL_OUTCOME_UNKNOWN'),
+      );
+      readCurrent.mockClear();
+      readCurrent
+        .mockImplementationOnce(readCurrent.getMockImplementation()!)
+        .mockImplementationOnce(async () => {
+          checkingDelivery.resolve();
+          await rejectDelivery.promise;
+          throw Error('lost live authority before delivery');
+        });
+      const uncertain = call();
+      await checkingDelivery.promise;
+      await expect(call()).resolves.toMatchObject({
+        error: { info: { code: 'TOOL_OUTCOME_UNKNOWN' } },
+      });
+      expect(cancel).not.toHaveBeenCalled();
+      rejectDelivery.resolve();
+      expect(await uncertain).toMatchObject({
+        error: { message: 'lost live authority before delivery' },
+      });
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(
+        { kind: 'hook', reason: 'TOOL_OUTCOME_UNKNOWN' },
+        { keepInbox: true },
+      );
+      expect(execute).toHaveBeenCalledTimes(3);
+      expect(readCurrent).toHaveBeenCalledTimes(2);
+    } finally {
+      rejectDelivery.resolve();
+    }
   } finally {
     lifetime.abort();
     await ctx.fiber.dispose();
