@@ -4244,6 +4244,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             details?: unknown;
             wireOk?: boolean;
             wireFailure?: string;
+            catalogFailure?: string;
           }> = [];
           const recordReply = z.object({
             type: z.literal('server-response'),
@@ -4338,8 +4339,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (endpoint === 'session/modelCatalog' && reply.success)
               browserModelCatalog = reply.data.result;
             if (!reply.success) call.wireFailure = 'bad-envelope';
-            else if (!reply.data.result.ok)
+            else if (!reply.data.result.ok) {
               call.wireFailure = reply.data.result.error?.code;
+              if (endpoint === 'session/list')
+                call.catalogFailure = reply.data.result.error?.message.slice(
+                  0,
+                  160,
+                );
+            }
             call.wireOk =
               reply.success &&
               reply.data.rpcId === request.rpcId &&

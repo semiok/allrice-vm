@@ -340,6 +340,39 @@ function browserPublication(
 const sessionListResult =
   SESSION_REMOTE.methods['session/list'].result.create();
 
+async function readSessionCatalog(
+  rpcId: string,
+  capture: CapturedPublication,
+  invoke: (recheck?: true) => Promise<Response>,
+) {
+  let proof = { ...capture, sources: [...capture.sources] };
+  let reply = await publicationCapture.run(proof, () => invoke());
+  let bytes: Buffer | undefined;
+  if (
+    reply.ok &&
+    reply.headers.get('content-type') === 'application/json' &&
+    !accountResponseGuard.has(reply)
+  ) {
+    bytes = Buffer.from(await reply.arrayBuffer());
+    const frame = serverResponseSchema.parse(
+      JSON.parse(bytes.toString('utf8')),
+    );
+    if (
+      frame.rpcId === rpcId &&
+      !frame.result.ok &&
+      frame.result.error.code === 'gateway/internal'
+    ) {
+      // Acquire a new catalog receipt using current authority. The failed
+      // read's sources cannot authorize publication of the new snapshot.
+      proof = { ...capture, sources: [...capture.sources] };
+      reply = await publicationCapture.run(proof, () => invoke(true));
+      bytes = undefined;
+    }
+  }
+  Object.assign(capture, proof);
+  return { reply, bytes };
+}
+
 async function writeObservedSessionList(
   bytes: Buffer,
   loginId: string | undefined,
@@ -1759,12 +1792,9 @@ export function createDEntryAccountWorkbenchHandlers(
       const rpc = operation === 'rpc' ? inputs.rpc.parse(body) : undefined;
       const delegation =
         operation === 'delegation' ? inputs.delegation.parse(body) : undefined;
-      if (
-        rpc &&
-        clientRequestSchema.parse(JSON.parse(rpc.envelope)).method !==
-          rpc.endpoint
-      )
-        throw denied();
+      const rpcMessage =
+        rpc && clientRequestSchema.parse(JSON.parse(rpc.envelope));
+      if (rpc && rpcMessage?.method !== rpc.endpoint) throw denied();
       if (rpc?.endpoint === 'allrice-ant-collab/read')
         teamRead = { began: performance.now(), phase: 'document' };
       // Join admitted session and appearance writes even if the browser leaves.
@@ -2412,13 +2442,35 @@ export function createDEntryAccountWorkbenchHandlers(
           }
           throw steerError;
         }
-      } else if (rpc) {
+      } else if (rpc && rpcMessage) {
         // The Team control records its own phases while it owns the request.
         if (teamRead) teamRead.phase = undefined;
-        const reply =
-          promptReceiptDeadline === undefined
-            ? await document.rpc(login, rpc, active)
-            : await document.rpc(login, rpc, active, promptReceiptDeadline);
+        const { reply, bytes: catalogBytes } =
+          rpc.endpoint === 'session/list'
+            ? await readSessionCatalog(
+                rpcMessage.rpcId,
+                capture,
+                async (recheck) => {
+                  const checked = recheck
+                    ? await awaitAccountAuthorityRead(active, (reading) =>
+                        current(reading),
+                      )
+                    : login;
+                  return document.rpc(checked, rpc, active);
+                },
+              )
+            : {
+                reply:
+                  promptReceiptDeadline === undefined
+                    ? await document.rpc(login, rpc, active)
+                    : await document.rpc(
+                        login,
+                        rpc,
+                        active,
+                        promptReceiptDeadline,
+                      ),
+                bytes: undefined,
+              };
         measure('receipt', reply.status);
         if (teamRead) teamRead.phase = 'delivery';
         const guard = accountResponseGuard.get(reply);
@@ -2437,7 +2489,7 @@ export function createDEntryAccountWorkbenchHandlers(
             !contentType.startsWith('multipart/form-data; boundary=')
           )
             throw unavailable();
-          const bytes = Buffer.from(await reply.arrayBuffer());
+          const bytes = catalogBytes ?? Buffer.from(await reply.arrayBuffer());
           const checked = await awaitAccountAuthorityRead(active, (reading) =>
             current(reading),
           );
