@@ -17,6 +17,7 @@ import {
 } from './employee-plugin-carrier-http';
 import type { EmployeePluginScope } from './employee-plugin-carrier-authority';
 import {
+  readIndustryPackCatalog,
   readScopedIndustryPacks,
   subscribeIndustryPackChanges,
 } from './employee-science-pack-http';
@@ -344,7 +345,7 @@ export function watchGuideIndustry(
     reading = controller;
     const attempt = AbortSignal.any([signal, controller.signal]);
     try {
-      const { packs } = await readScopedIndustryPacks(scope, attempt);
+      const { packs } = await readIndustryPackCatalog(scope, attempt);
       if (attempt.aborted || !view.current()) return;
       publish(
         readEnabled(packs).map((pack) => ({

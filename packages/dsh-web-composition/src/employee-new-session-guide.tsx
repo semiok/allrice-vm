@@ -8,7 +8,7 @@ import {
   type DEntrySelectionInput,
 } from '@allrice/contracts';
 import { subagentPlugin } from '@allrice/contracts/employee-application-plugin';
-import { BackButton, Button } from '@allrice/ui/workbench';
+import { BackButton, Button, StatusNotice } from '@allrice/ui/workbench';
 import { noteAccountGuidePreparation } from '../../../apps/web/lib/d-entry/account-workbench-timing';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
@@ -292,7 +292,6 @@ export function bindEmployeeNewSessionGuide(
     ) {
       const scoped = sources.catalogScope(target, signal);
       if (!scoped) return;
-      const stop = cache.watch(scoped.key, scoped.signal, target);
       const report = () => {
         const { teamStatus, teamAllowed } = cache.get(
           scoped.key,
@@ -305,14 +304,7 @@ export function bindEmployeeNewSessionGuide(
         );
       };
       const off = cache.subscribe(report);
-      signal.addEventListener(
-        'abort',
-        () => {
-          off();
-          stop?.();
-        },
-        { once: true },
-      );
+      signal.addEventListener('abort', off, { once: true });
       report();
     },
     renderDraft(draft: DraftGuideInput) {
@@ -986,6 +978,10 @@ function NewSessionGuide({
                       role="status"
                       aria-label="正在加载工作台引导"
                     />
+                  ) : draftCatalogState === 'unavailable' ? (
+                    <StatusNotice tone="neutral">
+                      暂时无法加载工作台引导。
+                    </StatusNotice>
                   ) : (
                     grid
                   )}

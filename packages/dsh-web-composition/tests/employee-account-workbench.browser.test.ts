@@ -13139,7 +13139,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const industryReply = Promise.withResolvers<void>();
           const packRoute = '**/api/v1/me/industry-packs?*';
           const pack = materialsSciencePackRelease;
+          let coldPackRead = false;
           const fillPack = async (route: Route) => {
+            coldPackRead = true;
             await industryReply.promise;
             await route.fulfill({
               json: {
@@ -13222,6 +13224,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
             await authorized.click();
             expect(await picker.innerText()).toMatch(/OpenAI API.*High/);
+            await expect.poll(() => coldPackRead).toBe(true);
+            expect(
+              await catalogBox.getAttribute('data-guide-catalog-state'),
+            ).toBe('loading');
             expect(await newDraft.locator('[data-guide-page]').count()).toBe(0);
             industryReply.resolve();
             await newDraft.locator('[data-guide-pages="3"]').waitFor();
