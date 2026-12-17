@@ -46,6 +46,10 @@ const externals = [
 ];
 const galleryCss =
   'body{margin:0;background:var(--dsw-alias-bg-base);color:var(--dsw-alias-label-primary)}';
+const dshMaskColor = {
+  light: 'rgba(0, 0, 0, 0.24)',
+  dark: 'rgba(0, 0, 0, 0.5)',
+};
 
 async function freePort() {
   const server = createServer().listen({ host: '127.0.0.1', port: 0 });
@@ -495,11 +499,23 @@ async function queryContract(page: Page) {
   await expect.poll(() => probe.textContent()).toBe('second grant');
 }
 
-async function nativeDialogHandoff(page: Page) {
+async function nativeDialogHandoff(
+  page: Page,
+  mode: keyof typeof dshMaskColor,
+) {
   const trigger = page.getByRole('button', { name: '原生对话框', exact: true });
   await trigger.click();
   const native = page.getByRole('dialog', { name: '原生对话框' });
   await native.waitFor();
+  expect(
+    await native.evaluate((el) => {
+      const mask = el.previousElementSibling!;
+      return {
+        background: getComputedStyle(mask, '::after').backgroundColor,
+        filter: getComputedStyle(mask).backdropFilter,
+      };
+    }),
+  ).toEqual({ background: dshMaskColor[mode], filter: 'none' });
   await expect
     .poll(() => native.evaluate((el) => el.contains(document.activeElement)))
     .toBe(true);
@@ -515,6 +531,7 @@ async function dialogContract(
   directory: string,
   name: string,
   size: number,
+  mode: keyof typeof dshMaskColor,
 ) {
   const trigger = page.getByRole('button', { name: '能力详情', exact: true });
   await trigger.click();
@@ -538,6 +555,26 @@ async function dialogContract(
   expect(dimensions.background).not.toBe('rgba(0, 0, 0, 0)');
   expect(dimensions.token.trim()).not.toBe('');
   expect(dimensions.motion).toBe('0s');
+  const mask = page.locator('[data-slot="workbench-dialog-backdrop"]');
+  expect(
+    await mask.evaluate((el) => {
+      const style = getComputedStyle(el);
+      return {
+        background: style.backgroundColor,
+        filter: style.backdropFilter,
+      };
+    }),
+  ).toEqual({ background: dshMaskColor[mode], filter: 'none' });
+  expect(
+    await mask.evaluate((el) => {
+      document.body.style.setProperty('--dsw-mask-blur', 'saturate(0.8)');
+      try {
+        return getComputedStyle(el).backdropFilter;
+      } finally {
+        document.body.style.removeProperty('--dsw-mask-blur');
+      }
+    }),
+  ).toBe('saturate(0.8)');
   await page.screenshot({ path: join(directory, name + '-dialog.png') });
 
   const session = await page.context().newCDPSession(page);
@@ -673,9 +710,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                   await page.screenshot({
                     path: join(evidence, name + '.png'),
                   });
-                  if (native && size === 1440) await nativeDialogHandoff(page);
-                  await dialogContract(page, evidence, name, size);
-                  if (native && size === 1440) await nativeDialogHandoff(page);
+                  if (native && size === 1440)
+                    await nativeDialogHandoff(page, mode);
+                  await dialogContract(page, evidence, name, size, mode);
+                  if (native && size === 1440)
+                    await nativeDialogHandoff(page, mode);
                   const card = page.getByRole('article', { name: '资料整理' });
                   backgrounds.push(
                     await card.evaluate(

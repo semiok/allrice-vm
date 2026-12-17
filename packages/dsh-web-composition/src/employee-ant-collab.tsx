@@ -2,6 +2,7 @@ import { useSyncExternalStore } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import { Switch, Toast } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { AccountAntCollabViewState } from '@allrice/contracts';
+import { employeeChoice } from '../../../apps/web/app/chatflow/employee-instances';
 import styles from './employee-ant-collab.module.css';
 import {
   requestTeamTaskPlugin,
@@ -36,6 +37,7 @@ export interface EmployeeTeamTaskDock {
     installed: boolean;
     granted: boolean;
     historyGrant: boolean | undefined;
+    showPendingTrigger: boolean;
     retryable: boolean;
     enabled: boolean | undefined;
     busy: boolean;
@@ -84,6 +86,20 @@ export function bindEmployeeAntCollab(
   const rootViews = new Map<string, Verified>();
   const grantedEmployees = new Set<string>();
   const invalidatedViews = new Set<string>();
+  const workbench = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+  const documentAuthority =
+    workbench &&
+    AbortSignal.any([
+      workbench.signal,
+      workbench.queryReadAuthority?.() ?? workbench.signal,
+    ]);
+  let triggerAppearance:
+    | {
+        scope: { account: string; login: string; key: string };
+        root: EmployeeAccountActiveRoot['root'];
+        authority: AbortSignal;
+      }
+    | undefined;
   const composerIntents = new Map<string, ComposerIntent>();
   const composerFailures = new Map<
     string,
@@ -127,6 +143,7 @@ export function bindEmployeeAntCollab(
     busy: busy || !!selectedIntent(),
     granted,
     historyGrant,
+    showPendingTrigger: historyGrant === undefined && !!triggerAppearance,
     retryable,
     preferenceVersion,
   });
@@ -151,6 +168,73 @@ export function bindEmployeeAntCollab(
     snapshot = snapshotOf();
     composerSnapshot = composerSnapshotOf();
     listeners.forEach((listener) => listener());
+  }
+
+  function triggerScope(root: EmployeeAccountActiveRoot['root']) {
+    const login = workbench?.loginSessionId;
+    const account = workbench?.accountId;
+    const workspace = workbench?.getDirectory()?.workspace;
+    if (
+      !login ||
+      !account ||
+      !workspace ||
+      root.signal.aborted ||
+      !documentAuthority ||
+      documentAuthority.aborted ||
+      ctx.layout.panelInfo.getSnapshot().activePanelId !== null
+    )
+      return;
+    const target = root.target;
+    const version = employeeChoice(workspace, target.employeeInstanceId)
+      ?.currentVersion.id;
+    const sessionVersion = workspace.sessions.find(
+      ({ id }) => id === target.threadId,
+    )?.employeeVersionId;
+    if (!version || !sessionVersion) return;
+    return {
+      account,
+      login,
+      key: JSON.stringify([
+        target.organizationId,
+        target.personId,
+        target.workspaceId,
+        target.employeeInstanceId,
+        version,
+        sessionVersion,
+      ]),
+    };
+  }
+
+  function sameTriggerDocument(
+    scope: NonNullable<typeof triggerAppearance>['scope'],
+  ) {
+    return (
+      scope.account === workbench?.accountId &&
+      scope.login === workbench?.loginSessionId
+    );
+  }
+
+  function clearTriggerAppearance() {
+    triggerAppearance?.authority.removeEventListener('abort', withdrawTrigger);
+    triggerAppearance = undefined;
+  }
+
+  function withdrawTrigger() {
+    clearTriggerAppearance();
+    publish();
+  }
+
+  // This remembers only whether the generic header appearance can be reused.
+  // Every root's action still depends on its own grant (or receiving status).
+  function rememberTrigger(
+    root: EmployeeAccountActiveRoot['root'],
+    scope: NonNullable<typeof triggerAppearance>['scope'],
+  ) {
+    if (!documentAuthority) return;
+    clearTriggerAppearance();
+    const authority = AbortSignal.any([documentAuthority, root.signal]);
+    triggerAppearance = { scope, root, authority };
+    authority.addEventListener('abort', withdrawTrigger, { once: true });
   }
 
   function clearComposerIntent(intent: ComposerIntent) {
@@ -185,6 +269,7 @@ export function bindEmployeeAntCollab(
   }
 
   function forgetRoots() {
+    clearTriggerAppearance();
     for (const intent of composerIntents.values()) clearComposerIntent(intent);
     rootViews.clear();
     composerFailures.clear();
@@ -222,6 +307,8 @@ export function bindEmployeeAntCollab(
     const channel = preferenceEvents;
     const wanted =
       enabled !== undefined && state ? { ...state, enabled } : undefined;
+    const appearanceScope =
+      !admitted && !wanted ? triggerScope(owns.root) : undefined;
     busy = true;
     publish();
     let checkedGrant = !!admitted;
@@ -240,6 +327,7 @@ export function bindEmployeeAntCollab(
         retryEntitlement = false;
         installed = plugin.installed;
         if (!hasGrant(plugin, owns)) {
+          clearTriggerAppearance();
           grantedEmployees.delete(target.employeeInstanceId);
           forgetRoot(target.nativeSessionId);
           granted = false;
@@ -265,6 +353,13 @@ export function bindEmployeeAntCollab(
         historyGrant = true;
         retryable = false;
         state = response;
+        if (
+          appearanceScope &&
+          !request.aborted &&
+          sameTriggerDocument(appearanceScope) &&
+          appearanceScope.key === triggerScope(owns.root)?.key
+        )
+          rememberTrigger(owns.root, appearanceScope);
         const intent = selectedIntent();
         if (intent) {
           if (intent.preference.grantEpoch !== response.grantEpoch) {
@@ -299,6 +394,7 @@ export function bindEmployeeAntCollab(
         retryEntitlement = true;
         return;
       }
+      clearTriggerAppearance();
       const denied = teamTaskDenied(error);
       if (denied) {
         deniedView = owns;
@@ -362,8 +458,8 @@ export function bindEmployeeAntCollab(
     retryable = false;
     composerPreview = cached;
     busy = false;
-    // Only the composer renders the preview. The dock's grant stays closed
-    // until this root has completed its own authority check.
+    // The composer may preview a preference. The header appearance carries
+    // no preference, roster, or authority for this root.
     if (current && !selectedIntent()?.writing) void load();
     else publish();
   }
@@ -414,11 +510,14 @@ export function bindEmployeeAntCollab(
         previous?.enabled !== next.enabled ||
         previous.revision !== next.revision ||
         previous.grantEpoch !== next.grantEpoch;
+      if (previous?.grantEpoch !== next.grantEpoch) clearTriggerAppearance();
       state = next;
       remember(owns);
       if (changed) publish();
     } catch (error) {
       if (signal.aborted || snapshot.busy || state !== previous) return;
+      if (!(error instanceof DOMException && error.name === 'AbortError'))
+        clearTriggerAppearance();
       if (teamTaskDenied(error)) {
         historyGrant = false;
         deniedView = owns;
@@ -447,7 +546,17 @@ export function bindEmployeeAntCollab(
 
   function refresh() {
     const next = selection.getSnapshot();
-    if (current === next && !current?.signal.aborted) return;
+    const appearanceChanged =
+      triggerAppearance &&
+      (!sameTriggerDocument(triggerAppearance.scope) ||
+        (next &&
+          next.root !== current?.root &&
+          triggerAppearance.scope.key !== triggerScope(next.root)?.key));
+    if (appearanceChanged) clearTriggerAppearance();
+    if (current === next && !current?.signal.aborted) {
+      if (appearanceChanged) publish();
+      return;
+    }
     const intent = selectedIntent();
     if (intent && composerIntentFinished(intent)) clearComposerIntent(intent);
     current?.signal.removeEventListener('abort', refresh);
@@ -475,6 +584,11 @@ export function bindEmployeeAntCollab(
         (_affectsEmployee, employees) => {
           if (employees) {
             const affected = new Set(employees);
+            if (
+              triggerAppearance &&
+              affected.has(triggerAppearance.root.target.employeeInstanceId)
+            )
+              clearTriggerAppearance();
             for (const employee of affected) grantedEmployees.delete(employee);
             for (const [id, view] of rootViews)
               if (affected.has(view.employeeId)) forgetRoot(id);
@@ -505,7 +619,12 @@ export function bindEmployeeAntCollab(
           if (composerIntentFinished(intent)) clearComposerIntent(intent);
           else intent.previewInvalidated = true;
         }
-        if (data !== current?.root.target.nativeSessionId) return;
+        if (data !== selectedRoot()) {
+          if (data === triggerAppearance?.root.target.nativeSessionId)
+            withdrawTrigger();
+          return;
+        }
+        clearTriggerAppearance();
         composerPreview = undefined;
         preferenceVersion++;
         preferenceInvalidated = true;
@@ -529,6 +648,15 @@ export function bindEmployeeAntCollab(
   }
 
   const stop = selection.subscribe(refresh);
+  const stopPanel = ctx.layout.panelInfo.subscribe(() => {
+    // Leaving the conversation can select another employee's draft before
+    // there is a root to compare against the previous conversation.
+    if (
+      triggerAppearance &&
+      ctx.layout.panelInfo.getSnapshot().activePanelId !== null
+    )
+      withdrawTrigger();
+  });
   function ownsCurrent(owns: EmployeeAccountActiveRoot) {
     return current === owns && !owns.signal.aborted;
   }
@@ -631,6 +759,11 @@ export function bindEmployeeAntCollab(
         );
         if (signal.aborted) return;
         if (denied || (reply && reply.grantEpoch !== previous.grantEpoch)) {
+          if (
+            target.employeeInstanceId ===
+            triggerAppearance?.root.target.employeeInstanceId
+          )
+            withdrawTrigger();
           forgetRoot(id);
           reload = true;
           return;
@@ -751,6 +884,7 @@ export function bindEmployeeAntCollab(
   refresh();
   ctx.effect(() => () => {
     stop();
+    stopPanel();
     window.clearInterval(renewTimer);
     window.removeEventListener('focus', onForeground);
     document.removeEventListener('visibilitychange', onForeground);
@@ -837,8 +971,10 @@ export function bindEmployeeAntCollab(
         state?.grantEpoch !== grantEpoch
       )
         return;
-      if (request.aborted || !snapshot.granted || !plugin) return false;
-      if (hasGrant(plugin, root)) return true;
+      if (!snapshot.granted) return false;
+      if (!request.aborted && plugin && hasGrant(plugin, root)) return true;
+      withdrawTrigger();
+      if (request.aborted || !plugin) return false;
       forgetRoot(root.root.target.nativeSessionId);
       reloadEntitlement();
       return false;
