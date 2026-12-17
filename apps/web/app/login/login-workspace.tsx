@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react';
 import { AllriceMark } from '../../components/allrice-mark';
 import { EmployeeShowcase } from './employee-showcase';
+import { LoginRelayArt } from './login-relay-art';
 
 export function LoginWorkspace({
   title,
@@ -14,6 +15,7 @@ export function LoginWorkspace({
   return (
     <main className="auth-shell auth-workspace">
       <header className="auth-workspace-brand">
+        <LoginRelayArt />
         <span className="auth-login-brand">
           <AllriceMark size={28} />
           <span className="auth-login-wordmark">AllRice</span>

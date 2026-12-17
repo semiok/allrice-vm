@@ -12,6 +12,9 @@ import {
 import {
   createDEntryFirstEmployee,
   isDEntryFirstEmployee,
+  openDEntryAccountThread,
+  readDEntryAccountDirectory,
+  requireDEntryAccountStartupIdentity,
 } from './d-entry-account-workbench.ts';
 import {
   authenticateSession,
@@ -22,7 +25,7 @@ import {
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
-  'requires an exact ready Host, creates one employee and first thread across logins, and never recreates an archived employee',
+  'requires an exact ready Host, creates one employee and zero threads across logins, and never recreates an archived employee',
   async () => {
     const fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     const { db } = fixture;
@@ -108,10 +111,41 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       });
       const sessions =
         await db`select id, execution_generation from allrice_chat_sessions where owner_id=${user.id}`;
-      expect(sessions).toEqual([
-        { id: result.threadId, execution_generation: '4.0' },
-      ]);
-      const target = { ...identity, ...result };
+      expect(sessions).toEqual([]);
+      expect(result).toEqual({
+        mode: 'draft',
+        workspaceId,
+        employeeInstanceId: employee!.id,
+      });
+      expect(
+        (await requireDEntryAccountStartupIdentity(one, result)).threadId,
+      ).toBeNull();
+      const selection = {
+        workspaceId,
+        employeeInstanceId: result.employeeInstanceId,
+      };
+      const directory = await readDEntryAccountDirectory(
+        one,
+        selection,
+        host.vmId,
+        signal,
+        { draftStartup: true },
+      );
+      expect(
+        directory.workspace.employees.map(({ instanceId }) => instanceId),
+      ).toEqual([result.employeeInstanceId]);
+      expect(directory.workspace.sessions).toEqual([]);
+      expect(directory.roots).toEqual([]);
+
+      // The remainder exercises the existing first model dispatch locks with
+      // an explicitly allocated Session.
+      const thread = await openDEntryAccountThread(
+        one,
+        selection,
+        randomUUID(),
+        signal,
+      );
+      const target = { ...identity, ...thread };
       const firstWrite = vi.fn(async () => {});
       const address = result.employeeInstanceId;
       await withDEntryAccountFirstModelDispatch(

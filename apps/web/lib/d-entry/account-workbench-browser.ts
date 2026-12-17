@@ -13,7 +13,9 @@ import {
   type DEntryDraftModel,
   accountPromptPendingSchema,
   accountPreparationResult,
-  DEntrySelectionInputSchema,
+  accountStartupSelectionSchema,
+  accountStartupTarget,
+  type AccountStartupSelection,
   DEntryPageUnarySchema,
   DEntryPromptRequestIdSchema,
   UuidSchema,
@@ -981,7 +983,7 @@ export function createAccountWorkbenchBrowser(
     });
   }
   let scheduleRead = 0;
-  let initialRestoration = true;
+  let initialRestoration = 'threadId' in bootstrap.initial;
   let reconnectCheck: AbortController | undefined;
   let needsRenewal = false;
   let renewal: Promise<void> | undefined;
@@ -1005,7 +1007,7 @@ export function createAccountWorkbenchBrowser(
   let directoryRevision = bootstrap.directory.revision;
   let accountDirectoryFloor = directoryRevision;
   let hostRoot = knownRoot(bootstrap.initial);
-  let catalogSelection: DEntrySelectionInput = bootstrap.initial;
+  let catalogSelection = accountStartupTarget(bootstrap.initial);
   let pendingAddress:
     | {
         root: AccountWorkbenchRoot;
@@ -1525,6 +1527,7 @@ export function createAccountWorkbenchBrowser(
           (hostRoot && hostRoot !== knownRoot(hostRoot.target)))
       )
         invalidateStartupReadRpcs();
+      if (published) publishSelectedAddress();
       return published;
     } catch (error) {
       if (directoryRevision === snapshot.revision) directoryRevision = previous;
@@ -1532,12 +1535,27 @@ export function createAccountWorkbenchBrowser(
     }
   }
 
+  function awaitingFirstPrompt(threadId: string | undefined) {
+    return Boolean(
+      threadId &&
+      directory
+        .getDirectory()
+        ?.workspace.sessions.some(
+          (row) => row.id === threadId && row.awaitingFirstPrompt,
+        ),
+    );
+  }
+
   function publishSelectedAddress() {
     if (signal.aborted || !pendingAddress) return;
     const { root, replace, expectedHref } = pendingAddress;
     if (!sameSelection(root.target, catalogSelection) || hostRoot !== root)
       return;
-    if (knownRoot(root.target) !== root) return;
+    if (
+      knownRoot(root.target) !== root ||
+      awaitingFirstPrompt(root.target.threadId)
+    )
+      return;
     pendingAddress = undefined;
     if (expectedHref !== undefined && location.href !== expectedHref) return;
     const { workspaceId, employeeInstanceId, threadId } = root.target;
@@ -1831,6 +1849,7 @@ export function createAccountWorkbenchBrowser(
       ...(selection.threadId && { threadId: selection.threadId }),
     });
     if (result === 'failed') query.set('openError', 'failed');
+    if (result === 'ready' && !selection.threadId) query.set('mode', 'draft');
     const path = result === 'ready' ? '/chatflow/4.0/account' : '/chatflow/4.0';
     cancel();
     if (typeof location.replace === 'function')
@@ -1841,7 +1860,23 @@ export function createAccountWorkbenchBrowser(
     if (signal.aborted) return;
     if (renewal) return renewal;
     const selection = catalogSelection;
-    if (!selection.threadId || !knownRoot(selection)) return;
+    if (awaitingFirstPrompt(selection.threadId)) {
+      // A replacement document must reauthorize from the employee draft.
+      // A pending attempt only grants its Session to the originating Host.
+      navigateAfterPreparation(
+        {
+          workspaceId: selection.workspaceId,
+          employeeInstanceId: selection.employeeInstanceId,
+        },
+        'changed',
+      );
+      return;
+    }
+    if (selection.threadId && !knownRoot(selection)) return;
+    const { workspaceId, employeeInstanceId, threadId } = selection;
+    const startup: AccountStartupSelection = threadId
+      ? { workspaceId, employeeInstanceId, threadId }
+      : { workspaceId, employeeInstanceId, mode: 'draft' };
     needsRenewal = true;
     const previousAccount = accountId;
     const selectionSignal = currentNavigation.signal;
@@ -1863,7 +1898,7 @@ export function createAccountWorkbenchBrowser(
       socket?.close();
     }
     const changedAddress = () => {
-      const parsed = DEntrySelectionInputSchema.safeParse(
+      const parsed = accountStartupSelectionSchema.safeParse(
         Object.fromEntries(new URL(location.href).searchParams),
       );
       if (parsed.success && !sameSelection(parsed.data, selection)) {
@@ -1890,7 +1925,7 @@ export function createAccountWorkbenchBrowser(
           headers,
           signal: renewing,
           body: JSON.stringify({
-            selection: selectionInput(selection),
+            selection: startup,
             vmId: bootstrap.vmId,
             manifestSha256: profile.manifestSha256,
           }),
@@ -1921,7 +1956,7 @@ export function createAccountWorkbenchBrowser(
                 redirect: 'error',
                 headers,
                 signal: bounded,
-                body: JSON.stringify({ selection: selectionInput(selection) }),
+                body: JSON.stringify({ selection: startup }),
               }).catch((error: unknown) => {
                 active.throwIfAborted();
                 if (bounded.aborted || error instanceof TypeError) return;
@@ -2299,6 +2334,7 @@ export function createAccountWorkbenchBrowser(
             navigation,
             ...(selectTiming.timingId && { timingId: selectTiming.timingId }),
             ...(createId && { operationId: createId }),
+            ...(createId && options.draft && { draft: true }),
           },
           active,
         );

@@ -16,9 +16,9 @@ import { EmployeeAccountEntry } from './employee-entry-transition';
 
 const { coldContext, coldSelection } = vi.hoisted(() => {
   const selection = {
+    mode: 'draft' as const,
     workspaceId: '11111111-1111-4111-8111-111111111111',
     employeeInstanceId: '22222222-2222-4222-8222-222222222222',
-    threadId: '33333333-3333-4333-8333-333333333333',
   };
   return {
     coldSelection: selection,
@@ -41,7 +41,7 @@ vi.mock('../../../lib/identity/session', async (original) => ({
 }));
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
-  findExistingDEntryAccountThread: async () => coldSelection.threadId,
+  requireDEntryAccountStartupIdentity: async () => undefined,
   hasDEntryAccountHttpPublication: () => true,
 }));
 vi.mock('../../../lib/d-entry/entry-threads', async (original) => ({
@@ -173,7 +173,7 @@ suite('4.1 single-document workbench entry', () => {
         const recoveredSelection = {
           workspaceId: '11111111-1111-4111-8111-111111111111',
           employeeInstanceId: '22222222-2222-4222-8222-222222222222',
-          threadId: '33333333-3333-4333-8333-333333333333',
+          mode: 'draft',
         };
         const originalProof = '44444444-4444-4444-8444-444444444444';
         const renewedProof = '55555555-5555-4555-8555-555555555555';
@@ -461,8 +461,11 @@ suite('4.1 single-document workbench entry', () => {
           await page
             .getByRole('heading', { name: '员工工作台' })
             .waitFor({ timeout: 12_000 });
-          expect(new URL(page.url()).searchParams.get('threadId')).toBe(
-            recoveredSelection.threadId,
+          const query = new URL(page.url()).searchParams;
+          expect(query.get('mode')).toBe('draft');
+          expect(query.has('threadId')).toBe(false);
+          expect(query.get('employeeInstanceId')).toBe(
+            recoveredSelection.employeeInstanceId,
           );
           expect(attempts).toEqual(
             width === 1440

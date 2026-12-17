@@ -20,7 +20,22 @@ const refreshMs = 650;
 const expirationMs = 950;
 
 export type AccountRouteScope = Readonly<{
-  root: Readonly<DEntryAccountWorkbenchRoot>;
+  root: Readonly<
+    Pick<
+      DEntryAccountWorkbenchRoot,
+      | 'organizationId'
+      | 'workspaceId'
+      | 'personId'
+      | 'employeeInstanceId'
+      | 'vmId'
+    > &
+      Partial<
+        Pick<
+          DEntryAccountWorkbenchRoot,
+          'threadId' | 'nativeWorkspaceId' | 'nativeSessionId'
+        >
+      >
+  >;
   loginId: string;
   host: DEntryAccountHostKey;
   jobId: string;

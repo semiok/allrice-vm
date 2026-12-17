@@ -264,13 +264,16 @@ suite(
         signal,
       );
       expect(created).toMatchObject({
+        mode: 'draft',
         workspaceId: orgA.defaultWorkspaceId,
         employeeInstanceId: expect.any(String),
-        threadId: expect.any(String),
       });
       const [employee] =
         await db`select profile from allrice_employee_instances where id=${created!.employeeInstanceId}`;
       expect(employee?.profile).toMatchObject({ name: '小 A' });
+      expect(
+        await db`select id from allrice_chat_sessions where owner_id=${personA.userId}`,
+      ).toEqual([]);
       expect(await findDEntryEmployee(contextA)).toEqual({
         workspaceId: orgA.defaultWorkspaceId,
         employeeInstanceId: created!.employeeInstanceId,

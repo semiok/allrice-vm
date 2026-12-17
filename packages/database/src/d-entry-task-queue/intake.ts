@@ -1,3 +1,4 @@
+import { nativePromptAccepted } from '../d-entry-first-prompt.ts';
 import { dispatchReplayedKey, terminalTurnKey } from './types.ts';
 import { isDeepStrictEqual } from 'node:util';
 import type { TransactionSql } from 'postgres';
@@ -92,21 +93,6 @@ const reservedInputKeys = [
   steeredIntoKey,
   admittedSteersKey,
 ] as const;
-
-function nativePromptAccepted(tx: TransactionSql) {
-  // Resume can clear the current attempt receipt. The execution fence
-  // keeps the original message and cursor for that same ticket.
-  return tx`(
-    (q.native_attempt_id is not null and q.native_receipt_id is not null
-      and q.native_message_id is not null and q.native_cursor is not null)
-    or (q.native_operation='resume' and exists (
-      select 1 from allrice_d_entry_account_execution_fences f
-      where f.person_id=q.person_id and f.organization_id=q.organization_id
-        and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id
-        and f.execution_id=q.id and f.message_id is not null and f.cursor is not null
-    ))
-  ) is true`;
-}
 
 function currentQueueRoot(tx: TransactionSql) {
   return tx`exists (

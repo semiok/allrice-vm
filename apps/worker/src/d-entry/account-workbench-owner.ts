@@ -23,6 +23,7 @@ import {
   DEntryAccountHostLeaseBusy,
   EmployeeInstanceError,
   findExistingDEntryAccountThread,
+  requireDEntryAccountStartupIdentity,
   createDEntryFirstEmployee,
   isDEntryFirstEmployee,
   observeAccountRead,
@@ -31,7 +32,6 @@ import {
   readDEntryAccountDirectory,
   readDEntryDelegationTeam,
   readDEntrySessionPublicationSource,
-  requireDEntryNativeIdentity,
   subscribeDEntryEmployeeArchive,
   subscribeDEntryTaskWakeups,
   waitForDEntryAccountRead,
@@ -98,6 +98,7 @@ type NativeCarrier = Pick<
     setSelection?(
       selection: DEntryAccountWorkbenchRoot,
       directoryRevision?: number,
+      activeDraftThreadId?: string,
     ): void;
     publishedDirectoryRootIds?(): string[];
     didPublishDirectory?(
@@ -111,14 +112,18 @@ type NativeCarrier = Pick<
 
 /** Supplies a sealed profile and scoped native operations for a resolved Host.
  * The physical job ID and exact A3 key originate in account-runtime. */
-export type OpenAccountNativeCarrier = (input: {
-  host: DEntryAccountHostKey;
-  jobId: string;
-  context: RequestContext;
-  workspaceId: string;
-  signal: AbortSignal;
-  initial: DEntryAccountWorkbenchRoot;
-}) => Promise<NativeCarrier>;
+export type OpenAccountNativeCarrier = (
+  input: {
+    host: DEntryAccountHostKey;
+    jobId: string;
+    context: RequestContext;
+    workspaceId: string;
+    signal: AbortSignal;
+  } & (
+    | { initial: DEntryAccountWorkbenchRoot; draftEmployeeInstanceId?: never }
+    | { draftEmployeeInstanceId: string; initial?: never }
+  ),
+) => Promise<NativeCarrier>;
 
 export function routeDEntryAccountWorkbenchRpc(
   carrier: Pick<NativeCarrier, 'rpc'> & {
@@ -290,7 +295,8 @@ export function createStageAAccountWorkbenchOwner(input: {
     {
       state: 'preparing' | 'failed';
       login: string;
-      threadId: string;
+      employeeInstanceId: string;
+      threadId?: string;
       settled: Promise<void>;
       settle: () => void;
       wait: (timeoutMs: number, caller: AbortSignal) => Promise<void>;
@@ -675,7 +681,7 @@ export function createStageAAccountWorkbenchOwner(input: {
       if (!context.sessionId || context.workspaceId !== selection.workspaceId)
         throw denied();
       const readIdentity = () =>
-        requireDEntryNativeIdentity(context, selection).catch(
+        requireDEntryAccountStartupIdentity(context, selection).catch(
           (error: unknown) => {
             if (
               error instanceof EmployeeInstanceError &&
@@ -686,6 +692,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           },
         );
       const identity = await readIdentity();
+      const threadId = identity.threadId ?? undefined;
       caller.throwIfAborted();
       const allowLongPoll = options?.longPoll !== false;
       const key = identity.organizationId + ':' + identity.personId;
@@ -724,7 +731,8 @@ export function createStageAAccountWorkbenchOwner(input: {
         }
         if (
           prior?.login === context.sessionId &&
-          prior.threadId === selection.threadId &&
+          prior.employeeInstanceId === identity.employeeInstanceId &&
+          prior.threadId === threadId &&
           !retry
         )
           return { state: 'failed' };
@@ -734,7 +742,8 @@ export function createStageAAccountWorkbenchOwner(input: {
           // admits any replacement attempt.
           return prior?.state === 'failed' &&
             prior.login === context.sessionId &&
-            prior.threadId === selection.threadId
+            prior.employeeInstanceId === identity.employeeInstanceId &&
+            prior.threadId === threadId
             ? { state: 'failed' }
             : { state: 'preparing' };
         }
@@ -745,7 +754,8 @@ export function createStageAAccountWorkbenchOwner(input: {
       const attempt: NonNullable<ReturnType<typeof preparations.get>> = {
         state: 'preparing',
         login: context.sessionId,
-        threadId: selection.threadId,
+        employeeInstanceId: identity.employeeInstanceId,
+        threadId,
         settled: waitSignal.settled,
         settle: waitSignal.settle,
         wait: waitSignal.wait,
@@ -835,31 +845,41 @@ export function createStageAAccountWorkbenchOwner(input: {
       void task.then(() => joined.delete(task));
       return { state: 'preparing' };
     },
-    async bootstrap(context, selection, signal) {
+    async bootstrap(context, initial, signal) {
       using callerLink = createLinkedAbortSignal([signal, lifetime]);
       const caller = callerLink.signal;
       caller.throwIfAborted();
-      const { chosen: initial, identity } = await prepareDEntryAccountThread(
-        context,
-        selection,
-        undefined,
-        caller,
-      );
+      const identity =
+        'threadId' in initial
+          ? (
+              await prepareDEntryAccountThread(
+                context,
+                initial,
+                undefined,
+                caller,
+              )
+            ).identity
+          : await requireDEntryAccountStartupIdentity(context, initial);
       const { binding, control } = await readyHost(context, caller);
-      const root = await runtime.openWorkbenchRoot(
-        context,
-        binding,
-        identity,
-        caller,
-        undefined,
-        'workbench',
-      );
+      const root =
+        'threadId' in initial
+          ? await runtime.openWorkbenchRoot(
+              context,
+              binding,
+              identity,
+              caller,
+              undefined,
+              'workbench',
+            )
+          : undefined;
       const carrier = await input.openCarrier({
-        initial: root,
+        ...(root
+          ? { initial: root }
+          : { draftEmployeeInstanceId: initial.employeeInstanceId }),
         host: control.host,
         jobId: control.jobId,
         context,
-        workspaceId: selection.workspaceId,
+        workspaceId: initial.workspaceId,
         signal: caller,
       });
       const documentStop = new AbortController();
@@ -1050,7 +1070,12 @@ export function createStageAAccountWorkbenchOwner(input: {
             if (runtime.checkWorkbenchRoute)
               await runtime.checkWorkbenchRoute(
                 {
-                  root: activeRoot,
+                  root: activeRoot ?? {
+                    ...scope,
+                    personId: identity.personId,
+                    employeeInstanceId: identity.employeeInstanceId,
+                    vmId: binding.vmId,
+                  },
                   loginId: next.sessionId,
                   host: control.host,
                   jobId: control.jobId,
@@ -1106,15 +1131,20 @@ export function createStageAAccountWorkbenchOwner(input: {
           },
         };
       }
-      let activeSelection: DEntrySelectionInput = initial;
+      let activeSelection: DEntrySelectionInput = {
+        workspaceId: initial.workspaceId,
+        employeeInstanceId: initial.employeeInstanceId,
+        ...('threadId' in initial && { threadId: initial.threadId }),
+      };
       let activeRoot = root;
       // Workspace placement is fixed on this authenticated Guest. A change
       // of control lifetime or employee revision requires fresh enrollment.
-      let enrollment = {
+      let enrollment = root && {
         employee: identity,
         nativeWorkspaceId: root.nativeWorkspaceId,
         lifetime: control.revoked,
       };
+      let activeDraftThreadId: string | undefined;
       let creationSourceThread: string | undefined;
       function readDirectory(
         next: RequestContext,
@@ -1130,7 +1160,10 @@ export function createStageAAccountWorkbenchOwner(input: {
           {
             ...query,
             retainThreadId: query ? undefined : creationSourceThread,
-            allowArchivedAnchor: true,
+            ...(activeSelection.threadId
+              ? { allowArchivedAnchor: true }
+              : { draftStartup: true }),
+            activeDraftThreadId,
             transaction,
           },
         );
@@ -1171,6 +1204,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         observer?: 'brand-media' | 'navigation',
         checked?: typeof control,
         measure?: (checkpoint: string) => void,
+        draft?: true,
       ) {
         let target = selection;
         if (observer === 'brand-media' && !selection.threadId && !operationId) {
@@ -1183,18 +1217,28 @@ export function createStageAAccountWorkbenchOwner(input: {
           target = { ...selection, threadId };
         }
         const readThread = () =>
-          prepareDEntryAccountThread(next, target, operationId, signal);
+          draft || activeDraftThreadId
+            ? prepareDEntryAccountThread(
+                next,
+                target,
+                operationId,
+                signal,
+                undefined,
+                draft ? 'draft' : undefined,
+                activeDraftThreadId,
+              )
+            : prepareDEntryAccountThread(next, target, operationId, signal);
         const { chosen, identity: employee } =
           observer && !operationId
             ? await observeAccountRead(signal, readThread)
             : await readThread();
         signal.throwIfAborted();
         measure?.('thread');
-        const known = enrollment.employee;
+        const known = enrollment?.employee;
         const enrolled =
           checked?.revoked &&
-          enrollment.lifetime === checked.revoked &&
-          known.employeeInstanceId === employee.employeeInstanceId &&
+          enrollment?.lifetime === checked.revoked &&
+          known?.employeeInstanceId === employee.employeeInstanceId &&
           known.workspaceId === employee.workspaceId &&
           known.employeeRevision === employee.employeeRevision &&
           known.employeeVersionId === employee.employeeVersionId;
@@ -1206,14 +1250,15 @@ export function createStageAAccountWorkbenchOwner(input: {
           ]);
           const active = scope.signal;
           active.throwIfAborted();
-          const nativeWorkspaceId = enrolled
-            ? enrollment.nativeWorkspaceId
-            : checked.enrollEmployee
-              ? await checked.enrollEmployee(next, employee, active)
-              : await checked.employeeWorkspace(
-                  employee.employeeInstanceId,
-                  active,
-                );
+          const nativeWorkspaceId =
+            enrolled && enrollment
+              ? enrollment.nativeWorkspaceId
+              : checked.enrollEmployee
+                ? await checked.enrollEmployee(next, employee, active)
+                : await checked.employeeWorkspace(
+                    employee.employeeInstanceId,
+                    active,
+                  );
           active.throwIfAborted();
           if (!nativeWorkspaceId) throw new DEntryNativeUnavailable();
           measure?.('enrollment');
@@ -1283,13 +1328,17 @@ export function createStageAAccountWorkbenchOwner(input: {
         prepared: Awaited<ReturnType<typeof prepareRoot>>,
         mark = publishedRevision,
         retainThreadId?: string,
+        draftThreadId?: string,
       ) {
         if (prepared.chosen.threadId !== activeSelection.threadId)
           creationSourceThread = retainThreadId;
         activeSelection = prepared.chosen;
         activeRoot = prepared.root;
+        activeDraftThreadId = draftThreadId;
         if (prepared.enrollment) enrollment = prepared.enrollment;
-        carrier.setSelection?.(prepared.root, mark);
+        if (draftThreadId)
+          carrier.setSelection?.(prepared.root, mark, draftThreadId);
+        else carrier.setSelection?.(prepared.root, mark);
       }
 
       function notePublished(snapshot: DEntryAccountDirectory) {
@@ -1313,6 +1362,7 @@ export function createStageAAccountWorkbenchOwner(input: {
         );
         const target = activeRoot;
         if (
+          !target ||
           request.sessionId !== target.nativeSessionId ||
           next.actor.type !== 'user' ||
           next.actor.id !== target.personId ||
@@ -1441,7 +1491,7 @@ export function createStageAAccountWorkbenchOwner(input: {
           },
           async select(
             next,
-            { selection, operationId, navigation, timingId },
+            { selection, operationId, navigation, timingId, draft },
             signal,
             publish,
           ) {
@@ -1467,7 +1517,12 @@ export function createStageAAccountWorkbenchOwner(input: {
               navigation ? 'navigation' : undefined,
               runtime.checkWorkbenchRoute ? checked : undefined,
               measure,
+              draft,
             );
+            const draftThreadId =
+              draft || activeDraftThreadId === prepared.chosen.threadId
+                ? prepared.chosen.threadId
+                : undefined;
             // Reserve before reading so a newer directory publication wins.
             using reserved = reserveDirectoryRevision();
             const { mark } = reserved;
@@ -1491,6 +1546,7 @@ export function createStageAAccountWorkbenchOwner(input: {
                 {
                   transaction,
                   retainThreadId,
+                  activeDraftThreadId: draftThreadId,
                   ...(transaction && { requireActiveAnchor: true }),
                 },
               );
@@ -1524,7 +1580,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             const commit = () => {
               signal.throwIfAborted();
               if (retiring || order !== selectionOrder) throw denied();
-              selectPrepared(prepared, mark, retainThreadId);
+              selectPrepared(prepared, mark, retainThreadId, draftThreadId);
             };
             if (publish) await publish(receipt, commit);
             else commit();
@@ -1541,6 +1597,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             const active = activeLink.signal;
             const original = activeSelection;
             const focused =
+              !!activeRoot &&
               selection.workspaceId === original.workspaceId &&
               selection.employeeInstanceId === original.employeeInstanceId &&
               (selection.threadId === undefined ||
@@ -1570,6 +1627,7 @@ export function createStageAAccountWorkbenchOwner(input: {
                   throw error;
                 });
             const target = prepared?.root ?? activeRoot;
+            if (!target) throw denied();
             await assertCurrent(next, active, true);
             captureDEntryAccountPublicationSource(() => ({
               employeeInstanceId: target.employeeInstanceId,
@@ -1852,6 +1910,7 @@ export function createStageAAccountWorkbenchOwner(input: {
             // paginated directory or changing the active cursor.
             let directoryReady = false;
             let refreshAgain = false;
+            let discoverNewThread = false;
             let refreshing: Promise<void> | undefined;
             const refresh = () => {
               refreshAgain = true;
@@ -1863,7 +1922,13 @@ export function createStageAAccountWorkbenchOwner(input: {
                     refreshAgain = false;
                     // A newer directory or selection invalidated this read.
                     // Recover the same wake on its current grants and revision.
-                    if (await publishTaskStatus()) refreshAgain = true;
+                    if (discoverNewThread && !activeSelection.threadId) {
+                      discoverNewThread = false;
+                      await publishDirectory();
+                    } else {
+                      discoverNewThread = false;
+                      if (await publishTaskStatus()) refreshAgain = true;
+                    }
                   }
                 })
                 .catch(() => {
@@ -1879,7 +1944,14 @@ export function createStageAAccountWorkbenchOwner(input: {
             };
             const stopTasks = subscribeDEntryTaskWakeups(identity.personId, {
               receive({ kind }) {
-                if (kind === 'ready' || kind === 'settled') refresh();
+                if (kind === 'receipt' && !activeSelection.threadId)
+                  discoverNewThread = true;
+                if (
+                  kind === 'receipt' ||
+                  kind === 'ready' ||
+                  kind === 'settled'
+                )
+                  refresh();
               },
               rescan: refresh,
             });

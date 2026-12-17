@@ -30,6 +30,9 @@ import {
   accountFirstEntryRequest,
   accountPreparationRequest,
   accountPreparationResult,
+  accountStartupSelectionSchema,
+  accountStartupTarget,
+  type AccountStartupSelection,
   accountFirstEntryResult,
   accountFramePrefix,
   accountPortalDeadlineHeader,
@@ -184,12 +187,13 @@ const navigationPublicationMs = 750;
  * whichever generation happens to own the VM when the reply is sent. */
 export function captureDEntryAccountPublicationOwner(
   owner: PublicationOwner,
-  selection: DEntryAccountPublicationSource,
+  selection?: DEntryAccountPublicationSource,
 ) {
   const capture = publicationCapture.getStore();
   if (!capture) return;
   capture.owner = owner;
-  capture.selection = selection;
+  if (selection) capture.selection = selection;
+  else delete capture.selection;
 }
 
 export function captureDEntryAccountPublicationSource(
@@ -471,7 +475,7 @@ const inputs = {
   }),
   bootstrap: z.strictObject({
     organizationId,
-    selection: DEntrySelectionInputSchema,
+    selection: accountStartupSelectionSchema,
   }),
   status: accountStatusSchema.extend({ organizationId }),
   delegation: z.union([
@@ -737,7 +741,7 @@ export interface DEntryAccountWorkbenchOwner {
   ): Promise<z.infer<typeof accountFirstEntryResult>>;
   bootstrap(
     context: RequestContext,
-    selection: z.infer<typeof DEntrySelectionInputSchema>,
+    selection: AccountStartupSelection,
     signal: AbortSignal,
   ): Promise<DEntryAccountBootstrap>;
   lookup(id: string): MaybeAsync<DEntryAccountDocument | undefined>;
@@ -1437,6 +1441,13 @@ export function createDEntryAccountWorkbenchHandlers(
         operation === 'select'
           ? inputs.select.parse(await readBody(request, 4096, signal))
           : undefined;
+      if (
+        selectionRequest?.draft &&
+        (!selectionRequest.operationId ||
+          selectionRequest.selection.threadId ||
+          !selectionRequest.navigation)
+      )
+        throw denied();
       const requestedNavigation = brandMedia ?? selectionRequest;
       if (requestedNavigation?.portalExpiresAt !== undefined)
         portalExpiresAt = Math.min(
@@ -1663,7 +1674,10 @@ export function createDEntryAccountWorkbenchHandlers(
         )
           throw denied();
         await publishJson(login, undefined, signal, value, {
-          sources: value.state === 'created' ? [value.selection] : [],
+          sources:
+            value.state === 'created'
+              ? [accountStartupTarget(value.selection)]
+              : [],
         });
         return true;
       }
@@ -1687,12 +1701,13 @@ export function createDEntryAccountWorkbenchHandlers(
           signal,
         );
         await publishJson(login, undefined, signal, value, {
-          sources: [fields.selection],
+          sources: [accountStartupTarget(fields.selection)],
         });
         return true;
       }
       if (operation === 'bootstrap') {
         const { organizationId, selection } = inputs.bootstrap.parse(body);
+        const target = accountStartupTarget(selection);
         const login = await context(
           token,
           organizationId,
@@ -1711,7 +1726,7 @@ export function createDEntryAccountWorkbenchHandlers(
           if (value.state !== 'ready') {
             await publishJson(login, undefined, signal, value, {
               status: 202,
-              sources: [selection],
+              sources: [target],
             });
             return true;
           }
@@ -1733,14 +1748,18 @@ export function createDEntryAccountWorkbenchHandlers(
             value.initial.workspaceId !==
               admission.document.scope.workspaceId ||
             value.initial.employeeInstanceId !== selection.employeeInstanceId ||
-            (selection.threadId &&
-              value.initial.threadId !== selection.threadId) ||
+            accountStartupTarget(value.initial).threadId !== target.threadId ||
             value.vmId !== admission.document.vmId ||
-            !value.directory.roots.some(
-              (root) =>
-                root.threadId === value.initial.threadId &&
-                root.employeeInstanceId === selection.employeeInstanceId,
-            )
+            (target.threadId
+              ? !value.directory.roots.some(
+                  (root) =>
+                    root.threadId === target.threadId &&
+                    root.employeeInstanceId === target.employeeInstanceId,
+                )
+              : !value.directory.workspace.employees.some(
+                  (employee) =>
+                    employee.instanceId === target.employeeInstanceId,
+                ))
           )
             throw denied();
           assertDirectory(
@@ -1775,13 +1794,13 @@ export function createDEntryAccountWorkbenchHandlers(
               { state: 'preparing' },
               {
                 status: 202,
-                sources: [selection],
+                sources: [target],
               },
             );
           } else {
             await publishJson(login, undefined, signal, next, {
               status: 202,
-              sources: [selection],
+              sources: [target],
             });
           }
           return true;
@@ -2206,12 +2225,13 @@ export function createDEntryAccountWorkbenchHandlers(
           }
         }
       } else if (selectionRequest) {
-        const { accountId, selection, operationId, timingId } =
+        const { accountId, selection, operationId, timingId, draft } =
           selectionRequest;
         const input = {
           accountId,
           selection,
           operationId,
+          ...(draft && { draft }),
           ...(timingId && { timingId }),
           ...(navigation && { navigation }),
         };
@@ -2228,6 +2248,7 @@ export function createDEntryAccountWorkbenchHandlers(
             const result = accountSelectReceiptSchema.parse(receipt);
             if (
               (selection.threadId && selection.threadId !== result.threadId) ||
+              (operationId && operationId !== result.threadId) ||
               !result.directory.roots.some(
                 (root) =>
                   root.threadId === result.threadId &&

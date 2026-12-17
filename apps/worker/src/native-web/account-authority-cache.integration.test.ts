@@ -343,7 +343,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await tx`update allrice_settings set value=jsonb_set(value,'{fence}','"new-fixture-fence"')
           where scope_type='system' and key='d_entry_account_cutover'`;
         await tx`update allrice_chat_sessions set visibility='workspace'
-          where id=${scope.root.threadId}`;
+          where id=${scope.root.threadId!}`;
       });
       await observed.committed();
       expect(observed.changes).toHaveLength(6);

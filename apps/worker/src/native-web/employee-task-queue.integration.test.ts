@@ -89,6 +89,7 @@ import {
   listDEntryNativeRunCandidates,
   lockDEntryAccountModelSelection,
   openDEntryAccountThread,
+  requireDEntryAccountStartupIdentity,
   readPersonAutomationRoster,
   pinDEntryEmployeeSession,
   publishDEntryNativeRunTerminal,
@@ -7196,6 +7197,119 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await Promise.allSettled([model]);
     }
   }, 30_000);
+
+  it('keeps a rejected draft first send out of fresh directories until the native receipt', async (test) => {
+    const f = await setup();
+    await openModelGate(test);
+    const { workspaceId, employeeInstanceId } = f.a;
+    const selection = { workspaceId, employeeInstanceId };
+    const operationId = randomUUID();
+    const open = () =>
+      openDEntryAccountThread(
+        f.context,
+        selection,
+        operationId,
+        signal,
+        undefined,
+        'draft',
+      );
+    const [thread, same] = await Promise.all([open(), open()]);
+    expect(same).toEqual(thread);
+    const binding = await f.sessionAuthority.open(
+      f.context,
+      f.initial,
+      {
+        ...thread,
+        organizationId: f.initial.organizationId,
+        personId: f.initial.personId,
+        vmId: f.initial.vmId,
+        nativeWorkspaceId: f.a.nativeWorkspaceId,
+        cwd: f.a.cwd,
+      },
+      signal,
+    );
+    const directory = (active?: string) =>
+      readDEntryAccountDirectory(
+        f.context,
+        active ? thread : selection,
+        f.initial.vmId,
+        signal,
+        active
+          ? { requireActiveAnchor: true, activeDraftThreadId: active }
+          : { draftStartup: true },
+      );
+    const send = () => {
+      const requestId = randomUUID();
+      return f.queue.enqueuePrompt(
+        f.context,
+        binding,
+        {
+          requestId,
+          input: {
+            request: {
+              requestId,
+              sessionId: binding.nativeSessionId,
+              content: [{ type: 'text', text: 'Draft-only first send' }],
+            },
+          },
+        },
+        signal,
+      );
+    };
+    const rejected = await send();
+    expect(
+      (await directory(thread.threadId)).workspace.sessions,
+    ).toContainEqual(
+      expect.objectContaining({
+        id: thread.threadId,
+        awaitingFirstPrompt: true,
+      }),
+    );
+    const firstTask = (await f.queue.reserve(f.initial))!;
+    expect(firstTask.id).toBe(rejected.id);
+    const firstAttempt = (await f.queue.arm(f.initial, firstTask, 'dispatch'))!;
+    expect(
+      await f.queue.unsent(f.initial, firstAttempt, false, randomUUID()),
+    ).toBe(true);
+    async function expectUnpublished() {
+      const fresh = await directory();
+      expect(fresh.workspace.sessions.map(({ id }) => id)).not.toContain(
+        thread.threadId,
+      );
+      expect(fresh.roots.map(({ threadId }) => threadId)).not.toContain(
+        thread.threadId,
+      );
+      expect(
+        (
+          await readDEntrySessionArchivePage(f.context, workspaceId, {})
+        ).sessions.map(({ id }) => id),
+      ).not.toContain(thread.threadId);
+      await expect(
+        requireDEntryAccountStartupIdentity(f.context, thread),
+      ).rejects.toMatchObject({ code: 'not_found' });
+    }
+    await expectUnpublished();
+    await expect(open()).resolves.toEqual(thread);
+    const retry = await send();
+    const task = (await f.queue.reserve(f.initial))!;
+    expect(task.id).toBe(retry.id);
+    const armed = (await f.queue.arm(f.initial, task, 'dispatch'))!;
+    await expectUnpublished();
+    expect(await f.queue.accepted(f.initial, armed, acceptance(armed))).toBe(
+      true,
+    );
+    const publicRow = (await directory()).workspace.sessions.find(
+      ({ id }) => id === thread.threadId,
+    );
+    expect(publicRow?.id).toBe(thread.threadId);
+    expect(publicRow?.awaitingFirstPrompt).toBeUndefined();
+    await expect(
+      requireDEntryAccountStartupIdentity(f.context, thread),
+    ).resolves.toMatchObject({ threadId: thread.threadId });
+    expect(
+      await isolated.db`select id from allrice_chat_sessions where id=${operationId}`,
+    ).toHaveLength(1);
+  });
 
   it('opens and binds a DSH-family thread after cutover, independently of the Host generation', async (test) => {
     const f = await setup();

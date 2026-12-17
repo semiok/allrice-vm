@@ -99,7 +99,12 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
+function fixture(
+  hasInitialRoot = true,
+  hasNextRoot = true,
+  admit = true,
+  startupMode?: 'draft',
+) {
   const organizationId = crypto.randomUUID();
   const viewerId = crypto.randomUUID();
   const workspaceId = crypto.randomUUID();
@@ -127,7 +132,9 @@ function fixture(hasInitialRoot = true, hasNextRoot = true, admit = true) {
   const bootstrap: AccountBootstrap = {
     accountId: crypto.randomUUID(),
     vmId,
-    initial: selection(first),
+    initial: startupMode
+      ? { workspaceId, employeeInstanceId, mode: startupMode }
+      : selection(first),
     profile: {
       manifestSha256: 'a'.repeat(64),
       graph: {
@@ -2197,6 +2204,33 @@ it('renews an authenticated carrier with its own directory revision and preserve
   expect(f.workbench.queryReadAuthority!()).toBe(before);
   expect(before.aborted).toBe(false);
   expect(history.pushState).not.toHaveBeenCalled();
+});
+
+it('renews the authenticated draft without an exact Session or a navigation', async () => {
+  const f = fixture(false, false, true, 'draft');
+  const original = fetch;
+  const next = { ...f.bootstrap, accountId: crypto.randomUUID() };
+  const renew = vi.fn(async (_path: string, _init: RequestInit) =>
+    Response.json(next),
+  );
+  vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
+    path.endsWith('/renew') ? renew(path, init) : original(path, init),
+  );
+
+  f.socket().close(1012);
+  expect(f.mux).toThrow('Account carrier is renewing');
+  await vi.waitFor(() => expect(f.workbench.accountId).toBe(next.accountId));
+  expect(renew).toHaveBeenCalledOnce();
+  const [, init] = renew.mock.calls[0]!;
+  expect(JSON.parse(String(init.body)).selection).toEqual(f.bootstrap.initial);
+  expect(new Headers(init.headers).get('x-allrice-expected-session-id')).toBe(
+    f.workbench.loginSessionId,
+  );
+  f.publishMux(f.mux(), crypto.randomUUID(), next.directory);
+  expect(f.workbench.getDirectory()?.roots).toEqual([]);
+  expect(f.workbench.signal.aborted).toBe(false);
+  expect(history.pushState).not.toHaveBeenCalled();
+  f.cancel();
 });
 
 it.each([

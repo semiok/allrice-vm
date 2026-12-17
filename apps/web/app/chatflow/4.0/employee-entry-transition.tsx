@@ -11,10 +11,10 @@ import {
 import { flushSync } from 'react-dom';
 import { Modal } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
-  DEntrySelectionInputSchema,
+  accountStartupTarget,
   accountFirstEntryResult,
   accountPreparationResult,
-  type DEntrySelectionInput,
+  type AccountStartupSelection,
 } from '@allrice/contracts';
 import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
 import {
@@ -32,7 +32,6 @@ import {
 } from '../../../lib/d-entry/account-workbench-timing';
 import {
   EmployeeAccountUnavailable,
-  EmployeeFirstConversationPrompt,
   EntryStatus,
 } from './employee-entry-status';
 import { EmployeeFirstStart } from './employee-first-start';
@@ -225,11 +224,18 @@ export function EmployeeAccountEntry() {
         if (!response.ok) throw Error('Account entry unavailable');
         const current = (await response.json()) as AccountEntryView;
         signal.throwIfAborted();
-        if (current.replace)
+        if (current.kind === 'opening' && current.replace)
           window.history.replaceState(
             window.history.state,
             '',
-            accountEntryPath,
+            accountEntryPath +
+              '?' +
+              new URLSearchParams(
+                accountStartupTarget(current.selection) as Record<
+                  string,
+                  string
+                >,
+              ),
           );
         setView(current);
       }
@@ -241,8 +247,6 @@ export function EmployeeAccountEntry() {
 
   if (failure) return <EmployeeAccountUnavailable {...failure} />;
   if (view?.kind === 'first-employee') return <EmployeeFirstStart {...view} />;
-  if (view?.kind === 'first-conversation')
-    return <EmployeeAccountFirstConversation {...view} />;
 
   return (
     <main>
@@ -282,7 +286,7 @@ export function EmployeeAccountOpening({
   startupAssets,
 }: {
   href: string;
-  selection: DEntrySelectionInput & { threadId: string };
+  selection: AccountStartupSelection;
   organizationId: string;
   sessionId: string;
   startupAssets?: readonly string[];
@@ -333,7 +337,11 @@ export function EmployeeAccountOpening({
         response.status === 403 ||
         response.status === 404
       ) {
-        const entry = '/chatflow/4.0?' + new URLSearchParams(selection);
+        const entry =
+          '/chatflow/4.0?' +
+          new URLSearchParams(
+            accountStartupTarget(selection) as Record<string, string>,
+          );
         controller.abort();
         stop();
         window.location.replace(
@@ -638,76 +646,6 @@ export function EmployeeAccountInitialSetup({
         setStatus('account-preparing');
         setAttempt((value) => value + 1);
       }}
-    />
-  );
-}
-
-export function EmployeeAccountFirstConversation({
-  selection,
-  organizationId,
-  sessionId,
-  startupAssets,
-}: {
-  selection: DEntrySelectionInput;
-  organizationId: string;
-  sessionId: string;
-  startupAssets: readonly string[];
-}) {
-  const operation = useRef<string | null>(null);
-  const pending = useRef(false);
-  const [state, setState] = useState<'idle' | 'creating' | 'failed'>('idle');
-  const { authority, warm, stop } = useAccountEntryLifetime(startupAssets);
-
-  async function create() {
-    const signal = authority.current?.signal;
-    if (pending.current || !signal || signal.aborted) return;
-    pending.current = true;
-    setState('creating');
-    warm();
-    const operationId = (operation.current ??= crypto.randomUUID());
-    try {
-      const response = await fetch('/api/v1/sessions?entry=4.1', {
-        method: 'POST',
-        credentials: 'same-origin',
-        cache: 'no-store',
-        redirect: 'error',
-        signal,
-        headers: {
-          'content-type': 'application/json',
-          'x-allrice-organization-id': organizationId,
-          'x-allrice-workspace-id': selection.workspaceId,
-          'x-allrice-expected-session-id': sessionId,
-        },
-        body: JSON.stringify({ selection, operationId }),
-      });
-      if (!response.ok) throw Error('Session creation failed');
-      const created = DEntrySelectionInputSchema.parse(await response.json());
-      if (
-        created.threadId !== operationId ||
-        created.workspaceId !== selection.workspaceId ||
-        created.employeeInstanceId !== selection.employeeInstanceId
-      )
-        throw Error('Invalid session creation receipt');
-      const query = new URLSearchParams({
-        workspaceId: created.workspaceId,
-        employeeInstanceId: created.employeeInstanceId,
-        threadId: created.threadId,
-      });
-      signal.throwIfAborted();
-      window.location.replace('/chatflow/4.0/account?' + query);
-    } catch {
-      if (signal.aborted) return;
-      stop();
-      pending.current = false;
-      setState('failed');
-    }
-  }
-
-  return (
-    <EmployeeFirstConversationPrompt
-      creating={state === 'creating'}
-      failed={state === 'failed'}
-      onCreate={() => void create()}
     />
   );
 }

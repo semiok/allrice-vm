@@ -1,6 +1,12 @@
+import {
+  accountDraftThreadBirth,
+  accountThreadAwaitingFirstPrompt,
+} from './d-entry-first-prompt.ts';
 import { randomUUID } from 'node:crypto';
 import {
   dEntryNewSessionTitle,
+  accountStartupTarget,
+  type AccountStartupSelection,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionTarget,
   type DEntryIdentity,
@@ -17,10 +23,14 @@ import {
 } from './employees/employee-instances.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import { DataAccessError } from './data.ts';
-import { accountDelegationPrepared } from './d-entry-delegation.ts';
+import {
+  accountDelegationPrepared,
+  accountDelegationPublished,
+} from './d-entry-delegation.ts';
 import { accountBrandMediaRoot } from './brand-media/account-root.ts';
 import { observeAccountRead } from './d-entry-account-observation.ts';
 import {
+  DEntrySavedThreadUnavailable,
   accountThreadRootOnDisk,
   accountThreadRootRecorded,
   hasDEntryActiveAssignment,
@@ -34,11 +44,15 @@ const denied = () => new DataAccessError('authorization_denied');
 
 /** Record the explicit birth of an ordinary Workbench thread in its creation
  * transaction. The creation timestamp makes the lookup use tenant/time. */
-async function recordAccountThreadBirth(tx: TransactionSql, threadId: string) {
+async function recordAccountThreadBirth(
+  tx: TransactionSql,
+  threadId: string,
+  draft: boolean,
+) {
   await tx`insert into allrice_audit_events
     (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,occurred_at)
     select organization_id,workspace_id,owner_id,'session.account.initialize',
-      'chat_session',id,'recorded','explicit_creation',created_at
+      'chat_session',id,'recorded',${draft ? 'draft_first_prompt' : 'explicit_creation'},created_at
     from allrice_chat_sessions where id=${threadId}`;
 }
 
@@ -136,8 +150,8 @@ async function firstEmployeeAvailable(
   return available;
 }
 
-/** The existing employee writer and first private thread share the per-user
- * admission lock and one commit. A lost reply returns to ordinary discovery. */
+/** The employee writer runs under the existing per-user admission lock. A
+ * lost reply returns to ordinary discovery. */
 export async function createDEntryFirstEmployee(
   context: RequestContext,
   workspaceId: string,
@@ -181,23 +195,11 @@ export async function createDEntryFirstEmployee(
       },
       tx,
     );
-    const thread = await createAssignedChatSession(
-      scope,
-      {
-        workspaceId,
-        employeeInstanceId: employee.id,
-        employeeAssignmentId: employee.assignmentId,
-        title: dEntryNewSessionTitle,
-      },
-      { executionGeneration: '4.0' },
-      tx,
-    );
-    await recordAccountThreadBirth(tx, thread.id);
     signal.throwIfAborted();
     return {
+      mode: 'draft' as const,
       workspaceId,
       employeeInstanceId: employee.id,
-      threadId: thread.id,
     };
   });
   if (created && !signal.aborted)
@@ -220,8 +222,9 @@ function readExistingAccountThread(
   // A cold entry can use the existing explicit-create screen when every
   // historical root belongs to an erased or replaced disk. Keep the rows in
   // the directory and let a targeted restore return its usual unavailable.
-  return tx<{ id: string }[]>`
-    select s.id from allrice_chat_sessions s
+  return tx<{ id: string; draft: boolean }[]>`
+    select s.id, ${operationId ? accountDraftThreadBirth(tx) : tx`false`} as draft
+    from allrice_chat_sessions s
     ${operationId ? tx`` : tx`left join person_virtual_machines v on v.person_id=s.owner_id and v.organization_id=s.organization_id`}
     where s.organization_id=${identity.organizationId}
       and s.workspace_id=${identity.workspaceId} and s.owner_id=${identity.personId}
@@ -231,7 +234,8 @@ function readExistingAccountThread(
       ${
         operationId
           ? tx`and s.id=${operationId}`
-          : tx`and not ${accountDelegationPrepared(tx)} and (
+          : tx`and not ${accountDelegationPrepared(tx)}
+            and not ${accountThreadAwaitingFirstPrompt(tx)} and (
             v.vm_id is null
             or ${accountThreadRootOnDisk(tx)}
             or (${explicitAccountThreadBirth(tx)} and not ${accountThreadRootRecorded(tx)})
@@ -263,6 +267,27 @@ export async function findExistingDEntryAccountThread(
   return signal ? observeAccountRead(signal, read) : read();
 }
 
+/** A startup can authorize an employee without allocating a Session. An
+ * exact restore additionally requires a published, ordinary account thread. */
+export async function requireDEntryAccountStartupIdentity(
+  context: RequestContext,
+  startup: AccountStartupSelection,
+) {
+  const identity = await requireDEntryNativeIdentity(
+    context,
+    accountStartupTarget(startup),
+  );
+  if ('threadId' in startup) {
+    const sql = getDatabase();
+    const [row] = await sql`select id from allrice_chat_sessions s
+      where id=${startup.threadId} and not ${accountBrandMediaRoot(sql)}
+        and ${accountDelegationPublished(sql)}
+        and not ${accountThreadAwaitingFirstPrompt(sql)}`;
+    if (!row) throw new DEntrySavedThreadUnavailable();
+  }
+  return identity;
+}
+
 /** Resolve a business thread before exposing its A1 native address. The
  * existing login-row lock serializes explicit creation and retries. */
 export async function prepareDEntryAccountThread(
@@ -271,7 +296,8 @@ export async function prepareDEntryAccountThread(
   operationId: string | undefined,
   signal: AbortSignal,
   authorizeDelegation?: (tx: TransactionSql) => Promise<void>,
-  purpose?: 'brand-media',
+  purpose?: 'brand-media' | 'draft',
+  activeDraftThreadId?: string,
 ) {
   if (
     context.actor.type !== 'user' ||
@@ -283,11 +309,17 @@ export async function prepareDEntryAccountThread(
     const identity = await requireDEntryNativeIdentity(context, selection);
     const sql = getDatabase();
     const [hidden] = await sql`select id from allrice_chat_sessions s
-      where id=${selection.threadId} and ${accountBrandMediaRoot(sql)}`;
+      where id=${selection.threadId} and (${accountBrandMediaRoot(sql)}
+        or (${selection.threadId !== activeDraftThreadId}
+          and ${accountThreadAwaitingFirstPrompt(sql)}))`;
     if (hidden) throw denied();
     return { chosen: { ...selection, threadId: selection.threadId }, identity };
   }
-  if (purpose && (!authorizeDelegation || !operationId)) throw denied();
+  if (
+    purpose &&
+    (!operationId || (purpose === 'brand-media' && !authorizeDelegation))
+  )
+    throw denied();
   if (!context.sessionId) throw denied();
   const scope = { ...context, workspaceId: selection.workspaceId };
   const target = {
@@ -319,6 +351,7 @@ export async function prepareDEntryAccountThread(
       purpose === 'brand-media',
     );
     if (!existing && !operationId) throw new DataAccessError('not_found');
+    if (existing && existing.draft !== (purpose === 'draft')) throw denied();
     const thread =
       existing ??
       (await createAssignedChatSession(
@@ -333,7 +366,7 @@ export async function prepareDEntryAccountThread(
         {
           executionGeneration: '4.0',
           sessionId: operationId,
-          accountPurpose: purpose,
+          accountPurpose: purpose === 'brand-media' ? purpose : undefined,
         },
         tx,
       ));
@@ -344,7 +377,7 @@ export async function prepareDEntryAccountThread(
           'session.delegation.prepare',
           'chat_session',${thread.id},'recorded','pending_native_queue_receipt')`;
     if (!existing && !authorizeDelegation)
-      await recordAccountThreadBirth(tx, thread.id);
+      await recordAccountThreadBirth(tx, thread.id, purpose === 'draft');
     signal.throwIfAborted();
     return {
       chosen: { ...selection, threadId: thread.id },
@@ -375,6 +408,8 @@ export async function readDEntryAccountDirectory(
     allowArchivedAnchor?: boolean;
     requireActiveAnchor?: true;
     retainThreadId?: string;
+    activeDraftThreadId?: string;
+    draftStartup?: true;
     transaction?: TransactionSql;
     cursor?: string;
     nativeSessionIds?: readonly string[];
@@ -383,10 +418,13 @@ export async function readDEntryAccountDirectory(
 ) {
   const sql = options.transaction ?? getDatabase();
   const accountWorkspaceOnly =
-    options.allowArchivedAnchor || options.requireActiveAnchor;
+    options.allowArchivedAnchor ||
+    options.requireActiveAnchor ||
+    options.draftStartup;
   if (
     accountWorkspaceOnly &&
-    (!selection.threadId || context.actor.type !== 'user')
+    (Boolean(selection.threadId) === Boolean(options.draftStartup) ||
+      context.actor.type !== 'user')
   )
     throw denied();
   if (options.allowArchivedAnchor) {
@@ -414,6 +452,8 @@ export async function readDEntryAccountDirectory(
         accountWorkspaceOnly,
         anchorThreadId: selection.threadId ?? null,
         retainThreadId: options.retainThreadId,
+        activeDraftThreadId: options.activeDraftThreadId,
+        requireEmployeeAnchor: options.draftStartup,
         transaction: options.transaction,
         nativeSessionIds: options.nativeSessionIds,
         cursor: options.cursor,

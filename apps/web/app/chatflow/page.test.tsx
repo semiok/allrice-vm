@@ -14,7 +14,6 @@ import { controlAccountWorkbench } from '../../lib/d-entry/account-workbench-htt
 import { EmployeeFirstStart } from './4.0/employee-first-start';
 import {
   EmployeeAccountEntry,
-  EmployeeAccountFirstConversation,
   EmployeeAccountInitialSetup,
   EmployeeAccountOpening,
 } from './4.0/employee-entry-transition';
@@ -26,7 +25,6 @@ const entry = vi.hoisted(() => ({
   released: vi.fn(),
   createWorkspace: vi.fn(),
   prepareAssignments: vi.fn(),
-  findThread: vi.fn(),
   first: vi.fn(),
   savedSelection: vi.fn(),
   attempt: vi.fn(),
@@ -37,9 +35,8 @@ const entry = vi.hoisted(() => ({
 vi.mock('@allrice/database', async (importOriginal) => ({
   ...(await importOriginal<typeof Database>()),
   prepareDEntryEntryAssignments: entry.prepareAssignments,
-  findExistingDEntryAccountThread: entry.findThread,
   isDEntryFirstEmployee: entry.first,
-  requireDEntryNativeIdentity: entry.assertSelection,
+  requireDEntryAccountStartupIdentity: entry.assertSelection,
   hasDEntryAccountHttpPublication: () => true,
 }));
 vi.mock('next/headers', () => ({
@@ -94,7 +91,6 @@ const entryView = {
   opening: EmployeeAccountOpening,
   'initial-setup': EmployeeAccountInitialSetup,
   'first-employee': EmployeeFirstStart,
-  'first-conversation': EmployeeAccountFirstConversation,
 };
 const entryProof = (value: string) =>
   createHmac('sha256', 'fixture-login')
@@ -252,7 +248,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     );
     expect((await openEntry()).type).toBe(EmployeeFirstStart);
   });
-  it('opens the first conversation if another tab completes setup during discovery', async () => {
+  it('opens a draft if another tab completes setup during discovery', async () => {
     const selected = {
       workspaceId: '11111111-1111-4111-8111-111111111111',
       employeeInstanceId: '22222222-2222-4222-8222-222222222222',
@@ -266,12 +262,11 @@ describe('ChatFlow 4.2 default entry routing', () => {
     entry.prepareAssignments.mockResolvedValue(null);
     entry.createWorkspace.mockResolvedValue(selected.workspaceId);
     entry.first.mockResolvedValue(false);
-    const threadId = '33333333-3333-4333-8333-333333333333';
-    entry.findThread.mockResolvedValue(threadId);
     const page = await openEntry();
     expect(page.type).toBe(EmployeeAccountOpening);
     expect(page.props.href).toBe(
-      '/chatflow/4.0/account?' + new URLSearchParams({ ...selected, threadId }),
+      '/chatflow/4.0/account?' +
+        new URLSearchParams({ mode: 'draft', ...selected }),
     );
   });
   it('uses directory discovery for a new tab regardless of the legacy shared selection', async () => {
@@ -302,8 +297,6 @@ describe('ChatFlow 4.2 default entry routing', () => {
     entry.find.mockResolvedValue(null);
     entry.createWorkspace.mockResolvedValue(selected.workspaceId);
     entry.prepareAssignments.mockResolvedValue(selected);
-    const threadId = '33333333-3333-4333-8333-333333333333';
-    entry.findThread.mockResolvedValue(threadId);
     entry.startup.mockResolvedValue(['/sealed-account-entry']);
     const page = await openEntry();
     expect(entry.prepareAssignments).toHaveBeenCalledWith(owner);
@@ -311,15 +304,15 @@ describe('ChatFlow 4.2 default entry routing', () => {
     expect(page.props).toEqual({
       href:
         '/chatflow/4.0/account?' +
-        new URLSearchParams({ ...selected, threadId }),
+        new URLSearchParams({ mode: 'draft', ...selected }),
       startupAssets: ['/sealed-account-entry'],
       organizationId: 'organization',
       sessionId: 'login',
-      selection: { ...selected, threadId },
+      selection: { mode: 'draft', ...selected },
     });
     expect(entry.startup).toHaveBeenCalledExactlyOnceWith(undefined, 'account');
   });
-  it('offers explicit session creation for a cold employee with no conversation', async () => {
+  it('opens the authorized employee draft directly when a selector has no thread', async () => {
     const selection = {
       workspaceId: '11111111-1111-4111-8111-111111111111',
       employeeInstanceId: '22222222-2222-4222-8222-222222222222',
@@ -332,16 +325,17 @@ describe('ChatFlow 4.2 default entry routing', () => {
       sessionId,
     };
     entry.context.mockResolvedValue(context);
-    entry.findThread.mockResolvedValue(null);
     entry.startup.mockResolvedValue(['/sealed-account-entry']);
     const page = await openEntry(selection);
-    expect(entry.findThread).toHaveBeenCalledExactlyOnceWith(
+    const draft = { mode: 'draft', ...selection };
+    expect(entry.assertSelection).toHaveBeenCalledExactlyOnceWith(
       context,
-      selection,
+      draft,
     );
-    expect(page.type).toBe(EmployeeAccountFirstConversation);
+    expect(page.type).toBe(EmployeeAccountOpening);
     expect(page.props).toEqual({
-      selection,
+      selection: draft,
+      href: '/chatflow/4.0/account?' + new URLSearchParams(draft),
       organizationId,
       sessionId,
       startupAssets: ['/sealed-account-entry'],
@@ -410,6 +404,20 @@ describe('ChatFlow 4.2 default entry routing', () => {
     },
   );
 
+  it('keeps the directly authorized employee when a saved thread no longer exists', async () => {
+    entry.context.mockResolvedValue(currentLogin);
+    entry.assertSelection.mockRejectedValueOnce(
+      new DataAccessError('not_found'),
+    );
+    const page = await openEntry(savedSelection);
+    const { workspaceId, employeeInstanceId } = savedSelection;
+    expect(page.props).toMatchObject({
+      selection: { mode: 'draft', workspaceId, employeeInstanceId },
+      replace: true,
+    });
+    expect(entry.find).not.toHaveBeenCalled();
+  });
+
   it('settles a stale target as denied when the current login has no default', async () => {
     const login = { ...currentLogin, workspaceId: 'current-workspace' };
     entry.context.mockResolvedValue(login);
@@ -464,11 +472,10 @@ describe('ChatFlow 4.2 default entry routing', () => {
     },
   );
 
-  it('replaces a proven missing native target without reopening the same default thread', async () => {
+  it('opens a fresh draft for the same employee after proven native loss', async () => {
     entry.context.mockResolvedValue(currentLogin);
-    const { threadId, ...selected } = savedSelection;
-    entry.find.mockResolvedValue(selected);
-    entry.findThread.mockResolvedValue(threadId);
+    const { workspaceId, employeeInstanceId } = savedSelection;
+    const draft = { mode: 'draft', workspaceId, employeeInstanceId };
     const openProof = entryProof(
       'missing:' + new URLSearchParams(savedSelection),
     );
@@ -477,10 +484,14 @@ describe('ChatFlow 4.2 default entry routing', () => {
       openError: 'missing',
       openProof,
     });
-    expect(page.type).toBe(EmployeeAccountFirstConversation);
-    expect(page.props).toMatchObject({ selection: selected, replace: true });
-    expect(entry.find).toHaveBeenCalledExactlyOnceWith(currentLogin);
-    expect(entry.prime).not.toHaveBeenCalled();
+    expect(page.type).toBe(EmployeeAccountOpening);
+    expect(page.props).toMatchObject({ selection: draft, replace: true });
+    expect(entry.find).not.toHaveBeenCalled();
+    expect(entry.prime).toHaveBeenCalledExactlyOnceWith(
+      expect.anything(),
+      'prepare',
+      { selection: draft },
+    );
     const forged = await openEntry({
       ...savedSelection,
       openError: 'missing',
@@ -530,18 +541,14 @@ describe('ChatFlow 4.2 default entry routing', () => {
       .mockRejectedValueOnce(nowaitLockError)
       .mockRejectedValueOnce(deadlockError)
       .mockResolvedValueOnce(selected);
-    const threadId = '33333333-3333-4333-8333-333333333333';
-    entry.findThread
-      .mockRejectedValueOnce(nowaitLockError)
-      .mockResolvedValueOnce(threadId);
     entry.startup.mockResolvedValue(['/sealed-account-entry']);
 
     const page = await openEntry();
     expect(entry.prepareAssignments).toHaveBeenCalledTimes(3);
-    expect(entry.findThread).toHaveBeenCalledTimes(2);
     expect(page.type).toBe(EmployeeAccountOpening);
     expect(page.props.href).toBe(
-      '/chatflow/4.0/account?' + new URLSearchParams({ ...selected, threadId }),
+      '/chatflow/4.0/account?' +
+        new URLSearchParams({ mode: 'draft', ...selected }),
     );
   });
 

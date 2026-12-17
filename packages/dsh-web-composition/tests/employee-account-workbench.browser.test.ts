@@ -446,7 +446,10 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
               authority[employee].abort();
             window.__a6RevokeReference = (employee) =>
               references[employee].abort();
-            const serial = roots.flatMap((root) => [
+            const zeroSessions =
+              new URLSearchParams(location.search).get('draft-fixture') ===
+              'zero';
+            const serial = (zeroSessions ? [] : roots).flatMap((root) => [
               {
                 employee: root.employee,
                 threadId: 'thread-' + root.employee,
@@ -546,9 +549,9 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
               principal: { organizationId: org, personId: person, vmId: vm },
               signal: controller.signal,
               initial: {
+                mode: 'draft',
                 workspaceId,
                 employeeInstanceId: 'a',
-                threadId: 'thread-a',
               },
               sidebar: { createEmployee() {}, openEmployeeSettings() {} },
               getDirectory: () => currentDirectory,
@@ -593,6 +596,17 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                   for (const listener of listeners) listener();
                   return 'reference-b';
                 }
+                if (
+                  !create &&
+                  currentDirectory.roots.some(
+                    ({ target }) =>
+                      target.threadId === selection.threadId &&
+                      target.workspaceId === selection.workspaceId &&
+                      target.employeeInstanceId ===
+                        selection.employeeInstanceId,
+                  )
+                )
+                  return selection.threadId!;
                 if (create && window.__a6Creation) {
                   window.__a6Creation.count++;
                   if (window.__a6Creation.claim)
@@ -673,6 +687,13 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
                 .getPropertyValue('--dsw-specific-bubble')
                 .trim(),
             );
+          const entryDraft = localSessionDraft(page);
+          await entryDraft.getByRole('textbox').waitFor();
+          expect(await entryDraft.getByRole('textbox').textContent()).toBe('');
+          await page
+            .getByRole('treeitem', { name: /产品策划.*个工作/ })
+            .waitFor();
+          await selectThread('a');
           await editor(a.nativeSessionId)
             .waitFor()
             .catch(async (cause: unknown) => {
@@ -700,6 +721,8 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
               receipt: Promise.withResolvers<string>(),
             };
           });
+          // Keep the row timestamp visible while comparing the history.
+          await editor(a.nativeSessionId).hover();
           const beforeDraft = await page
             .getByRole('tree', { name: '员工与工作' })
             .innerText();
@@ -1267,6 +1290,15 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           console.log('A6 workbench:', JSON.stringify(metrics));
           expect(metrics.sameEmployeeSelection.p95).toBeLessThanOrEqual(650);
           expect(metrics.usable.p95).toBeLessThanOrEqual(150);
+
+          await page.goto(host.origin + '/?draft-fixture=zero');
+          await localSessionDraft(page).getByRole('textbox').waitFor();
+          await page
+            .getByRole('treeitem', { name: /产品策划.*0 个工作/ })
+            .waitFor();
+          expect(await page.locator('[data-row-key^="session:"]').count()).toBe(
+            0,
+          );
         } finally {
           await browser.close();
         }
@@ -3983,7 +4015,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             bootstrap: async (login, selection, signal) => {
               const initial = {
                 ...selection,
-                threadId: selection.threadId ?? threadId,
+                threadId:
+                  'threadId' in selection ? selection.threadId : threadId,
               };
               const snapshot = await readDEntryAccountDirectory(
                 login,

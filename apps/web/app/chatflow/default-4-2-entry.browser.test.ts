@@ -24,7 +24,8 @@ import {
   importOrganizationPeople,
   publishDEntryAccountOutput,
   withDEntryAccountHttpPublication,
-  requireDEntryNativeIdentity,
+  requireDEntryAccountStartupIdentity,
+  openDEntryAccountThread,
   revokeSession,
 } from '@allrice/database';
 import { controlAccountWorkbench } from '../../lib/d-entry/account-workbench-http';
@@ -570,23 +571,26 @@ integration(
                 res.end();
                 return;
               }
-              const selection = {
+              const employee = {
                 workspaceId: url.searchParams.get('workspaceId') ?? '',
                 employeeInstanceId:
                   url.searchParams.get('employeeInstanceId') ?? '',
-                threadId: url.searchParams.get('threadId') ?? '',
               };
-              const identity = await requireDEntryNativeIdentity(
+              const threadId = url.searchParams.get('threadId');
+              const selection = threadId
+                ? { ...employee, threadId }
+                : { mode: 'draft' as const, ...employee };
+              const identity = await requireDEntryAccountStartupIdentity(
                 context,
                 selection,
               );
               const [document] = await fixture.db<
                 { employee: string; thread: string; workspace: string }[]
               >`select i.profile->>'name' as employee, s.title as thread, w.name as workspace
-                from allrice_chat_sessions s
-                join allrice_employee_instances i on i.id=s.employee_instance_id
-                join allrice_workspaces w on w.id=s.workspace_id
-                where s.id=${identity.threadId} and i.id=${identity.employeeInstanceId}`;
+                from allrice_employee_instances i
+                join allrice_workspaces w on w.id=i.workspace_id
+                left join allrice_chat_sessions s on s.id=${identity.threadId} and s.employee_instance_id=i.id
+                where i.id=${identity.employeeInstanceId}`;
               res.writeHead(200, {
                 'content-type': 'text/html; charset=utf-8',
               });
@@ -804,7 +808,7 @@ integration(
           });
         }
 
-        // Verify PostgreSQL committed default employee 小 A and first 4.0 thread.
+        // Opening the default employee commits no chat session.
         const [employeeRow] = await fixture.db<
           {
             id: string;
@@ -816,18 +820,35 @@ integration(
           join allrice_users u on u.id=i.owner_id
           where u.username=${username}`;
         expect(employeeRow?.profile?.name).toBe('小 A');
-        const [threadRow] = await fixture.db<
-          {
-            execution_generation: string;
-            id: string;
-            workspace_id: string;
-          }[]
-        >`
-          select c.execution_generation,c.id,c.workspace_id
-          from allrice_chat_sessions c
-          join allrice_users u on u.id=c.owner_id
-          where u.username=${username}`;
-        expect(threadRow?.execution_generation).toBe('4.0');
+        const account = new URL(memberPage.url());
+        expect(account.searchParams.get('mode')).toBe('draft');
+        expect(account.searchParams.has('threadId')).toBe(false);
+        const memberWorkspace = account.searchParams.get('workspaceId')!;
+        expect(
+          await fixture.db`select c.id from allrice_chat_sessions c
+          join allrice_users u on u.id=c.owner_id where u.username=${username}`,
+        ).toEqual([]);
+
+        async function addHistory(target: {
+          workspaceId: string;
+          employeeInstanceId: string;
+        }) {
+          const login = (await memberContext.cookies(origin)).find(
+            ({ name }) => name === 'allrice_session',
+          )!;
+          const member = (await authenticateSession(login.value))!;
+          return openDEntryAccountThread(
+            member,
+            target,
+            randomUUID(),
+            new AbortController().signal,
+          );
+        }
+        const ownEmployee = {
+          workspaceId: memberWorkspace,
+          employeeInstanceId: employeeRow!.id,
+        };
+        const ownSelection = await addHistory(ownEmployee);
 
         // 5) Verify /, /chatflow, /chatflow/employees, /chatflow/governance ALL converge directly to 4.2 (never 3.x).
         for (const legacyPath of [
@@ -843,6 +864,9 @@ integration(
           expect(
             new URL(memberPage.url()).searchParams.get('employeeInstanceId'),
           ).toBe(employeeRow!.id);
+          expect(new URL(memberPage.url()).searchParams.has('threadId')).toBe(
+            false,
+          );
           const text = await memberPage.locator('body').innerText();
           expect(text).not.toContain('当前没有可用员工');
           expect(text).not.toContain('电脑未连接');
@@ -850,14 +874,13 @@ integration(
 
         // 6) Expire the foreign login, then submit the current account through
         // the actual login form with the expired workbench as its next link.
-        const ownSelection = {
-          workspaceId: threadRow!.workspace_id,
-          employeeInstanceId: employeeRow!.id,
-          threadId: threadRow!.id,
-        };
         const entry = '/chatflow/4.0';
         const ownQuery = new URLSearchParams(ownSelection);
         const ownHref = entry + '/account?' + ownQuery;
+        const ownDraftHref =
+          entry +
+          '/account?' +
+          new URLSearchParams({ mode: 'draft', ...ownEmployee });
         await memberPage.goto(origin + entry + '?' + ownQuery);
         await memberPage.waitForURL(origin + ownHref);
 
@@ -878,10 +901,15 @@ integration(
         await memberPage.waitForURL(
           (url) => url.pathname === entry + '/account',
         );
-        const foreign = new URL(memberPage.url()).searchParams;
-        const foreignWorkspace = foreign.get('workspaceId')!;
-        const foreignEmployee = foreign.get('employeeInstanceId')!;
-        const foreignThread = foreign.get('threadId')!;
+        const foreignDraft = new URL(memberPage.url()).searchParams;
+        const foreignWorkspace = foreignDraft.get('workspaceId')!;
+        const foreignEmployee = foreignDraft.get('employeeInstanceId')!;
+        const foreignSelection = await addHistory({
+          workspaceId: foreignWorkspace,
+          employeeInstanceId: foreignEmployee,
+        });
+        const foreign = new URLSearchParams(foreignSelection);
+        const foreignThread = foreignSelection.threadId;
         expect(foreignWorkspace).toBe(foreignOrg.defaultWorkspaceId);
         const privateNames = {
           workspace: '外域工作区私有名称',
@@ -895,7 +923,8 @@ integration(
           where id=${foreignEmployee}`;
         await fixture.db`update allrice_chat_sessions set title=${privateNames.thread}
           where id=${foreignThread}`;
-        await memberPage.reload();
+        await memberPage.goto(origin + entry + '?' + foreign);
+        await memberPage.waitForURL(origin + entry + '/account?' + foreign);
         for (const marker of Object.values(privateNames))
           expect(await memberPage.locator('body').innerText()).toContain(
             marker,
@@ -944,7 +973,7 @@ integration(
             documents.push(new URL(response.url()).pathname);
         });
         await signInAs(username);
-        await memberPage.waitForURL(origin + ownHref);
+        await memberPage.waitForURL(origin + ownDraftHref);
         expect(documents).toEqual([entry, entry, entry + '/account']);
         expect(
           await memberPage
@@ -988,7 +1017,7 @@ integration(
         await memberPage.goto(
           `${origin}/chatflow?workspaceId=${foreignWorkspace}`,
         );
-        await memberPage.waitForURL(origin + ownHref);
+        await memberPage.waitForURL(origin + ownDraftHref);
 
         // The real portal gate preserves stale markers when there is no cookie.
         // Both login clients must still open the authorized workbench selector.

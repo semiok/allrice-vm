@@ -37,6 +37,7 @@ export default async function EmployeeNativeEntryPage({
     if (context) {
       // The account endpoint checks authority again at HTTP publication. The
       // entry HTML and RSC payload contain no login or discovered selection.
+      // The browser resolves its draft or exact restore in the cookie scope.
       return parsed ? (
         <EmployeeAccountEntry />
       ) : (

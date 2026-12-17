@@ -22,6 +22,8 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import {
   brandMediaModule,
   DEntrySelectionInputSchema,
+  accountStartupSelectionSchema,
+  type AccountStartupSelection,
   type DEntrySelectionInput,
   type DEntryDelegationStatus,
   type DEntryDelegationTeam,
@@ -170,7 +172,7 @@ type BlankCreationPhase =
 export interface EmployeeAccountWorkbenchPort {
   readonly principal: AccountWorkbenchPrincipal;
   readonly signal: AbortSignal;
-  readonly initial: DEntrySelectionInput;
+  readonly initial: AccountStartupSelection;
   readonly sessionMuxBudget?: EmployeeSessionMuxBudget;
   readonly loginSessionId?: string;
   readonly firstPrompt?: AccountFirstPromptTracker;
@@ -237,6 +239,7 @@ export interface EmployeeAccountWorkbenchPort {
     options: {
       readonly create: boolean;
       readonly independent?: boolean;
+      readonly draft?: true;
       readonly historicalThreadId?: string;
       readonly reusableBlank?: (root: AccountWorkbenchRoot) => boolean;
       readonly onCreationClaimed?: (threadId: string) => void;
@@ -824,9 +827,9 @@ export function bindEmployeeAccountWorkbench(
         const workspace = port.getDirectory()?.workspace;
         const sidebar = sidebarStatus.getSnapshot();
         const { nativeSessionIds } = sidebar;
-        const sessions = stagingThreads.size
-          ? sidebar.sessions.filter(({ id }) => !stagingThreads.has(id))
-          : sidebar.sessions;
+        const sessions = sidebar.sessions.filter(
+          (row) => !row.awaitingFirstPrompt && !stagingThreads.has(row.id),
+        );
         const creating =
           request?.signal.aborted || request?.localDraft
             ? undefined
@@ -849,6 +852,7 @@ export function bindEmployeeAccountWorkbench(
                   workspace,
                   sessions,
                   activeId,
+                  draftEmployeeInstanceId: draft?.view.scope.employeeInstanceId,
                   pendingEmployeeAssignmentId: creating?.employeeInstanceId,
                   ...(creatingThreadId && {
                     pendingThreadId: creatingThreadId,
@@ -1206,7 +1210,7 @@ export function bindEmployeeAccountWorkbench(
         try {
           const { workspaceId, employeeInstanceId } = view.scope;
           const marker =
-            replaying && owner.threadId && port.accountId
+            owner.threadId && port.accountId
               ? draftReplayCookie(
                   port.accountId,
                   workspaceId,
@@ -1443,8 +1447,7 @@ export function bindEmployeeAccountWorkbench(
               () => onReturned(false),
             ),
           ]);
-          if (result === 'rejected') throw Error('Draft prompt rejected');
-          if (result === 'cancelled') firstMessageTitles.delete(root);
+          if (result !== 'accepted') throw Error('Draft prompt not accepted');
           const focused = draft === owner && getSelected() === rootView;
           closeDraft(owner);
           if (focused)
@@ -1922,6 +1925,7 @@ export function bindEmployeeAccountWorkbench(
         id: SessionReference['sessionId'],
         source: 'initial' | 'history' | 'user' | 'plugin' | 'restore',
         current: () => boolean,
+        deferNavigation: boolean,
         authorized?: () => boolean,
         restoreAddress?: string,
         continuation?: {
@@ -2027,7 +2031,7 @@ export function bindEmployeeAccountWorkbench(
         committingSelection = true;
         try {
           try {
-            if (source === 'initial') native.layout.beginNavigation();
+            if (deferNavigation) native.layout.beginNavigation();
             keepalive.beginHandoff(root, previous.selected?.root);
             {
               // Release the previous team's retain before rc.2 reuses this
@@ -2228,7 +2232,14 @@ export function bindEmployeeAccountWorkbench(
         } else if (isPendingPanel(shown))
           native.layout.selectPanel(pendingFallbackPanel);
         const current = new AbortController();
-        const navigation = initial
+        // The shared native catalog becomes ready on the first draft
+        // selection. Its automatic restore must yield to the admitted root.
+        const deferNavigation =
+          initial ||
+          ('mode' in port.initial &&
+            !selected &&
+            (source === 'user' || source === 'history'));
+        const navigation = deferNavigation
           ? undefined
           : native.layout.beginNavigation();
         const signal = AbortSignal.any([
@@ -2456,7 +2467,7 @@ export function bindEmployeeAccountWorkbench(
             if (port.isHostSelectionCurrent?.(root.target) === false)
               return 'unavailable';
             if (!preparation) {
-              if (initial) native.layout.beginNavigation();
+              if (deferNavigation) native.layout.beginNavigation();
               const opening = { root, opened: false };
               preparation = opening;
               void openBeforeMount(opening, id);
@@ -2484,6 +2495,7 @@ export function bindEmployeeAccountWorkbench(
               id,
               source,
               currentIntent,
+              deferNavigation,
               authorized,
               restoreAddress,
               navigation && brandMedia
@@ -2525,9 +2537,15 @@ export function bindEmployeeAccountWorkbench(
           }
         }
         if (!initial) port.onSelectionStarted?.(signal);
-        if (initial) {
+        if (deferNavigation) {
+          const expectedPanel = initial
+            ? null
+            : native.layout.panelInfo.getSnapshot().activePanelId;
           const openedPanel = () => {
-            if (native.layout.panelInfo.getSnapshot().activePanelId !== null)
+            if (
+              native.layout.panelInfo.getSnapshot().activePanelId !==
+              expectedPanel
+            )
               current.abort();
           };
           const off = native.layout.panelInfo.subscribe(openedPanel);
@@ -2831,6 +2849,7 @@ export function bindEmployeeAccountWorkbench(
                   create,
                   signal,
                   ...(independent && { independent }),
+                  ...(localDraft && { draft: true as const }),
                   ...(historicalThreadId && { historicalThreadId }),
                   ...(create && {
                     reusableBlank,
@@ -3665,7 +3684,10 @@ export function bindEmployeeAccountWorkbench(
             const result = DEntrySelectionInputSchema.safeParse(
               (event as CustomEvent).detail,
             );
-            if (result.success) select(result.data, false);
+            if (result.success) {
+              if (result.data.threadId) select(result.data, false);
+              else startDraft(result.data.employeeInstanceId);
+            }
           },
           { signal: active },
         );
@@ -3673,14 +3695,14 @@ export function bindEmployeeAccountWorkbench(
           'popstate',
           () => {
             const query = new URLSearchParams(location.search);
-            const result = DEntrySelectionInputSchema.safeParse(
+            if (query.size !== new Set(query.keys()).size) return;
+            const result = accountStartupSelectionSchema.safeParse(
               Object.fromEntries(query),
             );
-            if (
-              result.success &&
-              query.size === [...new Set(query.keys())].length
-            )
+            if (!result.success) return;
+            if ('threadId' in result.data)
               select(result.data, false, 'history');
+            else startDraft(result.data.employeeInstanceId);
           },
           { signal: active },
         );
@@ -3690,7 +3712,9 @@ export function bindEmployeeAccountWorkbench(
       // The first catalog may already be loaded. Keep it ahead of the native
       // fallback navigation once the A1 guarded Session becomes visible.
       queueMicrotask(() => {
-        if (!request) select(port.initial, false, 'initial');
+        if (request || draft) return;
+        if ('threadId' in port.initial) select(port.initial, false, 'initial');
+        else startDraft(port.initial.employeeInstanceId);
       });
       const clear = () => {
         offDirectory();

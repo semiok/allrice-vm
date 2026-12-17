@@ -17,12 +17,16 @@ import {
   accountAttachmentRequestIdHeader,
   accountDraftModelCatalogEndpoint,
   accountDraftModelCatalogInput,
+  accountDraftStartupSchema,
   accountModelSelectionRevisionHeader,
   accountFirstEntryRequest,
   accountFirstEntryResult,
   accountPortalDeadlineHeader,
   accountPreparationRequest,
   accountPreparationResult,
+  accountStartupSelectionSchema,
+  accountStartupTarget,
+  type AccountStartupSelection,
   accountPreviewMaxBytes,
   accountSteerQueuedSchema,
   dEntrySavedThreadUnavailable,
@@ -41,10 +45,9 @@ import {
   DEntryAccountPublicationSchema,
   EmployeeInstanceError,
   IdentityError,
-  findExistingDEntryAccountThread,
+  requireDEntryAccountStartupIdentity,
   isDEntryFirstEmployee,
   prepareDEntryEntryAssignments,
-  requireDEntryNativeIdentity,
 } from '@allrice/database';
 import { cookies } from 'next/headers';
 import { z } from 'zod';
@@ -556,13 +559,8 @@ export type AccountEntryView = AccountEntryIdentity & {
       }
     | { kind: 'first-employee'; workspaceId: string; viewerId: string }
     | {
-        kind: 'first-conversation';
-        selection: DEntrySelectionInput;
-        startupAssets: readonly string[];
-      }
-    | {
         kind: 'opening';
-        selection: DEntrySelectionInput & { threadId: string };
+        selection: AccountStartupSelection;
         href: string;
         startupAssets: readonly string[];
       }
@@ -631,23 +629,10 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
     return recoverDefault();
 
   let selection: DEntrySelectionInput | null = requested ?? null;
-  let threadId = requested?.threadId;
-  let replace: true | undefined;
   try {
-    if (
-      openError === 'missing' &&
-      requested?.threadId &&
-      matchesEntryProof(proof, missingThreadProof(token, requested))
-    ) {
-      // Treat only a Worker-confirmed loss for this login and exact target as
-      // evidence. The next candidate comes exclusively from the cookie scope.
-      replace = true;
-      selection = null;
-      threadId = undefined;
-    }
     if (!selection) {
       const scope =
-        !replace && workspaceId && workspaceId !== context.workspaceId
+        workspaceId && workspaceId !== context.workspaceId
           ? { ...context, workspaceId }
           : context;
       selection = await findDEntryEmployee(scope);
@@ -678,7 +663,6 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
               kind: 'initial-setup',
               workspaceId: creationWorkspace,
               startupAssets,
-              ...(replace && { replace }),
             },
             creationWorkspace,
           );
@@ -692,66 +676,77 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
               kind: 'first-employee',
               workspaceId: creationWorkspace,
               viewerId: context.actor.id,
-              ...(replace && { replace }),
             },
             creationWorkspace,
           );
       }
     }
 
-    const target = selection;
-    if (threadId)
+    const draft = {
+      mode: 'draft' as const,
+      workspaceId: selection.workspaceId,
+      employeeInstanceId: selection.employeeInstanceId,
+    };
+    let startup: AccountStartupSelection = draft;
+    let replace: true | undefined;
+    if (requested?.threadId) {
+      const exact = {
+        ...accountStartupTarget(draft),
+        threadId: requested.threadId,
+      };
+      try {
+        if (
+          openError === 'missing' &&
+          matchesEntryProof(proof, missingThreadProof(token, exact))
+        )
+          throw new DataAccessError('not_found');
+        await retryPgConcurrency(
+          () => requireDEntryAccountStartupIdentity(context, exact),
+          entryLookupRetry,
+        );
+        startup = exact;
+      } catch (error) {
+        if (accountEntryFailureStatus(error) !== 'denied') throw error;
+        // Authorize the employee independently. A thread can be missing,
+        // archived or outside this employee's scope without granting access
+        // to its metadata. A foreign employee triggers clean rediscovery.
+        await retryPgConcurrency(
+          () => requireDEntryAccountStartupIdentity(context, draft),
+          entryLookupRetry,
+        );
+        replace = true;
+      }
+    } else if (requested)
       await retryPgConcurrency(
-        () => requireDEntryNativeIdentity(context, target),
+        () => requireDEntryAccountStartupIdentity(context, draft),
         entryLookupRetry,
       );
-    else
-      threadId =
-        (await retryPgConcurrency(
-          () => findExistingDEntryAccountThread(context, target),
-          entryLookupRetry,
-        )) ?? undefined;
-    if (replace && threadId === requested?.threadId) threadId = undefined;
-    if (reported) return entryFailure(reported);
+    if (reported && !replace) return entryFailure(reported);
 
-    const startupAssets = await readStartupProfileAssetUrls(
-      undefined,
-      'account',
-    );
-    if (!threadId)
-      return await view(
-        {
-          ...identity,
-          kind: 'first-conversation',
-          selection,
-          startupAssets,
-          ...(replace && { replace }),
-        },
-        selection.workspaceId,
-        [{ employeeInstanceId: selection.employeeInstanceId }],
-      );
-    const existing = { ...selection, threadId };
     signal.throwIfAborted();
-    await primeAccountEntry(
-      { ...context, workspaceId: existing.workspaceId },
-      { selection: existing },
-    );
+    const [startupAssets] = await Promise.all([
+      readStartupProfileAssetUrls(undefined, 'account'),
+      primeAccountEntry(
+        { ...context, workspaceId: startup.workspaceId },
+        { selection: startup },
+      ),
+    ]);
     return await view(
       {
         ...identity,
         kind: 'opening',
-        selection: existing,
-        href: entryPath + '/account?' + new URLSearchParams(existing),
+        selection: startup,
+        href: entryPath + '/account?' + new URLSearchParams(startup),
         startupAssets,
         ...(replace && { replace }),
       },
-      existing.workspaceId,
-      [{ employeeInstanceId: existing.employeeInstanceId, threadId }],
+      startup.workspaceId,
+      [accountStartupTarget(startup)],
     );
   } catch (error) {
     if (signal.aborted) return reply(new Response(null, { status: 499 }));
     const status = accountEntryFailureStatus(error);
-    if (status === 'denied' && workspaceId && !replace) return recoverDefault();
+    if (status === 'denied' && workspaceId) return recoverDefault();
     return entryFailure(status);
   }
 }
@@ -780,6 +775,7 @@ export function accountDraftSelection<
     ...fields,
     selection: { workspaceId, employeeInstanceId },
     operationId: threadId,
+    draft: true,
   };
 }
 
@@ -836,7 +832,10 @@ export async function controlAccountWorkbench(
             // Bootstrap conceals scoped 404s. Only confirmed loss of this
             // selection retires the displayed document.
             try {
-              await requireDEntryNativeIdentity(input.context, selection);
+              await requireDEntryAccountStartupIdentity(
+                input.context,
+                selection,
+              );
             } catch (authority) {
               if (
                 (authority instanceof DataAccessError &&
@@ -923,7 +922,9 @@ export async function controlAccountWorkbench(
             request,
             input,
             fields.workspaceId,
-            result.state === 'created' ? [result.selection] : [],
+            result.state === 'created'
+              ? [accountStartupTarget(result.selection)]
+              : [],
           );
         return markAccountEntryAttempt(
           reply(Response.json(result)),
@@ -955,7 +956,7 @@ export async function controlAccountWorkbench(
         // The existing startup observer reconstructs the small JSON response.
         // Rebind its immutable source to the browser before releasing it.
         bindUnownedBrowserScope(request, input, fields.selection.workspaceId, [
-          fields.selection,
+          accountStartupTarget(fields.selection),
         ]);
         return markAccountEntryAttempt(
           reply(Response.json(result)),
@@ -1386,7 +1387,7 @@ export async function controlAccountWorkbench(
 
 function assertInitialScope(
   input: Awaited<ReturnType<typeof currentAccountRequest>>,
-  requested: z.infer<typeof DEntrySelectionInputSchema>,
+  requested: AccountStartupSelection,
   bootstrap: z.infer<typeof accountBootstrapSchema>,
 ) {
   const { context } = input;
@@ -1395,7 +1396,17 @@ function assertInitialScope(
     (context.workspaceId && context.workspaceId !== requested.workspaceId) ||
     initial.workspaceId !== requested.workspaceId ||
     initial.employeeInstanceId !== requested.employeeInstanceId ||
-    (requested.threadId && initial.threadId !== requested.threadId)
+    accountStartupTarget(initial).threadId !==
+      accountStartupTarget(requested).threadId ||
+    ('threadId' in initial
+      ? !directory.roots.some(
+          (root) =>
+            root.threadId === initial.threadId &&
+            root.employeeInstanceId === initial.employeeInstanceId,
+        )
+      : !directory.workspace.employees.some(
+          (employee) => employee.instanceId === initial.employeeInstanceId,
+        ))
   )
     throw new DataAccessError('authorization_denied');
   assertDirectoryIdentity(
@@ -1427,13 +1438,15 @@ export async function renderAccountWorkbenchDocument(request: Request) {
           headers: { location: '/chatflow/4.0' },
         }),
       );
-    const selection = DEntrySelectionInputSchema.parse(
-      exactProfileQuery(request.url),
-    );
-    requested = selection;
+    const query = exactProfileQuery(request.url);
+    const parsed = accountStartupSelectionSchema.safeParse(query);
+    const requestedTarget = parsed.success
+      ? accountStartupTarget(parsed.data)
+      : DEntrySelectionInputSchema.omit({ threadId: true }).parse(query);
+    requested = requestedTarget;
     if (
       input.context.workspaceId &&
-      input.context.workspaceId !== selection.workspaceId
+      input.context.workspaceId !== requestedTarget.workspaceId
     )
       throw new DataAccessError('authorization_denied');
     const waiting = () =>
@@ -1441,11 +1454,14 @@ export async function renderAccountWorkbenchDocument(request: Request) {
         new Response(null, {
           status: 307,
           headers: {
-            location: '/chatflow/4.0?' + new URLSearchParams(selection),
+            location:
+              '/chatflow/4.0?' +
+              new URLSearchParams(requestedTarget as Record<string, string>),
           },
         }),
       );
-    if (!selection.threadId) return waiting();
+    if (!parsed.success) return waiting();
+    const selection = parsed.data;
 
     const checking = AbortSignal.timeout(1100);
     const preparationSignal = AbortSignal.any([input.signal, checking]);
@@ -1540,40 +1556,42 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       ).finally(() => {
         assetsMs = Math.max(0, Math.round(performance.now() - assetsStartedAt));
       }),
-      readAccountWorkbenchAppearance(bootstrap.accountId, async (rpc) => {
-        const upstream = await requestAccountWorkbench(
-          { ...input, signal: appearanceSignal },
-          'rpc',
-          { ...rpc, workspaceId: selection.workspaceId },
-          { allowAuthorityRejection: true },
-        );
-        if (!upstream.ok) {
-          void upstream.body?.cancel().catch(() => {});
-          if (accountRenewal(upstream))
-            throw new AccountAppearanceDocumentLost();
-          if (upstream.status === 401)
-            throw new DataAccessError('authentication_required');
-          if ([403, 404, 410].includes(upstream.status))
-            throw new DataAccessError('authorization_denied');
-          return;
-        }
-        return readDEntryWorkerJson(upstream, (reply) => reply);
-      })
-        .catch((error: unknown) => {
-          input.signal.throwIfAborted();
-          if (
-            accountDocumentCanWait(error) ||
-            error instanceof DEntryDependencyUnavailable
-          )
-            return undefined;
-          throw error;
-        })
-        .finally(() => {
-          appearanceMs = Math.max(
-            0,
-            Math.round(performance.now() - appearanceStartedAt),
-          );
-        }),
+      'threadId' in selection
+        ? readAccountWorkbenchAppearance(bootstrap.accountId, async (rpc) => {
+            const upstream = await requestAccountWorkbench(
+              { ...input, signal: appearanceSignal },
+              'rpc',
+              { ...rpc, workspaceId: selection.workspaceId },
+              { allowAuthorityRejection: true },
+            );
+            if (!upstream.ok) {
+              void upstream.body?.cancel().catch(() => {});
+              if (accountRenewal(upstream))
+                throw new AccountAppearanceDocumentLost();
+              if (upstream.status === 401)
+                throw new DataAccessError('authentication_required');
+              if ([403, 404, 410].includes(upstream.status))
+                throw new DataAccessError('authorization_denied');
+              return;
+            }
+            return readDEntryWorkerJson(upstream, (reply) => reply);
+          })
+            .catch((error: unknown) => {
+              input.signal.throwIfAborted();
+              if (
+                accountDocumentCanWait(error) ||
+                error instanceof DEntryDependencyUnavailable
+              )
+                return undefined;
+              throw error;
+            })
+            .finally(() => {
+              appearanceMs = Math.max(
+                0,
+                Math.round(performance.now() - appearanceStartedAt),
+              );
+            })
+        : undefined,
     ]).catch((error: unknown) => {
       if (error instanceof AccountAppearanceDocumentLost) return undefined;
       throw error;
@@ -1656,6 +1674,13 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       });
     }
     const query = new URL(request.url).searchParams;
+    // The draft mode is internal to the account document. Entry and login
+    // continue to accept the original public deep-link selectors.
+    if (
+      query.size === new Set(query.keys()).size &&
+      accountDraftStartupSchema.safeParse(Object.fromEntries(query)).success
+    )
+      query.delete('mode');
     if (response.status === 401) {
       const next = '/chatflow/4.0?' + query.toString();
       return reply(

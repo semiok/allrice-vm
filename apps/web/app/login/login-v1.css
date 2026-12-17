@@ -914,3 +914,375 @@ html:has(.auth-workspace) {
     transition: none !important;
   }
 }
+
+.auth-relay-art,
+.auth-submit-target {
+  display: none;
+}
+
+/* The confirmed H5 lockup is used only on narrow screens with room for it.
+   The existing compact form remains available with a short visual viewport. */
+@media (max-width: 900px) and (min-height: 540px) {
+  .auth-shell.auth-workspace {
+    --auth-h5-backdrop: #f5f8fc;
+    --auth-h5-wire: #c8d2e0;
+    --auth-h5-slogan: #626975;
+    --auth-h5-placeholder: #8a8f97;
+    padding: max(12px, env(safe-area-inset-top)) 0
+      max(58px, calc(env(safe-area-inset-bottom) + 40px));
+    gap: clamp(25px, 5.2dvh, 48px);
+    background-color: var(--auth-surface);
+    background-image: linear-gradient(
+      180deg,
+      var(--auth-h5-backdrop) 0%,
+      var(--auth-surface) 48%
+    );
+  }
+
+  .auth-workspace-brand {
+    display: flex;
+    position: relative;
+    inset: auto;
+    flex: none;
+    isolation: isolate;
+    inline-size: 100%;
+    gap: 0;
+  }
+
+  .auth-workspace-brand::before {
+    content: '';
+    position: absolute;
+    z-index: -1;
+    pointer-events: none;
+    inset: -66px 0 0;
+    background: radial-gradient(
+        circle,
+        var(--auth-h5-wire) 0.85px,
+        transparent 1px
+      )
+      center / var(--ar-space-4) var(--ar-space-4);
+    mask-image: radial-gradient(
+      ellipse min(78vw, 360px) 54% at 50% 43%,
+      #000 5%,
+      #0009 56%,
+      transparent 100%
+    );
+  }
+
+  .auth-login-brand > svg {
+    display: none;
+  }
+
+  .auth-login-wordmark {
+    font-size: 34px;
+    line-height: 1.21;
+  }
+
+  .auth-brand-slogan {
+    margin-block-start: 7px;
+    font-size: var(--dsw-font-s-14-font-size);
+    color: var(--auth-h5-slogan);
+  }
+
+  .auth-relay-art {
+    --relay-cycle: 9.6s;
+    display: grid;
+    position: relative;
+    place-items: center;
+    inline-size: min(100%, 460px, 49dvh);
+    aspect-ratio: 390 / 180;
+    margin-block-end: clamp(-16px, -1.65dvh, -8px);
+  }
+
+  .auth-relay-circuits {
+    position: absolute;
+    inset: 0;
+    inline-size: 100%;
+    block-size: 100%;
+    overflow: visible;
+  }
+
+  .auth-relay-shuttle {
+    stroke-linecap: round;
+    animation: auth-relay-travel var(--relay-cycle)
+      cubic-bezier(0.33, 0.18, 0.56, 0.88) var(--relay-travel) infinite;
+  }
+
+  .auth-relay-streak {
+    --relay-tail: 15;
+    --relay-end: -105;
+    stroke-dasharray: 15 105;
+    opacity: 0.53;
+  }
+
+  .auth-relay-pearl {
+    --relay-tail: 0;
+    --relay-end: -120;
+    stroke-dasharray: 0.05 119.95;
+  }
+
+  .auth-relay-node {
+    filter: drop-shadow(0 3px 4px #38465e18);
+    animation: auth-relay-breathe var(--relay-cycle) ease-in-out
+      var(--relay-beat) infinite;
+  }
+
+  .auth-relay-rice,
+  .auth-relay-orbit {
+    transform-origin: 64px 64px;
+  }
+
+  .auth-relay-rice {
+    animation: auth-relay-lift var(--relay-cycle) ease-in-out var(--relay-beat)
+      infinite;
+  }
+
+  .auth-relay-orbit {
+    opacity: 0;
+    animation: auth-relay-pass var(--relay-cycle) linear var(--relay-beat)
+      infinite;
+  }
+
+  .auth-relay-hub {
+    display: grid;
+    position: relative;
+    place-items: center;
+    inline-size: 18.5%;
+    aspect-ratio: 1;
+    border: 1px solid rgb(25 42 75 / 9%);
+    border-radius: 30%;
+    background: linear-gradient(var(--auth-raised), #fcfdff);
+    box-shadow:
+      inset 0 0 0 3px var(--auth-raised),
+      0 2px 4px -1px #1c30451a,
+      0 12px 24px -7px #253d6124;
+  }
+
+  .auth-relay-hub svg {
+    inline-size: 64%;
+    block-size: 64%;
+    animation: auth-relay-bloom 4.8s ease-in-out infinite;
+  }
+
+  .auth-relay-hub path:last-child {
+    transform-origin: center;
+    animation: auth-relay-gleam 4.8s ease-in-out infinite;
+  }
+
+  .auth-workspace:has(.auth-form:focus-within) .auth-relay-art * {
+    animation-play-state: paused;
+  }
+
+  .auth-workspace .auth-panel {
+    inline-size: min(calc(100% - 56px), 364px);
+  }
+
+  .auth-workspace .auth-panel :is(h1, .lede) {
+    position: absolute;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+    white-space: nowrap;
+    margin: 0;
+  }
+
+  .auth-workspace .auth-form {
+    margin-block-start: 0;
+  }
+
+  .auth-workspace .auth-form label {
+    font-weight: 520;
+  }
+
+  .auth-workspace .auth-form input,
+  .auth-workspace .auth-submit {
+    block-size: 50px;
+  }
+
+  .auth-workspace .auth-form input {
+    box-shadow: 0 1px 2px #10151c03;
+  }
+
+  .auth-workspace .auth-form input::placeholder {
+    color: var(--auth-h5-placeholder);
+  }
+
+  .auth-workspace .auth-password-toggle {
+    inset-block-start: 5px;
+    inset-inline-end: 4px;
+    block-size: var(--ar-space-10);
+    inline-size: var(--ar-space-10);
+  }
+
+  .auth-workspace .auth-password-toggle svg,
+  .auth-workspace .auth-submit svg {
+    stroke-linecap: round;
+    stroke-linejoin: round;
+  }
+
+  .auth-workspace .auth-submit {
+    font-size: 16px;
+    box-shadow: 0 1px 2px #12131610;
+  }
+
+  .auth-submit:not(:disabled) .auth-submit-target {
+    display: inline;
+  }
+}
+
+@media (max-width: 900px) and (min-height: 540px) and (max-height: 740px) {
+  .auth-shell.auth-workspace {
+    gap: 25px;
+    padding-block-end: max(46px, env(safe-area-inset-bottom));
+  }
+
+  .auth-login-wordmark {
+    font-size: 30px;
+  }
+  .auth-brand-slogan {
+    margin-block-start: var(--ar-space-1);
+  }
+  .auth-relay-art {
+    inline-size: min(100%, 45dvh);
+  }
+
+  .auth-workspace
+    :is(.auth-form label + label, .auth-submit, .auth-form-footnote) {
+    margin-block-start: 17px;
+  }
+
+  .auth-workspace .auth-form input,
+  .auth-workspace .auth-submit {
+    block-size: 46px;
+  }
+  .auth-workspace .auth-password-toggle {
+    inset-block-start: 3px;
+  }
+}
+
+/* Keep recovery feedback and the submit action in view on shorter H5 pages. */
+@media (max-width: 900px) and (min-height: 540px) and (max-height: 800px) {
+  .auth-shell.auth-workspace:has(
+      .auth-form :is([data-lf='status'], [data-lf='err']):not([hidden])
+    ) {
+    gap: 18px;
+    padding-block: max(8px, env(safe-area-inset-top))
+      max(46px, env(safe-area-inset-bottom));
+  }
+  .auth-workspace:has(
+      .auth-form :is([data-lf='status'], [data-lf='err']):not([hidden])
+    )
+    .auth-relay-art {
+    inline-size: min(98%, 41dvh);
+  }
+  .auth-workspace:has(
+      .auth-form :is([data-lf='status'], [data-lf='err']):not([hidden])
+    )
+    :is(
+      .auth-form label + label,
+      .auth-submit,
+      .auth-hydration-status,
+      .auth-form-footnote
+    ) {
+    margin-block-start: var(--ar-space-3);
+  }
+  .auth-workspace:has([data-lf='status']:not([hidden])):has(
+      [data-lf='err']:not([hidden])
+    )
+    .auth-relay-art {
+    inline-size: min(90%, max(198px, 100dvh - 380px));
+  }
+}
+
+@media (max-width: 900px) and (min-height: 540px) and (max-height: 636px) {
+  .auth-workspace:has([data-lf='status']:not([hidden])):has(
+      [data-lf='err']:not([hidden])
+    )
+    .auth-relay-art {
+    display: none;
+  }
+  .auth-workspace:has([data-lf='status']:not([hidden])):has(
+      [data-lf='err']:not([hidden])
+    )
+    .auth-login-brand
+    > svg {
+    display: block;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .auth-relay-shuttle {
+    display: none;
+  }
+}
+
+@keyframes auth-relay-travel {
+  0% {
+    stroke-dashoffset: var(--relay-tail);
+  }
+  17%,
+  100% {
+    stroke-dashoffset: var(--relay-end);
+  }
+}
+@keyframes auth-relay-breathe {
+  0%,
+  25%,
+  100% {
+    transform: scale(1);
+  }
+  13% {
+    transform: scale(1.095);
+  }
+}
+@keyframes auth-relay-lift {
+  0%,
+  25%,
+  100% {
+    transform: none;
+  }
+  7% {
+    transform: translateY(-6px) rotate(-9deg) scale(0.92);
+  }
+  18% {
+    transform: translateY(5px) rotate(7deg) scale(0.92);
+  }
+}
+@keyframes auth-relay-pass {
+  0% {
+    transform: rotate(0);
+    opacity: 0;
+  }
+  3%,
+  20% {
+    opacity: 1;
+  }
+  25%,
+  100% {
+    transform: rotate(360deg);
+    opacity: 0;
+  }
+}
+@keyframes auth-relay-bloom {
+  0%,
+  20%,
+  46%,
+  100% {
+    transform: none;
+  }
+  31% {
+    transform: scale(1.075) rotate(5deg);
+  }
+}
+@keyframes auth-relay-gleam {
+  0%,
+  21%,
+  45%,
+  100% {
+    transform: none;
+  }
+  32% {
+    transform: scale(1.13);
+  }
+}
