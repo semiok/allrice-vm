@@ -1246,12 +1246,20 @@ it('publishes a late first-prompt ACK without retaking the selected session', as
       .mockResolvedValueOnce(accepted);
     await f.document.select(
       f.context,
-      { selection, operationId: original.threadId, draft: true },
+      {
+        accountId: f.accountId,
+        selection,
+        operationId: original.threadId,
+        draft: true,
+      },
       f.lifetime,
     );
     await f.document.select(
       f.context,
-      { selection: { ...selection, threadId: f.root.threadId } },
+      {
+        accountId: f.accountId,
+        selection: { ...selection, threadId: f.root.threadId },
+      },
       f.lifetime,
     );
     const wake = vi.mocked(database.subscribeDEntryTaskWakeups).mock

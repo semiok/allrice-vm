@@ -1030,6 +1030,7 @@ export function createAccountWorkbenchBrowser(
       }
     | undefined;
   let openingThread: Promise<void> | undefined;
+  const localDraftRoots = new WeakSet<AccountWorkbenchRoot>();
   const draftPrompts = new WeakMap<
     AccountWorkbenchRoot,
     {
@@ -2251,7 +2252,7 @@ export function createAccountWorkbenchBrowser(
     replacedRequestId?: string,
   ) {
     const localDraft =
-      draftPrompts.has(root) || awaitingFirstPrompt(root.target.threadId);
+      localDraftRoots.has(root) || awaitingFirstPrompt(root.target.threadId);
     const scope = blankScope(root.target, localDraft ? true : undefined);
     if (scope && knownRoot(root.target) === root) {
       // The login-scoped receipt can outlive the native root. Its readback
@@ -3646,6 +3647,7 @@ export function createAccountWorkbenchBrowser(
       });
     },
     prepareDraftPrompt(root, requestId, draftTeam, draftModel) {
+      localDraftRoots.add(root);
       draftPrompts.set(root, { requestId, draftTeam, draftModel });
     },
     get accountId() {

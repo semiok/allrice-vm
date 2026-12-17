@@ -3699,6 +3699,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       signal,
                       {
                         allowArchivedAnchor: true,
+                        activeDraftThreadId: directory.workspace.sessions.some(
+                          (row) =>
+                            row.id === fixtureHostThread &&
+                            row.awaitingFirstPrompt,
+                        )
+                          ? fixtureHostThread
+                          : undefined,
                         ...query,
                       },
                     )),
@@ -12182,7 +12189,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const heldPrompt = await waitForAccountFixture(
                   'background draft first prompt handed to the new native root',
                   promptArrived.promise,
-                );
+                ).catch(async (cause: unknown) => {
+                  throw Error(
+                    JSON.stringify({
+                      ui: await page.locator('body').ariaSnapshot(),
+                      native: await page.evaluate(() =>
+                        window.__a6Observed?.inspect(),
+                      ),
+                      fixtureHostThread,
+                      recovered,
+                      calls: calls
+                        .slice(-15)
+                        .map(({ method, phase }) => ({ method, phase })),
+                    }),
+                    { cause },
+                  );
+                });
                 expect(await page.evaluate(() => document.hidden)).toBe(true);
                 await local
                   .locator('[data-allrice-draft-pending]')

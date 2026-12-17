@@ -7238,9 +7238,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           ? { requireActiveAnchor: true, activeDraftThreadId: active }
           : { draftStartup: true },
       );
-    const send = () => {
+    const send = async () => {
       const requestId = randomUUID();
-      return f.queue.enqueuePrompt(
+      const ticket = await f.queue.enqueuePrompt(
         f.context,
         binding,
         {
@@ -7255,6 +7255,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         },
         signal,
       );
+      return { ...ticket, requestId };
     };
     const rejected = await send();
     expect(

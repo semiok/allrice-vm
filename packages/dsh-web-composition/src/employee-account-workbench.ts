@@ -1131,11 +1131,7 @@ export function bindEmployeeAccountWorkbench(
               failure: checking ? undefined : 'prepare',
             });
           })
-          .catch(() => {
-            if (view.snapshot().checkingReceipt) return;
-            if (owner.threadId && !view.signal.aborted)
-              view.patch({ busy: true, checkingReceipt: true });
-          })
+          .catch(() => {})
           .finally(() => {
             owner.recovery = undefined;
           });
