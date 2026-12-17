@@ -5,6 +5,8 @@ import { createServer, type Server } from 'node:http';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { NextRequest } from 'next/server';
+import type * as NativeWorker from '../../lib/d-entry/native-worker';
 import type { Browser } from '../../../worker/node_modules/playwright-core/index.js';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import {
@@ -20,8 +22,14 @@ import {
   dEntryReleasePolicyKey,
   ensureBootstrapPortalPrincipal,
   importOrganizationPeople,
+  publishDEntryAccountOutput,
+  withDEntryAccountHttpPublication,
   requireDEntryNativeIdentity,
+  revokeSession,
 } from '@allrice/database';
+import { controlAccountWorkbench } from '../../lib/d-entry/account-workbench-http';
+import { portalGate } from '../../proxy';
+import { buildLoginFallbackScript } from '../login/login-fallback-script';
 import { getRequestContext } from '../../lib/identity/session';
 import { companyAssetsHttp } from '../../lib/organization-administration/company-assets-http';
 import { companyDeliverablesHttp } from '../../lib/organization-administration/deliverables-http';
@@ -35,7 +43,7 @@ import ChatFlowPage from './page';
 import ChatFlowEmployeesPage from './employees/page';
 import ChatFlowGovernancePage from './governance/page';
 import EmployeeNativeEntryPage from './4.0/page';
-import { EmployeeAccountInitialSetup } from './4.0/employee-entry-transition';
+import { EmployeeAccountEntry } from './4.0/employee-entry-transition';
 import { EmployeeAccountUnavailable } from './4.0/employee-entry-status';
 
 type RequestStore = {
@@ -83,8 +91,9 @@ vi.mock('next/headers', () => ({
   }),
 }));
 
-vi.mock('../../lib/d-entry/account-workbench-http', () => ({
-  primeAccountEntry: async () => {},
+vi.mock('../../lib/d-entry/native-worker', async (original) => ({
+  ...(await original<typeof NativeWorker>()),
+  requestAccountWorkbench: async () => Response.json({ state: 'ready' }),
 }));
 
 vi.mock('../../lib/storage/runtime', () => ({
@@ -126,6 +135,9 @@ integration(
     let origin: string;
     let adminToken: string;
     let adminEmail: string;
+    const entryDeliveries: string[] = [];
+    let pauseEntryPublication: (() => Promise<void>) | undefined;
+    let fallbackLogin = false;
     const readyHosts = new Map<
       string,
       {
@@ -207,14 +219,14 @@ integration(
               import '../styles/base.css';
               import { createRoot } from 'react-dom/client';
               import { LoginForm } from '../login/login-form';
-              import { EmployeeAccountInitialSetup } from './4.0/employee-entry-transition';
+              import { EmployeeAccountEntry } from './4.0/employee-entry-transition';
               import { EmployeeAccountUnavailable } from './4.0/employee-entry-status';
               const root = document.getElementById('root');
               const state = window.__ALLRICE_E2E_STATE__;
               if (state.view === 'login') {
                 createRoot(root).render(<LoginForm />);
-              } else if (state.view === 'initial-setup') {
-                createRoot(root).render(<EmployeeAccountInitialSetup {...state.props} />);
+              } else if (state.view === 'entry') {
+                createRoot(root).render(<EmployeeAccountEntry />);
               } else if (state.view === 'unavailable') {
                 createRoot(root).render(<EmployeeAccountUnavailable {...state.props} />);
               }
@@ -369,6 +381,56 @@ integration(
             }
 
             if (
+              req.method === 'POST' &&
+              [
+                '/api/v1/d-entry/account/entry',
+                '/api/v1/d-entry/account/prepare',
+              ].includes(url.pathname)
+            ) {
+              const operation = url.pathname.split('/').at(-1)!;
+              const body = await readBody();
+              const signal = new AbortController().signal;
+              await withDEntryAccountHttpPublication(async (publication) => {
+                const response = await controlAccountWorkbench(
+                  new Request(url, {
+                    method: 'POST',
+                    headers,
+                    ...(body && { body }),
+                  }),
+                  operation,
+                );
+                const payload = await response.text();
+                const send = () => {
+                  if (operation === 'entry' && response.ok)
+                    entryDeliveries.push(payload);
+                  res.writeHead(
+                    response.status,
+                    Object.fromEntries(response.headers),
+                  );
+                  res.end(payload);
+                };
+                if (!response.ok) return send();
+                const scope = publication();
+                if (!scope) throw Error('entry publication missing');
+                if (operation === 'entry') await pauseEntryPublication?.();
+                const token = store.cookies.get('allrice_session')!;
+                try {
+                  await publishDEntryAccountOutput(scope, token, signal, send);
+                } catch (error) {
+                  if (
+                    !(error instanceof Error) ||
+                    error.message !== 'authentication_required'
+                  )
+                    throw error;
+                  res
+                    .writeHead(401, { 'cache-control': 'private, no-store' })
+                    .end();
+                }
+              });
+              return;
+            }
+
+            if (
               url.pathname === '/api/v1/d-entry/account/first-entry' &&
               req.method === 'POST'
             ) {
@@ -455,7 +517,11 @@ integration(
               res.writeHead(200, {
                 'content-type': 'text/html; charset=utf-8',
               });
-              res.end(renderEntryHtml({ view: 'login' }, 'light'));
+              res.end(
+                fallbackLogin
+                  ? `<!doctype html><form data-allrice-login-form><input name="username"><input name="password" type="password"><button type="submit" disabled>登录</button></form><script>${buildLoginFallbackScript({ timeoutMs: 0 })}</script>`
+                  : renderEntryHtml({ view: 'login' }, 'light'),
+              );
               return;
             }
 
@@ -480,13 +546,8 @@ integration(
               res.writeHead(200, {
                 'content-type': 'text/html; charset=utf-8',
               });
-              if (element.type === EmployeeAccountInitialSetup) {
-                res.end(
-                  renderEntryHtml({
-                    view: 'initial-setup',
-                    props: element.props,
-                  }),
-                );
+              if (element.type === EmployeeAccountEntry) {
+                res.end(renderEntryHtml({ view: 'entry' }));
                 return;
               }
               if (element.type === EmployeeAccountUnavailable) {
@@ -498,10 +559,7 @@ integration(
                 );
                 return;
               }
-              res.end(
-                `<!doctype html><html><body><main data-e2e-surface="4.2-opening" data-href="${String((element.props as { href?: string }).href ?? '')}">4.2 Opening</main></body></html>`,
-              );
-              return;
+              throw Error('Unexpected entry shell');
             }
             if (url.pathname === '/chatflow/4.0/account') {
               const context = await getRequestContext(
@@ -522,16 +580,18 @@ integration(
                 context,
                 selection,
               );
-              const [employee] = await fixture.db<
-                {
-                  profile: { name?: string };
-                }[]
-              >`select profile from allrice_employee_instances where id=${identity.employeeInstanceId}`;
+              const [document] = await fixture.db<
+                { employee: string; thread: string; workspace: string }[]
+              >`select i.profile->>'name' as employee, s.title as thread, w.name as workspace
+                from allrice_chat_sessions s
+                join allrice_employee_instances i on i.id=s.employee_instance_id
+                join allrice_workspaces w on w.id=s.workspace_id
+                where s.id=${identity.threadId} and i.id=${identity.employeeInstanceId}`;
               res.writeHead(200, {
                 'content-type': 'text/html; charset=utf-8',
               });
               res.end(
-                `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;font-family:system-ui,sans-serif;padding:24px"><main data-e2e-surface="4.2-account"><h1>${employee?.profile?.name ?? ''}</h1><p data-employee-id="${identity.employeeInstanceId}">AllRice 4.2 原生工作台已就绪</p></main></body></html>`,
+                `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;font-family:system-ui,sans-serif;padding:24px"><main data-e2e-surface="4.2-account"><h1>${document?.employee ?? ''}</h1><p>${document?.thread ?? ''}</p><p>${document?.workspace ?? ''}</p><p data-employee-id="${identity.employeeInstanceId}">AllRice 4.2 原生工作台已就绪</p></main></body></html>`,
               );
               return;
             }
@@ -712,15 +772,18 @@ integration(
       const memberPage = await memberContext.newPage();
       const memberErrors: string[] = [];
       memberPage.on('pageerror', (err) => memberErrors.push(err.message));
-      try {
-        await memberPage.goto(`${origin}/login`);
+      async function signInAs(account: string) {
         const form = memberPage.locator('form');
         await expect
           .poll(() => form.locator('[type="submit"]').isEnabled())
           .toBe(true);
-        await form.locator('[name="username"]').fill(username);
-        await form.locator('[name="password"]').fill(`${username}@123`);
+        await form.locator('[name="username"]').fill(account);
+        await form.locator('[name="password"]').fill(`${account}@123`);
         await form.locator('[type="submit"]').click();
+      }
+      try {
+        await memberPage.goto(`${origin}/login`);
+        await signInAs(username);
 
         // Automatically traverses /chatflow/4.0 -> EmployeeAccountInitialSetup -> createDEntryFirstEmployee -> /chatflow/4.0/account.
         await memberPage.waitForURL(
@@ -756,9 +819,11 @@ integration(
         const [threadRow] = await fixture.db<
           {
             execution_generation: string;
+            id: string;
+            workspace_id: string;
           }[]
         >`
-          select c.execution_generation
+          select c.execution_generation,c.id,c.workspace_id
           from allrice_chat_sessions c
           join allrice_users u on u.id=c.owner_id
           where u.username=${username}`;
@@ -772,44 +837,179 @@ integration(
           '/chatflow/governance',
         ]) {
           await memberPage.goto(`${origin}${legacyPath}`);
-          expect(new URL(memberPage.url()).pathname).toBe('/chatflow/4.0');
-          const surface = await memberPage
-            .locator('[data-e2e-surface="4.2-opening"]')
-            .getAttribute('data-href');
-          expect(surface).toContain('/chatflow/4.0/account?');
-          expect(surface).toContain(employeeRow!.id);
+          await memberPage.waitForURL(
+            (url) => url.pathname === '/chatflow/4.0/account',
+          );
+          expect(
+            new URL(memberPage.url()).searchParams.get('employeeInstanceId'),
+          ).toBe(employeeRow!.id);
           const text = await memberPage.locator('body').innerText();
           expect(text).not.toContain('当前没有可用员工');
           expect(text).not.toContain('电脑未连接');
         }
 
-        // 6) Cross-tenant isolation: another org's workspaceId via /chatflow?workspaceId=... is denied on /chatflow/4.0.
+        // 6) Expire the foreign login, then submit the current account through
+        // the actual login form with the expired workbench as its next link.
+        const ownSelection = {
+          workspaceId: threadRow!.workspace_id,
+          employeeInstanceId: employeeRow!.id,
+          threadId: threadRow!.id,
+        };
+        const entry = '/chatflow/4.0';
+        const ownQuery = new URLSearchParams(ownSelection);
+        const ownHref = entry + '/account?' + ownQuery;
+        await memberPage.goto(origin + entry + '?' + ownQuery);
+        await memberPage.waitForURL(origin + ownHref);
+
         const platformContext = (await authenticateSession(adminToken))!;
         const foreignOrg = await createManagedOrganization(platformContext, {
           name: '外部隔离公司',
         });
+        const foreignUsername = `foreign-${randomUUID().slice(0, 6)}`;
         await importOrganizationPeople(
           platformContext,
           foreignOrg.organizationId,
           {
-            people: [
-              {
-                username: `foreign-${randomUUID().slice(0, 6)}`,
-                displayName: '外部成员',
-              },
-            ],
+            people: [{ username: foreignUsername, displayName: '外部成员' }],
           },
         );
-        await memberPage.goto(
-          `${origin}/chatflow?workspaceId=${foreignOrg.defaultWorkspaceId}`,
+        await memberPage.goto(origin + '/login');
+        await signInAs(foreignUsername);
+        await memberPage.waitForURL(
+          (url) => url.pathname === entry + '/account',
         );
-        expect(new URL(memberPage.url()).pathname).toBe('/chatflow/4.0');
-        expect(new URL(memberPage.url()).searchParams.get('workspaceId')).toBe(
-          foreignOrg.defaultWorkspaceId,
+        const foreign = new URL(memberPage.url()).searchParams;
+        const foreignWorkspace = foreign.get('workspaceId')!;
+        const foreignEmployee = foreign.get('employeeInstanceId')!;
+        const foreignThread = foreign.get('threadId')!;
+        expect(foreignWorkspace).toBe(foreignOrg.defaultWorkspaceId);
+        const privateNames = {
+          workspace: '外域工作区私有名称',
+          employee: '外域员工私有名称',
+          thread: '外域会话私有标题',
+        };
+        await fixture.db`update allrice_workspaces set name=${privateNames.workspace}
+          where id=${foreignWorkspace}`;
+        await fixture.db`update allrice_employee_instances
+          set profile=profile || ${fixture.db.json({ name: privateNames.employee })}
+          where id=${foreignEmployee}`;
+        await fixture.db`update allrice_chat_sessions set title=${privateNames.thread}
+          where id=${foreignThread}`;
+        await memberPage.reload();
+        for (const marker of Object.values(privateNames))
+          expect(await memberPage.locator('body').innerText()).toContain(
+            marker,
+          );
+
+        const foreignLogin = (await memberContext.cookies(origin)).find(
+          ({ name }) => name === 'allrice_session',
+        )!;
+        let enter!: () => void;
+        const entered = new Promise<void>((resolve) => {
+          enter = resolve;
+        });
+        let release!: () => void;
+        const held = new Promise<void>((resolve) => {
+          release = resolve;
+        });
+        pauseEntryPublication = async () => {
+          enter();
+          await held;
+        };
+        const pending = memberContext.request.post(
+          origin + '/api/v1/d-entry/account/entry',
+          { headers: { origin } },
         );
+        try {
+          await entered;
+          await revokeSession(foreignLogin.value);
+          release();
+          const retired = await pending;
+          expect(retired.status()).toBe(401);
+          expect(await retired.text()).toBe('');
+        } finally {
+          pauseEntryPublication = undefined;
+          release();
+        }
+
+        const foreignHref = entry + '?' + foreign;
+        await memberPage.goto(origin + foreignHref + '&openError=failed');
+        const login = new URL(memberPage.url());
+        expect(login.pathname).toBe('/login');
+        expect(login.searchParams.get('next')).toBe(foreignHref);
+        entryDeliveries.length = 0;
+        const documents: string[] = [];
+        memberPage.on('response', (response) => {
+          if (response.request().isNavigationRequest())
+            documents.push(new URL(response.url()).pathname);
+        });
+        await signInAs(username);
+        await memberPage.waitForURL(origin + ownHref);
+        expect(documents).toEqual([entry, entry, entry + '/account']);
         expect(
-          await memberPage.locator('[data-e2e-surface="4.2-opening"]').count(),
-        ).toBe(0);
+          await memberPage
+            .locator('[data-employee-id]')
+            .getAttribute('data-employee-id'),
+        ).toBe(ownSelection.employeeInstanceId);
+        const payloads = [...entryDeliveries, await memberPage.content()].join(
+          '\n',
+        );
+        expect(entryDeliveries).toHaveLength(1);
+        for (const marker of [
+          ...Object.values(privateNames),
+          '外部隔离公司',
+          '外部成员',
+          foreignWorkspace,
+          foreignEmployee,
+          foreignThread,
+        ])
+          expect(payloads).not.toContain(marker);
+
+        // Identical empty recovery responses for existing foreign and absent IDs.
+        for (const selectors of [
+          foreign,
+          new URLSearchParams({
+            workspaceId: randomUUID(),
+            employeeInstanceId: randomUUID(),
+            threadId: randomUUID(),
+          }),
+        ]) {
+          const response = await memberContext.request.post(
+            origin +
+              '/api/v1/d-entry/account/entry?' +
+              selectors +
+              '&openError=denied',
+            { headers: { origin } },
+          );
+          expect(response.status()).toBe(409);
+          expect(response.headers()['x-allrice-entry-recover']).toBe('1');
+          expect(await response.text()).toBe('');
+        }
+        await memberPage.goto(
+          `${origin}/chatflow?workspaceId=${foreignWorkspace}`,
+        );
+        await memberPage.waitForURL(origin + ownHref);
+
+        // The real portal gate preserves stale markers when there is no cookie.
+        // Both login clients must still open the authorized workbench selector.
+        for (const useFallback of [false, true]) {
+          await memberContext.clearCookies();
+          fallbackLogin = useFallback;
+          const stale = entry + '?' + ownQuery + '&openError=denied';
+          const proxyResponse = portalGate(
+            new NextRequest('https://allrice.bplabs.xyz' + stale, {
+              headers: { host: 'allrice.bplabs.xyz' },
+            }),
+          );
+          const proxyLogin = new URL(proxyResponse!.headers.get('location')!);
+          expect(proxyLogin.searchParams.get('next')).toBe(stale);
+          await memberPage.goto(
+            origin + proxyLogin.pathname + proxyLogin.search,
+          );
+          await signInAs(username);
+          await memberPage.waitForURL(origin + ownHref);
+        }
+        expect(memberErrors).toEqual([]);
       } finally {
         await memberContext.close();
       }

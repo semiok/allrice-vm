@@ -5077,7 +5077,7 @@ suite(
         vi.importActual<{
           default(input: {
             searchParams: Promise<Record<string, string>>;
-          }): Promise<{ props: { href?: string; selection?: unknown } }>;
+          }): Promise<{ props: Record<string, unknown> }>;
         }>('../../../web/app/chatflow/4.0/page.tsx'),
       ]);
 
@@ -5115,10 +5115,7 @@ suite(
                           Object.fromEntries(url.searchParams),
                         ),
                       });
-                      return Response.json({
-                        href: props.href,
-                        selection: props.selection,
-                      });
+                      return Response.json(props);
                     }
                     if (url.pathname === '/api/v1/d-entry/account/document')
                       return renderAccountWorkbenchDocument(webReq);
@@ -5232,9 +5229,11 @@ suite(
         const entryFor = (
           selection: typeof employeeSelection & { threadId?: string },
         ) =>
-          fetch(`${webOrigin}/chatflow/4.0?` + new URLSearchParams(selection), {
-            headers: webHeaders,
-          });
+          fetch(
+            `${webOrigin}/api/v1/d-entry/account/entry?` +
+              new URLSearchParams(selection),
+            { method: 'POST', headers: webHeaders },
+          );
 
         // Open BOTH threads on V1 through real Web + Worker path.
         await f.waitForPrepare('ready');
@@ -5263,9 +5262,20 @@ suite(
           expect(v1Root2).toBeTruthy();
           mux1.close();
 
+          const shell = await fetch(
+            `${webOrigin}/chatflow/4.0?` + new URLSearchParams(sel1),
+            {
+              headers: webHeaders,
+            },
+          );
+          expect(shell.status).toBe(200);
+          expect(await shell.json()).toEqual({});
           const priorEntry = await entryFor(sel1);
           expect(priorEntry.status).toBe(200);
-          expect(await priorEntry.json()).toMatchObject({ selection: sel1 });
+          expect(await priorEntry.json()).toMatchObject({
+            kind: 'opening',
+            selection: sel1,
+          });
 
           // Purge V1!
           nativeStates.set(initial.vmId, 'stopped');
@@ -5293,9 +5303,9 @@ suite(
           ).resolves.toBeNull();
           const recoveredEntry = await entryFor(employeeSelection);
           expect(recoveredEntry.status).toBe(200);
-          expect(await recoveredEntry.json()).toEqual({
-            selection: employeeSelection,
-          });
+          const recoveredView = await recoveredEntry.json();
+          expect(recoveredView.kind).toBe('first-conversation');
+          expect(recoveredView.selection).toEqual(employeeSelection);
           const operationId = randomUUID();
           const created = await fetch(
             `${webOrigin}/api/v1/sessions?entry=4.1`,

@@ -1,6 +1,7 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { DataAccessError } from '@allrice/database';
+import { dEntrySavedThreadUnavailable } from '@allrice/contracts';
 import { GET, HEAD } from './route';
 import { HEAD as bootstrapHead } from '../../../api/v1/d-entry/profile/bootstrap/route';
 import { GET as account, HEAD as accountHead } from '../account/route';
@@ -10,7 +11,10 @@ import {
   accountWorkbenchEntryScript,
   accountWorkbenchLoading,
 } from '../../../../lib/d-entry/account-workbench-loading';
-import { DEntryWorkerTransportUnavailable } from '../../../../lib/d-entry/native-worker';
+import {
+  DEntryWorkerProblem,
+  DEntryWorkerTransportUnavailable,
+} from '../../../../lib/d-entry/native-worker';
 import type * as NativeWorker from '../../../../lib/d-entry/native-worker';
 import type * as SessionIdentity from '../../../../lib/identity/session';
 
@@ -234,18 +238,90 @@ it('redirects a cold document to the preparation page without asking for assets 
   expect(releasedAssets).not.toHaveBeenCalled();
 });
 
-it('returns to waiting if the Host changes after the first ready check', async () => {
+it('opens the replacement Host after a bootstrap 202 without another navigation', async () => {
   requestAccount
     .mockResolvedValueOnce(Response.json({ state: 'ready' }))
     .mockResolvedValueOnce(
       Response.json({ state: 'preparing' }, { status: 202 }),
     );
   const response = await account(request());
-  expect(response.status).toBe(307);
-  expect(response.headers.get('location')).toBe(
-    '/chatflow/4.0?' + new URLSearchParams(selection),
+  expect(response.status).toBe(200);
+  expect(await response.text()).toContain('allrice-account-bootstrap');
+  expect(requestAccount.mock.calls.map(([, operation]) => operation)).toEqual([
+    'prepare',
+    'bootstrap',
+    'bootstrap',
+    'rpc',
+  ]);
+});
+
+it('settles persistent bootstrap 202s as a retryable failure on the same document attempt', async () => {
+  const budget = new AbortController();
+  const timeout = AbortSignal.timeout.bind(AbortSignal);
+  const spy = vi
+    .spyOn(AbortSignal, 'timeout')
+    .mockImplementation((ms) => (ms === 25_000 ? budget.signal : timeout(ms)));
+  requestAccount
+    .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+    .mockResolvedValueOnce(
+      Response.json({ state: 'preparing' }, { status: 202 }),
+    )
+    .mockImplementationOnce(async () => {
+      budget.abort(new DOMException('Bootstrap budget', 'TimeoutError'));
+      return Response.json({ state: 'preparing' }, { status: 202 });
+    });
+  try {
+    const response = await account(request());
+    expect(response.status).toBe(307);
+    expect(response.headers.get('location')).toBe(
+      '/chatflow/4.0?' + query + '&openError=failed',
+    );
+    expect(requestAccount.mock.calls.map(([, operation]) => operation)).toEqual(
+      ['prepare', 'bootstrap', 'bootstrap'],
+    );
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it('tries authenticated bootstrap when the short preparation observation times out', async () => {
+  requestAccount.mockImplementationOnce(
+    ({ signal }) =>
+      new Promise((_resolve, reject) =>
+        signal.addEventListener('abort', () => reject(signal.reason), {
+          once: true,
+        }),
+      ),
   );
-  expect(releasedAssets).not.toHaveBeenCalled();
+  const response = await account(request());
+  expect(response.status).toBe(200);
+  expect(await response.text()).toContain('allrice-account-bootstrap');
+  expect(requestAccount.mock.calls.map(([, operation]) => operation)).toEqual([
+    'prepare',
+    'bootstrap',
+    'rpc',
+  ]);
+});
+
+it('binds a Worker-confirmed missing thread to the exact login and selection', async () => {
+  requestAccount
+    .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+    .mockRejectedValueOnce(
+      new DEntryWorkerProblem(404, {
+        error: {
+          code: dEntrySavedThreadUnavailable,
+          message: 'The selected entry is not available',
+          requestId: accountId,
+          retryable: false,
+        },
+      }),
+    );
+  const response = await account(request());
+  expect(response.status).toBe(307);
+  expect(response.headers.get('location')).toMatch(
+    new RegExp('openError=missing&openProof=[0-9a-f]{64}$'),
+  );
+  expect(await response.text()).toBe('');
 });
 
 it.each(['first-entry', 'bootstrap'] as const)(
@@ -336,22 +412,23 @@ async function workerUnavailable() {
   });
 }
 
-it('keeps waiting when the document readiness observation is temporarily unavailable', async () => {
+it('rechecks through bootstrap when the document readiness observation is temporarily unavailable', async () => {
   requestAccount.mockRejectedValueOnce(await workerUnavailable());
   const response = await account(request());
-  expect(response.status).toBe(307);
-  expect(response.headers.get('location')).toBe('/chatflow/4.0?' + query);
-  expect(releasedAssets).not.toHaveBeenCalled();
+  expect(response.status).toBe(200);
+  expect(await response.text()).toContain('allrice-account-bootstrap');
   expect(requestAccount.mock.calls.map(([, operation]) => operation)).toEqual([
     'prepare',
+    'bootstrap',
+    'rpc',
   ]);
 });
 
-it('keeps waiting if the Worker loses the readiness response after the headers', async () => {
+it('rechecks through bootstrap if the Worker loses the readiness response after the headers', async () => {
   const worker = await vi.importActual<typeof NativeWorker>(
     '../../../../lib/d-entry/native-worker',
   );
-  requestAccount.mockImplementation(worker.requestAccountWorkbench);
+  requestAccount.mockImplementationOnce(worker.requestAccountWorkbench);
   vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', 'http://127.0.0.1:3101');
   const fetch = vi.fn(
     async () =>
@@ -368,9 +445,12 @@ it('keeps waiting if the Worker loses the readiness response after the headers',
   vi.stubGlobal('fetch', fetch);
   try {
     const response = await account(request());
-    expect(response.headers.get('location')).toBe('/chatflow/4.0?' + query);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain('allrice-account-bootstrap');
     expect(fetch).toHaveBeenCalledTimes(1);
-    expect(releasedAssets).not.toHaveBeenCalled();
+    expect(requestAccount.mock.calls.map(([, operation]) => operation)).toEqual(
+      ['prepare', 'bootstrap', 'rpc'],
+    );
   } finally {
     vi.unstubAllEnvs();
     vi.unstubAllGlobals();
@@ -532,6 +612,48 @@ it('requires the current login scope and sealed assets before publishing the top
   const missing = await account(request());
   expect(missing.headers.get('location')).toContain('openError=failed');
   expect(await missing.text()).toBe('');
+});
+
+it('drops a delayed document result after its navigation is aborted', async () => {
+  const stop = new AbortController();
+  let enter!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
+  let release!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  requestAccount
+    .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+    .mockImplementationOnce(async () => {
+      enter();
+      return held;
+    });
+  const document = account(new Request(request(), { signal: stop.signal }));
+  await entered;
+  stop.abort();
+  release(Response.json(admission()));
+
+  const response = await document;
+  expect(response.status).toBe(499);
+  expect(response.headers.get('location')).toBeNull();
+  expect(response.headers.get('cache-control')).toBe('private, no-store');
+  expect(await response.text()).toBe('');
+  expect(releasedAssets).not.toHaveBeenCalled();
+});
+
+it('leaves a forged openError invalid when returning a malformed account navigation', async () => {
+  const response = await account(request(query + '&openError=denied'));
+  expect(response.status).toBe(307);
+  const location = new URL(response.headers.get('location')!, request().url);
+  expect(location.pathname).toBe('/chatflow/4.0');
+  expect(location.searchParams.getAll('openError')).toEqual([
+    'denied',
+    'failed',
+  ]);
+  expect(requestAccount).not.toHaveBeenCalled();
+  expect(await response.text()).toBe('');
 });
 
 it('redirects a bare account navigation to discovery after authenticating', async () => {
