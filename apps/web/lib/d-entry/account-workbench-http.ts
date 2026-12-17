@@ -820,7 +820,8 @@ export async function controlAccountWorkbench(
             selectionRevision =
               proof.sources.find(
                 (source) =>
-                  source.nativeSessionId === payload.args.request.sessionId,
+                  source.nativeSessionId === payload.args.request.sessionId &&
+                  source.modelSelectionRevision != null,
               )?.modelSelectionRevision ?? undefined;
           }
           if (

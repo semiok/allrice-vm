@@ -556,7 +556,10 @@ export function createIntakeMethods(
           throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
         if (prior) return { id: prior.id, state: prior.state };
       };
-      const stored = source === 'prompt' ? await priorPrompt() : undefined;
+      const stored =
+        source === 'prompt' && (!draft || draft.replayOnly)
+          ? await priorPrompt()
+          : undefined;
       if (stored) return stored;
       if (!quotaLocked) {
         await tx`insert into allrice_d_entry_task_quotas(person_id)

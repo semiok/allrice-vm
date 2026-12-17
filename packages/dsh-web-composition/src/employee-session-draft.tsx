@@ -154,12 +154,12 @@ export function EmployeeSessionDraftView({
   overlay?: boolean;
 }) {
   const input = useSyncExternalStore(draft.subscribe, draft.snapshot);
-  const field = useRef<HTMLTextAreaElement>(null);
+  const field = useRef<HTMLDivElement>(null);
   const attachments = useRef<HTMLInputElement>(null);
   const composingUntil = useRef(0);
   useLayoutEffect(() => {
     if (draft.signal.aborted || input.busy) return;
-    const editor = field.current;
+    const editor = field.current?.querySelector('textarea');
     if (!editor) return;
     const previous = document.activeElement;
     const focus = () => {
@@ -189,7 +189,7 @@ export function EmployeeSessionDraftView({
     !input.busy && (!!input.text.trim() || input.files.length > 0);
   const submit = () => {
     if (!canSend || !editable()) return;
-    const editor = field.current;
+    const editor = field.current?.querySelector('textarea');
     if (editor)
       draft.selection = {
         start: editor.selectionStart,
@@ -244,7 +244,7 @@ export function EmployeeSessionDraftView({
             if (!editable()) return;
             const previous = draft.snapshot().text;
             draft.patch({ text: previous ? previous + '\n' + text : text });
-            field.current?.focus({ preventScroll: true });
+            field.current?.querySelector('textarea')?.focus({ preventScroll: true });
           },
         })
       )}
@@ -267,9 +267,8 @@ export function EmployeeSessionDraftView({
             submit();
           }}
         >
-          <div className={css.draftEditor}>
+          <div className={css.draftEditor} ref={field}>
             <DshTextarea
-              ref={field}
               data-composer-input=""
               aria-label="写下第一条消息"
               placeholder="描述你想要构建的内容, / 调用指令, @ 文件或对话"

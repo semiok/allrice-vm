@@ -1493,7 +1493,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   it('rejects a new draft after Team revocation and preserves an exact prior admission', async () => {
     const f = await setup();
     const { db } = isolated;
-    const employee = await requireEmployeePanelsAccess(f.context, f.a, db);
+    const employee = await requireEmployeePanelsAccess(
+      f.context,
+      {
+        workspaceId: f.a.workspaceId,
+        employeeInstanceId: f.a.employeeInstanceId,
+      },
+      db,
+    );
     await changeTeamTaskPlugin(
       f.context,
       employee,

@@ -1322,7 +1322,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         undefined,
         true,
       );
-      const entered = Promise.withResolvers<void>();
+      let began = false;
       const release = Promise.withResolvers<void>();
       const sidebar = page.locator('#chat-sidebar');
       const plus = sidebar.getByRole('button', {
@@ -1333,7 +1333,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         interceptSelect(async (route) => {
           const { operationId, selection } = route.request().postDataJSON();
           if (operationId) {
-            entered.resolve();
+            began = true;
             await release.promise;
             await route.fulfill({ status: 503 }).catch(() => {});
             return;
@@ -1359,11 +1359,16 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           node.setSelectionRange(2, 5, 'backward'),
         );
         await local.getByRole('button', { name: '发送消息' }).click();
-        await entered.promise;
+        await expect
+          .poll(() => began, {
+            timeout: 6_000,
+            message: 'draft create dispatched',
+          })
+          .toBe(true);
         await local
           .locator('[data-allrice-draft-pending]')
           .getByText(text)
-          .waitFor();
+          .waitFor({ timeout: 7_000 });
         const group = sidebar.getByRole('region', {
           name: name.c,
           exact: true,
@@ -1375,11 +1380,14 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await page.waitForFunction(
           (thread) => window.__f0.selection().thread === thread,
           third.root.threadId,
+          { timeout: 7_000 },
         );
         release.resolve();
         await plus.click();
-        expect(await editor.inputValue()).toBe(text);
-        await local.getByText('draft-proof.txt', { exact: true }).waitFor();
+        expect(await editor.inputValue({ timeout: 7_000 })).toBe(text);
+        await local
+          .getByText('draft-proof.txt', { exact: true })
+          .waitFor({ timeout: 7_000 });
         await expect
           .poll(() =>
             editor.evaluate((node: HTMLTextAreaElement) => [
