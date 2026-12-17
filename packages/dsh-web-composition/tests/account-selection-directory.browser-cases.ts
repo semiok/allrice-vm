@@ -46,6 +46,7 @@ declare global {
       startFocusCheck(): void;
       currentTitle(threadId: string): string | undefined;
       hasAuthority(): boolean;
+      hasConfirmedSelection(root: AccountDirectory['roots'][number]): boolean;
       prompt(body: string): Promise<number>;
     };
     __f0: {
@@ -1253,8 +1254,12 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     it('reacquires the exact acknowledged new session before retrying its history', async () => {
       const { page, bootstrap, first, next, calls, interceptSelect } =
         await open();
+      const heldRestore = Promise.withResolvers<void>();
+      const previousSelectionConfirmed = (root: typeof first.root) =>
+        window.__f0Document.hasConfirmedSelection(root);
       let directory = bootstrap.directory;
       let operationId: string | undefined;
+      let callsAtCreation = 0;
       let creates = 0;
       try {
         interceptSelect(async (route) => {
@@ -1264,6 +1269,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           if (creating) {
             creates++;
             operationId = creating;
+            callsAtCreation = calls.length;
             directory = {
               ...directory,
               workspace: {
@@ -1272,6 +1278,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               },
               roots: [first.root, { ...next.root, threadId: creating }],
             };
+          } else if (
+            operationId &&
+            selection.threadId === first.selection.threadId
+          ) {
+            await heldRestore.promise;
           }
           directory = { ...directory, revision: directory.revision + 1 };
           await route.fulfill({
@@ -1294,10 +1305,20 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await local.getByRole('button', { name: '发送消息' }).click();
         const retry = local.getByRole('button', { name: '重试', exact: true });
         await retry.waitFor({ timeout: 7_000 });
-        await expect.poll(() => calls.slice(1)).toContainEqual(first.selection);
+        await expect
+          .poll(() => calls.slice(callsAtCreation))
+          .toContainEqual(first.selection);
         expect(await local.getByRole('textbox').inputValue()).toBe(
           '绑定后再发送这条消息',
         );
+        // The rollback request can arrive before the Host confirms the old session.
+        expect(
+          await page.evaluate(previousSelectionConfirmed, first.root),
+        ).toBe(false);
+        heldRestore.resolve();
+        await page.waitForFunction(previousSelectionConfirmed, first.root, {
+          timeout: 7_000,
+        });
         await retry.click();
         await page
           .locator(
@@ -1313,6 +1334,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           operationId,
         );
       } finally {
+        heldRestore.resolve();
         await page.close();
       }
     }, 30_000);

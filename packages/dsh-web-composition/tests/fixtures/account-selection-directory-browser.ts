@@ -78,6 +78,8 @@ export async function buildF0BrowserFixture() {
             currentTitle: (id) => workbench.getDirectory()?.workspace.sessions
               .find(({id: threadId}) => threadId === id)?.title,
             hasAuthority: () => !workbench.signal.aborted,
+            hasConfirmedSelection: (root) =>
+              workbench.isHostSelectionCurrent?.(root) === true,
           };
         };
       `,
