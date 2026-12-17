@@ -68,7 +68,7 @@ describe.skipIf(!browserExecutable)('native browser page carrier', () => {
 
   it(
     'joins the native page carrier in Chromium with the original browser Cookie',
-    { timeout: 80_000 },
+    { timeout: 100_000 },
     async () => {
       const f = await fixture();
       f.web.on('request', (_, outgoing) => {
@@ -77,7 +77,8 @@ describe.skipIf(!browserExecutable)('native browser page carrier', () => {
       });
       const browser = await chromium.launch({
         executablePath: browserExecutable,
-        timeout: 12_000,
+        // A cold hosted runner can spend longer than 12s starting Chrome.
+        timeout: 30_000,
       });
       closes.push(() => browser.close());
       let documentStatus: number | undefined;
