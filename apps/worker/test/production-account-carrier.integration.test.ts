@@ -20,8 +20,10 @@ import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import AgentDefaultModel from '@deepseek-ai/dsh-agent-default-model';
 import { SessionController } from '@deepseek-ai/dsh-api-session-controller';
 import type {
+  SessionControlFrame,
   SessionFollowRequest,
   SessionRequestId,
+  SessionSummary,
 } from '@deepseek-ai/dsh-api-session-controller/types';
 import LlmRuntime, {
   createUserMessage,
@@ -145,6 +147,9 @@ vi.mock('../../web/node_modules/next/headers.js', () => ({
 }));
 const accountCookie = new AsyncLocalStorage<string>();
 nextCookie.get = () => accountCookie.getStore();
+const { host: subagentHost } = await import(
+  new URL('./native-subagent/fixture.mjs', import.meta.url).href
+);
 
 type TestNativeRoot = Pick<
   DEntryAccountWorkbenchRoot,
@@ -2346,6 +2351,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     const releaseWeb = deferred<void>();
     const claimStarted = deferred<void>();
     const showStaleEvent = deferred<void>();
+    const finishParallel = deferred<void>();
+    const parallelRunningPublished = deferred<void>();
+    const parallelDetached = deferred<void>();
     try {
       const { context, login, host, jobId, createRoot } =
         await accountResource(db);
@@ -2360,11 +2368,144 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const branch: string = randomUUID();
       const grandchild = randomUUID();
       const foreign = randomUUID();
+      const running = new Set<string>();
+      const { ctx: nativeContext }: { ctx: Context } = await subagentHost({
+        rootId: initial.nativeSessionId,
+        model: async ({ sessionId }: GenerateOptions) => {
+          if (!sessionId) throw Error('Fixture model has no session');
+          running.add(sessionId);
+          await finishParallel.promise;
+          return [{ type: 'text', text: '验证并行终态完成' }];
+        },
+      });
+      if (!nativeContext.get('typert'))
+        await nativeContext.plugin(TypertRegistry);
+      if (!nativeContext.get('fileUploads'))
+        nativeContext.provide('fileUploads', {
+          registerAgentResolver: () => () => {},
+        } as unknown as Context['fileUploads']);
+      const controller =
+        nativeContext.get('sessionController') ??
+        new SessionController(nativeContext, { nativeOpen: false });
+      const terminalFrames = new Map<string, SessionControlFrame>();
+      cleanup.push(
+        nativeContext.sessionProjections.onChanged(
+          (session, key, value, seq) => {
+            if (key !== 'subagentTiming') return;
+            const timing = value as {
+              lastTurnCompleted?: boolean;
+              settledMs: number;
+            };
+            if (timing.lastTurnCompleted)
+              terminalFrames.set(session.id, {
+                type: 'projection',
+                sessionId: session.id,
+                key,
+                value: timing,
+                seq,
+              });
+          },
+        ),
+      );
+      const parent = nativeContext.agents.get(
+        SessionId(initial.nativeSessionId),
+      );
+      if (!parent) throw Error('Fixture root agent is unavailable');
+      const activations = await Promise.all(
+        ['调研 A', '调研 B'].map((label) =>
+          nativeContext.subagents.startActivation({
+            provider: 'spawn',
+            label,
+            delivery: 'caller',
+            signal,
+            request: { parent, prompt: [{ type: 'text', text: label }] },
+          }),
+        ),
+      );
+      const parallelIds: string[] = activations.map(({ childId }) => childId);
+      await expect
+        .poll(() => parallelIds.every((id) => running.has(id)))
+        .toBe(true);
+      const liveRows: SessionSummary[] = await Promise.all(
+        parallelIds.map(async (id) => {
+          const sessionId = SessionId(id);
+          const projections = await controller.projections(
+            { sessionId },
+            signal,
+          );
+          expect(projections?.kind).toBe('sequenced');
+          expect(nativeContext.agents.get(sessionId)?.status).toBe('running');
+          return {
+            ...summary(id, initial.nativeSessionId),
+            running: true,
+            agentAvailable: true,
+            ...(projections?.kind === 'sequenced' && { projections }),
+          };
+        }),
+      );
+      const pageIssue = {
+        access: 'page' as const,
+        scopeId: randomUUID(),
+        identity: {
+          organizationId: initial.organizationId,
+          personId: initial.personId,
+          workspaceId: initial.workspaceId,
+          employeeInstanceId: initial.employeeInstanceId,
+          threadId: initial.threadId,
+          employeeRevision: binding.preset.employeeRevision,
+          employeeVersionId: binding.preset.employeeVersionId,
+        },
+        root: {
+          nativeSessionId: initial.nativeSessionId,
+          rootBindingRef: 'parallel-activity-origin',
+          rootOriginDigest: 'parallel-activity-binding',
+        },
+      };
+      const guest = await hostFixture(
+        { ...pageIssue, access: 'execute' },
+        false,
+      );
+      cleanup.push(guest.close);
+      guest.host.provide('workspaceRegistry', {
+        archivedSessionIds: [],
+        async archiveSession() {},
+      } as unknown as Context['workspaceRegistry']);
+      guest.host.provide('allriceAccountWorkspaceScope', {
+        permits: async () => true,
+      });
+      guest.catalog.items = [summary(initial.nativeSessionId), ...liveRows];
+      Object.assign(guest.catalog, {
+        projections: controller.projections.bind(controller),
+      });
+      await guest.host.plugin(PrincipalHost, {
+        ...guest.config,
+        profile: [guest.config.profile],
+      });
+      const graph = guest.host.allricePrincipal.observeProfileGraph({
+        graph: () => ({ rev: 'parallel-terminal-projections' }),
+        onGraphChanged: () => () => {},
+      });
+      guest.host.effect(() => graph.close);
+      await graph.ready;
+      const pageScope = Principal.methods['allricePrincipal/openScope'].invoke(
+        guest.node.remote,
+        { issue: pageIssue },
+      );
+      const pageFrames = pageScope[Symbol.asyncIterator]();
+      expect(await pageFrames.next()).toMatchObject({
+        value: { type: 'opened' },
+      });
+      cleanup.push(async () => {
+        pageScope.send('close');
+        pageScope.end();
+        await pageFrames.return?.();
+      });
       await db.begin(async (tx) => {
         for (const [id, parent] of [
           [leaf, initial.nativeSessionId],
           [branch, initial.nativeSessionId],
           [grandchild, branch],
+          ...parallelIds.map((id) => [id, initial.nativeSessionId]),
         ])
           await pinDEntryEmployeeSession(tx, {
             ...binding,
@@ -2408,6 +2549,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         type: 'emit',
         event: 'api-session/status',
         args: [id, true],
+      });
+      const removed = (id: string) => ({
+        type: 'emit',
+        event: 'api-session/removed',
+        args: [id],
       });
       const claims = new Map<
         string,
@@ -2464,6 +2610,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             case 'allrice/subagent-publication': {
               const targets = call.args.targets as [string, string][];
+              if (targets.some(([id]) => parallelIds.includes(id))) {
+                const result = await Principal.methods[
+                  'allricePrincipal/invokeScoped'
+                ].invoke(
+                  guest.node.remote,
+                  { call: { ...call, scopeId: pageIssue.scopeId } },
+                  caller,
+                );
+                if (!result.ok)
+                  throw new RemoteError(
+                    result.error.code,
+                    result.error.message,
+                    result.error.details,
+                  );
+                return result.value as DEntryPageNativeResult;
+              }
               expect(
                 targets.every(
                   ([id, parent]) =>
@@ -2552,11 +2714,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   yield { scopeId, value: status(branch) };
                   yield { scopeId, value: status(foreign) };
                   yield { scopeId, value: status(grandchild) };
+                  for (const id of parallelIds)
+                    yield { scopeId, value: status(id) };
+                  parallelRunningPublished.resolve();
+                  await parallelDetached.promise;
+                  // A misses the final usage delta. B misses the entire
+                  // terminal control edge but still has native disposal.
+                  yield { scopeId, value: removed(parallelIds[1]!) };
                   await showStaleEvent.promise;
                   yield { scopeId, value: status(eventSource.nativeSessionId) };
                   yield { scopeId, value: status(other.nativeSessionId) };
                   await publishWithdrawnChild.promise;
-                  yield { scopeId, value: status(leaf) };
+                  yield { scopeId, value: removed(parallelIds[1]!) };
                 },
                 streamPage(call: DEntryPageNativeCall, active: AbortSignal) {
                   const failed = new AbortController();
@@ -2620,6 +2789,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                           value: tokenUsage,
                           seq: sequence,
                         },
+                      };
+                      await parallelDetached.promise;
+                      yield {
+                        scopeId,
+                        value: terminalFrames.get(parallelIds[0]!),
                       };
                       return;
                     }
@@ -2826,7 +3000,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           if (
             protectWithdrawnChild &&
             proof.sources.some(({ directSubagentIds }) =>
-              directSubagentIds?.includes(leaf),
+              directSubagentIds?.includes(parallelIds[1]!),
             )
           ) {
             webReachedChild.resolve();
@@ -3178,6 +3352,87 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             value: { ...tokenUsage, outputTokens: 32 },
           },
         });
+      await parallelRunningPublished.promise;
+      for (const row of liveRows) {
+        await expect
+          .poll(() => frames)
+          .toContainEqual({
+            type: 'item',
+            streamId: 'events',
+            value: status(row.sessionId),
+          });
+      }
+      finishParallel.resolve();
+      await Promise.all(activations.map(({ result }) => result));
+      const final = await Promise.all(
+        parallelIds.map(async (id) => {
+          const sessionId = SessionId(id);
+          expect(nativeContext.sessions.get(sessionId)).toBeUndefined();
+          const cut = await controller.projections({ sessionId }, signal);
+          if (cut?.kind !== 'sequenced')
+            throw Error('Missing cold native projection');
+          expect(cut.values.subagentTiming).toMatchObject({
+            lastTurnCompleted: true,
+            settledMs: expect.any(Number),
+          });
+          expect(cut.values.tokenUsage?.outputTokens).toBe(7);
+          return cut;
+        }),
+      );
+      // The directory can still serve a checkpoint taken during the turn.
+      // Neither child can be opened by this browser-side mux client.
+      guest.catalog.items = [
+        summary(initial.nativeSessionId),
+        ...liveRows.map((row) => ({
+          ...row,
+          running: false,
+          agentAvailable: false,
+          ...(row.projections && {
+            projections: { ...row.projections, kind: 'cached' as const },
+          }),
+        })),
+      ];
+      parallelDetached.resolve();
+      const [a, b] = final;
+      for (const key of ['tokenUsage', 'subagentTiming'] as const) {
+        await expect
+          .poll(() => frames)
+          .toContainEqual({
+            type: 'item',
+            streamId: 'control',
+            value: {
+              type: 'projection',
+              sessionId: parallelIds[0],
+              key,
+              seq: a!.asOfSeq,
+              value: a!.values[key],
+            },
+          });
+      }
+      await expect
+        .poll(() => frames)
+        .toContainEqual({
+          type: 'item',
+          streamId: 'events',
+          value: {
+            type: 'emit',
+            event: 'api-session/added',
+            args: [
+              expect.objectContaining({
+                sessionId: parallelIds[1],
+                running: false,
+                projections: {
+                  kind: 'sequenced',
+                  asOfSeq: b!.asOfSeq,
+                  values: expect.objectContaining({
+                    tokenUsage: b!.values.tokenUsage,
+                    subagentTiming: b!.values.subagentTiming,
+                  }),
+                },
+              }),
+            ],
+          },
+        });
       await expect
         .poll(() => frames, { timeout: accountPublicationClaimMaxMs + 2_000 })
         .toContainEqual({
@@ -3377,6 +3632,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       stopping.abort();
       showActivity.resolve();
       updateUsage.resolve();
+      finishParallel.resolve();
+      parallelDetached.resolve();
       showStaleEvent.resolve();
       publishWithdrawnChild.resolve();
       releaseWeb.resolve();

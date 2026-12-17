@@ -252,6 +252,13 @@ const sessionEvents = new Set([
 ]);
 const nativeStatusArgs = z.tuple([z.string().min(1), z.boolean()]);
 const nativeRemovalArgs = z.tuple([z.string().min(1)]);
+const nativeSettledTimingFrame = z.object({
+  value: z.object({
+    active: z.undefined().optional(),
+    lastTurnCompleted: z.boolean(),
+  }),
+  seq: z.int().nonnegative(),
+});
 const scheduleChanged = { type: 'emit', event: 'schedule/changed', args: [] };
 const nativeSessionList = TYPERT_REMOTE.methods['session/list'].result.create();
 type NativeSessionRow = ReturnType<
@@ -1242,12 +1249,16 @@ export function createProductionAccountCarrier(
             !removal)
       )
         return;
-      if (
-        event === 'api-session/status' &&
-        !nativeStatusArgs.safeParse(frame.args).success
-      )
-        return;
+      const status =
+        event === 'api-session/status'
+          ? nativeStatusArgs.safeParse(frame.args).data
+          : undefined;
+      if (event === 'api-session/status' && !status) return;
       if (removal && !nativeRemovalArgs.safeParse(frame.args).success) return;
+      const terminalSeq =
+        control && !baseline && key === 'subagentTiming'
+          ? nativeSettledTimingFrame.safeParse(frame).data?.seq
+          : undefined;
       const ids = catalog
         ? nativeSessionList
             .parse(raw)
@@ -1344,11 +1355,15 @@ export function createProductionAccountCarrier(
               });
           } else if (activity.projections?.kind === 'sequenced') {
             const { asOfSeq, values: projected } = activity.projections;
-            const entries = baseline
-              ? Object.entries(projected)
-              : childProjection && projected[key] !== undefined
-                ? [[key, projected[key]] as const]
-                : [];
+            if (terminalSeq !== undefined && asOfSeq < terminalSeq) continue;
+            // On a terminal edge send usage and timing from the same native
+            // cut, including when the earlier usage delta missed this mux.
+            const entries =
+              baseline || terminalSeq !== undefined
+                ? Object.entries(projected)
+                : childProjection && projected[key] !== undefined
+                  ? [[key, projected[key]] as const]
+                  : [];
             for (const [key, value] of entries)
               values.push({
                 type: 'projection',
@@ -1406,6 +1421,8 @@ export function createProductionAccountCarrier(
                       root.nativeSessionId,
                     ]),
                     ...(removal && { removal: true }),
+                    ...(status?.[1] === false && { terminal: true }),
+                    ...(terminalSeq !== undefined && { terminalSeq }),
                   },
                 },
                 active,
