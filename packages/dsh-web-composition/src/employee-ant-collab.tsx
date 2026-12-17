@@ -58,6 +58,7 @@ export interface EmployeeTeamTaskDock {
     expected?: Pick<AccountAntCollabViewState, 'grantEpoch' | 'revision'>,
   ): Promise<boolean>;
   retry(owns: EmployeeAccountActiveRoot): void;
+  invalidateTriggerAppearance(owns: EmployeeAccountActiveRoot): void;
 }
 
 export function bindEmployeeAntCollab(
@@ -932,6 +933,9 @@ export function bindEmployeeAntCollab(
     setEnabled,
     retry(owns) {
       if (ownsCurrent(owns)) void load();
+    },
+    invalidateTriggerAppearance(owns) {
+      if (triggerAppearance && ownsCurrent(owns)) withdrawTrigger();
     },
     watch(root, signal, report) {
       if (signal.aborted) return;

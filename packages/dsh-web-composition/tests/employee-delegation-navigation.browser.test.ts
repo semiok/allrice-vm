@@ -57,7 +57,7 @@ type Trace = {
   setTeamGrant(enabled: boolean): void;
   failTeamPreference(): void;
   holdTeamGrant(nativeSessionId: string): void;
-  teamGrantPending(): boolean;
+  teamGrantPending(nativeSessionId: string): boolean;
   releaseTeamGrant(): void;
   preferenceFailures(): number;
   rotateTeamGrant(): void;
@@ -239,9 +239,10 @@ async function accountBrowserBundle() {
           let granted = true;
           let failPreference = false;
           let preferenceFailures = 0;
-          const hold = (nativeId) => ({ nativeId, pending: false, ...Promise.withResolvers() });
+          const hold = () => ({ pending: false, ...Promise.withResolvers() });
           const initialRoot = bootstrap.directory.roots.find(({ threadId }) => threadId === bootstrap.initial.threadId);
-          let grantHold = holdInitialGrant && initialRoot ? hold(initialRoot.nativeSessionId) : undefined;
+          const grantHolds = new Map();
+          if (holdInitialGrant && initialRoot) grantHolds.set(initialRoot.nativeSessionId, hold());
           let grantEpoch = bootstrap.accountId;
           let teamState = { enabled: true, revision: 1 };
           window.__delegationNavigation = {
@@ -262,13 +263,13 @@ async function accountBrowserBundle() {
               window.dispatchEvent(new Event('focus'));
             },
             holdTeamGrant(nativeId) {
-              grantHold = hold(nativeId);
+              grantHolds.get(nativeId)?.resolve();
+              grantHolds.set(nativeId, hold());
             },
-            teamGrantPending: () => grantHold?.pending ?? false,
+            teamGrantPending: (nativeId) => grantHolds.get(nativeId)?.pending ?? false,
             releaseTeamGrant() {
-              const held = grantHold;
-              grantHold = undefined;
-              held?.resolve();
+              for (const held of grantHolds.values()) held.resolve();
+              grantHolds.clear();
             },
             rotateTeamGrant() {
               grantEpoch = crypto.randomUUID();
@@ -294,7 +295,8 @@ async function accountBrowserBundle() {
               };
             },
             antCollab: board ? async (root, wanted, signal) => {
-              if (!wanted && grantHold?.nativeId === root.nativeSessionId) {
+              const grantHold = grantHolds.get(root.nativeSessionId);
+              if (!wanted && grantHold) {
                 grantHold.pending = true;
                 await grantHold.promise;
               }
@@ -1085,6 +1087,7 @@ type TeamReads = {
   sources: string[];
   hold?: Promise<void>;
   removeColleague: boolean;
+  denyNext?: boolean;
   failNext?: boolean;
   failing?: boolean;
   receiptFailNext?: boolean;
@@ -1387,9 +1390,10 @@ async function assertTeamRestored(
   const trigger = page.getByRole('button', { name: '智能体团队', exact: true });
   const preview = page.locator('[data-team-trigger-preview]');
   const menu = page.getByRole('dialog', { name: '智能体团队' });
-  const waitForGrant = () =>
-    page.waitForFunction(() =>
-      window.__delegationNavigation.teamGrantPending(),
+  const waitForGrant = (nativeId = first.nativeSessionId) =>
+    page.waitForFunction(
+      (id) => window.__delegationNavigation.teamGrantPending(id),
+      nativeId,
     );
   const releaseGrant = () =>
     page.evaluate(() => window.__delegationNavigation.releaseTeamGrant());
@@ -1570,6 +1574,32 @@ async function assertTeamRestored(
     await releaseGrant();
     await page.setViewportSize({ width: 1440, height: 900 });
   }
+
+  // Hold both roots so the round trip cannot replace the denied appearance
+  // with a fresh proof before we inspect the original session's header.
+  reads.denyNext = true;
+  await trigger.press('Enter');
+  await menu.getByText('团队进展已失去访问权限。', { exact: true }).waitFor();
+  await closeMenu();
+  grantOtherRoot(true);
+  try {
+    await page.evaluate(
+      (ids) => {
+        for (const id of ids) window.__delegationNavigation.holdTeamGrant(id);
+      },
+      [unrelated.nativeSessionId, first.nativeSessionId],
+    );
+    await away();
+    await waitForGrant(unrelated.nativeSessionId);
+    await back();
+    await waitForGrant();
+    await siblingPositions();
+    await expectNoTrigger();
+  } finally {
+    grantOtherRoot(false);
+    await releaseGrant();
+  }
+  await trigger.waitFor();
 
   // The menu can close while it is the only consumer of a slow response.
   // Reopening must start a fresh read, even before the old response arrives.
@@ -2490,6 +2520,11 @@ suite(
                           fixture.colleague.threadId,
                         ]).toContain(serverThread);
                         reads.sources.push(request.threadId);
+                        if (reads.denyNext) {
+                          reads.denyNext = false;
+                          await route.fulfill({ status: 403, json: {} });
+                          return;
+                        }
                         if (reads.failNext || reads.failing) {
                           reads.failNext = false;
                           await route.fulfill({ json: {} });
@@ -2701,6 +2736,7 @@ suite(
                     },
                   );
                   expect(pageErrors).toEqual([
+                    'Failed to load resource: the server responded with a status of 403 (Forbidden)',
                     '[connection] connection lost, retry #1',
                   ]);
                   continue;

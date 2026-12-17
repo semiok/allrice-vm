@@ -691,6 +691,7 @@ export function bindEmployeeDelegationSidebar(
         ) {
           clearBoard(state);
           state.denied = true;
+          dock.invalidateTriggerAppearance(source);
           for (const [id, target] of state.tabs) {
             if (target && target !== 'read-failed') forget(target);
             else state.tabs.set(id, null);
