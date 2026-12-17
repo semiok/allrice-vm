@@ -195,6 +195,29 @@ export function bindBrowserReply(
   return receipt;
 }
 
+export function accountPublishedModelRevision(
+  proof: DEntryAccountPublication | undefined,
+  envelope: string,
+) {
+  if (!proof) return;
+  const { payload } = z
+    .object({
+      payload: z.object({
+        args: z.object({
+          request: z.object({ sessionId: z.string() }),
+        }),
+      }),
+    })
+    .parse(JSON.parse(envelope));
+  return (
+    proof.sources.find(
+      (source) =>
+        source.nativeSessionId === payload.args.request.sessionId &&
+        source.modelSelectionRevision != null,
+    )?.modelSelectionRevision ?? undefined
+  );
+}
+
 function assertDirectoryIdentity(
   { context }: Awaited<ReturnType<typeof currentAccountRequest>>,
   directory: AccountDirectory,
@@ -805,25 +828,12 @@ export async function controlAccountWorkbench(
           if (
             upstream.ok &&
             'endpoint' in fields &&
-            fields.endpoint === 'session/selectModel' &&
-            proof
-          ) {
-            const { payload } = z
-              .object({
-                payload: z.object({
-                  args: z.object({
-                    request: z.object({ sessionId: z.string() }),
-                  }),
-                }),
-              })
-              .parse(JSON.parse(fields.envelope));
-            selectionRevision =
-              proof.sources.find(
-                (source) =>
-                  source.nativeSessionId === payload.args.request.sessionId &&
-                  source.modelSelectionRevision != null,
-              )?.modelSelectionRevision ?? undefined;
-          }
+            fields.endpoint === 'session/selectModel'
+          )
+            selectionRevision = accountPublishedModelRevision(
+              proof,
+              fields.envelope,
+            );
           if (
             upstream.ok &&
             'endpoint' in fields &&

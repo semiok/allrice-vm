@@ -436,13 +436,11 @@ it('continues checking a failed ticket without a native refusal, then accepts on
   const blankState = vi.fn();
   const { tracker, root } = fixture(blankState);
   tracker.begin(root, 'original', '保存这条问题');
-  const transport = Promise.withResolvers<Response>();
-  const dispatch = tracker.dispatch(
-    root,
-    'original',
-    'rpc',
-    () => transport.promise,
-  );
+  let finishTransport!: (response: Response) => void;
+  const transport = new Promise<Response>((resolve) => {
+    finishTransport = resolve;
+  });
+  const dispatch = tracker.dispatch(root, 'original', 'rpc', () => transport);
   tracker.restore(root, {
     requestId: 'original',
     text: '保存这条问题',
@@ -456,7 +454,7 @@ it('continues checking a failed ticket without a native refusal, then accepts on
   tracker.observed(root, 'original');
   expect(tracker.draftReceipt(root, 'original')).toBe('accepted');
   expect(tracker.draftReceipt(root, 'another')).toBeUndefined();
-  transport.resolve(new Response(null, { status: 503 }));
+  finishTransport(new Response(null, { status: 503 }));
   await dispatch;
   expect(tracker.draftReceipt(root, 'original')).toBe('accepted');
 });

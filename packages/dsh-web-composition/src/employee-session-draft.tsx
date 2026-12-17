@@ -244,7 +244,9 @@ export function EmployeeSessionDraftView({
             if (!editable()) return;
             const previous = draft.snapshot().text;
             draft.patch({ text: previous ? previous + '\n' + text : text });
-            field.current?.querySelector('textarea')?.focus({ preventScroll: true });
+            field.current
+              ?.querySelector('textarea')
+              ?.focus({ preventScroll: true });
           },
         })
       )}
@@ -381,6 +383,8 @@ export function EmployeeSessionDraftView({
                       <DraftModelLabel model={selectedModel} />
                     ) : input.modelsLoading ? (
                       '正在加载模型…'
+                    ) : input.models.length ? (
+                      '选择模型'
                     ) : input.models.length ? (
                       '选择模型'
                     ) : (

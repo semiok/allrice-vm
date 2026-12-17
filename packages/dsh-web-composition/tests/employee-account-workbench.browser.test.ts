@@ -28,11 +28,16 @@ import {
 import { resolveAccountModelRoute } from '../../../apps/worker/src/native-web/account-model-selection';
 import { renderEmployeeInstructions } from '../../../apps/worker/src/native-web/employee-instructions';
 import { createProductionAccountCarrier } from '../../../apps/worker/src/native-web/production-account-carrier';
-import { accountDraftSelection } from '../../../apps/web/lib/d-entry/account-workbench-http';
+import {
+  accountDraftSelection,
+  accountPublishedModelRevision,
+  bindBrowserReply,
+} from '../../../apps/web/lib/d-entry/account-workbench-http';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
   accountAntCollabStateSchema,
   accountDraftModelCatalogEndpoint,
+  accountModelSelectionRevisionHeader,
   employeeColorPalette,
   materialsSciencePackRelease,
   OfficialSkillViewSchema,
@@ -49,6 +54,7 @@ import type {
 } from '../../d-entry-principal/src/types';
 import * as releasedProfile from '../../../apps/worker/src/d-entry/released-profile';
 import {
+  accountPublicationHeader,
   assertDEntryAccountHostReader,
   assertDEntryBrandMediaCutoverAdmission,
   authenticateSession,
@@ -4026,6 +4032,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 headers: {
                   authorization: 'Bearer ' + session,
                   'content-type': 'application/json',
+                  ...(operation === 'rpc' &&
+                    'endpoint' in input &&
+                    input.endpoint === 'session/selectModel' && {
+                      [accountPublicationHeader]: '1',
+                    }),
                 },
                 body: JSON.stringify({ organizationId, ...input }),
               },
@@ -4270,6 +4281,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     contentType,
                     requestPhase,
                   );
+                if (
+                  operation === 'rpc' &&
+                  fields.endpoint === 'session/selectModel' &&
+                  result.ok
+                ) {
+                  const proof = bindBrowserReply(
+                    new Request(url),
+                    result,
+                    { context },
+                    fields,
+                  );
+                  const revision = accountPublishedModelRevision(
+                    proof,
+                    fields.envelope,
+                  );
+                  if (revision)
+                    response.setHeader(
+                      accountModelSelectionRevisionHeader,
+                      String(revision),
+                    );
+                }
                 return send(bytes, contentType, result.status);
               }
               return send('{}', 'application/json', 403);
@@ -12949,14 +12981,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             return route.fallback();
           };
+          let refusedModel = false;
           const rejectStaleModel = async (route: Route) => {
             const body = route.request().postDataJSON();
             if (
               body.endpoint !== 'session/prompt' ||
               body.promptReceipt ||
-              !body.draftModel
+              !body.draftModel ||
+              refusedModel
             )
               return route.fallback();
+            refusedModel = true;
             const { request } = JSON.parse(body.envelope).payload.args;
             const refused = await route.fetch({
               postData: {
@@ -12976,7 +13011,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               await db`select id from allrice_d_entry_task_queue where request_id=${request.requestId}`,
             ).toEqual([]);
-            return route.fallback();
+            return route.fulfill({ response: refused });
           };
           await page.route(teamRpcUrl, rejectStaleModel);
           await page.route(selectUrl, denyFirst);
@@ -13019,12 +13054,36 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .toBe(creationsBeforeOff + 1);
           const offRoot = explicitCreates.at(-1)!;
           expect(replayAttempts).toEqual([offRoot.threadId, offRoot.threadId]);
-          await expectDraftTeamMode(offRoot.nativeSessionId, false);
+          const modelRetry = offDraft.getByRole('button', {
+            name: '重试',
+            exact: true,
+          });
+          await modelRetry.waitFor();
+          expect(refusedModel).toBe(true);
+          expect(await offDraft.getByRole('textbox').inputValue()).toBe(
+            offText,
+          );
+          expect(await offSwitch.getAttribute('aria-checked')).toBe('false');
           await expect(
             readDEntryAccountModelSelection(offRoot, db),
           ).resolves.toMatchObject({
             selected: {
               provider: 'openai',
+              model: 'gpt-6.2-sol',
+              reasoningEffort: 'high',
+            },
+          });
+          await offModel.click();
+          await page
+            .getByRole('option', { name: /GPT-6\.2 Sol.*Codex OAuth/ })
+            .click();
+          await modelRetry.click();
+          await expectDraftTeamMode(offRoot.nativeSessionId, false);
+          await expect(
+            readDEntryAccountModelSelection(offRoot, db),
+          ).resolves.toMatchObject({
+            selected: {
+              provider: 'openai-codex',
               model: 'gpt-6.2-sol',
               reasoningEffort: 'high',
             },
