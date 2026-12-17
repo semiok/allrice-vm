@@ -695,6 +695,8 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await expect.poll(() => followCancels).toContain(delayedId);
         delaySession = undefined;
 
+        // Compare both running frames at the same wall time so elapsed text cannot tick between them.
+        await page.clock.setFixedTime(Date.now());
         await show(4);
         await history(4);
         await show(1);
@@ -721,6 +723,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(followOpens.filter((id) => id === delayedId)).toEqual(
           runningFollows,
         );
+        await page.clock.setSystemTime(Date.now());
         await show(1);
         await history(1);
         await writeFile(join(fixture, 'release-keepalive-run'), '');
