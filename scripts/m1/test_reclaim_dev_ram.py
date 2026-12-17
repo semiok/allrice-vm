@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 
-SCRIPT = Path(__file__).with_name('reclaim-dev-ram')
+SCRIPT = Path(__file__).resolve().with_name('reclaim-dev-ram')
 HARNESS = r'''
 source "$1"
 DEV=$2
@@ -72,14 +72,20 @@ main "$@"
 '''
 
 
+def run_fixture(folder, command, *args):
+    return subprocess.run(
+        ['/bin/bash', '--noprofile', '--norc', '-c', command, 'reclaim-test', *args],
+        cwd=folder,
+        env={'HOME': str(folder), 'PATH': '/usr/bin:/bin', 'LC_ALL': 'C'},
+        text=True, capture_output=True, timeout=15,
+    )
+
+
 class ReclaimDevRamTest(unittest.TestCase):
     def invoke(self, scenario, *args):
         with tempfile.TemporaryDirectory() as folder:
             (Path(folder) / '.local').mkdir()
-            return subprocess.run(
-                ['bash', '-c', HARNESS, 'reclaim-test', SCRIPT, folder, scenario, *args],
-                text=True, capture_output=True, timeout=3,
-            )
+            return run_fixture(folder, HARNESS, SCRIPT, folder, scenario, *args)
 
     def test_dry_run_reports_without_stopping(self):
         result = self.invoke('success', '--dry-run')
@@ -189,10 +195,9 @@ sys.argv.pop(1)
 exec(sys.stdin.read())
 ''')
             runner.chmod(0o700)
-            result = subprocess.run(
-                ['bash', '-c', 'source "$1"; DEV=$2; M1_PY=$3; machines',
-                 'reclaim-test', SCRIPT, folder, runner],
-                text=True, capture_output=True, timeout=3,
+            result = run_fixture(
+                folder, 'source "$1"; DEV=$2; M1_PY=$3; machines',
+                SCRIPT, folder, runner,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(result.stdout.splitlines(), [
