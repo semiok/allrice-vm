@@ -43,6 +43,23 @@
   overflow-wrap: anywhere;
 }
 
+/* The draft receipt bridges into the native seat while the first send settles. */
+.workbenchShell
+  :global([data-composer-seat]:has([data-allrice-draft-overlay])) {
+  position: absolute;
+  inset: 0;
+  visibility: visible;
+  z-index: 7;
+}
+
+.workbenchShell
+  :global(
+    [data-conversation-scroll]:has([data-allrice-draft-overlay])
+      > :not([data-composer-seat])
+  ) {
+  visibility: hidden;
+}
+
 .workbenchShell:global(html[data-ar-viewport-shrunk])
   :global(:is(#app, #root)) {
   /* The keyboard can pan the visual viewport within the layout viewport.

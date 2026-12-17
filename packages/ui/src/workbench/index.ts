@@ -12,6 +12,7 @@ export {
   type ButtonProps,
 } from './primitives';
 export { Tabs, TabsContent, TabsList, TabsTrigger } from './tabs';
+export { ComposerFrame } from './composer';
 export {
   Dialog,
   DialogBody,

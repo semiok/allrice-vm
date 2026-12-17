@@ -670,9 +670,9 @@ export function useNativeTaskQueue(
       }
     }
 
-    async function poll() {
+    async function poll(initial = false) {
       clearTimeout(timer);
-      if (document.visibilityState !== 'visible') return;
+      if (!initial && document.visibilityState !== 'visible') return;
       await refresh();
       clearTimeout(timer);
       if (
@@ -720,7 +720,8 @@ export function useNativeTaskQueue(
       },
       { once: true },
     );
-    void poll();
+    // A first send can be waiting for this root's queue even in a background tab.
+    void poll(true);
     return () => {
       controller.abort();
       clearTimeout(timer);

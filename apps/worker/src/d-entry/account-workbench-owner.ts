@@ -127,10 +127,13 @@ export function routeDEntryAccountWorkbenchRpc(
 ): DEntryAccountDocument['rpc'] {
   return (context, request, signal, receiptDeadline) =>
     request.endpoint === 'session/prompt'
-      ? request.promptReceipt || receiptDeadline !== undefined
+      ? request.promptReceipt ||
+        request.draftTeam ||
+        receiptDeadline !== undefined
         ? carrier.task.prompt(context, request.envelope, signal, {
             lookup: request.promptReceipt,
             deadline: receiptDeadline,
+            ...(request.draftTeam && { draftTeam: request.draftTeam }),
           })
         : carrier.task.prompt(context, request.envelope, signal)
       : carrier.rpc(context, request, signal);

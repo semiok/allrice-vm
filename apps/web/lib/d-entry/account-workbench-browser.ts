@@ -5,6 +5,9 @@ import {
   DEntryDelegationTeamSchema,
   dEntryDelegationStatusBatchLimit,
   accountAntCollabViewStateSchema,
+  accountDraftModelCatalogEndpoint,
+  accountDraftModelCatalogResult,
+  type AccountAntCollabState,
   accountPromptPendingSchema,
   accountPreparationResult,
   DEntrySelectionInputSchema,
@@ -1009,6 +1012,10 @@ export function createAccountWorkbenchBrowser(
       }
     | undefined;
   let openingThread: Promise<void> | undefined;
+  const draftPromptTeams = new WeakMap<
+    AccountWorkbenchRoot,
+    { requestId: string; state: AccountAntCollabState }
+  >();
   let teamReads = new AbortController();
   let delegationView = new AbortController();
   let delegationRoot = hostRoot;
@@ -3324,6 +3331,35 @@ export function createAccountWorkbenchBrowser(
     initial: bootstrap.initial,
     loginSessionId,
     firstPrompt,
+    async readDraftModelCatalog(args, active) {
+      const method = accountDraftModelCatalogEndpoint;
+      const rpcId = crypto.randomUUID();
+      const reply = await request(
+        'rpc',
+        {
+          endpoint: method,
+          envelope: JSON.stringify({
+            type: 'client-request',
+            method,
+            rpcId,
+            payload: { args },
+          }),
+        },
+        active,
+      );
+      if (reply.status === 403 || reply.status === 404) return;
+      if (!reply.ok) throw Error('Draft model catalog unavailable');
+      const frame: unknown = await reply.json();
+      active.throwIfAborted();
+      if (!isOkServerEnvelope(frame, rpcId))
+        throw Error('Draft model catalog unavailable');
+      return accountDraftModelCatalogResult.parse(
+        (frame.result as { value?: unknown }).value,
+      );
+    },
+    prepareDraftPromptTeam(root, requestId, state) {
+      draftPromptTeams.set(root, { requestId, state });
+    },
     get accountId() {
       return accountId;
     },
@@ -4099,6 +4135,12 @@ export function createAccountWorkbenchBrowser(
             }
             const tracked = firstPrompt.read(root);
             const { requestId } = prompt;
+            const preparedTeam = draftPromptTeams.get(root);
+            const draftTeam =
+              preparedTeam?.requestId === requestId
+                ? preparedTeam?.state
+                : undefined;
+            if (draftTeam) draftPromptTeams.delete(root);
             if (
               tracked &&
               ['sending', 'checking'].includes(tracked.phase) &&
@@ -4133,6 +4175,7 @@ export function createAccountWorkbenchBrowser(
                   envelope,
                   ...(promptTiming?.id && { timingId: promptTiming.id }),
                   ...(promptReceipt && { promptReceipt }),
+                  ...(!promptReceipt && draftTeam && { draftTeam }),
                 },
                 caller,
               );

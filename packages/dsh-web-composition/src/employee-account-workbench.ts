@@ -3,10 +3,7 @@ import {
   bindEmployeeDetailPlugins,
   type EmployeePluginSelectionAdmission,
 } from './employee-detail-plugins';
-import {
-  bindEmployeeAntCollab,
-  watchDraftTeamTask,
-} from './employee-ant-collab.js';
+import { bindEmployeeAntCollab } from './employee-ant-collab.js';
 import { createElement, useSyncExternalStore, type ReactNode } from 'react';
 import {
   Button,
@@ -30,6 +27,9 @@ import {
   type DEntryDelegationTeam,
   type DEntryAccountWorkbenchRoot,
   type AccountAntCollabViewState,
+  type AccountAntCollabState,
+  type AccountDraftModelCatalog,
+  type AccountDraftModelCatalogInput,
 } from '@allrice/contracts';
 import {
   employeeChoice,
@@ -173,6 +173,15 @@ export interface EmployeeAccountWorkbenchPort {
   readonly sessionMuxBudget?: EmployeeSessionMuxBudget;
   readonly loginSessionId?: string;
   readonly firstPrompt?: AccountFirstPromptTracker;
+  readDraftModelCatalog?(
+    input: AccountDraftModelCatalogInput,
+    signal: AbortSignal,
+  ): Promise<AccountDraftModelCatalog | undefined>;
+  prepareDraftPromptTeam?(
+    root: AccountWorkbenchRoot,
+    requestId: string,
+    state: AccountAntCollabState,
+  ): void;
   blankCreationIntent?(
     root: AccountWorkbenchRoot,
   ): Promise<BlankCreationPhase | undefined>;
@@ -340,6 +349,8 @@ export function bindEmployeeAccountWorkbench(
       'uiWorkspace',
       'uiSession',
       'conversation',
+      'remote',
+      'remote.session',
       'sidebarRight',
       'sidebarRightTabs',
       'layout',
@@ -357,10 +368,6 @@ export function bindEmployeeAccountWorkbench(
         NonNullable<ReturnType<Context['sessions']['binding']>>
       >();
       const watchedRoots = new WeakSet<AccountWorkbenchRoot>();
-      type DraftModelSelection = Pick<
-        DraftModel,
-        'provider' | 'model' | 'reasoningEffort'
-      >;
       type DraftOwner = {
         view: EmployeeSessionDraft;
         stop: AbortController;
@@ -368,9 +375,8 @@ export function bindEmployeeAccountWorkbench(
         receivedCreation?: true;
         opening?: AccountWorkbenchRoot;
         revealing?: boolean;
-        releaseComposer?: () => void;
+        releasePending?: () => void;
         teamPreference?: AccountAntCollabViewState;
-        pendingModel?: DraftModelSelection;
       };
       let draft: DraftOwner | undefined;
       let draftGeneration = 0;
@@ -898,6 +904,32 @@ export function bindEmployeeAccountWorkbench(
       native.slots.inject('main', () =>
         native.slots.register({ name: 'main', key: draftPanel }, DraftPanel),
       );
+      let coverDraft:
+        | ((owner: DraftOwner, root: AccountWorkbenchRoot) => () => void)
+        | undefined;
+      native.slots.inject('conversation.composer', () => {
+        coverDraft = (owner, root) =>
+          native.slots.register(
+            {
+              name: 'conversation.composer',
+              priority: -200,
+              select: ({ sessionId }) =>
+                sessionId === root.target.nativeSessionId ? {} : null,
+            },
+            () =>
+              createElement(EmployeeSessionDraftView, {
+                draft: owner.view,
+                renderGuide: () => null,
+                send: () => {},
+                checkReceipt: () =>
+                  void port.firstPrompt?.reconcile(root, owner.view.signal),
+                overlay: true,
+              }),
+          );
+        return () => {
+          coverDraft = undefined;
+        };
+      });
 
       function closeDraft() {
         const current = draft;
@@ -905,6 +937,8 @@ export function bindEmployeeAccountWorkbench(
         draft = undefined;
         if (current.threadId) stagingThreads.delete(current.threadId);
         current.stop.abort();
+        current.releasePending?.();
+        current.releasePending = undefined;
         if (
           !active.aborted &&
           native.layout.panelInfo.getSnapshot().activePanelId === draftPanel
@@ -976,29 +1010,63 @@ export function bindEmployeeAccountWorkbench(
         native.layout.selectPanel(draftPanel);
         publish();
         if (teamDock)
-          watchDraftTeamTask(view.scope, signal, (teamAllowed) =>
-            view.patch({ teamAllowed }),
-          );
-        // Catalog metadata is scoped by the Host to its current root. Only
-        // borrow it for the same employee version and recheck on the new root.
-        const source = activeRoot();
-        if (
-          source?.target.employeeInstanceId !== employeeInstanceId ||
-          !port.isHostSelectionCurrent?.(source.target) ||
-          workspace.sessions.find(({ id }) => id === source.target.threadId)
-            ?.employeeVersionId !== employee.currentVersion.id
-        )
-          return;
-        void readDraftModels(signal)
-          .then((catalog) => {
-            if (
-              !signal.aborted &&
-              activeRoot() === source &&
-              port.isHostSelectionCurrent?.(source.target)
-            )
-              view.patch({ models: catalog?.options ?? [] });
+          guideCatalog?.watchDraftTeam(view.scope, signal, (teamAllowed) => {
+            if (view.snapshot().teamAllowed !== teamAllowed)
+              view.patch({ teamAllowed });
+          });
+        const lookup = port.readDraftModelCatalog;
+        if (!lookup) return;
+        const target = {
+          workspaceId,
+          employeeInstanceId,
+          employeeVersionId: employee.currentVersion.id,
+        };
+        const catalog = queryHub.openEmployeeScope(
+          workspaceId,
+          employeeInstanceId,
+          'draft-model-catalog',
+        );
+        const params = [
+          port.loginSessionId ?? null,
+          port.accountId ?? null,
+          target.employeeVersionId,
+        ];
+        view.patch({ modelsLoading: true });
+        void catalog
+          .fetch({
+            resource: 'models',
+            params,
+            staleTime: 1_500,
+            async read(active) {
+              const result = await lookup(target, active);
+              if (!result) catalog.clearResourceData('models');
+              return result ?? { options: [], current: null };
+            },
           })
-          .catch(() => {});
+          .then(({ options, current }) => {
+            const withKey = (
+              model: AccountDraftModelCatalog['options'][number],
+            ): DraftModel => ({
+              ...model,
+              key: draftModelKey(model.provider, model.model),
+            });
+            view.patch({
+              models: options.map(withKey),
+              currentModel: current ? withKey(current) : undefined,
+            });
+          })
+          .catch(() =>
+            view.patch({
+              models: [],
+              model: undefined,
+              currentModel: undefined,
+            }),
+          )
+          .finally(() => view.patch({ modelsLoading: false }));
+      }
+
+      function draftModelKey(provider: string, model: string) {
+        return JSON.stringify([provider, model]);
       }
 
       async function readDraftModels(signal: AbortSignal) {
@@ -1007,14 +1075,14 @@ export function bindEmployeeAccountWorkbench(
         if (!result.ok || signal.aborted) return;
         const options: DraftModel[] = result.value.groups.flatMap((group) =>
           group.models.map((model) => ({
-            key: JSON.stringify([group.id, model.id]),
+            key: draftModelKey(group.id, model.id),
             label: model.name,
             provider: group.id,
             model: model.id,
             reasoningEffort: model.reasoning?.defaultEffort,
           })),
         );
-        return { options, defaultModel: result.value.default };
+        return options;
       }
 
       function firstMessageTitle(text: string) {
@@ -1024,28 +1092,16 @@ export function bindEmployeeAccountWorkbench(
           : characters.join('') || '含附件的消息';
       }
 
-      function sameDraftModel(a: DraftModelSelection, b: DraftModelSelection) {
+      function sameDraftModel(
+        a: Pick<DraftModel, 'provider' | 'model' | 'reasoningEffort'>,
+        b: Pick<DraftModel, 'provider' | 'model' | 'reasoningEffort'>,
+      ) {
         return (
           a.provider === b.provider &&
           a.model === b.model &&
           (b.reasoningEffort === undefined ||
             a.reasoningEffort === b.reasoningEffort)
         );
-      }
-
-      function protectDraftComposer(
-        owner: DraftOwner,
-        id: SessionReference['sessionId'],
-      ) {
-        const { blocks } = native.conversation;
-        const store = blocks.storeFor(id);
-        if (store.getSnapshot()) return false;
-        const notice = { reason: '正在准备首条消息…' };
-        blocks.set(id, notice);
-        owner.releaseComposer = () => {
-          if (store.getSnapshot() === notice) blocks.set(id, undefined);
-        };
-        return true;
       }
 
       async function sendDraft(owner: DraftOwner) {
@@ -1059,7 +1115,7 @@ export function bindEmployeeAccountWorkbench(
           (!text && !input.files.length)
         )
           return;
-        view.patch({ busy: true, failure: undefined });
+        view.patch({ busy: true, checkingReceipt: false, failure: undefined });
         const conversation = native.get(
           'conversation',
         ) as ConversationController;
@@ -1109,7 +1165,7 @@ export function bindEmployeeAccountWorkbench(
           if (
             !binding ||
             !binding.session.getSnapshot().blank ||
-            !owner.releaseComposer
+            !owner.releasePending
           )
             throw Error('Draft binding unavailable');
           const authority = port.firstPrompt?.readAuthority(root);
@@ -1123,99 +1179,30 @@ export function bindEmployeeAccountWorkbench(
             signal,
             AbortSignal.timeout(8_000),
           ]);
-          const prepareTeam = async () => {
+          const readTeam = async () => {
             if (!teamDock) return;
             const previous = teamDock.getSnapshot();
             if (
               previous.root === rootView &&
               !previous.busy &&
-              previous.historyGrant === undefined
+              previous.historyGrant !== false &&
+              !previous.preference
             )
               teamDock.retry(rootView);
-            const preference = await waitForDraftSnapshot(
+            return waitForDraftSnapshot(
               () => {
                 const current = teamDock.getSnapshot();
                 if (current.root === rootView && !current.busy) return current;
               },
               teamDock.subscribe,
-              AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
+              readySignal,
             );
-            if (!preference.granted && preference.historyGrant === false)
-              return;
-            const current = await teamDock.readPreference(rootView, signal);
-            if (!current) throw Error('Draft team preference unavailable');
-            const wanted = input.teamEnabled !== false;
-            const own = owner.teamPreference;
-            const canInitialize =
-              current.revision === 0 ||
-              (own?.revision === current.revision &&
-                own.grantEpoch === current.grantEpoch);
-            if (current.enabled !== wanted && !canInitialize)
-              throw Error('Draft team preference changed');
-            const writing = current.enabled !== wanted;
-            if (!(await teamDock.setEnabled(rootView, wanted, signal, current)))
-              throw Error('Draft team preference unavailable');
-            const applied = teamDock.getSnapshot().preference;
-            if (
-              writing &&
-              applied?.grantEpoch === current.grantEpoch &&
-              applied.revision === current.revision + 1 &&
-              applied.enabled === wanted
-            )
-              owner.teamPreference = applied;
-            const confirmed = await teamDock.readPreference(rootView, signal);
-            if (
-              !confirmed ||
-              confirmed.enabled !== wanted ||
-              confirmed.grantEpoch !== current.grantEpoch ||
-              confirmed.revision !== current.revision + Number(writing)
-            )
-              throw Error('Draft team preference changed');
-            if (writing) owner.teamPreference = confirmed;
-          };
-          const prepareModel = async () => {
-            if (input.model === undefined && !owner.pendingModel) return;
-            const catalog = await readDraftModels(signal);
-            if (
-              !catalog ||
-              port.isHostSelectionCurrent?.(root.target) === false
-            )
-              throw Error('Draft model unavailable');
-            const selected = input.model;
-            const wanted =
-              selected === 'default'
-                ? catalog.defaultModel
-                : selected
-                  ? catalog.options.find(({ key }) => key === selected.key)
-                  : owner.pendingModel;
-            if (!wanted) throw Error('Draft model unavailable');
-            const choose = async (model: DraftModelSelection) => {
-              signal.throwIfAborted();
-              owner.pendingModel = model;
-              const chosen = await native.remote.session.selectModel({
-                sessionId: id,
-                provider: model.provider,
-                model: model.model,
-                reasoningEffort: model.reasoningEffort,
-              });
-              owner.pendingModel = undefined;
-              if (!chosen.ok || !sameDraftModel(chosen.value.selected, model))
-                throw Error('Draft model unavailable');
-            };
-            if (
-              owner.pendingModel &&
-              !sameDraftModel(owner.pendingModel, wanted)
-            )
-              await choose(owner.pendingModel);
-            // The catalog default is an authorized reset target. It does not
-            // report the employee's current persisted choice.
-            await choose(wanted);
           };
           const queue = taskQueue;
           if (!queue) throw Error('Draft queue unavailable');
           attachments = conversation.createDrafts(id, input.files);
           const files = attachments.filter(({ kind }) => kind === 'file');
-          await Promise.all([
+          const [, , catalog, team] = await Promise.all([
             waitForDraftSnapshot(
               () => (queue.ready(root) ? true : undefined),
               queue.subscribe,
@@ -1235,10 +1222,61 @@ export function bindEmployeeAccountWorkbench(
               ).then((ok) => {
                 if (!ok) throw Error('Draft attachment upload failed');
               }),
+            input.model && readDraftModels(signal),
+            readTeam(),
           ]);
-          await prepareModel();
-          // Read and confirm the preference after the other preparations settle.
-          await prepareTeam();
+          let teamPreference: AccountAntCollabViewState | undefined;
+          if (teamDock && team) {
+            if (!team.granted && team.historyGrant === false) {
+              if (input.teamEnabled !== undefined)
+                throw Error('Draft team authorization changed');
+            } else {
+              const current = team.preference;
+              if (!current) throw Error('Draft team preference unavailable');
+              const enabled = input.teamEnabled !== false;
+              const own = owner.teamPreference;
+              const writing = current.enabled !== enabled;
+              if (
+                writing &&
+                current.revision !== 0 &&
+                (own?.revision !== current.revision ||
+                  own.grantEpoch !== current.grantEpoch)
+              )
+                throw Error('Draft team preference changed');
+              teamPreference = await teamDock.setDraftPreference(
+                rootView,
+                enabled,
+                current,
+                signal,
+              );
+              if (
+                !teamPreference ||
+                teamPreference.grantEpoch !== current.grantEpoch ||
+                teamPreference.revision !==
+                  current.revision + Number(writing) ||
+                teamPreference.enabled !== enabled
+              )
+                throw Error('Draft team preference changed');
+              if (writing) owner.teamPreference = teamPreference;
+            }
+          }
+          const intendedModel = input.model;
+          if (intendedModel) {
+            const wanted = catalog?.find((option) =>
+              sameDraftModel(option, intendedModel),
+            );
+            if (!wanted || port.isHostSelectionCurrent?.(root.target) === false)
+              throw Error('Draft model unavailable');
+            signal.throwIfAborted();
+            const chosen = await native.remote.session.selectModel({
+              sessionId: id,
+              provider: wanted.provider,
+              model: wanted.model,
+              reasoningEffort: wanted.reasoningEffort,
+            });
+            if (!chosen.ok || !sameDraftModel(chosen.value.selected, wanted))
+              throw Error('Draft model unavailable');
+          }
           signal.throwIfAborted();
           authority?.throwIfAborted();
           if (
@@ -1256,6 +1294,14 @@ export function bindEmployeeAccountWorkbench(
           let submittedId: string | undefined;
           queue.observeSubmission(signal, (requestId) => {
             submittedId = requestId;
+            if (teamPreference) {
+              const { enabled, grantEpoch, revision } = teamPreference;
+              port.prepareDraftPromptTeam?.(root, requestId, {
+                enabled,
+                grantEpoch,
+                revision,
+              });
+            }
             firstMessageTitles.set(root, firstMessageTitle(text));
             stagingThreads.delete(root.target.threadId);
             publish();
@@ -1279,33 +1325,34 @@ export function bindEmployeeAccountWorkbench(
               receipt?.requestId !== submittedId)
           )
             throw Error('Draft prompt unavailable');
-          if (
-            outcome.kind === 'error' &&
-            !signal.aborted &&
-            getSelected() === rootView &&
-            (!tracker || receipt?.phase === 'rejected')
-          ) {
-            const result = native.conversation.input.requestDraftInitialization(
-              binding,
-              { prompt: text },
+          if (tracker && !tracker.wasAccepted(root)) {
+            view.patch({ checkingReceipt: true });
+            const accepted = await waitForDraftSnapshot(
+              () => {
+                if (tracker.wasAccepted(root)) return true;
+                const latest = tracker.read(root);
+                if (
+                  !latest ||
+                  latest.requestId !== submittedId ||
+                  latest.phase === 'rejected' ||
+                  latest.phase === 'failed'
+                )
+                  return false;
+              },
+              tracker.subscribe,
+              signal,
             );
-            const composer = native.conversation.input.for(binding.ctx);
-            if (
-              result !== 'applied' &&
-              !(
-                result === 'preserved' &&
-                composer.state.getSnapshot().draft === text
-              )
-            )
-              throw Error('Draft could not be restored');
-            if (ids.length) {
-              if (!composer.addAttachments(ids))
-                throw Error('Draft attachments could not be restored');
-              attachments = [];
-            }
-            composer.focus();
+            if (!accepted) throw Error('Draft prompt rejected');
+          } else if (outcome.kind === 'error' && !tracker) {
+            throw Error('Draft prompt rejected');
           }
-          if (draft === owner) closeDraft();
+          if (draft === owner) {
+            closeDraft();
+            requestAnimationFrame(() => {
+              if (getSelected() === rootView && !rootView.signal.aborted)
+                native.conversation.input.for(binding.ctx).focus();
+            });
+          }
         } catch {
           if (!view.signal.aborted && draft === owner) {
             if (owner.opening && getSelected()?.root !== owner.opening) {
@@ -1318,6 +1365,7 @@ export function bindEmployeeAccountWorkbench(
             }
             view.patch({
               busy: false,
+              checkingReceipt: false,
               failure: owner.receivedCreation
                 ? 'prepare'
                 : owner.threadId
@@ -1326,14 +1374,20 @@ export function bindEmployeeAccountWorkbench(
                     : 'retry-create'
                   : 'create',
             });
-            native.layout.selectPanel(draftPanel);
+            owner.revealing = true;
+            try {
+              native.layout.selectPanel(draftPanel);
+            } finally {
+              owner.revealing = false;
+            }
+            view.focus();
           }
         } finally {
           attempt.abort();
           if (attachments.length)
             conversation.releaseDraftAttachments(attachments);
-          owner.releaseComposer?.();
-          owner.releaseComposer = undefined;
+          owner.releasePending?.();
+          owner.releasePending = undefined;
         }
       }
 
@@ -2300,12 +2354,14 @@ export function bindEmployeeAccountWorkbench(
             if (preparation?.root !== root) return 'unavailable';
             if (!preparation.opened) return 'opening';
           }
-          if (
-            localDraft &&
-            !localDraft.releaseComposer &&
-            !protectDraftComposer(localDraft, id)
-          )
-            return 'unavailable';
+          if (localDraft && !localDraft.releasePending) {
+            if (
+              !coverDraft ||
+              native.conversation.blocks.storeFor(id).getSnapshot()
+            )
+              return 'unavailable';
+            localDraft.releasePending = coverDraft(localDraft, root);
+          }
           committing = true;
           if (localDraft) localDraft.revealing = true;
           try {
@@ -3350,6 +3406,7 @@ export function bindEmployeeAccountWorkbench(
                       loginSessionId,
                       organizationId,
                       personId,
+                      port.accountId,
                       workspaceId,
                       employeeInstanceId,
                       version,
@@ -3375,23 +3432,12 @@ export function bindEmployeeAccountWorkbench(
                   },
                   subscribe: (listener) => port.subscribeDirectory(listener),
                 },
-                watchIndustry(scope, signal, publish) {
+                watchIndustry(scope, signal, publish, visibility) {
                   watchGuideIndustry(
                     { ...scope, loginSessionId },
                     signal,
                     publish,
-                    {
-                      current: () =>
-                        draft?.view.scope.employeeInstanceId ===
-                          scope.employeeInstanceId ||
-                        selection.getSnapshot()?.root.target
-                          .employeeInstanceId === scope.employeeInstanceId ||
-                        (request?.signal.aborted === false &&
-                          request.creating?.workspaceId === scope.workspaceId &&
-                          request.creating.employeeInstanceId ===
-                            scope.employeeInstanceId),
-                      subscribe: selection.subscribe,
-                    },
+                    visibility,
                   );
                 },
               },

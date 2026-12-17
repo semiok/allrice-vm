@@ -38,6 +38,9 @@ type ModelThread = Pick<
   | 'workspaceId'
   | 'employeeInstanceId'
 >;
+type ModelEmployee = Omit<ModelThread, 'threadId'> & {
+  employeeVersionId: string;
+};
 const deny = () => new DataAccessError('authorization_denied');
 
 export const DEntryAccountModelChoiceSchema = z.discriminatedUnion('provider', [
@@ -65,13 +68,15 @@ export class DEntryAccountModelPolicyBusy extends Error {
 /** Same platform connection as the 4.0 work model. Only ready, enabled pool
  * rows on this connection can be picked. Archive-only models stay excluded. */
 export async function readDEntryAccountModelPool(
-  target: ModelThread,
+  target: ModelThread | ModelEmployee,
   sql: Sql = getDatabase(),
   lock = false,
   openAiSolHigh = false,
   route?: { provider: string; model: string },
 ) {
-  const [employee] = await sql<{ id: string }[]>`
+  const [employee] =
+    'threadId' in target
+      ? await sql<{ id: string }[]>`
     select a.employee_id as id
     from allrice_chat_sessions t
     join allrice_employee_assignments a on a.id=t.employee_assignment_id
@@ -79,7 +84,16 @@ export async function readDEntryAccountModelPool(
     where t.id=${target.threadId} and t.organization_id=${target.organizationId}
       and t.workspace_id=${target.workspaceId} and t.owner_id=${target.personId}
       and t.employee_instance_id=${target.employeeInstanceId} and t.archived_at is null
-      and t.visibility='private' and t.execution_generation='4.0'`;
+      and t.visibility='private' and t.execution_generation='4.0'`
+      : await sql<{ id: string }[]>`
+    select a.employee_id as id
+    from allrice_employee_instances i
+    join allrice_employee_assignments a on a.id=i.assignment_id
+      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
+      and a.user_id=i.owner_id and a.active
+    where i.id=${target.employeeInstanceId} and i.organization_id=${target.organizationId}
+      and i.workspace_id=${target.workspaceId} and i.owner_id=${target.personId}
+      and i.archived_at is null and a.employee_version_id=${target.employeeVersionId}`;
   if (!employee) throw deny();
   if (lock) {
     const [gate] = await sql<{ locked: boolean }[]>`
@@ -181,13 +195,19 @@ export async function readDEntryAccountModelPool(
 }
 
 export async function readDEntryAccountModelSelection(
-  target: ModelThread,
+  target: ModelThread | ModelEmployee,
   sql: Sql = getDatabase(),
   lock = false,
 ) {
-  const [row] = await sql<
-    { connection_id: string; model: string; effort: string; revision: number }[]
-  >`
+  type Row = {
+    connection_id: string;
+    model: string;
+    effort: string;
+    revision: number;
+  };
+  const [row] =
+    'threadId' in target
+      ? await sql<Row[]>`
     select m.connection_id,m.model,m.effort,m.revision
     from allrice_d_entry_account_model_selections m
     join allrice_chat_sessions t on t.employee_instance_id=m.employee_instance_id
@@ -196,6 +216,17 @@ export async function readDEntryAccountModelSelection(
       and t.owner_id=${target.personId} and t.workspace_id=${target.workspaceId}
       and t.employee_instance_id=${target.employeeInstanceId} and t.archived_at is null
       and t.visibility='private' and t.execution_generation='4.0'
+    ${lock ? sql`for share of m nowait` : sql``}`
+      : await sql<Row[]>`
+    select m.connection_id,m.model,m.effort,m.revision
+    from allrice_d_entry_account_model_selections m
+    join allrice_employee_instances i on i.id=m.employee_instance_id and i.owner_id=m.person_id
+      and i.organization_id=m.organization_id and i.workspace_id=m.workspace_id
+    join allrice_employee_assignments a on a.id=i.assignment_id and a.user_id=i.owner_id
+      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id and a.active
+    where m.employee_instance_id=${target.employeeInstanceId} and m.organization_id=${target.organizationId}
+      and m.person_id=${target.personId} and m.workspace_id=${target.workspaceId}
+      and i.archived_at is null and a.employee_version_id=${target.employeeVersionId}
     ${lock ? sql`for share of m nowait` : sql``}`;
   if (!row) return null;
   const selected = DEntryAccountModelChoiceSchema.safeParse({

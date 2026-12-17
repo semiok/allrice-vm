@@ -168,6 +168,25 @@ it('does not restore a duplicate draft when the native message beats a lost send
   expect(tracker.read(root)).toBeUndefined();
 });
 
+it('notifies the draft handoff when native intake is seen during receipt checking', async () => {
+  const { tracker, root } = fixture();
+  tracker.begin(root, 'original', '保留首问');
+  await tracker.dispatch(
+    root,
+    'original',
+    'rpc',
+    async () => new Response(null, { status: 503 }),
+  );
+  const accepted = vi.fn(() => tracker.wasAccepted(root));
+  const stop = tracker.subscribe(accepted);
+  tracker.observed(root, 'original');
+  tracker.observed(root, 'original');
+  expect(accepted).toHaveBeenCalledOnce();
+  expect(accepted).toHaveReturnedWith(true);
+  expect(tracker.read(root)?.phase).toBe('checking');
+  stop();
+});
+
 it('keeps a received first question eligible for receipt checking until its same request fails', async () => {
   const { tracker, root } = fixture();
   tracker.restore(root, {

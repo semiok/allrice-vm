@@ -2,6 +2,7 @@ import { accountUpgradeAdmission } from '../person-vm/host-lifecycle/account-upg
 import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
+  AccountAntCollabState,
   DEntryAccountHostKey,
   DEntryAdmittedTeamIntent,
   DEntryEmployeeSessionBinding,
@@ -881,7 +882,11 @@ export function createAccountTaskRuntime(input: {
       context: RequestContext,
       envelope: string,
       signal: AbortSignal,
-      options?: { lookup?: { taskId?: string }; deadline?: number },
+      options?: {
+        lookup?: { taskId?: string };
+        deadline?: number;
+        draftTeam?: AccountAntCollabState;
+      },
     ) {
       using activeLink = createLinkedAbortSignal([signal, lifetime]);
       const active = activeLink.signal;
@@ -926,7 +931,7 @@ export function createAccountTaskRuntime(input: {
               admittedTeamIntent,
             });
           const read = input.readTeamIntent;
-          if (!read) return enqueue();
+          if (!read) return options?.draftTeam ? undefined : enqueue();
           return withTeamTaskRootPreference(
             binding,
             'readback',
@@ -944,10 +949,32 @@ export function createAccountTaskRuntime(input: {
                 )
               )
                 return enqueue();
-              return enqueue(await read(binding, active));
+              const team = await read(binding, active);
+              const expected = options?.draftTeam;
+              if (
+                expected &&
+                (team.enabled !== expected.enabled ||
+                  team.grantEpoch !== expected.grantEpoch ||
+                  team.preferenceRevision !== expected.revision)
+              )
+                return;
+              return enqueue(team);
             },
           );
         });
+        if (!task)
+          return Response.json({
+            type: 'server-response',
+            rpcId: message.rpcId,
+            result: {
+              ok: false,
+              error: {
+                code: 'gateway/unavailable',
+                message: 'ENTRY_PROMPT_NOT_ACCEPTED',
+                details: {},
+              },
+            },
+          });
         if (task.unresolvedFirstPrompt)
           return Response.json({
             type: 'server-response',

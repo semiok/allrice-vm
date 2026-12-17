@@ -1,0 +1,153 @@
+#!/bin/bash
+# Stop local 4.0 Dev Web/Worker and reclaim their residual Person VM memory.
+set -euo pipefail
+BIN=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+. "$BIN/lib.sh"
+WEB=ai.bplabs.allrice40-dev-web
+WORKER=ai.bplabs.allrice40-dev-worker
+DEV="$HOME/allrice40-dev"
+
+die() { echo "reclaim-dev-ram: $1" >&2; exit "${2:-1}"; }
+usage() { echo 'Usage: scripts/m1/reclaim-dev-ram [--dry-run]'; }
+
+machines() {
+  # Identify the configured Dev runtime and its retained disk alias. Other
+  # worktrees can also run msb with an allrice-* name.
+  "$M1_PY" - "$DEV/config/person-vm-host.json" <<'PY'
+import json, os, re, subprocess, sys
+from pathlib import Path
+
+output = subprocess.check_output(
+    ['/bin/ps', '-axww', '-o', 'uid=,pid=,lstart=,ucomm=,command='],
+    text=True, env={'LC_ALL': 'C'},
+)
+for line in output.splitlines():
+    fields = line.split(None, 8)
+    if len(fields) != 9 or fields[0] != str(os.getuid()) or fields[7] != 'msb':
+        continue
+    match = re.fullmatch(
+        r'(\S*/msb|msb) machine --name (allrice-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?:-web)?)(?:\s.*)?',
+        fields[8],
+    )
+    if not match:
+        continue
+    executable, name, vm_id = match.groups()
+    try:
+        configuration = json.loads(Path(sys.argv[1]).read_text())
+        binary = configuration['native']['binary']
+        if executable not in (binary, 'msb'):
+            continue
+        disk_root = Path(configuration['disk']['root']).resolve(strict=True)
+        socket_home = Path(configuration['native']['socketRoot']) / vm_id
+        if not socket_home.resolve(strict=True).is_relative_to(disk_root):
+            continue
+        print(fields[1], name, ' '.join(fields[2:7]), sep='\t')
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        sys.exit(f'Cannot verify VM ownership for {name}: {type(error).__name__}')
+PY
+}
+
+report() {
+  local web worker residual free
+  web=$(job_state "$WEB") || return 1
+  worker=$(job_state "$WORKER") || return 1
+  if [ "$#" -eq 2 ]; then residual=$2; else residual=$(machines) || return 1; fi
+  free=$(/usr/bin/memory_pressure -Q |
+    /usr/bin/awk '/^System-wide memory free percentage:/ {print $NF}') || return 1
+  [ -n "$free" ] || return 1
+  printf '%s\n  %s: %s\n  %s: %s\n  Dev msb machines: %s\n  Free memory: %s\n' \
+    "$1" "$WEB" "$web" "$WORKER" "$worker" "${residual:-none}" "$free"
+}
+
+worker_directory() {
+  "$M1_PY" - "$WORKER" "$1" <<'PY'
+import plistlib, sys
+with open(sys.argv[2], 'rb') as file:
+    config = plistlib.load(file)
+policy = config.get('KeepAlive', False)
+if (config.get('Label') != sys.argv[1]
+        or not (policy is False or policy == {'SuccessfulExit': False})):
+    sys.exit('Unexpected Worker launch policy')
+print(config['WorkingDirectory'])
+PY
+}
+
+stop_worker() {
+  local status=$1 plist=$2 cwd=$3 pid i
+  if [[ "$status" =~ ^running\ ([1-9][0-9]*)$ ]]; then
+    pid="${BASH_REMATCH[1]}"
+    "$M1_LAUNCHCTL" kill SIGTERM "gui/$M1_UID/$WORKER" || return 1
+    for ((i=0; i<90; i++)); do
+      status=$(job_state "$WORKER" "$plist" "$cwd") || return 1
+      if [ "$status" = loaded ]; then
+        if ! kill -0 "$pid" 2>/dev/null && port_closed 3312; then break; fi
+      elif [ "$status" != "running $pid" ]; then
+        return 1
+      fi
+      /bin/sleep 1
+    done
+    [ "$i" -lt 90 ] || return 1
+  fi
+  if [ "$status" = loaded ]; then
+    # SuccessfulExit-based KeepAlive will restart a failed exit. A gap with
+    # no PID is not sufficient evidence that this service has stopped.
+    "$M1_LAUNCHCTL" print "gui/$M1_UID/$WORKER" |
+      /usr/bin/awk '
+        $1=="last" && $2=="exit" && $3=="code" && $4=="=" { seen++; code=$5 }
+        $1=="pid" && $2=="=" { pid++ }
+        END { exit !(seen==1 && code=="0" && !pid) }' || return 1
+  fi
+  stop_job "$WORKER" 3312 "$plist" "$cwd"
+}
+
+main() {
+  case "${1:-}" in
+    -h|--help) usage; return 0 ;;
+    ''|--dry-run) [ "$#" -le 1 ] || { usage; return 2; } ;;
+    *) usage; return 2 ;;
+  esac
+  [ "$(/usr/bin/uname -s -m)" = "Darwin arm64" ] || die 'run on the Apple Silicon Dev host' 2
+  report 'Before cleanup' || die 'cannot read Dev process or memory state'
+  if [ "${1:-}" = --dry-run ]; then
+    echo 'Dry run. Would stop Dev Web, wait for graceful Worker exit, and TERM its residual msb machines.'
+    return
+  fi
+
+  exec 9>>"$DEV/.local/deploy.lock"
+  flock_fd 9 0 || die 'Dev deploy lock is busy' 3
+  [ ! -e "$DEV/qa/deploy-inflight" ] || die 'Dev deployment recovery is pending'
+  local worker_plist worker_cwd="" worker residual entry pid now
+  worker_plist=$(dev_plist worker)
+  worker=$(job_state "$WORKER") || die 'cannot read the Dev Worker'
+  if [ "$worker" != gone ]; then
+    worker_cwd=$(worker_directory "$worker_plist") || die 'cannot verify Worker launch policy'
+    worker=$(job_state "$WORKER" "$worker_plist" "$worker_cwd") || die 'Worker launch identity changed'
+  fi
+  stop_job "$WEB" 3311 || die 'Web did not stop'
+  if ! stop_worker "$worker" "$worker_plist" "$worker_cwd"; then
+    report 'After attempted cleanup' || true
+    die 'Worker graceful exit unconfirmed. No VM signals were sent.'
+  fi
+
+  residual=$(machines) || die 'cannot identify Dev msb machines'
+  if [ -n "$residual" ]; then
+    while IFS= read -r entry; do
+      # Verify the identity again immediately before addressing a PID.
+      now=$(machines) || die 'cannot recheck Dev msb machines'
+      if /usr/bin/grep -Fqx -- "$entry" <<< "$now"; then
+        pid=${entry%%$'\t'*}
+        kill -TERM "$pid" 2>/dev/null || true
+      fi
+    done <<< "$residual"
+    /bin/sleep 3
+  fi
+  residual=$(machines) || die 'cannot confirm VM exit'
+  report 'After cleanup' "$residual" || die 'cannot read final Dev process or memory state'
+  [ -z "$residual" ] || die 'Dev msb machines remain after TERM'
+  [ "$(job_state "$WEB")" = gone ] && [ "$(job_state "$WORKER")" = gone ] ||
+    die 'Dev services did not stay stopped'
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi

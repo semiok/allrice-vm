@@ -91,6 +91,7 @@ export function createAccountFirstPromptTracker(
       return;
     confirmed.add(record.root.signal);
     void recordBlank(record, 'accepted');
+    return true;
   }
   function retire(record: Pending) {
     if (get(record.root) !== record) return;
@@ -114,7 +115,7 @@ export function createAccountFirstPromptTracker(
     )
       return;
     if (phase === 'accepted' && !durable && record.awaitingReceipt) {
-      noteAcceptance(record);
+      if (noteAcceptance(record)) publish();
       return;
     }
     const { requestId, text, checkingNoticeAt } = record.value;
@@ -137,7 +138,7 @@ export function createAccountFirstPromptTracker(
   }
   function applyReceipt(record: Pending, receipt: PromptReceipt) {
     if (receipt.requestId !== record.value.requestId) return;
-    if (receipt.nativeAccepted) noteAcceptance(record);
+    const accepted = receipt.nativeAccepted && noteAcceptance(record);
     const phase = accountFirstPromptReceiptPhase(receipt);
     if (!phase) retire(record);
     else if (receipt.state === 'uncertain' || receipt.state === 'recovering') {
@@ -147,6 +148,7 @@ export function createAccountFirstPromptTracker(
       if (phase !== 'checking') record.awaitingReceipt = undefined;
       update(record, phase, true);
     }
+    if (accepted) publish();
   }
   function get(root: AccountWorkbenchRoot) {
     const record = records.get(root.signal);
@@ -270,10 +272,13 @@ export function createAccountFirstPromptTracker(
       const record = get(root);
       if (record?.value.requestId !== requestId) return;
       record.witnessed = true;
-      noteAcceptance(record);
+      const accepted = noteAcceptance(record);
       // A user message proves intake. The exact task may still need a
       // terminal readback, even after the native message is visible.
-      if (record.value.phase === 'checking') return;
+      if (record.value.phase === 'checking') {
+        if (accepted) publish();
+        return;
+      }
       update(record, 'accepted');
       if (record.finished) record.forget();
     },

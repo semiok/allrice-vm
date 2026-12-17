@@ -83,6 +83,66 @@ suite(
         await new Promise<void>((resolve) => server.close(() => resolve()));
     });
 
+    it('recovers the queue on an initially hidden page and waits for visibility to poll again', async () => {
+      const page = await browser.newPage();
+      const ids = {
+        thread: randomUUID(),
+        login: randomUUID(),
+        viewer: randomUUID(),
+        organization: randomUUID(),
+      };
+      let reads = 0;
+      try {
+        await page.clock.install();
+        await page.addInitScript(() => {
+          Object.defineProperty(document, 'visibilityState', {
+            value: 'hidden',
+            configurable: true,
+          });
+        });
+        await page.route('**/api/v1/me/native-task-queue*', async (route) => {
+          expect(
+            new URL(route.request().url()).searchParams.get('threadId'),
+          ).toBe(ids.thread);
+          reads++;
+          await route.fulfill({
+            json: {
+              activeLimit: 4,
+              nextCursor: null,
+              tasks: [
+                {
+                  id: randomUUID(),
+                  workspaceId: randomUUID(),
+                  employeeInstanceId: randomUUID(),
+                  threadId: ids.thread,
+                  source: 'prompt',
+                  state: 'queued',
+                  enqueuedAt: '2026-12-10T00:00:00.000Z',
+                  previewText: `任务队列读取 ${reads}`,
+                },
+              ],
+            },
+          });
+        });
+        await page.goto(origin + '/?' + new URLSearchParams(ids));
+        await page.getByText('任务队列读取 1', { exact: true }).waitFor();
+        await page.clock.runFor(8_100);
+        expect(reads).toBe(1);
+        await page.evaluate(() => {
+          Object.defineProperty(document, 'visibilityState', {
+            value: 'visible',
+            configurable: true,
+          });
+          document.dispatchEvent(new Event('visibilitychange'));
+        });
+        await page.getByText('任务队列读取 2', { exact: true }).waitFor();
+        await page.clock.runFor(4_100);
+        await page.getByText('任务队列读取 3', { exact: true }).waitFor();
+      } finally {
+        await page.close();
+      }
+    });
+
     for (const width of [1440, 390])
       for (const theme of ['light', 'dark']) {
         it(`cancels a single direct queued task and enforces scope withdrawal at ${width}px in ${theme}`, async () => {

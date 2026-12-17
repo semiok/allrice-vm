@@ -10,10 +10,14 @@ import {
 } from 'node:crypto';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
+  PLATFORM_WORK_MODEL_LABELS,
   DEntryGoalMutationSchema,
   accountAntCollabEndpointSchema,
   accountAntCollabRootProofSchema,
   accountAntCollabStateSchema,
+  accountDraftModelCatalogEndpoint,
+  accountDraftModelCatalogInput,
+  accountDraftModelCatalogResult,
   accountMuxSeatStream,
   accountMuxStreamLimit,
   DEntryPageRpcRequestSchema,
@@ -1548,6 +1552,94 @@ export function createProductionAccountCarrier(
       });
     }
 
+    async function draftModelCatalog(
+      context: RequestContext,
+      args: unknown,
+      signal: AbortSignal,
+    ) {
+      const target = accountDraftModelCatalogInput.parse(args);
+      if (
+        context.actor.type !== 'user' ||
+        target.workspaceId !== input.workspaceId ||
+        target.workspaceId !== context.workspaceId
+      )
+        throw denied();
+      const option = native.adapter?.accountModelSelection;
+      const source = {
+        employeeInstanceId: target.employeeInstanceId,
+        employeeVersionId: target.employeeVersionId,
+      };
+      captureDEntryAccountPublicationOwner(
+        { host: native.host, jobId: native.jobId },
+        source,
+      );
+      if (!option) {
+        captureDEntryAccountPublicationSource(() => source);
+        return { options: [], current: null };
+      }
+      const employee = {
+        ...target,
+        organizationId: context.organizationId,
+        personId: context.actor.id,
+      };
+      const { choices, defaultModel, saved } = await awaitAccountAuthorityRead(
+        signal,
+        (active) =>
+          withDatabaseShortRead(
+            active,
+            async (tx) => {
+              const catalog = await readAccountModelChoices(
+                employee,
+                option,
+                tx,
+              );
+              const saved = await readDEntryAccountModelSelection(employee, tx);
+              return { ...catalog, saved };
+            },
+            getDatabase(),
+            { repeatableRead: true },
+          ),
+      );
+      signal.throwIfAborted();
+      const hasApi = choices.some(
+        ({ provider }) => provider === ACCOUNT_OPENAI_SOL_HIGH.provider,
+      );
+      const current = saved
+        ? choices.find(
+            (choice) =>
+              choice.connectionId === saved.connectionId &&
+              sameModelRoute(choice, saved.selected) &&
+              choice.defaultEffort === saved.selected.reasoningEffort,
+          )
+        : defaultModel && choices.includes(defaultModel)
+          ? defaultModel
+          : undefined;
+      const display = ({
+        provider,
+        model,
+        defaultEffort,
+      }: (typeof choices)[number]) => ({
+        provider,
+        model,
+        reasoningEffort: defaultEffort,
+        label:
+          provider === ACCOUNT_OPENAI_SOL_HIGH.provider
+            ? ACCOUNT_OPENAI_SOL_HIGH.label
+            : hasApi
+              ? 'GPT-6.2 Sol · Codex OAuth'
+              : PLATFORM_WORK_MODEL_LABELS[model],
+      });
+      captureDEntryAccountPublicationSource(() => ({
+        ...source,
+        modelRoutes: choices,
+        modelSelectionRevision: saved?.revision ?? null,
+      }));
+      return accountDraftModelCatalogResult.parse({
+        options: choices.map(display),
+        current: current ? display(current) : null,
+      });
+    }
+
     async function authorizeActiveRoot(
       context: RequestContext,
       sessionId: string,
@@ -2653,6 +2745,15 @@ export function createProductionAccountCarrier(
                 !delegationHistoryReads.has(method))
             )
               throw denied();
+            if (method === accountDraftModelCatalogEndpoint) {
+              const { args } =
+                DEntryPageRpcRequestSchema.shape.payload.parse(payload);
+              return encodeResult(
+                rpcId,
+                await draftModelCatalog(context, args, signal),
+                [],
+              );
+            }
             if (method === 'session/cancel') {
               try {
                 return await cancelAccountTurn(

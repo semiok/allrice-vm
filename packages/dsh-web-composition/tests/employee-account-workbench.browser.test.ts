@@ -31,7 +31,10 @@ import { createProductionAccountCarrier } from '../../../apps/worker/src/native-
 import { accountDraftSelection } from '../../../apps/web/lib/d-entry/account-workbench-http';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
+  accountAntCollabStateSchema,
+  accountDraftModelCatalogEndpoint,
   employeeColorPalette,
+  materialsSciencePackRelease,
   OfficialSkillViewSchema,
   accountNativeProfileRestrictions,
   dEntryEmployeeAgentPresetId,
@@ -706,6 +709,24 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             await page.getByRole('tree', { name: '员工与工作' }).innerText(),
           ).toBe(beforeDraft);
           await draftBox.fill('这条首问留在本地草稿');
+          await draftBox.dispatchEvent('keydown', {
+            key: 'Enter',
+            isComposing: true,
+          });
+          expect(await page.evaluate(() => window.__a6Creation!.count)).toBe(0);
+          await draftBox.press('End');
+          await draftBox.press('Shift+Enter');
+          await page.keyboard.insertText('换行内容');
+          const draftText = '这条首问留在本地草稿\n换行内容';
+          expect(await draftBox.inputValue()).toBe(draftText);
+          await local.locator('input[type="file"]').setInputFiles({
+            name: '科研实验记录.txt',
+            mimeType: 'text/plain',
+            buffer: Buffer.from('fixture records'),
+          });
+          await draftBox.evaluate((field: HTMLTextAreaElement) =>
+            field.setSelectionRange(2, 5),
+          );
           const draftSend = local.getByRole('button', { name: '发送消息' });
           // Two synchronous gestures share a single creation, even before React paints busy.
           await draftSend.evaluate((button: HTMLButtonElement) => {
@@ -715,6 +736,14 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await expect
             .poll(() => page.evaluate(() => window.__a6Creation!.count))
             .toBe(1);
+          await local
+            .locator('[data-allrice-draft-pending]')
+            .getByText(draftText)
+            .waitFor();
+          await local
+            .getByRole('status')
+            .getByText('正在发送…', { exact: true })
+            .waitFor();
           await page.evaluate(() => {
             window.__a6Creation!.receipt.reject(
               Error('explicit local creation failure'),
@@ -726,7 +755,16 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             .getByRole('alert')
             .getByText('暂时无法创建会话。可以重试。')
             .waitFor();
-          expect(await draftBox.inputValue()).toBe('这条首问留在本地草稿');
+          expect(await draftBox.inputValue()).toBe(draftText);
+          expect(
+            await draftBox.evaluate((field: HTMLTextAreaElement) => [
+              field.selectionStart,
+              field.selectionEnd,
+            ]),
+          ).toEqual([2, 5]);
+          await local
+            .getByRole('button', { name: '移除附件 科研实验记录.txt' })
+            .waitFor();
           await local
             .getByRole('button', { name: '重试', exact: true })
             .click();
@@ -4493,9 +4531,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             exact: true,
           });
           const swatch = dataEmployee.locator('[aria-hidden="true"] > span');
-          const mentionLabel = dataEmployee.getByText('数据分析', {
-            exact: true,
-          });
           const background = (element: Locator) =>
             element.evaluate((node) => getComputedStyle(node).backgroundColor);
           const sidebarAvatar = employeeHeader(/数据分析.*个工作/).getByText(
@@ -4673,8 +4708,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(await background(swatch)).toBe(
                 await background(sidebarAvatar),
               );
-              const colorBox = (await swatch.boundingBox())!;
-              const nameBox = (await mentionLabel.boundingBox())!;
+              // The popup can flip sides as the viewport settles. Measure
+              // both parts of this row in the same layout snapshot.
+              const { colorBox, nameBox } = await dataEmployee.evaluate(
+                (option) => {
+                  const color = option.querySelector(
+                    '[aria-hidden="true"] > span',
+                  );
+                  const label = [...option.querySelectorAll('span')].find(
+                    (span) =>
+                      span.textContent === '数据分析' && !span.children.length,
+                  );
+                  if (!color || !label)
+                    throw Error('Incomplete employee mention row');
+                  return {
+                    colorBox: color.getBoundingClientRect().toJSON(),
+                    nameBox: label.getBoundingClientRect().toJSON(),
+                  };
+                },
+              );
               expect(colorBox.width).toBeCloseTo(10);
               expect(colorBox.height).toBeCloseTo(10);
               expect(nameBox.x - colorBox.x - colorBox.width).toBeCloseTo(8);
@@ -11350,17 +11402,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(await welcome.getByRole('button').count()).toBe(0);
             expect(await welcome.getByRole('textbox').count()).toBe(0);
             const pendingCards = welcome.locator('[data-guide-pages]');
+            const settledFrame = page.locator(
+              'div:has(> [data-shell-bottom]):not([data-animating])',
+            );
+            const sidebarWasCollapsed =
+              (await settledFrame.getAttribute('data-sidebar-collapsed')) !==
+              null;
             const pendingCardWidth = () =>
-              pendingCards.evaluate(
-                (node) =>
-                  new Promise<number>((resolve) =>
-                    requestAnimationFrame(() =>
-                      requestAnimationFrame(() =>
-                        resolve(node.getBoundingClientRect().width),
-                      ),
-                    ),
-                  ),
-              );
+              pendingCards.evaluate(async (node) => {
+                await new Promise<void>((resolve) =>
+                  requestAnimationFrame(() => resolve()),
+                );
+                return node.getBoundingClientRect().width;
+              });
             const widePendingWidth = await pendingCardWidth();
             await page.setViewportSize(compactViewport);
             // The native desktop frame collapses the sidebar on resize.
@@ -11385,8 +11439,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ).toBe('');
             expect(await editor(created).count()).toBe(0);
             await page.setViewportSize(wideViewport);
-            const pendingWidth = await pendingCardWidth();
-            expect(pendingWidth).toBe(widePendingWidth);
+            // The native frame measures the viewport asynchronously. Wait
+            // for its desktop sidebar state before comparing the card widths.
+            await settledFrame
+              .and(
+                page.locator(
+                  sidebarWasCollapsed
+                    ? '[data-sidebar-collapsed]'
+                    : ':not([data-sidebar-collapsed])',
+                ),
+              )
+              .waitFor();
+            await expect.poll(pendingCardWidth).toBe(widePendingWidth);
             await page.route(guideTeam, holdGuideRead);
             holdNewWorkspace = undefined;
             releaseWorkspace.resolve();
@@ -11536,10 +11600,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /和 产品策划 开新会话/,
           });
           await plus.waitFor();
+          const denyDraftModelCatalog = (route: Route) =>
+            route.request().postDataJSON().endpoint ===
+            accountDraftModelCatalogEndpoint
+              ? route.fulfill({ status: 403 })
+              : route.fallback();
+          // Start denying the catalog before this employee's first draft so
+          // the later send regression cannot borrow a warmed authorized read.
+          await page.route(teamRpcUrl, denyDraftModelCatalog);
+          const deniedCatalog = page.waitForResponse(
+            (response) =>
+              response.url() === teamRpcUrl &&
+              response.request().postDataJSON().endpoint ===
+                accountDraftModelCatalogEndpoint,
+          );
           const openingDraft = '会话就绪后写下这条草稿';
           await editor(created).fill(openingDraft);
           await timeIdleNewSessionClick(page, plus);
           const local = localSessionDraft(page);
+          expect((await deniedCatalog).status()).toBe(403);
           const localCards = (await local
             .locator('[data-guide-pages]')
             .boundingBox())!;
@@ -11710,11 +11789,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               epoch && antEpochs.get(rootSessionId) === epoch
                 ? antPreferences.get(rootSessionId)
                 : undefined;
-            return saved?.enabled && epoch
+            return epoch
               ? {
                   rootSessionId,
-                  enabled: true as const,
-                  preferenceRevision: saved.revision,
+                  enabled: saved?.enabled ?? false,
+                  preferenceRevision: saved?.revision ?? 0,
                   grantEpoch: epoch,
                 }
               : {
@@ -11893,8 +11972,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
               await localTeam.waitFor();
               expect(await localTeam.getAttribute('aria-checked')).toBe('true');
-              // The held history fixture has no authorized current catalog
-              // to lend to this draft. It can still send with the default.
+              // A denied employee catalog stays disabled and leaves ordinary sending available.
+              await local.getByText('模型不可用', { exact: true }).waitFor();
               await expect
                 .poll(() =>
                   local.getByLabel('选择模型', { exact: true }).isDisabled(),
@@ -11915,10 +11994,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(await sessionRow(failedId!).count()).toBe(0);
               expect(await local.getByRole('textbox').inputValue()).toBe(text);
 
-              const promptArrived = Promise.withResolvers<void>();
+              const promptArrived = Promise.withResolvers<Route>();
               const releasePrompt = Promise.withResolvers<void>();
               let nativePrompts = 0;
               const recovered = explicitCreates[1]!;
+              const pickerBeforeDefaultSend = await savedEmployeeChoices();
               await taskQueue.configureAccount(viewerId, 2);
               const draftRuntime = startDraftPromptRuntime();
               const holdFirst = async (route: Route) => {
@@ -11936,19 +12016,40 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(
                   antPreferences.get(created.nativeSessionId)?.enabled,
                 ).toBe(true);
-                promptArrived.resolve();
+                promptArrived.resolve(route);
                 await releasePrompt.promise;
                 return route.fallback();
               };
               await page.route(teamRpcUrl, holdFirst);
               try {
+                await page.evaluate(() => {
+                  Object.defineProperty(document, 'visibilityState', {
+                    value: 'hidden',
+                    configurable: true,
+                  });
+                  Object.defineProperty(document, 'hidden', {
+                    value: true,
+                    configurable: true,
+                  });
+                  document.dispatchEvent(new Event('visibilitychange'));
+                });
                 await local
                   .getByRole('button', { name: '核对状态', exact: true })
                   .click();
-                await waitForAccountFixture(
-                  'draft first prompt handed to the new native root',
+                const heldPrompt = await waitForAccountFixture(
+                  'background draft first prompt handed to the new native root',
                   promptArrived.promise,
                 );
+                expect(await page.evaluate(() => document.hidden)).toBe(true);
+                await local
+                  .locator('[data-allrice-draft-pending]')
+                  .getByText(text, { exact: true })
+                  .waitFor();
+                expect(
+                  await page
+                    .getByText('正在准备首条消息…', { exact: true })
+                    .count(),
+                ).toBe(0);
                 expect(recovered.threadId).toBe(failedId);
                 expect(creationAttempts).toEqual([failedId, failedId]);
                 expect(recovered.employeeInstanceId).toBe(
@@ -11966,8 +12067,32 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .toBe(expectedTitle);
                 await waitForThreadAddress(recovered.threadId);
                 expect(nativePrompts).toBe(1);
+                const prompt = heldPrompt.request().postDataJSON();
+                const prepared = accountAntCollabStateSchema.parse(
+                  prompt.draftTeam,
+                );
+                const { requestId } = JSON.parse(prompt.envelope).payload.args
+                  .request;
+                const refused = await heldPrompt.fetch({
+                  postData: {
+                    ...prompt,
+                    draftTeam: { ...prepared, revision: prepared.revision + 1 },
+                  },
+                });
+                expect(await refused.json()).toMatchObject({
+                  result: {
+                    ok: false,
+                    error: { message: 'ENTRY_PROMPT_NOT_ACCEPTED' },
+                  },
+                });
+                expect(
+                  await db`select id from allrice_d_entry_task_queue where request_id=${requestId}`,
+                ).toEqual([]);
                 releasePrompt.resolve();
                 await expectDraftTeamMode(recovered.nativeSessionId, true);
+                expect(await savedEmployeeChoices()).toEqual(
+                  pickerBeforeDefaultSend,
+                );
                 await page
                   .locator(
                     `[data-conversation-session="${recovered.nativeSessionId}"]`,
@@ -11990,10 +12115,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(explicitCreates).toHaveLength(2);
               } finally {
                 releasePrompt.resolve();
+                await page.evaluate(() => {
+                  Reflect.deleteProperty(document, 'visibilityState');
+                  Reflect.deleteProperty(document, 'hidden');
+                  document.dispatchEvent(new Event('visibilitychange'));
+                });
                 await page.unroute(teamRpcUrl, holdFirst);
                 await draftRuntime.close();
               }
             } finally {
+              await page.unroute(teamRpcUrl, denyDraftModelCatalog);
               await page.unroute(selectUrl, failOpen);
             }
             await page.evaluate(() => history.back());
@@ -12408,11 +12539,31 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await taskQueue.configureAccount(viewerId, cohort.length);
           directory.revision++;
           await publishFixtureDirectory!(browserDirectory());
+          const concurrent = [...cohortRoots]
+            .filter(([label]) => label !== 'D1' && label !== 'D9')
+            .slice(0, 8);
+          const burstIds = new Set(
+            concurrent.map(([, root]) => root.nativeSessionId),
+          );
+          const burstAuthorization = Promise.withResolvers<void>();
+          const arrived = new Set<string>();
           taskForBrowserRpc = taskRuntime = createAccountTaskRuntime({
             host: hostKey,
             lifetime: active,
             store: accountStore,
-            authorizePrompt: authorizeFixturePrompt,
+            async authorizePrompt(login, id, signal) {
+              if (burstIds.has(id)) {
+                arrived.add(id);
+                if (arrived.size === burstIds.size)
+                  burstAuthorization.resolve();
+                await waitForAccountFixture(
+                  'eight overlapping browser admissions',
+                  burstAuthorization.promise,
+                );
+                signal.throwIfAborted();
+              }
+              return authorizeFixturePrompt(login, id);
+            },
             readTeamIntent: readFixtureTeamIntent,
             businessProof: {
               assertSource: unexpected,
@@ -12498,7 +12649,101 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             },
           });
           try {
+            const accountId = state.bootstrap.accountId;
+            const submitBurst = (sender: Page, roots: typeof concurrent) =>
+              sender.evaluate(
+                async ({ account, prompts }) => {
+                  return Promise.all(
+                    prompts.map(async ({ label, sessionId }) => {
+                      const started = performance.now();
+                      const response = await fetch(
+                        '/api/v1/d-entry/account/rpc',
+                        {
+                          method: 'POST',
+                          headers: { 'content-type': 'application/json' },
+                          body: JSON.stringify({
+                            accountId: account,
+                            endpoint: 'session/prompt',
+                            envelope: JSON.stringify({
+                              type: 'client-request',
+                              method: 'session/prompt',
+                              rpcId: crypto.randomUUID(),
+                              payload: {
+                                args: {
+                                  request: {
+                                    sessionId,
+                                    requestId: crypto.randomUUID(),
+                                    mode: 'queue',
+                                    content: [
+                                      {
+                                        type: 'text',
+                                        text: 'MET-308 ' + label,
+                                      },
+                                    ],
+                                  },
+                                },
+                              },
+                            }),
+                          }),
+                        },
+                      );
+                      const body = await response.json();
+                      return {
+                        label,
+                        status: response.status,
+                        result: body.result,
+                        elapsedMs: Math.round(performance.now() - started),
+                      };
+                    }),
+                  );
+                },
+                {
+                  account: accountId,
+                  prompts: roots.map(([label, root]) => ({
+                    label,
+                    sessionId: root.nativeSessionId,
+                  })),
+                },
+              );
+            const burstResults = await (async () => {
+              // The fixture speaks HTTP/1.1. Two browser contexts let all
+              // eight requests reach the admission barrier simultaneously.
+              const extra = await page.context().browser()!.newContext();
+              try {
+                await extra.addCookies(await page.context().cookies(origin));
+                const sender = await extra.newPage();
+                const burstPage = new URL('/__pr15d_burst', origin).href;
+                await sender.route(burstPage, (route) =>
+                  route.fulfill({
+                    contentType: 'text/html',
+                    body: '<!doctype html>',
+                  }),
+                );
+                await sender.goto(burstPage);
+                const results = await Promise.all([
+                  submitBurst(page, concurrent.slice(0, 4)),
+                  submitBurst(sender, concurrent.slice(4)),
+                ]);
+                return results.flat();
+              } finally {
+                await extra.close();
+              }
+            })();
+            expect(arrived.size).toBe(8);
+            expect(burstResults).toEqual(
+              concurrent.map(([label]) => ({
+                label,
+                status: 200,
+                result: { ok: true, value: { accepted: true } },
+                elapsedMs: expect.any(Number),
+              })),
+            );
+            console.info(
+              'PR-15D eight overlapping browser prompt receipts (ms)',
+              burstResults.map(({ elapsedMs }) => elapsedMs),
+            );
             for (const [label, root] of cohortRoots) {
+              if (burstIds.has(root.nativeSessionId)) continue;
               const next = new URL(createdUrl);
               next.searchParams.set('threadId', root.threadId);
               await navigateTo(next.href);
@@ -12594,6 +12839,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             console.info('MET-308 Chromium Team cohort completed', cohort);
           } finally {
+            burstAuthorization.resolve();
             await writeFile(join(fixtureFiles, 'release-met308'), '');
             await taskForBrowserRpc.close();
           }
@@ -12645,6 +12891,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await offSwitch.getAttribute('aria-checked')).toBe('false');
           const offText = '请单独整理这份资料，保留每条记录的来源。';
           await offDraft.getByRole('textbox').fill(offText);
+          const offModel = offDraft.getByLabel('选择模型', { exact: true });
+          await expect.poll(() => offModel.isEnabled()).toBe(true);
+          await offModel.click();
+          await page
+            .getByRole('option', { name: /GPT-6\.2 Sol.*OpenAI API/ })
+            .click();
+          const pickerBeforeExplicitSend = await savedEmployeeChoices();
           const offRuntime = startDraftPromptRuntime();
           const creationsBeforeOff = explicitCreates.length;
           const replayAttempts: string[] = [];
@@ -12682,6 +12935,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               offText,
             );
             expect(await offSwitch.getAttribute('aria-checked')).toBe('false');
+            expect(await offModel.innerText()).toMatch(/OpenAI API.*High/);
+            expect(await savedEmployeeChoices()).toEqual(
+              pickerBeforeExplicitSend,
+            );
             expect(explicitCreates).toHaveLength(creationsBeforeOff);
             expect(replayAttempts).toHaveLength(1);
             // The fixture records creation before publishing the admitted root.
@@ -12709,6 +12966,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const offRoot = explicitCreates.at(-1)!;
           expect(replayAttempts).toEqual([offRoot.threadId, offRoot.threadId]);
           await expectDraftTeamMode(offRoot.nativeSessionId, false);
+          await expect(
+            readDEntryAccountModelSelection(offRoot, db),
+          ).resolves.toMatchObject({
+            selected: {
+              provider: 'openai',
+              model: 'gpt-6.2-sol',
+              reasoningEffort: 'high',
+            },
+          });
           await page
             .locator(`[data-conversation-session="${offRoot.nativeSessionId}"]`)
             .getByText(offText, { exact: true })
@@ -12718,6 +12984,137 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             antPreferences.get(offRoot.nativeSessionId)?.enabled ?? false,
           ).toBe(false);
           await offRuntime.close();
+          phase = 'draft-zero-history';
+          const zeroName = '新入职科研助理';
+          const zero = await createEmployeeInstance(context, {
+            expectedOwnerId: viewerId,
+            workspaceId,
+            requestId: randomUUID(),
+            profile: { name: zeroName },
+          });
+          const zeroVersion = {
+            id: zero.source.employeeVersionId,
+            manifest: { name: zeroName },
+          };
+          directory.workspace.employees.push({
+            id: zero.id,
+            instanceId: zero.id,
+            employeeId: zero.id,
+            isDefault: false,
+            currentVersion: zeroVersion,
+            versions: [zeroVersion],
+          });
+          directory.revision++;
+          await publishFixtureDirectory!(browserDirectory());
+          const zeroPlus = page.getByRole('button', {
+            name: `和 ${zeroName} 开新会话`,
+          });
+          const industryReply = Promise.withResolvers<void>();
+          const packRoute = '**/api/v1/me/industry-packs?*';
+          const pack = materialsSciencePackRelease;
+          const fillPack = async (route: Route) => {
+            await industryReply.promise;
+            await route.fulfill({
+              json: {
+                organizationId,
+                workspaceId,
+                viewerId,
+                packs: [
+                  {
+                    packId: pack.packId,
+                    displayName: pack.displayName,
+                    shortName: pack.shortName,
+                    description: pack.description,
+                    contentVersion: pack.contentVersion,
+                    contractVersion: pack.contractVersion,
+                    releaseDigest: pack.releaseDigest,
+                    memoryTierMiB: pack.defaultMemoryTierMiB,
+                    revision: 1,
+                    volumeHealth: 'mounted',
+                    volumes: pack.volumes,
+                    catalog: pack.catalog,
+                    employees: [
+                      {
+                        instanceId: zero.id,
+                        enabled: true,
+                        optedOut: false,
+                        bindingRevision: 1,
+                        revokedAt: null,
+                      },
+                    ],
+                    canManage: false,
+                  },
+                ],
+              },
+            });
+          };
+          await page.route(packRoute, fillPack);
+          try {
+            const catalogReply = page.waitForResponse(
+              (response) =>
+                response.url() === teamRpcUrl &&
+                response.request().postDataJSON().endpoint ===
+                  accountDraftModelCatalogEndpoint,
+            );
+            await timeIdleNewSessionClick(page, zeroPlus);
+            const newDraft = localSessionDraft(page);
+            const skeleton = newDraft.getByRole('status', {
+              name: '正在加载工作台引导',
+            });
+            await skeleton.waitFor();
+            const before = (await newDraft.getByRole('textbox').boundingBox())!;
+            const sendStyle = await newDraft
+              .getByRole('button', { name: '发送消息' })
+              .evaluate((send) => {
+                const style = getComputedStyle(send);
+                return [style.width, style.height, style.borderRadius];
+              });
+            expect(sendStyle).toEqual(['34px', '34px', '50%']);
+            const catalogBox = newDraft.locator('[data-guide-catalog-state]');
+            const placeholder = (await catalogBox.boundingBox())!;
+            const picker = newDraft.getByLabel('选择模型', { exact: true });
+            await expect.poll(() => picker.isEnabled()).toBe(true);
+            expect(await picker.innerText()).toMatch(/GPT-6\.2 Sol.*High/);
+            const admitted = await catalogReply;
+            expect(admitted.ok()).toBe(true);
+            const fields = admitted.request().postDataJSON();
+            const envelope = JSON.parse(fields.envelope);
+            expect(envelope.payload.args.employeeInstanceId).toBe(zero.id);
+            envelope.rpcId = randomUUID();
+            envelope.payload.args.employeeVersionId = randomUUID();
+            const wrongVersion = await workerPost(
+              'rpc',
+              { ...fields, envelope: JSON.stringify(envelope) },
+              token,
+            );
+            expect([403, 404]).toContain(wrongVersion.status);
+            await wrongVersion.body?.cancel();
+            await picker.click();
+            const authorized = page.getByRole('option', {
+              name: /GPT-6\.2 Sol.*OpenAI API/,
+            });
+            await authorized.click();
+            expect(await picker.innerText()).toMatch(/OpenAI API.*High/);
+            expect(await newDraft.locator('[data-guide-page]').count()).toBe(0);
+            industryReply.resolve();
+            await newDraft.locator('[data-guide-pages="3"]').waitFor();
+            const after = (await newDraft.getByRole('textbox').boundingBox())!;
+            const resolved = (await catalogBox.boundingBox())!;
+            expect({ y: after.y, height: after.height }).toEqual({
+              y: before.y,
+              height: before.height,
+            });
+            expect(resolved.height).toBe(placeholder.height);
+            expect(
+              await db`select id from allrice_chat_sessions where employee_instance_id=${zero.id}`,
+            ).toEqual([]);
+            expect(
+              await db`select employee_instance_id from allrice_d_entry_account_model_selections where employee_instance_id=${zero.id}`,
+            ).toEqual([]);
+          } finally {
+            industryReply.resolve();
+            await page.unroute(packRoute, fillPack);
+          }
           await navigateTo(createdUrl);
           await createdEditor.waitFor();
           await teamReady.waitFor();

@@ -40,10 +40,13 @@ import {
   canUseGuidePlugin,
   canShowNewSessionGuide,
   createGuideCatalogCache,
+  draftGuideCatalogState,
   newSessionGuidePages,
   watchGuideBrandMedia,
   watchGuidePluginInstallation,
   type IndustryPackGuide,
+  type GuideReadStatus,
+  type GuideVisibility,
   type NewSessionGuidePage,
   type NewSessionGuideSources,
 } from './employee-new-session-guide-catalog';
@@ -127,11 +130,15 @@ type GuideSources = Omit<NewSessionGuideSources, 'watchIndustry'> & {
   watchIndustry(
     scope: VocationalSkillScope,
     signal: AbortSignal,
-    publish: (packs: readonly IndustryPackGuide[]) => void,
+    publish: (
+      packs: readonly IndustryPackGuide[],
+      status?: GuideReadStatus,
+    ) => void,
+    visibility: GuideVisibility,
   ): void;
   readonly teamTasks?: Pick<EmployeeTeamTaskDock, 'getSnapshot' | 'subscribe'>;
   catalogScope(
-    target: DEntrySelectionInput,
+    target: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
     signal: AbortSignal,
   ): { key: string; signal: AbortSignal } | undefined;
 };
@@ -181,43 +188,54 @@ export function bindEmployeeNewSessionGuide(
       sources.loginSessionId,
       sources.brandEmployees,
       signal,
-      (brandInstalled) => update({ brandInstalled }),
+      (brandInstalled, status) =>
+        update({ brandInstalled, ...(status && { brandStatus: status }) }),
       (brandMedia) => update({ brandMedia }),
+      {
+        current() {
+          const target = selection.getSnapshot()?.root.target;
+          return target?.organizationId === scope.organizationId &&
+            target.personId === scope.personId &&
+            target.workspaceId === scope.workspaceId &&
+            target.employeeInstanceId === scope.employeeInstanceId
+            ? target
+            : undefined;
+        },
+        subscribe: selection.subscribe,
+      },
     );
-    const teamTasks = sources.teamTasks;
-    if (teamTasks) {
-      const updateTeam = () => {
-        const team = teamTasks.getSnapshot();
-        const target = team?.root?.root.target;
-        if (
-          target?.organizationId === scope.organizationId &&
-          target.personId === scope.personId &&
-          target.workspaceId === scope.workspaceId &&
-          target.employeeInstanceId === scope.employeeInstanceId &&
-          !team.busy
-        )
-          update({ teamInstalled: team.installed });
-      };
-      const stop = teamTasks.subscribe(updateTeam);
-      signal.addEventListener('abort', stop, { once: true });
-      updateTeam();
-    } else
-      watchGuidePluginInstallation(
-        teamTaskPluginClient,
-        pluginScope,
-        signal,
-        (teamInstalled) => update({ teamInstalled }),
-        visibility,
-      );
+    watchGuidePluginInstallation(
+      teamTaskPluginClient,
+      pluginScope,
+      signal,
+      (teamInstalled, teamAllowed, status) =>
+        update({
+          teamInstalled,
+          teamAllowed,
+          ...(status && { teamStatus: status }),
+        }),
+      visibility,
+      false,
+    );
     watchGuidePluginInstallation(
       subagentPluginClient,
       pluginScope,
       signal,
-      (subagentInstalled, subagentAllowed) =>
-        update({ subagentInstalled, subagentAllowed }),
+      (subagentInstalled, subagentAllowed, status) =>
+        update({
+          subagentInstalled,
+          subagentAllowed,
+          ...(status && { subagentStatus: status }),
+        }),
       visibility,
     );
-    sources.watchIndustry(scope, signal, (industry) => update({ industry }));
+    sources.watchIndustry(
+      scope,
+      signal,
+      (industry, status) =>
+        update({ industry, ...(status && { industryStatus: status }) }),
+      visibility,
+    );
   });
   const ownerKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
   let lastOwnerKey = 0;
@@ -268,6 +286,27 @@ export function bindEmployeeNewSessionGuide(
     ),
   );
   return {
+    watchDraftTeam(
+      target: VocationalSkillScope,
+      signal: AbortSignal,
+      publish: (allowed: boolean) => void,
+    ) {
+      const scoped = sources.catalogScope(target, signal);
+      if (!scoped) return;
+      const stop = cache.watch(scoped.key, scoped.signal, target);
+      const report = () =>
+        publish(cache.get(scoped.key, scoped.signal).teamAllowed);
+      const off = cache.subscribe(report);
+      signal.addEventListener(
+        'abort',
+        () => {
+          off();
+          stop?.();
+        },
+        { once: true },
+      );
+      report();
+    },
     renderDraft(draft: DraftGuideInput) {
       return (
         <NewSessionGuide
@@ -384,52 +423,25 @@ function NewSessionGuide({
   const catalogScope = sources.catalogScope(target, lifetime);
   const catalogKey = catalogScope?.key;
   const catalogAuthority = catalogScope?.signal;
-  const {
-    industry: boundIndustry,
-    brandInstalled,
-    brandMedia,
-    teamInstalled,
-    subagentInstalled: boundSubagentInstalled,
-    subagentAllowed: boundSubagentAllowed,
-  } = useSyncExternalStore(cache.subscribe, () =>
+  const firstCatalog = useSyncExternalStore(cache.subscribe, () =>
     cache.get(catalogKey, catalogAuthority),
   );
+  const {
+    industry,
+    brandInstalled,
+    brandMedia: boundBrandMedia,
+    teamInstalled,
+    subagentInstalled,
+    subagentAllowed,
+  } = firstCatalog;
+  const brandMedia = !draft && boundBrandMedia;
+  const draftCatalogState = draft && draftGuideCatalogState(firstCatalog);
   useEffect(() => {
-    if (!root || !catalogKey || !catalogAuthority) return;
-    const stop = cache.watch(catalogKey, catalogAuthority, root.root.target);
-    releasePreload(root.root.signal);
+    if (!catalogKey || !catalogAuthority) return;
+    const stop = cache.watch(catalogKey, catalogAuthority, target);
+    if (root) releasePreload(root.root.signal);
     return stop;
-  }, [cache, catalogKey, catalogAuthority, releasePreload, root]);
-  const [draftIndustry, setDraftIndustry] = useState<
-    readonly IndustryPackGuide[]
-  >([]);
-  const [draftSubagent, setDraftSubagent] = useState({
-    installed: false,
-    allowed: false,
-  });
-  const draftScope = draft?.target;
-  useEffect(() => {
-    if (!draftScope || lifetime.aborted) return;
-    const view = new AbortController();
-    const signal = AbortSignal.any([view.signal, lifetime]);
-    sources.watchIndustry(draftScope, signal, setDraftIndustry);
-    watchGuidePluginInstallation(
-      subagentPluginClient,
-      draftScope,
-      signal,
-      (installed, allowed) => setDraftSubagent({ installed, allowed }),
-      {
-        current: () => true,
-        subscribe: subscribeNoTeam,
-      },
-    );
-    return () => view.abort();
-  }, [draftScope, lifetime, sources]);
-  const industry = draft ? draftIndustry : boundIndustry;
-  const subagentInstalled = draft
-    ? draftSubagent.installed
-    : boundSubagentInstalled;
-  const subagentAllowed = draft ? draftSubagent.allowed : boundSubagentAllowed;
+  }, [cache, catalogKey, catalogAuthority, releasePreload, root, target]);
   const team = useSyncExternalStore(
     sources.teamTasks?.subscribe ?? subscribeNoTeam,
     sources.teamTasks?.getSnapshot ?? noTeam,
@@ -480,8 +492,7 @@ function NewSessionGuide({
   const brand = brandMedia || brandInstalled;
   const subagent = subagentInstalled;
   const teamInstallation =
-    draft?.teamAllowed ??
-    (team && team.root === root && !team.busy ? team.installed : teamInstalled);
+    team && team.root === root && !team.busy ? team.installed : teamInstalled;
   const pages = newSessionGuidePages(
     industry,
     Boolean(brand || teamInstallation || subagent),
@@ -785,6 +796,24 @@ function NewSessionGuide({
       <blockquote>{shownDetail.example}</blockquote>
     </div>
   );
+  const grid = (
+    <div className={css.grid} data-guide-pages={pages.length}>
+      {pages.map((item) => (
+        <Button
+          key={item}
+          ref={(node) => rememberButton(item, node)}
+          className={css.card}
+          variant="outline"
+          size="tile"
+          data-guide-page={item}
+          onPointerDown={capture}
+          onClick={() => showPage(item)}
+        >
+          <GuideCardContent page={item} />
+        </Button>
+      ))}
+    </div>
+  );
   return (
     <section
       className={css.shell}
@@ -937,25 +966,25 @@ function NewSessionGuide({
             </div>
           ) : (
             <>
-              <GuideGreeting name={name} pageCount={pages.length} />
-              <div className={css.grid} data-guide-pages={pages.length}>
-                {pages.map((item) => {
-                  return (
-                    <Button
-                      key={item}
-                      ref={(node) => rememberButton(item, node)}
-                      className={css.card}
-                      variant="outline"
-                      size="tile"
-                      data-guide-page={item}
-                      onPointerDown={capture}
-                      onClick={() => showPage(item)}
-                    >
-                      <GuideCardContent page={item} />
-                    </Button>
-                  );
-                })}
-              </div>
+              <GuideGreeting name={name} pageCount={draft ? 2 : pages.length} />
+              {draft ? (
+                <div
+                  className={css.draftGuideCatalog}
+                  data-guide-catalog-state={draftCatalogState}
+                >
+                  {draftCatalogState === 'loading' ? (
+                    <div
+                      className={css.draftGuideSkeleton}
+                      role="status"
+                      aria-label="正在加载工作台引导"
+                    />
+                  ) : (
+                    grid
+                  )}
+                </div>
+              ) : (
+                grid
+              )}
             </>
           )}
         </div>
