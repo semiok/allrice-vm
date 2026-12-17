@@ -2,10 +2,12 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type * as Database from '@allrice/database';
 import type {
   Browser,
   chromium as Chromium,
 } from '../../../../worker/node_modules/playwright-core/index.js';
+import { AUTH_AUTHORITY_CHANNEL } from '../../../lib/d-entry/auth-authority-broadcast';
 import { appearanceScript } from '../../../lib/theme/theme-script';
 import { GET as account } from './account/route';
 import EmployeeNativeEntryPage from './page';
@@ -35,9 +37,16 @@ vi.mock('../../../lib/identity/session', async (original) => ({
   getRequestContext: async () => coldContext,
   requireRequestContext: async () => coldContext,
 }));
+vi.mock('@allrice/database', async (original) => ({
+  ...(await original<typeof Database>()),
+  findExistingDEntryAccountThread: async () => coldSelection.threadId,
+}));
 vi.mock('../../../lib/d-entry/entry-threads', async (original) => ({
   ...(await original<object>()),
-  findDEntryEmployee: async () => coldSelection,
+  findDEntryEmployee: async () => ({
+    workspaceId: coldSelection.workspaceId,
+    employeeInstanceId: coldSelection.employeeInstanceId,
+  }),
 }));
 vi.mock('../../../lib/d-entry/released-profile-assets', () => ({
   readStartupProfileAssetUrls: async () => [],
@@ -519,6 +528,85 @@ suite('4.1 single-document workbench entry', () => {
       }, 30_000);
     });
   });
+
+  it('aborts an old login preparation on auth change before it can navigate', async () => {
+    const page = await browser.newPage();
+    let start!: () => void;
+    const started = new Promise<void>((resolve) => {
+      start = resolve;
+    });
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let switched = false;
+    const oldNavigations: string[] = [];
+    await page.addInitScript(() => {
+      const fetch = window.fetch.bind(window);
+      window.fetch = (input, init) => {
+        if (input === '/api/v1/d-entry/account/prepare')
+          init?.signal?.addEventListener(
+            'abort',
+            () => sessionStorage.setItem('old-prepare-aborted', 'yes'),
+            { once: true },
+          );
+        return fetch(input, init);
+      };
+    });
+    await page.route('http://entry.test/**', async (route) => {
+      const path = new URL(route.request().url()).pathname;
+      if (path === '/entry.js')
+        return route.fulfill({
+          contentType: 'text/javascript',
+          body: entryScript,
+        });
+      if (path === '/api/v1/d-entry/account/prepare') {
+        start();
+        await held;
+        // Even a late ready reply from the old login must not open its account.
+        await route.fulfill({ json: { state: 'ready' } }).catch(() => {});
+        return;
+      }
+      if (path === '/chatflow/4.0/account') oldNavigations.push(path);
+      await route.fulfill({
+        contentType: 'text/html; charset=utf-8',
+        body: switched
+          ? '<!doctype html><h1>当前登录入口</h1>'
+          : '<!doctype html><div id="root"></div><script type="module" src="/entry.js"></script>',
+      });
+    });
+    try {
+      await page.goto('http://entry.test/chatflow/4.0');
+      await page.evaluate(() => {
+        (
+          window as unknown as { hydrateEntryFixture(): void }
+        ).hydrateEntryFixture();
+      });
+      await started;
+      switched = true;
+      await page.evaluate((name) => {
+        const channel = new BroadcastChannel(name);
+        channel.postMessage({
+          epoch: 'new-session',
+          kind: 'login',
+          sourceId: 'login-tab',
+          at: Date.now(),
+        });
+        channel.close();
+      }, AUTH_AUTHORITY_CHANNEL);
+      await page.getByRole('heading', { name: '当前登录入口' }).waitFor();
+      expect(
+        await page.evaluate(() =>
+          sessionStorage.getItem('old-prepare-aborted'),
+        ),
+      ).toBe('yes');
+      release();
+      expect(oldNavigations).toEqual([]);
+    } finally {
+      release();
+      await page.close();
+    }
+  }, 15_000);
 
   describe('bare account URL', () => {
     it('recovers through discovery and preparation', async () => {

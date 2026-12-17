@@ -415,10 +415,11 @@ export async function requireDEntryNativeIdentity(
     const [thread] = await sql<
       {
         execution_generation: string;
-        disk_status: 'available' | 'purged' | 'unavailable';
+        disk_status: 'available' | 'missing' | 'purged' | 'unavailable';
       }[]
     >`select s.execution_generation,
         case when v.vm_id is null or ${accountThreadRootOnDisk(sql)} then 'available'
+             when v.phase='deleted' and not v.disk_retained and ${accountThreadRootRecorded(sql, true)} then 'missing'
              when ${accountThreadOnPurgedPriorDisk(sql)} then 'purged'
              when ${accountThreadRootRecorded(sql)} then 'unavailable'
              else 'available' end as disk_status
@@ -430,10 +431,14 @@ export async function requireDEntryNativeIdentity(
     if (!thread) throw new DataAccessError('not_found');
     if (thread.execution_generation !== '4.0')
       throw new DataAccessError('authorization_denied');
+    if (thread.disk_status === 'missing')
+      throw new DataAccessError('not_found');
     if (thread.disk_status === 'purged')
       throw new DEntrySavedThreadUnavailable();
+    // An unresolved root can still be on a retained disk. Only a proven
+    // purge makes the saved target permanently unavailable.
     if (thread.disk_status === 'unavailable')
-      throw new DataAccessError('not_found');
+      throw new Error('D_ENTRY_THREAD_DISK_UNAVAILABLE');
   }
   return identity;
 }

@@ -21,6 +21,7 @@ import {
   ensureBootstrapPortalPrincipal,
   importOrganizationPeople,
   requireDEntryNativeIdentity,
+  revokeSession,
 } from '@allrice/database';
 import { getRequestContext } from '../../lib/identity/session';
 import { companyAssetsHttp } from '../../lib/organization-administration/company-assets-http';
@@ -522,16 +523,18 @@ integration(
                 context,
                 selection,
               );
-              const [employee] = await fixture.db<
-                {
-                  profile: { name?: string };
-                }[]
-              >`select profile from allrice_employee_instances where id=${identity.employeeInstanceId}`;
+              const [document] = await fixture.db<
+                { employee: string; thread: string; workspace: string }[]
+              >`select i.profile->>'name' as employee, s.title as thread, w.name as workspace
+                from allrice_chat_sessions s
+                join allrice_employee_instances i on i.id=s.employee_instance_id
+                join allrice_workspaces w on w.id=s.workspace_id
+                where s.id=${identity.threadId} and i.id=${identity.employeeInstanceId}`;
               res.writeHead(200, {
                 'content-type': 'text/html; charset=utf-8',
               });
               res.end(
-                `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;font-family:system-ui,sans-serif;padding:24px"><main data-e2e-surface="4.2-account"><h1>${employee?.profile?.name ?? ''}</h1><p data-employee-id="${identity.employeeInstanceId}">AllRice 4.2 原生工作台已就绪</p></main></body></html>`,
+                `<!doctype html><html data-theme="light"><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;font-family:system-ui,sans-serif;padding:24px"><main data-e2e-surface="4.2-account"><h1>${document?.employee ?? ''}</h1><p>${document?.thread ?? ''}</p><p>${document?.workspace ?? ''}</p><p data-employee-id="${identity.employeeInstanceId}">AllRice 4.2 原生工作台已就绪</p></main></body></html>`,
               );
               return;
             }
@@ -712,15 +715,18 @@ integration(
       const memberPage = await memberContext.newPage();
       const memberErrors: string[] = [];
       memberPage.on('pageerror', (err) => memberErrors.push(err.message));
-      try {
-        await memberPage.goto(`${origin}/login`);
+      async function signInAs(account: string) {
         const form = memberPage.locator('form');
         await expect
           .poll(() => form.locator('[type="submit"]').isEnabled())
           .toBe(true);
-        await form.locator('[name="username"]').fill(username);
-        await form.locator('[name="password"]').fill(`${username}@123`);
+        await form.locator('[name="username"]').fill(account);
+        await form.locator('[name="password"]').fill(`${account}@123`);
         await form.locator('[type="submit"]').click();
+      }
+      try {
+        await memberPage.goto(`${origin}/login`);
+        await signInAs(username);
 
         // Automatically traverses /chatflow/4.0 -> EmployeeAccountInitialSetup -> createDEntryFirstEmployee -> /chatflow/4.0/account.
         await memberPage.waitForURL(
@@ -756,9 +762,11 @@ integration(
         const [threadRow] = await fixture.db<
           {
             execution_generation: string;
+            id: string;
+            workspace_id: string;
           }[]
         >`
-          select c.execution_generation
+          select c.execution_generation,c.id,c.workspace_id
           from allrice_chat_sessions c
           join allrice_users u on u.id=c.owner_id
           where u.username=${username}`;
@@ -783,33 +791,155 @@ integration(
           expect(text).not.toContain('电脑未连接');
         }
 
-        // 6) Cross-tenant isolation: another org's workspaceId via /chatflow?workspaceId=... is denied on /chatflow/4.0.
+        // 6) Expire the foreign login, then submit the current account through
+        // the actual login form with the expired workbench as its next link.
+        const ownSelection = {
+          workspaceId: threadRow!.workspace_id,
+          employeeInstanceId: employeeRow!.id,
+          threadId: threadRow!.id,
+        };
+        const entry = '/chatflow/4.0';
+        const ownQuery = new URLSearchParams(ownSelection);
+        const ownHref = entry + '/account?' + ownQuery;
+        await memberPage.goto(origin + entry + '?' + ownQuery);
+        expect(memberPage.url()).toBe(origin + entry + '?' + ownQuery);
+        await expect
+          .poll(() =>
+            memberPage
+              .locator('[data-e2e-surface="4.2-opening"]')
+              .getAttribute('data-href'),
+          )
+          .toBe(ownHref);
+
         const platformContext = (await authenticateSession(adminToken))!;
         const foreignOrg = await createManagedOrganization(platformContext, {
           name: '外部隔离公司',
         });
+        const foreignUsername = `foreign-${randomUUID().slice(0, 6)}`;
         await importOrganizationPeople(
           platformContext,
           foreignOrg.organizationId,
           {
-            people: [
-              {
-                username: `foreign-${randomUUID().slice(0, 6)}`,
-                displayName: '外部成员',
-              },
-            ],
+            people: [{ username: foreignUsername, displayName: '外部成员' }],
           },
         );
-        await memberPage.goto(
-          `${origin}/chatflow?workspaceId=${foreignOrg.defaultWorkspaceId}`,
+        await memberPage.goto(origin + '/login');
+        await signInAs(foreignUsername);
+        await memberPage.waitForURL(
+          (url) => url.pathname === entry + '/account',
         );
-        expect(new URL(memberPage.url()).pathname).toBe('/chatflow/4.0');
-        expect(new URL(memberPage.url()).searchParams.get('workspaceId')).toBe(
-          foreignOrg.defaultWorkspaceId,
+        const foreign = new URL(memberPage.url()).searchParams;
+        const foreignWorkspace = foreign.get('workspaceId')!;
+        const foreignEmployee = foreign.get('employeeInstanceId')!;
+        const foreignThread = foreign.get('threadId')!;
+        expect(foreignWorkspace).toBe(foreignOrg.defaultWorkspaceId);
+        const privateNames = {
+          workspace: '外域工作区私有名称',
+          employee: '外域员工私有名称',
+          thread: '外域会话私有标题',
+        };
+        await fixture.db`update allrice_workspaces set name=${privateNames.workspace}
+          where id=${foreignWorkspace}`;
+        await fixture.db`update allrice_employee_instances
+          set profile=profile || ${fixture.db.json({ name: privateNames.employee })}
+          where id=${foreignEmployee}`;
+        await fixture.db`update allrice_chat_sessions set title=${privateNames.thread}
+          where id=${foreignThread}`;
+        await memberPage.reload();
+        for (const marker of Object.values(privateNames))
+          expect(await memberPage.locator('body').innerText()).toContain(
+            marker,
+          );
+
+        const foreignLogin = (await memberContext.cookies(origin)).find(
+          ({ name }) => name === 'allrice_session',
         );
+        expect(foreignLogin).toBeDefined();
+        await revokeSession(foreignLogin!.value);
+
+        const foreignHref = entry + '?' + foreign;
+        await memberPage.goto(origin + foreignHref + '&openError=failed');
+        const login = new URL(memberPage.url());
+        expect(login.pathname).toBe('/login');
+        expect(login.searchParams.get('next')).toBe(foreignHref);
+        const documents: Array<{
+          path: string;
+          status: number;
+          location: string | undefined;
+        }> = [];
+        memberPage.on('response', (response) => {
+          if (!response.url().startsWith(origin + '/')) return;
+          if (response.request().isNavigationRequest())
+            documents.push({
+              path: new URL(response.url()).pathname,
+              status: response.status(),
+              location: response.headers().location,
+            });
+        });
+        const [recovered] = await Promise.all([
+          memberPage.waitForResponse(
+            (response) => response.url() === origin + entry && response.ok(),
+          ),
+          signInAs(username),
+        ]);
+        const recoveredHtml = await recovered.text();
+        await memberPage.waitForURL(origin + entry);
+        expect(documents).toEqual([
+          { path: entry, status: 307, location: entry },
+          { path: entry, status: 200, location: undefined },
+        ]);
+        const selectedHref = await memberPage
+          .locator('[data-e2e-surface="4.2-opening"]')
+          .getAttribute('data-href');
+        expect(selectedHref).toBe(ownHref);
+        const opened = await memberPage.goto(origin + selectedHref);
+        expect(opened?.ok()).toBe(true);
+        const accountHtml = await opened!.text();
         expect(
-          await memberPage.locator('[data-e2e-surface="4.2-opening"]').count(),
-        ).toBe(0);
+          await memberPage
+            .locator('[data-employee-id]')
+            .getAttribute('data-employee-id'),
+        ).toBe(ownSelection.employeeInstanceId);
+        expect(await memberPage.locator('body').innerText()).toContain('小 A');
+        const payloads = [recoveredHtml, accountHtml].join('\n');
+        for (const marker of [
+          ...Object.values(privateNames),
+          '外部隔离公司',
+          '外部成员',
+          foreignWorkspace,
+          foreignEmployee,
+          foreignThread,
+        ])
+          expect(payloads).not.toContain(marker);
+
+        // An existing foreign target and a nonexistent target have the same
+        // empty replacement response. The legacy workspace-only link recovers too.
+        for (const selectors of [
+          foreign,
+          new URLSearchParams({
+            workspaceId: randomUUID(),
+            employeeInstanceId: randomUUID(),
+            threadId: randomUUID(),
+          }),
+        ]) {
+          const response = await memberContext.request.get(
+            origin + entry + '?' + selectors + '&openError=denied',
+            { maxRedirects: 0 },
+          );
+          expect(response.status()).toBe(307);
+          expect(response.headers().location).toBe(entry);
+          expect(await response.text()).toBe('');
+        }
+        await memberPage.goto(
+          `${origin}/chatflow?workspaceId=${foreignWorkspace}`,
+        );
+        expect(memberPage.url()).toBe(origin + entry);
+        expect(
+          await memberPage
+            .locator('[data-e2e-surface="4.2-opening"]')
+            .getAttribute('data-href'),
+        ).toBe(ownHref);
+        expect(memberErrors).toEqual([]);
       } finally {
         await memberContext.close();
       }

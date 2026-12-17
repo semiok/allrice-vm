@@ -1,12 +1,18 @@
-import { DEntrySelectionInputSchema, UuidSchema } from '@allrice/contracts';
+import {
+  DEntrySelectionInputSchema,
+  UuidSchema,
+  type DEntrySelectionInput,
+} from '@allrice/contracts';
 import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import {
   DataAccessError,
+  EmployeeInstanceError,
   IdentityError,
   findExistingDEntryAccountThread,
   isDEntryFirstEmployee,
   prepareDEntryEntryAssignments,
+  requireDEntryNativeIdentity,
 } from '@allrice/database';
 import {
   findDEntryCreationWorkspace,
@@ -29,6 +35,37 @@ import {
 
 export const dynamic = 'force-dynamic';
 
+const entryPath = '/chatflow/4.0';
+
+function entryReadFailure(error: unknown) {
+  if (error instanceof DataAccessError) {
+    if (error.code === 'authentication_required') return 'sign-in';
+    if (error.code === 'authorization_denied' || error.code === 'not_found')
+      return 'denied';
+  }
+  if (error instanceof IdentityError) {
+    if (error.code === 'authentication_failed') return 'sign-in';
+    if (
+      error.code === 'tenant_context_invalid' ||
+      error.code === 'authorization_denied'
+    )
+      return 'denied';
+  }
+  if (
+    error instanceof EmployeeInstanceError &&
+    error.code === 'instance_archived'
+  )
+    return 'denied';
+  const pg = extractPgConcurrencyError(error);
+  if (pg)
+    console.warn('4.0 entry read hit PostgreSQL concurrency error', {
+      sqlState: pg.code,
+      ...(pg.constraintName ? { constraintName: pg.constraintName } : {}),
+      ...(pg.tableName ? { tableName: pg.tableName } : {}),
+    });
+  return 'failed';
+}
+
 export default async function EmployeeNativeEntryPage({
   searchParams,
 }: {
@@ -44,184 +81,181 @@ export default async function EmployeeNativeEntryPage({
         : [value])
       query.append(key, item);
   }
+  const originalQuery = query.toString();
+  const duplicate = query.size !== new Set(query.keys()).size;
   const openError = query.get('openError');
-  if (openError === 'denied' || openError === 'failed') {
-    query.delete('openError');
-    const retryTo =
-      query.size === [...new Set(query.keys())].length &&
-      DEntrySelectionInputSchema.safeParse(Object.fromEntries(query)).success
-        ? '/chatflow/4.0?' + query.toString()
-        : '/chatflow/4.0';
-    return <EmployeeAccountUnavailable status={openError} retryTo={retryTo} />;
-  }
+  query.delete('openError');
   const requestedWorkspace =
     query.size === 1 && query.has('workspaceId')
       ? UuidSchema.safeParse(query.get('workspaceId'))
       : undefined;
-  const needsDiscovery = !query.size || requestedWorkspace?.success;
-  if (
-    !needsDiscovery &&
-    ([...query.keys()].some((key) => query.getAll(key).length !== 1) ||
-      !DEntrySelectionInputSchema.safeParse(Object.fromEntries(query)).success)
-  )
-    return <EmployeeAccountUnavailable status="selection-unavailable" />;
-  const auth = await getRequestContext(
-    new Request('http://localhost/chatflow/4.0', { headers: await headers() }),
-  ).then(
-    (context) => ({ context, state: 'checked' as const }),
-    (error: unknown) => ({
-      context: null,
-      state:
-        error instanceof IdentityError &&
-        ['tenant_context_invalid', 'authorization_denied'].includes(error.code)
-          ? ('denied' as const)
-          : ('failed' as const),
-    }),
-  );
-  if (auth.state !== 'checked')
-    return <EmployeeAccountUnavailable status={auth.state} />;
-  if (!auth.context) {
-    const next = '/chatflow/4.0' + (query.size ? '?' + query : '');
-    redirect('/login?' + new URLSearchParams({ next }));
+  const parsed =
+    query.size > 0 && !requestedWorkspace
+      ? DEntrySelectionInputSchema.safeParse(Object.fromEntries(query))
+      : undefined;
+  const invalid =
+    duplicate ||
+    (openError !== null && openError !== 'denied' && openError !== 'failed') ||
+    (query.size > 0 && !requestedWorkspace?.success && !parsed?.success);
+  const nextQuery = invalid ? originalQuery : query.toString();
+  const next = entryPath + (nextQuery ? '?' + nextQuery : '');
+  const signIn = () => redirect('/login?' + new URLSearchParams({ next }));
+
+  let context;
+  try {
+    context = await getRequestContext(
+      new Request('http://localhost' + entryPath, { headers: await headers() }),
+    );
+  } catch (error) {
+    const status = entryReadFailure(error);
+    if (status === 'sign-in') return signIn();
+    return <EmployeeAccountUnavailable status={status} />;
   }
-  if (needsDiscovery) {
-    const context = requestedWorkspace?.success
-      ? { ...auth.context, workspaceId: requestedWorkspace.data }
-      : auth.context;
-    if (
-      auth.context.workspaceId &&
-      auth.context.workspaceId !== context.workspaceId
-    )
-      return <EmployeeAccountUnavailable status="denied" />;
+  if (!context) return signIn();
+  if (invalid)
+    return <EmployeeAccountUnavailable status="selection-unavailable" />;
+
+  const reportedFailure =
+    openError === 'failed' ? (
+      <EmployeeAccountUnavailable status="failed" retryTo={next} />
+    ) : openError === 'denied' ? (
+      <EmployeeAccountUnavailable status="denied" />
+    ) : null;
+  if (!query.size && reportedFailure) return reportedFailure;
+
+  const workspaceId = requestedWorkspace?.success
+    ? requestedWorkspace.data
+    : parsed?.data?.workspaceId;
+  const account = context;
+  const { organizationId, sessionId } = account;
+
+  async function recoverDefault() {
+    // The selector from the failed request grants no scope. Just check whether
+    // this login has an entry. Provisioning and opening belong to the clean URL.
     try {
-      let selection = await findDEntryEmployee(context);
-      if (!selection && context.actor.type === 'user') {
-        const workspaceId = await findDEntryCreationWorkspace(context);
-        if (workspaceId) {
-          selection = await retryPgConcurrency(
-            () => prepareDEntryEntryAssignments(context),
-            { delaysMs: [80, 160, 240], retryOnUniqueConflict: true },
+      if (
+        !(await findDEntryEmployee(account)) &&
+        !(await findDEntryCreationWorkspace(account))
+      )
+        return <EmployeeAccountUnavailable status="denied" />;
+    } catch (error) {
+      const status = entryReadFailure(error);
+      if (status === 'sign-in') return signIn();
+      return <EmployeeAccountUnavailable status={status} />;
+    }
+    redirect(entryPath);
+  }
+
+  if (workspaceId && account.workspaceId && account.workspaceId !== workspaceId)
+    return recoverDefault();
+
+  let selection: DEntrySelectionInput | null = parsed?.data ?? null;
+  let threadId = selection?.threadId;
+  try {
+    if (!selection) {
+      const scope =
+        workspaceId && workspaceId !== account.workspaceId
+          ? { ...account, workspaceId }
+          : account;
+      selection = await findDEntryEmployee(scope);
+      if (!selection) {
+        const creationWorkspace = await findDEntryCreationWorkspace(scope);
+        if (!creationWorkspace)
+          return scope === account ? (
+            <EmployeeAccountUnavailable status="denied" />
+          ) : (
+            recoverDefault()
           );
-          if (!selection) {
-            if (
-              context.sessionId &&
-              (await isDEntryFirstEmployee(context, workspaceId))
-            ) {
-              const [startupAssets] = await Promise.all([
-                readStartupProfileAssetUrls(undefined, 'account'),
-                primeAccountEntry(
-                  { ...context, workspaceId },
-                  { workspaceId, phase: 'prepare' },
-                ),
-              ]);
-              return (
-                <EmployeeAccountInitialSetup
-                  organizationId={context.organizationId}
-                  workspaceId={workspaceId}
-                  sessionId={context.sessionId}
-                  startupAssets={startupAssets}
-                />
-              );
-            }
-            // Another tab can finish initial setup after the first read.
-            selection = await findDEntryEmployee(context);
-            if (!selection)
-              return (
-                <EmployeeFirstStart
-                  organizationId={context.organizationId}
-                  workspaceId={workspaceId}
-                  viewerId={context.actor.id}
-                />
-              );
+        if (reportedFailure) return reportedFailure;
+        selection = await retryPgConcurrency(
+          () => prepareDEntryEntryAssignments(scope),
+          { delaysMs: [80, 160, 240], retryOnUniqueConflict: true },
+        );
+        if (!selection) {
+          if (
+            sessionId &&
+            (await isDEntryFirstEmployee(scope, creationWorkspace))
+          ) {
+            const [startupAssets] = await Promise.all([
+              readStartupProfileAssetUrls(undefined, 'account'),
+              primeAccountEntry(
+                { ...scope, workspaceId: creationWorkspace },
+                { workspaceId: creationWorkspace, phase: 'prepare' },
+              ),
+            ]);
+            return (
+              <EmployeeAccountInitialSetup
+                key={sessionId + ':' + creationWorkspace}
+                organizationId={organizationId}
+                workspaceId={creationWorkspace}
+                sessionId={sessionId}
+                startupAssets={startupAssets}
+              />
+            );
           }
+          // Another tab can finish initial setup after the first read.
+          selection = await findDEntryEmployee(scope);
+          if (!selection)
+            return (
+              <EmployeeFirstStart
+                organizationId={organizationId}
+                workspaceId={creationWorkspace}
+                viewerId={account.actor.id}
+              />
+            );
         }
       }
-      if (!selection)
-        return <EmployeeAccountUnavailable status="selection-unavailable" />;
-      query.delete('workspaceId');
-      for (const [key, value] of Object.entries(selection))
-        query.set(key, value);
-    } catch (error) {
-      const pg = extractPgConcurrencyError(error);
-      if (pg) {
-        console.warn('4.0 entry discovery hit PostgreSQL concurrency error', {
-          sqlState: pg.code,
-          ...(pg.constraintName ? { constraintName: pg.constraintName } : {}),
-          ...(pg.tableName ? { tableName: pg.tableName } : {}),
-        });
-      }
-      return <EmployeeAccountUnavailable status="failed" />;
     }
-  }
-  const selection = DEntrySelectionInputSchema.safeParse(
-    Object.fromEntries(query),
-  );
-  if (!selection.success)
-    return <EmployeeAccountUnavailable status="selection-unavailable" />;
-  if (!selection.data.threadId) {
-    const authContext = auth.context;
-    try {
-      const threadId = await retryPgConcurrency(
-        () => findExistingDEntryAccountThread(authContext, selection.data),
-        { delaysMs: [60, 120] },
+
+    const target = selection;
+    if (threadId)
+      await retryPgConcurrency(
+        () => requireDEntryNativeIdentity(account, target),
+        {
+          delaysMs: [60, 120],
+        },
       );
-      if (threadId) query.set('threadId', threadId);
-      else
-        return (
-          <EmployeeAccountFirstConversation
-            selection={selection.data}
-            organizationId={auth.context.organizationId}
-            sessionId={auth.context.sessionId}
-            startupAssets={await readStartupProfileAssetUrls(
-              undefined,
-              'account',
-            )}
-          />
-        );
-    } catch (error) {
-      const pg = extractPgConcurrencyError(error);
-      if (pg) {
-        console.warn(
-          '4.0 entry thread lookup hit PostgreSQL concurrency error',
-          {
-            sqlState: pg.code,
-            ...(pg.constraintName ? { constraintName: pg.constraintName } : {}),
-            ...(pg.tableName ? { tableName: pg.tableName } : {}),
-          },
-        );
-      }
-      const denied =
-        (error instanceof DataAccessError || error instanceof IdentityError) &&
-        ['authorization_denied', 'not_found'].some(
-          (code) => code === error.code,
-        );
-      return (
-        <EmployeeAccountUnavailable status={denied ? 'denied' : 'failed'} />
-      );
-    }
+    else
+      threadId =
+        (await retryPgConcurrency(
+          () => findExistingDEntryAccountThread(account, target),
+          { delaysMs: [60, 120] },
+        )) ?? undefined;
+  } catch (error) {
+    const status = entryReadFailure(error);
+    if (status === 'sign-in') return signIn();
+    if (status === 'denied' && workspaceId) return recoverDefault();
+    if (status === 'failed' && openError === 'failed')
+      return <EmployeeAccountUnavailable status="failed" retryTo={next} />;
+    return <EmployeeAccountUnavailable status={status} />;
   }
-  const threadId = query.get('threadId');
-  const { organizationId, sessionId } = auth.context;
-  if (
-    !threadId ||
-    !sessionId ||
-    (auth.context.workspaceId &&
-      auth.context.workspaceId !== selection.data.workspaceId)
-  )
-    return <EmployeeAccountUnavailable status="denied" />;
-  const existing = { ...selection.data, threadId };
+
+  // A downstream error on a still-owned selection stops this attempt. Retrying
+  // explicitly drops the error marker. An expired login also drops it from next.
+  if (reportedFailure) return reportedFailure;
+  if (!threadId)
+    return (
+      <EmployeeAccountFirstConversation
+        key={sessionId + ':' + selection.employeeInstanceId}
+        selection={selection}
+        organizationId={organizationId}
+        sessionId={sessionId}
+        startupAssets={await readStartupProfileAssetUrls(undefined, 'account')}
+      />
+    );
+  if (!sessionId) return <EmployeeAccountUnavailable status="denied" />;
+  const existing = { ...selection, threadId };
   const [startupAssets] = await Promise.all([
     readStartupProfileAssetUrls(undefined, 'account'),
     primeAccountEntry(
-      { ...auth.context, workspaceId: existing.workspaceId },
-      {
-        selection: existing,
-      },
+      { ...account, workspaceId: existing.workspaceId },
+      { selection: existing },
     ),
   ]);
   return (
     <EmployeeAccountOpening
-      href={'/chatflow/4.0/account?' + query}
+      key={sessionId + ':' + threadId}
+      href={entryPath + '/account?' + new URLSearchParams(existing)}
       selection={existing}
       organizationId={organizationId}
       sessionId={sessionId}

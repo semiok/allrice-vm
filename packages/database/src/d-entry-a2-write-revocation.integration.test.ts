@@ -1552,6 +1552,16 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
       { workspaceId, employeeInstanceId, title: 'Fresh unbound session' },
       { executionGeneration: '4.0' },
     );
+    await db`update person_virtual_machines set phase='deleted', disk_retained=false
+      where vm_id=${host.vmId}`;
+    await expect(
+      requireDEntryNativeIdentity(context, prior),
+    ).rejects.toMatchObject({
+      code: 'not_found',
+    });
+    await db`update person_virtual_machines set phase='running', disk_retained=true
+      where vm_id=${host.vmId}`;
+
     const store = createDEntryAccountHostStore(db);
     expect(
       await store.confirmStopped({
@@ -1588,9 +1598,9 @@ suite('A2 durable write admission and revocation on PostgreSQL', () => {
         inspect,
       );
     await expect(archive(prior)).rejects.toMatchObject(denied);
-    await expect(
-      requireDEntryNativeIdentity(context, prior),
-    ).rejects.not.toBeInstanceOf(DEntrySavedThreadUnavailable);
+    await expect(requireDEntryNativeIdentity(context, prior)).rejects.toThrow(
+      'D_ENTRY_THREAD_DISK_UNAVAILABLE',
+    );
     await db`insert into person_vm_audit
       (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
       values (${host.vmId},${host.personId},${host.organizationId},${randomUUID()},

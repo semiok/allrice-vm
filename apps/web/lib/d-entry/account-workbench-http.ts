@@ -995,6 +995,7 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       throw new DataAccessError('authorization_denied');
     const authStartedAt = performance.now();
     const input = await currentAccountRequest(request);
+    request.signal.throwIfAborted();
     const authMs = Math.max(0, Math.round(performance.now() - authStartedAt));
     if (new URL(request.url).search === '')
       return reply(
@@ -1214,8 +1215,10 @@ export async function renderAccountWorkbenchDocument(request: Request) {
       }),
     );
   } catch (error) {
+    if (request.signal.aborted)
+      return reply(new Response(null, { status: 499 }));
     const response = dEntryErrorResponse(error);
-    if (stage && response.status >= 500 && !request.signal.aborted) {
+    if (stage && response.status >= 500) {
       console.warn('[d-entry] account document unavailable', {
         stage,
         status: response.status,
@@ -1233,7 +1236,9 @@ export async function renderAccountWorkbenchDocument(request: Request) {
         }),
       );
     }
-    query.set(
+    // Keep the original selectors for the authenticated entry to recheck.
+    // Appending preserves invalid duplicate keys instead of repairing them.
+    query.append(
       'openError',
       [403, 404].includes(response.status) ? 'denied' : 'failed',
     );

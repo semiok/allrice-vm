@@ -16,6 +16,10 @@ import {
   type DEntrySelectionInput,
 } from '@allrice/contracts';
 import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
+import {
+  createAuthAuthoritySourceId,
+  subscribeAuthEpoch,
+} from '../../../lib/d-entry/auth-authority-broadcast';
 import { waitForPrewarmPoll } from '../../../lib/d-entry/entry-client';
 import {
   accountLongPollObservedThresholdMs,
@@ -111,28 +115,48 @@ export function EmployeeEntryTransition({ children }: { children: ReactNode }) {
   );
 }
 
-function useAccountAssetWarmup(urls: readonly string[] | undefined) {
-  const current = useRef<AbortController | null>(null);
+function useAccountEntryLifetime(urls: readonly string[] | undefined) {
+  const authority = useRef<AbortController | null>(null);
+  const warmup = useRef<AbortController | null>(null);
   const stop = useCallback(() => {
-    current.current?.abort();
-    current.current = null;
+    warmup.current?.abort();
+    warmup.current = null;
   }, []);
   useEffect(() => {
-    window.addEventListener('pagehide', stop);
-    return () => {
-      window.removeEventListener('pagehide', stop);
+    const controller = new AbortController();
+    authority.current = controller;
+    const retire = () => {
+      controller.abort();
       stop();
+    };
+    subscribeAuthEpoch({
+      sourceId: createAuthAuthoritySourceId(),
+      signal: controller.signal,
+      onAuthEpochChanged() {
+        retire();
+        window.location.reload();
+      },
+    });
+    const restore = (event: PageTransitionEvent) => {
+      if (event.persisted) window.location.reload();
+    };
+    window.addEventListener('pagehide', retire);
+    window.addEventListener('pageshow', restore);
+    return () => {
+      window.removeEventListener('pagehide', retire);
+      window.removeEventListener('pageshow', restore);
+      retire();
     };
   }, [stop]);
   const warm = useCallback(() => {
-    if (!urls?.length || current.current) return;
+    if (!urls?.length || warmup.current) return;
     const controller = new AbortController();
-    current.current = controller;
+    warmup.current = controller;
     // The pending navigation leaves this document active until it commits.
     // Fill the normal HTTP cache while the account request starts the VM.
     void warmPublicProfileAssets(urls, controller.signal);
   }, [urls]);
-  return { warm, stop };
+  return { authority, warm, stop };
 }
 
 export function EmployeeAccountOpening({
@@ -150,10 +174,12 @@ export function EmployeeAccountOpening({
 }) {
   const [attempt, setAttempt] = useState(0);
   const [failed, setFailed] = useState(false);
-  const { warm, stop } = useAccountAssetWarmup(startupAssets);
+  const { authority, warm, stop } = useAccountEntryLifetime(startupAssets);
   useEffect(() => {
+    const login = authority.current?.signal;
+    if (!login || login.aborted) return;
     const controller = new AbortController();
-    const { signal } = controller;
+    const signal = AbortSignal.any([login, controller.signal]);
     const effectStartedAt = performance.now();
     let firstPrepareStartedAt: number | undefined;
     async function prepare(retry = false) {
@@ -193,12 +219,13 @@ export function EmployeeAccountOpening({
         response.status === 404
       ) {
         const entry = '/chatflow/4.0?' + new URLSearchParams(selection);
+        controller.abort();
+        stop();
         window.location.replace(
           response.status === 401
             ? '/login?' + new URLSearchParams({ next: entry })
             : entry + '&openError=denied',
         );
-        controller.abort();
       }
       if (!response.ok) throw Error('Account preparation unavailable');
       return readAccountReply(response, accountPreparationResult, signal);
@@ -243,6 +270,7 @@ export function EmployeeAccountOpening({
           Math.max(0, performance.now() - prepareSettledAt),
         ),
       });
+      signal.throwIfAborted();
       window.location.replace(href);
     }
     void open().catch(() => {
@@ -251,7 +279,16 @@ export function EmployeeAccountOpening({
       setFailed(true);
     });
     return () => controller.abort();
-  }, [attempt, href, selection, organizationId, sessionId, warm, stop]);
+  }, [
+    attempt,
+    authority,
+    href,
+    selection,
+    organizationId,
+    sessionId,
+    warm,
+    stop,
+  ]);
   return (
     <EmployeeEntryTransition>
       <EntryStatus
@@ -284,11 +321,13 @@ export function EmployeeAccountInitialSetup({
   const [status, setStatus] = useState<
     'account-preparing' | 'first-employee-creating' | 'first-employee-failed'
   >('account-preparing');
-  const { warm, stop } = useAccountAssetWarmup(startupAssets);
+  const { authority, warm, stop } = useAccountEntryLifetime(startupAssets);
 
   useEffect(() => {
+    const login = authority.current?.signal;
+    if (!login || login.aborted) return;
     const controller = new AbortController();
-    const { signal } = controller;
+    const signal = AbortSignal.any([login, controller.signal]);
     const effectStartedAt = performance.now();
     let firstPrepareStartedAt: number | undefined;
     async function request(
@@ -329,15 +368,17 @@ export function EmployeeAccountInitialSetup({
         if (signal.aborted) throw error;
         return undefined;
       });
+      signal.throwIfAborted();
       if (!response || response.status >= 500) return;
-      if (response.status === 401 || response.status === 403) {
-        signal.throwIfAborted();
+      if ([401, 403, 404].includes(response.status)) {
+        controller.abort();
+        stop();
         window.location.replace(
           response.status === 401
             ? '/login?' + new URLSearchParams({ next: '/chatflow/4.0' })
-            : '/chatflow/4.0?openError=denied',
+            : '/chatflow/4.0?' +
+                new URLSearchParams({ workspaceId, openError: 'denied' }),
         );
-        controller.abort();
       }
       if (!response.ok) throw Error('Account setup unavailable');
       return readAccountReply(response, accountFirstEntryResult, signal);
@@ -469,7 +510,7 @@ export function EmployeeAccountInitialSetup({
       setStatus('first-employee-failed');
     });
     return () => controller.abort();
-  }, [attempt, organizationId, workspaceId, sessionId, warm, stop]);
+  }, [attempt, authority, organizationId, workspaceId, sessionId, warm, stop]);
 
   return (
     <EmployeeEntryTransition>
@@ -499,10 +540,11 @@ export function EmployeeAccountFirstConversation({
   const operation = useRef<string | null>(null);
   const pending = useRef(false);
   const [state, setState] = useState<'idle' | 'creating' | 'failed'>('idle');
-  const { warm, stop } = useAccountAssetWarmup(startupAssets);
+  const { authority, warm, stop } = useAccountEntryLifetime(startupAssets);
 
   async function create() {
-    if (pending.current) return;
+    const signal = authority.current?.signal;
+    if (pending.current || !signal || signal.aborted) return;
     pending.current = true;
     setState('creating');
     warm();
@@ -513,6 +555,7 @@ export function EmployeeAccountFirstConversation({
         credentials: 'same-origin',
         cache: 'no-store',
         redirect: 'error',
+        signal,
         headers: {
           'content-type': 'application/json',
           'x-allrice-organization-id': organizationId,
@@ -534,8 +577,10 @@ export function EmployeeAccountFirstConversation({
         employeeInstanceId: created.employeeInstanceId,
         threadId: created.threadId,
       });
+      signal.throwIfAborted();
       window.location.replace('/chatflow/4.0/account?' + query);
     } catch {
+      if (signal.aborted) return;
       stop();
       pending.current = false;
       setState('failed');

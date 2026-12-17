@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { encodeReferenceShortId } from '@allrice/contracts';
-import { IdentityError } from '@allrice/database';
+import { DataAccessError, IdentityError } from '@allrice/database';
 import type * as Database from '@allrice/database';
 import ChatFlowPage from './page';
 import ChatFlowEmployeesPage from './employees/page';
@@ -58,6 +58,20 @@ vi.mock('../../lib/d-entry/entry-threads', () => ({
   findDEntryCreationWorkspace: entry.createWorkspace,
   isDEntryPersonReleased: entry.released,
 }));
+
+const savedSelection = {
+  workspaceId: '11111111-1111-4111-8111-111111111111',
+  employeeInstanceId: '22222222-2222-4222-8222-222222222222',
+  threadId: '33333333-3333-4333-8333-333333333333',
+};
+const currentLogin = {
+  actor: { type: 'user', id: 'current-owner' },
+  organizationId: 'current-organization',
+  sessionId: 'current-login',
+  workspaceId: null,
+};
+const openEntry = (selectors: Record<string, string | string[]>) =>
+  EmployeeNativeEntryPage({ searchParams: Promise.resolve(selectors) });
 
 describe('ChatFlow 4.2 default entry routing', () => {
   afterEach(() => {
@@ -154,7 +168,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     });
     const denied = await EmployeeNativeEntryPage(input);
     expect(denied.type).not.toBe(EmployeeFirstStart);
-    expect(denied.props).toEqual({ status: 'selection-unavailable' });
+    expect(denied.props).toEqual({ status: 'denied' });
   });
   it('auto-prepares the account only on first use', async () => {
     const owner = {
@@ -293,6 +307,107 @@ describe('ChatFlow 4.2 default entry routing', () => {
     await expect(ChatFlowPage(input)).rejects.toThrow('/chatflow/4.0');
     const denied = await EmployeeNativeEntryPage(input);
     expect(denied.props).toEqual({ status: 'denied' });
+    expect(entry.find).not.toHaveBeenCalled();
+  });
+
+  it.each(['denied', 'failed'])(
+    'reauthenticates a saved entry with an old %s marker and keeps its selectors in next',
+    async (openError) => {
+      entry.context.mockResolvedValue(null);
+      const next = '/chatflow/4.0?' + new URLSearchParams(savedSelection);
+      await expect(openEntry({ ...savedSelection, openError })).rejects.toThrow(
+        '/login?' + new URLSearchParams({ next }),
+      );
+      expect(entry.assertSelection).not.toHaveBeenCalled();
+      expect(entry.find).not.toHaveBeenCalled();
+    },
+  );
+
+  it('preserves an authorized deep link without running default discovery', async () => {
+    entry.context.mockResolvedValue(currentLogin);
+    const page = await openEntry(savedSelection);
+    expect(entry.assertSelection).toHaveBeenCalledExactlyOnceWith(
+      currentLogin,
+      savedSelection,
+    );
+    expect(entry.find).not.toHaveBeenCalled();
+    expect(page.type).toBe(EmployeeAccountOpening);
+    expect(page.props.href).toBe(
+      '/chatflow/4.0/account?' + new URLSearchParams(savedSelection),
+    );
+  });
+
+  it.each([
+    ['authorization_denied', 'denied'],
+    ['not_found', 'failed'],
+  ] as const)(
+    'recovers %s behind an old %s marker using only the current login for discovery',
+    async (code, openError) => {
+      entry.context.mockResolvedValue(currentLogin);
+      entry.assertSelection.mockRejectedValue(new DataAccessError(code));
+      entry.find.mockResolvedValue(null);
+      entry.createWorkspace.mockResolvedValue('current-workspace');
+      await expect(openEntry({ ...savedSelection, openError })).rejects.toThrow(
+        /^\/chatflow\/4\.0$/,
+      );
+      expect(entry.find).toHaveBeenCalledExactlyOnceWith(currentLogin);
+      expect(entry.createWorkspace).toHaveBeenCalledExactlyOnceWith(
+        currentLogin,
+      );
+      expect(entry.prepareAssignments).not.toHaveBeenCalled();
+      expect(entry.prime).not.toHaveBeenCalled();
+    },
+  );
+
+  it('settles a stale target as denied when the current login has no default', async () => {
+    const login = { ...currentLogin, workspaceId: 'current-workspace' };
+    entry.context.mockResolvedValue(login);
+    entry.find.mockResolvedValue(null);
+    entry.createWorkspace.mockResolvedValue(null);
+    expect((await openEntry(savedSelection)).props).toEqual({
+      status: 'denied',
+    });
+    expect(entry.assertSelection).not.toHaveBeenCalled();
+    expect(entry.find).toHaveBeenCalledExactlyOnceWith(login);
+  });
+
+  it.each(['D_ENTRY_THREAD_DISK_UNAVAILABLE', 'connection reset'])(
+    'keeps an owned entry retryable after %s rather than discovering another entry',
+    async (failure) => {
+      entry.context.mockResolvedValue(currentLogin);
+      entry.assertSelection.mockRejectedValue(new Error(failure));
+      expect((await openEntry(savedSelection)).props).toEqual({
+        status: 'failed',
+      });
+      expect(entry.find).not.toHaveBeenCalled();
+      expect(entry.prime).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps the owned selection on the retry link when the document failed', async () => {
+    entry.context.mockResolvedValue(currentLogin);
+    const page = await openEntry({ ...savedSelection, openError: 'failed' });
+    expect(page.props).toEqual({
+      status: 'failed',
+      retryTo: '/chatflow/4.0?' + new URLSearchParams(savedSelection),
+    });
+    expect(entry.assertSelection).toHaveBeenCalledExactlyOnceWith(
+      currentLogin,
+      savedSelection,
+    );
+    expect(entry.prime).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { threadId: ['one', 'two'], openError: 'denied' },
+    { openError: ['failed', 'denied'] },
+    { workspaceId: 'invalid', openError: 'failed' },
+    { threadId: '', openError: 'denied' },
+  ])('rejects malformed selectors and markers %j', async (overrides) => {
+    entry.context.mockResolvedValue(currentLogin);
+    const page = await openEntry({ ...savedSelection, ...overrides });
+    expect(page.props).toEqual({ status: 'selection-unavailable' });
+    expect(entry.assertSelection).not.toHaveBeenCalled();
     expect(entry.find).not.toHaveBeenCalled();
   });
 

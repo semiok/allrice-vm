@@ -534,6 +534,48 @@ it('requires the current login scope and sealed assets before publishing the top
   expect(await missing.text()).toBe('');
 });
 
+it('drops a delayed document result after its navigation is aborted', async () => {
+  const stop = new AbortController();
+  let enter!: () => void;
+  const entered = new Promise<void>((resolve) => {
+    enter = resolve;
+  });
+  let release!: (response: Response) => void;
+  const held = new Promise<Response>((resolve) => {
+    release = resolve;
+  });
+  requestAccount
+    .mockResolvedValueOnce(Response.json({ state: 'ready' }))
+    .mockImplementationOnce(async () => {
+      enter();
+      return held;
+    });
+  const document = account(new Request(request(), { signal: stop.signal }));
+  await entered;
+  stop.abort();
+  release(Response.json(admission()));
+
+  const response = await document;
+  expect(response.status).toBe(499);
+  expect(response.headers.get('location')).toBeNull();
+  expect(response.headers.get('cache-control')).toBe('private, no-store');
+  expect(await response.text()).toBe('');
+  expect(releasedAssets).not.toHaveBeenCalled();
+});
+
+it('leaves a forged openError invalid when returning a malformed account navigation', async () => {
+  const response = await account(request(query + '&openError=denied'));
+  expect(response.status).toBe(307);
+  const location = new URL(response.headers.get('location')!, request().url);
+  expect(location.pathname).toBe('/chatflow/4.0');
+  expect(location.searchParams.getAll('openError')).toEqual([
+    'denied',
+    'failed',
+  ]);
+  expect(requestAccount).not.toHaveBeenCalled();
+  expect(await response.text()).toBe('');
+});
+
 it('redirects a bare account navigation to discovery after authenticating', async () => {
   const original = new Request('https://allrice.test/chatflow/4.0/account');
   const response = await account(original);
