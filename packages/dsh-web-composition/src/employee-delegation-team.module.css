@@ -1,18 +1,11 @@
 /* Geometry follows rc.2 TeamAction. The anchored panel uses an opaque theme
    layer so the workbench beneath the roster does not show through. */
 .slot {
-  --team-icon-width: 14px;
-  --team-trigger-gap: 5px;
-  --team-trigger-padding: 7px;
-
   display: flex;
   flex: none;
   align-items: center;
-  inline-size: calc(
-    var(--team-icon-width) + 2 * var(--team-trigger-padding) +
-      var(--team-trigger-gap) + 5em
-  );
-  font: var(--dsw-font-xxs-12);
+  /* 28px for the icon and padding, 5px for the gap, 60px for the label. */
+  inline-size: 93px;
 }
 
 .root {
@@ -20,9 +13,9 @@
 }
 
 .root .trigger {
-  gap: var(--team-trigger-gap);
+  gap: 5px;
   min-inline-size: 0;
-  padding: 3px var(--team-trigger-padding);
+  padding: 3px 7px;
   color: var(--dsw-alias-label-tertiary);
   font: var(--dsw-font-xxs-12);
 }
@@ -35,7 +28,7 @@
 
 @container (width <= 480px) {
   .slot {
-    inline-size: calc(var(--team-icon-width) + 2 * var(--team-trigger-padding));
+    inline-size: 28px;
   }
 
   .triggerLabel {
