@@ -521,6 +521,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               try {
                 await sendDelta(0);
                 if (running.sink !== 'native-terminal') await sendDelta(1);
+                // Web holds the second item until revocation commits. Let the
+                // Worker check the terminal against the committed assignment.
+                if (running.sink === 'ws-mux' && running.resume)
+                  await running.resume.promise;
                 await socket.sendBatch!(
                   [JSON.stringify({ type: 'end', streamId })],
                   socket.signal,
