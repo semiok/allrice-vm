@@ -28,13 +28,18 @@ type Call = {
   argumentsDigest: string;
   publicCatalogArguments: boolean;
   denied?: true;
-  result?: { seq: SessionSeq; messageId: string; failure?: string };
+  result?: {
+    seq: SessionSeq;
+    messageId: string;
+    failure?: string;
+    interrupted?: true;
+  };
 };
 type Step = {
   number: number;
   agent?: Agent;
   signal?: AbortSignal;
-  assistant?: { id: string; seq: SessionSeq };
+  assistant?: { id: string; seq: SessionSeq; toolCalls: number };
   calls: Map<ToolCallId, Call>;
   outbound?: GenerateOptions;
   sealedMemory?: string;
@@ -185,7 +190,13 @@ export function installAccountToolFailureBudget(
       switch (event.type) {
         case 'assistant/message':
           if (!event.data.interrupted)
-            step.assistant = { id: event.data.message.id, seq: event.seq };
+            step.assistant = {
+              id: event.data.message.id,
+              seq: event.seq,
+              toolCalls: event.data.message.content.filter(
+                ({ type }) => type === 'tool-call',
+              ).length,
+            };
           break;
         case 'tool/call':
           if (step.assistant)
@@ -208,14 +219,19 @@ export function installAccountToolFailureBudget(
             event.sourceEventSeqs[0] !== call.seq
           )
             break;
+          const interrupted =
+            message.isError &&
+            (error?.code === unknownCode ||
+              error?.code === 'TOOL_NOT_STARTED' ||
+              error?.code === 'ABORTED_BEFORE_DISPATCH');
           call.result = {
             seq: event.seq,
             messageId: message.id,
-            ...(message.isError &&
-              error?.code !== unknownCode &&
-              error?.code !== 'ABORTED_BEFORE_DISPATCH' && {
-                failure: error?.code ?? digest(message.content),
-              }),
+            ...(interrupted
+              ? { interrupted: true }
+              : message.isError && {
+                  failure: error?.code ?? digest(message.content),
+                }),
           };
           break;
         }
@@ -223,12 +239,17 @@ export function installAccountToolFailureBudget(
           const { agent, signal } = step;
           if (previous.completed === step) break;
           const prior = previous.completed;
-          previous.completed = step;
+          const calls = [...step.calls.values()];
+          // DSH also emits step/end when a stream or tool scheduler throws.
+          // Only a committed assistant and its normally settled batch can loop.
           if (
             !agent ||
             !signal ||
             signal.aborted ||
             previous.agents.get(agent)?.unknown ||
+            !calls.length ||
+            step.assistant?.toolCalls !== calls.length ||
+            calls.some(({ result }) => !result || result.interrupted) ||
             agent.inbox.nextStep.some((input) => {
               const target = admittedAccountSteerTarget(input);
               return target !== undefined && previous.inputs.has(target);
@@ -236,8 +257,10 @@ export function installAccountToolFailureBudget(
           ) {
             previous.streak = undefined;
             previous.erasedStreak = undefined;
+            previous.completed = undefined;
             break;
           }
+          previous.completed = step;
           const sameAuthority =
             prior?.agent === agent &&
             prior.signal === signal &&
@@ -248,11 +271,7 @@ export function installAccountToolFailureBudget(
             step.erasedPrevious && sameAuthority
               ? (previous.erasedStreak ?? 1) + 1
               : undefined;
-          const calls = [...step.calls.values()];
-          if (
-            calls.length &&
-            calls.every((call) => call.result?.failure !== undefined)
-          ) {
+          if (calls.every((call) => call.result?.failure !== undefined)) {
             const invocation = digest(
               calls
                 .map(({ name, argumentsDigest }) =>

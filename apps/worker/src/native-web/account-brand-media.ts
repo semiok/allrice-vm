@@ -15,6 +15,7 @@ import type {} from '@deepseek-ai/dsh-tool-skill';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import { redactSkillCatalog } from './account-capabilities/skill-history.js';
 import type { AccountBrandMediaGrantReceipt } from './account-capabilities/brand-media-wire.js';
+import { accountHistoryCheckpoint } from './account-capabilities/team-history.js';
 import {
   brandMediaHistoryGrants,
   brandMediaHistoryKey,
@@ -608,6 +609,23 @@ export function createAccountBrandMedia(
       // Team may have removed the only visible BrandMedia call. Use the
       // pre-projection messages to decide whether to inspect the native log.
       const historyInput = beforeTeam.get(request) ?? request.messages;
+      function hasPersonalMemoryInput(agent: Agent) {
+        if (!personalMemoryInput) return false;
+        if (findInput(personalMemoryInput) >= 0) return true;
+        const checkpoints = historyInput.flatMap(({ role, source, id }) =>
+          role === 'user' && source?.kind === 'compact-checkpoint' && id
+            ? [id]
+            : [],
+        );
+        if (!checkpoints.length) return false;
+        // Follow the native replacement chain for this turn's committed input.
+        // A checkpoint is sufficient for digest comparison only.
+        const checkpoint = accountHistoryCheckpoint(
+          agent.session,
+          personalMemoryInput,
+        );
+        return checkpoints.some((id) => id === checkpoint);
+      }
       const historyGrant =
         admitted && proof
           ? {
@@ -621,7 +639,7 @@ export function createAccountBrandMedia(
         assembly.agent.id === request.sessionId &&
         assembly.agent.session?.header?.parentSession === undefined &&
         !automationInputId &&
-        (currentInput >= 0 || findInput(personalMemoryInput) >= 0)
+        (currentInput >= 0 || hasPersonalMemoryInput(assembly.agent))
           ? []
           : undefined;
       const restoreHistory =

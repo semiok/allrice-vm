@@ -52,6 +52,7 @@ import SystemPrompt, {
 } from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime, {
   defineTool,
+  TOOL_RUNTIME_SCHEDULER,
   type ToolExecutionInput,
 } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
@@ -5364,6 +5365,9 @@ const nativeToolStepScenarios = [
   'successful',
   'alternating',
   'gateway-erased',
+  'model-error',
+  'tool-recovery',
+  'completed',
 ] as const;
 
 async function exerciseNativeToolSteps(
@@ -5375,9 +5379,16 @@ async function exerciseNativeToolSteps(
   const name = 'mcp__fixture__lookup';
   const execute = vi.fn(async () => 'corrected lookup');
   const erased = scenario !== 'corrected';
-  const gatewayErases = scenario === 'gateway-erased';
-  const succeeds =
-    scenario === 'successful' || scenario === 'alternating' || gatewayErases;
+  const gatewayErases =
+    scenario === 'gateway-erased' || scenario === 'model-error';
+  const succeeds = [
+    'successful',
+    'alternating',
+    'gateway-erased',
+    'model-error',
+    'tool-recovery',
+    'completed',
+  ].includes(scenario);
   const sealedMemory = 'sha256:' + 'a'.repeat(64);
   const invalidCalls = 14;
   let failures = 0;
@@ -5397,6 +5408,15 @@ async function exerciseNativeToolSteps(
     await ctx.plugin(AgentLoop, {});
     await ctx.plugin(RepeatToolReminder, {});
     const budget = installAccountToolFailureBudget(ctx);
+    if (scenario === 'tool-recovery') {
+      const scheduler = ctx.tools[TOOL_RUNTIME_SCHEDULER];
+      const dispatch = scheduler.dispatch;
+      vi.spyOn(scheduler, 'dispatch').mockImplementation((exec) =>
+        requests === 12
+          ? Promise.reject(Error('Fixture scheduler interrupted'))
+          : dispatch(exec),
+      );
+    }
     if (erased)
       ctx.on(
         'agent/pre-step',
@@ -5467,6 +5487,23 @@ async function exerciseNativeToolSteps(
       'fetch',
       vi.fn(async () => {
         const index = ++requests;
+        const headers = gatewayErases
+          ? { [MODEL_BRAND_MEDIA_MEMORY_HEADER]: sealedMemory }
+          : undefined;
+        if (scenario === 'model-error' && index === 12)
+          return new Response(
+            JSON.stringify({
+              type: 'finish',
+              reason: {
+                kind: 'error',
+                failure: {
+                  code: 'FIXTURE_MODEL_ERROR',
+                  message: 'Fixture model stream failed',
+                },
+              },
+            }) + '\n',
+            { headers },
+          );
         const args = JSON.stringify({
           query: erased
             ? scenario === 'changed-hidden' && index >= 12
@@ -5481,11 +5518,12 @@ async function exerciseNativeToolSteps(
               : 'revised',
         });
         const batches =
-          scenario === 'alternating' && index % 2 === 0
+          (scenario === 'alternating' && index % 2 === 0) ||
+          (scenario === 'tool-recovery' && index === 12)
             ? [args, JSON.stringify({ query: 'supplement' })]
             : [args];
         const frames =
-          index > invalidCalls + 1
+          index > invalidCalls + 1 || (scenario === 'completed' && index === 12)
             ? [
                 { type: 'block-start', index: 0, blockType: 'text' },
                 { type: 'text-delta', index: 0, text: 'recovered' },
@@ -5524,9 +5562,7 @@ async function exerciseNativeToolSteps(
               ];
         return new Response(
           frames.map((frame) => JSON.stringify(frame)).join('\n') + '\n',
-          gatewayErases
-            ? { headers: { [MODEL_BRAND_MEDIA_MEMORY_HEADER]: sealedMemory } }
-            : undefined,
+          { headers },
         );
       }),
     );
@@ -5600,6 +5636,56 @@ async function exerciseNativeToolSteps(
     agent.send(input, 'next-turn', true);
     await agent.whenIdle();
     const events = agent.session.snapshotEvents();
+    if (
+      scenario === 'model-error' ||
+      scenario === 'tool-recovery' ||
+      scenario === 'completed'
+    ) {
+      expect(requests).toBe(12);
+      expect(execute).toHaveBeenCalledTimes(11);
+      expect(events.filter(({ type }) => type === 'step/end')).toHaveLength(12);
+      expect(cancel).not.toHaveBeenCalled();
+      if (scenario === 'model-error') {
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: 'assistant/attempt',
+            data: expect.objectContaining({ step: 12 }),
+          }),
+        );
+        expect(events.at(-1)).toMatchObject({
+          type: 'turn/end',
+          data: {
+            reason: { kind: 'error', error: { code: 'FIXTURE_MODEL_ERROR' } },
+          },
+        });
+      } else if (scenario === 'tool-recovery') {
+        expect(
+          events
+            .filter(
+              (event): event is SessionEvent<'tool/result'> =>
+                event.type === 'tool/result',
+            )
+            .filter(({ data }) => data.step === 12),
+        ).toMatchObject([
+          { data: { error: { code: 'TOOL_OUTCOME_UNKNOWN' } } },
+          { data: { error: { code: 'TOOL_NOT_STARTED' } } },
+        ]);
+        expect(events.at(-1)).toMatchObject({
+          type: 'turn/end',
+          data: {
+            reason: {
+              kind: 'error',
+              error: { message: 'Fixture scheduler interrupted' },
+            },
+          },
+        });
+      } else
+        expect(events.at(-1)).toMatchObject({
+          type: 'turn/end',
+          data: { reason: { kind: 'completed' } },
+        });
+      return;
+    }
     if (erased && scenario !== 'steered') {
       expect(requests).toBe(12);
       if (succeeds) {
@@ -5676,13 +5762,15 @@ it.for(nativeToolStepScenarios)(
 );
 
 it.for([
-  ['delegation', 'current'],
-  ['delegation', 'changed'],
-  ['team return', 'current'],
-  ['team return', 'deleted'],
+  ['delegation', 'current', false],
+  ['team return', 'current', false],
+  ['team return', 'deleted', false],
+  ['delegation', 'current', true],
+  ['delegation', 'changed', true],
+  ['delegation', 'deleted', true],
 ] as const)(
-  'projects the next native Skill step through the sealed Worker gateway (%s, %s memory)',
-  async ([turnKind, memoryState]) => {
+  'projects the next native Skill step through the sealed Worker gateway (%s, %s memory, compacted %s)',
+  async ([turnKind, memoryState, compacted]) => {
     const ctx = new Context();
     const root = await mkdtemp(join(tmpdir(), 'allrice-memory-replay-'));
     const lifetime = new AbortController();
@@ -5782,15 +5870,104 @@ it.for([
         content: skillBody,
         source: 'custom',
       });
-      const input = createUserMessage({
-        source: { kind: 'user' },
-        content: [{ type: 'text', text: 'Complete the team task.' }],
+      const owner = new URL(
+        '../../dsh/allrice-native-web-owner.mjs',
+        import.meta.url,
+      );
+      const { observeDelegatedInputs } = (await import(owner.href)) as {
+        observeDelegatedInputs(ctx: Context): {
+          personalMemoryInput(id: string): string | undefined;
+          brandMediaOrigin(
+            id: string,
+            phase: 'dispatch',
+          ): { messageId: string } | null;
+        };
+      };
+      const origins = observeDelegatedInputs(ctx);
+      function nativeInput(text: string, steerTargetMessageId?: string) {
+        return createUserMessage({
+          source: {
+            kind: 'user',
+            rpcId: randomUUID(),
+            principal: {
+              kind: 'allrice-d-entry',
+              scopeId: randomUUID(),
+              ...(steerTargetMessageId && { steerTargetMessageId }),
+            },
+          } as Parameters<typeof createUserMessage>[0]['source'],
+          content: [{ type: 'text', text }],
+        });
+      }
+      const input = nativeInput('Complete the team task.');
+      const steer = nativeInput(
+        'Continue with updated instructions.',
+        input.id,
+      );
+      const compactionId = CompactionId('current-turn-compaction');
+      const checkpoint = createUserMessage({
+        source: { kind: 'compact-checkpoint', compactionId },
+        content: [{ type: 'text', text: 'Summary of the current team task' }],
       });
+      if (compacted) {
+        ctx.on(
+          'tools/result',
+          (exec, result) => {
+            if (exec.callId === callId && !result.isError)
+              exec.agent?.steer(steer);
+          },
+          { global: true },
+        );
+        ctx.on(
+          'agent/pre-step',
+          ({ agent, turn, step }, next) => {
+            if (step === 2) {
+              const session = agent.session;
+              const source = session
+                .snapshotEvents()
+                .filter(
+                  (event): event is SessionEvent<'user/message'> =>
+                    event.type === 'user/message',
+                )
+                .find(({ data }) => data.id === input.id)!;
+              const range = { start: source.seq, end: source.seq };
+              const opened = session.append('compaction/start', {
+                compactionId,
+                turn,
+              });
+              const summary = session.append('compaction/summary', {
+                compactionId,
+                ...route,
+                summary: [...checkpoint.content],
+                rawOutput: [...checkpoint.content],
+                shadowedRange: range,
+                shadowedSeqs: [source.seq],
+                shadowedTokenCount: 1,
+              });
+              session.append('user/message', checkpoint, {
+                surfaceOp: {
+                  op: 'replace',
+                  startSeq: range.start,
+                  endSeq: range.end,
+                },
+                sourceEventSeqs: [opened.seq, summary.seq, source.seq],
+              });
+              session.append('compaction/end', { compactionId, turn });
+            }
+            return next();
+          },
+          { global: true },
+        );
+      }
       const grant = vi.fn(async () => null);
       const read = vi.fn();
       const brandMedia = createAccountBrandMedia(
         ctx,
-        { input: () => undefined, grant, read },
+        {
+          input: (agent) =>
+            origins.brandMediaOrigin(agent.id, 'dispatch')?.messageId,
+          grant,
+          read,
+        },
         lifetime.signal,
         accountBrandMediaDescriptor,
       );
@@ -5823,7 +6000,7 @@ it.for([
           joinContextSections,
           undefined,
           undefined,
-          input.id,
+          origins.personalMemoryInput(request.sessionId!),
         ),
       );
       ctx.llm.registerAdapter(
@@ -5873,6 +6050,15 @@ it.for([
         'sha256:' + createHash('sha256').update(memory).digest('hex');
       const guestSecond =
         await prepareBrandMediaModelRequest.mock.results[1]?.value;
+      if (compacted) {
+        const offeredIds =
+          prepareBrandMediaModelRequest.mock.calls[1]?.[0].messages.map(
+            ({ id }) => id,
+          );
+        expect(offeredIds).toContain(checkpoint.id);
+        expect(offeredIds).toContain(steer.id);
+        expect(offeredIds).not.toContain(input.id);
+      }
       expect(guestSecond?.memoryFrames).toEqual([
         { messageId: assistant?.id, digest },
       ]);
