@@ -3144,6 +3144,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               };
             },
           );
+          let emitScheduleChange: (() => void) | undefined;
+          let scheduledTasks: Array<{
+            id: string;
+            sessionId: string;
+            title: string;
+            prompt: string;
+            kind: 'every';
+            everySeconds: number;
+            scheduledAt: string;
+            status: 'active';
+          }> = [];
           let emitNativeStatus:
             ((sessionId: string, running: boolean) => void) | undefined;
           async function* streamNative(
@@ -3183,22 +3194,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     frame.value.type === 'ready'
                   ) {
                     nativeEventFrames.push(frame.value);
-                    emitNativeStatus = (sessionId, running) => {
+                    const emit = (event: string, args: unknown[]) => {
                       native.emit(
                         'message',
                         Buffer.from(
                           JSON.stringify({
                             type: 'item',
                             streamId,
-                            value: {
-                              type: 'emit',
-                              event: 'api-session/status',
-                              args: [sessionId, running],
-                            },
+                            value: { type: 'emit', event, args },
                           }),
                         ),
                       );
                     };
+                    emitNativeStatus = (sessionId, running) =>
+                      emit('api-session/status', [sessionId, running]);
+                    emitScheduleChange = () => emit('schedule/changed', []);
                   }
                   yield { scopeId: call.scopeId, value: frame.value };
                 }
@@ -3484,7 +3494,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     ) {
                       expect(endpoint).toBe('schedule/catalog');
                       await assertCurrent(signal);
-                      return { ok: true, value: [] };
+                      return { ok: true, value: scheduledTasks };
                     },
                     acquirePrincipal(
                       issue: DEntryScopeIssue,
@@ -12030,9 +12040,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const baseline = await readWorkTree();
           expect(baseline.counts.filter(Boolean).length).toBeGreaterThan(0);
           expect(baseline.selected).toBe(created.threadId);
-          const frames = await sidebar
-            .getByRole('tree')
-            .evaluateHandle((tree) => {
+          const captureWorkTree = () =>
+            sidebar.getByRole('tree').evaluateHandle((tree) => {
               const snapshots: {
                 sessions: (string | null)[];
                 counts: (string | undefined)[];
@@ -12066,6 +12075,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 return snapshots;
               };
             });
+          const frames = await captureWorkTree();
           try {
             const warmAutomationStart = performance.now();
             await openAutomations();
@@ -12094,6 +12104,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               workCounts: baseline.counts,
               unrelatedIndustryReads: packInitiators.length,
             });
+            const draftFrames = await captureWorkTree();
+            try {
+              await newAutomation.click();
+              await employeePicker
+                .getByRole('button', { name: '产品策划', exact: true })
+                .click();
+              await localSessionDraft(page).getByRole('textbox').waitFor();
+              const draftSamples = await draftFrames.evaluate(async (stop) => {
+                await new Promise<void>((resolve) =>
+                  requestAnimationFrame(() =>
+                    requestAnimationFrame(() => resolve()),
+                  ),
+                );
+                return stop();
+              });
+              expect(draftSamples.length).toBeGreaterThan(2);
+              for (const sample of draftSamples)
+                expect(sample).toEqual(baseline);
+            } finally {
+              await draftFrames.evaluate((stop) => stop()).catch(() => {});
+              await draftFrames.dispose();
+            }
             if (!emitNativeStatus) throw Error('Missing native status stream');
             emitNativeStatus(blank.nativeSessionId, true);
             await sessionRow(blank.threadId).waitFor();
@@ -12152,6 +12184,102 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await page.unroute(teamRpcUrl, limitEmployees);
             }
           }
+
+          // Revalidation keeps the selected task's native edit while another
+          // task changes. A denial removes even the native validation draft.
+          const taskA = '目录验收任务 A';
+          const taskB = '目录验收任务 B';
+          scheduledTasks = [taskA, taskB].map((title) => ({
+            id: randomUUID(),
+            sessionId: created.nativeSessionId,
+            title,
+            prompt: title + '的已保存内容',
+            kind: 'every',
+            everySeconds: 60,
+            scheduledAt: '2028-01-01T00:00:00.000Z',
+            status: 'active',
+          }));
+          if (!emitScheduleChange)
+            throw Error('Missing native schedule stream');
+          emitScheduleChange();
+          const editedTask = page.getByRole('textbox', {
+            name: '自动化任务名称',
+          });
+          const refreshingTask = Promise.withResolvers<void>();
+          const refreshedTask = Promise.withResolvers<void>();
+          const refreshedTitle = taskB + ' 已更新';
+          let holdRefresh = false;
+          let denyRefresh = false;
+          const interceptTaskRefresh = async (route: Route) => {
+            if (route.request().postDataJSON()?.endpoint !== 'schedule/catalog')
+              return route.fallback();
+            if (denyRefresh) return route.fulfill({ status: 403 });
+            if (holdRefresh) {
+              const response = await route.fetch();
+              expect(response.status()).toBe(200);
+              refreshingTask.resolve();
+              await refreshedTask.promise;
+              return route.fulfill({ response });
+            }
+            return route.fallback();
+          };
+          await page.route(teamRpcUrl, interceptTaskRefresh);
+          try {
+            await openAutomations();
+            await automationPanel
+              .getByRole('button', { name: taskA, exact: true })
+              .click();
+            const label = '仍未保存的编辑';
+            await editedTask.fill(label);
+            holdRefresh = true;
+            scheduledTasks = scheduledTasks.map((task) =>
+              task.title === taskB ? { ...task, title: refreshedTitle } : task,
+            );
+            emitScheduleChange();
+            await waitForAccountFixture(
+              'schedule edit revalidation',
+              refreshingTask.promise,
+            );
+            await page
+              .getByText('正在更新自动化任务…', { exact: true })
+              .waitFor();
+            holdRefresh = false;
+            refreshedTask.resolve();
+            await automationPanel
+              .getByRole('button', { name: refreshedTitle, exact: true })
+              .waitFor();
+            expect(await editedTask.inputValue()).toBe(label);
+            await editedTask.fill('');
+            await automationPanel
+              .getByRole('button', { name: '保存修改', exact: true })
+              .click();
+            await page
+              .getByText('请输入不超过 120 个字符的任务名称', { exact: true })
+              .waitFor();
+            denyRefresh = true;
+            emitScheduleChange();
+            await automationPanel
+              .getByRole('button', { name: taskA, exact: true })
+              .waitFor({ state: 'detached' });
+            expect(await editedTask.count()).toBe(0);
+            expect(
+              await page
+                .getByText(taskA + '的已保存内容', { exact: true })
+                .count(),
+            ).toBe(0);
+            expect(
+              await sessionRow(created.threadId)
+                .locator('[data-session-schedule-mark]')
+                .count(),
+            ).toBe(0);
+          } finally {
+            scheduledTasks = [];
+            holdRefresh = denyRefresh = false;
+            refreshedTask.resolve();
+            await page.unroute(teamRpcUrl, interceptTaskRefresh);
+            emitScheduleChange();
+          }
+          await backToSaved();
 
           const rejectedQuestion = '请保留这条明确未接收的首问。';
           let rejectedRequestId: string | undefined;

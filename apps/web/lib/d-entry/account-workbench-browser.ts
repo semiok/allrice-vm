@@ -74,7 +74,8 @@ import {
 } from './account-first-prompt';
 import {
   createAccountScheduleDirectory,
-  scheduleManagerSignal,
+  scheduleManagerId,
+  getScheduleDirectory,
 } from './schedule-directory';
 import statusCss from './account-workbench-status.module.css';
 import { createAccountWaitOverlay } from './account-workbench-loading';
@@ -1165,10 +1166,18 @@ export function createAccountWorkbenchBrowser(
     }
   }
 
-  function invalidateScheduleCatalog() {
+  let scheduleAccess:
+    | Parameters<
+        NonNullable<EmployeeAccountWorkbenchPort['bindScheduleAccess']>
+      >[0]
+    | undefined;
+  const scheduleDenied = (employeeInstanceId?: string) =>
+    scheduleAccess?.isDenied({ workspaceId, employeeInstanceId }) === true;
+
+  function invalidateScheduleCatalog(refreshing = false) {
     scheduleRead++;
     invalidateStartupReadRpcEndpoint('schedule/catalog');
-    scheduleView.clear();
+    scheduleView.clear(refreshing);
   }
 
   let observedDirectory = directory.getDirectory();
@@ -1223,7 +1232,7 @@ export function createAccountWorkbenchBrowser(
       if (item.event === 'settings/document-updated') {
         invalidateStartupReadRpcEndpoint('settings/describe');
       } else if (item.event === 'schedule/changed') {
-        invalidateScheduleCatalog();
+        invalidateScheduleCatalog(true);
       } else if (item.event === 'api-session/status') {
         invalidateStartupReadRpcEndpoint('session/modelCatalog');
         invalidateDraftModels();
@@ -3558,6 +3567,42 @@ export function createAccountWorkbenchBrowser(
     initial: bootstrap.initial,
     loginSessionId,
     firstPrompt,
+    bindScheduleAccess(access) {
+      scheduleAccess = access;
+      const readDenied = () =>
+        scheduleDenied()
+          ? 'workspace'
+          : JSON.stringify(
+              [
+                ...new Set([
+                  ...(directory.getDirectory()?.workspace.employees ?? []).map(
+                    ({ instanceId }) => instanceId,
+                  ),
+                  ...(getScheduleDirectory()?.employees ?? []).map(
+                    ({ id }) => id,
+                  ),
+                ]),
+              ]
+                .filter((id) => id && scheduleDenied(id))
+                .sort(),
+            );
+      let denied = readDenied();
+      const clear = () => {
+        const next = readDenied();
+        if (next === denied) return;
+        denied = next;
+        invalidateScheduleCatalog();
+      };
+      if (denied !== '[]') invalidateScheduleCatalog();
+      const off = access.subscribeAccess(clear);
+      return () => {
+        off();
+        if (scheduleAccess === access) {
+          invalidateScheduleCatalog();
+          scheduleAccess = undefined;
+        }
+      };
+    },
     subscribeDraftModelCatalog(listener) {
       draftModelListeners.add(listener);
       return () => draftModelListeners.delete(listener);
@@ -4230,7 +4275,7 @@ export function createAccountWorkbenchBrowser(
     ) => void,
   ) {
     const message = dEntryNativeRequestEnvelope.parse(JSON.parse(envelope));
-    const manager = scheduleManagerSignal();
+    const manager = scheduleManagerId();
     const effectiveArgs = manager
       ? { ...message.payload.args, includeUnopened: true }
       : message.payload.args;
@@ -4260,6 +4305,15 @@ export function createAccountWorkbenchBrowser(
       };
       try {
         assertCurrent();
+        if (scheduleDenied()) {
+          invalidateScheduleCatalog();
+          return {
+            kind: 'passthrough',
+            status: 403,
+            contentType: null,
+            bodyText: '',
+          };
+        }
         const response = await request(
           'rpc',
           {
@@ -4289,19 +4343,18 @@ export function createAccountWorkbenchBrowser(
         ) {
           // A different RPC key can never replay a catalog against these links.
           clearStartupReadRpcCacheEndpoint('schedule/catalog');
-          if (
-            !scheduleView.commit(
-              scheduleDirectory,
-              result.result.value,
-              !!manager,
-            )
-          )
-            throw Error('Schedule catalog and directory mismatch');
+          const records = scheduleView.commit(
+            scheduleDirectory,
+            result.result.value,
+            !!manager,
+            scheduleDenied,
+          );
+          if (!records) throw Error('Schedule catalog and directory mismatch');
           return {
             kind: 'ok-envelope',
             status: 200,
             contentType: 'application/json',
-            envelope: native,
+            envelope: { ...native, result: { ok: true, value: records } },
             leaderRpcId: message.rpcId,
             canHitCache: current,
           };
@@ -4328,11 +4381,7 @@ export function createAccountWorkbenchBrowser(
         ? canonicalJson(effectiveArgs)
         : undefined;
     if (canonicalArgs === undefined) {
-      const active = AbortSignal.any([
-        signal,
-        ...(caller ? [caller] : []),
-        ...(manager ? [manager] : []),
-      ]);
+      const active = AbortSignal.any([signal, ...(caller ? [caller] : [])]);
       onOutcome?.('upstream');
       const settled = await executeUpstream(active);
       return buildStartupRpcCallerResponse(settled, message.rpcId);
@@ -4343,8 +4392,8 @@ export function createAccountWorkbenchBrowser(
       canonicalArgs,
       hostRoot,
       caller,
-      manager ? 'manager' : '',
-      manager ?? undefined,
+      manager,
+      undefined,
       executeUpstream,
       onOutcome,
     );
@@ -4737,28 +4786,61 @@ export function createAccountWorkbenchBrowser(
           );
         if (
           fields.endpoint === 'schedule/update' ||
-          fields.endpoint === 'schedule/delete'
-        ) {
-          scheduleWrites++;
-          invalidateScheduleCatalog();
-          return trackRpc(
-            runMutatingWrite(dispatch).finally(() => {
-              scheduleWrites--;
-              invalidateScheduleCatalog();
-            }),
-          );
-        }
-        if (
+          fields.endpoint === 'schedule/delete' ||
           fields.endpoint === 'schedule/list' ||
           fields.endpoint === 'schedule/history'
-        )
-          return trackRpc(
-            dispatch().then((reply) => {
-              if ([403, 404].includes(reply.status))
-                invalidateScheduleCatalog();
-              return reply;
-            }),
+        ) {
+          let parsed: unknown;
+          try {
+            parsed = JSON.parse(fields.envelope);
+          } catch {
+            return trackRpc(dispatch());
+          }
+          const envelope = dEntryNativeRequestEnvelope.safeParse(parsed);
+          const args = envelope.data?.payload.args;
+          const target = z
+            .object({ sessionId: z.string(), id: z.string().optional() })
+            .safeParse(args?.request ?? args);
+          const sessionId = target.data?.sessionId;
+          const taskId = target.data?.id;
+          const task = getScheduleDirectory()?.tasks.find(
+            (row) =>
+              row.sessionId === sessionId && (!taskId || row.id === taskId),
           );
+          const employee =
+            directory
+              .getDirectory()
+              ?.roots.find(({ target }) => target.nativeSessionId === sessionId)
+              ?.target.employeeInstanceId ?? task?.employeeId;
+          if (scheduleDenied(employee) || (taskId && !task))
+            return trackRpc(
+              Promise.resolve(new Response(null, { status: 403 })),
+            );
+          const write =
+            fields.endpoint === 'schedule/update' ||
+            fields.endpoint === 'schedule/delete';
+          if (write) {
+            scheduleWrites++;
+            invalidateScheduleCatalog(true);
+          }
+          return trackRpc(
+            (write ? runMutatingWrite(dispatch) : dispatch())
+              .then((reply) => {
+                if (scheduleDenied(employee))
+                  return new Response(null, { status: 403 });
+                if (!reply.ok) invalidateScheduleCatalog();
+                else if (write) invalidateScheduleCatalog(true);
+                return reply;
+              })
+              .catch((error: unknown) => {
+                if (!init.signal?.aborted) invalidateScheduleCatalog();
+                throw error;
+              })
+              .finally(() => {
+                if (write) scheduleWrites--;
+              }),
+          );
+        }
         return trackRpc(
           isMutatingRpc ? runMutatingWrite(dispatch) : dispatch(),
         );

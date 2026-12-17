@@ -31,14 +31,36 @@ type ScheduleSnapshot = {
 };
 const key = Symbol.for('allrice.d-entry.schedule-directory');
 const authorityKey = Symbol.for('allrice.d-entry.schedule-directory-authority');
+const presentationKey = Symbol.for('allrice.d-entry.schedule-presentation');
 const changed = 'allrice:d-entry:schedule-directory';
+type SchedulePresentation = {
+  generation: number;
+  refreshing: boolean;
+};
+const initialPresentation: SchedulePresentation = {
+  generation: 0,
+  refreshing: false,
+};
+
+export function getSchedulePresentation(): SchedulePresentation {
+  return Reflect.get(document, presentationKey) ?? initialPresentation;
+}
 const legacySnapshots = new WeakMap<ScheduleDirectory, ScheduleSnapshot>();
 
 function publish(
   target: Document,
   value: ScheduleDirectory | ScheduleSnapshot | null,
+  presentation?: SchedulePresentation,
 ) {
-  if ((Reflect.get(target, key) ?? null) === value) return;
+  const previous = Reflect.get(target, presentationKey) ?? initialPresentation;
+  if (
+    (Reflect.get(target, key) ?? null) === value &&
+    (!presentation ||
+      (presentation.generation === previous.generation &&
+        presentation.refreshing === previous.refreshing))
+  )
+    return;
+  if (presentation) Reflect.set(target, presentationKey, presentation);
   Object.defineProperty(target, key, {
     configurable: true,
     value,
@@ -58,18 +80,26 @@ export function createAccountScheduleDirectory(workspaceId: string) {
   const target = document;
   const owner = Symbol();
   Reflect.set(target, authorityKey, owner);
-  publish(target, null);
+  let generation = getSchedulePresentation().generation + 1;
+  publish(target, null, { generation, refreshing: false });
   const isCurrent = () => Reflect.get(target, authorityKey) === owner;
   return {
     isCurrent,
-    clear() {
-      if (isCurrent()) publish(target, null);
+    clear(refreshing: boolean) {
+      if (!isCurrent()) return;
+      if (!refreshing) generation++;
+      publish(target, null, { generation, refreshing });
     },
-    commit(directoryValue: unknown, recordsValue: unknown, manager: boolean) {
-      if (!isCurrent()) return false;
+    commit(
+      directoryValue: unknown,
+      recordsValue: unknown,
+      manager: boolean,
+      employeeDenied: (id: string) => boolean,
+    ) {
+      if (!isCurrent()) return;
       const directory = schema.safeParse(directoryValue);
       const records = catalogRecords.safeParse(recordsValue);
-      if (!directory.success || !records.success) return false;
+      if (!directory.success || !records.success) return;
       const employees = new Map(
         directory.data.employees.map((row) => [row.id, row]),
       );
@@ -87,12 +117,27 @@ export function createAccountScheduleDirectory(workspaceId: string) {
           (row) => tasks.get(row.id)?.sessionId !== row.sessionId,
         )
       )
-        return false;
-      publish(target, {
-        directory: directory.data,
-        catalog: { manager, records: records.data },
-      });
-      return true;
+        return;
+      const visibleEmployees = directory.data.employees.filter(
+        ({ id }) => !employeeDenied(id),
+      );
+      const visibleIds = new Set(visibleEmployees.map(({ id }) => id));
+      const visibleTasks = directory.data.tasks.filter(({ employeeId }) =>
+        visibleIds.has(employeeId),
+      );
+      const visibleTaskIds = new Set(visibleTasks.map(({ id }) => id));
+      const visibleRecords = records.data.filter(({ id }) =>
+        visibleTaskIds.has(id),
+      );
+      publish(
+        target,
+        {
+          directory: { employees: visibleEmployees, tasks: visibleTasks },
+          catalog: { manager, records: visibleRecords },
+        },
+        { generation, refreshing: false },
+      );
+      return visibleRecords;
     },
   };
 }
@@ -128,18 +173,32 @@ export function subscribeScheduleDirectory(notify: () => void) {
 
 const managerKey = Symbol.for('allrice.d-entry.schedule-manager');
 
+type ScheduleManager = { id: string; controller: AbortController };
+
+function scheduleManager(): ScheduleManager | undefined {
+  return Reflect.get(document, managerKey);
+}
+
 export function registerScheduleManager() {
-  const manager = new AbortController();
-  (Reflect.get(document, managerKey) as AbortController | undefined)?.abort();
+  scheduleManager()?.controller.abort();
+  const manager = {
+    id: crypto.randomUUID(),
+    controller: new AbortController(),
+  };
   Reflect.set(document, managerKey, manager);
   return () => {
-    manager.abort();
-    if (Reflect.get(document, managerKey) === manager)
+    manager.controller.abort();
+    if (scheduleManager() === manager)
       Reflect.deleteProperty(document, managerKey);
   };
 }
 
 export function scheduleManagerSignal(): AbortSignal | undefined {
-  return (Reflect.get(document, managerKey) as AbortController | undefined)
-    ?.signal;
+  return scheduleManager()?.controller.signal;
+}
+
+// Account reads belong to the authorized catalog service even when the
+// requesting manager unmounts. The mount ID only partitions burst caching.
+export function scheduleManagerId(): string | undefined {
+  return scheduleManager()?.id;
 }

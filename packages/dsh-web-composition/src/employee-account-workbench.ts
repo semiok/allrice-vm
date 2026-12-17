@@ -293,6 +293,9 @@ export interface EmployeeAccountWorkbenchPort {
     model?: DEntryDraftModel,
   ): void;
   subscribeDraftModelCatalog?(listener: () => void): () => void;
+  bindScheduleAccess?(
+    access: Pick<WorkbenchQueryDocument, 'isDenied' | 'subscribeAccess'>,
+  ): () => void;
   readDraftReceipt?(
     selection: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
     signal: AbortSignal,
@@ -628,6 +631,9 @@ export function bindEmployeeAccountWorkbench(
       };
       const directoryReadAuthority = port.queryReadAuthority?.bind(port);
       const queryDocument = documentQueriesFor(port);
+      const offScheduleAccess = port.bindScheduleAccess?.(queryDocument);
+      if (offScheduleAccess)
+        active.addEventListener('abort', offScheduleAccess, { once: true });
       const effectiveReadAuthority = () => directoryReadAuthority?.() ?? active;
       const workspaceControllers = new Map<string, AbortController>();
       const employeeControllers = new Map<
@@ -3899,19 +3905,22 @@ export function bindEmployeeAccountWorkbench(
           create: (employee) => {
             if (
               port.getDirectory()?.workspace.workspaceId ===
-              employee.workspaceId
+                employee.workspaceId &&
+              !queryDocument.isDenied({
+                workspaceId: employee.workspaceId,
+                employeeInstanceId: employee.id,
+              })
             )
               startDraft(employee.id);
           },
-          open: (employee, threadId) =>
-            select(
-              {
-                workspaceId: employee.workspaceId,
-                employeeInstanceId: employee.id,
-                threadId,
-              },
-              false,
-            ),
+          open: (employee, threadId) => {
+            const target = {
+              workspaceId: employee.workspaceId,
+              employeeInstanceId: employee.id,
+              threadId,
+            };
+            if (!queryDocument.isDenied(target)) select(target, false);
+          },
         });
         window.addEventListener(
           'allrice-account-navigate',

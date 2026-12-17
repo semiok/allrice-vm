@@ -4898,7 +4898,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     'schedule/delete',
     'employee version',
     'read denied',
-  ])(
+    'employee access',
+    'workspace access',
+  ] as const)(
     'invalidates a warm schedule pair before delivering a superseded reply on %s',
     async (event) => {
       const f = fixture();
@@ -4933,6 +4935,15 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           method: 'POST',
           body: rpcEnvelope('schedule/catalog', id, args),
         });
+      const access = createWorkbenchQueryDocument(
+        {
+          documentGeneration: crypto.randomUUID(),
+          organizationId: f.first.organizationId,
+          personId: f.first.personId,
+        },
+        f.workbench.signal,
+      );
+      const unbind = f.workbench.bindScheduleAccess!(access);
       const stop = registerScheduleManager();
       try {
         await read('warm');
@@ -4965,6 +4976,17 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
             });
           } else if (event === 'read denied') {
             expect((await read('denied', { page: 2 })).status).toBe(403);
+          } else if (
+            event === 'employee access' ||
+            event === 'workspace access'
+          ) {
+            access.denyScope(
+              event === 'employee access' ? 'employee' : 'workspace',
+              {
+                workspaceId: f.first.workspaceId,
+                employeeInstanceId: f.first.employeeInstanceId,
+              },
+            );
           } else {
             const write = f.transport.fetch('api/' + event, {
               method: 'POST',
@@ -4979,11 +5001,23 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           replyToRead!(serverOk('late', [], { scheduleDirectory: directory }));
           await late;
           expect(getScheduleSnapshot()).toBeNull();
+          if (event === 'employee access') {
+            expect((await read('recheck')).status).toBe(200);
+            expect(getScheduleDirectory()).toEqual({
+              employees: [],
+              tasks: [],
+            });
+          } else if (event === 'workspace access') {
+            expect((await read('recheck')).status).toBe(403);
+            expect(getScheduleSnapshot()).toBeNull();
+          }
         } finally {
           stopNext();
         }
       } finally {
         stop();
+        unbind();
+        access.dispose();
       }
     },
   );
