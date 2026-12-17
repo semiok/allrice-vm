@@ -131,7 +131,7 @@ suite('4.1 single-document workbench entry', () => {
           } else if (path === '/onboarding') {
             createRoot(root).render(<EmployeeEntryTransition><EmployeeAccountInitialSetup organizationId="org" workspaceId="11111111-1111-4111-8111-111111111111" sessionId="login" startupAssets={[]} /></EmployeeEntryTransition>);
           } else if (window.resolveEntry) {
-            createRoot(root).render(<EmployeeAccountEntry />);
+            createRoot(root).render(<EmployeeAccountEntry initiallyFailed={window.initiallyFailed} />);
           } else if (path === '/empty') {
             createRoot(root).render(<EmployeeFirstStart organizationId="org" workspaceId="workspace" viewerId="viewer" />);
           } else if (path === '/portal' || path === '/creating' || path === '/failed') {
@@ -142,7 +142,7 @@ suite('4.1 single-document workbench entry', () => {
             </EmployeeEntryTransition>);
           } else {
             const view = <EmployeeEntryTransition><EmployeeAccountOpening href="/chatflow/4.0/account?employeeInstanceId=fixture"
-              organizationId="org" sessionId="login" attempt={0} onRetry={() => location.assign('/chatflow/4.0')}
+              organizationId="org" sessionId="login"
               selection={{workspaceId:"11111111-1111-4111-8111-111111111111",employeeInstanceId:"22222222-2222-4222-8222-222222222222",threadId:"33333333-3333-4333-8333-333333333333"}} /></EmployeeEntryTransition>;
             root.innerHTML = renderToString(view);
             window.hydrateEntryFixture = () => { hydrateRoot(root, view); };
@@ -726,9 +726,14 @@ suite('4.1 single-document workbench entry', () => {
     30_000,
   );
 
-  it.each(['entry', 'prepare'] as const)(
-    'offers one retry after %s fails and rediscovers an authorized workbench at the bare entry URL',
-    async (failure) => {
+  it.each([
+    { failure: 'entry', next: 'opening' },
+    { failure: 'prepare', next: 'opening' },
+    { failure: 'entry', next: 'initial-setup' },
+    { failure: 'server', next: 'initial-setup' },
+  ] as const)(
+    'rediscovers $next at the bare URL after one retry on $failure failure',
+    async ({ failure, next }) => {
       const page = await browser.newPage({
         viewport: { width: 390, height: 844 },
       });
@@ -743,7 +748,8 @@ suite('4.1 single-document workbench entry', () => {
       if (failure === 'entry') originalQuery.set('openError', 'failed');
       const discoveries: string[] = [];
       const preparations: unknown[] = [];
-      const target = path + '/account?' + new URLSearchParams(coldSelection);
+      const creates: unknown[] = [];
+      const proofId = '88888888-8888-4888-8888-888888888888';
       let release!: () => void;
       const held = new Promise<void>((resolve) => {
         release = resolve;
@@ -758,12 +764,23 @@ suite('4.1 single-document workbench entry', () => {
             body: entryScript,
           });
         if (url.pathname === '/entry.css')
-          return route.fulfill({ contentType: 'text/css', body: entryStyles });
+          return route.fulfill({
+            contentType: 'text/css',
+            body: entryStyles,
+          });
         if (url.pathname === '/api/v1/d-entry/account/entry') {
           discoveries.push(url.search);
-          if (discoveries.length === 1 && failure === 'entry')
+          if (url.search && failure === 'entry')
             return route.fulfill({ status: 503 });
-          const selection = discoveries.length === 1 ? original : coldSelection;
+          if (!url.search && next === 'initial-setup')
+            return route.fulfill({
+              json: {
+                kind: 'initial-setup',
+                ...coldContext,
+                startupAssets: [],
+              },
+            });
+          const selection = url.search ? original : coldSelection;
           return route.fulfill({
             json: {
               kind: 'opening',
@@ -783,12 +800,27 @@ suite('4.1 single-document workbench entry', () => {
           await held;
           return route.fulfill({ json: { state: 'ready' } });
         }
+        if (url.pathname === '/api/v1/d-entry/account/first-entry') {
+          expect(request.headers()['x-allrice-expected-session-id']).toBe(
+            coldContext.sessionId,
+          );
+          const body = request.postDataJSON();
+          if (body.phase === 'create') {
+            creates.push(body);
+            return route.fulfill({
+              json: { state: 'created', selection: coldSelection },
+            });
+          }
+          preparations.push(body);
+          await held;
+          return route.fulfill({ json: { state: 'ready', proofId } });
+        }
         return route.fulfill({
           contentType: 'text/html; charset=utf-8',
           body:
             url.pathname === path + '/account'
               ? '<!doctype html><h1>员工工作台</h1>'
-              : '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/entry.css"><div id="root"></div><script>window.resolveEntry=true</script><script type="module" src="/entry.js"></script>',
+              : `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/entry.css"><div id="root"></div><script>window.resolveEntry=true;window.initiallyFailed=${failure === 'server'}</script><script type="module" src="/entry.js"></script>`,
         });
       });
 
@@ -804,19 +836,42 @@ suite('4.1 single-document workbench entry', () => {
           .waitFor();
         expect(await page.getByRole('button').count()).toBe(1);
         expect(await page.getByRole('link').count()).toBe(0);
+        const attemptedQueries =
+          failure === 'server' ? [] : ['?' + originalQuery];
+        expect(discoveries).toEqual(attemptedQueries);
         await retry.click();
         await expect
           .poll(() => preparations.length)
-          .toBe(failure === 'entry' ? 1 : 2);
+          .toBe(failure === 'prepare' ? 2 : 1);
         expect(page.url()).toBe('http://entry.test' + path);
-        expect(discoveries).toEqual(['?' + originalQuery, '']);
+        expect(discoveries).toEqual([...attemptedQueries, '']);
         expect(preparations).toEqual([
           ...(failure === 'prepare' ? [{ selection: original }] : []),
-          { selection: coldSelection, retry: true },
+          next === 'opening'
+            ? { selection: coldSelection, retry: true }
+            : {
+                workspaceId: coldSelection.workspaceId,
+                phase: 'prepare',
+                retry: true,
+              },
         ]);
         release();
-        await page.waitForURL('http://entry.test' + target);
+        await page.waitForURL((url) => url.pathname === path + '/account');
+        expect(Object.fromEntries(new URL(page.url()).searchParams)).toEqual(
+          coldSelection,
+        );
         await page.getByRole('heading', { name: '员工工作台' }).waitFor();
+        expect(creates).toEqual(
+          next === 'opening'
+            ? []
+            : [
+                {
+                  workspaceId: coldSelection.workspaceId,
+                  phase: 'create',
+                  proofId,
+                },
+              ],
+        );
       } finally {
         release();
         await page.close();

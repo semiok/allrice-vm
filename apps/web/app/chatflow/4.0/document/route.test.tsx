@@ -6,6 +6,7 @@ import { dEntrySavedThreadUnavailable } from '@allrice/contracts';
 import { GET, HEAD } from './route';
 import EmployeeNativeEntryPage from '../page';
 import { EmployeeAccountUnavailable } from '../employee-entry-status';
+import { EmployeeAccountEntry } from '../employee-entry-transition';
 import { HEAD as bootstrapHead } from '../../../api/v1/d-entry/profile/bootstrap/route';
 import { GET as account, HEAD as accountHead } from '../account/route';
 import { GET as presentedHost } from '../api/present.host/route';
@@ -756,6 +757,20 @@ it('leaves a forged openError invalid when returning a malformed account navigat
   expect(html).toContain('role="alert"');
   expect(html).toContain('href="/chatflow/4.0"');
   expect(html).toContain('打开工作台');
+  expect(html).not.toContain(selection.threadId);
+  expect(requestAccount).not.toHaveBeenCalled();
+});
+
+it('renders a retryable entry shell when the server cannot read the current login', async () => {
+  authenticated.mockRejectedValueOnce(new Error('identity lookup unavailable'));
+  const entry = await EmployeeNativeEntryPage({
+    searchParams: Promise.resolve(selection),
+  });
+  expect(entry.type).toBe(EmployeeAccountEntry);
+  expect(entry.props).toEqual({ initiallyFailed: true });
+  const html = renderToStaticMarkup(entry);
+  expect(html).toContain('role="alert"');
+  expect(html).toContain('重试');
   expect(html).not.toContain(selection.threadId);
   expect(requestAccount).not.toHaveBeenCalled();
 });

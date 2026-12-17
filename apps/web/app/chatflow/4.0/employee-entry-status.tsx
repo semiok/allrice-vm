@@ -312,10 +312,8 @@ export function EmptyEmployeeEntry({
 
 export function EmployeeAccountUnavailable({
   status,
-  retry,
 }: {
-  status: 'failed' | 'selection-unavailable' | 'denied';
-  retry?(): void;
+  status: 'selection-unavailable' | 'denied';
 }) {
-  return <EntryStatus status={status} settled retry={retry} />;
+  return <EntryStatus status={status} settled />;
 }

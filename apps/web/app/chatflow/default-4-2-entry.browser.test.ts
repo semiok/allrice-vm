@@ -229,7 +229,7 @@ integration(
               if (state.view === 'login') {
                 createRoot(root).render(<LoginForm />);
               } else if (state.view === 'entry') {
-                createRoot(root).render(<EmployeeAccountEntry />);
+                createRoot(root).render(<EmployeeAccountEntry {...state.props} />);
               } else if (state.view === 'unavailable') {
                 createRoot(root).render(<EmployeeAccountUnavailable {...state.props} />);
               }
@@ -550,7 +550,9 @@ integration(
                 'content-type': 'text/html; charset=utf-8',
               });
               if (element.type === EmployeeAccountEntry) {
-                res.end(renderEntryHtml({ view: 'entry' }));
+                res.end(
+                  renderEntryHtml({ view: 'entry', props: element.props }),
+                );
                 return;
               }
               if (element.type === EmployeeAccountUnavailable) {
