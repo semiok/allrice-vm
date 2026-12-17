@@ -3,6 +3,11 @@ import { createDEntryDelegationToolInput } from './d-entry-delegation-tool.ts';
 import { TimestampSchema, UuidSchema } from './common.ts';
 import { EmployeeAccentColorSchema } from './employee-colors.ts';
 
+export {
+  dEntryMemberCancelRecord,
+  type DEntryMemberCancelRecord,
+} from './d-entry-delegation-tool.ts';
+
 export const DEntryTaskActiveLimitSchema = z
   .number()
   .int()
@@ -30,6 +35,12 @@ export const DEntryTaskQueueStateSchema = z.enum([
   'cancelled',
 ]);
 export type DEntryTaskQueueState = z.infer<typeof DEntryTaskQueueStateSchema>;
+
+export const DEntryTaskTerminalOutcomeSchema =
+  DEntryTaskQueueStateSchema.extract(['succeeded', 'failed', 'cancelled']);
+export type DEntryTaskTerminalOutcome = z.infer<
+  typeof DEntryTaskTerminalOutcomeSchema
+>;
 
 export const DEntryPromptRequestIdSchema = z.string().min(1).max(256);
 export const DEntryPromptReceiptSchema = z.strictObject({
@@ -142,6 +153,7 @@ export const DEntryDelegationTeamSchema = z.strictObject({
       id: UuidSchema,
       state: DEntryTaskQueueStateSchema,
       description: z.string().max(1000),
+      canCancel: z.literal(true).optional(),
     }),
   ),
 });

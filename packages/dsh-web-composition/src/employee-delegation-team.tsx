@@ -164,7 +164,7 @@ function MemberCard({
   );
 }
 
-function TaskCard({
+export function DelegationTeamTaskCard({
   task,
   disabled,
   onOpen,
@@ -214,7 +214,7 @@ function TaskCard({
         disabled={disabled}
         stop={stop}
       />
-      {stop?.failed && <p role="alert">停止失败，请重试。</p>}
+      {stop?.failed && <p role="alert">取消失败，请重试。</p>}
     </article>
   );
 }
@@ -541,16 +541,16 @@ export function bindEmployeeDelegationTeam(
     owner,
     task,
     ...actions
-  }: Omit<Parameters<typeof TaskCard>[0], 'stop'> & {
+  }: Omit<Parameters<typeof DelegationTeamTaskCard>[0], 'stop'> & {
     owner: EmployeeAccountActiveRoot;
   }) {
     const stopStatus = useSyncExternalStore(sidebar.subscribe, () =>
-      sidebar.canStopTask(owner, task)
+      sidebar.canCancelTask(owner, task)
         ? (sidebar.stopStatus(owner, task) ?? 'ready')
         : undefined,
     );
     return (
-      <TaskCard
+      <DelegationTeamTaskCard
         {...actions}
         task={task}
         stop={
@@ -558,7 +558,7 @@ export function bindEmployeeDelegationTeam(
             ? {
                 pending: stopStatus === 'stopping',
                 failed: stopStatus === 'failed',
-                run: () => void sidebar.stopTask(owner, task),
+                run: () => void sidebar.cancelTask(owner, task),
               }
             : undefined
         }
@@ -576,14 +576,18 @@ export function bindEmployeeDelegationTeam(
           sidebar.subscribeDirectory,
           () => !!owner && isTeamSession(owner.root.target.threadId),
         );
-        if (
-          !owner ||
-          owner.signal.aborted ||
-          owner.root.target.nativeSessionId !== sessionId ||
-          (!state.historyGrant && !receiving)
-        )
-          return null;
-        return <TeamAction key={owner.root.target.threadId} owner={owner} />;
+        const authorized =
+          owner &&
+          !owner.signal.aborted &&
+          owner.root.target.nativeSessionId === sessionId &&
+          (state.historyGrant === true || receiving);
+        return (
+          <div className={css.slot}>
+            {authorized && (
+              <TeamAction key={owner.root.target.threadId} owner={owner} />
+            )}
+          </div>
+        );
       },
     ),
   );

@@ -516,7 +516,7 @@ export function NativeTaskQueueStatus({
                         </span>
                       )}
 
-                      {queueMutable && (
+                      {queueMutable && task.source !== 'delegation' && (
                         <div className={styles.actions}>
                           {isEditing ? (
                             <>

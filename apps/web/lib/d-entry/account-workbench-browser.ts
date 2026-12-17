@@ -1015,8 +1015,23 @@ export function createAccountWorkbenchBrowser(
   const teamGrantEpochs = new WeakMap<AccountWorkbenchRoot, string>();
   const delegationListeners = new Set<() => void>();
   const unavailableDelegations = new Set<string>();
+  const delegationGrants = new Map<
+    string,
+    { stop: AbortController; signal: AbortSignal }
+  >();
   const observedDelegationTasks = new Set<string>();
-  const pendingTeamRosters = new Set<Promise<void>>();
+  const pendingTeamRosters = new Map<Promise<void>, ReadonlySet<string>>();
+  type DirectoryFlight = {
+    directory: ReturnType<typeof directory.getDirectory>;
+    stop: AbortController;
+    active: AbortSignal;
+    readers: number;
+    promise: ReturnType<typeof readDirectory>;
+  };
+  const delegationDirectoryReads = new Map<
+    string | undefined,
+    DirectoryFlight
+  >();
   const delegationUnavailable = new DelegationStatusUnavailable(
     'Delegation unavailable',
   );
@@ -1024,11 +1039,12 @@ export function createAccountWorkbenchBrowser(
   type DelegationWaiter = (status: DEntryDelegationStatus | Error) => void;
   type DelegationBatch = {
     root: AccountWorkbenchRoot;
+    knownReceipt: boolean;
     stop: AbortController;
     signal: AbortSignal;
     waiters: Map<string, Set<DelegationWaiter>>;
   };
-  let queuedDelegations: DelegationBatch | undefined;
+  const queuedDelegations = new Map<boolean, DelegationBatch>();
   const delegationRequests = new Map<string, DelegationBatch>();
   const focusFailures = new Set<(root: AccountWorkbenchRoot) => void>();
   let catalogFocus:
@@ -2697,8 +2713,8 @@ export function createAccountWorkbenchBrowser(
     })().catch(() => {});
   }
 
-  async function waitForAcknowledgement(
-    acknowledged: Promise<void>,
+  async function waitForAcknowledgement<T>(
+    acknowledged: Promise<T>,
     caller?: AbortSignal | null,
   ) {
     caller?.throwIfAborted();
@@ -2709,7 +2725,7 @@ export function createAccountWorkbenchBrowser(
       caller.addEventListener('abort', stopWaiting, { once: true });
     });
     try {
-      await Promise.race([acknowledged, cancelled]);
+      return await Promise.race([acknowledged, cancelled]);
     } finally {
       caller.removeEventListener('abort', stopWaiting);
     }
@@ -2820,13 +2836,71 @@ export function createAccountWorkbenchBrowser(
     const previous = delegationView;
     delegationView = new AbortController();
     delegationRoot = knownRoot(catalogSelection);
-    queuedDelegations = undefined;
+    queuedDelegations.clear();
     delegationRequests.clear();
     unavailableDelegations.clear();
+    delegationGrants.clear();
     observedDelegationTasks.clear();
     pendingTeamRosters.clear();
+    delegationDirectoryReads.clear();
     previous.abort(new DOMException('Session unavailable', 'AbortError'));
     delegationListeners.forEach((notify) => notify());
+  }
+
+  async function readDelegationDirectory(caller: AbortSignal, cursor?: string) {
+    caller.throwIfAborted();
+    const snapshot = directory.getDirectory();
+    let flight = delegationDirectoryReads.get(cursor);
+    if (!flight || flight.active.aborted || flight.directory !== snapshot) {
+      const stop = new AbortController();
+      const active = AbortSignal.any([
+        stop.signal,
+        signal,
+        businessReads.signal,
+        teamReads.signal,
+        delegationView.signal,
+      ]);
+      active.throwIfAborted();
+      const promise = readDirectory(active, cursor).finally(() => {
+        if (delegationDirectoryReads.get(cursor)?.stop === stop)
+          delegationDirectoryReads.delete(cursor);
+      });
+      flight = { directory: snapshot, stop, active, readers: 0, promise };
+      delegationDirectoryReads.set(cursor, flight);
+    }
+    flight.readers++;
+    try {
+      return await waitForAcknowledgement(
+        flight.promise,
+        AbortSignal.any([caller, flight.active]),
+      );
+    } finally {
+      if (--flight.readers === 0) {
+        if (delegationDirectoryReads.get(cursor) === flight)
+          delegationDirectoryReads.delete(cursor);
+        flight.stop.abort();
+      }
+    }
+  }
+
+  function delegationGrant(id: string) {
+    id = id.toLowerCase();
+    if (
+      signal.aborted ||
+      businessReads.signal.aborted ||
+      unavailableDelegations.has(id)
+    )
+      return unavailableDelegation;
+    let grant = delegationGrants.get(id);
+    if (!grant) {
+      const stop = new AbortController();
+      grant = {
+        stop,
+        signal: AbortSignal.any([stop.signal, delegationView.signal]),
+      };
+      delegationGrants.set(id, grant);
+    }
+    return grant.signal;
   }
 
   function withdrawDelegations(ids: Iterable<string>, batch?: DelegationBatch) {
@@ -2838,6 +2912,8 @@ export function createAccountWorkbenchBrowser(
       )
         continue;
       unavailableDelegations.add(id);
+      delegationGrants.get(id)?.stop.abort(delegationUnavailable);
+      delegationGrants.delete(id);
       changed = true;
     }
     if (changed) delegationListeners.forEach((notify) => notify());
@@ -2893,7 +2969,8 @@ export function createAccountWorkbenchBrowser(
   }
 
   async function flushDelegations(batch: DelegationBatch) {
-    if (queuedDelegations === batch) queuedDelegations = undefined;
+    if (queuedDelegations.get(batch.knownReceipt) === batch)
+      queuedDelegations.delete(batch.knownReceipt);
     const { root, signal: active, waiters } = batch;
     for (const [id, readers] of waiters) {
       if (readers.size) continue;
@@ -2907,14 +2984,13 @@ export function createAccountWorkbenchBrowser(
     try {
       if (!ids.length) return;
       await confirmDelegationRoot(root.target, active);
-      // A status read queued behind an unfinished roster must obtain its
-      // own authority after that roster. Earlier dispatched reads already
-      // belong to the roster's set of observed task ids.
-      if (pendingTeamRosters.size)
-        await waitForAcknowledgement(
-          Promise.all(pendingTeamRosters).then(() => {}),
-          active,
-        );
+      // A later receipt outside a roster's observed set needs authority
+      // obtained after that roster. Known receipts can be read alongside it.
+      const preceding = [...pendingTeamRosters]
+        .filter(([, observed]) => ids.some((id) => !observed.has(id)))
+        .map(([settled]) => settled);
+      if (preceding.length)
+        await waitForAcknowledgement(Promise.all(preceding), active);
       assertDelegationSelection(root, active);
       const reply = await request(
         'delegation',
@@ -2935,16 +3011,25 @@ export function createAccountWorkbenchBrowser(
         await reply.json(),
       );
       assertDelegationSelection(root, active);
+      retryable = new Set(retryableIds);
+      const returned = new Set(statuses.map(({ id }) => id));
+      withdrawDelegations(
+        ids.filter((id) => !returned.has(id) && !retryable.has(id)),
+        batch,
+      );
+      // The requests can travel together. A denial takes effect immediately,
+      // while a positive status waits for any active roster's withdrawals.
+      if (statuses.length && pendingTeamRosters.size)
+        await waitForAcknowledgement(
+          Promise.all(pendingTeamRosters.keys()),
+          active,
+        );
+      assertDelegationSelection(root, active);
       for (const view of statuses) {
         if (unavailableDelegations.has(view.id)) continue;
         observedDelegationTasks.add(view.id);
         result.set(view.id, view);
       }
-      retryable = new Set(retryableIds);
-      withdrawDelegations(
-        ids.filter((id) => !result.has(id) && !retryable.has(id)),
-        batch,
-      );
     } catch (error) {
       problem = error;
     } finally {
@@ -2972,7 +3057,8 @@ export function createAccountWorkbenchBrowser(
         throw new DOMException('Session unavailable', 'AbortError');
       let batch = delegationRequests.get(id);
       if (!batch || batch.root !== root || batch.signal.aborted) {
-        batch = queuedDelegations;
+        const knownReceipt = observedDelegationTasks.has(id);
+        batch = queuedDelegations.get(knownReceipt);
         if (
           !batch ||
           batch.root !== root ||
@@ -2990,12 +3076,14 @@ export function createAccountWorkbenchBrowser(
           ]);
           const next = {
             root,
+            knownReceipt,
             stop,
             signal: active,
             waiters: new Map<string, Set<DelegationWaiter>>(),
           };
           active.throwIfAborted();
-          queuedDelegations = batch = next;
+          queuedDelegations.set(knownReceipt, next);
+          batch = next;
           setTimeout(() => void flushDelegations(next), 12);
         }
         delegationRequests.set(id, batch);
@@ -3582,12 +3670,7 @@ export function createAccountWorkbenchBrowser(
         delegationListeners.add(listener);
         return () => delegationListeners.delete(listener);
       },
-      getSnapshot: (id: string) =>
-        signal.aborted ||
-        businessReads.signal.aborted ||
-        unavailableDelegations.has(id)
-          ? unavailableDelegation
-          : delegationView.signal,
+      getSnapshot: delegationGrant,
       holdTarget(target: DEntryDelegationStatus, caller: AbortSignal) {
         const root = knownRoot(target);
         if (root) directory.holdRoot(root, caller);
@@ -3596,13 +3679,33 @@ export function createAccountWorkbenchBrowser(
       isTargetUncovered(target: DEntryDelegationStatus) {
         return directory.isUncoveredSelection(target);
       },
-      async coverTarget(target: DEntryDelegationStatus, caller: AbortSignal) {
-        // The card is still authorized while this page is absent. Load only
-        // on navigation, so ordinary background reads keep their page budget.
-        while (directory.isUncoveredSelection(target)) {
-          const cursor = directory.getCursor();
-          if (!cursor || !(await readDirectory(caller, cursor))) return;
-          if (directory.getCursor() === cursor) return;
+      canCoverTarget(target: DEntrySelectionInput) {
+        return directory.isWorkspace(target) && !!directory.getCursor();
+      },
+      async coverTarget(target: DEntrySelectionInput, caller: AbortSignal) {
+        // A cold member may never have appeared in the first page. Only
+        // deliberate navigation follows directory cursors to that member.
+        let cursor = directory.getCursor() ?? undefined;
+        while (
+          directory.isWorkspace(target) &&
+          !findAccountWorkbenchRoot(
+            directory.principal,
+            directory.getDirectory(),
+            target,
+          )
+        ) {
+          const before = directory.getDirectory();
+          const published = await readDelegationDirectory(caller, cursor);
+          if (cursor && !published && before === directory.getDirectory())
+            await readDelegationDirectory(caller);
+          const next = directory.getCursor();
+          if (
+            !next ||
+            (next === cursor &&
+              (published || before === directory.getDirectory()))
+          )
+            return;
+          cursor = next;
         }
       },
     }),
@@ -3627,17 +3730,17 @@ export function createAccountWorkbenchBrowser(
       const settled = new Promise<void>((resolve) => {
         finish = resolve;
       });
-      pendingTeamRosters.add(settled);
+      const observed = new Set([
+        ...observedDelegationTasks,
+        ...delegationRequests.keys(),
+      ]);
+      pendingTeamRosters.set(settled, observed);
       const withdrawn = new Set<string>();
       const off = directory.subscribeWithdrawals(
         ({ target }) => withdrawn.add(target.threadId),
         active,
       );
       try {
-        const observed = new Set([
-          ...observedDelegationTasks,
-          ...delegationRequests.keys(),
-        ]);
         const reply = await request(
           'delegation?metrics=1',
           {
@@ -3683,7 +3786,7 @@ export function createAccountWorkbenchBrowser(
               ),
           )
         ) {
-          await refreshDirectory(active).catch(() => {});
+          await readDelegationDirectory(active).catch(() => {});
           assertCurrent();
         }
         return team;

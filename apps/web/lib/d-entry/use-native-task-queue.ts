@@ -80,6 +80,44 @@ const endpoint = '/api/v1/me/native-task-queue';
 const steerEndpoint = '/api/v1/d-entry/account/steer-queued';
 const enqueueBurstDelaysMs = [120, 350, 900] as const;
 
+function queueHeaders({
+  organizationId,
+  workspaceId,
+  viewerId,
+  loginSessionId,
+}: NativeTaskQueueScope) {
+  return {
+    'x-allrice-organization-id': organizationId,
+    ...(workspaceId ? { 'x-allrice-workspace-id': workspaceId } : {}),
+    'x-allrice-expected-viewer-id': viewerId,
+    'x-allrice-expected-session-id': loginSessionId,
+    'x-allrice-expected-organization-id': organizationId,
+    'x-allrice-expected-workspace-id': workspaceId ?? '',
+  };
+}
+
+export async function cancelQueuedTeamTask(
+  scope: NativeTaskQueueScope,
+  id: string,
+  teamThreadId: string,
+  signal: AbortSignal,
+) {
+  const reply = await fetch(
+    endpoint + '?' + new URLSearchParams({ id, teamThreadId }),
+    {
+      method: 'DELETE',
+      headers: queueHeaders(scope),
+      cache: 'no-store',
+      signal,
+    },
+  );
+  signal.throwIfAborted();
+  if (!reply.ok) throw Error('Task cancellation unavailable');
+  const { outcome } = DEntryTaskCancellationSchema.parse(await reply.json());
+  signal.throwIfAborted();
+  return outcome;
+}
+
 export function useNativeTaskQueue(
   scope: NativeTaskQueueScope | null,
   threadId?: string,
@@ -101,14 +139,12 @@ export function useNativeTaskQueue(
     return {
       threadId,
       accountId: accountId ?? null,
-      headers: {
-        'x-allrice-organization-id': organization,
-        ...(workspace ? { 'x-allrice-workspace-id': workspace } : {}),
-        'x-allrice-expected-viewer-id': viewer,
-        'x-allrice-expected-session-id': session,
-        'x-allrice-expected-organization-id': organization,
-        'x-allrice-expected-workspace-id': workspace ?? '',
-      },
+      headers: queueHeaders({
+        organizationId: organization,
+        workspaceId: workspace ?? null,
+        viewerId: viewer,
+        loginSessionId: session,
+      }),
     };
   }, [organization, workspace, viewer, session, threadId, accountId, lifetime]);
 

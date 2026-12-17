@@ -14,6 +14,7 @@ import {
   DEntryDelegationToolName,
   UuidSchema,
   type DEntryDelegationStatus,
+  type DEntrySelectionInput,
 } from '@allrice/contracts';
 import {
   useContext,
@@ -48,7 +49,7 @@ const definiteRefusals = new Set([
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
 const subscribeNothing = () => () => {};
 
-type DelegationReader = ((
+export type DelegationReader = ((
   id: string,
   signal: AbortSignal,
 ) => Promise<DEntryDelegationStatus>) & {
@@ -59,8 +60,9 @@ type DelegationReader = ((
     signal: AbortSignal,
   ): AbortSignal | undefined;
   isTargetUncovered?(target: DEntryDelegationStatus): boolean;
+  canCoverTarget?(target: DEntrySelectionInput): boolean;
   coverTarget?(
-    target: DEntryDelegationStatus,
+    target: DEntrySelectionInput,
     signal: AbortSignal,
   ): Promise<void>;
 };
@@ -95,6 +97,17 @@ export function DelegationTaskActions({
 }) {
   return (
     <div className={className}>
+      {stop && (
+        <WorkbenchButton
+          className={css.cancelTask}
+          variant="outline"
+          size="sm"
+          disabled={stop.pending}
+          onClick={stop.run}
+        >
+          {stop.pending ? '正在取消…' : '取消任务'}
+        </WorkbenchButton>
+      )}
       {toggle && (
         <WorkbenchButton
           variant="ghost"
@@ -115,16 +128,6 @@ export function DelegationTaskActions({
       >
         查看会话
       </WorkbenchButton>
-      {stop && (
-        <WorkbenchButton
-          variant="outline"
-          size="sm"
-          disabled={stop.pending}
-          onClick={stop.run}
-        >
-          {stop.pending ? '正在停止…' : '停止'}
-        </WorkbenchButton>
-      )}
     </div>
   );
 }
@@ -136,6 +139,8 @@ export function bindEmployeeDelegationCard(
     target: DEntryDelegationStatus,
     signal: AbortSignal,
     followWorkspace: boolean,
+    cover: (signal: AbortSignal) => Promise<void> | undefined,
+    authorization: AbortSignal | undefined,
   ) => Promise<ConversationNotice | undefined>,
   lifetime: AbortSignal,
   directory: {
@@ -281,9 +286,13 @@ export function bindEmployeeDelegationCard(
       try {
         cancelIfWithdrawn();
         signal.throwIfAborted();
-        await read.coverTarget?.(visible, signal);
-        signal.throwIfAborted();
-        const value = await open(visible, signal, followWorkspace);
+        const value = await open(
+          visible,
+          signal,
+          followWorkspace,
+          (active) => read.coverTarget?.(visible, active),
+          observation,
+        );
         if (value && !signal.aborted)
           setNotice({
             value,

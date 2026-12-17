@@ -809,6 +809,7 @@ function executionWriter(
         change.state === 'uncertain' ||
         change.state === 'failed' ||
         change.state === 'succeeded' ||
+        change.state === 'cancelled' ||
         change.state === 'queued'
       ) {
         if (

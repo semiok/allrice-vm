@@ -2323,7 +2323,7 @@ export function createProductionAccountCarrier(
               changed.signal,
               ...(leadAuthority ? [leadAuthority.revoked] : []),
             ]);
-            const messageId = await awaitAccountVmShortRead(
+            const occurrence = await awaitAccountVmShortRead(
               current,
               (reading) =>
                 withDatabaseShortRead(
@@ -2334,8 +2334,12 @@ export function createProductionAccountCarrier(
                       !(await readTeamTaskPluginGrant(tx, selected))
                     )
                       throw denied();
-                    const [task] = await tx<{ native_message_id: string }[]>`
-                  select q.native_message_id from allrice_d_entry_task_queue q
+                    const [task] = await tx<
+                      { messageId: string; memberAttemptId: string | null }[]
+                    >`
+                  select q.native_message_id as "messageId",
+                    case when q.source='delegation' then q.native_attempt_id end as "memberAttemptId"
+                  from allrice_d_entry_task_queue q
                   where q.organization_id=${target.organizationId}
                     and q.person_id=${target.personId} and q.workspace_id=${target.workspaceId}
                     and q.vm_id=${native.host.vmId} and q.thread_id=${target.threadId}
@@ -2383,12 +2387,12 @@ export function createProductionAccountCarrier(
                       )
                     )`;
                     checking.throwIfAborted();
-                    return task?.native_message_id;
+                    return task;
                   },
                   getDatabase(),
                 ),
             );
-            if (!messageId)
+            if (!occurrence)
               throw new RemoteError(
                 'session/not-found',
                 'The current turn could not be confirmed. Refresh the session status.',
@@ -2409,8 +2413,11 @@ export function createProductionAccountCarrier(
                 endpoint: 'session/cancel',
                 args: {
                   request: { sessionId: request.sessionId },
-                  allriceOccurrence: messageId,
+                  allriceOccurrence: occurrence.messageId,
                   allriceTurnStart: boundary.data,
+                  ...(occurrence.memberAttemptId && {
+                    allriceMemberAttemptId: occurrence.memberAttemptId,
+                  }),
                 },
               },
               current,

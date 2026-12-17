@@ -35,6 +35,7 @@ it('declares insertions and transitions across all nine durable states', () => {
     failUnsent: ['reserved dispatching recovering uncertain', 'failed'],
     succeeded: ['dispatching running recovering uncertain', 'succeeded'],
     failed: ['dispatching running recovering uncertain', 'failed'],
+    cancelled: ['dispatching running recovering uncertain', 'cancelled'],
     adoptSchedule: ['', 'running'],
     reserveGoal: ['', 'dispatching'],
     firstGoalRound: ['dispatching', 'running'],

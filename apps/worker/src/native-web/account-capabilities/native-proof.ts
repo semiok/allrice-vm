@@ -10,7 +10,11 @@ import type {
 } from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type { SessionId, SessionStore } from '@deepseek-ai/dsh-session';
-import { DEntryDelegationReturnTextLimit } from '../account-delegation-wire.js';
+import type { DEntryTaskTerminalOutcome } from '@allrice/contracts';
+import {
+  dEntryMemberCancelRecord,
+  DEntryDelegationReturnTextLimit,
+} from '../account-delegation-wire.js';
 import { readAccountRecoveryCut } from '../account-pending-recovery.js';
 import { isNativeCompactionRecord } from './tool-disclosure.js';
 
@@ -33,7 +37,7 @@ type Facts = Readonly<{
   messageId: string;
   cursor: number;
   observedCursor: number;
-  terminal: 'succeeded' | 'failed' | null;
+  terminal: DEntryTaskTerminalOutcome | null;
   terminalTurn?: number;
   coldReminder?: true;
   interruptedSteers?: InterruptedSteerReceipt[];
@@ -285,7 +289,7 @@ export function nativeInboxFacts(
   if (!accepted) return null;
   let terminal: Facts['terminal'] = null;
   let terminalTurn: number | undefined;
-  if (input) {
+  if (input?.type === 'user/message') {
     const start = events.findLast(
       (event) =>
         event.seq < input.seq &&
@@ -303,8 +307,43 @@ export function nativeInboxFacts(
       (wanted.source !== 'delegation' ||
         ended.data.reason.kind !== 'interrupted')
     ) {
-      terminal =
-        ended.data.reason.kind === 'completed' ? 'succeeded' : 'failed';
+      const reason = ended.data.reason;
+      terminal = reason.kind === 'completed' ? 'succeeded' : 'failed';
+      const memberAttempt = wanted.settlement?.dispatchScopeId;
+      if (
+        wanted.source === 'delegation' &&
+        wanted.teamReturn !== true &&
+        memberAttempt !== undefined &&
+        wanted.settlement?.cursor === accepted.seq &&
+        nativeRequestScope(input.data.source) === memberAttempt &&
+        reason.kind === 'aborted' &&
+        reason.reason.kind === 'user' &&
+        events.some((event) => {
+          if (event.seq <= input.seq || event.seq >= ended.seq) return false;
+          const {
+            type,
+            ignorable,
+            data,
+          }: {
+            type: string;
+            ignorable?: true;
+            data: unknown;
+          } = event;
+          if (type !== dEntryMemberCancelRecord || ignorable !== true)
+            return false;
+          return (
+            data !== null &&
+            typeof data === 'object' &&
+            'attemptId' in data &&
+            data.attemptId === memberAttempt &&
+            'messageId' in data &&
+            data.messageId === input.data.id &&
+            'turnStart' in data &&
+            data.turnStart === start.seq
+          );
+        })
+      )
+        terminal = 'cancelled';
       if (wanted.terminalDetails) terminalTurn = ended.data.turn;
     }
   } else if (messageId) {

@@ -1,13 +1,28 @@
 /* Geometry follows rc.2 TeamAction. The anchored panel uses an opaque theme
    layer so the workbench beneath the roster does not show through. */
+.slot {
+  --team-icon-width: 14px;
+  --team-trigger-gap: 5px;
+  --team-trigger-padding: 7px;
+
+  display: flex;
+  flex: none;
+  align-items: center;
+  inline-size: calc(
+    var(--team-icon-width) + 2 * var(--team-trigger-padding) +
+      var(--team-trigger-gap) + 5em
+  );
+  font: var(--dsw-font-xxs-12);
+}
+
 .root {
   position: relative;
 }
 
 .root .trigger {
-  gap: 5px;
+  gap: var(--team-trigger-gap);
   min-inline-size: 0;
-  padding: 3px 7px;
+  padding: 3px var(--team-trigger-padding);
   color: var(--dsw-alias-label-tertiary);
   font: var(--dsw-font-xxs-12);
 }
@@ -19,6 +34,10 @@
 }
 
 @container (width <= 480px) {
+  .slot {
+    inline-size: calc(var(--team-icon-width) + 2 * var(--team-trigger-padding));
+  }
+
   .triggerLabel {
     display: none;
   }

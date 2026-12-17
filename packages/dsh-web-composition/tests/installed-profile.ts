@@ -23,7 +23,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { expect } from 'vitest';
 import { parse, stringify } from 'yaml';
-import { createBrowserArtifacts } from './browser-artifacts';
+import { createBrowserArtifacts } from './browser-artifacts.js';
 import { prepareNativeHistory } from './native-history.mjs';
 
 const run = promisify(execFile);
@@ -122,7 +122,9 @@ export async function prepareInstalledProfileLock(
   };
   for (const [name, version] of Object.entries(dependencies))
     include(name, version);
-  const importer = { [product.name]: { specifier, version: specifier } };
+  const importer: Record<string, { specifier: string; version: string }> = {
+    [product.name]: { specifier, version: specifier },
+  };
   if (stockLayout) {
     const id = layoutPackage + '@' + layoutVersion;
     const nativeSnapshot = Object.keys(lock.snapshots).filter(

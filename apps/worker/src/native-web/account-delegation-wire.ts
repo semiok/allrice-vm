@@ -1,4 +1,5 @@
 export {
+  dEntryMemberCancelRecord,
   createDEntryDelegationToolInput,
   DEntryDelegationReturnTextLimit,
   DEntryDelegationToolName,

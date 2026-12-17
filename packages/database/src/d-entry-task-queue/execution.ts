@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import type { DEntryTaskTerminalOutcome } from '@allrice/contracts';
 import type { ISql, TransactionSql } from 'postgres';
 import {
   D_ENTRY_DELEGATION_ACTIVE_TASK_LIMIT,
@@ -193,6 +194,22 @@ export function createExecutionMethods(
           readAdmittedSteers(previous.input),
           readAdmittedSteers(ticket.input),
         )
+      )
+        return null;
+      if (
+        to === 'cancelled' &&
+        (previous.source !== 'delegation' ||
+          previous.input.teamReturnToLead === true ||
+          previous.native_operation !== 'dispatch' ||
+          previous.native_attempt_id == null ||
+          previous.input.nativeDispatchScopeId !== previous.native_attempt_id ||
+          previous.native_message_id == null ||
+          previous.native_cursor == null ||
+          previous.native_receipt_id !== previous.native_message_id ||
+          options.receiptId !== previous.native_receipt_id ||
+          options.acceptance?.messageId !== previous.native_message_id ||
+          options.acceptance.cursor !== Number(previous.native_cursor) ||
+          options.terminalTurn === undefined)
       )
         return null;
       if (options.confirmExternalEffects) {
@@ -664,7 +681,7 @@ export function createExecutionMethods(
     async terminal(
       host: DEntryTaskHost,
       ticket: DEntryTaskClaim,
-      outcome: 'succeeded' | 'failed',
+      outcome: DEntryTaskTerminalOutcome,
       receiptId: string,
       acceptance?: DEntryTaskNativeAcceptance,
       terminalTurn?: number,
@@ -673,6 +690,11 @@ export function createExecutionMethods(
       if (
         terminalTurn !== undefined &&
         (!acceptance || !Number.isSafeInteger(terminalTurn) || terminalTurn < 0)
+      )
+        throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
+      if (
+        outcome === 'cancelled' &&
+        (!acceptance || terminalTurn === undefined)
       )
         throw Error('D_ENTRY_TASK_INVALID_RECEIPT');
       if (!ticket.attempt || !receiptId || receiptId.length > 256)

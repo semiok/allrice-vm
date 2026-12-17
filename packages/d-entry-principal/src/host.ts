@@ -28,6 +28,7 @@ import type {} from '@deepseek-ai/dsh-agent';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { API_REMOTE_FORWARDED_EVENTS } from '@deepseek-ai/dsh-api-remotes';
 import type { SessionSummary } from '@deepseek-ai/dsh-api-session-controller/types';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session';
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
 import { TYPERT_REMOTE as Access } from '@deepseek-ai/dsh-api-remote-access/remote';
 import {
@@ -38,7 +39,12 @@ import {
 } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { z } from 'zod';
 import { TYPERT, TYPERT_REMOTE } from '#principal-artifacts';
-import { UuidSchema, type DEntryIdentity } from '@allrice/contracts';
+import {
+  UuidSchema,
+  dEntryMemberCancelRecord,
+  type DEntryIdentity,
+  type DEntryMemberCancelRecord,
+} from '@allrice/contracts';
 import {
   issueSchema,
   pageEventRoles,
@@ -89,7 +95,14 @@ const accountCancelArgs = z.strictObject({
   request: object,
   allriceOccurrence: z.string().min(1).max(256),
   allriceTurnStart: z.number().int().nonnegative(),
+  allriceMemberAttemptId: UuidSchema.optional(),
 });
+
+declare module '@deepseek-ai/dsh-session/types' {
+  interface PluginRecordMap {
+    [dEntryMemberCancelRecord]: DEntryMemberCancelRecord;
+  }
+}
 type TerminalRef = z.infer<typeof terminalRef>;
 type TerminalReservation = {
   ref: TerminalRef;
@@ -423,6 +436,7 @@ function installFollowPublicationPins(ctx: Context) {
   };
   return {
     hold,
+    archivePending: (id: SessionId) => Boolean(roots.get(id)?.writers),
     async withArchiveAuthority<T>(
       id: SessionId,
       signal: AbortSignal,
@@ -2256,6 +2270,7 @@ class PrincipalService extends TypertRemoteService {
       request: rawRequest,
       allriceOccurrence,
       allriceTurnStart,
+      allriceMemberAttemptId,
     } = accountCancelArgs.parse(raw);
     const { request } = cancelArgs.parse({ request: rawRequest });
     const { sessionId } = request;
@@ -2309,20 +2324,39 @@ class PrincipalService extends TypertRemoteService {
         .some(
           (event) =>
             event.type === 'user/message' &&
-            event.data.id === allriceOccurrence,
+            event.data.id === allriceOccurrence &&
+            (allriceMemberAttemptId === undefined ||
+              (event.data.source?.kind === 'user' &&
+                'rpcId' in event.data.source &&
+                event.data.source.principal?.kind === 'allrice-d-entry' &&
+                'scopeId' in event.data.source.principal &&
+                event.data.source.principal.scopeId ===
+                  allriceMemberAttemptId)),
         ) ||
       agents?.get(sessionId) !== agent ||
       agent.status !== 'running' ||
       agent.session.seq !== events.length ||
-      workspace.archivedSessionIds.includes(sessionId)
+      workspace.archivedSessionIds.includes(sessionId) ||
+      (allriceMemberAttemptId !== undefined &&
+        this.publicationPins?.archivePending(sessionId))
     )
       throw notCurrent();
     signal.throwIfAborted();
-    const value = this.ctx.sessionController.cancel(request);
+    const { accepted } = cancelReply.parse(
+      this.ctx.sessionController.cancel(request),
+    );
+    // DSH also uses the user abort cause when archiving. Attribute this
+    // exact native stop separately, in the same synchronous step as cancel.
+    if (accepted && allriceMemberAttemptId !== undefined)
+      appendPluginRecord(agent.session, dEntryMemberCancelRecord, {
+        attemptId: allriceMemberAttemptId,
+        messageId: allriceOccurrence,
+        turnStart: allriceTurnStart,
+      });
     return {
       kind: 'page',
       endpoint: 'session/cancel',
-      value: { accepted: cancelReply.parse(value).accepted },
+      value: { accepted },
       attachments: [],
     };
   }

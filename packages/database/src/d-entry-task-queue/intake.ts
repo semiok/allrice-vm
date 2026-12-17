@@ -88,7 +88,7 @@ function nativePromptAccepted(tx: TransactionSql) {
   ) is true`;
 }
 
-function currentPromptRoot(tx: TransactionSql) {
+function currentQueueRoot(tx: TransactionSql) {
   return tx`exists (
     select 1 from allrice_d_entry_employee_sessions root
     join person_virtual_machines vm on vm.person_id=root.person_id
@@ -140,7 +140,7 @@ function firstPromptSql(
           from allrice_d_entry_task_queue q
           where q.thread_id=${thread} and ${promptPosition(tx)}
             and q.login_session_id=${context.sessionId} and ${visible(tx, context)}
-            and ${currentPromptRoot(tx)}
+            and ${currentQueueRoot(tx)}
             and exists (
               select 1 from allrice_sessions login
               join allrice_users person on person.id=login.user_id and person.status='active'
@@ -1055,7 +1055,7 @@ export function createIntakeMethods(
             from allrice_d_entry_task_queue q
             where q.request_id=${requestId} and q.source='prompt'
               and q.thread_id=${thread} and q.login_session_id=${context.sessionId}
-              and ${visible(tx, context)} and ${currentPromptRoot(tx)}
+              and ${visible(tx, context)} and ${currentQueueRoot(tx)}
           ) admitted on true
           where exists (select 1 from allrice_sessions login
             join allrice_users person on person.id=login.user_id and person.status='active'
@@ -1289,15 +1289,28 @@ export function createIntakeMethods(
       });
     },
 
-    cancel(context: RequestContext, id: string) {
+    async cancel(context: RequestContext, id: string, teamThreadId?: string) {
       if (!context.sessionId || context.actor.type !== 'user') return deny();
       const taskId = UuidSchema.parse(id);
+      const leadThread =
+        teamThreadId === undefined ? undefined : UuidSchema.parse(teamThreadId);
+      const leadWorkspace = context.workspaceId;
+      if (leadThread && !leadWorkspace) return deny();
+      const teamPlugin = leadThread
+        ? await import('../team-task-plugin.ts')
+        : undefined;
+      const scope = leadThread ? { ...context, workspaceId: null } : context;
       return transaction(async (tx) => {
+        if (leadThread)
+          await tx`select set_config('lock_timeout','500ms',true),
+            set_config('statement_timeout','1500ms',true)`;
         const [target] = await tx<
-          { workspace_id: string }[]
-        >`select workspace_id
-          from allrice_d_entry_task_queue q where q.id=${taskId} and ${visible(tx, context)}`;
+          { workspace_id: string; source: Source }[]
+        >`select workspace_id, source
+          from allrice_d_entry_task_queue q where q.id=${taskId} and ${visible(tx, scope)}`;
         if (!target) throw new DataAccessError('not_found');
+        if (Boolean(leadThread) !== (target.source === 'delegation'))
+          return deny();
         if (
           !(
             await readContentPrincipal(
@@ -1305,26 +1318,97 @@ export function createIntakeMethods(
               tx,
               true,
             )
-          )?.writable
+          )?.writable ||
+          (leadThread &&
+            leadWorkspace !== target.workspace_id &&
+            !(await readContentPrincipal(context, tx, true))?.writable)
         )
           return deny();
         if ((await lockQuota(tx, context.actor.id)) === null)
           throw new DataAccessError('not_found');
         const [row] = await tx<
-          { state: DEntryTaskQueueState; steering: boolean }[]
-        >`select q.state, (q.input ? ${steerAttemptKey}) as steering
-          from allrice_d_entry_task_queue q where q.id=${taskId} and ${visible(tx, context)}
+          (Pick<
+            Row,
+            | 'state'
+            | 'source'
+            | 'input'
+            | 'login_session_id'
+            | 'vm_id'
+            | 'native_session_id'
+            | 'employee_instance_id'
+          > & { steering: boolean })[]
+        >`select q.state, q.source, q.input, q.login_session_id, q.vm_id,
+            q.native_session_id, q.employee_instance_id, (q.input ? ${steerAttemptKey}) as steering
+          from allrice_d_entry_task_queue q where q.id=${taskId} and ${visible(tx, scope, !!leadThread)}
+            ${leadThread ? tx`and ${currentQueueRoot(tx)}` : tx``}
           for update of q`;
         if (!row) throw new DataAccessError('not_found');
-        if (row.state === queueTransitions.cancel.to)
-          return 'cancelled' as const;
-        if (row.state !== queueTransitions.cancel.from[0] || row.steering)
-          return 'already_started' as const;
-        const [cancelled] =
-          await tx`update allrice_d_entry_task_queue set state=${queueTransitions.cancel.to}, updated_at=clock_timestamp()
+        if (leadThread && leadWorkspace && teamPlugin) {
+          const origin = DEntryDelegationOriginSchema.safeParse(
+            row.input.delegation,
+          );
+          if (
+            row.source !== 'delegation' ||
+            row.input.teamReturnToLead === true ||
+            row.login_session_id !== context.sessionId ||
+            !origin.success ||
+            origin.data.nativeSessionId === row.native_session_id
+          )
+            return deny();
+          // The task's recorded issuing Run must belong to the exact lead
+          // root and login. A member or another private root cannot cancel it.
+          const [lead] = await tx<{ employee_instance_id: string }[]>`
+            select q.employee_instance_id from allrice_d_entry_task_queue q
+            where q.id=${origin.data.runId} and q.thread_id=${leadThread}
+              and q.workspace_id=${leadWorkspace} and q.vm_id=${row.vm_id}
+              and q.native_session_id=${origin.data.nativeSessionId}
+              and q.employee_instance_id<>${row.employee_instance_id}
+              and q.source='prompt' and q.login_session_id=${row.login_session_id}
+              and q.native_message_id is not null
+              and ${visible(tx, context, true)} and ${currentQueueRoot(tx)}
+            for share of q nowait`;
+          if (!lead) return deny();
+          if (
+            !(await teamPlugin.readTeamTaskPluginGrant(
+              tx,
+              {
+                organizationId: context.organizationId,
+                personId: context.actor.id,
+                workspaceId: leadWorkspace,
+                employeeInstanceId: lead.employee_instance_id,
+              },
+              true,
+            ))
+          )
+            return deny();
+        } else if (row.source === 'delegation') return deny();
+        const settled =
+          row.state === queueTransitions.cancel.to
+            ? ('cancelled' as const)
+            : row.state !== queueTransitions.cancel.from[0] || row.steering
+              ? ('already_started' as const)
+              : undefined;
+        if (!leadThread && settled) return settled;
+        const [receipt] = await tx<{ authorized: boolean; changed: boolean }[]>`
+          with authority as materialized (
+            select ${
+              leadThread
+                ? tx`exists (select 1 from allrice_sessions
+                    where id=${context.sessionId} and user_id=${context.actor.id}
+                      and revoked_at is null and expires_at>clock_timestamp())`
+                : tx`true`
+            } as authorized
+          ), changed as (
+            update allrice_d_entry_task_queue
+            set state=${queueTransitions.cancel.to}, updated_at=clock_timestamp()
           where id=${taskId} and source<>'goal' and state=${sqlState(tx, queueTransitions.cancel.from[0])}
-            and not (input ? ${steerAttemptKey}) returning id`;
-        if (!cancelled) return 'already_started' as const;
+              and not (input ? ${steerAttemptKey})
+              and (select authorized from authority)
+            returning id
+          )
+          select authorized, exists (select 1 from changed) as changed from authority`;
+        if (!receipt?.authorized) return deny();
+        if (!receipt.changed) return settled ?? 'already_started';
         await stageDEntryTaskWake(tx, {
           personId: context.actor.id,
           kind: 'settled',

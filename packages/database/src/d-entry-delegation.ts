@@ -663,7 +663,11 @@ export async function readDEntryDelegationTeamMembers(
   tx: TransactionSql,
   host: Pick<DEntryAccountHostKey, 'vmId' | 'personId' | 'organizationId'>,
   leadNativeSessionId: string,
-  options: { targetThreadId?: string | undefined; firstTaskId?: string } = {},
+  options: {
+    targetThreadId?: string | undefined;
+    firstTaskId?: string;
+    cancellationLoginId?: string | undefined;
+  } = {},
   check?: () => void,
 ) {
   const query = tx<
@@ -671,8 +675,27 @@ export async function readDEntryDelegationTeamMembers(
       id: string;
       state: DEntryTaskQueueState;
       description: string;
+      canCancel: boolean;
     })[]
   >`select q.id,q.state,${participantColumns(tx)},
+      ${
+        options.cancellationLoginId
+          ? tx`q.login_session_id=${options.cancellationLoginId}
+            and q.state in ('queued','running')
+            and exists (
+              select 1 from allrice_d_entry_task_queue issuer
+              where issuer.id=case
+                when pg_input_is_valid(q.input->'delegation'->>'runId','uuid')
+                then (q.input->'delegation'->>'runId')::uuid
+              end
+                and issuer.source='prompt' and issuer.login_session_id=q.login_session_id
+                and issuer.person_id=q.person_id and issuer.organization_id=q.organization_id
+                and issuer.vm_id=q.vm_id and issuer.native_session_id=${leadNativeSessionId}
+                and issuer.employee_instance_id<>q.employee_instance_id
+                and issuer.native_message_id is not null
+            )`
+          : tx`false`
+      } as "canCancel",
       left(coalesce(q.input->'request'->'content'->0->>'text',''),1000) as description
     from allrice_d_entry_task_queue q
     join allrice_d_entry_employee_sessions n on n.thread_id=q.thread_id
@@ -698,19 +721,21 @@ export async function readDEntryDelegationTeamMembers(
   if (options.targetThreadId) {
     const page = await query;
     check?.();
-    for (const row of page)
+    for (const { canCancel, ...row } of page)
       tasks.push({
         ...participantView(row),
         description: row.description.slice(0, 1000),
+        ...(canCancel && { canCancel: true }),
       });
     return tasks;
   }
   for await (const page of query.cursor(64)) {
     check?.();
-    for (const row of page)
+    for (const { canCancel, ...row } of page)
       tasks.push({
         ...participantView(row),
         description: row.description.slice(0, 1000),
+        ...(canCancel && { canCancel: true }),
       });
   }
   return tasks;
@@ -949,7 +974,10 @@ export async function readDEntryDelegationTeam(
         tx,
         host,
         lead.nativeSessionId,
-        { targetThreadId: read?.targetThreadId },
+        {
+          targetThreadId: read?.targetThreadId,
+          cancellationLoginId: delegated ? undefined : context.sessionId,
+        },
         check,
       );
       const metrics = await readDelegationTaskMetrics(tx, host, [
