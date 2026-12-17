@@ -2686,12 +2686,14 @@ export async function apply(ctx: Context, config: Configuration) {
         request: GenerateOptions,
         automationInputId?: string,
         active?: AbortSignal,
+        personalMemoryInput?: string,
       ) =>
         brandMedia.prepare(
           request,
           joinContextSections,
           automationInputId,
           active,
+          personalMemoryInput,
         ),
       brandMediaSearchGrant: brandMedia.searchGrant,
     }),

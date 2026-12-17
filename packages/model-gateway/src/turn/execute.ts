@@ -10,10 +10,11 @@ import {
 import { LlmError } from '@deepseek-ai/dsh-llm';
 import type { StreamChunk } from '@deepseek-ai/dsh-llm';
 import {
+  brandMediaMemoryDigest,
   ModelGatewayError,
-  MODEL_BRAND_MEDIA_MEMORY_FIELD,
   MODEL_BRAND_MEDIA_MEMORY_HEADER,
   MODEL_GATEWAY_CONTRACT_VERSION,
+  projectBrandMediaMemory,
 } from '../contract.ts';
 import type {
   GatewayModelInput,
@@ -95,62 +96,6 @@ function projectMaterialLocators(
 
 type SealPhase = 'pre' | 'reader' | 'post';
 type ReadSealedContext = () => Promise<string | undefined>;
-const memoryDigest = (document: string) =>
-  'sha256:' + createHash('sha256').update(document).digest('hex');
-const emptyMemoryDigest = memoryDigest('');
-
-function projectBrandMediaMemory(
-  messages: GatewayModelInput['messages'],
-  sealed: string | undefined,
-) {
-  if (!messages.some((message) => MODEL_BRAND_MEDIA_MEMORY_FIELD in message))
-    return messages;
-  const withheldCalls = new Set<string>();
-  const withheldTools = new Set<string>();
-  return messages.flatMap((received): GatewayModelInput['messages'] => {
-    const { [MODEL_BRAND_MEDIA_MEMORY_FIELD]: digest, ...message } =
-      received as typeof received & {
-        [MODEL_BRAND_MEDIA_MEMORY_FIELD]?: unknown;
-      };
-    if (message.role === 'assistant') {
-      withheldCalls.clear();
-      const remove =
-        digest !== undefined &&
-        digest !== emptyMemoryDigest &&
-        digest !== sealed;
-      for (const block of message.content) {
-        if (block.type !== 'tool-call') continue;
-        if (remove) {
-          withheldCalls.add(block.id);
-          withheldTools.add(block.name);
-        } else {
-          withheldTools.delete(block.name);
-        }
-      }
-      return remove ? [] : [message];
-    }
-    if (message.role === 'user') {
-      const source = message.source as
-        { kind: string; form?: string; summary?: string } | undefined;
-      if (
-        source?.kind === 'repeat-tool-reminder' &&
-        source.form === 'notice' &&
-        typeof source.summary === 'string'
-      ) {
-        const separator = source.summary.lastIndexOf(' × ');
-        if (
-          separator >= 0 &&
-          withheldTools.has(source.summary.slice(0, separator))
-        )
-          return [];
-      }
-    }
-    return message.role === 'tool' && withheldCalls.has(message.toolCallId)
-      ? []
-      : [message];
-  });
-}
-
 type TrustedContextReader = NonNullable<
   ModelGatewayOptions['readTrustedContext']
 > & {
@@ -714,7 +659,7 @@ export function createModelTurnHandler(
             const sealedMemory = options.authority.recordsBrandMediaMemory?.(
               binding,
             )
-              ? memoryDigest(trustedContext ?? '')
+              ? brandMediaMemoryDigest(trustedContext ?? '')
               : undefined;
             const messages = projectBrandMediaMemory(
               received.messages,

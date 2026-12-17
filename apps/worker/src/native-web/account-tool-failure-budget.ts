@@ -37,6 +37,7 @@ type Step = {
   assistant?: { id: string; seq: SessionSeq };
   calls: Map<ToolCallId, Call>;
   outbound?: GenerateOptions;
+  sealedMemory?: string;
   authority?: readonly (string | undefined)[];
   erasedPrevious?: boolean;
 };
@@ -47,6 +48,7 @@ type Turn = {
   completed?: Step;
   inputs: Set<string>;
   streak?: { invocation: string; failure: string; count: number };
+  erasedStreak?: number;
 };
 
 function digest(value: unknown) {
@@ -91,6 +93,27 @@ function sameModelContext(before: GenerateOptions, after: GenerateOptions) {
     isDeepStrictEqual(before.toolHistory, after.toolHistory) &&
     isDeepStrictEqual(comparableMessages(before), comparableMessages(after))
   );
+}
+
+function recordModelContext(
+  turn: Turn,
+  step: Step,
+  outbound: GenerateOptions,
+  sealedMemory?: string,
+) {
+  const prior = turn.completed;
+  const assistantId = prior?.assistant?.id;
+  step.erasedPrevious = Boolean(
+    prior?.agent === step.agent &&
+    prior?.signal === step.signal &&
+    prior?.outbound &&
+    prior.sealedMemory === sealedMemory &&
+    assistantId &&
+    !outbound.messages.some(({ id }) => id === assistantId) &&
+    sameModelContext(prior.outbound, outbound),
+  );
+  step.outbound = outbound;
+  step.sealedMemory = sealedMemory;
 }
 
 type InFlightTools = {
@@ -198,7 +221,6 @@ export function installAccountToolFailureBudget(
         }
         case 'step/end': {
           const { agent, signal } = step;
-          const calls = [...step.calls.values()];
           if (previous.completed === step) break;
           const prior = previous.completed;
           previous.completed = step;
@@ -207,48 +229,64 @@ export function installAccountToolFailureBudget(
             !signal ||
             signal.aborted ||
             previous.agents.get(agent)?.unknown ||
-            !calls.length ||
-            calls.some((call) => call.result?.failure === undefined) ||
             agent.inbox.nextStep.some((input) => {
               const target = admittedAccountSteerTarget(input);
               return target !== undefined && previous.inputs.has(target);
             })
           ) {
             previous.streak = undefined;
+            previous.erasedStreak = undefined;
             break;
           }
-          const invocation = digest(
-            calls
-              .map(({ name, argumentsDigest }) =>
-                JSON.stringify([name, argumentsDigest]),
-              )
-              .sort(),
-          );
-          const failure = digest(
-            calls
-              .map((call) =>
-                JSON.stringify([
-                  call.name,
-                  call.argumentsDigest,
-                  call.result!.failure,
-                ]),
-              )
-              .sort(),
-          );
-          const streak = previous.streak;
-          const count =
-            streak &&
+          const sameAuthority =
             prior?.agent === agent &&
             prior.signal === signal &&
-            isDeepStrictEqual(prior.authority, step.authority) &&
-            streak.invocation === invocation &&
-            (streak.failure === failure || step.erasedPrevious)
-              ? streak.count + 1
-              : 1;
-          previous.streak = { invocation, failure, count };
+            isDeepStrictEqual(prior.authority, step.authority);
+          // The first confirmed erasure joins two completed steps at the
+          // same context. Count both so cancellation occurs at step 12.
+          previous.erasedStreak =
+            step.erasedPrevious && sameAuthority
+              ? (previous.erasedStreak ?? 1) + 1
+              : undefined;
+          const calls = [...step.calls.values()];
+          if (
+            calls.length &&
+            calls.every((call) => call.result?.failure !== undefined)
+          ) {
+            const invocation = digest(
+              calls
+                .map(({ name, argumentsDigest }) =>
+                  JSON.stringify([name, argumentsDigest]),
+                )
+                .sort(),
+            );
+            const failure = digest(
+              calls
+                .map((call) =>
+                  JSON.stringify([
+                    call.name,
+                    call.argumentsDigest,
+                    call.result!.failure,
+                  ]),
+                )
+                .sort(),
+            );
+            const streak = previous.streak;
+            const count =
+              streak &&
+              sameAuthority &&
+              streak.invocation === invocation &&
+              (streak.failure === failure || step.erasedPrevious)
+                ? streak.count + 1
+                : 1;
+            previous.streak = { invocation, failure, count };
+          } else previous.streak = undefined;
           // The native loop has settled the entire tool batch by step/end
           // and checks the turn's abort signal before entering another step.
-          if (count === noProgressSteps) {
+          if (
+            previous.erasedStreak === noProgressSteps ||
+            previous.streak?.count === noProgressSteps
+          ) {
             agent.cancel(
               { kind: 'hook', reason: noProgressCode },
               { keepInbox: true },
@@ -280,6 +318,7 @@ export function installAccountToolFailureBudget(
       const active = turns.get(agent.session);
       if (active?.number === turn && message.source.kind === 'user') {
         active.streak = undefined;
+        active.erasedStreak = undefined;
         active.completed = undefined;
       }
     },
@@ -402,14 +441,32 @@ export function installAccountToolFailureBudget(
               },
             ],
           };
-        current.erasedPrevious = Boolean(
-          prior.outbound &&
-          !request.messages.some(({ id }) => id === prior.assistant?.id) &&
-          sameModelContext(prior.outbound, outbound),
-        );
       }
-      current.outbound = outbound;
+      recordModelContext(active, current, outbound);
       return outbound;
+    },
+    recordModelMemory(
+      agent: Agent,
+      signal: AbortSignal | undefined,
+      digest: string | undefined,
+      messages: GenerateOptions['messages'],
+    ) {
+      const active = turns.get(agent.session);
+      const step = active?.step;
+      const outbound = step?.outbound;
+      if (
+        !active ||
+        step?.agent !== agent ||
+        step.signal !== signal ||
+        !outbound
+      )
+        return;
+      recordModelContext(
+        active,
+        step,
+        messages === outbound.messages ? outbound : { ...outbound, messages },
+        digest,
+      );
     },
   };
 }

@@ -1998,10 +1998,8 @@ export function installAccountEmployeeToolGuard(
         turn === 'other' &&
         options.teamReturnHistory?.(agent);
       // Keep previously published BrandMedia reader schemas for transcript
-      // stability on automated/mixed/teamReturn turns (matching scheduled
-      // turns): listening/assembled stay empty so outbound requests strip the
-      // tool and approved()/execute() deny execution; the next human turn
-      // re-reads the live grant and crops any revocation immediately.
+      // stability on automated, mixed, and Team return turns. Outbound
+      // requests still strip the reader and execution requires a live grant.
       const retainBrandReader =
         automated || turn === 'mixed' || Boolean(teamReturn);
       const before = agent && options.antCollab?.definitions(agent);
@@ -2014,6 +2012,9 @@ export function installAccountEmployeeToolGuard(
           options.preparedBrandMedia?.(context),
           readSignal,
           humanTools,
+          !special &&
+            turn !== 'mixed' &&
+            agent.session.header.parentSession === undefined,
         ))
       )
         return ctx.systemPrompt.assemble(context);
@@ -4167,8 +4168,18 @@ export function installAccountEmployeeToolGuard(
                 };
             }
           },
-          recordBrandMediaMemory(digest: string) {
-            appendBrandMediaMemory?.(digest);
+          recordBrandMediaMemory(
+            digest: string | undefined,
+            messages?: GenerateOptions['messages'],
+          ) {
+            if (agent && !request.purpose && messages)
+              failures?.recordModelMemory(
+                agent,
+                request.signal,
+                digest,
+                messages,
+              );
+            if (digest) appendBrandMediaMemory?.(digest);
           },
         };
       },
