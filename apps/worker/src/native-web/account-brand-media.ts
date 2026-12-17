@@ -15,6 +15,7 @@ import type {} from '@deepseek-ai/dsh-tool-skill';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import { redactSkillCatalog } from './account-capabilities/skill-history.js';
 import type { AccountBrandMediaGrantReceipt } from './account-capabilities/brand-media-wire.js';
+import { accountHistoryCheckpoint } from './account-capabilities/team-history.js';
 import {
   brandMediaHistoryGrants,
   brandMediaHistoryKey,
@@ -165,7 +166,7 @@ export function createAccountBrandMedia(
   const catalog = new WeakMap<Agent, SkillProviderControl>();
   const assembled = new WeakMap<
     AbortSignal,
-    { agent: Agent; grant: string | null; human: boolean }
+    { agent: Agent; grant: string | null; human: boolean; memory: boolean }
   >();
   const permitted = new WeakMap<AbortSignal, { agent: Agent; grant: string }>();
   const protectedContext = new WeakMap<
@@ -366,6 +367,7 @@ export function createAccountBrandMedia(
       prepared?: AccountBrandMediaGrantReceipt,
       assemblySignal?: AbortSignal,
       human = true,
+      memory = false,
     ) {
       if (signal) {
         assembled.delete(signal);
@@ -379,9 +381,14 @@ export function createAccountBrandMedia(
       active.throwIfAborted();
       const previous = listening.get(agent)?.grant;
       listening.delete(agent);
+      const aiRoot = isAiRoot(agent);
+      const rootMemory =
+        memory && agent.session?.header?.parentSession === undefined;
+      if (signal && rootMemory && !aiRoot && (!readGrant || !human))
+        assembled.set(signal, { agent, grant: null, human: false, memory });
       if (!readGrant) {
         if (previous) catalog.get(agent)?.invalidate();
-        if (readerPublished.has(agent) || isAiRoot(agent)) return false;
+        if (readerPublished.has(agent) || aiRoot) return false;
         // On a cold automated turn, keep the last native header's matching
         // reader schema for presentation. No execution grant is installed.
         const retained = agent.session.requestHeader()?.tools?.some(
@@ -395,7 +402,6 @@ export function createAccountBrandMedia(
         readerPublished.set(agent, Boolean(retained));
         return retained ? mount(agent) : false;
       }
-      const aiRoot = isAiRoot(agent);
       if (!human && !aiRoot) {
         if (previous) catalog.get(agent)?.invalidate();
         readerPublished.set(agent, false);
@@ -404,7 +410,13 @@ export function createAccountBrandMedia(
       const grant = await authority.grant(agent, active, 'assembly', prepared);
       active.throwIfAborted();
       if (previous !== grant) catalog.get(agent)?.invalidate();
-      if (signal) assembled.set(signal, { agent, grant, human });
+      if (signal)
+        assembled.set(signal, {
+          agent,
+          grant,
+          human,
+          memory: rootMemory && !isAiRoot(agent),
+        });
       readerPublished.set(agent, Boolean(grant && !aiRoot));
       if (!grant) return false;
       const changed = aiRoot ? mountWriter(agent) : mount(agent);
@@ -479,6 +491,7 @@ export function createAccountBrandMedia(
       join: typeof joinContextSections,
       automationInputId?: string,
       dispatchSignal?: AbortSignal,
+      personalMemoryInput?: string,
     ) {
       if (request.purpose === 'session-title' && request.sessionId) {
         const agent = ctx.get('agents')?.get(request.sessionId);
@@ -494,17 +507,22 @@ export function createAccountBrandMedia(
         permitted.delete(request.signal);
         aiApprovals.delete(request.signal);
       }
-      const proof =
+      const assembly =
         !request.purpose && request.signal && assembled.get(request.signal);
+      const aiRoot = assembly && isAiRoot(assembly.agent);
+      const proof =
+        assembly && (assembly.human || aiRoot) ? assembly : undefined;
       const caller = dispatchSignal ?? request.signal;
       const signal = caller ? AbortSignal.any([caller, lifetime]) : lifetime;
       const input = proof ? authority.input(proof.agent) : undefined;
-      const currentInput = input
-        ? request.messages.findIndex(
-            ({ id, role, source }) =>
-              id === input && role === 'user' && source?.kind === 'user',
-          )
-        : -1;
+      const findInput = (messageId: string | undefined) =>
+        messageId
+          ? request.messages.findIndex(
+              ({ id, role, source }) =>
+                id === messageId && role === 'user' && source?.kind === 'user',
+            )
+          : -1;
+      const currentInput = findInput(input);
       const lastUserInput =
         currentInput >= 0
           ? currentInput
@@ -553,7 +571,6 @@ export function createAccountBrandMedia(
           permitted.set(request.signal, active);
       }
       const admitted = request.signal && permitted.get(request.signal);
-      const aiRoot = proof && isAiRoot(proof.agent);
       if (aiRoot) {
         const grant = request.signal && admitted;
         if (!grant || !writeTool || !authority.pendingAi)
@@ -592,6 +609,23 @@ export function createAccountBrandMedia(
       // Team may have removed the only visible BrandMedia call. Use the
       // pre-projection messages to decide whether to inspect the native log.
       const historyInput = beforeTeam.get(request) ?? request.messages;
+      function hasPersonalMemoryInput(agent: Agent) {
+        if (!personalMemoryInput) return false;
+        if (findInput(personalMemoryInput) >= 0) return true;
+        const checkpoints = historyInput.flatMap(({ role, source, id }) =>
+          role === 'user' && source?.kind === 'compact-checkpoint' && id
+            ? [id]
+            : [],
+        );
+        if (!checkpoints.length) return false;
+        // Follow the native replacement chain for this turn's committed input.
+        // A checkpoint is sufficient for digest comparison only.
+        const checkpoint = accountHistoryCheckpoint(
+          agent.session,
+          personalMemoryInput,
+        );
+        return checkpoints.some((id) => id === checkpoint);
+      }
       const historyGrant =
         admitted && proof
           ? {
@@ -600,13 +634,18 @@ export function createAccountBrandMedia(
             }
           : undefined;
       const memoryFrames: BrandMediaMemoryFrames | undefined =
-        proof &&
-        proof.human &&
-        proof.agent.id === request.sessionId &&
-        currentInput >= 0 &&
-        !automationInputId
+        assembly &&
+        (assembly.human || assembly.memory) &&
+        assembly.agent.id === request.sessionId &&
+        assembly.agent.session?.header?.parentSession === undefined &&
+        !automationInputId &&
+        (currentInput >= 0 || hasPersonalMemoryInput(assembly.agent))
           ? []
           : undefined;
+      const restoreHistory =
+        proof?.human === true &&
+        memoryFrames !== undefined &&
+        currentInput >= 0;
       const history =
         request.sessionId &&
         (automationInputId ||
@@ -619,8 +658,8 @@ export function createAccountBrandMedia(
                 message.source?.kind ?? '',
               ),
           )) &&
-        ((proof && proof.agent.id === request.sessionId
-          ? proof.agent.session?.snapshotEvents?.()
+        ((assembly && assembly.agent.id === request.sessionId
+          ? assembly.agent.session?.snapshotEvents?.()
           : undefined) ??
           (
             await ctx
@@ -635,13 +674,13 @@ export function createAccountBrandMedia(
               toolNames.includes(name) ||
               isBrandSkillCall(name, args, skillName),
             'brand-media',
-            proof && (historyGrant || memoryFrames)
+            proof && (historyGrant || restoreHistory)
               ? {
                   sessionId: proof.agent.id,
                   grant: historyGrant?.grant ?? null,
                   readTool: readTool.name,
                   dataTools: toolNames,
-                  restoreHistory: memoryFrames !== undefined,
+                  restoreHistory,
                 }
               : undefined,
           )
@@ -659,10 +698,12 @@ export function createAccountBrandMedia(
           message.role === 'assistant'
             ? disclosure?.brandFrames.get(message.id)
             : undefined;
+        const rejectedBrandFrame = frame?.branded && !frame.sameGrant;
         if (
           message.role === 'assistant' &&
           ((request.purpose && !frame?.memoryDigest) ||
-            ((!memoryFrames || (frame?.branded && !frame.sameGrant)) &&
+            (rejectedBrandFrame && memoryFrames && !restoreHistory) ||
+            ((!memoryFrames || rejectedBrandFrame) &&
               usesBrandMediaMemory(frame)))
         )
           withheldFrames.add(message.id);
@@ -697,7 +738,7 @@ export function createAccountBrandMedia(
             sources.set(brandMediaHistoryKey(pin), pin);
       }
       function canRestore(frame: BrandMediaFrame) {
-        if (!memoryFrames || !frame.memoryDigest || frame.unproven)
+        if (!restoreHistory || !frame.memoryDigest || frame.unproven)
           return false;
         if (frame.branded) return frame.sameGrant;
         return (
@@ -723,7 +764,8 @@ export function createAccountBrandMedia(
       );
       const live = new Set<string>();
       const sourceReader =
-        admitted?.agent ?? (memoryFrames && proof ? proof.agent : undefined);
+        proof?.human &&
+        (admitted?.agent ?? (restoreHistory ? proof.agent : undefined));
       if (sourceReader && sources.size) {
         // Leave room for the authenticated control/reference envelope.
         let availableBytes = 44 * 1024;
@@ -872,9 +914,9 @@ export function createAccountBrandMedia(
       }
       const carriedHistory = carried.size ? [...carried.values()] : undefined;
       if (
-        proof &&
+        proof?.human &&
         (historyGrant ||
-          (memoryFrames &&
+          (restoreHistory &&
             carriedHistory &&
             isEmployeeMaterialHistoryCandidate(carriedHistory)))
       )

@@ -21,7 +21,12 @@ import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import LlmRuntime, { HarnessError } from '@deepseek-ai/dsh-llm';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
-import { GatewayLlmAdapter } from '@allrice/model-gateway';
+import {
+  createOwnedModelTransport,
+  GatewayLlmAdapter,
+  ModelGatewayError,
+  type GatewayModelInput,
+} from '@allrice/model-gateway';
 import { CompactionId } from '@deepseek-ai/dsh-compaction';
 import { Context } from '@deepseek-ai/cordis';
 import { GoalId } from '@deepseek-ai/dsh-goal';
@@ -40,17 +45,27 @@ import SessionStore, {
   SessionId,
 } from '@deepseek-ai/dsh-session';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
+import * as ToolSkill from '@deepseek-ai/dsh-tool-skill';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt, {
   joinContextSections,
 } from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime, {
   defineTool,
+  TOOL_RUNTIME_SCHEDULER,
   type ToolExecutionInput,
 } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
-import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.js';
+import {
+  MODEL_BRAND_MEDIA_MEMORY_FIELD,
+  MODEL_BRAND_MEDIA_MEMORY_HEADER,
+} from '../../../../packages/model-gateway/src/contract.js';
+import {
+  deferred,
+  gatewayFixture,
+  upstreamFixture,
+} from '../../../../packages/model-gateway/src/gateway.fixture.js';
 import {
   AccountToolLeaseUnconfirmedError,
   createAccountToolLeases,
@@ -5342,8 +5357,21 @@ it.each(['reported error', 'uncertain delegation'] as const)(
   },
 );
 
+const nativeToolStepScenarios = [
+  'corrected',
+  'erased',
+  'changed-hidden',
+  'steered',
+  'successful',
+  'alternating',
+  'gateway-erased',
+  'model-error',
+  'tool-recovery',
+  'completed',
+] as const;
+
 async function exerciseNativeToolSteps(
-  scenario: 'corrected' | 'erased' | 'changed-hidden' | 'steered',
+  scenario: (typeof nativeToolStepScenarios)[number],
 ) {
   const ctx = new Context();
   const root = await mkdtemp(join(tmpdir(), 'allrice-tool-recovery-loop-'));
@@ -5351,6 +5379,17 @@ async function exerciseNativeToolSteps(
   const name = 'mcp__fixture__lookup';
   const execute = vi.fn(async () => 'corrected lookup');
   const erased = scenario !== 'corrected';
+  const gatewayErases =
+    scenario === 'gateway-erased' || scenario === 'model-error';
+  const succeeds = [
+    'successful',
+    'alternating',
+    'gateway-erased',
+    'model-error',
+    'tool-recovery',
+    'completed',
+  ].includes(scenario);
+  const sealedMemory = 'sha256:' + 'a'.repeat(64);
   const invalidCalls = 14;
   let failures = 0;
   let driver: Agent;
@@ -5369,6 +5408,15 @@ async function exerciseNativeToolSteps(
     await ctx.plugin(AgentLoop, {});
     await ctx.plugin(RepeatToolReminder, {});
     const budget = installAccountToolFailureBudget(ctx);
+    if (scenario === 'tool-recovery') {
+      const scheduler = ctx.tools[TOOL_RUNTIME_SCHEDULER];
+      const dispatch = scheduler.dispatch;
+      vi.spyOn(scheduler, 'dispatch').mockImplementation((exec) =>
+        requests === 12
+          ? Promise.reject(Error('Fixture scheduler interrupted'))
+          : dispatch(exec),
+      );
+    }
     if (erased)
       ctx.on(
         'agent/pre-step',
@@ -5400,6 +5448,7 @@ async function exerciseNativeToolSteps(
           render: (_args, value) => [{ type: 'text', text: value }],
         },
         async execute({ query }) {
+          if (succeeds) return execute();
           if (erased) {
             failures++;
             if (scenario === 'steered' && failures === 12)
@@ -5438,7 +5487,23 @@ async function exerciseNativeToolSteps(
       'fetch',
       vi.fn(async () => {
         const index = ++requests;
-        const id = ToolCallId(randomUUID());
+        const headers = gatewayErases
+          ? { [MODEL_BRAND_MEDIA_MEMORY_HEADER]: sealedMemory }
+          : undefined;
+        if (scenario === 'model-error' && index === 12)
+          return new Response(
+            JSON.stringify({
+              type: 'finish',
+              reason: {
+                kind: 'error',
+                failure: {
+                  code: 'FIXTURE_MODEL_ERROR',
+                  message: 'Fixture model stream failed',
+                },
+              },
+            }) + '\n',
+            { headers },
+          );
         const args = JSON.stringify({
           query: erased
             ? scenario === 'changed-hidden' && index >= 12
@@ -5452,8 +5517,13 @@ async function exerciseNativeToolSteps(
               ? 'probe-' + index
               : 'revised',
         });
+        const batches =
+          (scenario === 'alternating' && index % 2 === 0) ||
+          (scenario === 'tool-recovery' && index === 12)
+            ? [args, JSON.stringify({ query: 'supplement' })]
+            : [args];
         const frames =
-          index > invalidCalls + 1
+          index > invalidCalls + 1 || (scenario === 'completed' && index === 12)
             ? [
                 { type: 'block-start', index: 0, blockType: 'text' },
                 { type: 'text-delta', index: 0, text: 'recovered' },
@@ -5465,23 +5535,34 @@ async function exerciseNativeToolSteps(
                 { type: 'finish', reason: { kind: 'stop' } },
               ]
             : [
-                { type: 'block-start', index: 0, blockType: 'tool-call' },
-                {
-                  type: 'tool-call-delta',
-                  index: 0,
-                  id,
-                  name,
-                  argumentsDelta: args,
-                },
-                {
-                  type: 'block-end',
-                  index: 0,
-                  block: { type: 'tool-call', id, name, arguments: args },
-                },
+                ...batches.flatMap((argumentsJson, index) => {
+                  const id = ToolCallId(randomUUID());
+                  return [
+                    { type: 'block-start', index, blockType: 'tool-call' },
+                    {
+                      type: 'tool-call-delta',
+                      index,
+                      id,
+                      name,
+                      argumentsDelta: argumentsJson,
+                    },
+                    {
+                      type: 'block-end',
+                      index,
+                      block: {
+                        type: 'tool-call',
+                        id,
+                        name,
+                        arguments: argumentsJson,
+                      },
+                    },
+                  ];
+                }),
                 { type: 'finish', reason: { kind: 'tool-calls' } },
               ];
         return new Response(
           frames.map((frame) => JSON.stringify(frame)).join('\n') + '\n',
+          { headers },
         );
       }),
     );
@@ -5500,17 +5581,47 @@ async function exerciseNativeToolSteps(
         resolveCallReference: async () => 'a'.repeat(43),
         ...(erased && {
           async prepareTeamModelRequest(request: GenerateOptions) {
+            const agent = ctx.agents.get(request.sessionId!)!;
             return {
-              request: {
-                ...request,
-                messages: request.messages.filter(
-                  ({ role }) => role !== 'assistant' && role !== 'tool',
-                ),
-              },
+              request: gatewayErases
+                ? request
+                : {
+                    ...request,
+                    messages: request.messages.filter(
+                      ({ role }) => role !== 'assistant' && role !== 'tool',
+                    ),
+                  },
               completeRequest(outbound: GenerateOptions) {
-                const agent = ctx.agents.get(request.sessionId!);
-                return budget.projectRequest(agent!, outbound, []);
+                return budget.projectRequest(agent, outbound, []);
               },
+              recordBrandMediaMemory(
+                digest: string | undefined,
+                messages: GenerateOptions['messages'],
+              ) {
+                budget.recordModelMemory(
+                  agent,
+                  request.signal,
+                  digest,
+                  messages,
+                );
+              },
+            };
+          },
+        }),
+        ...(gatewayErases && {
+          async prepareBrandMediaModelRequest(request: GenerateOptions) {
+            return {
+              request,
+              memoryFrames: request.messages.flatMap((message) =>
+                message.role === 'assistant'
+                  ? [
+                      {
+                        messageId: message.id,
+                        digest: 'sha256:' + 'b'.repeat(64),
+                      },
+                    ]
+                  : [],
+              ),
             };
           },
         }),
@@ -5521,13 +5632,81 @@ async function exerciseNativeToolSteps(
       agentOptions: { provider: 'fixture', model: 'model' },
     });
     driver = agent;
+    const cancel = vi.spyOn(agent, 'cancel');
     agent.send(input, 'next-turn', true);
     await agent.whenIdle();
     const events = agent.session.snapshotEvents();
-    if (scenario === 'erased') {
+    if (
+      scenario === 'model-error' ||
+      scenario === 'tool-recovery' ||
+      scenario === 'completed'
+    ) {
       expect(requests).toBe(12);
-      expect(failures).toBe(12);
-      expect(execute).not.toHaveBeenCalled();
+      expect(execute).toHaveBeenCalledTimes(11);
+      expect(events.filter(({ type }) => type === 'step/end')).toHaveLength(12);
+      expect(cancel).not.toHaveBeenCalled();
+      if (scenario === 'model-error') {
+        expect(events).toContainEqual(
+          expect.objectContaining({
+            type: 'assistant/attempt',
+            data: expect.objectContaining({ step: 12 }),
+          }),
+        );
+        expect(events.at(-1)).toMatchObject({
+          type: 'turn/end',
+          data: {
+            reason: { kind: 'error', error: { code: 'FIXTURE_MODEL_ERROR' } },
+          },
+        });
+      } else if (scenario === 'tool-recovery') {
+        expect(
+          events
+            .filter(
+              (event): event is SessionEvent<'tool/result'> =>
+                event.type === 'tool/result',
+            )
+            .filter(({ data }) => data.step === 12),
+        ).toMatchObject([
+          { data: { error: { code: 'TOOL_OUTCOME_UNKNOWN' } } },
+          { data: { error: { code: 'TOOL_NOT_STARTED' } } },
+        ]);
+        expect(events.at(-1)).toMatchObject({
+          type: 'turn/end',
+          data: {
+            reason: {
+              kind: 'error',
+              error: { message: 'Fixture scheduler interrupted' },
+            },
+          },
+        });
+      } else
+        expect(events.at(-1)).toMatchObject({
+          type: 'turn/end',
+          data: { reason: { kind: 'completed' } },
+        });
+      return;
+    }
+    if (erased && scenario !== 'steered') {
+      expect(requests).toBe(12);
+      if (succeeds) {
+        const callCount = scenario === 'alternating' ? 18 : 12;
+        expect(execute).toHaveBeenCalledTimes(callCount);
+        expect(
+          events.filter(({ type }) => type === 'tool/result'),
+        ).toMatchObject(
+          Array.from({ length: callCount }, () => ({
+            data: { message: { isError: false } },
+          })),
+        );
+      } else {
+        expect(failures).toBe(12);
+        expect(execute).not.toHaveBeenCalled();
+      }
+      expect(events.filter(({ type }) => type === 'step/end')).toHaveLength(12);
+      expect(cancel).toHaveBeenCalledExactlyOnceWith(
+        { kind: 'hook', reason: 'ACCOUNT_STEP_NO_PROGRESS' },
+        { keepInbox: true },
+      );
       expect(events.at(-1)).toMatchObject({
         type: 'turn/end',
         data: {
@@ -5577,9 +5756,336 @@ async function exerciseNativeToolSteps(
   }
 }
 
-it.for(['corrected', 'erased', 'changed-hidden', 'steered'] as const)(
+it.for(nativeToolStepScenarios)(
   'counts completed steps in the native DSH loop (%s)',
   exerciseNativeToolSteps,
+);
+
+it.for([
+  ['delegation', 'current', false],
+  ['team return', 'current', false],
+  ['team return', 'deleted', false],
+  ['delegation', 'current', true],
+  ['delegation', 'changed', true],
+  ['delegation', 'deleted', true],
+] as const)(
+  'projects the next native Skill step through the sealed Worker gateway (%s, %s memory, compacted %s)',
+  async ([turnKind, memoryState, compacted]) => {
+    const ctx = new Context();
+    const root = await mkdtemp(join(tmpdir(), 'allrice-memory-replay-'));
+    const lifetime = new AbortController();
+    const received: GatewayModelInput[] = [];
+    const memory = 'Employee personal memory';
+    const skillName =
+      turnKind === 'delegation' ? 'campaign-plan' : 'doc-coauthoring';
+    const skillBody = 'Authorized native Skill content';
+    const callId = ToolCallId('native-skill-call');
+    const route = { provider: 'fixture', model: 'model' };
+    const frame = {
+      type: 'tool-call' as const,
+      name: 'skill',
+      id: callId,
+      arguments: JSON.stringify({ name: skillName }),
+    };
+    const upstream = await upstreamFixture();
+    const transport = createOwnedModelTransport('memory-replay-fixture');
+    const endpoint = upstream.url + '/v1/chat/completions';
+    const memoryIndex = () => {
+      if (!upstream.requests.length || memoryState === 'current') return memory;
+      return memoryState === 'changed' ? 'Revised employee memory' : '';
+    };
+    const gateway = await gatewayFixture({
+      authority: {
+        async assertCall(_call, signal) {
+          signal.throwIfAborted();
+        },
+        async authorizeUsage(context) {
+          return {
+            personId: context.actor.id,
+            organizationId: context.organizationId,
+          };
+        },
+        async confirmOwnerStopped() {
+          throw new ModelGatewayError('AUTHORIZATION_DENIED');
+        },
+        recordsBrandMediaMemory: () => true,
+      },
+      readTrustedContext: async () => memoryIndex(),
+      async withTrustedContext(_binding, _signal, _authority, dispatch) {
+        await dispatch(memoryIndex());
+      },
+      provider: {
+        fetchOwned: transport.fetchOwned,
+        classify: (request) =>
+          (request instanceof Request ? request.url : String(request)) ===
+          endpoint
+            ? { kind: 'model', protocol: 'openai-chat-completions' }
+            : null,
+        async *stream(_binding, input, signal) {
+          received.push(input);
+          await (
+            await fetch(endpoint, {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify(input),
+              signal,
+            })
+          ).text();
+          if (received.length !== 1) {
+            yield { type: 'finish', reason: { kind: 'stop' } };
+            return;
+          }
+          yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+          yield {
+            type: 'tool-call-delta',
+            index: 0,
+            id: callId,
+            name: frame.name,
+            argumentsDelta: frame.arguments,
+          };
+          yield { type: 'block-end', index: 0, block: frame };
+          yield { type: 'finish', reason: { kind: 'tool-calls' } };
+        },
+      },
+    });
+    try {
+      await ctx.plugin(AgentRegistry);
+      await ctx.plugin(jsonl, { root, compression: 'none' });
+      await ctx.plugin(SessionStore);
+      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SystemPrompt, {});
+      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(SkillRegistry, {});
+      ctx.provide('workingDirectory', {
+        ensure: async () => root,
+      } as unknown as Context['workingDirectory']);
+      await ctx.plugin(LlmRuntime);
+      await ctx.plugin(AgentLoop, {});
+      await ctx.plugin(ToolSkill, {});
+      const skill = ctx.tools.get('skill');
+      expect(skill).toBeDefined();
+      ctx.skills.register({
+        name: skillName,
+        description: 'Fixture skill',
+        content: skillBody,
+        source: 'custom',
+      });
+      const owner = new URL(
+        '../../dsh/allrice-native-web-owner.mjs',
+        import.meta.url,
+      );
+      const { observeDelegatedInputs } = (await import(owner.href)) as {
+        observeDelegatedInputs(ctx: Context): {
+          personalMemoryInput(id: string): string | undefined;
+          brandMediaOrigin(
+            id: string,
+            phase: 'dispatch',
+          ): { messageId: string } | null;
+        };
+      };
+      const origins = observeDelegatedInputs(ctx);
+      function nativeInput(text: string, steerTargetMessageId?: string) {
+        return createUserMessage({
+          source: {
+            kind: 'user',
+            rpcId: randomUUID(),
+            principal: {
+              kind: 'allrice-d-entry',
+              scopeId: randomUUID(),
+              ...(steerTargetMessageId && { steerTargetMessageId }),
+            },
+          } as Parameters<typeof createUserMessage>[0]['source'],
+          content: [{ type: 'text', text }],
+        });
+      }
+      const input = nativeInput('Complete the team task.');
+      const steer = nativeInput(
+        'Continue with updated instructions.',
+        input.id,
+      );
+      const compactionId = CompactionId('current-turn-compaction');
+      const checkpoint = createUserMessage({
+        source: { kind: 'compact-checkpoint', compactionId },
+        content: [{ type: 'text', text: 'Summary of the current team task' }],
+      });
+      if (compacted) {
+        ctx.on(
+          'tools/result',
+          (exec, result) => {
+            if (exec.callId === callId && !result.isError)
+              exec.agent?.steer(steer);
+          },
+          { global: true },
+        );
+        ctx.on(
+          'agent/pre-step',
+          ({ agent, turn, step }, next) => {
+            if (step === 2) {
+              const session = agent.session;
+              const source = session
+                .snapshotEvents()
+                .filter(
+                  (event): event is SessionEvent<'user/message'> =>
+                    event.type === 'user/message',
+                )
+                .find(({ data }) => data.id === input.id)!;
+              const range = { start: source.seq, end: source.seq };
+              const opened = session.append('compaction/start', {
+                compactionId,
+                turn,
+              });
+              const summary = session.append('compaction/summary', {
+                compactionId,
+                ...route,
+                summary: [...checkpoint.content],
+                rawOutput: [...checkpoint.content],
+                shadowedRange: range,
+                shadowedSeqs: [source.seq],
+                shadowedTokenCount: 1,
+              });
+              session.append('user/message', checkpoint, {
+                surfaceOp: {
+                  op: 'replace',
+                  startSeq: range.start,
+                  endSeq: range.end,
+                },
+                sourceEventSeqs: [opened.seq, summary.seq, source.seq],
+              });
+              session.append('compaction/end', { compactionId, turn });
+            }
+            return next();
+          },
+          { global: true },
+        );
+      }
+      const grant = vi.fn(async () => null);
+      const read = vi.fn();
+      const brandMedia = createAccountBrandMedia(
+        ctx,
+        {
+          input: (agent) =>
+            origins.brandMediaOrigin(agent.id, 'dispatch')?.messageId,
+          grant,
+          read,
+        },
+        lifetime.signal,
+        accountBrandMediaDescriptor,
+      );
+      const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
+        admitted: () => new Map([['skill', skill!]]),
+        delegationDepthOf: () => (turnKind === 'delegation' ? 1 : 0),
+        readToolTurn: () => 'other',
+        teamReturnHistory: () =>
+          turnKind === 'team return'
+            ? { notice: input, claims: {} }
+            : undefined,
+        subagents: {
+          authority: createAccountSubagentAuthority(ctx, async () => null),
+          definitions: new Map(),
+        },
+        brandMedia,
+        appendAccountHistory: (session, record) =>
+          appendPluginRecord(session, accountHistoryRecord, record),
+        joinContextSections,
+        readCurrent: async () => ({
+          binding: {} as DEntryEmployeeSessionBinding,
+          revoked: lifetime.signal,
+        }),
+        current: new AsyncLocalStorage(),
+        lifetime: lifetime.signal,
+      });
+      const prepareBrandMediaModelRequest = vi.fn((request: GenerateOptions) =>
+        brandMedia.prepare(
+          request,
+          joinContextSections,
+          undefined,
+          undefined,
+          origins.personalMemoryInput(request.sessionId!),
+        ),
+      );
+      ctx.llm.registerAdapter(
+        ['fixture'],
+        new GatewayLlmAdapter(gateway.url + '/v1/stream', undefined, {
+          ...route,
+          modelInfo: {
+            provider: route.provider,
+            id: route.model,
+            name: 'Fixture',
+            toolUpdate: 'in-history',
+          },
+          resolveCallReference: async () => 'a'.repeat(43),
+          prepareTeamModelRequest,
+          prepareBrandMediaModelRequest,
+        }),
+      );
+      const { agent } = await ctx.agents.create({
+        sessionId: SessionId(randomUUID()),
+        agentOptions: route,
+      });
+      agent.send(input, 'next-turn', true);
+      await agent.whenIdle();
+
+      expect(received).toHaveLength(2);
+      expect(upstream.requests).toHaveLength(2);
+      expect(gateway.errors).toEqual([]);
+      const events = agent.session.snapshotEvents();
+      expect(events.at(-1)).toMatchObject({
+        type: 'turn/end',
+        data: { reason: { kind: 'completed' } },
+      });
+      const assistant = events.find(
+        (event): event is SessionEvent<'assistant/message'> =>
+          event.type === 'assistant/message',
+      )?.data.message;
+      const result = events.find(
+        (event): event is SessionEvent<'tool/result'> =>
+          event.type === 'tool/result',
+      )?.data.message;
+      expect(result, JSON.stringify(result?.content)).toMatchObject({
+        toolCallId: callId,
+        isError: false,
+      });
+      expect(JSON.stringify(result)).toContain(skillBody);
+      const digest =
+        'sha256:' + createHash('sha256').update(memory).digest('hex');
+      const guestSecond =
+        await prepareBrandMediaModelRequest.mock.results[1]?.value;
+      if (compacted) {
+        const offeredIds =
+          prepareBrandMediaModelRequest.mock.calls[1]?.[0].messages.map(
+            ({ id }) => id,
+          );
+        expect(offeredIds).toContain(checkpoint.id);
+        expect(offeredIds).toContain(steer.id);
+        expect(offeredIds).not.toContain(input.id);
+      }
+      expect(guestSecond?.memoryFrames).toEqual([
+        { messageId: assistant?.id, digest },
+      ]);
+      expect(guestSecond?.request.messages).toEqual(
+        expect.arrayContaining([assistant, result]),
+      );
+      expect(grant).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+      const second = received[1]!;
+      const pair = second.messages.filter(
+        ({ id }) => id === assistant?.id || id === result?.id,
+      );
+      expect(pair).toEqual(
+        memoryState === 'current' ? [assistant, result] : [],
+      );
+      expect(JSON.stringify(second)).not.toContain(
+        MODEL_BRAND_MEDIA_MEMORY_FIELD,
+      );
+    } finally {
+      lifetime.abort();
+      await ctx.fiber.dispose();
+      await gateway.close();
+      await transport.close();
+      await upstream.close();
+      await rm(root, { recursive: true, force: true });
+    }
+  },
 );
 
 it.for([

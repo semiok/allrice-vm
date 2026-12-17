@@ -12648,6 +12648,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const offRuntime = startDraftPromptRuntime();
           const creationsBeforeOff = explicitCreates.length;
           const replayAttempts: string[] = [];
+          let replayRequest: PlaywrightRequest | undefined;
           const denyFirst = async (route: Route) => {
             const data = route.request().postDataJSON();
             if (isCreation(route.request())) {
@@ -12667,6 +12668,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               )
                 return route.fulfill({ status: 404 });
               replayAttempts.push(data.selection.threadId);
+              replayRequest = route.request();
             }
             return route.fallback();
           };
@@ -12682,11 +12684,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(await offSwitch.getAttribute('aria-checked')).toBe('false');
             expect(explicitCreates).toHaveLength(creationsBeforeOff);
             expect(replayAttempts).toHaveLength(1);
+            // The fixture records creation before publishing the admitted root.
+            const replayPublication = page.waitForResponse(
+              (reply) => reply.request() === replayRequest,
+              { timeout: 15_000 },
+            );
+            void replayPublication.catch(() => {});
             await replay.click();
+            expect((await replayPublication).status()).toBe(200);
             await expect.poll(() => replayAttempts.length).toBe(2);
             await expect
               .poll(() => explicitCreates.length)
               .toBe(creationsBeforeOff + 1);
+            await page.waitForURL(
+              (url) => url.searchParams.get('threadId') === replayAttempts[0],
+              { waitUntil: 'commit', timeout: 15_000 },
+            );
           } finally {
             await page.unroute(selectUrl, denyFirst);
           }
@@ -12695,7 +12708,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .toBe(creationsBeforeOff + 1);
           const offRoot = explicitCreates.at(-1)!;
           expect(replayAttempts).toEqual([offRoot.threadId, offRoot.threadId]);
-          await waitForThreadAddress(offRoot.threadId);
           await expectDraftTeamMode(offRoot.nativeSessionId, false);
           await page
             .locator(`[data-conversation-session="${offRoot.nativeSessionId}"]`)

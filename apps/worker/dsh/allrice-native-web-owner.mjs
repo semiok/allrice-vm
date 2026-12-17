@@ -3031,6 +3031,21 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     // cursor become available only after assembly, before model dispatch.
     return phase === 'assembly' ? state.stop.signal : antOrigin(id);
   }
+  function personalMemoryInput(id) {
+    const agent = liveAgent(id);
+    if (!agent || agent.status !== 'running') return;
+    const session = original(agent.session);
+    const state = turns.get(session);
+    if (
+      !isNativeOrdinaryRoot(session.header) ||
+      state?.firstInput !== 'prompt' ||
+      state.automatedInput
+    )
+      return;
+    // The first committed prompt identifies the memory context across steers.
+    // BrandMedia access still requires its own single-claim origin.
+    return state.inputs[0]?.prompts[0]?.messageId;
+  }
   function toolTurn(id) {
     const agent = liveAgent(id);
     const state = agent && turns.get(original(agent.session));
@@ -3112,6 +3127,7 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     searchOrigin,
     antOrigin,
     brandMediaOrigin,
+    personalMemoryInput,
     toolTurn,
     automationInput(id) {
       const agent = liveAgent(id);
@@ -4723,6 +4739,9 @@ export function applyNativeWebOwner(
                         request.signal
                           ? globalThis.AbortSignal.any([request.signal, signal])
                           : signal,
+                        !request.purpose && request.sessionId
+                          ? delegations.personalMemoryInput(request.sessionId)
+                          : undefined,
                       )),
                   prepareTeamModelRequest: account?.prepareTeamModelRequest
                     ? async (request) => {

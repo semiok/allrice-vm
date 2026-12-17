@@ -53,7 +53,7 @@ const wire = brandMediaTools[0].dshWireName;
 const { skillName } = accountBrandMediaDescriptor;
 const vocationalWire = 'mcp__allrice__vocational_wechat_article_search';
 
-it('recognizes the first claimed native prompt before its journal receipt and excludes mixed schedule input', async () => {
+it('keeps the committed memory input across native steers while BrandMedia requires one claim', async () => {
   const url = new URL(
     '../../dsh/allrice-native-web-owner.mjs',
     import.meta.url,
@@ -61,6 +61,7 @@ it('recognizes the first claimed native prompt before its journal receipt and ex
   const { observeDelegatedInputs } = (await import(url.href)) as {
     observeDelegatedInputs(scope: object): {
       brandMediaOrigin(id: string, phase: 'assembly' | 'dispatch'): unknown;
+      personalMemoryInput(id: string): string | undefined;
     };
   };
   const session = { id: 'current-native-root', header: {}, seq: 1 };
@@ -89,6 +90,7 @@ it('recognizes the first claimed native prompt before its journal receipt and ex
     AbortSignal,
   );
   expect(proof.brandMediaOrigin(session.id, 'dispatch')).toBeNull();
+  expect(proof.personalMemoryInput(session.id)).toBeUndefined();
   session.seq++;
   events.get('session/event')!(session, {
     type: 'user/message',
@@ -99,6 +101,15 @@ it('recognizes the first claimed native prompt before its journal receipt and ex
     messageId: message.id,
     cursor: 1,
   });
+  const steer = {
+    id: 'steered-prompt',
+    source: { ...message.source, rpcId: 'native-steer' },
+  };
+  events.get('agent/inbox/claimed')!({ agent, message: steer, turn: 1 });
+  events.get('session/event')!(session, { type: 'user/message', data: steer });
+  expect(proof.brandMediaOrigin(session.id, 'assembly')).toBeNull();
+  expect(proof.brandMediaOrigin(session.id, 'dispatch')).toBeNull();
+  expect(proof.personalMemoryInput(session.id)).toBe(message.id);
   events.get('agent/inbox/claimed')!({
     agent,
     message: {
@@ -115,7 +126,169 @@ it('recognizes the first claimed native prompt before its journal receipt and ex
   });
   expect(proof.brandMediaOrigin(session.id, 'assembly')).toBeNull();
   expect(proof.brandMediaOrigin(session.id, 'dispatch')).toBeNull();
+  expect(proof.personalMemoryInput(session.id)).toBeUndefined();
 });
+
+it.for([
+  'delegation',
+  'team return',
+  'goal',
+  'schedule',
+  'mixed',
+  'subagent',
+  'automation input',
+] as const)(
+  'separates personal memory verification from BrandMedia authority (%s)',
+  async (turnKind) => {
+    const ctx = new Context();
+    const lifetime = new AbortController();
+    await ctx.plugin(SessionStore);
+    const session = ctx.sessions.create(SessionId('memory-replay'), {
+      ...(turnKind === 'subagent' && {
+        meta: { parentSession: SessionId('parent'), origin: 'subagent' },
+      }),
+    });
+    ctx.provide('sessionController', {
+      inspect: async () => ({ events: session.snapshotEvents() }),
+    } as unknown as Context['sessionController']);
+    const agent = { id: session.id, session } as Agent;
+    const grant = vi.fn(async () => null);
+    const read = vi.fn();
+    const brand = createAccountBrandMedia(
+      ctx,
+      { input: () => undefined, grant, read },
+      lifetime.signal,
+      accountBrandMediaDescriptor,
+    );
+    const signal = lifetime.signal;
+    const memoryDigest = 'sha256:' + 'a'.repeat(64);
+    const route = { provider: 'fixture', model: 'model' };
+    const append = { surfaceOp: 'append' } as const;
+    const input = (text: string) =>
+      createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text }],
+      });
+    const addReply = (
+      turn: number,
+      step: number,
+      skill: string,
+      pins?: {
+        grant: string | null;
+        history: BrandMediaHistoryProof[];
+      },
+    ) => {
+      const { seq } = session.append('step/start', { turn, step });
+      appendPluginRecord(session, accountHistoryRecord, {
+        phase: 'assistant',
+        anchor: seq,
+        claims: {},
+        disclosurePolicy: accountDisclosurePolicy,
+        modelMemoryDigest: memoryDigest,
+        ...(pins && {
+          brandMediaGrant: {
+            ...pins,
+            version: 1,
+            sessionId: agent.id,
+            human: true,
+            replayed: false,
+          },
+        }),
+      });
+      const callId = `call-${turn}-${step}` as ToolCallId;
+      const message = createAssistantMessage({
+        source: route,
+        content: [
+          {
+            type: 'tool-call',
+            id: callId,
+            name: 'skill',
+            arguments: JSON.stringify({ name: skill }),
+          },
+        ],
+      });
+      const result = createToolResultMessage({
+        callId,
+        content: [{ type: 'text', text: `Loaded ${skill}` }],
+        isError: false,
+      });
+      session.append(
+        'assistant/message',
+        { turn, step, message, stream: [] },
+        append,
+      );
+      session.append('tool/result', { turn, step, message: result }, append);
+      session.append('step/end', { turn, step });
+      return [message, result] as const;
+    };
+    try {
+      session.append('turn/start', { turn: 1 });
+      session.append('user/message', input('Earlier human turn'), append);
+      const brandReply = addReply(1, 1, 'protected-brand-result', {
+        grant: 'sha256:' + 'b'.repeat(64),
+        history: [],
+      });
+      const materialReply = addReply(1, 2, 'protected-material-result', {
+        grant: null,
+        history: [
+          {
+            kind: 'link',
+            url:
+              'https://allricevm.bplabs.xyz/r/' +
+              encodeReferenceShortId('a0000000-0000-4000-8000-000000000001'),
+          },
+        ],
+      });
+      session.append('turn/start', { turn: 2 });
+      const current = input('Complete the current task');
+      session.append('user/message', current, append);
+      const ordinary = addReply(2, 1, 'campaign-plan');
+      const eligible = turnKind === 'delegation' || turnKind === 'team return';
+      await brand.observe(
+        agent,
+        signal,
+        !['team return', 'goal', 'schedule', 'mixed'].includes(turnKind),
+        undefined,
+        undefined,
+        false,
+        eligible || turnKind === 'subagent' || turnKind === 'automation input',
+      );
+      const projected = await brand.prepare(
+        {
+          ...route,
+          signal,
+          sessionId: agent.id,
+          messages: session.deriveMessages(),
+        },
+        joinContextSections,
+        turnKind === 'automation input' ? current.id : undefined,
+        undefined,
+        current.id,
+      );
+      expect(projected.grant).toBeUndefined();
+      expect(projected.history).toBeUndefined();
+      expect(brandMediaHistoryGrants.has(projected.request)).toBe(false);
+      expect(brand.hasDispatchGrant(agent, signal, wire)).toBe(false);
+      expect(grant).not.toHaveBeenCalled();
+      expect(read).not.toHaveBeenCalled();
+      expect(projected.memoryFrames).toEqual(
+        eligible
+          ? [{ messageId: ordinary[0].id, digest: memoryDigest }]
+          : undefined,
+      );
+      const ids = projected.request.messages.map(({ id }) => id);
+      for (const { id } of [...brandReply, ...materialReply])
+        expect(ids).not.toContain(id);
+      for (const { id } of ordinary) {
+        if (eligible) expect(ids).toContain(id);
+        else expect(ids).not.toContain(id);
+      }
+    } finally {
+      lifetime.abort();
+      await ctx.fiber.dispose();
+    }
+  },
+);
 
 it('registers the original rc.2 tool and Skill only in the authorized employee scope', async () => {
   const ctx = new Context();

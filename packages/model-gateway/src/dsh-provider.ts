@@ -27,6 +27,7 @@ import {
   MODEL_CALL_RECIPIENT_HEADER,
   MODEL_GATEWAY_CONTRACT_VERSION,
   ModelGatewayError,
+  projectBrandMediaMemory,
 } from './contract.ts';
 
 type TeamHistory = {
@@ -45,7 +46,10 @@ type TeamModelProof = TeamHistory & {
   validateToolCallIds?: true;
   assertCurrent?(signal: AbortSignal): Promise<void>;
   recordDispatch?(): void;
-  recordBrandMediaMemory?(digest: string): void;
+  recordBrandMediaMemory?(
+    digest: string | undefined,
+    messages: GenerateOptions['messages'],
+  ): void;
 };
 
 type ManagedGuestModelCall = {
@@ -530,8 +534,14 @@ export class GatewayLlmAdapter extends LlmAdapter {
     try {
       signal?.throwIfAborted();
       const memory = response.headers.get(MODEL_BRAND_MEDIA_MEMORY_HEADER);
-      if (response.ok && memory && /^sha256:[a-f0-9]{64}$/u.test(memory))
-        recordBrandMediaMemory?.(memory);
+      if (response.ok && recordBrandMediaMemory) {
+        const digest =
+          memory && /^sha256:[a-f0-9]{64}$/u.test(memory) ? memory : undefined;
+        recordBrandMediaMemory(
+          digest,
+          projectBrandMediaMemory(messages, digest),
+        );
+      }
       for (;;) {
         signal?.throwIfAborted();
         const result = await reader.read();
