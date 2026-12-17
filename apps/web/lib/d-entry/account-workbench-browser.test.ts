@@ -2210,8 +2210,8 @@ it('renews the authenticated draft without an exact Session or a navigation', as
   const f = fixture(false, false, true, 'draft');
   const original = fetch;
   const next = { ...f.bootstrap, accountId: crypto.randomUUID() };
-  const renew = vi.fn(async (_path: string, _init: RequestInit) =>
-    Response.json(next),
+  const renew = vi.fn<(path: string, init: RequestInit) => Promise<Response>>(
+    async () => Response.json(next),
   );
   vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
     path.endsWith('/renew') ? renew(path, init) : original(path, init),
@@ -2259,7 +2259,9 @@ it.each([
     };
     const next = { ...f.bootstrap, accountId: crypto.randomUUID(), directory };
     const fetchOriginal = fetch;
-    const receipt = vi.fn(async (_url: string, _init: RequestInit) =>
+    const receipt = vi.fn<
+      (url: string, init: RequestInit) => Promise<Response>
+    >(async () =>
       expected === 'withdrawn'
         ? new Response(null, { status: 403 })
         : Response.json({
