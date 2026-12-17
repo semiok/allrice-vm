@@ -3009,7 +3009,7 @@ export function createProductionNativeModelExecution(
                 if (recoveredOriginalRequestId && !evidence?.request.human)
                   return reject();
                 const human = evidence?.request.human?.occurrence;
-                const author =
+                const humanAuthor =
                   human &&
                   (accountPrompt ? [scope] : coalesced).find(
                     (member) =>
@@ -3017,9 +3017,9 @@ export function createProductionNativeModelExecution(
                       member.scopeId === human.scopeId &&
                       member.requestId === human.requestId,
                   );
-                if (evidence?.origin.moduleConfigRevisionRef && author) {
+                if (evidence?.origin.moduleConfigRevisionRef && humanAuthor) {
                   entry.memoryEvidence = evidence;
-                  entry.memoryAuthor = author;
+                  entry.memoryAuthor = humanAuthor;
                 }
                 const returnAuthor =
                   evidence?.request.teamReturn &&
@@ -3032,8 +3032,8 @@ export function createProductionNativeModelExecution(
                     scope.requestId
                     ? scope
                     : undefined;
-                const toolAuthor = author ?? returnAuthor;
-                if (vocationalAdmission && !toolAuthor) return reject();
+                const author = humanAuthor ?? returnAuthor;
+                if (vocationalAdmission && !author) return reject();
                 if (
                   vocationalAdmission &&
                   observation?.vocationalFiles &&
@@ -3101,7 +3101,7 @@ export function createProductionNativeModelExecution(
                     sourceTurn,
                     coalesced,
                   );
-                if (evidence && toolAuthor) {
+                if (evidence && author) {
                   const toolPrompt = returnAuthor
                     ? returnPrompt
                     : accountPrompt;
@@ -3110,19 +3110,19 @@ export function createProductionNativeModelExecution(
                   // receipt before the prompt carrier has drained.
                   if (
                     toolPrompt &&
-                    (entry.memoryAuthor === toolAuthor || vocationalAdmission)
+                    (entry.memoryAuthor === author || vocationalAdmission)
                   ) {
                     // Keep receipts for earlier attempts until the scoped prompt is retired.
-                    if (!toolRequests.has(toolAuthor))
-                      toolRequests.set(toolAuthor, new Map());
+                    if (!toolRequests.has(author))
+                      toolRequests.set(author, new Map());
                     toolPrompt.register(
                       evidence.request.nativeAttemptId,
                       (fact, signal, args) =>
-                        publishMemoryCall(toolAuthor, fact, signal, args),
+                        publishMemoryCall(author, fact, signal, args),
                     );
                   }
                   toolRequests
-                    .get(toolAuthor)
+                    .get(author)
                     ?.set(evidence.request.nativeAttemptId, {
                       ...evidence,
                       business: entry.business,
