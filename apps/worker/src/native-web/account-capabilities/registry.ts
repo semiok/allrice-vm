@@ -1,3 +1,4 @@
+import { isTeamReturnVocationalToolName } from '../account-delegation-wire.js';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
@@ -503,14 +504,17 @@ export function createAccountVocationalTools(
       },
       async prepareVocationalModelRequest(
         request: GenerateOptions,
-        eligible: boolean,
+        eligible: boolean | 'team-return',
         active?: AbortSignal,
       ) {
         const names = new Set([...catalog.values()].map(({ name }) => name));
         if (!names.size) return request;
         const scopes = request.sessionId && ctx.agents.get(request.sessionId);
-        const announced = accountEmployeeDispatchTools(request).filter(
-          ({ name }) => names.has(name),
+        let announced = accountEmployeeDispatchTools(request).filter(
+          ({ name }) =>
+            names.has(name) &&
+            (eligible !== 'team-return' ||
+              isTeamReturnVocationalToolName(name)),
         );
         if (announced.length && !request.purpose && eligible) {
           if (!scopes || !request.signal)
@@ -518,7 +522,10 @@ export function createAccountVocationalTools(
           const current = await refreshVocational(
             scopes,
             active ?? request.signal,
+            eligible === 'team-return' ? 'projection' : undefined,
           );
+          if (eligible === 'team-return')
+            announced = announced.filter(({ name }) => current.names.has(name));
           if (
             announced.some(({ name, description, parameters }) => {
               const definition = vocationalRegistration.definition(

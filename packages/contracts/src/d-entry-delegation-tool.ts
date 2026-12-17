@@ -22,3 +22,29 @@ export function createDEntryDelegationToolInput(z: typeof Zod) {
     }),
   ]);
 }
+
+/** The only managed tools a verified human-origin Team return can execute. */
+const teamReturnVocationalRefs = [
+  'workspace.export.create',
+  'workspace.document.read',
+  'workspace.skill.read',
+] as const;
+const teamReturnVocationalTools: ReadonlySet<string> = new Set(
+  teamReturnVocationalRefs,
+);
+
+export function isTeamReturnVocationalTool(
+  ref: string,
+): ref is (typeof teamReturnVocationalRefs)[number] {
+  return teamReturnVocationalTools.has(ref);
+}
+
+const vocationalToolPrefix = 'mcp__allrice__vocational_';
+export function isTeamReturnVocationalToolName(name: string) {
+  return (
+    name.startsWith(vocationalToolPrefix) &&
+    isTeamReturnVocationalTool(
+      name.slice(vocationalToolPrefix.length).replaceAll('_', '.'),
+    )
+  );
+}

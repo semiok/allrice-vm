@@ -2,11 +2,13 @@ import { createHash } from 'node:crypto';
 import {
   nativeMemoryRememberVersion,
   type ApplicationBuiltinModulesProjection,
+  type DEntryTeamReturnToolAuthority,
 } from '@allrice/contracts';
 import { getDatabase } from '@allrice/database';
 import type { ModelCallBinding } from '@allrice/model-gateway';
 import type {
   NativeMemoryToolObservation,
+  NativeManagedToolObservation,
   NativeRequestObservation,
   NativeToolObservation,
 } from '../native-web/prompt-observation.js';
@@ -61,6 +63,8 @@ export type NativeExecutionRequestEvidence = Readonly<{
   adoptedModelConfiguration: NativeRequestObservation['request'];
   contributingRequestIds: readonly string[];
   human: NativeRequestObservation['human'];
+  teamReturn?: NativeRequestObservation['teamReturn'];
+  teamReturnAuthority?: DEntryTeamReturnToolAuthority;
   managedTools?: Readonly<
     Record<string, { version: string; schemaDigest: string }>
   >;
@@ -263,6 +267,10 @@ export async function recordNativeExecutionRequest(
   alreadyPersisted: boolean,
   originalHuman?: NativeRequestObservation['originalHuman'],
   managedTools?: NativeExecutionRequestEvidence['managedTools'],
+  teamReturn?: Pick<
+    NativeExecutionRequestEvidence,
+    'teamReturn' | 'teamReturnAuthority'
+  >,
 ): Promise<Receipt | null> {
   return transaction
     .savepoint(async (tx) => {
@@ -350,6 +358,7 @@ export async function recordNativeExecutionRequest(
         contributingRequestIds,
         adoptedModelConfiguration: origin.adoptedModelConfiguration,
         ...(managedTools && { managedTools }),
+        ...teamReturn,
         human:
           sameHuman ||
           (originalMatches && origin.human?.kind === 'adopted-steering')
@@ -376,21 +385,23 @@ export async function recordNativeExecutionRequest(
 
 export function matchNativeToolObservation(
   request: NativeExecutionRequestEvidence,
-  tool: NativeToolObservation,
+  tool: NativeToolObservation | NativeManagedToolObservation,
 ) {
-  const human = request.human;
+  const returning = 'teamReturn' in tool;
+  const input = returning ? tool.teamReturn : tool.human;
+  const witnessed = returning ? request.teamReturn : request.human;
   if (
-    !human ||
+    !witnessed ||
     tool.attemptId !== request.nativeAttemptId ||
-    tool.human.kind !== human.kind ||
-    tool.human.sequence !== human.sequence ||
-    tool.human.digest !== human.digest ||
+    input.kind !== witnessed.kind ||
+    input.sequence !== witnessed.sequence ||
+    input.digest !== witnessed.digest ||
     tool.assistantSequence <= request.nativeCursor ||
     tool.sequence <= tool.assistantSequence
   )
     return false;
-  const actual = tool.human.occurrence;
-  const expected = human.occurrence;
+  const actual = input.occurrence;
+  const expected = witnessed.occurrence;
   return (
     actual.sessionId === expected.sessionId &&
     actual.parentSessionId === expected.parentSessionId &&

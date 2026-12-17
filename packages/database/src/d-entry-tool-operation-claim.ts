@@ -1,6 +1,7 @@
 import {
   ChecksumSchema,
   DEntryEmployeeSessionBindingSchema,
+  DEntryTeamReturnToolAuthoritySchema,
   runtimeFeatureEnabled,
   TimestampSchema,
   UuidSchema,
@@ -43,6 +44,7 @@ export const dEntryToolOperationClaim = z.strictObject({
     .min(1)
     .max(32),
   expiresAt: TimestampSchema,
+  teamReturn: DEntryTeamReturnToolAuthoritySchema.optional(),
 });
 
 export type DEntryToolOperationClaim = z.infer<typeof dEntryToolOperationClaim>;
@@ -119,6 +121,7 @@ export async function readDEntryToolClaimWitnesses(
         run_id: binding.task.runId,
         organization_id: binding.task.scope.organizationId,
         workspace_id: binding.task.scope.workspaceId,
+        team_return: proof.teamReturn ?? null,
         declaration: {
           version: proof.toolVersion,
           schemaDigest: proof.toolSchemaDigest,
@@ -149,7 +152,7 @@ export async function readDEntryToolClaimWitnesses(
   >`
     select input.claim_index, jsonb_agg(matched.declared_tools) as declared_tools
     from jsonb_to_recordset(${tx.json(inputs)}::jsonb)
-      as input(claim_index int,witness_id uuid,run_id uuid,organization_id uuid,workspace_id uuid,declaration jsonb,expected jsonb)
+      as input(claim_index int,witness_id uuid,run_id uuid,organization_id uuid,workspace_id uuid,declaration jsonb,expected jsonb,team_return jsonb)
     cross join lateral (
       select request.payload->'managedTools' as declared_tools
       from allrice_run_events witness
@@ -163,6 +166,7 @@ export async function readDEntryToolClaimWitnesses(
         and request.payload->>'nativeAttemptId'=input.expected->>'attemptId'
         and request.payload->>'nativeCursor'=input.expected->>'cursor'
         and request.payload->>'turn'=input.expected->>'turn'
+        and (request.payload->'teamReturnAuthority') is not distinct from input.team_return
         and request.payload->'managedTools'->(input.expected->>'tool')=input.declaration
         and request.sequence<witness.sequence
       where witness.id=input.witness_id and witness.run_id=input.run_id

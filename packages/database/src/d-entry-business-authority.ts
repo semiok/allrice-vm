@@ -224,7 +224,12 @@ async function readRunOrigin(
   tx: TransactionSql,
   runId: string,
   session: DEntryEmployeeSessionBinding,
-  requirement: 'running' | 'succeeded-or-running' | 'recorded' | 'parent',
+  requirement:
+    | 'running'
+    | 'succeeded-or-running'
+    | 'recorded'
+    | 'parent'
+    | 'completed-human',
   liveAttempt?: DEntryLiveModelAttempt &
     Pick<PersonVmBinding, 'instanceId' | 'leaseEpoch'>,
 ) {
@@ -235,6 +240,8 @@ async function readRunOrigin(
       and r.workspace_id=${session.workspaceId} and r.owner_id=${session.personId}
       and (
         ${requirement === 'recorded' || requirement === 'parent'}
+        or (${requirement === 'completed-human'} and r.state in ('succeeded','failed')
+          and r.visibility='private' and r.execution_spec->>'generation'='4.0')
         or (${requirement === 'running'} and r.state='running')
         or (${requirement === 'succeeded-or-running'} and r.state in ('running', 'succeeded'))
       )
@@ -1127,6 +1134,28 @@ export async function withDEntryScheduleRetirement<T>(
       return { kind: error.kind } as const;
     throw error;
   }
+}
+
+/** A return inherits the origin of the completed human task, never
+ * the original task's execution claim. That task must be terminal. */
+export async function assertDEntryTeamReturnHumanOrigin(
+  tx: TransactionSql,
+  scope: DEntryBusinessScope,
+  context: RequestContext,
+  leadRunId: string,
+) {
+  const stored = await readRunOrigin(
+    tx,
+    leadRunId,
+    scope.origin.session,
+    'completed-human',
+  );
+  if (
+    stored.source.kind !== 'human' ||
+    stored.source.loginSessionId !== context.sessionId ||
+    !sameOrigin(scope.origin, stored.employee)
+  )
+    return deny();
 }
 
 export async function assertDEntryBusinessRunOrigin(

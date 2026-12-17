@@ -1,4 +1,9 @@
 import { describe, expect, it } from 'vitest';
+import {
+  isTeamReturnVocationalTool,
+  isTeamReturnVocationalToolName,
+  vocationalManagedToolNames,
+} from './vocational-managed-tools.ts';
 
 import {
   allRiceToolManifest,
@@ -6,6 +11,30 @@ import {
 } from './tool-manifest.ts';
 
 describe('AllRice tool manifest', () => {
+  it('allows exactly the delivery tools in the Team return scope', () => {
+    const allowed = [
+      'workspace.document.read',
+      'workspace.export.create',
+      'workspace.skill.read',
+    ];
+    expect(
+      vocationalManagedToolNames.filter(isTeamReturnVocationalTool).sort(),
+    ).toEqual(allowed);
+    const wireName = (ref: string) =>
+      'mcp__allrice__vocational_' + ref.replaceAll('.', '_');
+    expect(
+      [
+        ...vocationalManagedToolNames.map(wireName),
+        wireName('author.personal.skill'),
+        'mcp__allrice__memory_read',
+        'mcp__allrice__memory_remember',
+        'materials_project_query',
+      ]
+        .filter(isTeamReturnVocationalToolName)
+        .sort(),
+    ).toEqual(allowed.map(wireName));
+  });
+
   it('registers native reconciliation, frozen resources, MCP and cloud execution', () => {
     const canonicalNames = allRiceToolManifest.map(
       (tool) => tool.canonicalName,

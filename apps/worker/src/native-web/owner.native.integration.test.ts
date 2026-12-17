@@ -2325,6 +2325,8 @@ it
                 async (fact, active, argumentsFromTool) => {
                   active.throwIfAborted();
                   expect(fact.name).toBe('mcp__allrice__memory_remember');
+                  if ('teamReturn' in fact)
+                    throw Error('Expected a direct memory observation');
                   expect(fact.human.occurrence).toEqual(occurrence);
                   expect(argumentsFromTool?.value).toMatchObject(candidate);
                   if (toolOnly) {

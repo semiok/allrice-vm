@@ -242,11 +242,10 @@ export async function readAccountGuestVocational(
     session.parentNativeSessionId !== null
   )
     return [];
-  // These managed tools require a directly adopted human prompt. A queued
-  // colleague turn uses its own narrower authority and must not advertise them.
-  // During a teamReturnToLead transcript projection (never execution), keep
-  // reflecting the employee's live enabled vocational tools so the session
-  // tool registry stays stable and real revocations still crop immediately.
+  // A lead return can refresh the employee's full skill eligibility via
+  // projection. The Guest exposes its restricted subset, and A5 independently
+  // binds execution to the adopted return and rechecks it at publication.
+  // A colleague's delegation cannot read this projection.
   const delegation = await readActiveDelegationState(tx, session);
   if (delegation.taskId && !(input.projection && delegation.teamReturnOnly))
     return [];

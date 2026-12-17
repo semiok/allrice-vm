@@ -1,4 +1,5 @@
 import {
+  isTeamReturnVocationalTool,
   type DEntryAccountHostKey,
   type RequestContext,
   type RuntimeActionBinding,
@@ -15,9 +16,16 @@ import {
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 import {
   assertDEntryBusinessRunOrigin,
+  assertDEntryTeamReturnHumanOrigin,
+  type DEntryBusinessSource,
   withDEntryBusinessAuthority,
   type DEntryBusinessScope,
 } from './d-entry-business-authority.ts';
+import {
+  dEntryTeamReturnRequestId,
+  lockDEntryTeamReturnToolDelivery,
+  type DEntryTeamReturn,
+} from './d-entry-team-returns.ts';
 import { readActiveOfficialToolSkills } from './employees/vocational-skill-state.ts';
 import {
   runtimePolicyDigest,
@@ -42,6 +50,12 @@ export type CurrentNativeToolCall<
   signal: AbortSignal;
 };
 
+export type LockDEntryTeamReturnToolAuthority = (
+  tx: TransactionSql,
+  signal: AbortSignal,
+  delivery: DEntryTeamReturn,
+) => Promise<void>;
+
 const denied = () =>
   new RuntimePolicyError('d_entry_tool_authority_unavailable');
 
@@ -50,8 +64,15 @@ const denied = () =>
 export async function lockDEntryToolHost<Claim extends DEntryNativeToolCall>(
   tx: TransactionSql,
   proof: Claim,
+  lockTeamReturn?: LockDEntryTeamReturnToolAuthority,
+  signal?: AbortSignal,
 ) {
-  const { session } = proof;
+  const { session, teamReturn } = proof;
+  if (
+    teamReturn &&
+    (!lockTeamReturn || !isTeamReturnVocationalTool(proof.tool))
+  )
+    throw denied();
   const host = {
     personId: session.personId,
     organizationId: session.organizationId,
@@ -61,6 +82,18 @@ export async function lockDEntryToolHost<Claim extends DEntryNativeToolCall>(
     generation: proof.generation,
   };
   await assertDEntryAccountHostWriter(tx, host, true);
+  if (teamReturn && lockTeamReturn) {
+    const active = signal ?? AbortSignal.timeout(3_000);
+    active.throwIfAborted();
+    const delivery = await lockDEntryTeamReturnToolDelivery(
+      tx,
+      host,
+      session,
+      proof.loginSessionId,
+      teamReturn,
+    );
+    await lockTeamReturn(tx, active, delivery);
+  }
   // Carry the exact transaction and claim through the locked Run read.
   return <T>(
     task: RuntimeTaskRef,
@@ -212,8 +245,8 @@ async function withDEntryNativeToolCallAuthority<
     throw denied();
   const expiresAt = projectLeaseExpiry ?? new Date(proof.expiresAt);
   const declaredTools = await assertDEntryToolClaimWitness(tx, { task }, proof);
-  const [login] = await tx<{ authenticated_at: Date }[]>`
-    select created_at as authenticated_at from allrice_sessions where id=${proof.loginSessionId}
+  const [login] = await tx<{ authenticated_at: Date; expires_at: Date }[]>`
+    select created_at as authenticated_at,expires_at from allrice_sessions where id=${proof.loginSessionId}
       and user_id=${session.personId} and revoked_at is null
       and expires_at>clock_timestamp() for share`;
   if (!login) throw denied();
@@ -227,7 +260,25 @@ async function withDEntryNativeToolCallAuthority<
     memberships: [],
   };
   const signal = AbortSignal.timeout(3_000);
-  const source = { kind: 'human' as const, context };
+  const { teamReturn } = proof;
+  const source: DEntryBusinessSource = teamReturn
+    ? {
+        kind: 'delegation',
+        loginSessionId: proof.loginSessionId,
+        executionId: proof.taskId,
+        issuer: teamReturn.issuer,
+      }
+    : { kind: 'human', context };
+  if (
+    teamReturn &&
+    (projectLeaseExpiry ||
+      proof.taskId !== runId ||
+      teamReturn.issuer.runId === runId ||
+      teamReturn.issuer.nativeSessionId !== session.nativeSessionId ||
+      teamReturn.issuer.callId !==
+        dEntryTeamReturnRequestId(teamReturn.issuer.runId))
+  )
+    throw denied();
   return withDEntryBusinessAuthority(
     { address: session, host, source },
     signal,
@@ -244,6 +295,13 @@ async function withDEntryNativeToolCallAuthority<
         task.frozenConfiguration.employeeVersionId
       )
         throw denied();
+      if (teamReturn)
+        await assertDEntryTeamReturnHumanOrigin(
+          transaction,
+          current,
+          context,
+          teamReturn.issuer.runId,
+        );
       const [exact] = projectLeaseExpiry
         ? [true]
         : await transaction`
@@ -260,7 +318,20 @@ async function withDEntryNativeToolCallAuthority<
           and queue.workspace_id=${session.workspaceId} and queue.vm_id=${session.vmId}
           and queue.thread_id=${session.threadId} and queue.employee_instance_id=${session.employeeInstanceId}
           and queue.native_session_id=${session.nativeSessionId} and queue.state='running'
-          and queue.login_session_id=${proof.loginSessionId} and queue.source='prompt'
+          and queue.login_session_id=${proof.loginSessionId}
+          ${
+            teamReturn
+              ? transaction`and queue.source='delegation'
+                and queue.input->'teamReturnToLead'='true'::jsonb
+                and queue.input->'delegation'=${transaction.json(teamReturn.issuer)}
+                and queue.input->'teamReturnAuthorization'=${transaction.json(teamReturn.authorization)}
+                and queue.input->'teamReturnDisclosedMemberIds'=${transaction.json(teamReturn.memberIds)}
+                and queue.request_id=${teamReturn.issuer.callId}
+                and queue.native_message_id=${teamReturn.messageId}
+                and step.payload->'contributingRequestIds'=${transaction.json([teamReturn.issuer.callId])}
+                and step.payload->'parentSessionId'='null'::jsonb`
+              : transaction`and queue.source='prompt'`
+          }
           and queue.claim_generation=${host.generation} and queue.claim_instance_id=${host.instanceId}
           and queue.claim_epoch=${host.leaseEpoch} and queue.native_receipt_id is not null
           and queue.native_generation=${host.generation} and queue.native_instance_id=${host.instanceId}
@@ -288,10 +359,13 @@ async function withDEntryNativeToolCallAuthority<
       const pinned = skills.filter(
         ({ source: skill, revision }) =>
           skill.requiredToolRefs.some((tool) => tool === proof.tool) &&
-          requiredVocationalToolRefsDeclared(
-            skill.requiredToolRefs,
-            declaredTools,
-          ) &&
+          // Enabled official skills are read in full above. The return
+          // request only needs the exact tool it can execute.
+          (teamReturn ||
+            requiredVocationalToolRefsDeclared(
+              skill.requiredToolRefs,
+              declaredTools,
+            )) &&
           proof.skillPins.some(
             (pin) => pin.id === skill.id && pin.revision === revision,
           ),
@@ -307,7 +381,8 @@ async function withDEntryNativeToolCallAuthority<
         signal: active,
       });
       const [valid] = await transaction`select 1
-        where ${expiresAt}::timestamptz>clock_timestamp()`;
+        where ${expiresAt}::timestamptz>clock_timestamp()
+          and ${login.expires_at}::timestamptz>clock_timestamp()`;
       if (!valid) throw denied();
       return result;
     },

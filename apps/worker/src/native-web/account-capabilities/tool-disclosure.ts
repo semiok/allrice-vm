@@ -89,6 +89,7 @@ export function admittedAccountSteerTarget({ source }: UserMessage) {
 type DeniedHistory = {
   calls: Map<string, Set<ToolCallId>>;
   withheld: Set<string>;
+  confirmed: Map<string, Set<ToolCallId>>;
 };
 const denialSnapshots = new WeakMap<readonly SessionEvent[], DeniedHistory>();
 
@@ -98,7 +99,11 @@ function readDeniedHistory(
 ): DeniedHistory {
   const cached = denialSnapshots.get(events);
   if (cached) return cached;
-  const history: DeniedHistory = { calls: new Map(), withheld: new Set() };
+  const history: DeniedHistory = {
+    calls: new Map(),
+    withheld: new Set(),
+    confirmed: new Map(),
+  };
   const deniedSequences = new Set<number>();
   let deniedNames = new Set<string>();
   let currentAssistant:
@@ -153,7 +158,12 @@ function readDeniedHistory(
           )
         )
           break;
-        deny(assistant.data.message.id, call.data.callId, call.data.name);
+        const assistantId = assistant.data.message.id;
+        deny(assistantId, call.data.callId, call.data.name);
+        const confirmed =
+          history.confirmed.get(assistantId) ?? new Set<ToolCallId>();
+        confirmed.add(call.data.callId);
+        history.confirmed.set(assistantId, confirmed);
         deniedSequences.add(callSeq);
         break;
       }
@@ -308,14 +318,19 @@ export function isNativeCompactionRecord(
  * remaining reply and notice IDs against the original native journal. */
 export function readAccountToolDisclosure(
   events: readonly SessionEvent[],
-  restricts: (name: string, args: string) => boolean,
+  restricts: (name: string, args: string, assistantId: string) => boolean,
   kind: DisclosureKind = 'brand-media',
   brandMedia?: BrandMediaHistoryIdentity & {
     readTool: string;
     dataTools: readonly string[];
     restoreHistory?: boolean;
   },
+  teamReturnDenial?: string,
 ): AccountToolDisclosure {
+  const deniedCalls =
+    teamReturnDenial === undefined
+      ? undefined
+      : readDeniedHistory(events, teamReturnDenial).confirmed;
   const boundaries = new Set<string>();
   const hidden = new Set<string>();
   const projectedReplies = new Set<string>();
@@ -709,7 +724,9 @@ export function readAccountToolDisclosure(
         // Older model calls can have received Host memory without a native
         // tool call. Goal rounds retain ordinary replies only when they prove
         // empty Host memory and zero prior restricted, file/non-text, or
-        // memory-tainted inputs; human-tools rounds remain strictly projected.
+        // memory-tainted inputs. A return can retain independent replies
+        // and pairs scoped to this return, while cropping derivatives of
+        // any old or newly withheld privileged calls.
         const derived: boolean =
           kind === 'brand-media'
             ? !projected && restrictedSequences.size > 0
@@ -721,16 +738,18 @@ export function readAccountToolDisclosure(
                     hasUnprovenFileInput ||
                     turnSources.size > 0)) ||
                 usesMemory
-              : !projected;
+              : !projected &&
+                (teamReturnDenial === undefined || afterRestrictedCall);
         if (derived) hide(id, event.seq);
         calls.clear();
         brandDataCalls.clear();
         independentCalls.clear();
         let restricted = false;
         for (const block of content) {
-          if (block.type !== 'tool-call') continue;
+          if (block.type !== 'tool-call' || deniedCalls?.get(id)?.has(block.id))
+            continue;
           const privateCall: boolean =
-            derived || restricts(block.name, block.arguments);
+            derived || restricts(block.name, block.arguments, id);
           restricted ||= privateCall;
           calls.set(block.id, Boolean(calls.get(block.id) || privateCall));
           repeated.set(block.name, privateCall);

@@ -101,6 +101,17 @@ export type DEntryDelegationOrigin = z.infer<
   typeof DEntryDelegationOriginSchema
 >;
 
+/** Native return execution uses its own occurrence and the original Team grant. */
+export const DEntryTeamReturnToolAuthoritySchema = z.strictObject({
+  issuer: DEntryDelegationOriginSchema,
+  authorization: DEntryTeamReturnAuthorizationSchema,
+  messageId: z.string().min(1).max(256),
+  memberIds: z.array(UuidSchema),
+});
+export type DEntryTeamReturnToolAuthority = z.infer<
+  typeof DEntryTeamReturnToolAuthoritySchema
+>;
+
 const delegationReadId = UuidSchema.transform((id) => id.toLowerCase());
 
 export const DEntryDelegationStatusRequestSchema = z.strictObject({

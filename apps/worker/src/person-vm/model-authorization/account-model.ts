@@ -8,6 +8,7 @@ import {
   DEntryDelegationOriginSchema,
   DEntryGoalModelReceiptSchema,
   DEntryTeamReturnAuthorizationSchema,
+  DEntryTeamReturnToolAuthoritySchema,
   readDEntryAdmittedTeamIntent,
   decodeEmployeeFileMention,
   isEmployeeMaterialHistoryProof,
@@ -31,6 +32,7 @@ import {
   DataAccessError,
   DEntryA2WriteFrozenError,
   DEntryDelegationIssuerRevoked,
+  dEntryTeamReturnRequestId,
   getDatabase,
   getEmployeeInstance,
   MAX_ADMITTED_STEERS_PER_TURN,
@@ -47,6 +49,7 @@ import {
   withDatabaseShortRead,
   type DEntryBusinessRequest,
   type DEntryTaskScheduleTurn,
+  type DEntryDataAction,
 } from '@allrice/database';
 import {
   lockTeamTaskEmployee,
@@ -99,6 +102,7 @@ import {
   accountTeamReturnHistoryProof,
   assertAccountTeamReturn,
   lockAccountTeamHistory,
+  prepareAccountTeamReturnPreference,
   readAccountTeamReturnModelText,
   teamReturnPreferenceMatches,
 } from '../../native-web/account-team-return-authority.js';
@@ -2005,6 +2009,71 @@ export function createProductionAccountModel(
       return bound;
     }
 
+    const adoptedReturn = attempt.observation?.teamReturn;
+    const teamReturnVocational =
+      teamReturnTask &&
+      origin.kind === 'delegation' &&
+      kind === 'assistant' &&
+      !brandMediaAi &&
+      !parent &&
+      !rootRelay &&
+      !teamRelay &&
+      !goal &&
+      !messages &&
+      !attempt.delegated &&
+      attempt.prompts.length === 1 &&
+      prompted &&
+      adoptedReturn &&
+      attempt.observation?.vocationalToolVersions?.length &&
+      attempt.observation.proofState === 'adopted' &&
+      !attempt.observation.human &&
+      isDeepStrictEqual(adoptedReturn.occurrence, prompted) &&
+      prompted.messageId === messageId &&
+      prompted.turn === attempt.turn &&
+      origin.issuer.runId !== runId &&
+      origin.issuer.nativeSessionId === session.nativeSessionId &&
+      origin.issuer.callId === dEntryTeamReturnRequestId(origin.issuer.runId) &&
+      prompted.requestId === origin.issuer.callId &&
+      runId === task.id
+        ? {
+            authority: DEntryTeamReturnToolAuthoritySchema.parse({
+              issuer: origin.issuer,
+              authorization: task.input.teamReturnAuthorization,
+              messageId,
+              memberIds: task.input.teamReturnDisclosedMemberIds,
+            }),
+            readPrompt: (signal: AbortSignal) =>
+              guest.accountMemoryPrompt?.(prompted, signal),
+            async prepareLock(signal: AbortSignal) {
+              const preference = await prepareAccountTeamReturnPreference(
+                teamEmployee,
+                teamReturnTask,
+                signal,
+                readTeamReturnPreference,
+              );
+              const lock: NonNullable<
+                DEntryDataAction['lockTeamReturn']
+              > = async (tx, active, delivery) => {
+                guest.revoked.throwIfAborted();
+                taskRuntimeRevoked?.throwIfAborted();
+                await assertAccountTeamReturn(
+                  tx,
+                  key,
+                  teamEmployee,
+                  teamReturnTask,
+                  active,
+                  preference,
+                  false,
+                  delivery,
+                );
+                guest.revoked.throwIfAborted();
+                taskRuntimeRevoked?.throwIfAborted();
+              };
+              return lock;
+            },
+          }
+        : undefined;
+
     const readMemoryPrompt =
       kind === 'assistant' &&
       origin.kind === 'human' &&
@@ -2202,6 +2271,7 @@ export function createProductionAccountModel(
           }
         : undefined,
       memoryPrompt,
+      teamReturnVocational,
       readManagedMemoryPrompt: wanted.managed ? readMemoryPrompt : undefined,
       execution: {
         runId,

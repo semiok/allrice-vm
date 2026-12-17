@@ -4,6 +4,7 @@ import type { DEntryToolOperationClaim } from './d-entry-tool-operation-claim.ts
 import {
   lockDEntryToolHost,
   type CurrentNativeToolCall,
+  type LockDEntryTeamReturnToolAuthority,
 } from './d-entry-tool-operation.ts';
 import {
   RuntimePolicyError,
@@ -16,6 +17,7 @@ export type DEntryDataAction = {
   claim: Omit<DEntryToolOperationClaim, 'operationId' | 'operationDigest'>;
   arguments: unknown;
   signal: AbortSignal;
+  lockTeamReturn?: LockDEntryTeamReturnToolAuthority;
 };
 export type DEntryDataTool =
   | 'workspace.project'
@@ -52,7 +54,12 @@ export async function withDEntryDataAction<T>(
   )
     throw denied();
   if (runLock === 'read') await tx`set local lock_timeout = '500ms'`;
-  const authorize = await lockDEntryToolHost(tx, claim);
+  const authorize = await lockDEntryToolHost(
+    tx,
+    claim,
+    input.lockTeamReturn,
+    signal,
+  );
   const [run] = await tx<{ execution_spec: unknown }[]>`
     select execution_spec from allrice_runs where id=${runId}
       and organization_id=${organizationId} and workspace_id=${workspaceId}

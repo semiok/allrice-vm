@@ -1,3 +1,4 @@
+import { isTeamReturnVocationalToolName } from '../account-delegation-wire.js';
 import type { Session } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
@@ -583,8 +584,11 @@ function indexSkillHistory(
           resourceCalls.delete(message.toolCallId) &&
           !isSkillResourceStatus(message.content);
         const resourceProof =
-          resource &&
           load?.phase === 'resource' &&
+          (resource ||
+            isTeamReturnVocationalToolName(
+              nativeCalls.get(message.toolCallId)?.name ?? '',
+            )) &&
           Boolean(load.rejected) === Boolean(message.isError)
             ? load
             : undefined;

@@ -265,6 +265,7 @@ export async function assertAccountTeamReturn(
   signal: AbortSignal,
   preference?: VerifiedTeamReturnPreference,
   allowRedaction = false,
+  lockedDelivery?: DEntryTeamReturn,
 ) {
   if (task.input.teamReturnToLead !== true) return;
   const denied = () => new DataAccessError('authorization_denied');
@@ -286,7 +287,7 @@ export async function assertAccountTeamReturn(
       throw denied();
   } else {
     if (!preference) throw denied();
-    if (!(await lockTeamTaskEmployee(tx, binding)))
+    if (!lockedDelivery && !(await lockTeamTaskEmployee(tx, binding)))
       throw new NativePromptReprepare();
     preference.signal?.throwIfAborted();
     if (
@@ -303,14 +304,22 @@ export async function assertAccountTeamReturn(
       throw new AccountTeamReturnRevoked();
   }
   await assertDEntryA2WriteOpen(tx, binding, { pinRoot: true, signal });
-  if ((await readTeamTaskPluginGrant(tx, binding, true)) !== proof.grantEpoch)
+  if (
+    !lockedDelivery &&
+    (await readTeamTaskPluginGrant(tx, binding, true)) !== proof.grantEpoch
+  )
     throw new AccountTeamReturnRevoked();
 
   const issuer = DEntryDelegationOriginSchema.parse(task.input.delegation);
-  const [delivery] = await readDEntryTeamReturns(tx, host, issuer.runId);
+  const delivery =
+    lockedDelivery ?? (await readDEntryTeamReturns(tx, host, issuer.runId))[0];
   if (
     !delivery ||
+    delivery.runId !== issuer.runId ||
     delivery.nativeSessionId !== task.nativeSessionId ||
+    delivery.threadId !== binding.threadId ||
+    delivery.workspaceId !== binding.workspaceId ||
+    delivery.employeeInstanceId !== binding.employeeInstanceId ||
     delivery.loginSessionId !== task.loginSessionId ||
     !isDeepStrictEqual(delivery.admittedTeamIntent ?? undefined, admitted) ||
     delivery.authorization.grantEpoch !== proof.grantEpoch ||

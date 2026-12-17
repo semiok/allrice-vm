@@ -1,3 +1,4 @@
+import { isTeamReturnVocationalToolName } from './account-delegation-wire.js';
 import type { z as Zod } from 'zod';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'node:module';
@@ -661,6 +662,25 @@ export async function apply(ctx: Context, config: Configuration) {
     agent.session.header.parentSession === undefined &&
     !delegationFence.blocks(agent) &&
     readToolTurn?.(agent.id) === 'human';
+  function allowsTeamReturnVocationalClaim(
+    id: string,
+    occurrence: { messageId: string; turn: number },
+    name?: string,
+  ) {
+    const agent = ctx.agents.get(id as SessionId);
+    const turn = readToolTurn?.(id);
+    return (
+      agent !== undefined &&
+      agent.session.header.parentSession === undefined &&
+      (turn === 'human' || turn === 'other') &&
+      delegationFence.matchesReturn(
+        agent,
+        occurrence.messageId,
+        occurrence.turn,
+      ) &&
+      (name === undefined || isTeamReturnVocationalToolName(name))
+    );
+  }
   const turnReader =
     config.turnContext && createAccountGuestTurnReader(config, z);
   const claimReply = accountTurnContextReceipts(z).dispatchReply;
@@ -1105,9 +1125,10 @@ export async function apply(ctx: Context, config: Configuration) {
     }),
     readToolTurn(id) {
       const agent = ctx.agents.get(id as SessionId);
-      return agent && delegationFence.blocks(agent)
+      const turn = readToolTurn?.(id) ?? 'other';
+      return agent && delegationFence.blocks(agent) && turn === 'human'
         ? 'other'
-        : (readToolTurn?.(id) ?? 'other');
+        : turn;
     },
     joinContextSections,
     goalDefinition: goal?.toolDefinition,
@@ -2648,9 +2669,10 @@ export async function apply(ctx: Context, config: Configuration) {
       const agent = ctx.agents.get(id as SessionId);
       return agent !== undefined && isHumanRootTurn(agent);
     },
+    allowsTeamReturnVocationalClaim,
     prepareVocationalModelRequest(
       request: GenerateOptions,
-      eligible: boolean,
+      eligible: boolean | 'team-return',
       active?: AbortSignal,
     ) {
       const agent = request.sessionId
@@ -2658,7 +2680,9 @@ export async function apply(ctx: Context, config: Configuration) {
         : undefined;
       return vocational.tools.prepareVocationalModelRequest(
         request,
-        eligible && (!agent || isHumanRootTurn(agent)),
+        eligible === 'team-return'
+          ? Boolean(agent && delegationFence.returnHistory(agent)) && eligible
+          : eligible && (!agent || isHumanRootTurn(agent)),
         active,
       );
     },

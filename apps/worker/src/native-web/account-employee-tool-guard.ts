@@ -1,5 +1,8 @@
 import { installAccountToolFailureBudget } from './account-tool-failure-budget.js';
-import { DEntryDelegationToolName } from './account-delegation-wire.js';
+import {
+  DEntryDelegationToolName,
+  isTeamReturnVocationalToolName,
+} from './account-delegation-wire.js';
 import {
   isAccountAntCollabTool,
   type createAccountAntCollab,
@@ -130,8 +133,11 @@ function withoutHumanAccountTools(
   request: GenerateOptions,
   filterDerivedHistory: boolean,
   disclosure?: AccountToolDisclosure,
+  allowsVocational: (name: string) => boolean = () => false,
+  returnReplies?: ReadonlySet<string>,
 ): GenerateOptions {
-  const keep = ({ name }: { name: string }) => !requiresHumanAccountInput(name);
+  const keep = ({ name }: { name: string }) =>
+    !requiresHumanAccountInput(name) || allowsVocational(name);
   const emptyUpdates = new Set<string>();
   const removedCalls = new Set<string>();
   let afterRestrictedCall = false;
@@ -150,7 +156,13 @@ function withoutHumanAccountTools(
         const derived = !projected && afterRestrictedCall;
         removedCalls.clear();
         const content = message.content.filter((block) => {
-          if (block.type !== 'tool-call' || (!derived && keep(block)))
+          if (
+            block.type !== 'tool-call' ||
+            (!derived &&
+              (!requiresHumanAccountInput(block.name) ||
+                (returnReplies?.has(message.id) &&
+                  allowsVocational(block.name))))
+          )
             return true;
           removedCalls.add(block.id);
           return false;
@@ -175,8 +187,7 @@ function withoutHumanAccountTools(
       }
       if (message.role === 'tool' && removedCalls.has(message.toolCallId))
         return [];
-      if (requiresHumanAccountInput(repeatedAccountTool(message) ?? ''))
-        return [];
+      if (!keep({ name: repeatedAccountTool(message) ?? '' })) return [];
       if (
         message.role !== 'developer' ||
         message.source?.kind !== 'tool-registry'
@@ -1447,6 +1458,35 @@ export function installAccountEmployeeToolGuard(
         !automated && !aiRoot && (!options?.readToolTurn || turn === 'human'),
     };
   }
+  function activeVocationalReturn(agent: Agent) {
+    const returning = options?.teamReturnHistory?.(agent);
+    if (!returning) return;
+    const visibility = toolVisibility(agent);
+    if (
+      agent.session.header.parentSession === undefined &&
+      options?.delegationDepthOf(agent) === 0 &&
+      !visibility.aiRoot &&
+      visibility.turn === 'other'
+    )
+      return returning;
+  }
+
+  function returnAllowsTool(agent: Agent, name: string) {
+    return (
+      isTeamReturnVocationalToolName(name) &&
+      activeVocationalReturn(agent) !== undefined &&
+      options?.vocational?.definition(agent, name) !== undefined &&
+      options.vocational.definition(agent, name) === ctx.tools.get(name, agent)
+    );
+  }
+
+  function permitsAccountInput(agent: Agent, name: string) {
+    return (
+      !requiresHumanAccountInput(name) ||
+      toolVisibility(agent).human ||
+      returnAllowsTool(agent, name)
+    );
+  }
   function ordinarySubagentDefinition(agent: Agent, name: string) {
     const subagents = options?.subagents;
     if (!subagents || goalRound(agent)) return undefined;
@@ -1461,8 +1501,7 @@ export function installAccountEmployeeToolGuard(
     if (!options || !agent) return null;
     if (options.brandMedia && !options.brandMedia.permitsTool(agent, name))
       return null;
-    if (requiresHumanAccountInput(name) && !toolVisibility(agent).human)
-      return null;
+    if (!permitsAccountInput(agent, name)) return null;
     if (requiresRootAgent(name) && options.delegationDepthOf(agent) > 0)
       return null;
     const definition = ctx.tools.get(name, agent);
@@ -1522,8 +1561,7 @@ export function installAccountEmployeeToolGuard(
       if (
         !agent ||
         !(
-          (requiresHumanAccountInput(exec.name) &&
-            !toolVisibility(agent).human) ||
+          !permitsAccountInput(agent, exec.name) ||
           (options.brandMedia?.requiresGrant(exec.name, exec.arguments) &&
             !options.brandMedia.hasDispatchGrant(agent, exec.signal, exec.name))
         )
@@ -2019,14 +2057,7 @@ export function installAccountEmployeeToolGuard(
       )
         return ctx.systemPrompt.assemble(context);
       const active = signal ?? options.lifetime;
-      const returningVocational =
-        agent &&
-        teamReturn &&
-        agent.session
-          .requestHeader()
-          ?.tools?.some(({ name }) =>
-            name.startsWith('mcp__allrice__vocational_'),
-          );
+      const returningVocational = agent && activeVocationalReturn(agent);
       const carriedPrompt = reassembledPrompts.get(context);
       if (carriedPrompt) reassembledPrompts.delete(context);
       if (
@@ -2307,7 +2338,7 @@ export function installAccountEmployeeToolGuard(
       const additions =
         scope === agent && !special && !delegated
           ? [
-              ...(humanTools
+              ...(humanTools || returningVocational
                 ? (options.vocational?.definitions(agent) ?? [])
                 : []),
               ...(useLease && team ? team.values() : []),
@@ -2320,8 +2351,8 @@ export function installAccountEmployeeToolGuard(
                 ...(deferLoading && { deferLoading }),
               }))
           : [];
-      // The DSH transcript diffs this schema inventory. Automated
-      // execution still requires the native human input in approved().
+      // Keep prior registry entries mounted for DSH's transcript diff.
+      // The request and execution guards admit only the current return subset.
       const retainedHuman =
         teamReturn && !delegated && scope === agent
           ? publishedHumanSchemas(agent)
@@ -2450,23 +2481,18 @@ export function installAccountEmployeeToolGuard(
               !options.brandMedia.permitsTool(agent, schema.name)
             )
               return false;
-            const retainedHumanTool = retainedHuman.some((prior) =>
-              matchesSchema(schema, prior),
-            );
-            if (
-              !humanTools &&
-              requiresHumanAccountInput(schema.name) &&
-              !retainedHumanTool
-            )
-              return false;
-            if (retainedHumanTool) return true;
+            if (retainedHuman.some((prior) => matchesSchema(schema, prior)))
+              return true;
+            if (!permitsAccountInput(agent, schema.name)) return false;
             const retainedReturnTool = retainedReturnProtected.some((prior) =>
               matchesSchema(schema, prior),
             );
             if (retainedReturnTool) return true;
             const managed = managedDefinition(agent, schema.name);
             const vocational =
-              scope === agent && humanTools && !delegated
+              scope === agent &&
+              !delegated &&
+              (humanTools || returningVocational)
                 ? options.vocational?.definition(agent, schema.name)
                 : undefined;
             const ant = team?.get(schema.name);
@@ -2904,6 +2930,7 @@ export function installAccountEmployeeToolGuard(
       const vocational =
         options.vocational?.definition(access.agent, exec.name) ===
         access.definition;
+      const returning = vocational && returnAllowsTool(access.agent, exec.name);
       if (vocational)
         options.brandMedia?.assertVocationalAllowed(access.agent, previous);
       const observed =
@@ -2946,7 +2973,11 @@ export function installAccountEmployeeToolGuard(
         }
         if (vocational) {
           options.brandMedia?.assertVocationalAllowed(access.agent, previous);
-          await options.vocational!.refresh(access.agent, readSignal);
+          await options.vocational!.refresh(
+            access.agent,
+            readSignal,
+            returning ? 'projection' : undefined,
+          );
         }
       };
       const assertCurrent = async (readSignal: AbortSignal) => {
@@ -3224,9 +3255,45 @@ export function installAccountEmployeeToolGuard(
       !special && !request.purpose && agent
         ? readTeamReturn?.(agent)
         : undefined;
-    // Delegation uses the recipient's authorized context at A5. Its tools
-    // still require their own native execution proof.
-    const filterDerivedHistory = Boolean(special || turn === 'mixed');
+    const vocationalReturn =
+      !request.purpose && agent && activeVocationalReturn(agent);
+    const offeredReturnTools = new Set(
+      vocationalReturn
+        ? request.tools?.flatMap((schema) => {
+            const definition = options.vocational?.definition(
+              agent,
+              schema.name,
+            );
+            return definition &&
+              returnAllowsTool(agent, schema.name) &&
+              matchesSchema(schema, definition)
+              ? [schema.name]
+              : [];
+          })
+        : [],
+    );
+    const allowsVocational = (name: string) => offeredReturnTools.has(name);
+    const returnReplies = new Set<string>();
+    if (vocationalReturn && events) {
+      let turnNumber: number | undefined;
+      let returnTurn: number | undefined;
+      for (const event of events) {
+        if (event.type === 'turn/start') turnNumber = event.data.turn;
+        if (
+          event.type === 'user/message' &&
+          event.data.id === vocationalReturn.notice.id
+        )
+          returnTurn = turnNumber;
+        if (
+          event.type === 'assistant/message' &&
+          event.data.turn === returnTurn
+        )
+          returnReplies.add(event.data.message.id);
+      }
+    }
+    const filterDerivedHistory = Boolean(
+      special || turn === 'mixed' || vocationalReturn,
+    );
     const protectedHistory =
       strip &&
       filterDerivedHistory &&
@@ -3240,34 +3307,17 @@ export function installAccountEmployeeToolGuard(
         protectedHistory
           ? readAccountToolDisclosure(
               protectedHistory,
-              requiresHumanAccountInput,
+              (name, _args, assistantId) =>
+                requiresHumanAccountInput(name) &&
+                (!allowsVocational(name) || !returnReplies.has(assistantId)),
               protectGoalHistory ? 'goal' : 'human-tools',
+              undefined,
+              vocationalReturn ? 'Error: ' + unavailable : undefined,
             )
           : undefined,
+        allowsVocational,
+        returnReplies,
       );
-    }
-    function restoreReturnSchemas(outgoing: GenerateOptions) {
-      if (
-        !strip ||
-        !agent ||
-        !teamReturn ||
-        readTeamReturn?.(agent)?.notice.id !== teamReturn.notice.id
-      )
-        return outgoing;
-      // The upstream vocational projection already removed those schemas.
-      // Restore the exact published definitions for this Team return. Its
-      // request, arguments and results still use the normal execution guards.
-      const schemas = publishedHumanSchemas(agent);
-      return {
-        ...outgoing,
-        ...(outgoing.tools && { tools: [...outgoing.tools, ...schemas] }),
-        ...(outgoing.toolHistory && {
-          toolHistory: {
-            ...outgoing.toolHistory,
-            tools: [...outgoing.toolHistory.tools, ...schemas],
-          },
-        }),
-      };
     }
     function completeRequest(
       outgoing: GenerateOptions,
@@ -3282,17 +3332,18 @@ export function installAccountEmployeeToolGuard(
       )
         throw Error(unavailable);
       return (
-        failures?.projectRequest(agent, outgoing, [
-          turn,
-          teamReturn?.notice.id,
-          ...grants,
-        ]) ?? outgoing
+        failures?.projectRequest(
+          agent,
+          outgoing,
+          [turn, teamReturn?.notice.id, ...offeredReturnTools, ...grants],
+          Boolean(vocationalReturn),
+        ) ?? outgoing
       );
     }
     if (!join || (!options.antCollab && !options.subagents))
       return request === original && !agent
         ? undefined
-        : { request: restoreReturnSchemas(request), completeRequest };
+        : { request, completeRequest };
     if (request.signal && !request.purpose)
       subagentDispatches.delete(request.signal);
     const dispatch =
@@ -3991,7 +4042,7 @@ export function installAccountEmployeeToolGuard(
         );
         if (admittedHistory === false) throw Error(unavailable);
         return {
-          request: restoreReturnSchemas(outbound),
+          request: outbound,
           ...(readToolLease &&
             !request.purpose && { validateToolCallIds: true as const }),
           ...(admittedSubagentEpoch && {
@@ -4102,7 +4153,7 @@ export function installAccountEmployeeToolGuard(
             if (!session || !history || request.purpose === 'session-title')
               return;
             const protectedKinds: DisclosureKind[] = [];
-            if (protectedHistory) {
+            if (protectedHistory && !vocationalReturn) {
               protectedKinds.push(protectGoalHistory ? 'goal' : 'human-tools');
             }
             if (brandHistoryProjected) protectedKinds.push('brand-media');

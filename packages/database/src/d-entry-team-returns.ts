@@ -1,13 +1,21 @@
 import { createHash } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import type {
   DEntryAccountHostKey,
+  DEntryEmployeeSessionBinding,
+  DEntryTeamReturnToolAuthority,
   DEntryAdmittedTeamIntent,
   DEntryTaskQueueState,
   DEntryTeamReturnAuthorization,
   RequestContext,
 } from '@allrice/contracts';
-import type { ISql } from 'postgres';
-import { teamTaskPluginSettingKey } from './team-task-plugin.ts';
+import type { ISql, TransactionSql } from 'postgres';
+import {
+  lockTeamTaskEmployee,
+  readTeamTaskPluginGrant,
+  teamTaskPluginSettingKey,
+} from './team-task-plugin.ts';
+import { RuntimePolicyError } from './runtime-policy-digest.ts';
 
 export type DEntryTeamReturn = {
   runId: string;
@@ -147,4 +155,47 @@ export function readDEntryTeamReturns(
         )))
     order by lead.position
     ${scan ? sql`limit ${scan.limit}` : sql``}`;
+}
+
+/** Bind the current lead address to the terminal prompt and the live grant.
+ * The caller already holds the Host, before taking the current Run lock. */
+export async function lockDEntryTeamReturnToolDelivery(
+  tx: TransactionSql,
+  host: DEntryAccountHostKey,
+  binding: DEntryEmployeeSessionBinding,
+  loginSessionId: string,
+  proof: DEntryTeamReturnToolAuthority,
+) {
+  const denied = () =>
+    new RuntimePolicyError('d_entry_tool_authority_unavailable');
+  if (binding.parentNativeSessionId !== null) throw denied();
+  // Use the normal Team mutation order before pinning the grant or task.
+  if (!(await lockTeamTaskEmployee(tx, binding))) throw denied();
+  if (
+    (await readTeamTaskPluginGrant(tx, binding, true)) !==
+    proof.authorization.grantEpoch
+  )
+    throw denied();
+  const [lead] = await tx`select id from allrice_d_entry_task_queue
+    where id=${proof.issuer.runId}
+      and person_id=${binding.personId} and organization_id=${binding.organizationId}
+      and workspace_id=${binding.workspaceId} and employee_instance_id=${binding.employeeInstanceId}
+      and thread_id=${binding.threadId} and native_session_id=${binding.nativeSessionId}
+      and vm_id=${binding.vmId} and login_session_id=${loginSessionId}
+      and source='prompt' and state in ('succeeded','failed')
+      and native_receipt_id is not null
+      and input->>'teamReturnDismissed' is distinct from 'true' for share`;
+  if (!lead) throw denied();
+  const [delivery] = await readDEntryTeamReturns(tx, host, proof.issuer.runId);
+  if (
+    !delivery ||
+    delivery.threadId !== binding.threadId ||
+    delivery.workspaceId !== binding.workspaceId ||
+    delivery.employeeInstanceId !== binding.employeeInstanceId ||
+    delivery.nativeSessionId !== binding.nativeSessionId ||
+    delivery.loginSessionId !== loginSessionId ||
+    !isDeepStrictEqual(delivery.authorization, proof.authorization)
+  )
+    throw denied();
+  return delivery;
 }

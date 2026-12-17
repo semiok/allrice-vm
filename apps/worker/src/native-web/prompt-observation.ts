@@ -41,6 +41,10 @@ export const NativeAdoptedTextSchema = z
   })
   .strict();
 
+const NativeAdoptedTeamReturnSchema = NativeAdoptedTextSchema.extend({
+  kind: z.literal('team-return'),
+});
+
 export const NativeRequestObservationSchema = z
   .object({
     request: z
@@ -52,6 +56,7 @@ export const NativeRequestObservationSchema = z
       .strict()
       .nullable(),
     human: NativeAdoptedTextSchema.nullable(),
+    teamReturn: NativeAdoptedTeamReturnSchema.optional(),
     originalHuman: NativeAdoptedTextSchema.omit({ kind: true })
       .nullable()
       .optional(),
@@ -124,6 +129,11 @@ const nativeMemoryToolObservation = nativeToolObservation.extend({
 export type NativeMemoryToolObservation = z.infer<
   typeof nativeMemoryToolObservation
 >;
+const nativeTeamReturnToolObservation = nativeMemoryToolObservation
+  .omit({ human: true, memoryFact: true })
+  .extend({ teamReturn: NativeAdoptedTeamReturnSchema });
+export type NativeManagedToolObservation =
+  NativeMemoryToolObservation | z.infer<typeof nativeTeamReturnToolObservation>;
 export type NativeToolInputRejection = Readonly<{
   outcome: 'rejected';
   code: string;
@@ -138,15 +148,20 @@ export type NativeMemoryToolResult =
       skillSource?: { name: string; revision: string };
     }>
   | NativeToolInputRejection;
-export type PublishNativeMemoryCall = (
-  fact: NativeMemoryToolObservation,
+export type PublishNativeMemoryCall<
+  Fact extends NativeManagedToolObservation = NativeMemoryToolObservation,
+> = (
+  fact: Fact,
   signal: AbortSignal,
   argumentsFromTool?: { value: unknown },
 ) => Promise<string | NativeMemoryToolResult | null>;
 const memoryCallFrame = z
   .object({
     ticket: UuidSchema,
-    fact: nativeMemoryToolObservation,
+    fact: z.union([
+      nativeMemoryToolObservation,
+      nativeTeamReturnToolObservation,
+    ]),
     argumentsFromTool: z.object({ value: z.json() }).strict().optional(),
   })
   .strict();
@@ -196,7 +211,7 @@ export function observeNativePrompt(
   signal: AbortSignal,
   setupTimeoutMs: number,
   onTool?: (fact: NativeToolObservation) => void,
-  onMemoryCall?: PublishNativeMemoryCall,
+  onMemoryCall?: PublishNativeMemoryCall<NativeManagedToolObservation>,
   vocational = false,
   owner?: AbortSignal,
 ) {
@@ -219,8 +234,11 @@ export function observeNativePrompt(
     { stop: AbortController; done: Promise<void> }
   >();
   const tickets = new Set<string>();
-  function matchesSource(fact: NativeToolObservation) {
-    const occurrence = fact.human.occurrence;
+  function matchesSource(
+    fact: NativeToolObservation | NativeManagedToolObservation,
+  ) {
+    const occurrence = ('teamReturn' in fact ? fact.teamReturn : fact.human)
+      .occurrence;
     return (
       occurrence.messageId === insertedMessageId &&
       occurrence.sessionId === source.sessionId &&

@@ -2893,6 +2893,11 @@ export function createProductionNativeModelExecution(
                   if (revoked.aborted) retire();
                   admitted.throwIfAborted();
                 }
+                const returnPrompt =
+                  accountAdmission?.teamReturnVocational &&
+                  (await accountAdmission.teamReturnVocational.readPrompt(
+                    admitted,
+                  ));
                 dispatchStage = 'execution_evidence';
                 const inherited = new Set(inheritedPromptIndexes);
                 const firstObservedIndex = recoveredOriginalRequestId ? 1 : 0;
@@ -2961,6 +2966,7 @@ export function createProductionNativeModelExecution(
                     toolDelegation: accountAdmission?.toolDelegation,
                     accountGoal: accountAdmission?.goal,
                     managedTools: vocationalAdmission?.declarations,
+                    teamReturnAuthority: vocationalAdmission?.teamReturn,
                     ...((accountChild ||
                       (accountAdmission &&
                         delegated &&
@@ -3015,7 +3021,19 @@ export function createProductionNativeModelExecution(
                   entry.memoryEvidence = evidence;
                   entry.memoryAuthor = author;
                 }
-                if (vocationalAdmission && !author) return reject();
+                const returnAuthor =
+                  evidence?.request.teamReturn &&
+                  returnPrompt &&
+                  evidence.request.teamReturn.occurrence.sessionId ===
+                    scope.sessionId &&
+                  evidence.request.teamReturn.occurrence.scopeId ===
+                    scope.scopeId &&
+                  evidence.request.teamReturn.occurrence.requestId ===
+                    scope.requestId
+                    ? scope
+                    : undefined;
+                const toolAuthor = author ?? returnAuthor;
+                if (vocationalAdmission && !toolAuthor) return reject();
                 if (
                   vocationalAdmission &&
                   observation?.vocationalFiles &&
@@ -3083,23 +3101,28 @@ export function createProductionNativeModelExecution(
                     sourceTurn,
                     coalesced,
                   );
-                if (evidence && author) {
+                if (evidence && toolAuthor) {
+                  const toolPrompt = returnAuthor
+                    ? returnPrompt
+                    : accountPrompt;
                   // Model references and tool facts use separate
                   // transports. A later request cannot evict an older
                   // receipt before the prompt carrier has drained.
                   if (
-                    accountPrompt &&
-                    (entry.memoryAuthor === author || vocationalAdmission)
+                    toolPrompt &&
+                    (entry.memoryAuthor === toolAuthor || vocationalAdmission)
                   ) {
-                    toolRequests.set(author, new Map());
-                    accountPrompt.register(
+                    // Keep receipts for earlier attempts until the scoped prompt is retired.
+                    if (!toolRequests.has(toolAuthor))
+                      toolRequests.set(toolAuthor, new Map());
+                    toolPrompt.register(
                       evidence.request.nativeAttemptId,
                       (fact, signal, args) =>
-                        publishMemoryCall(author, fact, signal, args),
+                        publishMemoryCall(toolAuthor, fact, signal, args),
                     );
                   }
                   toolRequests
-                    .get(author)
+                    .get(toolAuthor)
                     ?.set(evidence.request.nativeAttemptId, {
                       ...evidence,
                       business: entry.business,

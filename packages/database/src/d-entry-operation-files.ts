@@ -20,34 +20,64 @@ const queuedContent = z.object({
 export async function readDEntryRunInputFile(
   tx: TransactionSql,
   runId: string,
-  claim: Pick<DEntryToolOperationClaim, 'session' | 'taskId' | 'taskClaimId'>,
+  claim: Pick<
+    DEntryToolOperationClaim,
+    'session' | 'taskId' | 'taskClaimId' | 'teamReturn'
+  >,
   input: { objectId: string; checksum?: string },
 ) {
-  const { session, taskId, taskClaimId } = claim;
+  const { session, taskId, taskClaimId, teamReturn } = claim;
+  const originalTaskId = teamReturn?.issuer.runId ?? taskId;
+  const inputRunId = teamReturn?.issuer.runId ?? runId;
+  // A disclosed member's published delivery is useable in the return only
+  // within this workspace. The Team authority has pinned these roots.
+  if (teamReturn?.memberIds.length) {
+    const [member] = await tx<{ thread_id: string }[]>`
+      select q.thread_id from allrice_d_entry_task_queue q
+      join allrice_workbench_artifacts a on a.run_id=q.id
+        and a.organization_id=q.organization_id and a.workspace_id=q.workspace_id and a.owner_id=q.person_id
+      join allrice_deliverable_versions v on v.id=a.version_id and v.session_id=q.thread_id
+        and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id and v.owner_id=a.owner_id
+      where q.id=any(${teamReturn.memberIds}::uuid[]) and q.source='delegation'
+        and q.input->'delegation'->>'runId'=${teamReturn.issuer.runId}
+        and q.input->'delegation'->>'nativeSessionId'=${session.nativeSessionId}
+        and q.input->'teamReturnAuthorization'=${tx.json(teamReturn.authorization)}
+        and q.person_id=${session.personId} and q.organization_id=${session.organizationId}
+        and q.workspace_id=${session.workspaceId} and q.vm_id=${session.vmId}
+        and v.object_id=${input.objectId} and v.platform_test_run_id is null
+      order by q.id limit 1 for share of q,a,v`;
+    if (member)
+      return readDEntryOperationInputFile(
+        tx,
+        { ...session, threadId: member.thread_id },
+        input,
+      );
+  }
   const object = await readDEntryOperationInputFile(tx, session, input);
   const [output] =
     await tx`select a.version_id from allrice_workbench_artifacts a
     join allrice_deliverable_versions v on v.id=a.version_id and v.session_id=${session.threadId}
       and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id and v.owner_id=a.owner_id
-    where a.run_id=${runId} and a.organization_id=${session.organizationId}
+    where a.run_id=any(${[runId, inputRunId]}::uuid[]) and a.organization_id=${session.organizationId}
       and a.workspace_id=${session.workspaceId} and a.owner_id=${session.personId}
       and v.object_id=${object.id} for share of a,v`;
   if (output) return object;
   const [task] = await tx<
     { input: unknown; native_message_id: string | null }[]
   >`select input,native_message_id from allrice_d_entry_task_queue
-    where id=${taskId} and claim_id=${taskClaimId}
+    where id=${originalTaskId}
+      ${teamReturn ? tx`and state in ('succeeded','failed')` : tx`and claim_id=${taskClaimId}`}
       and organization_id=${session.organizationId} and workspace_id=${session.workspaceId}
       and person_id=${session.personId} and employee_instance_id=${session.employeeInstanceId}
       and thread_id=${session.threadId} and native_session_id=${session.nativeSessionId}
       and source='prompt' and native_receipt_id is not null for share`;
   if (task?.native_message_id) {
     const [adoptedUpload] = await tx`select id from allrice_run_events
-      where run_id=${runId} and organization_id=${session.organizationId}
+      where run_id=${inputRunId} and organization_id=${session.organizationId}
         and workspace_id=${session.workspaceId} and event_type='harness.native'
         and payload @> ${tx.json({
           source: vocationalInputSource,
-          taskId,
+          taskId: originalTaskId,
           messageId: task.native_message_id,
           nativeSessionId: session.nativeSessionId,
           employeeInstanceId: session.employeeInstanceId,

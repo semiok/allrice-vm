@@ -102,6 +102,14 @@ export function createAccountDelegationToolFence() {
     blocks(agent: Agent) {
       return delegatedTurns.has(agent);
     },
+    matchesReturn(agent: Agent, messageId: string, turn: number) {
+      const current = delegatedTurns.get(agent);
+      return (
+        current?.teamReturn !== undefined &&
+        current.turn === turn &&
+        current.notice.id === messageId
+      );
+    },
     returnHistory(agent: Agent) {
       const current = delegatedTurns.get(agent);
       if (current?.teamReturn) {
