@@ -77,6 +77,7 @@ import { clientRequestSchema } from '@deepseek-ai/dsh-client-connection';
 import {
   isRemoteJsonValue,
   RemoteError,
+  remoteErrorOf,
 } from '@deepseek-ai/dsh-typert-protocol';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import { z } from 'zod';
@@ -253,6 +254,8 @@ const sessionEvents = new Set([
 const nativeStatusArgs = z.tuple([z.string().min(1), z.boolean()]);
 const nativeRemovalArgs = z.tuple([z.string().min(1)]);
 const nativeSettledTimingFrame = z.object({
+  type: z.literal('projection'),
+  key: z.literal('subagentTiming'),
   value: z.object({
     active: z.undefined().optional(),
     lastTurnCompleted: z.boolean(),
@@ -1228,6 +1231,7 @@ export function createProductionAccountCarrier(
       scopeId: string,
       streamId: string,
       signal: AbortSignal,
+      mode?: 'terminal-summary' | 'restore-catalog',
     ) {
       const catalog = endpoint === 'session/list';
       const frame = jsonObject.parse(raw);
@@ -1255,17 +1259,21 @@ export function createProductionAccountCarrier(
           : undefined;
       if (event === 'api-session/status' && !status) return;
       if (removal && !nativeRemovalArgs.safeParse(frame.args).success) return;
-      const terminalSeq =
-        control && !baseline && key === 'subagentTiming'
-          ? nativeSettledTimingFrame.safeParse(frame).data?.seq
-          : undefined;
+      const terminalSeq = control
+        ? nativeSettledTimingFrame.safeParse(frame).data?.seq
+        : undefined;
       const ids = catalog
         ? nativeSessionList
             .parse(raw)
             .items.flatMap((row) =>
               row.origin === 'subagent' &&
               row.parentSessionId &&
-              publishedRoots.has(row.parentSessionId)
+              publishedRoots.has(row.parentSessionId) &&
+              (mode !== 'restore-catalog' ||
+                (!row.running &&
+                  row.projections?.kind === 'cached' &&
+                  jsonObject.safeParse(row.projections.values.subagentTiming)
+                    .data?.active))
                 ? [row.sessionId]
                 : [],
             )
@@ -1341,7 +1349,14 @@ export function createProductionAccountCarrier(
           )
             continue;
           const activity = subagentActivityRow(row, row.parentSessionId);
-          if (!control) {
+          const projection = activity.projections;
+          if (
+            terminalSeq !== undefined &&
+            (projection?.kind !== 'sequenced' ||
+              projection.asOfSeq < terminalSeq)
+          )
+            continue;
+          if (!control || mode === 'terminal-summary') {
             values.push({
               type: 'emit',
               event: 'api-session/added',
@@ -1353,9 +1368,8 @@ export function createProductionAccountCarrier(
                 event,
                 args: [row.sessionId, row.running],
               });
-          } else if (activity.projections?.kind === 'sequenced') {
-            const { asOfSeq, values: projected } = activity.projections;
-            if (terminalSeq !== undefined && asOfSeq < terminalSeq) continue;
+          } else if (projection?.kind === 'sequenced') {
+            const { asOfSeq, values: projected } = projection;
             // On a terminal edge send usage and timing from the same native
             // cut, including when the earlier usage delta missed this mux.
             const entries =
@@ -1423,6 +1437,7 @@ export function createProductionAccountCarrier(
                     ...(removal && { removal: true }),
                     ...(status?.[1] === false && { terminal: true }),
                     ...(terminalSeq !== undefined && { terminalSeq }),
+                    ...(mode === 'restore-catalog' && { restoreCatalog: true }),
                   },
                 },
                 active,
@@ -3958,6 +3973,8 @@ export function createProductionAccountCarrier(
               stop.signal,
             ]);
             const signal = signalLink.signal;
+            let deliverChildTerminal:
+              ((frame: unknown) => Promise<void>) | undefined;
             let catalogView:
               | {
                   root: AccountRoot;
@@ -5022,18 +5039,27 @@ export function createProductionAccountCarrier(
                         },
                       });
                       let refresh = Promise.resolve();
+                      let childActivity = Promise.resolve();
+                      const refreshFailed = async (error: unknown) => {
+                        if (active.aborted) return;
+                        try {
+                          await sendFailure(error, true);
+                        } finally {
+                          streamStop.abort(error);
+                        }
+                      };
                       const queueRefresh = (run: () => Promise<void>) => {
-                        refresh = refresh
-                          .then(run)
-                          .catch(async (error: unknown) => {
-                            if (active.aborted) return;
-                            try {
-                              await sendFailure(error, true);
-                            } finally {
-                              streamStop.abort(error);
-                            }
-                          });
+                        refresh = refresh.then(run).catch(refreshFailed);
                         return refresh;
+                      };
+                      // Root selection reads can wait while the native event
+                      // stream delivers a newer status. Order only child
+                      // publications together and leave those reads outside.
+                      const queueChildActivity = (run: () => Promise<void>) => {
+                        childActivity = childActivity
+                          .then(run)
+                          .catch(refreshFailed);
+                        return childActivity;
                       };
                       const notifyChildCatalog = (list: unknown) => {
                         void queueRefresh(() =>
@@ -5049,6 +5075,20 @@ export function createProductionAccountCarrier(
                           ),
                         );
                       };
+                      const notifyChildTerminal = (frame: unknown) =>
+                        queueChildActivity(() =>
+                          publishSubagentActivity(
+                            socket,
+                            context,
+                            'session/control',
+                            frame,
+                            scope,
+                            scopeId,
+                            streamId,
+                            delivery,
+                            'terminal-summary',
+                          ),
+                        );
                       const notifySchedule = () =>
                         queueRefresh(async () => {
                           // The client rechecks its schedule on this signal.
@@ -5560,17 +5600,34 @@ export function createProductionAccountCarrier(
                               value === undefined &&
                               (endpoint === '$events' ||
                                 endpoint === 'session/control')
-                            )
-                              await publishSubagentActivity(
-                                socket,
-                                current,
-                                endpoint,
-                                item.value,
-                                scope,
-                                scopeId,
-                                streamId,
-                                delivery,
-                              );
+                            ) {
+                              if (
+                                endpoint === 'session/control' &&
+                                deliverChildTerminal &&
+                                nativeSettledTimingFrame.safeParse(item.value)
+                                  .success
+                              ) {
+                                await deliverChildTerminal(item.value);
+                              } else {
+                                const publishChild = () =>
+                                  publishSubagentActivity(
+                                    socket,
+                                    current,
+                                    endpoint,
+                                    item.value,
+                                    scope,
+                                    scopeId,
+                                    streamId,
+                                    delivery,
+                                  );
+                                if (
+                                  socket.publication &&
+                                  endpoint === '$events'
+                                )
+                                  await queueChildActivity(publishChild);
+                                else await publishChild();
+                              }
+                            }
                           }
                           active.throwIfAborted();
                           if (value !== undefined) {
@@ -5634,11 +5691,6 @@ export function createProductionAccountCarrier(
                                 const selectedEvent =
                                   catalogEventSession(event) ===
                                   root.nativeSessionId;
-                                if (
-                                  socket.publication &&
-                                  event.type === 'ready'
-                                )
-                                  childCatalogObservers.add(notifyChildCatalog);
                                 await sendEvent(() => {
                                   if (
                                     selectedEvent &&
@@ -5666,6 +5718,50 @@ export function createProductionAccountCarrier(
                                   }
                                   return value;
                                 }, sources);
+                                if (
+                                  socket.publication &&
+                                  event.type === 'ready'
+                                ) {
+                                  childCatalogObservers.add(notifyChildCatalog);
+                                  deliverChildTerminal = notifyChildTerminal;
+                                  // List can finish before this stream opens
+                                  // on reconnect. Recover the opening cut here.
+                                  void queueRefresh(async () => {
+                                    const catalog = await scope
+                                      .invokePage(
+                                        {
+                                          kind: 'page',
+                                          scopeId,
+                                          endpoint: 'session/list',
+                                          args: { _request: {} },
+                                        },
+                                        delivery,
+                                      )
+                                      .catch((error: unknown) => {
+                                        delivery.throwIfAborted();
+                                        const code = remoteErrorOf(error)?.code;
+                                        if (code && code !== 'gateway/internal')
+                                          throw error;
+                                        console.warn(
+                                          'Subagent publication opening catalog unavailable',
+                                        );
+                                      });
+                                    if (!catalog) return;
+                                    await queueChildActivity(() =>
+                                      publishSubagentActivity(
+                                        socket,
+                                        context,
+                                        'session/list',
+                                        catalog.value,
+                                        scope,
+                                        scopeId,
+                                        streamId,
+                                        delivery,
+                                        'restore-catalog',
+                                      ),
+                                    );
+                                  });
+                                }
                               } else {
                                 await send(
                                   { type: 'item', streamId, value },
@@ -5742,6 +5838,8 @@ export function createProductionAccountCarrier(
                       } finally {
                         scheduleObservers.delete(notifySchedule);
                         childCatalogObservers.delete(notifyChildCatalog);
+                        if (deliverChildTerminal === notifyChildTerminal)
+                          deliverChildTerminal = undefined;
                         selectionObservers.delete(notify);
                         localModelObservers.delete(notifyModel);
                         const observers = modelObservers.get(modelOwner);
@@ -5749,6 +5847,7 @@ export function createProductionAccountCarrier(
                         if (observers?.size === 0)
                           modelObservers.delete(modelOwner);
                         await refresh;
+                        await childActivity;
                       }
                       if (!socket.publication)
                         await socket.current(active, { observe: true });

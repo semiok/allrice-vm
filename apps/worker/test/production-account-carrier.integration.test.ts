@@ -2352,6 +2352,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     const claimStarted = deferred<void>();
     const showStaleEvent = deferred<void>();
     const finishParallel = deferred<void>();
+    const finishReconnect = deferred<void>();
     const parallelRunningPublished = deferred<void>();
     const parallelDetached = deferred<void>();
     try {
@@ -2369,12 +2370,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const grandchild = randomUUID();
       const foreign = randomUUID();
       const running = new Set<string>();
+      let reconnecting = false;
       const { ctx: nativeContext }: { ctx: Context } = await subagentHost({
         rootId: initial.nativeSessionId,
         model: async ({ sessionId }: GenerateOptions) => {
           if (!sessionId) throw Error('Fixture model has no session');
           running.add(sessionId);
-          await finishParallel.promise;
+          await (reconnecting ? finishReconnect : finishParallel).promise;
           return [{ type: 'text', text: '验证并行终态完成' }];
         },
       });
@@ -2426,23 +2428,34 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await expect
         .poll(() => parallelIds.every((id) => running.has(id)))
         .toBe(true);
-      const liveRows: SessionSummary[] = await Promise.all(
-        parallelIds.map(async (id) => {
-          const sessionId = SessionId(id);
-          const projections = await controller.projections(
-            { sessionId },
-            signal,
-          );
-          expect(projections?.kind).toBe('sequenced');
-          expect(nativeContext.agents.get(sessionId)?.status).toBe('running');
-          return {
-            ...summary(id, initial.nativeSessionId),
-            running: true,
-            agentAvailable: true,
-            ...(projections?.kind === 'sequenced' && { projections }),
-          };
-        }),
-      );
+      const liveRows = (): Promise<SessionSummary[]> =>
+        Promise.all(
+          parallelIds.map(async (id) => {
+            const sessionId = SessionId(id);
+            const projections = await controller.projections(
+              { sessionId },
+              signal,
+            );
+            expect(projections?.kind).toBe('sequenced');
+            expect(nativeContext.agents.get(sessionId)?.status).toBe('running');
+            return {
+              ...summary(id, initial.nativeSessionId),
+              running: true,
+              agentAvailable: true,
+              ...(projections?.kind === 'sequenced' && { projections }),
+            };
+          }),
+        );
+      const coldRows = (rows: SessionSummary[]): SessionSummary[] =>
+        rows.map((row) => ({
+          ...row,
+          running: false,
+          agentAvailable: false,
+          ...(row.projections && {
+            projections: { ...row.projections, kind: 'cached' },
+          }),
+        }));
+      const duringFirst = await liveRows();
       const pageIssue = {
         access: 'page' as const,
         scopeId: randomUUID(),
@@ -2473,9 +2486,27 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       guest.host.provide('allriceAccountWorkspaceScope', {
         permits: async () => true,
       });
-      guest.catalog.items = [summary(initial.nativeSessionId), ...liveRows];
+      guest.catalog.items = [summary(initial.nativeSessionId), ...duringFirst];
+      let failRecheck = true;
+      let failedRechecks = 0;
       Object.assign(guest.catalog, {
-        projections: controller.projections.bind(controller),
+        async projections(
+          request: Parameters<typeof controller.projections>[0],
+          caller: AbortSignal,
+        ) {
+          const cut = await controller.projections(request, caller);
+          if (request.sessionId === parallelIds[0] && failRecheck) {
+            failRecheck = false;
+            guest.catalog.beforeList = async () => {
+              guest.catalog.beforeList = undefined;
+              failedRechecks++;
+              throw Error(
+                'temporary native catalog read failure after exact projection',
+              );
+            };
+          }
+          return cut;
+        },
       });
       await guest.host.plugin(PrincipalHost, {
         ...guest.config,
@@ -2658,6 +2689,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     row(branch, initial.nativeSessionId),
                     row(foreign, 'foreign-parent'),
                     row(grandchild, branch),
+                    ...(reconnecting ? guest.catalog.items.slice(1) : []),
                   ],
                 },
               };
@@ -2700,7 +2732,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 opened: { followWithdrawals: true },
                 revoked: signal,
                 invokePage,
-                async *stream() {
+                async *stream(_call: unknown, active: AbortSignal) {
                   yield {
                     scopeId,
                     value: {
@@ -2709,6 +2741,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       host: { home: '/work' },
                     },
                   };
+                  if (reconnecting) {
+                    if (!active.aborted) await once(active, 'abort');
+                    return;
+                  }
                   await showActivity.promise;
                   yield { scopeId, value: status(leaf) }; // missed native added
                   yield { scopeId, value: status(branch) };
@@ -3353,7 +3389,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           },
         });
       await parallelRunningPublished.promise;
-      for (const row of liveRows) {
+      for (const row of duringFirst) {
         await expect
           .poll(() => frames)
           .toContainEqual({
@@ -3364,75 +3400,69 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
       finishParallel.resolve();
       await Promise.all(activations.map(({ result }) => result));
-      const final = await Promise.all(
-        parallelIds.map(async (id) => {
-          const sessionId = SessionId(id);
-          expect(nativeContext.sessions.get(sessionId)).toBeUndefined();
-          const cut = await controller.projections({ sessionId }, signal);
-          if (cut?.kind !== 'sequenced')
-            throw Error('Missing cold native projection');
-          expect(cut.values.subagentTiming).toMatchObject({
-            lastTurnCompleted: true,
-            settledMs: expect.any(Number),
-          });
-          expect(cut.values.tokenUsage?.outputTokens).toBe(7);
-          return cut;
-        }),
-      );
-      // The directory can still serve a checkpoint taken during the turn.
-      // Neither child can be opened by this browser-side mux client.
-      guest.catalog.items = [
-        summary(initial.nativeSessionId),
-        ...liveRows.map((row) => ({
-          ...row,
-          running: false,
-          agentAvailable: false,
-          ...(row.projections && {
-            projections: { ...row.projections, kind: 'cached' as const },
-          }),
-        })),
-      ];
-      parallelDetached.resolve();
-      const [a, b] = final;
-      for (const key of ['tokenUsage', 'subagentTiming'] as const) {
-        await expect
-          .poll(() => frames)
-          .toContainEqual({
-            type: 'item',
-            streamId: 'control',
-            value: {
-              type: 'projection',
-              sessionId: parallelIds[0],
-              key,
-              seq: a!.asOfSeq,
-              value: a!.values[key],
-            },
-          });
-      }
-      await expect
-        .poll(() => frames)
-        .toContainEqual({
+      const expectSettled = async (streamId: string, outputTokens: number) => {
+        const frame = (id: string, projections: unknown) => ({
           type: 'item',
-          streamId: 'events',
+          streamId,
           value: {
             type: 'emit',
             event: 'api-session/added',
             args: [
               expect.objectContaining({
-                sessionId: parallelIds[1],
+                sessionId: id,
                 running: false,
-                projections: {
-                  kind: 'sequenced',
-                  asOfSeq: b!.asOfSeq,
-                  values: expect.objectContaining({
-                    tokenUsage: b!.values.tokenUsage,
-                    subagentTiming: b!.values.subagentTiming,
-                  }),
-                },
+                projections,
               }),
             ],
           },
         });
+        for (const id of parallelIds) {
+          const sessionId = SessionId(id);
+          expect(nativeContext.sessions.get(sessionId)).toBeUndefined();
+          // First prove the account client received a terminal cut. Reading
+          // exact projections here beforehand could warm the cold cache.
+          await expect
+            .poll(() => frames)
+            .toContainEqual(
+              frame(
+                id,
+                expect.objectContaining({
+                  kind: 'sequenced',
+                  values: expect.objectContaining({
+                    subagentTiming: {
+                      lastTurnCompleted: true,
+                      settledMs: expect.any(Number),
+                    },
+                    tokenUsage: expect.objectContaining({ outputTokens }),
+                  }),
+                }),
+              ),
+            );
+          const cut = await controller.projections({ sessionId }, signal);
+          if (cut?.kind !== 'sequenced')
+            throw Error('Missing cold native projection');
+          expect(frames).toContainEqual(
+            frame(id, {
+              kind: 'sequenced',
+              asOfSeq: cut.asOfSeq,
+              values: expect.objectContaining({
+                tokenUsage: cut.values.tokenUsage,
+                subagentTiming: cut.values.subagentTiming,
+              }),
+            }),
+          );
+        }
+      };
+      // The directory can still serve a checkpoint taken during the turn.
+      // Neither child can be opened by this browser-side mux client.
+      guest.catalog.items = [
+        summary(initial.nativeSessionId),
+        ...coldRows(duringFirst),
+      ];
+      parallelDetached.resolve();
+      await expectSettled('events', 7);
+      expect(failedRechecks).toBe(1);
+      expect(closeCodes).toEqual([]);
       await expect
         .poll(() => frames, { timeout: accountPublicationClaimMaxMs + 2_000 })
         .toContainEqual({
@@ -3626,13 +3656,67 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(afterWithdrawal.failures).toEqual([]);
       await afterWithdrawal.snapshots.dispose();
       expect(closeCodes).toEqual([]);
+      // Restore only the fixture's previous grants. Lose the socket while
+      // both next turns are live, then re-open against their stale checkpoints.
+      await db`update allrice_employee_instances set archived_at=null where id=${initial.employeeInstanceId}`;
+      await db`update allrice_chat_sessions set archived_at=null where id=${initial.threadId}`;
+      protectWithdrawnChild = false;
+      reconnecting = true;
+      running.clear();
+      await Promise.all(
+        parallelIds.map((id) =>
+          nativeContext.subagents.sendMessage(
+            parent,
+            SessionId(id),
+            [{ type: 'text', text: '断线期间继续调研' }],
+            { signal },
+          ),
+        ),
+      );
+      await expect
+        .poll(() => parallelIds.every((id) => running.has(id)))
+        .toBe(true);
+      const duringReconnect = await liveRows();
       await closeClient();
       await expect.poll(() => closeCodes).toEqual([1000]);
+      finishReconnect.resolve();
+      await expect
+        .poll(() =>
+          parallelIds.every((id) => !nativeContext.sessions.get(SessionId(id))),
+        )
+        .toBe(true);
+      guest.catalog.items = [
+        summary(initial.nativeSessionId),
+        ...coldRows(duringReconnect),
+      ];
+      const secondSocket = new WebSocket(muxUrl, {
+        headers: {
+          origin: webOrigin,
+          cookie: 'allrice_session=' + login.token,
+        },
+      });
+      cleanup.push(() => secondSocket.terminate());
+      secondSocket.on('message', (data) => receive(String(data)));
+      await once(secondSocket, 'open');
+      await expect.poll(() => directories.at(-1)).toContain(initial.threadId);
+      secondSocket.send(
+        JSON.stringify({
+          type: 'open',
+          streamId: 'reconnect-events',
+          endpoint: '$events',
+          payload: { args: {} },
+        }),
+      );
+      await expectSettled('reconnect-events', 14);
+      const secondClosed = once(secondSocket, 'close');
+      secondSocket.close(1000);
+      expect((await secondClosed)[0]).toBe(1000);
     } finally {
       stopping.abort();
       showActivity.resolve();
       updateUsage.resolve();
       finishParallel.resolve();
+      finishReconnect.resolve();
       parallelDetached.resolve();
       showStaleEvent.resolve();
       publishWithdrawnChild.resolve();

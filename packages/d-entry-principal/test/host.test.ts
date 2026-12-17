@@ -244,7 +244,12 @@ it('holds an ordinary native follow frame across a queued archive writer', async
   });
   const activity = (
     targets: string[][],
-    edge: { terminal?: true; terminalSeq?: number; removal?: true } = {},
+    edge: {
+      terminal?: true;
+      terminalSeq?: number;
+      removal?: true;
+      restoreCatalog?: true;
+    } = {},
   ) =>
     TYPERT_REMOTE.methods['allricePrincipal/invokeScoped'].invoke(
       fixture.node.remote,
@@ -392,6 +397,67 @@ it('holds an ordinary native follow frame across a queued archive writer', async
     value: { value: { list: { items: [runningAgain] }, removed: [] } },
   });
 
+  setChild(cold);
+  const staleRead = deferred<typeof finalCut>();
+  projections.mockImplementationOnce(() => staleRead.promise);
+  const detachedTwice = activity([[child, root]], { terminal: true });
+  const cancelled = {
+    ...cold,
+    projections: {
+      kind: 'cached' as const,
+      asOfSeq: 71,
+      values: { subagentTiming: { settledMs: 3193, lastTurnCompleted: false } },
+    },
+  };
+  try {
+    await vi.waitFor(() => expect(projections).toHaveBeenCalledTimes(4));
+    fixture.host.emit('api-session/added', runningAgain);
+    setChild(cancelled);
+    fixture.host.emit('api-session/removed', child);
+  } finally {
+    staleRead.resolve(finalCut);
+  }
+  expect(await detachedTwice).toMatchObject({
+    ok: true,
+    value: { value: null },
+  });
+
+  setChild(cold);
+  projections.mockImplementationOnce(async () => {
+    fixture.catalog.beforeList = async () => {
+      fixture.catalog.beforeList = undefined;
+      throw Error('temporary native directory read failure');
+    };
+    return finalCut;
+  });
+  expect(await activity([[child, root]], { terminal: true })).toMatchObject({
+    ok: true,
+    value: { value: null },
+  });
+  fixture.catalog.beforeList = async () => {
+    fixture.catalog.beforeList = undefined;
+    throw Error('temporary native directory read failure on reconnect');
+  };
+  expect(
+    await activity([[child, root]], { restoreCatalog: true }),
+  ).toMatchObject({
+    ok: true,
+    value: { value: null },
+  });
+  expect(
+    await activity(
+      [
+        [child, root],
+        ['nested', child],
+      ],
+      { restoreCatalog: true },
+    ),
+  ).toMatchObject({
+    ok: true,
+    value: { value: { list: { items: [{ ...cold, projections: finalCut }] } } },
+  });
+  expect(projections).toHaveBeenCalledTimes(6);
+
   const followId = randomUUID();
   const scopeId = fixture.selected.scopeId;
   const handle = TYPERT_REMOTE.methods['allricePrincipal/streamScoped'].invoke(
@@ -460,7 +526,7 @@ it('holds an ordinary native follow frame across a queued archive writer', async
     ok: true,
     value: { value: null },
   });
-  expect(projections).toHaveBeenCalledTimes(3);
+  expect(projections).toHaveBeenCalledTimes(6);
   await close(control, controlFrames);
 });
 
