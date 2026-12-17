@@ -3810,6 +3810,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             rpc: routeDEntryAccountWorkbenchRpc({
               task: { prompt: (...args) => taskForBrowserRpc.prompt(...args) },
               async rpc(login, input, signal) {
+                // The real account owner captures the carrier proof before
+                // calling this mutating RPC. Keep the fixture at that seam.
+                if (input.endpoint === 'session/selectModel')
+                  await modelCarrier!.assertCurrent(login, signal);
                 return modelCarrier!.rpc(login, input, signal);
               },
             }),
@@ -13059,7 +13063,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             exact: true,
           });
           await modelRetry.waitFor();
-          expect(refusedModel).toBe(true);
+          const modelCalls = calls.filter(
+            (call) =>
+              call.phase === 'draft-team-disabled' &&
+              [
+                'session/modelCatalog',
+                'session/selectModel',
+                'session/prompt',
+              ].includes(call.method),
+          );
+          expect(refusedModel, JSON.stringify(modelCalls)).toBe(true);
           expect(await offDraft.getByRole('textbox').inputValue()).toBe(
             offText,
           );
