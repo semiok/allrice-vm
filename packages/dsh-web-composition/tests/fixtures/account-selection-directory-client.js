@@ -70,6 +70,9 @@ window.__ModuleLoader__.load({
           nativeTitle: (id) => ctx.sessions.list.getSnapshot().byId[id]?.title,
           retainCount: (id) =>
             ctx.sessions.retainInfo(id).getSnapshot().referenceCount,
+          createNativeBlank(workspaceId) {
+            return ctx.sessions.create({ workspaceId });
+          },
           failHistoryOnce(id) {
             const sessions = ctx.sessions;
             const retain = sessions.retain;

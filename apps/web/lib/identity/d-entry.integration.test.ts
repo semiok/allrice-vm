@@ -113,6 +113,7 @@ import {
   ensureDEntryNativeRoot,
   syncDEntryNativeRootTitle,
   requireDEntryNativeIdentity,
+  openDEntryAccountThread,
   readDEntryEmployeeDirectory,
   prepareDEntryEntryAssignments,
   preparePersonNativeWebRoster,
@@ -5316,6 +5317,15 @@ suite(
             body: JSON.stringify({ selection, operationId }),
           }),
         );
+      const sendDraft = () =>
+        openDEntryAccountThread(
+          f.context,
+          selection,
+          operationId,
+          signal(),
+          undefined,
+          'draft',
+        );
       const gate = createDEntryCutoverGateStore(fixture.db);
       const plan = {
         cutoverId: randomUUID(),
@@ -5324,26 +5334,31 @@ suite(
         plan: 'a'.repeat(64),
       };
       expect((await post('4.0')).status).toBe(200);
-      expect((await post('4.1', operationId)).status).toBe(403);
+      expect((await post('4.1', operationId)).status).toBe(400);
+      await expect(sendDraft()).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
       await gate.freeze(plan);
       try {
         expect((await post('4.0')).status).toBe(403);
-        expect((await post('4.1', operationId)).status).toBe(403);
+        expect((await post('4.1', operationId)).status).toBe(400);
+        await expect(sendDraft()).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
         const receipt = 'b'.repeat(64);
         await gate.openOnce(plan, receipt, async () => receipt);
         expect((await post('4.0')).status).toBe(403);
         expect((await post('4.1')).status).toBe(400);
-        const created = await post('4.1', operationId);
-        expect(created.status).toBe(200);
-        expect(await created.json()).toEqual({
-          ...selection,
-          threadId: operationId,
-        });
-        const confirmation = await post('4.1', operationId);
-        expect(confirmation.status).toBe(200);
-        expect(await confirmation.json()).toMatchObject({
-          threadId: operationId,
-        });
+        expect((await post('4.1', operationId)).status).toBe(400);
+        expect(
+          await fixture.db`select id from allrice_chat_sessions where id=${operationId}`,
+        ).toEqual([]);
+        const chosen = { ...selection, threadId: operationId };
+        await expect(sendDraft()).resolves.toEqual(chosen);
+        await expect(sendDraft()).resolves.toEqual(chosen);
+        expect(
+          await fixture.db`select id from allrice_chat_sessions where id=${operationId}`,
+        ).toEqual([{ id: operationId }]);
       } finally {
         await fixture.db`delete from allrice_settings where scope_type='system'
           and key='d_entry_account_cutover' and value->>'cutoverId'=${plan.cutoverId}`;

@@ -53,6 +53,7 @@ declare global {
       openReadScope(): Promise<void>;
       selection(): { native?: string; thread?: string };
       retainCount(id: string): number;
+      createNativeBlank(workspaceId: string): Promise<string>;
       failHistoryOnce(id: string): void;
       promptNative(id: string, text: string): Promise<{ ok: boolean }>;
       renameNative(id: string, title: string): Promise<{ ok: boolean }>;
@@ -1262,6 +1263,12 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       let callsAtCreation = 0;
       let creates = 0;
       try {
+        // Previous cases can send into the shared Host's seeded sessions.
+        const nativeSessionId = await page.evaluate(
+          (workspaceId) => window.__f0.createNativeBlank(workspaceId),
+          next.root.nativeWorkspaceId,
+        );
+        const retryRoot = { ...next.root, nativeSessionId };
         interceptSelect(async (route) => {
           const { operationId: creating, selection } = route
             .request()
@@ -1276,7 +1283,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                 ...directory.workspace,
                 sessions: [first.session, { ...next.session, id: creating }],
               },
-              roots: [first.root, { ...next.root, threadId: creating }],
+              roots: [first.root, { ...retryRoot, threadId: creating }],
             };
           } else if (
             operationId &&
@@ -1291,7 +1298,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         });
         await page.evaluate(
           (id) => window.__f0.failHistoryOnce(id),
-          next.root.nativeSessionId,
+          nativeSessionId,
         );
         await page
           .getByRole('button', {
@@ -1328,7 +1335,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           { timeout: 7_000 },
         );
         await page
-          .locator(`[data-conversation-session="${next.root.nativeSessionId}"]`)
+          .locator(`[data-conversation-session="${nativeSessionId}"]`)
           .waitFor({ state: 'attached', timeout: 7_000 });
         expect(creates).toBe(1);
         expect(calls.at(-1)).toEqual({

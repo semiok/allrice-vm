@@ -3923,14 +3923,18 @@ suite(
           proofId: secondReady.proofId,
         });
         expect(created.status, JSON.stringify(created.json)).toBe(200);
-        expect(created.json).toMatchObject({
+        expect(created.json).toEqual({
           state: 'created',
           selection: {
+            mode: 'draft',
             workspaceId: f.owner.workspaceId,
             employeeInstanceId: expect.any(String),
-            threadId: expect.any(String),
           },
         });
+        const sessions = await fixture.db`select id from allrice_chat_sessions
+          where organization_id=${f.owner.organizationId}
+            and workspace_id=${f.owner.workspaceId} and owner_id=${f.personId}`;
+        expect(sessions).toEqual([]);
       } finally {
         await f.close();
       }
