@@ -68,6 +68,7 @@ type ManagedGuestModelCall = {
   ): Promise<{
     request: GenerateOptions;
     fence?: string;
+    returnFileProofIds?: readonly string[];
   }>;
   observeSkillLoadContext?(
     request: GenerateOptions,
@@ -106,6 +107,7 @@ type ManagedGuestModelCall = {
         brandMediaGrant?: string;
         brandMediaHistory?: readonly BrandMediaHistoryProof[];
         skillHistoryFence?: string;
+        returnFileProofIds?: readonly string[];
       } & TeamHistory
     >,
     signal: AbortSignal,
@@ -362,6 +364,9 @@ export class GatewayLlmAdapter extends LlmAdapter {
           ...(brand?.grant && { brandMediaGrant: brand.grant }),
           ...(brand?.history?.length && { brandMediaHistory: brand.history }),
           ...(skill?.fence && { skillHistoryFence: skill.fence }),
+          ...(skill?.returnFileProofIds?.length && {
+            returnFileProofIds: skill.returnFileProofIds,
+          }),
         };
         const issued = this.managed.managedStream
           ? await this.managed.resolveCallReference(

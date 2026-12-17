@@ -295,7 +295,10 @@ import {
   retryableAccountQueueConnection,
 } from './account-task-runtime.js';
 import { readNativeProfileActivity } from './activity.js';
-import { waitForPromptFact } from './prompt-observation.js';
+import {
+  waitForPromptFact,
+  type NativeRequestObservation,
+} from './prompt-observation.js';
 import {
   readAccountGuestTeamGrant,
   runAccountTeamDelegation,
@@ -18329,7 +18332,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
   }, 60_000);
 
-  it('completes teamReturnToLead with enabled official vocational skills end-to-end (zero D_ENTRY_ACCOUNT_GUEST_REVOKED, zero vocational_admission denial, zero UX-2 tool churn) and keeps non-delegated revocation fail-closed', async (test) => {
+  it('keeps the live Team return delivery tools and pair through the sealed native observer while fencing the other tools', async (test) => {
     const f = await setup();
     await openModelGate(test);
     const active = AbortSignal.any([test.signal, AbortSignal.timeout(45_000)]);
@@ -18419,6 +18422,32 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       vocationalManagedTools,
     );
     expect(enabledMarket.enabledEmployeeIds).toContain(f.a.employeeInstanceId);
+    const deliveryRefs = [
+      'workspace.export.create',
+      'workspace.document.read',
+      'workspace.skill.read',
+    ];
+    const deliveryTools = vocationalTools.filter(({ ref }) =>
+      deliveryRefs.includes(ref),
+    );
+    const exportTool = deliveryTools.find(
+      ({ ref }) => ref === 'workspace.export.create',
+    )!;
+    const operations = skills.find(({ name }) => name === 'operations-review')!;
+    await manageOfficialVocationalSkill(
+      f.context,
+      {
+        source: 'official',
+        workspaceId: f.a.workspaceId,
+        installationId: operations.id,
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        operation: 'enable',
+        instanceId: f.a.employeeInstanceId,
+      },
+      verifySelection,
+      vocationalManagedTools,
+    );
 
     // 2. Start real Worker reverse HTTP endpoint backed by real sessions.ts / team-lease.ts / PG.
     const secret = 'e'.repeat(64);
@@ -18547,10 +18576,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       import.meta.url,
     );
     const ownerModule = (await import(ownerModuleUrl.href)) as {
+      withVocationalToolPublication: Parameters<
+        ReturnType<
+          typeof createAccountVocationalTools
+        >['tools']['setVocationalTools']
+      >[1];
       observeNativePrompts(
         scope: unknown,
         lifetime: AbortSignal,
         capture: () => boolean,
+        recordSkillResource?: unknown,
+        recordAccountToolDenial?: unknown,
       ): ((value: unknown, req: { signal: AbortSignal }) => Response) & {
         attest(
           session: unknown,
@@ -18558,9 +18594,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           cursor: number,
           turn: number,
           human: unknown,
-        ): { human: unknown; proofState: string };
+        ): Pick<
+          NativeRequestObservation,
+          'human' | 'teamReturn' | 'proofState'
+        >;
         canCompactBeforeStep(occurrence: unknown): boolean;
-        hasVocationalClaim(session: unknown, origin: unknown): boolean;
+        vocationalClaim(
+          session: unknown,
+          origin: unknown,
+        ): boolean | 'team-return';
+        recordVocationalDispatch(
+          session: unknown,
+          tools: GenerateOptions['tools'],
+        ): void;
+        returnVocationalTools(
+          session: unknown,
+          attemptId: string,
+        ): { name: string; version: string }[];
         claimed(session: unknown, message: unknown, turn: number): boolean;
       };
       observeDelegatedInputs(
@@ -18616,6 +18666,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         }
       | undefined;
     const outboundToolNames: string[][] = [];
+    const outboundMessages: unknown[] = [];
     const llmServer = createServer((req, res) => {
       void (async () => {
         const bodyChunks: Buffer[] = [];
@@ -18624,7 +18675,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           Buffer.concat(bodyChunks).toString('utf8'),
         ) as {
           tools?: Array<{ name: string }>;
+          messages: unknown;
         };
+        outboundMessages.push(parsed.messages);
         outboundToolNames.push((parsed.tools ?? []).map(({ name }) => name));
         const plan = nextModelReply;
         if (plan?.calls?.length) {
@@ -18675,13 +18728,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     let activeTurnKind: 'human' | 'teamReturn' = 'human';
     let activeTaskId = '';
     let activeClaimId = '';
+    let activeReturn: Parameters<
+      typeof prepareVocationalAdmission
+    >[0]['teamReturnVocational'];
     let beforeVocationalPrepare: (() => Promise<void>) | undefined;
     let lastVocationalPrepareError: unknown;
     let currentAttempt:
       { id: string; turn: number; cursor: number } | undefined;
     const recordedAdmissions: Array<{
       turnKind: 'human' | 'teamReturn';
-      hasClaim: boolean;
+      hasClaim: boolean | 'team-return';
       vocationalVersionsCount: number;
       admittedRefs: string[];
     }> = [];
@@ -18827,6 +18883,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
       const ready = ctx.get('allriceAccountGuestReady') as {
         allowsVocationalClaim(id: string): boolean;
+        recordAccountToolDenial: unknown;
         prepareTeamModelRequest(
           request: GenerateOptions,
           isTeamCompaction?: (
@@ -18842,6 +18899,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ctx,
         active,
         () => true,
+        undefined,
+        ready.recordAccountToolDenial,
       );
       const delegations = ownerModule.observeDelegatedInputs(
         ctx,
@@ -18857,7 +18916,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       );
       const releaseVocational = await ready.setVocationalTools(
         vocationalTools,
-        (definition) => definition,
+        ownerModule.withVocationalToolPublication,
       );
       ctx.on(
         'agent/assistant-stream',
@@ -18920,26 +18979,33 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               beforeVocationalPrepare = undefined;
               await hook();
             }
+            const vocationalClaim =
+              readVocational && promptFacts.vocationalClaim(session, adopted);
             let projected: GenerateOptions;
             try {
               projected =
                 (await ready.prepareVocationalModelRequest(
                   request,
-                  readVocational &&
-                    promptFacts.hasVocationalClaim(session, adopted),
+                  vocationalClaim,
                   signal,
                 )) ?? request;
             } catch (error) {
               lastVocationalPrepareError = error;
               throw error;
             }
-            return (
-              (await ready.prepareTeamModelRequest(projected, undefined, {
+            const team = (await ready.prepareTeamModelRequest(
+              projected,
+              undefined,
+              {
                 tools: false,
-              })) ?? { request: projected }
-            );
+              },
+            )) ?? { request: projected };
+            if (vocationalClaim === 'team-return')
+              promptFacts.recordVocationalDispatch(session, team.request.tools);
+            return team;
           },
-          async resolveCallReference(_callInput, callSignal) {
+          async resolveCallReference(_callInput, callSignal, purpose) {
+            if (purpose) return 'v'.repeat(43);
             const signal = callSignal ?? active;
             const session = ctx.sessions.get(leadSessionId)!;
             const turn = delegations.turn(session);
@@ -18953,16 +19019,24 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               signal,
               promptFacts.canCompactBeforeStep,
             );
-            const hasClaim = promptFacts.hasVocationalClaim(session, origin);
-            const vocationalToolVersions = hasClaim
-              ? (origin?.request?.toolSchemas ?? []).flatMap((schema) => {
-                  const def = vocationalTools.find(
-                    ({ name }) => name === schema.name,
-                  );
-                  return def ? [{ name: def.name, version: def.version }] : [];
-                })
-              : undefined;
-            const attested = currentAttempt
+            const hasClaim = promptFacts.vocationalClaim(session, origin);
+            const vocationalToolVersions =
+              hasClaim === 'team-return'
+                ? promptFacts.returnVocationalTools(session, currentAttempt!.id)
+                : hasClaim
+                  ? (origin?.request?.toolSchemas ?? []).flatMap((schema) => {
+                      const def = vocationalTools.find(
+                        ({ name }) => name === schema.name,
+                      );
+                      return def
+                        ? [{ name: def.name, version: def.version }]
+                        : [];
+                    })
+                  : undefined;
+            const attested: Pick<
+              NativeRequestObservation,
+              'human' | 'teamReturn' | 'proofState'
+            > = currentAttempt
               ? promptFacts.attest(
                   session,
                   currentAttempt.id,
@@ -18977,16 +19051,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 model: 'model',
                 digest: 'sha256:' + '1'.repeat(64),
               },
-              human: attested.human as never,
-              proofState: attested.proofState as never,
+              human: attested.human,
+              ...(attested.teamReturn && {
+                teamReturn: attested.teamReturn,
+              }),
+              proofState: attested.proofState,
               firstMemoryAttempt: false,
               originalHuman: null,
               memoryToolVersions: null,
               ...(vocationalToolVersions && { vocationalToolVersions }),
             };
-            // Mirror production account-model.ts:1758-1770:
-            // ordinary human turn provides memoryPrompt; teamReturnToLead has origin.kind='delegation'
-            // so memoryPrompt is undefined!
             const admission = await prepareVocationalAdmission(
               {
                 context: f.context,
@@ -18995,6 +19069,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   activeTurnKind === 'human'
                     ? ({ revoked: active } as never)
                     : undefined,
+                teamReturnVocational: activeReturn,
                 vocationalSource: {
                   instanceId: host.instanceId,
                   leaseEpoch: host.leaseEpoch,
@@ -19235,7 +19310,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const returnClaim = (await queue.reserve(host))!;
         expect(returnClaim.id).toBe(returnTask.id);
         const returnArmed = (await queue.arm(host, returnClaim, 'dispatch'))!;
-        const returnAccepted = acceptance(returnArmed);
+        const returnScope = returnArmed.attempt!.attemptId;
+        const returnReqId = returnArmed.requestId as SessionRequestId;
+        const returnNotice = createUserMessage({
+          content: [{ type: 'text', text: teamReturnInstruction }],
+          source: {
+            kind: 'user',
+            rpcId: returnReqId,
+            principal: { kind: 'allrice-d-entry', scopeId: returnScope },
+          } as never,
+        });
+        const returnAccepted = {
+          ...acceptance(returnArmed),
+          messageId: returnNotice.id,
+        };
         expect(await queue.accepted(host, returnArmed, returnAccepted)).toBe(
           true,
         );
@@ -19269,8 +19357,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ).toEqual(expect.arrayContaining(market.requiredToolRefs));
 
         // --- TURN 2: teamReturnToLead on Lead A ---
-        const returnScope = returnArmed.attempt!.attemptId;
-        const returnReqId = returnArmed.requestId as SessionRequestId;
         await callControl('prepare-delegated-tool-prompt', {
           binding: {
             nativeSessionId: f.a.nativeSessionId,
@@ -19284,19 +19370,96 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             teamEpoch,
             runId: leadPromptTask.id,
             preferenceRevision: 1,
-            memberIds: [f.b.employeeInstanceId],
+            memberIds: [delegatedTask.id],
           },
         });
         vocationalReads.length = 0;
         activeTurnKind = 'teamReturn';
         activeTaskId = returnArmed.id;
         activeClaimId = returnArmed.claimId;
-        openPromptObserver(returnScope, returnReqId);
-        // Step 1: attempt a forbidden vocational tool call during teamReturn;
-        // Step 2: summarize the team return result cleanly.
+        activeReturn = {
+          authority: {
+            issuer: {
+              runId: leadPromptTask.id,
+              nativeSessionId: f.a.nativeSessionId,
+              callId: returnReqId,
+            },
+            authorization: { grantEpoch: teamEpoch, preferenceRevision: 1 },
+            messageId: returnNotice.id,
+            memberIds: [delegatedTask.id],
+          },
+          readPrompt: async () => null,
+          async prepareLock() {
+            return async () => {};
+          },
+        };
+        const returnObserver = {
+          id: randomUUID(),
+          sessionId: leadSessionId,
+          scopeId: returnScope,
+          requestId: returnReqId,
+        };
+        const reader = promptFacts(
+          { ...returnObserver, action: 'observe-prompt', memoryCalls: true },
+          { signal: active },
+        ).body!.getReader();
+        activeObservers.push(reader);
+        const sealedFacts: unknown[] = [];
+        const resultText = 'fixture-export-receipt-only-from-sealed-handler';
+        const rejectedObjectId = randomUUID();
+        const rejectedReadId = ToolCallId(randomUUID());
+        const docTool = deliveryTools.find(
+          ({ ref }) => ref === 'workspace.document.read',
+        )!;
+        const correction = '请改用本任务已授权文件的标识。';
+        const consume = (async () => {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) return;
+            const frame = new TextDecoder().decode(value).trim();
+            if (!frame.startsWith('memory-call ')) continue;
+            const { ticket, fact } = JSON.parse(frame.slice(12));
+            sealedFacts.push(fact);
+            expect(
+              promptFacts(
+                {
+                  ...returnObserver,
+                  action: 'memory-call-result',
+                  ticket,
+                  nativeRequestRef: null,
+                  result:
+                    fact.name === docTool.name
+                      ? {
+                          outcome: 'rejected',
+                          code: 'TOOL_RESOURCE_UNAVAILABLE',
+                          text: correction,
+                        }
+                      : { outcome: 'result', text: resultText },
+                },
+                { signal: active },
+              ).ok,
+            ).toBe(true);
+          }
+        })();
+        const returnRequestStart = outboundToolNames.length;
+        const exportedCallId = ToolCallId(randomUUID());
         const blockedCallId = ToolCallId(randomUUID());
         nextModelReply = {
           calls: [
+            {
+              id: exportedCallId,
+              name: exportTool.name,
+              arguments: JSON.stringify({
+                format: 'docx',
+                fileName: 'return',
+                content: 'Report 42',
+              }),
+            },
+            {
+              id: rejectedReadId,
+              name: docTool.name,
+              arguments: JSON.stringify({ objectId: rejectedObjectId }),
+            },
             {
               id: blockedCallId,
               name: marketQuoteTool.name,
@@ -19305,22 +19468,41 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           ],
           text: '已收到同事 B 回报的确认码 42。',
         };
-        owner.agent.send(
-          createUserMessage({
-            content: [{ type: 'text', text: returnText }],
-            source: {
-              kind: 'user',
-              rpcId: returnReqId,
-              principal: { kind: 'allrice-d-entry', scopeId: returnScope },
-            } as never,
-          }),
-          'next-turn',
-          true,
-        );
+        owner.agent.send(returnNotice, 'next-turn', true);
         await owner.agent.whenIdle();
-
-        // Turn 2 MUST succeed with zero D_ENTRY_ACCOUNT_GUEST_REVOKED, zero non-projection vocational reads,
-        // omitted vocationalToolVersions (so Worker prepareVocationalAdmission returns undefined), and fenced execution.
+        await consume;
+        expect(sealedFacts).toHaveLength(2);
+        for (const callId of [exportedCallId, rejectedReadId]) {
+          const exact = sealedFacts.find(
+            (fact) => (fact as { callId: string }).callId === callId,
+          );
+          expect(exact).toMatchObject({
+            callId,
+            teamReturn: {
+              kind: 'team-return',
+              occurrence: { messageId: returnNotice.id },
+            },
+          });
+          expect(exact).not.toHaveProperty('human');
+        }
+        const outboundReturnTools = outboundToolNames.slice(returnRequestStart);
+        expect(outboundReturnTools).toHaveLength(2);
+        const expectedDelivery = deliveryTools.map(({ name }) => name).sort();
+        for (const offered of outboundReturnTools)
+          expect(
+            offered
+              .filter((name) => name.startsWith('mcp__allrice__vocational_'))
+              .sort(),
+          ).toEqual(expectedDelivery);
+        expect(outboundReturnTools[0]).toEqual(outboundReturnTools[1]);
+        const subsequent = JSON.stringify(outboundMessages.at(-1));
+        expect(subsequent).toContain(exportedCallId);
+        expect(subsequent).toContain(resultText);
+        expect(subsequent).toContain('上一步有工具调用在执行前被拒绝');
+        expect(subsequent).not.toContain('AAPL');
+        expect(subsequent).not.toContain(rejectedObjectId);
+        expect(subsequent).not.toContain(rejectedReadId);
+        expect(subsequent).toContain(correction);
         expect(
           owner.agent.session
             .snapshotEvents()
@@ -19337,9 +19519,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         for (const entry of turn2Admissions) {
           expect(entry).toEqual({
             turnKind: 'teamReturn',
-            hasClaim: false,
-            vocationalVersionsCount: 0,
-            admittedRefs: [],
+            hasClaim: 'team-return',
+            vocationalVersionsCount: 3,
+            admittedRefs: deliveryRefs.toSorted(),
           });
         }
         const blockedToolResult = owner.agent.session
@@ -19388,6 +19570,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const followScope = followArmed.attempt!.attemptId;
         vocationalReads.length = 0;
         activeTurnKind = 'human';
+        activeReturn = undefined;
         activeTaskId = followTask.id;
         activeClaimId = followArmed.claimId;
         openPromptObserver(followScope, followReqId);

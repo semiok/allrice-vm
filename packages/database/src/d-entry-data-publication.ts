@@ -22,6 +22,7 @@ import {
 import { getDatabase } from './core/client.ts';
 import { withRetryableTransaction } from './core/transaction-retries.ts';
 import { registerDEntryDataExport } from './execution/tool-broker.ts';
+import { readDEntryRunInputFile } from './d-entry-operation-files.ts';
 import { assertExplicitOutputParent } from './project-output-parent.ts';
 import {
   RuntimePolicyError,
@@ -127,6 +128,12 @@ async function readPublishedData(
 ) {
   const { organizationId, workspaceId, threadId, personId } =
     authority.claim.session;
+  if (
+    authority.claim.teamReturn &&
+    originalRunId !== authority.runId &&
+    originalRunId !== authority.claim.teamReturn.issuer.runId
+  )
+    return;
   const { requestId, requestDigest } = dataRequest(
     witness,
     tool,
@@ -159,7 +166,7 @@ const exportOperationSource = 'dsh-native-workspace-export-v1';
 
 function workspaceExportRuns(
   tx: TransactionSql,
-  session: DEntryDataAction['claim']['session'],
+  { runId, claim: { session, teamReturn } }: DEntryDataAction,
 ) {
   const {
     personId,
@@ -174,6 +181,7 @@ function workspaceExportRuns(
     join allrice_runs r on r.id=o.run_id
     where r.organization_id=${organizationId} and r.workspace_id=${workspaceId}
       and r.owner_id=${personId} and r.visibility='private'
+      ${teamReturn ? tx`and r.id=any(${[runId, teamReturn.issuer.runId]}::uuid[])` : tx``}
       and o.origin->'employee'->'session'->>'vmId'=${vmId}
       and o.origin->'employee'->'session'->>'threadId'=${threadId}
       and o.origin->'employee'->>'rootNativeSessionId'=${nativeSessionId}`;
@@ -231,7 +239,7 @@ export async function readDEntryWorkspaceExportRecovery(
   const pending = await tx<
     { payload: DEntryWorkspaceExportWitness; confirmed: boolean }[]
   >`
-    with runs as (${workspaceExportRuns(tx, claim.session)}), receipts as materialized (
+    with runs as (${workspaceExportRuns(tx, authority)}), receipts as materialized (
       select e.payload,e.sequence,e.occurred_at
       from runs r
       join allrice_run_events e on e.run_id=r.id
@@ -276,7 +284,7 @@ export async function readDEntryWorkspaceExportRecovery(
       argumentsDigest: string;
     } & DEntryWorkspaceExportCall)[]
   >`
-    with runs as materialized (${workspaceExportRuns(tx, claim.session)})
+    with runs as materialized (${workspaceExportRuns(tx, authority)})
     select w.run_id as "runId",w.id as "witnessId",w.payload->>'attemptId' as "attemptId",w.payload->>'argumentsDigest' as "argumentsDigest",c.turn,c."callId"
     from runs r
     join allrice_run_events w on w.run_id=r.id and w.organization_id=r.organization_id and w.workspace_id=r.workspace_id
@@ -359,11 +367,23 @@ export function readDEntryWorkspaceExportReceipt(
 
 async function exportParent(
   tx: TransactionSql,
-  { claim: { session } }: DEntryDataAction,
+  { runId, claim }: DEntryDataAction,
   content: Pick<RenderedDEntryData, 'parentObjectId' | 'format'>,
   projectSnapshot: boolean,
 ) {
   if (!content.parentObjectId) return 'document';
+  const { session, teamReturn } = claim;
+  if (teamReturn)
+    await readDEntryRunInputFile(tx, runId, claim, {
+      objectId: content.parentObjectId,
+    }).catch((error: unknown) => {
+      if (
+        error instanceof RuntimePolicyError &&
+        error.code === 'cloud_input_not_authorized'
+      )
+        throw new RuntimePolicyError('d_entry_export_parent_invalid');
+      throw error;
+    });
   const { organizationId, workspaceId, threadId, personId } = session;
   const parent = await assertExplicitOutputParent(
     {

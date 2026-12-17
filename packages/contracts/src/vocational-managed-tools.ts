@@ -18,3 +18,8 @@ export const vocationalManagedToolNames = [
 export const vocationalManagedTools: ReadonlySet<string> = new Set(
   vocationalManagedToolNames,
 );
+
+export {
+  isTeamReturnVocationalTool,
+  isTeamReturnVocationalToolName,
+} from './d-entry-delegation-tool.ts';

@@ -37,6 +37,7 @@ const wireSelection = z
       .regex(/^sha256:[a-f0-9]{64}$/u)
       .optional(),
     brandMediaHistory: BrandMediaHistoryReadSchema.shape.history.optional(),
+    returnFileProofIds: z.array(z.uuid()).min(1).max(512).optional(),
     skillHistoryFence: z
       .string()
       .regex(/^sha256:[a-f0-9]{64}(?::pack)?$/u)

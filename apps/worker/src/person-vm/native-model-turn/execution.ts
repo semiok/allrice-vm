@@ -2263,7 +2263,7 @@ export function createProductionNativeModelExecution(
                 (!authorizeAccount || kind === 'session-title')) ||
               (wanted.subagentGrantEpoch &&
                 (!authorizeAccount || kind === 'session-title')) ||
-              (wanted.skillHistoryFence &&
+              ((wanted.skillHistoryFence || wanted.returnFileProofIds) &&
                 (!authorizeAccount || kind === 'session-title')) ||
               ((wanted.brandMediaGrant || wanted.brandMediaHistory) &&
                 (!authorizeAccount || kind !== 'assistant'))
@@ -2893,6 +2893,11 @@ export function createProductionNativeModelExecution(
                   if (revoked.aborted) retire();
                   admitted.throwIfAborted();
                 }
+                const returnPrompt =
+                  accountAdmission?.teamReturnVocational &&
+                  (await accountAdmission.teamReturnVocational.readPrompt(
+                    admitted,
+                  ));
                 dispatchStage = 'execution_evidence';
                 const inherited = new Set(inheritedPromptIndexes);
                 const firstObservedIndex = recoveredOriginalRequestId ? 1 : 0;
@@ -2961,6 +2966,7 @@ export function createProductionNativeModelExecution(
                     toolDelegation: accountAdmission?.toolDelegation,
                     accountGoal: accountAdmission?.goal,
                     managedTools: vocationalAdmission?.declarations,
+                    teamReturnAuthority: vocationalAdmission?.teamReturn,
                     ...((accountChild ||
                       (accountAdmission &&
                         delegated &&
@@ -3003,7 +3009,7 @@ export function createProductionNativeModelExecution(
                 if (recoveredOriginalRequestId && !evidence?.request.human)
                   return reject();
                 const human = evidence?.request.human?.occurrence;
-                const author =
+                const humanAuthor =
                   human &&
                   (accountPrompt ? [scope] : coalesced).find(
                     (member) =>
@@ -3011,10 +3017,22 @@ export function createProductionNativeModelExecution(
                       member.scopeId === human.scopeId &&
                       member.requestId === human.requestId,
                   );
-                if (evidence?.origin.moduleConfigRevisionRef && author) {
+                if (evidence?.origin.moduleConfigRevisionRef && humanAuthor) {
                   entry.memoryEvidence = evidence;
-                  entry.memoryAuthor = author;
+                  entry.memoryAuthor = humanAuthor;
                 }
+                const returnAuthor =
+                  evidence?.request.teamReturn &&
+                  returnPrompt &&
+                  evidence.request.teamReturn.occurrence.sessionId ===
+                    scope.sessionId &&
+                  evidence.request.teamReturn.occurrence.scopeId ===
+                    scope.scopeId &&
+                  evidence.request.teamReturn.occurrence.requestId ===
+                    scope.requestId
+                    ? scope
+                    : undefined;
+                const author = humanAuthor ?? returnAuthor;
                 if (vocationalAdmission && !author) return reject();
                 if (
                   vocationalAdmission &&
@@ -3084,15 +3102,20 @@ export function createProductionNativeModelExecution(
                     coalesced,
                   );
                 if (evidence && author) {
+                  const toolPrompt = returnAuthor
+                    ? returnPrompt
+                    : accountPrompt;
                   // Model references and tool facts use separate
                   // transports. A later request cannot evict an older
                   // receipt before the prompt carrier has drained.
                   if (
-                    accountPrompt &&
+                    toolPrompt &&
                     (entry.memoryAuthor === author || vocationalAdmission)
                   ) {
-                    toolRequests.set(author, new Map());
-                    accountPrompt.register(
+                    // Keep receipts for earlier attempts until the scoped prompt is retired.
+                    if (!toolRequests.has(author))
+                      toolRequests.set(author, new Map());
+                    toolPrompt.register(
                       evidence.request.nativeAttemptId,
                       (fact, signal, args) =>
                         publishMemoryCall(author, fact, signal, args),

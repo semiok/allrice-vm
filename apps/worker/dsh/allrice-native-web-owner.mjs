@@ -754,7 +754,7 @@ export function withNativeToolEvidence(tool, version) {
   return wrapped;
 }
 
-function withVocationalToolPublication(tool, version) {
+export function withVocationalToolPublication(tool, version) {
   if (!isVocationalTool(tool.name) || !/^sha256:[a-f0-9]{64}$/.test(version))
     throw Error('Invalid native vocational tool registration');
   const wrapped = {
@@ -1182,6 +1182,7 @@ export function observeNativePrompts(
   lifetime,
   capture,
   recordSkillResource,
+  recordAccountToolDenial,
 ) {
   const observers = new Map();
   const sources = new Map();
@@ -1204,6 +1205,10 @@ export function observeNativePrompts(
     scope
       .get?.('allriceAccountGuestReady')
       ?.allowsVocationalClaim?.(sessionId) !== false;
+  const teamReturnClaimAllowed = (sessionId, occurrence, name) =>
+    scope
+      .get?.('allriceAccountGuestReady')
+      ?.allowsTeamReturnVocationalClaim?.(sessionId, occurrence, name) === true;
   const headers = {
     'cache-control': 'no-store',
     'content-type': 'text/plain; charset=utf-8',
@@ -1423,7 +1428,11 @@ export function observeNativePrompts(
           });
         } else if (frame.type === 'end') {
           const attempt = attempts.get(session);
-          if (attempt?.id !== frame.attemptId || !attempt.human) return;
+          if (
+            attempt?.id !== frame.attemptId ||
+            !(attempt.human || attempt.teamReturn)
+          )
+            return;
           if (
             frame.outcome.kind === 'committed' &&
             frame.outcome.eventType === 'assistant/message' &&
@@ -1471,7 +1480,7 @@ export function observeNativePrompts(
           memoryAssemblies.delete(session);
         }
         const attempt = attempts.get(session);
-        if (!attempt?.human) return;
+        if (!(attempt?.human || attempt?.teamReturn)) return;
         if (
           event.type === 'assistant/message' &&
           event.data.turn === attempt.turn &&
@@ -1534,11 +1543,14 @@ export function observeNativePrompts(
       const attempt = attempts.get(session);
       const call = attempt?.calls.get(exec.callId);
       const observer = attempt?.observer;
+      const adopted = attempt?.teamReturn ?? attempt?.human;
       const definition = original(scope.tools.get(exec.name, exec.agent));
       if (
         !definition ||
         call?.name !== exec.name ||
         !observer ||
+        !adopted ||
+        (attempt.teamReturn && !publishedVocationalTools.has(definition)) ||
         original(scope.agents.get(session.id)) !== original(exec.agent) ||
         !observers.has(observer.id) ||
         (observer.registryResult && !witnessedNativeTools.has(definition))
@@ -1589,9 +1601,19 @@ export function observeNativePrompts(
           const claimed = inboxClaims.get(session);
           if (
             claimed?.turn !== attempt.turn ||
-            claimed.messageId !== attempt.human.occurrence.messageId ||
+            claimed.messageId !== adopted.occurrence.messageId ||
             !isNativeOrdinaryRoot(session.header) ||
-            !vocationalClaimAllowed(session.id)
+            (attempt.teamReturn
+              ? !attempt.vocationalTools?.some(
+                  ({ name, version: offered }) =>
+                    name === exec.name && offered === version,
+                ) ||
+                !teamReturnClaimAllowed(
+                  session.id,
+                  adopted.occurrence,
+                  exec.name,
+                )
+              : !vocationalClaimAllowed(session.id))
           )
             return false;
           if (!matchesCommittedToolArguments(call, args)) return false;
@@ -1609,7 +1631,9 @@ export function observeNativePrompts(
                 callId: call.callId,
                 name: call.name,
                 sequence: call.sequence,
-                human: attempt.human,
+                ...(attempt.teamReturn
+                  ? { teamReturn: attempt.teamReturn }
+                  : { human: attempt.human }),
                 executionSessionRef: session.id,
                 executionParentRef: null,
                 dispatch: { kind: 'sealed-handler', version },
@@ -1748,11 +1772,21 @@ export function observeNativePrompts(
         capture() &&
         attempts.get(session) === attempt &&
         claimed?.turn === attempt.turn &&
-        claimed.messageId === attempt.human.occurrence.messageId &&
+        claimed.messageId === adopted.occurrence.messageId &&
         definition === original(scope.tools.get(exec.name, exec.agent)) &&
         observers.has(observer.id) &&
         (vocational || currentMemoryTools(attempt.memoryToolWitness))
       ) {
+        const recordRejection = (feedback) => {
+          if (attempt.teamReturn && vocational)
+            recordAccountToolDenial?.(session, {
+              version: 1,
+              phase: 'tool-denial',
+              assistantSeq: attempt.assistantSeq,
+              callSeq: call.sequence,
+              feedback,
+            });
+        };
         if (!inputRejection) {
           const unknownOutcome = vocationalDispatched && !vocationalReadOnly;
           const text = unknownOutcome
@@ -1760,6 +1794,7 @@ export function observeNativePrompts(
             : vocationalDispatched
               ? '本次只读工具暂不可用。'
               : '本次职业工具调用未通过执行前校验，请核对后再试。';
+          if (!vocationalDispatched) recordRejection(text);
           return {
             ...result,
             error: {
@@ -1792,6 +1827,12 @@ export function observeNativePrompts(
               .sort()
               .slice(0, 16)
           : [];
+        if (code !== 'TOOL_OUTCOME_UNKNOWN')
+          recordRejection(
+            resourceReceipt
+              ? '本次资料读取未执行。请核对当前技能与资源路径后再尝试。'
+              : text,
+          );
         const content = [{ type: 'text', text: 'Error: ' + text }];
         if (resourceReceipt === inputRejection)
           recordSkillResource?.(
@@ -1825,7 +1866,7 @@ export function observeNativePrompts(
         !exec.signal.aborted &&
         capture() &&
         claimed?.turn === attempt.turn &&
-        claimed.messageId === attempt.human.occurrence.messageId &&
+        claimed.messageId === adopted.occurrence.messageId &&
         definition === original(scope.tools.get(exec.name, exec.agent)) &&
         observers.has(observer.id) &&
         (sealedVersion || !observer.registryResult)
@@ -1886,8 +1927,18 @@ export function observeNativePrompts(
     );
     if (claims.length !== 1)
       return { human: null, proofState: 'no-matching-claim' };
-    attempt.human = { ...human, kind: claims[0].humanKind };
     attempt.observer = claims[0];
+    if (teamReturnClaimAllowed(session.id, occurrence)) {
+      if (claims[0].humanKind !== 'ordinary-human-message')
+        return { human: null, proofState: 'no-matching-claim' };
+      attempt.teamReturn = { ...human, kind: 'team-return' };
+      return {
+        human: null,
+        teamReturn: attempt.teamReturn,
+        proofState: 'adopted',
+      };
+    }
+    attempt.human = { ...human, kind: claims[0].humanKind };
     attempt.memoryWriteText = memoryWriteText;
     return { human: attempt.human, proofState: 'adopted' };
   }
@@ -2102,7 +2153,7 @@ export function observeNativePrompts(
         )
       );
     },
-    hasVocationalClaim(session, origin) {
+    vocationalClaim(session, origin) {
       const occurrence = origin?.request?.human?.occurrence;
       if (
         !occurrence ||
@@ -2111,17 +2162,34 @@ export function observeNativePrompts(
         origin.delegated ||
         origin.inherited.length ||
         origin.scheduled?.length ||
-        !vocationalClaimAllowed(session.id)
+        origin.goal
       )
         return false;
       const native = original(session);
-      const claim = native && inboxClaims.get(native);
-      const attempt = native && attempts.get(native);
-      return (
-        claim?.messageId === occurrence.messageId &&
-        claim.turn === occurrence.turn &&
-        attempt?.turn === occurrence.turn
-      );
+      const claim = inboxClaims.get(native);
+      const attempt = attempts.get(native);
+      if (
+        claim?.messageId !== occurrence.messageId ||
+        claim.turn !== occurrence.turn ||
+        attempt?.turn !== occurrence.turn
+      )
+        return false;
+      if (teamReturnClaimAllowed(session.id, occurrence))
+        return origin.prompts.length === 1 ? 'team-return' : false;
+      return vocationalClaimAllowed(session.id);
+    },
+    recordVocationalDispatch(session, tools) {
+      const attempt = attempts.get(original(session));
+      if (attempt)
+        attempt.vocationalTools = readVocationalToolVersions(
+          scope,
+          session,
+          tools,
+        );
+    },
+    returnVocationalTools(session, attemptId) {
+      const attempt = attempts.get(original(session));
+      return attempt?.id === attemptId ? (attempt.vocationalTools ?? []) : [];
     },
     memoryToolVersions(session, attemptId, toolSchemas) {
       const attempt = attempts.get(original(session));
@@ -3902,6 +3970,7 @@ export function applyNativeWebOwner(
             signal,
             current,
             account?.recordSkillResource,
+            account?.recordAccountToolDenial,
           );
           if (modelAdapter.vocationalTools?.length) {
             if (!account?.setVocationalTools)
@@ -4358,6 +4427,10 @@ export function applyNativeWebOwner(
                 const inherited = new Set(
                   origin.inherited.map((prompt) => JSON.stringify(prompt)),
                 );
+                const vocationalClaim = promptFacts.vocationalClaim(
+                  found.session,
+                  origin,
+                );
                 return globalThis.Response.json(
                   {
                     id: found.id,
@@ -4406,19 +4479,19 @@ export function applyNativeWebOwner(
                             value.nativeAttemptId,
                             origin.request.toolSchemas,
                           ),
-                      // A native header can still list tools that projection
-                      // removed. Only the exact human inbox claim can attest
-                      // vocational tools for this request.
                       ...(modelAdapter.vocationalTools?.length &&
-                        promptFacts.hasVocationalClaim(
-                          found.session,
-                          origin,
-                        ) && {
-                          vocationalToolVersions: readVocationalToolVersions(
-                            scope,
-                            found.session,
-                            origin.request.toolSchemas,
-                          ),
+                        vocationalClaim && {
+                          vocationalToolVersions:
+                            vocationalClaim === 'team-return'
+                              ? promptFacts.returnVocationalTools(
+                                  found.session,
+                                  value.nativeAttemptId,
+                                )
+                              : readVocationalToolVersions(
+                                  scope,
+                                  found.session,
+                                  origin.request.toolSchemas,
+                                ),
                         }),
                     },
                     inheritedPromptIndexes: origin.prompts.flatMap(
@@ -4592,6 +4665,7 @@ export function applyNativeWebOwner(
                 !selection.teamGrantEpoch &&
                 !selection.teamHistorySubjects &&
                 !selection.teamHistoryReturns &&
+                !selection.returnFileProofIds &&
                 !selection.brandMediaGrant &&
                 !selection.brandMediaHistory
               ) {
@@ -4774,52 +4848,70 @@ export function applyNativeWebOwner(
                             active,
                             promptFacts.canCompactBeforeStep,
                           ));
+                        const vocationalClaim =
+                          !!readVocational &&
+                          promptFacts.vocationalClaim(session, adopted);
                         const projected =
                           (await account.prepareVocationalModelRequest?.(
                             request,
-                            !!readVocational &&
-                              promptFacts.hasVocationalClaim(session, adopted),
+                            vocationalClaim,
                             active,
                           )) ?? request;
-                        return (
-                          (await account.prepareTeamModelRequest(
-                            projected,
-                            async (sessionId, proofSignal) => {
-                              if (delegations.isTeamChild(sessionId))
-                                return true;
-                              const session = scope.sessions.get(sessionId);
-                              const turn = session
-                                ? delegations.turn(session)
-                                : null;
-                              if (!session || turn === null) return false;
-                              const origin = await observePromptOrigins(
-                                scope,
-                                session,
-                                session.seq - 1,
-                                turn,
-                                'compaction',
-                                delegations,
-                                proofSignal,
-                                promptFacts.canCompactBeforeStep,
-                              );
-                              return origin?.teamRelay === true;
-                            },
-                            readSubagent
-                              ? {
-                                  epoch:
-                                    adopted?.subagentGrantEpoch ??
-                                    account.subagentChildEpoch(session.id),
-                                  tools:
-                                    !!adopted &&
-                                    !adopted.scheduled?.length &&
-                                    !adopted.goal &&
-                                    !adopted.teamRelay &&
-                                    (!adopted.delegated ||
-                                      !!adopted.subagentGrantEpoch),
-                                }
-                              : undefined,
-                          )) ?? { request: projected }
-                        );
+                        const team = (await account.prepareTeamModelRequest(
+                          projected,
+                          async (sessionId, proofSignal) => {
+                            if (delegations.isTeamChild(sessionId)) return true;
+                            const session = scope.sessions.get(sessionId);
+                            const turn = session
+                              ? delegations.turn(session)
+                              : null;
+                            if (!session || turn === null) return false;
+                            const origin = await observePromptOrigins(
+                              scope,
+                              session,
+                              session.seq - 1,
+                              turn,
+                              'compaction',
+                              delegations,
+                              proofSignal,
+                              promptFacts.canCompactBeforeStep,
+                            );
+                            return origin?.teamRelay === true;
+                          },
+                          readSubagent
+                            ? {
+                                epoch:
+                                  adopted?.subagentGrantEpoch ??
+                                  account.subagentChildEpoch(session.id),
+                                tools:
+                                  !!adopted &&
+                                  !adopted.scheduled?.length &&
+                                  !adopted.goal &&
+                                  !adopted.teamRelay &&
+                                  (!adopted.delegated ||
+                                    !!adopted.subagentGrantEpoch),
+                              }
+                            : undefined,
+                        )) ?? { request: projected };
+                        if (vocationalClaim !== 'team-return') return team;
+                        if (!team.finalize) {
+                          promptFacts.recordVocationalDispatch(
+                            session,
+                            team.request.tools,
+                          );
+                          return team;
+                        }
+                        return {
+                          ...team,
+                          finalize(outgoing) {
+                            const final = team.finalize(outgoing);
+                            promptFacts.recordVocationalDispatch(
+                              session,
+                              (final?.request ?? outgoing).tools,
+                            );
+                            return final;
+                          },
+                        };
                       }
                     : undefined,
                 },

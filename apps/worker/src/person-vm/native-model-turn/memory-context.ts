@@ -14,7 +14,7 @@ import {
   type MemoryRootObservation,
 } from '../production-native-memory.js';
 import type {
-  NativeMemoryToolObservation,
+  NativeManagedToolObservation,
   NativeRequestObservation,
 } from '../../native-web/prompt-observation.js';
 import type { ProductionNativeModelExecution } from '../production-sources.js';
@@ -193,7 +193,7 @@ export function createTurnMemoryContext(dependencies: {
 
   async function publishMemoryCall(
     prompt: PromptOwner,
-    fact: NativeMemoryToolObservation,
+    fact: NativeManagedToolObservation,
     signal: AbortSignal,
     argumentsFromTool?: { value: unknown },
   ) {
@@ -241,6 +241,7 @@ export function createTurnMemoryContext(dependencies: {
             : undefined;
       if (
         !memory ||
+        'teamReturn' in fact ||
         !receipt?.memoryExecutionRef ||
         !toolId ||
         (toolId === 'memory_remember' && fact.executionParentRef !== null) ||

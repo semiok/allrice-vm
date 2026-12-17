@@ -20,6 +20,7 @@ import {
   needsLiveSkillProof,
   projectSkillHistory,
   readSkillHistory,
+  returnFileHistoryPrefix,
   scheduleArgumentMatches,
   scheduleContentFields,
   skillContentDigest as digest,
@@ -289,7 +290,7 @@ export function installSkillLoadGuard(
     recordSkillResource(
       session: Agent['session'],
       callId: string,
-      source: { name: string; revision: string },
+      source: { name: string; revision: string; returnFileProofId?: string },
       content: unknown,
       rejected?: true,
     ) {
@@ -325,7 +326,12 @@ export function installSkillLoadGuard(
       request: GenerateOptions,
       signal: AbortSignal,
       readAdmittedInputs?: () => Promise<SkillInputAdmission | undefined>,
-    ) {
+      readReturnFiles?: (ids: readonly string[]) => Promise<readonly string[]>,
+    ): Promise<{
+      request: GenerateOptions;
+      fence?: string;
+      returnFileProofIds?: string[];
+    }> {
       const id = request.sessionId as SessionId | undefined;
       if (!id) return { request };
       const agent = ctx.get('agents')?.get(id);
@@ -366,6 +372,19 @@ export function installSkillLoadGuard(
         if (entry.userInvocable)
           allowed.add(skillHistorySource(entry.name, entry.revision, 'user'));
       }
+      const returnFileIds =
+        !readReturnFiles || request.purpose === 'session-title'
+          ? []
+          : [...history.inherited]
+              .flatMap((source) =>
+                source.startsWith(returnFileHistoryPrefix)
+                  ? [source.slice(returnFileHistoryPrefix.length)]
+                  : [],
+              )
+              .slice(-512);
+      if (returnFileIds.length && readReturnFiles)
+        for (const id of await readReturnFiles(returnFileIds))
+          allowed.add(returnFileHistoryPrefix + id);
       const projection = projectSkillHistory(
         request,
         history,
@@ -399,6 +418,9 @@ export function installSkillLoadGuard(
         });
       return {
         request: projection.request,
+        returnFileProofIds: returnFileIds.filter((id) =>
+          projection.sources.has(returnFileHistoryPrefix + id),
+        ),
         ...(projection.sources.size &&
           live && {
             fence: usesMaterialPack ? `${live.fence}:pack` : live.fence,

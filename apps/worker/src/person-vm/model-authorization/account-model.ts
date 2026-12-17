@@ -8,6 +8,7 @@ import {
   DEntryDelegationOriginSchema,
   DEntryGoalModelReceiptSchema,
   DEntryTeamReturnAuthorizationSchema,
+  DEntryTeamReturnToolAuthoritySchema,
   readDEntryAdmittedTeamIntent,
   decodeEmployeeFileMention,
   isEmployeeMaterialHistoryProof,
@@ -31,6 +32,7 @@ import {
   DataAccessError,
   DEntryA2WriteFrozenError,
   DEntryDelegationIssuerRevoked,
+  dEntryTeamReturnRequestId,
   getDatabase,
   getEmployeeInstance,
   MAX_ADMITTED_STEERS_PER_TURN,
@@ -40,6 +42,8 @@ import {
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   readDEntryLoginDispatchDeadline,
+  readDEntryReturnFileProofs,
+  RuntimePolicyError,
   readPersonVmWakeRoster,
   requireCurrentWorkspaceWriteAuthority,
   waitForDEntryAccountRead,
@@ -47,6 +51,7 @@ import {
   withDatabaseShortRead,
   type DEntryBusinessRequest,
   type DEntryTaskScheduleTurn,
+  type DEntryDataAction,
 } from '@allrice/database';
 import {
   lockTeamTaskEmployee,
@@ -99,6 +104,7 @@ import {
   accountTeamReturnHistoryProof,
   assertAccountTeamReturn,
   lockAccountTeamHistory,
+  prepareAccountTeamReturnPreference,
   readAccountTeamReturnModelText,
   teamReturnPreferenceMatches,
 } from '../../native-web/account-team-return-authority.js';
@@ -179,6 +185,7 @@ export function createProductionAccountModel(
       brandMediaGrant?: string;
       brandMediaHistory?: BrandMediaHistoryProof[];
       skillHistoryFence?: string;
+      returnFileProofIds?: readonly string[];
     },
     kind: NativeModelAttemptKind,
     caller: AbortSignal,
@@ -1692,9 +1699,23 @@ export function createProductionAccountModel(
     ) {
       return lockTaskAdmission(signal, tx, false);
     }
+    async function assertReturnFileContext(
+      tx: BusinessTransaction,
+      refuse = denied,
+    ) {
+      const fileProofs = wanted.returnFileProofIds;
+      if (
+        fileProofs &&
+        (await readDEntryReturnFileProofs(tx, session, fileProofs, true))
+          .length !== fileProofs.length
+      )
+        return refuse();
+    }
+
     async function assertSkillContext(
       signal: AbortSignal,
       tx: BusinessTransaction,
+      refuse = denied,
     ) {
       if (!wanted.skillHistoryFence) return;
       try {
@@ -1706,7 +1727,7 @@ export function createProductionAccountModel(
             tx,
           ))
         )
-          return denied();
+          return refuse();
       } catch (error) {
         if (
           error instanceof SkillAuthorityError &&
@@ -1735,7 +1756,10 @@ export function createProductionAccountModel(
         await assertFirstWriteRecipient(signal, tx);
       // The Guest's catalog result is only a proposal. Compare it while
       // holding the relevant SQL locks through the existing socket gate.
-      if (phase === 'first-write') await assertSkillContext(signal, tx);
+      if (phase === 'first-write') {
+        await assertSkillContext(signal, tx);
+        await assertReturnFileContext(tx);
+      }
       if (!pinned) return assertCurrent;
       return () => {
         pinned.signal.throwIfAborted();
@@ -2005,6 +2029,78 @@ export function createProductionAccountModel(
       return bound;
     }
 
+    const adoptedReturn = attempt.observation?.teamReturn;
+    const teamReturnVocational =
+      teamReturnTask &&
+      origin.kind === 'delegation' &&
+      kind === 'assistant' &&
+      !brandMediaAi &&
+      !parent &&
+      !rootRelay &&
+      !teamRelay &&
+      !goal &&
+      !messages &&
+      !attempt.delegated &&
+      attempt.prompts.length === 1 &&
+      prompted &&
+      adoptedReturn &&
+      attempt.observation?.vocationalToolVersions?.length &&
+      attempt.observation.proofState === 'adopted' &&
+      !attempt.observation.human &&
+      isDeepStrictEqual(adoptedReturn.occurrence, prompted) &&
+      prompted.messageId === messageId &&
+      prompted.turn === attempt.turn &&
+      origin.issuer.runId !== runId &&
+      origin.issuer.nativeSessionId === session.nativeSessionId &&
+      origin.issuer.callId === dEntryTeamReturnRequestId(origin.issuer.runId) &&
+      prompted.requestId === origin.issuer.callId &&
+      runId === task.id
+        ? {
+            authority: DEntryTeamReturnToolAuthoritySchema.parse({
+              issuer: origin.issuer,
+              authorization: task.input.teamReturnAuthorization,
+              messageId,
+              memberIds: task.input.teamReturnDisclosedMemberIds,
+            }),
+            readPrompt: (signal: AbortSignal) =>
+              guest.accountMemoryPrompt?.(prompted, signal),
+            async prepareLock(signal: AbortSignal) {
+              const preference = await prepareAccountTeamReturnPreference(
+                teamEmployee,
+                teamReturnTask,
+                signal,
+                readTeamReturnPreference,
+              );
+              const lock: NonNullable<
+                DEntryDataAction['lockTeamReturn']
+              > = async (tx, active, delivery) => {
+                guest.revoked.throwIfAborted();
+                taskRuntimeRevoked?.throwIfAborted();
+                await assertAccountTeamReturn(
+                  tx,
+                  key,
+                  teamEmployee,
+                  teamReturnTask,
+                  active,
+                  preference,
+                  false,
+                  delivery,
+                );
+                const refuse = () => {
+                  throw new RuntimePolicyError(
+                    'd_entry_tool_authority_unavailable',
+                  );
+                };
+                await assertSkillContext(active, tx, refuse);
+                await assertReturnFileContext(tx, refuse);
+                guest.revoked.throwIfAborted();
+                taskRuntimeRevoked?.throwIfAborted();
+              };
+              return lock;
+            },
+          }
+        : undefined;
+
     const readMemoryPrompt =
       kind === 'assistant' &&
       origin.kind === 'human' &&
@@ -2075,7 +2171,8 @@ export function createProductionAccountModel(
         wanted.brandMediaGrant ||
         wanted.brandMediaHistory ||
         wanted.subagentGrantEpoch ||
-        wanted.skillHistoryFence
+        wanted.skillHistoryFence ||
+        wanted.returnFileProofIds?.length
           ? async (...args: Parameters<typeof lockPluginModelDispatch>) => {
               if (teamMemberTask) await lockTaskAdmission(args[0], args[1]);
               return lockPluginModelDispatch(...args);
@@ -2088,7 +2185,8 @@ export function createProductionAccountModel(
         ? withProtectedDelivery
         : undefined,
       withSkillDelivery:
-        wanted.skillHistoryFence && !teamReturnTask
+        (wanted.skillHistoryFence || wanted.returnFileProofIds?.length) &&
+        !teamReturnTask
           ? withProtectedDelivery
           : undefined,
       withPreparedScheduleWrite: messages
@@ -2202,6 +2300,7 @@ export function createProductionAccountModel(
           }
         : undefined,
       memoryPrompt,
+      teamReturnVocational,
       readManagedMemoryPrompt: wanted.managed ? readMemoryPrompt : undefined,
       execution: {
         runId,

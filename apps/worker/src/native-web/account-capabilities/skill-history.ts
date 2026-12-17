@@ -1,3 +1,4 @@
+import { isTeamReturnVocationalToolName } from '../account-delegation-wire.js';
 import type { Session } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
@@ -75,6 +76,7 @@ type SkillLoadReceipt = SkillLoadProof & {
 type Resource = Omit<Load, 'phase' | 'local'> & {
   phase: 'resource';
   rejected?: true;
+  returnFileProofId?: string;
 };
 type Catalog = Pick<Load, 'version' | 'callId' | 'digest'> & {
   phase: 'catalog';
@@ -98,6 +100,8 @@ export function skillHistorySource(
 ) {
   return `${mode}:${name}:${revision}`;
 }
+
+export const returnFileHistoryPrefix = 'return-file:';
 
 const readManagedName = (message: Pick<Message, 'content'>) => {
   const block = message.content[0];
@@ -583,8 +587,11 @@ function indexSkillHistory(
           resourceCalls.delete(message.toolCallId) &&
           !isSkillResourceStatus(message.content);
         const resourceProof =
-          resource &&
           load?.phase === 'resource' &&
+          (resource ||
+            isTeamReturnVocationalToolName(
+              nativeCalls.get(message.toolCallId)?.name ?? '',
+            )) &&
           Boolean(load.rejected) === Boolean(message.isError)
             ? load
             : undefined;
@@ -671,7 +678,7 @@ function indexSkillHistory(
           !correction &&
           !fixedDenial &&
           catalogReceipt?.digest !== skillContentDigest(message.content);
-        const own =
+        const skillSources =
           name || (resource && !message.isError)
             ? [
                 name && revision
@@ -681,6 +688,18 @@ function indexSkillHistory(
             : unprovenCatalog
               ? [unknownSource]
               : noSources;
+        const fileProof =
+          exactCall &&
+          nativeCall.name ===
+            'mcp__allrice__vocational_workspace_document_read' &&
+          resourceProof?.returnFileProofId &&
+          Boolean(revision) &&
+          !message.isError
+            ? returnFileHistoryPrefix + resourceProof.returnFileProofId
+            : undefined;
+        const own = resourceProof?.returnFileProofId
+          ? [...skillSources, fileProof ?? unknownSource]
+          : skillSources;
         const call = byCall.get(message.toolCallId);
         if (
           call &&

@@ -12,6 +12,7 @@ import {
   getDatabase,
   prepareActiveOfficialSkillRead,
   readActiveOfficialSkills,
+  readDEntryReturnFileProofs,
   readCurrentPersonVmWakeEmployee,
   readDEntryActiveDelegationSessions,
   readDEntryEmployeeSessionOrigin,
@@ -195,10 +196,14 @@ export async function readAccountGuestSession(
       peer ? [peer.employeeInstanceId] : [],
     );
     const binding = session;
-    if (!request.vocational) return { binding, peerEmployeeIds };
-    return {
-      binding,
-      peerEmployeeIds,
+    const returnFiles = request.returnFileProofIds && {
+      returnFileProofIds: await readDEntryReturnFileProofs(
+        tx,
+        session,
+        request.returnFileProofIds,
+      ),
+    };
+    const vocational = request.vocational && {
       vocational: await readAccountGuestVocational(
         {
           ...input,
@@ -208,6 +213,7 @@ export async function readAccountGuestSession(
         tx,
       ),
     };
+    return { binding, peerEmployeeIds, ...returnFiles, ...vocational };
   };
   if (transaction) return read(transaction);
   // Load files before the SQL-only checkout. A catalog failure only matters
@@ -242,11 +248,10 @@ export async function readAccountGuestVocational(
     session.parentNativeSessionId !== null
   )
     return [];
-  // These managed tools require a directly adopted human prompt. A queued
-  // colleague turn uses its own narrower authority and must not advertise them.
-  // During a teamReturnToLead transcript projection (never execution), keep
-  // reflecting the employee's live enabled vocational tools so the session
-  // tool registry stays stable and real revocations still crop immediately.
+  // A lead return can refresh the employee's full skill eligibility via
+  // projection. The Guest exposes its restricted subset, and A5 independently
+  // binds execution to the adopted return and rechecks it at publication.
+  // A colleague's delegation cannot read this projection.
   const delegation = await readActiveDelegationState(tx, session);
   if (delegation.taskId && !(input.projection && delegation.teamReturnOnly))
     return [];

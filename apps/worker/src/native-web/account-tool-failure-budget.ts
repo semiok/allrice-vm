@@ -17,6 +17,8 @@ const unknownCode = 'TOOL_OUTCOME_UNKNOWN';
 const stoppedMessage = '本轮已停止。请核对失败的工具结果后再继续。';
 export const accountCapabilityCorrection =
   '当前任务无法使用该能力。请改用本轮可用工具完成任务，或说明缺少的条件。';
+export const accountTeamReturnToolCorrection =
+  '上一步有工具调用在执行前被拒绝。被拒绝的调用没有修改或发布内容，其他工具的成功回执仍然有效。请查看本轮工具列表，只用当前可用的工具读取已授权资料或生成交付稿。若所需能力缺失，请继续汇总可用资料并说明缺项。';
 const noProgressCode = 'ACCOUNT_STEP_NO_PROGRESS';
 const noProgressSteps = 12;
 const listAgentsArguments =
@@ -426,6 +428,7 @@ export function installAccountToolFailureBudget(
       agent: Agent,
       request: GenerateOptions,
       authority: readonly (string | undefined)[],
+      teamReturn = false,
     ): GenerateOptions {
       if (request.purpose || request.sessionId !== agent.id) return request;
       const active = turns.get(agent.session);
@@ -456,7 +459,14 @@ export function installAccountToolFailureBudget(
               ...request.messages,
               {
                 role: 'user',
-                content: [{ type: 'text', text: accountCapabilityCorrection }],
+                content: [
+                  {
+                    type: 'text',
+                    text: teamReturn
+                      ? accountTeamReturnToolCorrection
+                      : accountCapabilityCorrection,
+                  },
+                ],
               },
             ],
           };

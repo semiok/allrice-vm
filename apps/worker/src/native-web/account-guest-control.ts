@@ -1,3 +1,4 @@
+import { isTeamReturnVocationalToolName } from './account-delegation-wire.js';
 import type { z as Zod } from 'zod';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'node:module';
@@ -661,6 +662,25 @@ export async function apply(ctx: Context, config: Configuration) {
     agent.session.header.parentSession === undefined &&
     !delegationFence.blocks(agent) &&
     readToolTurn?.(agent.id) === 'human';
+  function allowsTeamReturnVocationalClaim(
+    id: string,
+    occurrence: { messageId: string; turn: number },
+    name?: string,
+  ) {
+    const agent = ctx.agents.get(id as SessionId);
+    const turn = readToolTurn?.(id);
+    return (
+      agent !== undefined &&
+      agent.session.header.parentSession === undefined &&
+      (turn === 'human' || turn === 'other') &&
+      delegationFence.matchesReturn(
+        agent,
+        occurrence.messageId,
+        occurrence.turn,
+      ) &&
+      (name === undefined || isTeamReturnVocationalToolName(name))
+    );
+  }
   const turnReader =
     config.turnContext && createAccountGuestTurnReader(config, z);
   const claimReply = accountTurnContextReceipts(z).dispatchReply;
@@ -1078,6 +1098,7 @@ export async function apply(ctx: Context, config: Configuration) {
     prepareSkillHistory,
     observeSkillLoadContext,
     recordSkillResource,
+    recordAccountToolDenial,
     hasManagedWebSearch,
     hasScienceProxy,
   } = await installAccountEmployeeTools(ctx, {
@@ -1105,9 +1126,10 @@ export async function apply(ctx: Context, config: Configuration) {
     }),
     readToolTurn(id) {
       const agent = ctx.agents.get(id as SessionId);
-      return agent && delegationFence.blocks(agent)
+      const turn = readToolTurn?.(id) ?? 'other';
+      return agent && delegationFence.blocks(agent) && turn === 'human'
         ? 'other'
-        : (readToolTurn?.(id) ?? 'other');
+        : turn;
     },
     joinContextSections,
     goalDefinition: goal?.toolDefinition,
@@ -2638,9 +2660,32 @@ export async function apply(ctx: Context, config: Configuration) {
     admitMemoryTools,
     admitScienceProxyTool,
     prepareTeamModelRequest,
-    prepareSkillHistory,
+    prepareSkillHistory(
+      request: GenerateOptions,
+      signal: AbortSignal,
+      input: Parameters<typeof prepareSkillHistory>[2],
+    ) {
+      return prepareSkillHistory(request, signal, input, async (ids) => {
+        if (!request.sessionId) return [];
+        const response = await postAccountGuestControl(
+          config,
+          'read-session',
+          { id: request.sessionId, returnFileProofIds: ids },
+          signal,
+        );
+        if (!response.ok) {
+          await response.body?.cancel();
+          return [];
+        }
+        const { returnFileProofIds } = z
+          .object({ returnFileProofIds: z.array(z.uuid()) })
+          .parse(await response.json());
+        return returnFileProofIds;
+      });
+    },
     observeSkillLoadContext,
     recordSkillResource,
+    recordAccountToolDenial,
     pinTeamWritePreference: ant.pinWritePreference,
     subagentChildEpoch: subagentAuthority.childEpoch,
     setVocationalTools: vocational.tools.setVocationalTools,
@@ -2648,9 +2693,10 @@ export async function apply(ctx: Context, config: Configuration) {
       const agent = ctx.agents.get(id as SessionId);
       return agent !== undefined && isHumanRootTurn(agent);
     },
+    allowsTeamReturnVocationalClaim,
     prepareVocationalModelRequest(
       request: GenerateOptions,
-      eligible: boolean,
+      eligible: boolean | 'team-return',
       active?: AbortSignal,
     ) {
       const agent = request.sessionId
@@ -2658,7 +2704,9 @@ export async function apply(ctx: Context, config: Configuration) {
         : undefined;
       return vocational.tools.prepareVocationalModelRequest(
         request,
-        eligible && (!agent || isHumanRootTurn(agent)),
+        eligible === 'team-return'
+          ? Boolean(agent && delegationFence.returnHistory(agent)) && eligible
+          : eligible && (!agent || isHumanRootTurn(agent)),
         active,
       );
     },

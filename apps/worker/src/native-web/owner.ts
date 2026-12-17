@@ -106,6 +106,7 @@ import {
   type NativePromptObservation,
   type NativeToolObservation,
   type PublishNativeMemoryCall,
+  type NativeManagedToolObservation,
 } from './prompt-observation.js';
 
 import type { DEntryFixedProfileSource } from '../d-entry/released-profile.js';
@@ -547,7 +548,7 @@ export async function openNativeWebOwner(input: {
     string,
     {
       observer: NativePromptObservation;
-      calls: Map<string, PublishNativeMemoryCall>;
+      calls: Map<string, PublishNativeMemoryCall<NativeManagedToolObservation>>;
       revoked: AbortSignal;
     }
   >();
@@ -1811,7 +1812,10 @@ export async function openNativeWebOwner(input: {
         )
           throw new PersonVmError('AUTHORIZATION_DENIED');
         const stop = new AbortController();
-        const calls = new Map<string, PublishNativeMemoryCall>();
+        const calls = new Map<
+          string,
+          PublishNativeMemoryCall<NativeManagedToolObservation>
+        >();
         const revoked = createLinkedAbortSignal([signal, stop.signal]).signal;
         const observation = observeNativePrompt(
           transport,
@@ -1875,7 +1879,10 @@ export async function openNativeWebOwner(input: {
         revoked.throwIfAborted();
         return {
           revoked,
-          register(attemptId: string, publish: PublishNativeMemoryCall) {
+          register(
+            attemptId: string,
+            publish: PublishNativeMemoryCall<NativeManagedToolObservation>,
+          ) {
             revoked.throwIfAborted();
             if (entry.calls.has(attemptId))
               throw new PersonVmError('AUTHORIZATION_DENIED');
@@ -2154,7 +2161,11 @@ export async function openNativeWebOwner(input: {
                         current,
                         input.launch.auth.timeoutMs,
                         onTool,
-                        onMemoryCall,
+                        onMemoryCall &&
+                          ((fact, active, args) =>
+                            'teamReturn' in fact
+                              ? Promise.resolve(null)
+                              : onMemoryCall(fact, active, args)),
                         false,
                         signal,
                       );

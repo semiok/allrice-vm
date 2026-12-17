@@ -1058,7 +1058,7 @@ it('attests vocational declarations only for the exact current direct human clai
     delegated: false,
     inherited: [],
   };
-  const allows = (value) => f.observe.hasVocationalClaim(session, value);
+  const allows = (value) => f.observe.vocationalClaim(session, value);
   const step = () =>
     f.events.emit('session/event', session, {
       type: 'step/start',
@@ -1111,11 +1111,11 @@ it('suppresses vocational claims when allriceAccountGuestReady fences a delegate
       agent: f.agent,
       frame: { type: 'start', attemptId: 'active', turn: 1, step: 1 },
     });
-    expect(f.observe.hasVocationalClaim(session, origin)).toBe(true);
+    expect(f.observe.vocationalClaim(session, origin)).toBe(true);
     allowed = false;
-    expect(f.observe.hasVocationalClaim(session, origin)).toBe(false);
+    expect(f.observe.vocationalClaim(session, origin)).toBe(false);
     allowed = true;
-    expect(f.observe.hasVocationalClaim(session, origin)).toBe(true);
+    expect(f.observe.vocationalClaim(session, origin)).toBe(true);
   } finally {
     f.lifetime.abort();
   }

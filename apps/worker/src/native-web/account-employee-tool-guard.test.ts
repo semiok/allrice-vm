@@ -14,6 +14,7 @@ import {
 import { pathToFileURL } from 'node:url';
 import {
   vocationalManagedToolNames,
+  isTeamReturnVocationalToolName,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import type { createLinuxAccountGuest } from '@allrice/person-vm/linux-account-guest';
@@ -90,6 +91,7 @@ import {
 } from './account-employee-tool-guard.js';
 import {
   accountCapabilityCorrection,
+  accountTeamReturnToolCorrection,
   installAccountToolFailureBudget,
 } from './account-tool-failure-budget.js';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
@@ -368,7 +370,7 @@ it('projects human-only tool bodies and their native reminder out of an automate
   }
 });
 
-it('keeps the 16 published schemas through a Team return and fences their execution', async () => {
+it('projects only live delivery tools in a Team return and fences the other 13', async () => {
   const { ctx } = await createToolRuntime();
   const signal = new AbortController().signal;
   const names = [
@@ -432,7 +434,10 @@ it('keeps the 16 published schemas through a Team return and fences their execut
         turn === 'other' ? { notice, claims: {} } : undefined,
       delegationDepthOf: () => 0,
       readToolTurn: () => turn,
-      readCurrent: vi.fn(),
+      readCurrent: async () => ({
+        binding: {} as DEntryEmployeeSessionBinding,
+        revoked: signal,
+      }),
       current: new AsyncLocalStorage(),
       lifetime: signal,
     });
@@ -455,10 +460,27 @@ it('keeps the 16 published schemas through a Team return and fences their execut
       model: 'gpt-6.2-sol',
       sessionId: agent.id,
       messages: [notice],
-      tools: returning.filter(({ name }) => !name.includes('__vocational_')),
+      tools: returning,
     };
-    expect((await prepare?.(request))?.request.tools).toEqual(last);
-    for (const name of names) {
+    const allowed = returning.filter(({ name }) =>
+      isTeamReturnVocationalToolName(name),
+    );
+    expect(allowed).toHaveLength(3);
+    expect((await prepare?.(request))?.request.tools).toEqual(allowed);
+    for (const { name } of allowed) {
+      expect(
+        await ctx.tools.execute({
+          name,
+          agent,
+          arguments: {},
+          callId: ToolCallId(randomUUID()),
+          signal,
+        }),
+      ).toMatchObject({ isError: false });
+    }
+    for (const name of names.filter(
+      (name) => !isTeamReturnVocationalToolName(name),
+    )) {
       expect(
         await ctx.tools.execute({
           name,
@@ -469,7 +491,7 @@ it('keeps the 16 published schemas through a Team return and fences their execut
         }),
       ).toMatchObject({ isError: true });
     }
-    expect(execute).not.toHaveBeenCalled();
+    expect(execute).toHaveBeenCalledTimes(3);
     turn = 'schedule';
     expect((await assemble()).tools).toEqual([]);
     expect((await prepare?.(request))?.request.tools).toEqual([]);
@@ -480,6 +502,7 @@ it('keeps the 16 published schemas through a Team return and fences their execut
     expect((await assemble()).tools).toEqual(
       last.filter(({ name }) => !name.includes('__vocational_')),
     );
+    expect((await prepare?.(request))?.request.tools).toEqual([]);
   } finally {
     await ctx.fiber.dispose();
   }
@@ -6260,15 +6283,17 @@ it.for([
           expect(JSON.stringify(requests[0])).toContain(skillName);
         else expect(JSON.stringify(requests)).not.toContain(skillName);
         expect(JSON.stringify(requests)).not.toContain(privateArgument);
+        const correction =
+          inputKind === 'team-return'
+            ? accountTeamReturnToolCorrection
+            : accountCapabilityCorrection;
         expect(requests[1]?.messages.at(-1)).toEqual({
           role: 'user',
-          content: [{ type: 'text', text: accountCapabilityCorrection }],
+          content: [{ type: 'text', text: correction }],
         });
-        expect(JSON.stringify(requests[0])).not.toContain(
-          accountCapabilityCorrection,
-        );
+        expect(JSON.stringify(requests[0])).not.toContain(correction);
         expect(JSON.stringify(agent.session.deriveMessages())).not.toContain(
-          accountCapabilityCorrection,
+          correction,
         );
         humanTurn = true;
         agent.send(

@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import {
   BrowserProfileSchema,
   encodeEmployeeFileMention,
+  vocationalManagedTools,
   BrowserObservationSchema,
   nilObjectId,
   staticBrowserImageV1,
@@ -47,10 +48,17 @@ import {
   publishDEntryVocationalInputs,
   projectServicePreviewTarget,
   readActiveOfficialSkills,
+  readDEntryTeamReturns,
+  readOfficialSkillSources,
+  requireEmployeePanelsAccess,
   recordDEntryBusinessRunOrigin,
   readArtifactBrowserVerification,
   reserveDEntryBrowserRun,
   readDEntryRunInputFile,
+  readDEntryReturnFileProofs,
+  readSkillDispatchFence,
+  matchesSkillDispatchFence,
+  RuntimePolicyError,
   revokeSession,
   runtimePolicyDigest,
   setRuntimePolicyControls,
@@ -95,6 +103,12 @@ import { prepareDEntryVocationalBackend } from '../tool-broker/d-entry-vocationa
 import { exportDEntryWorkspaceData } from '../tool-broker/handlers/delivery.js';
 import { readAccountGuestSession } from './account-host/sessions.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import {
+  changeTeamTaskPlugin,
+  readTeamTaskEmployeeVersion,
+  readTeamTaskPluginGrant,
+} from '@allrice/database/team-task-plugin';
+import { assertAccountTeamReturn } from './account-team-return-authority.js';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
@@ -3657,6 +3671,690 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     },
     15_000, // The preview deliberately crosses the original six-second A5 claim.
   );
+
+  it('publishes and reads four formats for each of two isolated Team returns, with no duplicate publication', async () => {
+    const gates = [
+      'ALLRICE_CLOUD_RUNNER_ENABLED',
+      'ALLRICE_RUNTIME_POLICY_ENABLED',
+    ];
+    const before = gates.map((gate) => process.env[gate]);
+    for (const gate of gates) vi.stubEnv(gate, '1');
+    const { db, storageRoot } = isolated;
+    await openModelGate();
+
+    async function startReturn(label: string) {
+      const f = await setup();
+      const host = f.initial;
+      const queue = createDEntryTaskQueue(db, f.hostStore);
+      const { organizationId, workspaceId, personId, nativeSessionId } = f.a;
+      const employee = await requireEmployeePanelsAccess(
+        f.context,
+        { workspaceId, employeeInstanceId: f.a.employeeInstanceId },
+        db,
+      );
+      const plugin = await changeTeamTaskPlugin(
+        f.context,
+        employee,
+        {
+          operation: 'install',
+          revision: 0,
+          employeeIds: [f.a.employeeInstanceId],
+        },
+        signal,
+        db,
+      );
+      const grantEpoch = (await db.begin((tx) =>
+        readTeamTaskPluginGrant(tx, f.a),
+      ))!;
+      const authorization = { grantEpoch, preferenceRevision: 1 };
+      const { skills } = await readOfficialSkillSources(
+        signal,
+        vocationalManagedTools,
+      );
+      const skill = skills.find(({ name }) => name === 'operations-review')!;
+      expect(skill.requiredToolRefs).toContain('python.execute');
+      const select = async () => {};
+      const selection = {
+        source: 'official' as const,
+        workspaceId,
+        installationId: skill.id,
+      };
+      const enabled = await manageOfficialVocationalSkill(
+        f.context,
+        {
+          ...selection,
+          operation: 'enable',
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          instanceId: f.a.employeeInstanceId,
+        },
+        select,
+        vocationalManagedTools,
+      );
+      const science = skills.find(
+        ({ name }) => name === 'scientific-analysis',
+      )!;
+      await manageOfficialVocationalSkill(
+        f.context,
+        {
+          ...selection,
+          installationId: science.id,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          operation: 'enable',
+          instanceId: f.a.employeeInstanceId,
+        },
+        select,
+        vocationalManagedTools,
+      );
+      async function uploadNote(text: string) {
+        const content = Buffer.from(text);
+        const objectId = randomUUID();
+        const checksum =
+          'sha256:' + createHash('sha256').update(content).digest('hex');
+        const pending = await createStorageMetadata(f.context, {
+          id: objectId,
+          workspaceId,
+          category: 'uploads',
+          mediaType: 'text/plain',
+          sizeBytes: content.length,
+          checksum,
+          visibility: 'private',
+          immutable: true,
+          retentionUntil: null,
+        });
+        await new LocalStorageAdapter(storageRoot).put(
+          pending.object,
+          new Blob([text]).stream(),
+        );
+        await markStorageReady(f.context, objectId);
+        await db`insert into allrice_file_references (organization_id,workspace_id,session_id,owner_id,object_id,file_name)
+          values (${organizationId},${workspaceId},${f.a.threadId},${personId},${objectId},'notes.txt')`;
+        return { kind: 'deliverable' as const, objectId, checksum };
+      }
+      const selected = await uploadNote('Lead input selected for ' + label);
+      const unrelated = await uploadNote(
+        'Unselected file in the same conversation',
+      );
+      const reference = encodeEmployeeFileMention({
+        threadId: f.a.threadId,
+        label: 'notes.txt',
+        pin: selected,
+      });
+      const requestId = randomUUID();
+      const lead = await queue.enqueuePrompt(
+        f.context,
+        f.a,
+        {
+          requestId,
+          input: {
+            request: {
+              requestId,
+              sessionId: nativeSessionId,
+              mode: 'queue',
+              content: [{ type: 'text', text: label + '\n' + reference }],
+            },
+          },
+        },
+        signal,
+      );
+      const admit = async (id: string) => {
+        const reserved = (await queue.reserve(host))!;
+        expect(reserved.id).toBe(id);
+        const claim = (await queue.arm(host, reserved, 'dispatch'))!;
+        const receipt = acceptance(claim);
+        expect(await queue.accepted(host, claim, receipt)).toBe(true);
+        return { claim, receipt };
+      };
+      const leadTask = await admit(lead.id);
+      const spec = {
+        generation: '4.0',
+        threadId: f.a.threadId,
+        vmId: host.vmId,
+        personId,
+        employeeInstanceId: f.a.employeeInstanceId,
+        employeeRelease: f.a.preset.employeeVersionId,
+        rootSessionId: nativeSessionId,
+      };
+      const startRun = (
+        runId: string,
+        source: Parameters<typeof recordDEntryBusinessRunOrigin>[3],
+      ) =>
+        withDEntryBusinessAuthority(
+          { address: f.a, host, source },
+          signal,
+          async (scope, tx) => {
+            await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
+            values(${runId},${organizationId},${workspaceId},${personId},'running',${tx.json(spec)})`;
+            await recordDEntryBusinessRunOrigin(tx, scope, runId, source);
+          },
+        );
+      await startRun(lead.id, { kind: 'human', context: f.context });
+      const colleagueRequest = randomUUID();
+      const member = await queue.enqueueDelegation(
+        host,
+        f.b,
+        {
+          requestId: colleagueRequest,
+          input: {
+            delegation: {
+              runId: lead.id,
+              nativeSessionId,
+              callId: randomUUID(),
+            },
+            teamReturnAuthorization: authorization,
+            request: {
+              requestId: colleagueRequest,
+              sessionId: f.b.nativeSessionId,
+              mode: 'queue',
+              content: [{ type: 'text', text: 'Report the verified total' }],
+            },
+          },
+        },
+        signal,
+      );
+      const memberTask = await admit(member.id);
+      await db`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
+        values(${member.id},${organizationId},${workspaceId},${personId},'succeeded','{}')`;
+      await db`update allrice_runs set state='succeeded' where id=${lead.id}`;
+      for (const task of [memberTask, leadTask]) {
+        expect(
+          await queue.terminal(
+            host,
+            task.claim,
+            'succeeded',
+            task.receipt.receiptId,
+            task.receipt,
+          ),
+        ).toBe(true);
+      }
+      const [delivery] = await readDEntryTeamReturns(db, host, lead.id);
+      expect(delivery?.members.map(({ id }) => id)).toEqual([member.id]);
+      const returned = await queue.enqueueTeamReturn(
+        host,
+        delivery!,
+        label,
+        grantEpoch,
+        [member.id],
+        async () => true,
+        signal,
+      );
+      const { claim, receipt: nativeReceipt } = await admit(returned.id);
+      // The worker seals the disclosed roster when it inserts the native notice.
+      const input = {
+        ...claim.input,
+        teamReturnDisclosedMemberIds: [member.id],
+      };
+      await db`update allrice_d_entry_task_queue set input=${db.json(input)} where id=${claim.id}`;
+      const issuer = {
+        runId: lead.id,
+        nativeSessionId,
+        callId: claim.requestId,
+      };
+      const authority = {
+        issuer,
+        authorization,
+        messageId: nativeReceipt.messageId,
+        memberIds: [member.id],
+      };
+      const runId = claim.id;
+      await startRun(runId, {
+        kind: 'delegation',
+        issuer,
+        executionId: runId,
+        loginSessionId: f.context.sessionId!,
+      });
+      const executionId = randomUUID();
+      const attemptId = randomUUID();
+      const occurrence = {
+        sessionId: nativeSessionId,
+        messageId: authority.messageId,
+        requestId: claim.requestId,
+        turn: 2,
+        scopeId: randomUUID(),
+      };
+      const teamReturn = {
+        kind: 'team-return' as const,
+        occurrence,
+        sequence: nativeReceipt.cursor,
+        digest: runtimePolicyDigest([label]),
+      };
+      const account = {
+        context: f.context,
+        session: f.a,
+        memoryPrompt: undefined,
+        vocationalSource: {
+          ...host,
+          taskId: runId,
+          taskClaimId: claim.claimId,
+          loginSessionId: f.context.sessionId!,
+        },
+        teamReturnVocational: {
+          authority,
+          readPrompt: async () => null,
+          async prepareLock() {
+            const fence = await readSkillDispatchFence(f.a, signal, db);
+            const preference = {
+              snapshot: { enabled: true, revision: 1 },
+              mutationVersion: readTeamTaskEmployeeVersion(f.a),
+            };
+            const lock: NonNullable<
+              DEntryDataAction['lockTeamReturn']
+            > = async (tx, active, locked) => {
+              await assertAccountTeamReturn(
+                tx,
+                host,
+                f.a,
+                { ...claim, input },
+                active,
+                preference,
+                false,
+                locked,
+              );
+              if (!(await matchesSkillDispatchFence(f.a, fence, active, tx)))
+                throw new RuntimePolicyError(
+                  'd_entry_tool_authority_unavailable',
+                );
+            };
+            return lock;
+          },
+        },
+        goal: undefined,
+        messages: undefined,
+        attempt: { delegated: false },
+        execution: { runId, executionId },
+        async lockVocationalAdmission(
+          active: AbortSignal,
+          tx: Parameters<typeof assertDEntryAccountHostWriter>[0],
+        ) {
+          await assertDEntryAccountHostWriter(tx, host, true);
+          active.throwIfAborted();
+        },
+        async assertAdmission(active: AbortSignal) {
+          active.throwIfAborted();
+        },
+      };
+      const refs = [
+        'workspace.export.create',
+        'workspace.document.read',
+        'workspace.skill.read',
+      ];
+      const declared = vocationalTools.filter(({ ref }) => refs.includes(ref));
+      const observation = {
+        request: null,
+        human: null,
+        teamReturn,
+        proofState: 'adopted' as const,
+        vocationalToolVersions: declared.map(({ name, version }) => ({
+          name,
+          version,
+        })),
+      };
+      const admission = (await prepareVocationalAdmission(
+        account,
+        observation,
+        signal,
+      ))!;
+      expect(Object.keys(admission.declarations).sort()).toEqual(
+        refs.toSorted(),
+      );
+      for (const invalid of [
+        { ...account, teamReturnVocational: undefined },
+        { ...account, attempt: { delegated: true } },
+        { ...account, messages: [{ messageId: 'schedule' }] },
+        { ...account, goal: {} },
+      ]) {
+        await expect(
+          prepareVocationalAdmission(
+            invalid as typeof account,
+            observation,
+            signal,
+          ),
+        ).rejects.toThrow('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
+      }
+      await expect(
+        prepareVocationalAdmission(
+          account,
+          {
+            ...observation,
+            teamReturn: {
+              ...teamReturn,
+              occurrence: { ...occurrence, messageId: randomUUID() },
+            },
+          },
+          signal,
+        ),
+      ).rejects.toThrow('D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE');
+
+      const receipt = {
+        run: { runId, organizationId, workspaceId, ownerId: personId },
+        request: {
+          source: 'dsh-native-execution-evidence-v1' as const,
+          kind: 'request' as const,
+          b: runId,
+          executionId,
+          gatewayCallId: randomUUID(),
+          nativeAttemptId: attemptId,
+          nativeCursor: nativeReceipt.cursor,
+          turn: 2,
+          adoptedModelConfiguration: null,
+          contributingRequestIds: [claim.requestId],
+          managedTools: admission.declarations,
+          human: null,
+          teamReturn,
+          teamReturnAuthority: authority,
+        },
+      };
+      await db`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+        values(${executionId},${organizationId},${workspaceId},${runId},0,'step.started',${db.json(
+          {
+            source: 'dsh-native-attempt',
+            sessionId: nativeSessionId,
+            parentSessionId: null,
+            attemptId,
+            kind: 'assistant',
+            turn: 2,
+            cursor: nativeReceipt.cursor,
+            vmInstanceId: host.instanceId,
+            leaseEpoch: host.leaseEpoch,
+            contributingRequestIds: [claim.requestId],
+          },
+        )}),(${randomUUID()},${organizationId},${workspaceId},${runId},1,'harness.native',${db.json(receipt.request)})`;
+      let sequence = nativeReceipt.cursor + 1;
+      const confirmedWorkspaceExportCalls: { turn: number; callId: string }[] =
+        [];
+      const call = (ref: string, args: unknown, callId = randomUUID()) => {
+        const tool = vocationalTools.find(({ ref: name }) => name === ref);
+        const pending = executeVocationalCall({
+          admission,
+          receipt,
+          args,
+          workerId: randomUUID(),
+          storageRoot,
+          signal,
+          fact: {
+            attemptId,
+            teamReturn,
+            assistantSequence: ++sequence,
+            sequence: ++sequence,
+            name: tool?.name ?? ref,
+            callId,
+            executionSessionRef: nativeSessionId,
+            executionParentRef: null,
+            dispatch: {
+              kind: 'sealed-handler',
+              version: tool?.version ?? runtimePolicyDigest(ref),
+            },
+            confirmedWorkspaceExportCalls: [...confirmedWorkspaceExportCalls],
+          },
+        });
+        return { callId, pending };
+      };
+      async function countPublished() {
+        const [row] = await db<
+          { count: number }[]
+        >`select count(*)::int as count from allrice_workbench_artifacts where run_id=${runId}`;
+        return row?.count;
+      }
+      async function revokeSkill() {
+        await manageOfficialVocationalSkill(
+          f.context,
+          {
+            ...selection,
+            operation: 'disable',
+            requestId: randomUUID(),
+            expectedRevision: enabled.revision,
+            instanceId: f.a.employeeInstanceId,
+          },
+          select,
+          vocationalManagedTools,
+        );
+      }
+      const revokeTeam = () =>
+        changeTeamTaskPlugin(
+          f.context,
+          employee,
+          {
+            operation: 'uninstall',
+            revision: plugin.revision,
+          },
+          signal,
+          db,
+        );
+      async function rejectForgedReturn() {
+        await db`update allrice_d_entry_task_queue
+          set input=input-'teamReturnToLead' where id=${runId}`;
+        try {
+          const result = await call('workspace.export.create', {
+            format: 'text',
+            fileName: 'forged',
+            content: 'must not publish',
+          }).pending;
+          expect(result).toMatchObject({
+            outcome: 'rejected',
+            code: 'EXPORT_AUTHORITY_UNAVAILABLE',
+          });
+          expect(await countPublished()).toBe(0);
+        } finally {
+          await db`update allrice_d_entry_task_queue set input=${db.json(input)} where id=${runId}`;
+        }
+      }
+      async function testRevisionRecovery(parentObjectId: string) {
+        const args = {
+          fileName: label + '-report',
+          format: 'docx',
+          content: 'Revised total 43',
+          parentObjectId,
+        };
+        const original = await call('workspace.export.create', args).pending;
+        expect(original.outcome).toBe('result');
+        const artifact = JSON.parse(original.text);
+        expect(artifact.version).toBe(2);
+        const countObjects = async () => {
+          const [row] = await db<{ count: number }[]>`
+            select count(*)::int as count from allrice_storage_objects
+            where organization_id=${organizationId} and workspace_id=${workspaceId}`;
+          return row!.count;
+        };
+        const totalObjects = await countObjects();
+        await db`insert into allrice_storage_quotas(organization_id,workspace_id,limit_bytes)
+          select ${organizationId},${workspaceId},sum(size_bytes)
+          from allrice_storage_objects where organization_id=${organizationId} and workspace_id=${workspaceId}
+            and state<>'deleted'`;
+        try {
+          const retry = call('workspace.export.create', args);
+          expect(JSON.parse((await retry.pending).text)).toMatchObject({
+            objectId: artifact.objectId,
+            versionId: artifact.versionId,
+          });
+          expect(await countObjects()).toBe(totalObjects);
+          confirmedWorkspaceExportCalls.push({ turn: 2, callId: retry.callId });
+        } finally {
+          await db`delete from allrice_storage_quotas where organization_id=${organizationId} and workspace_id=${workspaceId}`;
+        }
+      }
+      async function testFileWithdrawal(id: string) {
+        expect(
+          await db.begin((tx) =>
+            readDEntryReturnFileProofs(tx, f.a, [id], true),
+          ),
+        ).toEqual([id]);
+        await db`update allrice_storage_objects set retention_until=clock_timestamp() where id=${selected.objectId}`;
+        expect(
+          await db.begin((tx) =>
+            readDEntryReturnFileProofs(tx, f.a, [id], true),
+          ),
+        ).toEqual([]);
+      }
+      return {
+        call,
+        countPublished,
+        confirmedWorkspaceExportCalls,
+        revokeSkill,
+        revokeTeam,
+        testRevisionRecovery,
+        testFileWithdrawal,
+        rejectForgedReturn,
+        selected: selected.objectId,
+        unrelated: unrelated.objectId,
+      };
+    }
+    try {
+      const first = await startReturn('S1');
+      const second = await startReturn('N1');
+      await first.rejectForgedReturn();
+      let otherTenantFile: string | undefined;
+      for (const [label, scoped] of [
+        ['S1', first],
+        ['N1', second],
+      ] as const) {
+        for (const name of [
+          'python.execute',
+          'mcp__allrice__memory_read',
+          'mcp__allrice__vocational_author_personal_skill',
+          'market.quote',
+        ]) {
+          await expect(scoped.call(name, {}).pending).rejects.toThrow(
+            'D_ENTRY_VOCATIONAL_TOOL_UNAVAILABLE',
+          );
+        }
+        expect(await scoped.countPublished()).toBe(0);
+        const selected = await scoped.call('workspace.document.read', {
+          objectId: scoped.selected,
+        }).pending;
+        expect(selected).toMatchObject({
+          outcome: 'result',
+          text: expect.stringContaining('Lead input selected for ' + label),
+          skillSource: { returnFileProofId: expect.any(String) },
+        });
+        if (
+          selected.outcome !== 'result' ||
+          !selected.skillSource?.returnFileProofId
+        )
+          throw Error('Expected an exact document history proof');
+        await scoped.testFileWithdrawal(selected.skillSource.returnFileProofId);
+        expect(
+          await scoped.call('workspace.document.read', {
+            objectId: scoped.unrelated,
+          }).pending,
+        ).toMatchObject({
+          outcome: 'rejected',
+          code: 'TOOL_RESOURCE_UNAVAILABLE',
+        });
+        const skill = await scoped.call('workspace.skill.read', {
+          skill: 'operations-review',
+          path: 'references/delivery.md',
+        }).pending;
+        expect(skill).toMatchObject({
+          outcome: 'result',
+          skillSource: { name: 'operations-review' },
+        });
+        for (const format of ['docx', 'xlsx', 'pptx', 'pdf']) {
+          const content = 'Confirmed ' + label + ' total 42';
+          const args = { fileName: label + '-report', format, content };
+          const firstCall = scoped.call('workspace.export.create', args);
+          const published = await firstCall.pending;
+          expect(published.outcome).toBe('result');
+          const artifact = JSON.parse(published.text);
+          expect(artifact).toMatchObject({
+            version: 1,
+            fileName: label + '-report.' + format,
+            downloadUrl: expect.any(String),
+          });
+          const read = await scoped.call('workspace.document.read', {
+            objectId: artifact.objectId,
+          }).pending;
+          expect(read).toMatchObject({
+            outcome: 'result',
+            text: expect.stringContaining(content),
+          });
+          if (format === 'docx') {
+            // The model has not received the original tool result. A new
+            // native call must read back the published version, not write.
+            const retry = scoped.call('workspace.export.create', args);
+            const recovered = await retry.pending;
+            expect(JSON.parse(recovered.text)).toMatchObject({
+              versionId: artifact.versionId,
+              objectId: artifact.objectId,
+            });
+            expect(await scoped.countPublished()).toBe(1);
+            scoped.confirmedWorkspaceExportCalls.push({
+              turn: 2,
+              callId: retry.callId,
+            });
+            if (label === 'S1') otherTenantFile = artifact.objectId;
+            await scoped.testRevisionRecovery(artifact.objectId);
+          } else {
+            scoped.confirmedWorkspaceExportCalls.push({
+              turn: 2,
+              callId: firstCall.callId,
+            });
+          }
+        }
+        expect(await scoped.countPublished()).toBe(5);
+      }
+      const foreign = await second
+        .call('workspace.document.read', { objectId: otherTenantFile })
+        .pending.catch((error: unknown) => error);
+      expect(foreign).toMatchObject({
+        outcome: 'rejected',
+        code: 'TOOL_RESOURCE_UNAVAILABLE',
+      });
+      expect(JSON.stringify(foreign)).not.toContain(otherTenantFile);
+      const put = LocalStorageAdapter.prototype.put;
+      const pendingWrite = vi
+        .spyOn(LocalStorageAdapter.prototype, 'put')
+        .mockImplementationOnce(async function (
+          this: LocalStorageAdapter,
+          ...args
+        ) {
+          const written = await put.apply(this, args);
+          // Revocation commits after reservation and staging, before final publication.
+          await first.revokeSkill();
+          return written;
+        });
+      try {
+        const revoked = await first
+          .call('workspace.export.create', {
+            format: 'markdown',
+            fileName: 'revoked',
+            content: 'must not publish',
+          })
+          .pending.catch((error: unknown) => error);
+        expect(pendingWrite).toHaveBeenCalledTimes(1);
+        expect(revoked).toMatchObject({
+          outcome: 'rejected',
+          code: 'EXPORT_AUTHORITY_UNAVAILABLE',
+        });
+      } finally {
+        pendingWrite.mockRestore();
+      }
+      expect(await first.countPublished()).toBe(5);
+      expect(await second.countPublished()).toBe(5);
+      const revokedSkill = await first.call('workspace.skill.read', {
+        skill: 'operations-review',
+        path: 'references/delivery.md',
+      }).pending;
+      expect(revokedSkill).toMatchObject({
+        outcome: 'rejected',
+        code: 'TOOL_SKILL_NOT_AVAILABLE',
+      });
+      await first.revokeTeam();
+      expect(
+        await first.call('workspace.export.create', {
+          format: 'markdown',
+          fileName: 'team revoked',
+          content: 'must not publish',
+        }).pending,
+      ).toMatchObject({
+        outcome: 'rejected',
+        code: 'EXPORT_AUTHORITY_UNAVAILABLE',
+      });
+      expect(await first.countPublished()).toBe(5);
+    } finally {
+      gates.forEach((gate, index) => vi.stubEnv(gate, before[index]));
+    }
+  }, 60_000);
 
   it('checks ordinary Office source retention both before storage and at delivery', async () => {
     const { db } = isolated;

@@ -4,7 +4,10 @@ import type {
 } from '../production-dentry-business.js';
 import type { AccountModelEvidenceReader } from '../model-authorization/account-model.js';
 import { isDeepStrictEqual } from 'node:util';
-import { type DEntryGoalModelReceipt } from '@allrice/contracts';
+import type {
+  DEntryGoalModelReceipt,
+  DEntryTeamReturnToolAuthority,
+} from '@allrice/contracts';
 import {
   dEntryGoalRoundFromModelReceipt,
   type DEntryTaskScheduleTurn,
@@ -54,6 +57,7 @@ export async function persistExecution(
     accountSchedule?: DEntryTaskScheduleTurn;
     accountGoal?: DEntryGoalModelReceipt;
     managedTools?: Parameters<typeof recordNativeExecutionRequest>[7];
+    teamReturnAuthority?: DEntryTeamReturnToolAuthority;
   },
   signal: AbortSignal,
   business?: NativeModelBusinessAdmission,
@@ -224,6 +228,18 @@ export async function persistExecution(
       humanObservation.sequence <= native.attemptCursor!
         ? humanObservation
         : null;
+    const teamReturn = provenance.teamReturnAuthority && observed?.teamReturn;
+    if (
+      teamReturn &&
+      (!provenance.toolDelegation ||
+        delegated ||
+        !isDeepStrictEqual(provenance.prompts, [teamReturn.occurrence]) ||
+        teamReturn.occurrence.sessionId !== native.rootSessionId ||
+        teamReturn.occurrence.parentSessionId !== undefined ||
+        teamReturn.occurrence.turn !== native.attemptTurn ||
+        teamReturn.sequence > native.attemptCursor!)
+    )
+      return reject();
     const config = observed?.request;
     const adoptedModelConfiguration =
       config?.provider === call.provider && config.model === call.model
@@ -270,6 +286,10 @@ export async function persistExecution(
             event.existed,
             provenance.toolDelegation ? undefined : observed?.originalHuman,
             provenance.managedTools,
+            teamReturn && {
+              teamReturn,
+              teamReturnAuthority: provenance.teamReturnAuthority,
+            },
           )
         : null;
     active.throwIfAborted();

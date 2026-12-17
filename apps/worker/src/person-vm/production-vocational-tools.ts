@@ -5,12 +5,14 @@ import {
   employeeSkillAuthorRef,
   employeeSkillAuthorTool,
   EmployeeSkillAuthorArgumentsSchema,
+  isTeamReturnVocationalTool,
   vocationalManagedToolNames,
   vocationalManagedTools,
 } from '@allrice/contracts';
 import {
   ArtifactReviewError,
   readDEntryWorkspaceExportRecovery,
+  recordDEntryReturnFileProof,
   browserControlEnabled,
   DataAccessError,
   getDatabase,
@@ -27,6 +29,8 @@ import {
   runtimePolicyDigest,
   stageEmployeeAuthoredSkill,
   vocationalToolFeatureEnabled,
+  withDEntryDataAction,
+  type DEntryDataAction,
   withRetryableTransaction,
 } from '@allrice/database';
 import {
@@ -35,7 +39,7 @@ import {
 } from '@allrice/skill-import';
 import type { NativeWebModelAdapter } from '../native-web/launch.js';
 import type {
-  NativeMemoryToolObservation,
+  NativeManagedToolObservation,
   NativeMemoryToolResult,
   NativeRequestObservation,
 } from '../native-web/prompt-observation.js';
@@ -90,7 +94,10 @@ type VocationalAccount = Pick<
   | 'execution'
   | 'lockVocationalAdmission'
   | 'assertAdmission'
-> & { attempt: Pick<Account['attempt'], 'delegated'> };
+> & {
+  attempt: Pick<Account['attempt'], 'delegated'>;
+  teamReturnVocational?: Account['teamReturnVocational'];
+};
 
 const vocationalToolSpecifications: Partial<
   Record<
@@ -447,15 +454,22 @@ export async function prepareVocationalAdmission(
   const tools = observed?.vocationalToolVersions;
   if (!observed || !tools?.length) return;
   const source = account.vocationalSource;
+  const teamReturn = account.teamReturnVocational?.authority;
   if (
-    !account.memoryPrompt ||
+    !(teamReturn
+      ? observed.teamReturn &&
+        !observed.human &&
+        observed.teamReturn.occurrence.requestId === teamReturn.issuer.callId &&
+        observed.teamReturn.occurrence.messageId === teamReturn.messageId &&
+        observed.teamReturn.occurrence.sessionId ===
+          account.session.nativeSessionId
+      : !observed.teamReturn && account.memoryPrompt && observed.human) ||
     !source ||
     account.session.parentNativeSessionId !== null ||
     account.attempt.delegated ||
     account.goal ||
     account.messages?.length ||
-    observed.proofState !== 'adopted' ||
-    !observed.human
+    observed.proofState !== 'adopted'
   )
     throw unavailable();
   const { skills } = await readActiveOfficialSkills(
@@ -472,6 +486,7 @@ export async function prepareVocationalAdmission(
     const definition = byName.get(name);
     if (
       !definition ||
+      (teamReturn && !isTeamReturnVocationalTool(definition.ref)) ||
       definition.version !== version ||
       declarations.has(definition.ref) ||
       !vocationalToolFeatureEnabled(definition.ref)
@@ -479,7 +494,8 @@ export async function prepareVocationalAdmission(
       throw unavailable();
     const selected = skills.flatMap(({ source, revision }) =>
       accountVocationalToolRefs(source).some((ref) => ref === definition.ref) &&
-      requiredVocationalToolRefsDeclared(source.requiredToolRefs, declared)
+      (teamReturn ||
+        requiredVocationalToolRefsDeclared(source.requiredToolRefs, declared))
         ? [{ id: source.id, revision }]
         : [],
     );
@@ -499,6 +515,7 @@ export async function prepareVocationalAdmission(
     pins,
     account,
     source,
+    teamReturn,
   };
 }
 
@@ -509,7 +526,7 @@ type Admission = NonNullable<
 export async function executeVocationalCall(input: {
   admission: Admission;
   receipt: Pick<Receipt, 'run' | 'request'>;
-  fact: NativeMemoryToolObservation;
+  fact: NativeManagedToolObservation;
   args: unknown;
   workerId: string;
   storageRoot: string;
@@ -528,10 +545,13 @@ export async function executeVocationalCall(input: {
   const { run, request } = receipt;
   const declaration = tool && admission.declarations[tool.ref];
   const skillPins = tool && admission.pins.get(tool.ref);
+  const returnFact = 'teamReturn' in fact;
   if (
     !tool ||
     !declaration ||
     !skillPins ||
+    Boolean(admission.teamReturn) !== returnFact ||
+    (admission.teamReturn && !isTeamReturnVocationalTool(tool.ref)) ||
     fact.dispatch.kind !== 'sealed-handler' ||
     fact.dispatch.version !== declaration.version ||
     fact.executionSessionRef !== account.session.nativeSessionId ||
@@ -550,6 +570,11 @@ export async function executeVocationalCall(input: {
   }
   const db = getDatabase();
   const session = account.session;
+  const lockTeamReturn = await account.teamReturnVocational
+    ?.prepareLock(signal)
+    .catch(report('admission'));
+  if (admission.teamReturn && !lockTeamReturn) throw unavailable();
+  let teamReturnAction: DEntryDataAction | undefined;
   let draft:
     Awaited<ReturnType<typeof prepareEmployeeAuthoredSkill>> | undefined;
   let resource:
@@ -895,6 +920,7 @@ export async function executeVocationalCall(input: {
       signal,
       transaction,
       arguments: args,
+      lockTeamReturn,
       claim: {
         ...native,
         kind: 'claim' as const,
@@ -907,17 +933,20 @@ export async function executeVocationalCall(input: {
         ]),
         witnessId,
         skillPins,
+        ...(admission.teamReturn && { teamReturn: admission.teamReturn }),
         expiresAt: new Date(Date.now() + 675_000).toISOString(),
       },
     };
-    const recovery = workspaceExport
-      ? await readDEntryWorkspaceExportRecovery(
-          transaction,
-          action,
-          confirmedExportCallKeys,
-          fact.priorUnconfirmedWorkspaceExportCalls,
-        )
-      : undefined;
+    if (admission.teamReturn) teamReturnAction = action;
+    const recovery =
+      workspaceExport && !admission.teamReturn
+        ? await readDEntryWorkspaceExportRecovery(
+            transaction,
+            action,
+            confirmedExportCallKeys,
+            fact.priorUnconfirmedWorkspaceExportCalls,
+          )
+        : undefined;
     backendAdmissionStarted = true;
     const execute = await prepareDEntryVocationalBackend(
       action,
@@ -942,6 +971,16 @@ export async function executeVocationalCall(input: {
             logVocationalToolFailure(fact.name, 'dispatch', signal, error);
           return error;
         }
+        if (
+          admission.teamReturn &&
+          tool.ref === 'workspace.document.read' &&
+          error instanceof RuntimePolicyError &&
+          error.code === 'cloud_input_not_authorized'
+        )
+          return new DEntryVocationalInputError(
+            opaqueResourceUnavailableMessage,
+            'TOOL_RESOURCE_UNAVAILABLE',
+          );
         const [owned] = await db<{ id: string; status: string }[]>`
           select op.id,case when cloud.operation_id is not null then 'unknown'
             else op.snapshot->>'status' end as status
@@ -988,6 +1027,20 @@ export async function executeVocationalCall(input: {
   });
   signal.throwIfAborted();
   const result = await dispatch().catch(report('dispatch'));
+  if (
+    admission.teamReturn &&
+    result instanceof DEntryVocationalInputError &&
+    result.code === 'EXPORT_AUTHORITY_UNAVAILABLE'
+  ) {
+    // This fixed pre-publication rejection carries no protected data.
+    // A lost commit receipt takes ExportResultUnconfirmed instead.
+    signal.throwIfAborted();
+    return {
+      outcome: 'rejected',
+      code: result.code,
+      text: result.message,
+    };
+  }
   await account.assertAdmission(signal).catch(report('delivery'));
   if (!contextMatchesSession) {
     logVocationalToolFailure(
@@ -1002,25 +1055,44 @@ export async function executeVocationalCall(input: {
     signal,
     vocationalManagedTools,
   ).catch(report('delivery'));
-  const { skills } = await db
-    .begin('isolation level repeatable read read only', async (tx) => {
-      const principal = await readContentPrincipal(deliveryContext, tx, false);
-      if (!principal?.writable)
-        throw new DataAccessError('authorization_denied');
-      const [running] = await tx`
+  const returnAction = teamReturnAction as DEntryDataAction | undefined;
+  const dataTool = tool.ref;
+  const { skills } =
+    returnAction && isTeamReturnVocationalTool(dataTool)
+      ? await db
+          .begin((tx) =>
+            withDEntryDataAction(
+              tx,
+              returnAction,
+              dataTool,
+              async (_task, authority) => authority,
+              'read',
+            ),
+          )
+          .catch(report('delivery'))
+      : await db
+          .begin('isolation level repeatable read read only', async (tx) => {
+            const principal = await readContentPrincipal(
+              deliveryContext,
+              tx,
+              false,
+            );
+            if (!principal?.writable)
+              throw new DataAccessError('authorization_denied');
+            const [running] = await tx`
         select id from allrice_runs where id=${run.runId}
           and organization_id=${run.organizationId} and workspace_id=${run.workspaceId}
           and owner_id=${run.ownerId} and state='running' and visibility='private'
           and execution_spec->>'generation'='4.0'`;
-      if (!running) throw unavailable();
-      return readDeliverySkills(
-        deliveryContext,
-        session.employeeInstanceId,
-        signal,
-        tx,
-      );
-    })
-    .catch(report('delivery'));
+            if (!running) throw unavailable();
+            return readDeliverySkills(
+              deliveryContext,
+              session.employeeInstanceId,
+              signal,
+              tx,
+            );
+          })
+          .catch(report('delivery'));
   const rejected = result instanceof DEntryVocationalInputError;
   const resourceSource =
     !rejected &&
@@ -1068,10 +1140,42 @@ export async function executeVocationalCall(input: {
       outcome: 'unknown' as const,
       text: 'The result exceeded the delivery limit. Check the original operation before retrying.',
     };
+  const returnFileProofId =
+    returnAction &&
+    tool.ref === 'workspace.document.read' &&
+    result &&
+    typeof result === 'object' &&
+    'source' in result &&
+    result.source &&
+    typeof result.source === 'object' &&
+    'objectId' in result.source &&
+    typeof result.source.objectId === 'string' &&
+    'checksum' in result.source &&
+    typeof result.source.checksum === 'string'
+      ? await db
+          .begin((tx) =>
+            recordDEntryReturnFileProof(
+              tx,
+              returnAction,
+              result.source as { objectId: string; checksum: string },
+            ),
+          )
+          .catch(report('delivery'))
+      : undefined;
+  if (
+    returnAction &&
+    tool.ref === 'workspace.document.read' &&
+    !returnFileProofId
+  )
+    throw unavailable();
   const skillSource =
     personalResourceSource ??
-    (resourceSource
-      ? { name: publishedSkill.source.name, revision: publishedSkill.revision }
+    (resourceSource || admission.teamReturn
+      ? {
+          name: publishedSkill.source.name,
+          revision: publishedSkill.revision,
+          ...(returnFileProofId && { returnFileProofId }),
+        }
       : undefined);
   return {
     outcome: 'result' as const,

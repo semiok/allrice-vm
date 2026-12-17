@@ -28,12 +28,217 @@ import {
   needsLiveSkillProof,
   projectSkillHistory,
   readSkillHistory,
+  returnFileHistoryPrefix,
   skillContentDigest,
   skillHistoryRecord,
   skillHistorySource,
 } from './skill-history.js';
 import { installSkillLoadGuard } from './skill-load.js';
 import { accountEmployeeToolUnavailable } from './native-proof.js';
+import { redactAccountToolDenials } from './tool-disclosure.js';
+
+it('redacts confirmed Team return arguments and their detailed repeat reminders', () => {
+  const session = Session.create(SessionId('return-denial-history'));
+  const model = { provider: 'fixture', model: 'local' };
+  const tool = 'mcp__allrice__vocational_workspace_document_read';
+  const callId = ToolCallId('return-denied-read');
+  const args = JSON.stringify({ objectId: randomUUID() });
+  const correction = '请使用本任务已授权的文件。';
+  const reply = createAssistantMessage({
+    source: model,
+    content: [{ type: 'tool-call', id: callId, name: tool, arguments: args }],
+  });
+  session.append('turn/start', { turn: 1 });
+  session.append('step/start', { turn: 1, step: 1 });
+  const assistant = session.append(
+    'assistant/message',
+    { message: reply, turn: 1, step: 1, stream: [] },
+    { surfaceOp: 'append' },
+  );
+  const call = session.append('tool/call', {
+    turn: 1,
+    step: 1,
+    name: tool,
+    callId,
+    arguments: args,
+  });
+  appendPluginRecord(session, skillHistoryRecord, {
+    version: 1,
+    phase: 'tool-denial',
+    assistantSeq: assistant.seq,
+    callSeq: call.seq,
+    feedback: correction,
+  });
+  const result = createToolResultMessage({
+    callId,
+    isError: true,
+    content: [{ type: 'text', text: correction }],
+  });
+  session.append(
+    'tool/result',
+    { message: result, turn: 1, step: 1 },
+    { surfaceOp: 'append', sourceEventSeqs: [call.seq] },
+  );
+  const reminders = [5, 8].map((count) => {
+    const message = createUserMessage({
+      source: {
+        kind: 'repeat-tool-reminder',
+        form: 'notice',
+        summary: tool + ' × ' + count,
+      },
+      content: [{ type: 'text', text: 'Repeated arguments ' + args }],
+    });
+    session.append('user/message', message, { surfaceOp: 'append' });
+    return message;
+  });
+  const request = { ...model, messages: [reply, result, ...reminders] };
+  const accept = vi.fn();
+  const events = session.snapshotEvents();
+  const legacy = 'Error: ' + accountEmployeeToolUnavailable;
+  expect(
+    redactAccountToolDenials(request, events, legacy, {
+      replies: new Set([reply.id]),
+      accept,
+    }).messages,
+  ).toEqual([]);
+  expect(accept).toHaveBeenCalledExactlyOnceWith([correction]);
+  expect(redactAccountToolDenials(request, events, legacy).messages).toEqual(
+    [],
+  );
+});
+
+it('crops a withdrawn return document, its call and downstream history while the skill stays enabled', () => {
+  const session = Session.create(SessionId('return-document-history'));
+  const model = { provider: 'fixture', model: 'local' };
+  const notice = createUserMessage({
+    source: { kind: 'user' },
+    content: [{ type: 'text', text: 'Team return notice' }],
+  });
+  const callId = ToolCallId('return-read');
+  const tool = 'mcp__allrice__vocational_workspace_document_read';
+  const args = JSON.stringify({ objectId: randomUUID() });
+  const call = createAssistantMessage({
+    source: model,
+    content: [{ type: 'tool-call', id: callId, name: tool, arguments: args }],
+  });
+  const result = createToolResultMessage({
+    callId,
+    isError: false,
+    content: [{ type: 'text', text: 'protected document marker' }],
+  });
+  const derived = createAssistantMessage({
+    source: model,
+    content: [{ type: 'text', text: 'derived document marker' }],
+  });
+  const name = 'office';
+  const revision = 'sha256:' + '1'.repeat(64);
+  const file = randomUUID();
+  const skill = skillHistorySource(name, revision, 'model');
+  const fileSource = returnFileHistoryPrefix + file;
+  session.append('turn/start', { turn: 1 });
+  session.append('user/message', notice, { surfaceOp: 'append' });
+  session.append('step/start', { turn: 1, step: 1 });
+  const first = session.append(
+    'assistant/message',
+    { message: call, turn: 1, step: 1, stream: [] },
+    { surfaceOp: 'append' },
+  );
+  const executed = session.append('tool/call', {
+    turn: 1,
+    step: 1,
+    name: tool,
+    callId,
+    arguments: args,
+  });
+  appendPluginRecord(session, skillHistoryRecord, {
+    version: 1,
+    phase: 'resource',
+    callId,
+    name,
+    revision,
+    digest: skillContentDigest(result.content),
+    returnFileProofId: file,
+  });
+  session.append(
+    'tool/result',
+    { message: result, turn: 1, step: 1 },
+    {
+      surfaceOp: 'append',
+      sourceEventSeqs: [executed.seq],
+    },
+  );
+  session.append('step/end', { turn: 1, step: 1 });
+  const next = session.append('step/start', { turn: 1, step: 2 });
+  appendPluginRecord(session, skillHistoryRecord, {
+    version: 1,
+    phase: 'assistant',
+    anchor: next.seq,
+    sources: [skill, fileSource],
+  });
+  const last = session.append(
+    'assistant/message',
+    { message: derived, turn: 1, step: 2, stream: [] },
+    { surfaceOp: 'append' },
+  );
+  session.append('step/end', { turn: 1, step: 2 });
+  const history = () => readSkillHistory(session.snapshotEvents(), session.id);
+  const request = { ...model, messages: [notice, call, result, derived] };
+  expect(
+    projectSkillHistory(
+      request,
+      history(),
+      new Set([skill, fileSource]),
+      undefined,
+    ).request.messages,
+  ).toEqual(request.messages);
+  expect(
+    projectSkillHistory(request, history(), new Set([skill]), undefined).request
+      .messages,
+  ).toEqual([notice]);
+
+  const compactionId = CompactionId('return-document-compaction');
+  const started = session.append('compaction/start', { compactionId, turn: 1 });
+  const compact = { ...request, purpose: 'compaction' as const };
+  projectSkillHistory(
+    compact,
+    history(),
+    new Set([skill, fileSource]),
+    (proof) => appendPluginRecord(session, skillHistoryRecord, proof),
+  );
+  const checkpoint = createUserMessage({
+    source: { kind: 'compact-checkpoint', compactionId },
+    content: [{ type: 'text', text: 'compacted document marker' }],
+  });
+  const shadowed = session.surface.nodes.slice(1);
+  const summarized = session.append('compaction/summary', {
+    compactionId,
+    summary: [...checkpoint.content],
+    rawOutput: [...checkpoint.content],
+    llmStreamCall: true,
+    shadowedRange: { start: first.seq, end: last.seq },
+    shadowedSeqs: [...shadowed],
+    shadowedTokenCount: 1,
+    ...model,
+  });
+  session.append('user/message', checkpoint, {
+    surfaceOp: { op: 'replace', startSeq: first.seq, endSeq: last.seq },
+    sourceEventSeqs: [started.seq, summarized.seq, ...shadowed],
+  });
+  session.append('compaction/end', { compactionId, turn: 1 });
+  const compacted = { ...request, messages: [notice, checkpoint] };
+  expect(
+    projectSkillHistory(
+      compacted,
+      history(),
+      new Set([skill, fileSource]),
+      undefined,
+    ).request.messages,
+  ).toEqual(compacted.messages);
+  expect(
+    projectSkillHistory(compacted, history(), new Set([skill]), undefined)
+      .request.messages,
+  ).toEqual([notice]);
+});
 
 it.each([false, true])(
   'reuses snapshot lineage but rechecks projection and file locator visibility (%s)',
