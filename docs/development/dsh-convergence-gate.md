@@ -1,6 +1,6 @@
 # 门禁：DSH 收敛（自写表和适配只减不增）
 
-MET-210 第四道防回退门禁。用户 2026-10-27 同意加入，原则是“只有 allrice 必须做出判断的才要留，SaaS 底层躲不开的那种逻辑”。对应 AGENTS.md 第 0 节：Agent 能力只加门卫、账本、存储后端、租约，不造第二套状态机；按同节“界面和业务工具照常做”，`patch` 适配项另允许“业务工具”类别。
+MET-210 第四道防回退门禁。用户 2026-10-27 同意加入，原则是“只有 allrice 必须做出判断的才要留，SaaS 底层躲不开的那种逻辑”。对应 [AGENTS.md](../../AGENTS.md) `R4`：Agent 能力只加门卫、账本、存储后端、租约，不造第二套状态机；按同节“界面和业务工具照常做”，`patch` 适配项另允许“业务工具”类别。
 
 ## 拦什么
 
@@ -39,8 +39,8 @@ node --import tsx scripts/dsh-convergence-gate.ts --base <PR基准提交>
 DATABASE_URL=<已迁移库连接串> node --import tsx scripts/dsh-convergence-gate.ts --tables --base <PR基准提交>
 
 pnpm exec vitest run scripts/dsh-convergence-gate.test.ts
-# 先提交；由工具选 M5，不能用时自动回 M1
-~/allrice-dev/bin/m5-test --db -- scripts/dsh-convergence-gate.integration.test.ts
+# 先提交；固定 M5
+~/allrice40-dev/bin/m5-test --on m5 --db -- scripts/dsh-convergence-gate.integration.test.ts
 ```
 
 未给 `--base` 时用与 `origin/main` 的合并基准，无法解析则失败；CI 明确传 PR 基准 SHA，推 main 时传推之前的 SHA。退出码：0 通过，1 清单或登记不符，2 参数、读取或连接错误。
@@ -49,7 +49,7 @@ CI 的 `validate` 紧接“正则判断用户原话”门禁检查 JSON 清单�
 
 ## 怎么登记新增
 
-复用、参考 DSH 能力时先找原生做法，尽量完整复用，只改 SaaS 绕不开的部分。确实必须由 AllRice 判断且属于四类的新增，由主会话核定，在同一个 PR 中加入实现与一条基线，记录依据和核定出处，不必逐项问用户；拿不准或会改变用户可见行为的才问用户（用户 2026-10-28，MET-220 08:55 评论）。和 DSH 无关的业务代码照常开发。业务工具适配可归第五类，但只允许 `kind: 'patch'`，表和私有接口不能用这一类：
+复用、参考 DSH 能力时先找原生做法，尽量完整复用，只改 SaaS 绕不开的部分。确需自建的 SaaS 判断按 `R4` 写明四类归属、DSH 做不了的依据和理由，取得用户批准后在同一 PR 加入实现与基线，记录批准日期和出处。主会话负责技术归类，用户批准仍必需。用户可见行为另按 `R2` 确认。和 DSH 无关的业务代码照常开发。业务工具适配可归第五类，但只允许 `kind: 'patch'`，表和私有接口不能用这一类：
 
 ```ts
 {
@@ -57,8 +57,8 @@ CI 的 `validate` 紧接“正则判断用户原话”门禁检查 JSON 清单�
   id: 'allrice_native_example',
   category: '门卫', // 门卫 / 账本 / 存储后端 / 租约；patch 另可用业务工具
   basis: '写清 DSH 做不了的 SaaS 判断，或公开接缝上的业务工具依据。',
-  approvedBy: 'YYYY-MM-DD 主会话核定：MET 评论链接、PR 链接或任务说明。',
-  // approvedBy 仍为日期 + 非空出处；需要问用户的，记录用户决定的日期和出处。
+  approvedBy: 'YYYY-MM-DD 用户批准：MET 评论链接、PR 链接或任务说明。',
+  // 记录用户决定的日期与可核对出处。
 }
 ```
 

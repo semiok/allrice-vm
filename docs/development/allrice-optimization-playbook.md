@@ -1,9 +1,9 @@
 # AllRice 工程方案选型与性能优化经验手册
 
 > **铁律归铁律，经验归经验。**
-> 强门禁与红线统一在 [AGENTS.md](../../AGENTS.md)（按 `R1–R8`、`C1–C5`、`D1–D4`［含 `D4.1–D4.8`］、`S1–S3` 与 `L0–L3`/`T1–T4`/`P1–P5` 编号维护）；本文只沉淀**为什么这么选型、正反代码怎么写、踩过哪些真实大坑、实测数据是多少**。遇到硬规矩只放编号链接，不重复原文防漂移。
+> 强门禁与红线统一在 [AGENTS.md](../../AGENTS.md)（按 `R1–R9`、`C1–C5`、`D1–D4`［含 `D4.1–D4.8`］、`S1–S3` 与 `L0–L3`/`T1–T4`/`P1–P5` 编号维护）；本文只沉淀**为什么这么选型、正反代码怎么写、踩过哪些真实大坑、实测数据是多少**。遇到硬规矩只放编号链接，不重复原文防漂移。
 >
-> **时间跨度**：承接 PR `#274`（`bench-42-speed` 速度基线），覆盖 **4.2「对齐 DSH 原生速度」Wave 3/4（PR `#305`–`#359`）**、**PG 全仓并发治理与 `0279` 迁移（`#357`–`#373`）**、**体验/身份边界/BrandMedia 收口（`#349`–`#375`）** 以及 **新账号冷启动 Wave 1（`#366`、`#376`–`#380`）与 Wave 2（PR7 `#382` / `5d9f189d4`、PR6 `#383` / `01ed3e6b4`，均已合入 `main`）**。
+> **时间跨度**：承接 PR `#274`（`bench-42-speed` 速度基线），覆盖 **4.2「对齐 DSH 原生速度」Wave 3/4（PR `#305`–`#359`）**、**PG 全仓并发治理与 `0279` 迁移（`#357`–`#373`）**、**体验/身份边界/BrandMedia 收口（`#349`–`#375`）** 以及 **新账号冷启动 Wave 1（`#366`、`#376`–`#380`）与 Wave 2（PR7 `#382` / `5d9f189d4`、PR6 `#383` / `01ed3e6b4`，均已合入 `main`）**，以及 **PR-8–PR-16（`#406–#468`）的并发、上下文、前端与运维收口**。
 >
 > **商业化背景**：商业化初期以少数互信企业为主，体验与响应速度直接决定成败；同时绝不能为了图快破坏会引发串户、炸库、死锁或连接池雪崩的底层红线。
 >
@@ -13,17 +13,23 @@
 
 ## 〇、新场景选型速查表（按症状反查）
 
-| 遇到的场景 / 问题               | 第一步先查什么                                                  | 推荐写法与落点                                                                                                       | 绝对别做什么                                            |
-| ------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
-| 某条链路慢，不确定卡点          | 加零行为变化的分段打点，**服务端 + 客户端都要**，合计误差 ≤ 1 s | 见 §四 经验 1（`[person-vm.startup]` / `[d-entry.client-timing]` / `Server-Timing`）                                 | 凭直觉砍；只测服务端推算客户端                          |
-| 列表 / 面板 / 首屏冷读慢        | 数清一次打开的 SQL 次数、PG 池队列与并发 RPC 数                 | `ANY($1)` 批量合并 + 复用短读会话 + 隔离缓存 + `O(1)` 实库断言（§二、§三）                                           | `for` 循环查库；全表捞进内存过滤                        |
-| 大文件 / 多配置 / 安装包进沙箱  | 分清“≤ 几十个受控文件”还是“GiB 级只读共享镜像”                  | 小批文件走先验父目录 → 单包注入 → `O_NOFOLLOW fstat` → `rename`；GiB 只读缓存先做无损实测，再按 §一 准入评估收据     | 先拷入再验路径（TOCTOU）；直接删哈希                    |
-| 需要等 10–60 s 才就绪           | 看上游是否有真实完成事件；确认连接池承压                        | HTTP 用零事务内存长轮询 + 等完重鉴权；进程内用 `settle` 竞态 + 晚于平均唤醒窗的兜底心跳 + `per-wait AbortController` | 固定 `200 ms` 轮询触发锁风暴；持 PG 事务等待            |
-| 并发写入偶发 `23505` HTTP 500   | 查表上是否同时有主键/部分唯一索引/次级 `UNIQUE`                 | **无目标 `ON CONFLICT DO NOTHING`** + 同事务 `SELECT` 回读核验归属与状态（§三.1）                                    | 在多约束表写带目标的 `ON CONFLICT (col)`                |
-| 并发操作出现 `40P01` 死锁       | 画出涉及表的所有入口加锁顺序                                    | 对齐 §三.2 四域规范锁序；多行用 `unnest(...) WITH ORDINALITY ... ORDER BY` 一次加锁                                  | `for` 循环逐行 `FOR UPDATE`；靠进程内自动重试掩盖       |
-| 事务内需要调 Guest RPC / 读磁盘 | 检查是否持 `FOR UPDATE` 或借第二条连接                          | 两段提交：事务外带短 `AbortSignal` 完成 I/O/RPC，事务内只比版本号/`generation` 落盘（§三.3）                         | 持 PG 锁/事务等远端 RPC 或嵌套借连接                    |
-| 偶发慢 SQL 撞 `1500 ms` 超时    | 批量造数后先 `ANALYZE`；再开 `auto_explain` 看计划              | 区分 `jit=on` vs `join_collapse_limit` 计划退化；部分索引防止劫持无序 `ANY` 读（§三.5）                              | 调大 `statement_timeout` 掩盖                           |
-| 新建行业包 / 工具插件接入       | 对照 DSH 公开接缝 + 核对 6 步清单                               | 见 §五《新插件 / 新能力接入 6 步避坑清单》                                                                           | 直接改已发布历史 `OutputSchema`；漏升 `toolPromptProof` |
+| 遇到的场景 / 问题                                  | 第一步先查什么                                                  | 推荐写法与落点                                                                                                       | 绝对别做什么                                            |
+| -------------------------------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------- |
+| 某条链路慢，不确定卡点                             | 加零行为变化的分段打点，**服务端 + 客户端都要**，合计误差 ≤ 1 s | 见 §四 经验 1（`[person-vm.startup]` / `[d-entry.client-timing]` / `Server-Timing`）                                 | 凭直觉砍；只测服务端推算客户端                          |
+| 列表 / 面板 / 首屏冷读慢                           | 数清一次打开的 SQL 次数、PG 池队列与并发 RPC 数                 | `ANY($1)` 批量合并 + 复用短读会话 + 隔离缓存 + `O(1)` 实库断言（§二、§三）                                           | `for` 循环查库；全表捞进内存过滤                        |
+| 大文件 / 多配置 / 安装包进沙箱                     | 分清“≤ 几十个受控文件”还是“GiB 级只读共享镜像”                  | 小批文件走先验父目录 → 单包注入 → `O_NOFOLLOW fstat` → `rename`；GiB 只读缓存先做无损实测，再按 §一 准入评估收据     | 先拷入再验路径（TOCTOU）；直接删哈希                    |
+| 需要等 10–60 s 才就绪                              | 看上游是否有真实完成事件；确认连接池承压                        | HTTP 用零事务内存长轮询 + 等完重鉴权；进程内用 `settle` 竞态 + 晚于平均唤醒窗的兜底心跳 + `per-wait AbortController` | 固定 `200 ms` 轮询触发锁风暴；持 PG 事务等待            |
+| 并发写入偶发 `23505` HTTP 500                      | 查表上是否同时有主键/部分唯一索引/次级 `UNIQUE`                 | **无目标 `ON CONFLICT DO NOTHING`** + 同事务 `SELECT` 回读核验归属与状态（§三.1）                                    | 在多约束表写带目标的 `ON CONFLICT (col)`                |
+| 并发操作出现 `40P01` 死锁                          | 画出涉及表的所有入口加锁顺序                                    | 对齐 §三.2 四域规范锁序；多行用 `unnest(...) WITH ORDINALITY ... ORDER BY` 一次加锁                                  | `for` 循环逐行 `FOR UPDATE`；靠进程内自动重试掩盖       |
+| 事务内需要调 Guest RPC / 读磁盘                    | 检查是否持 `FOR UPDATE` 或借第二条连接                          | 两段提交：事务外带短 `AbortSignal` 完成 I/O/RPC，事务内只比版本号/`generation` 落盘（§三.3）                         | 持 PG 锁/事务等远端 RPC 或嵌套借连接                    |
+| 偶发慢 SQL 撞 `1500 ms` 超时                       | 批量造数后先 `ANALYZE`；再开 `auto_explain` 看计划              | 区分 `jit=on` vs `join_collapse_limit` 计划退化；部分索引防止劫持无序 `ANY` 读（§三.5）                              | 调大 `statement_timeout` 掩盖                           |
+| 新建行业包 / 工具插件接入                          | 对照 DSH 公开接缝 + 核对 6 步清单                               | 见 §五《新插件 / 新能力接入 6 步避坑清单》                                                                           | 直接改已发布历史 `OutputSchema`；漏升 `toolPromptProof` |
+| 流式工具参数引发堆上涨、事件循环卡顿或 Schema 拒收 | 查完整工具目录、增量边界、事件循环让出与 PG 通知量              | 同一响应/item 连续增量有界合批，语义通知去放大（§七.1）                                                              | 跨响应合并、截断 UTF-8、逐帧触发授权事务                |
+| 团队回递缺工具结果、个人记忆或模型在重复失败       | 核对真实来源、当前权限、出站提示与配对历史                      | 用同授权完成步骤的连续预算止损（§七.2）                                                                              | 从历史推断执行权、单步裁剪或按调用次数强停              |
+| 首发、取消或交付丢回执，VM/permit 卡在排水         | 按原操作号查原生收件、终态、挂载及租约                          | 区分在途、确认失活、结果未知（§七.3）                                                                                | 盲目重派、手改 VM 状态视为恢复                          |
+| 新能力启用后干扰其他会话或模块                     | 核对公开接缝及无关能力的四项差分                                | 独立目录/注册/测试及组合回归（§七.4）                                                                                | 把业务塞进共享入口或改名挪到公共 helper                 |
+| 新建/切页抖动、目录重复拉取、子会话终态滞后        | 对照草稿、侧栏 frame、请求计数与授权投影                        | 统一草稿和组件几何、目录 SWR、原生终态推送（§七.5）                                                                  | 预建空会话、全局选中变化触发拉取、轮询代替推送          |
+| M1 并发起压或 CI 部分复跑缺产物                    | 查 Swap 增量、全机负载及最初 run/attempt                        | 按实压控制预算，明确外部故障才整次诊断（§七.6）                                                                      | 停共享 Dev 腾资源、部分复跑或编辑 PR 洗绿               |
 
 ---
 
@@ -31,7 +37,7 @@
 
 | 层次                       | 涵盖边界                                                                                                                                                                                                                                       | 准则                                                                                                        |
 | -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------- |
-| **第一层：零妥协铁律**     | 完整锚定 [AGENTS.md](../../AGENTS.md) **`R1–R8`、`C1–C5`、`D1–D4`（含 `D4.1–D4.8`）、`S1–S3`** 全集（含人/租户隔离、鉴权、PG 锁序与事务内零 I/O、不删用户数据、UI 先设计稿、禁正则猜意图、未开放能力隐藏与不假成功、**已发布模块契约不可变**） | **任何场景下不让步**；高并发或跨登录下迟早暴露故障。规则全文见 [AGENTS.md](../../AGENTS.md)。               |
+| **第一层：零妥协铁律**     | 完整锚定 [AGENTS.md](../../AGENTS.md) **`R1–R9`、`C1–C5`、`D1–D4`（含 `D4.1–D4.8`）、`S1–S3`** 全集（含人/租户隔离、鉴权、PG 锁序与事务内零 I/O、不删用户数据、UI 先设计稿、禁正则猜意图、未开放能力隐藏与不假成功、**已发布模块契约不可变**） | **任何场景下不让步**；高并发或跨登录下迟早暴露故障。规则全文见 [AGENTS.md](../../AGENTS.md)。               |
 | **第二层：可权衡冗余校验** | **仅限**：同一受控宿主链路上、对**同一不可变静态/密文对象的内容完整性重算**（例如启动期对刚才后台刚核验落盘的文件再算一次哈希）                                                                                                                | **必须同时通过下方四重硬门槛**，才可用严密防伪收据 + Fail-Closed 回退换取提速；其余路径**一律禁入第二层**。 |
 
 **第二层四重硬门槛（缺一不可）**：
@@ -73,11 +79,12 @@
 
 ### 5. 作用域隔离缓存与防乱序覆写（可抄 TS 骨架）`已验证`
 
-面板/设置/目录前端缓存（#352；PR7 `#382` 扩展至首屏只读启动 RPC）必须带完整隔离键，且**切号、切员工、`401/403/404`、请求中止立刻清域拒写**（对应 `AGENTS.md` `D3`），并发竞态带单调 `selectionOrder / revision` 防旧响应倒灌：
+面板/设置/目录的只读缓存（#352、PR7 `#382`）按登录会话、资源归属与实例隔离。切号、切员工或权限失效时清受影响缓存、派生列表及在途结果。收到 `401/403/404` 时先核对请求的作用域和代次，再按影响范围清理，范围不明才清所属整域（`AGENTS.md` `D3`）。下例只演示在途合流，作用域的组成字段须编码后拼接，`signal` 由本次共享读取持有。
 
 ```ts
 // 隔离缓存 + in-flight 合流 + 防乱序覆写骨架（禁用于写接口或跨租户复用）
-type ScopeKey = `${string}:${string}:${string}:${string}`; // orgId:workspaceId:hostRoot:instanceId
+type ScopeKey =
+  `loginSessionId=${string}:orgId=${string}:workspaceId=${string}:hostRoot=${string}:instanceId=${string}`;
 const inflight = new Map<string, Promise<unknown>>();
 let currentScope: ScopeKey | null = null;
 let scopeEpoch = 0;
@@ -96,19 +103,26 @@ export async function readScopedCached<T>(
 ): Promise<T> {
   const fullKey = `${scope}|${requestKey}`;
   const capturedEpoch = scopeEpoch;
+  function assertCurrentScope() {
+    signal.throwIfAborted();
+    if (!(capturedEpoch === scopeEpoch && currentScope === scope)) {
+      throw new Error('SCOPE_STALE');
+    }
+  }
+
+  assertCurrentScope();
   let pending = inflight.get(fullKey) as Promise<T> | undefined;
   if (!pending) {
     pending = (async () => {
       const res = await loader(signal);
+      assertCurrentScope();
       if (res.status === 401 || res.status === 403 || res.status === 404) {
-        switchScopeOrInvalidate(null); // 撤权/失效立刻清全站或对应域缓存
+        switchScopeOrInvalidate(null); // 此骨架只能定位当前域，清当前域
         throw new Error(`HTTP_${res.status}`);
       }
       if (!res.ok) throw new Error(`HTTP_${res.status}`); // 错包绝不缓存
       const data = (await res.json()) as T;
-      if (capturedEpoch !== scopeEpoch || currentScope !== scope) {
-        throw new Error('SCOPE_STALE');
-      }
+      assertCurrentScope();
       return data;
     })().finally(() => {
       if (inflight.get(fullKey) === pending) inflight.delete(fullKey);
@@ -235,7 +249,50 @@ Worker PG 池仅 10 连接且带 `lock_timeout = '500ms'`。持 `FOR UPDATE` 事
 7. **发布切流与版本演进（#367, `4.2-dev-deploy` `已验证`）**：
    - **空闲长连接卡停服**：首次部署 `4c0be7e8` 因用户浏览器空闲标签经 Web 保活长连接报错 `services did not stop`，需先由管理员会话优雅卸载 Web 释放长连接再调 `deploy-dev`（停服收敛至 `40–41 s`）；
    - **迁移只增不改（expand-contract）**：`0279` 上线后 `deploy-dev --status` 即禁止回滚到不知晓 `0279` 的老版本，所有新迁移须向前兼容；
-   - **已知待办（`待验证` · 4.3 处理）**：`account-upgrade-drain.ts`（`PG-E02`）混淆 DB 陈旧 `uncertain`/`queued` 行与真实内存/网络在飞请求会卡住热升级排空，后续在 4.3 从根本拆解，绝不靠删用户数据解决。
+   - **排水后的已处理范围与剩余缺口（[#435](https://github.com/semiok/allrice-vm/pull/435)、[#444](https://github.com/semiok/allrice-vm/pull/444)、[#449](https://github.com/semiok/allrice-vm/pull/449)）**：`account-upgrade-drain.ts` 已区分进程内真实在途与可由原生记录收敛的队列旧状态，支持停接、关闭空闲长连接、PG 重启后核销旧 reader，及已确认失活的 Gateway permit 回收。可证明的非终态任务由原生终态对账，失联但仍缺证的任务、未收口的写入或 VM/出口清理仍阻塞排水，须按 §七.3 核对和补证。禁止批量清行、删用户数据或以等待超时推定失活。
+
+---
+
+## 七、并发稳定性、上下文安全、前端稳态与运维踩坑实录（PR-8–PR-16，#406–#468）
+
+本章以 `main@52c3ffee` 的合入源码与回归用例为依据。浏览器集成、实库夹具与共享 Dev 的实测分别记环境、被测 SHA 和样本数。
+
+### 7.1 流式事件循环与 Tool Schema 兼容
+
+- **全目录 Schema 兼容（[#439](https://github.com/semiok/allrice-vm/pull/439)）**。单个工具的正则前瞻会让 OpenAI/Codex 拒收工具目录。用结构化字段及服务端参数校验表达业务限制。测试同时遍历 MCP 与受管工具定义，防止只修报错工具后换目录再失败。见 [MCP 目录测试](../../apps/worker/src/mcp/allrice-server.test.ts)、[Schema 转换](../../apps/worker/src/tool-broker/tool-json-schema.ts)。
+- **Responses 增量沿物理流有界合批（[#441](https://github.com/semiok/allrice-vm/pull/441)）**。每个 tiny delta 都穿过 JS/原生边界会挤占事件循环，堆增长时取消也难及时落实。合批只限同一响应、同一 item/输出索引、同形事件及连续序号。保留首帧/首增量即时发出，遇异项、终态、间断序号或时间/字节预算即 flush。UTF-8 片段须跨读拼完整再解析，背压沿消费者需求，取消及时归还流；密集工作按预算协作让出事件循环。见 [Responses SSE 实现](../../packages/model-gateway/src/openai-responses.ts)、[分片、断边与取消回归](../../packages/model-gateway/src/openai-responses.test.ts)。该 PR 记录的隔离 SSE 对照使用 PiAi 1.1.0，候选 `3e6b6d9736298df718a384e2f122b31dd0162fd6`。在单组 128 KiB × 13 并发流时，进入 PiAi 的增量由 196,625 降至 774，13/13 工具终态正确。共享 Dev 的 Worker RSS 与整条业务链耗时另待实测。
+- **PG 通知用作失效提示（[#442](https://github.com/semiok/allrice-vm/pull/442)）**。运行状态频繁刷新若都推动 `LISTEN/NOTIFY` 和逐监听者读锁，会把一次提交放大成一批短读，还会与长事务争锁。仅语义变更触发通知，同通知的并发读在借连接前合流；真正发布仍靠当前授权、提交证明和写入边界。用漏通知、连发通知及持锁确定性交错验证。见 [0275 语义触发器](../../packages/database/migrations/0275_d_entry_account_authority_hints.sql)、[账号授权短读](../../apps/worker/src/person-vm/model-authorization/authority-read.ts)、[A3 发布门卫](../../packages/person-vm/src/admission-host.ts)。
+
+### 7.2 上下文裁剪对称、无进展预算与个人记忆归属
+
+- **来源和修订缺一不可（[#406](https://github.com/semiok/allrice-vm/pull/406)、[#414](https://github.com/semiok/allrice-vm/pull/414)、[#427](https://github.com/semiok/allrice-vm/pull/427)）**。个人记忆的读写按真人输入、原生消息/回合归属、员工和当前登录权限核对。对草稿、委派及旧缺来源历史分别处理；删后以版本、来源和幂等键拒绝迟到写入，覆盖高密度写入与重连，防止复活被删记忆。见 [前端个人来源](../../apps/web/lib/memory/employee-memory-personal-source.ts)、[原生记忆运行接线](../../apps/worker/src/person-vm/production-native-memory.ts)、[记忆来源凭据](../../packages/database/src/memory-native-source.ts)。
+- **委派/Team 同源核权（[#450](https://github.com/semiok/allrice-vm/pull/450)、[#454](https://github.com/semiok/allrice-vm/pull/454)、[#458](https://github.com/semiok/allrice-vm/pull/458)、[#461](https://github.com/semiok/allrice-vm/pull/461)）**。出站系统披露、可执行工具、历史调用与配对结果按来源、当前权限和用途分别核实。保留有效权限下的前轮交付和模型记忆帧；执行前拒绝的调用后续可按原生事件序号裁掉，留本轮脱敏修正反馈。团队回递可走原获批的 Office 交付，保留历史不授予个人记忆写权。真实组合回归要同时查出站帧、工具执行和成果交付。见 [工具披露](../../apps/worker/src/native-web/account-capabilities/tool-disclosure.ts)、[记忆上下文](../../apps/worker/src/person-vm/native-model-turn/memory-context.ts)、[团队回递权威回归](../../apps/worker/src/native-web/employee-task-queue.integration.test.ts)。
+- **连续 12 个已完成步骤才按无进展止损（[#443](https://github.com/semiok/allrice-vm/pull/443)、[#450](https://github.com/semiok/allrice-vm/pull/450)、[#454](https://github.com/semiok/allrice-vm/pull/454)、[#458](https://github.com/semiok/allrice-vm/pull/458)、[#461](https://github.com/semiok/allrice-vm/pull/461)）**。`SKILL_ALREADY_LOADED` 之类可纠正结果交原生工具结果和重复调用提示。仅同授权下完整收尾的重复失败或裁剪后等价上下文计连续步；新输入、权限变化、中断或未完成批次断开序列。在 `step/end` 沿既有预算取消并保留 inbox，禁按单步裁剪、调用总数或技能名强杀。副作用未知立即阻断新派发，核对原操作。见 [account-tool-failure-budget.ts](../../apps/worker/src/native-web/account-tool-failure-budget.ts)、[技能历史](../../apps/worker/src/native-web/account-capabilities/skill-history.ts)。
+
+### 7.3 权威回执、首写授权与生命周期收敛
+
+- **回执丢失要先核原操作（[#432](https://github.com/semiok/allrice-vm/pull/432)、[#436](https://github.com/semiok/allrice-vm/pull/436)、[#442](https://github.com/semiok/allrice-vm/pull/442)、[#454](https://github.com/semiok/allrice-vm/pull/454)）**。首发跨标签、原生收件或重连超时时复用原 operation/request ID、attempt、owner 代际和对应原生收据。收到原生收件就按已受理推进，证实未接收才在现权下重派；未知结果暂停新派发，保留查询与后续恢复入口。见 [首发草稿协调](../../apps/web/lib/d-entry/account-first-prompt.ts)、[原生收件](../../apps/worker/src/native-web/account-host/inbox.ts)、[执行结果对账](../../packages/database/src/d-entry-task-queue/execution.ts)。
+- **首写授权贯穿候选、写出、重试与续期（[#446](https://github.com/semiok/allrice-vm/pull/446)、[#448](https://github.com/semiok/allrice-vm/pull/448)、[#453](https://github.com/semiok/allrice-vm/pull/453)）**。核对同主体、会话、轮次、step、recipient/attempt 和到期边界，分段记录授权、建连/headers、请求体及 dispatch 卡点。同一步重试须有已认证的原生重试事件、证明原写无副作用并重新核权；并发续期合流，写出仍校验精确凭证，旧写效果未明不得重发。见 [模型出站传输](../../packages/model-gateway/src/transport.ts)、[首写检查](../../packages/model-gateway/src/owned-transport.ts)、[原生模型提供方](../../packages/model-gateway/src/dsh-provider.ts)。
+- **排水碰到三类状态（[#412](https://github.com/semiok/allrice-vm/pull/412)、[#426](https://github.com/semiok/allrice-vm/pull/426)、[#435](https://github.com/semiok/allrice-vm/pull/435)、[#444](https://github.com/semiok/allrice-vm/pull/444)、[#449](https://github.com/semiok/allrice-vm/pull/449)）**。空闲浏览器连接不占业务在途，停接后关闭连接和 reader，PG 重连后账本凭原 boot/租约核销。已确认失活才回收 Host、Gateway permit 和可对账任务；正执行继续排水，缺原生终态或清理证明标未知并阻断换代。覆盖旧版恢复、已有任务收尾、空闲长连接、PG 重启，以及停止后迟到终态。见 [账号升级排水](../../apps/worker/src/person-vm/host-lifecycle/account-upgrade-drain.ts)、[PG reader 账本](../../packages/database/src/core/account-pg-reader-custody.ts)、[准入回收](../../packages/person-vm/src/admission-store.ts)、[队列升级结算](../../packages/database/src/d-entry-task-queue/upgrade.ts)。
+- **硬重启后的 VM 优先用已有恢复路径（[#439](https://github.com/semiok/allrice-vm/pull/439)）**。用[崩溃恢复](../../apps/worker/src/person-vm/host-lifecycle/account-crash-recovery.ts)核实进程、挂载、出口与精确 VM 实例/租约，再由 [store.ts:1050–1135](../../packages/person-vm/src/store.ts#L1050-L1135) 复核在途、锁序、Host 同事务停止和审计。严禁盲改 `phase`/`egress_receipt`/`stopped_at` 三字段冒充恢复，`gateway_ports` 禁清空为 `[]`。精确 detached-crash 分支完成所有核对后才在事务内清收据并以 `clock_timestamp()` 打停机时间；清理失败时实现刻意保留前任 `egress_receipt` 供精确恢复，见 [person-vm.ts:2898–2901](../../packages/person-vm/src/person-vm.ts#L2898-L2901)。
+
+### 7.4 模块物理隔离与反巨石治理
+
+- **共享入口只做公共装配和核权（[#433](https://github.com/semiok/allrice-vm/pull/433)、[#461](https://github.com/semiok/allrice-vm/pull/461)、[#468](https://github.com/semiok/allrice-vm/pull/468)）**。团队开关、回递交付及科研目录的修复表明，挂在公共工具/请求路径上的垂直判断会串到普通会话。以独立目录、注册、测试和公开类型接口接入。首要拆解对象是 [account-employee-tool-guard.ts](../../apps/worker/src/native-web/account-employee-tool-guard.ts)（4,373 行）与 [allrice-native-web-owner.mjs](../../apps/worker/dsh/allrice-native-web-owner.mjs)（5,108 行），行数为本章基线快照。冻结新增垂直分支，公共 helper 同样受约束。
+- **以四项差分证明隔离**。关闭或无关时，其他会话额外工具注入、业务 Hook 干预、历史改写及无关请求均为 0；开启后用团队回递 + Office 导出、切页 + 行业包变更等组合验证。公共鉴权和撤权防护在两边都要通过。对照 [能力注册表](../../apps/worker/src/native-web/account-capabilities/registry.ts)、[草稿与目录组合用例](../../packages/dsh-web-composition/tests/new-session-guide.browser-cases.ts)。
+
+### 7.5 前端工作台稳态、统一草稿、取消终态与推送投影
+
+- **同一个草稿入口和样式（[#434](https://github.com/semiok/allrice-vm/pull/434)、[#456](https://github.com/semiok/allrice-vm/pull/456)、[#463](https://github.com/semiok/allrice-vm/pull/463)、[#464](https://github.com/semiok/allrice-vm/pull/464)、[#468](https://github.com/semiok/allrice-vm/pull/468)）**。侧栏 `+`、新会话、零会话落地与自动化新建均用 `startDraft`，首发前零建会话请求，选定员工/模型和原文附件失败可恢复。草稿与真实 Composer 使用 DSH 公开样式和同一布局尺寸，在 Chromium/DSH rc.2 回归用 `getBoundingClientRect()` 核对 1440/390 CSS px、亮/暗及输入扩展，验到首条原生收件和目录。见 [工作台入口](../../packages/dsh-web-composition/src/employee-account-workbench.ts)、[草稿](../../packages/dsh-web-composition/src/employee-session-draft.tsx)、[首发浏览器与几何用例](../../packages/dsh-web-composition/tests/new-session-guide.browser-cases.ts)。
+- **选中变化、目录刷新与资格分开（[#434](https://github.com/semiok/allrice-vm/pull/434)、[#468](https://github.com/semiok/allrice-vm/pull/468)）**。侧栏沿用有效陈列，`reusableBlank()` 仍只在最新目录证明下决定空会话复用。自动化目录用同授权下的 SWR，成组发布员工/任务目录；写入或撤权使旧快照及迟到读取失效。禁止全局 `selection.subscribe` 因无关页面切换误拉 `industry-packs`，按行业包和权限变化刷新。在浏览器夹具挂起刷新，逐帧核侧栏与累加无关 GET；提案中的二次进入 `1,360→309 ms` 缺环境、SHA、样本数和原件，列待核。见 [自动化目录](../../apps/web/lib/d-entry/schedule-directory.ts)、[切页与请求计数](../../packages/dsh-web-composition/tests/account-selection-directory.browser-cases.ts)。
+- **顶栏、抽屉和取消的稳定状态（[#451](https://github.com/semiok/allrice-vm/pull/451)、[#455](https://github.com/semiok/allrice-vm/pull/455)、[#462](https://github.com/semiok/allrice-vm/pull/462)、[#465](https://github.com/semiok/allrice-vm/pull/465)）**。沿用 DSH 过程行，顶栏固定占位消跳动，抽屉用单一加载态；可见/活动会话在 64 席保活压力下保留绑定。取消请求、受理、权威终态、侧栏投影分别验证，等待时保留状态，迟到帧不能覆盖已确认终态。见 [团队顶栏](../../packages/dsh-web-composition/src/employee-ant-collab.tsx)、[委派侧栏](../../packages/dsh-web-composition/src/employee-delegation-sidebar.tsx)、[会话保活](../../packages/dsh-web-composition/src/employee-session-keepalive.ts)、[取消回执迁移](../../packages/database/migrations/0289_d_entry_member_task_cancel_receipt.sql)。
+- **子智能体终态按授权推送（[#467](https://github.com/semiok/allrice-vm/pull/467)）**。以原生 `projections()` 和实时事件在可见授权链上更新，零客户端轮询；并行子会话在抽屉未打开时也更新，断线重连后只应用仍有效的作用域与终态。见 [Principal 授权投影](../../packages/d-entry-principal/src/host.ts)、[并行子会话浏览器回归](../../packages/dsh-web-composition/tests/subagent-panel-browser.ts)。
+- **换号恢复与入口状态卡（[#460](https://github.com/semiok/allrice-vm/pull/460)、[#466](https://github.com/semiok/allrice-vm/pull/466)）**。新登录清掉外账号 URL 参数，旧请求不能重新导航。入口状态按真实阶段显示对应可执行动作，避免重复按钮、无后续按钮和自动重试循环；重试和取消有明确终点。测试闸沿仓库当前 TS lib 用标准 `Promise`，`Promise.withResolvers()` 曾使 Web typecheck 失败。UI 文案仅展示，按类型/错误码分支，遵循 [用户原话门禁](user-text-regex-gate.md)。见 [入口过渡](../../apps/web/app/chatflow/4.0/employee-entry-transition.tsx)、[状态卡](../../apps/web/app/chatflow/4.0/employee-entry-status.tsx)、[入口浏览器回归](../../apps/web/app/chatflow/4.0/employee-entry-transition.browser.test.ts)。
+
+### 7.6 M1 数据驱动并发与 CI 避坑
+
+- **并发按实压逐项增减（[#463](https://github.com/semiok/allrice-vm/pull/463)）**。先确认业务域、文件和共享协议均可独立，记录启动前后负载、`memory_pressure -Q`（free `>= 40%`）及 Swap 增量。M1 各线 Vitest 用 `--maxWorkers=1`，浏览器和构建同计；出现实压先收缩本线。只有唯一发布负责人获准且确认共享 Dev 空闲时才可跑 [reclaim-dev-ram](../../scripts/m1/reclaim-dev-ram)，它会停服务并处理残留 Dev VM。业务线只读看状态。提案的 `68–77%` 缺同条件原始采样，列待核，不能当并发预算或扩席依据。
+- **依赖镜像与 attempt 绑定（[#457](https://github.com/semiok/allrice-vm/pull/457)）**。Docker Hub 镜像切到 `mirror.gcr.io` 降低 429。CI 复用构建输入按 `ci-build-inputs-${attempt}`、run/source 身份和 artifact ID 核对，`--failed` 可能沿用旧前置 job 而缺新 attempt 产物。固定首轮原件（run ID、SHA、checkout tree、attempt、日志）；确认外部基础设施故障时整次诊断复跑并单列，禁部分重跑或通过 PR 文案/空提交制造首绿。见 [CI workflow](../../.github/workflows/ci.yml)、[构建输入校验](../../scripts/ci-build-inputs.sh)、[首绿与豁免规则](../../AGENTS.md#3-风险档位统一-ci-口径与测试pr-门禁)。
 
 ---
 

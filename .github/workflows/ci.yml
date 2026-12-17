@@ -519,6 +519,11 @@ jobs:
             full|docs|scripts) ;;
             *) exit 1 ;;
           esac
+      - name: Enforce the AGENTS.md byte budget
+        run: |
+          bytes=$(git cat-file -s HEAD:AGENTS.md)
+          echo "AGENTS.md: $bytes bytes"
+          test "$bytes" -lt 31000
       - name: Restore the exact installed and built workspace
         if: needs.pr-scope.outputs.mode == 'full'
         uses: ./.github/actions/restore-build-inputs
@@ -557,7 +562,7 @@ jobs:
           pnpm -r --filter '!@allrice/rice-bridge' --if-present run typecheck
           pnpm typecheck:integration
         if: needs.pr-scope.outputs.mode == 'full'
-      # MET-220 R1: no new regex or keyword match on the user's Chinese wording outside
+      # AGENTS.md R6: no new regex or keyword match on the user's Chinese wording outside
       # the baseline, and the baseline holds nothing its base commit's did not.
       - name: Block new regex matching of user wording (MET-210 #2)
         id: audit-base
