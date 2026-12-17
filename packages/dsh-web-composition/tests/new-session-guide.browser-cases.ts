@@ -45,6 +45,241 @@ export const localSessionDraft = (page: Page) =>
     .getByRole('region', { name: '新建对话', exact: true })
     .and(page.locator('[data-allrice-session-draft]'));
 
+export async function verifyDraftComposerParity(
+  page: Page,
+  options: {
+    openDraft(): Promise<void>;
+    openNative(): Promise<void>;
+    setTheme(mode: 'light' | 'dark'): Promise<void>;
+    nativeTeam(checked: boolean): Promise<void>;
+  },
+) {
+  const viewport = page.viewportSize()!;
+  const evidenceParent =
+    process.env.ALLRICE_DRAFT_COMPOSER_ARTIFACT_DIR ??
+    process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
+  const artifacts = evidenceParent
+    ? await createBrowserArtifacts(evidenceParent)
+    : undefined;
+  const native = page.locator('[data-composer-card]:visible');
+  const draft = localSessionDraft(page).locator('form');
+  const switchName = '当前会话的团队任务';
+  const states = [
+    { text: '', team: false },
+    { text: '核对目录\n保留上下文\n记录结果', team: true },
+    {
+      text: Array.from({ length: 20 }, (_, i) => `记录 ${i + 1}`).join('\n'),
+      team: true,
+    },
+  ];
+
+  const read = (card: Locator, local: boolean) =>
+    card.evaluate(async (card, local) => {
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+      const input = card.querySelector('[data-composer-input]')!;
+      const scroll = local
+        ? input.parentElement!
+        : card.querySelector('[data-input-scroll]')!;
+      const row = card.lastElementChild!;
+      const tools = local
+        ? row.querySelector('[data-composer-action="attach"]')!.parentElement!
+        : row.firstElementChild!;
+      const trailing = row.lastElementChild!;
+      const attach = tools.querySelector('button')!;
+      const send = local
+        ? card.querySelector('[data-composer-action="send"]')!
+        : trailing.lastElementChild!;
+      const toggle = card.querySelector(
+        '[role="switch"][aria-label="当前会话的团队任务"]',
+      )!;
+      await Promise.all(
+        toggle
+          .getAnimations({ subtree: true })
+          .map((motion) => motion.finished.catch(() => {})),
+      );
+      const bounds = card.getBoundingClientRect();
+      const shape = (node: Element) => {
+        const { x, y, width, height } = node.getBoundingClientRect();
+        return { left: x - bounds.x, top: y - bounds.y, width, height };
+      };
+      const css = (node: Element, keys: string[]) => {
+        const style = getComputedStyle(node);
+        return keys.map((key) => style.getPropertyValue(key));
+      };
+      return {
+        x: bounds.x,
+        width: bounds.width,
+        height: bounds.height,
+        bottom: innerHeight - bounds.bottom,
+        viewport: [innerWidth, document.documentElement.scrollWidth],
+        card: css(card, [
+          'border-top-width',
+          'border-radius',
+          'background-color',
+          'box-shadow',
+          'row-gap',
+          'padding-top',
+        ]),
+        input: {
+          box: shape(input),
+          style: css(input, [
+            'font-family',
+            'font-size',
+            'line-height',
+            'padding',
+            'min-height',
+            'color',
+            'caret-color',
+          ]),
+        },
+        scroll: {
+          box: shape(scroll),
+          style: css(scroll, ['margin-right', 'overflow-y', 'max-height']),
+          scrollable: scroll.scrollHeight > scroll.clientHeight,
+        },
+        row: {
+          box: shape(row),
+          style: css(row, ['padding', 'flex-wrap', 'gap', 'justify-content']),
+        },
+        groups: [css(tools, ['column-gap']), css(trailing, ['column-gap'])],
+        attach: {
+          box: shape(attach),
+          style: css(attach, ['background-color', 'color']),
+        },
+        send: {
+          box: shape(send),
+          style: css(send, ['background-color', 'transform']),
+        },
+        team: {
+          box: shape(toggle),
+          label: css(toggle.closest('label')!, [
+            'height',
+            'gap',
+            'padding',
+            'color',
+            'font-size',
+            'line-height',
+          ]),
+          switch: css(toggle, ['padding', 'background-color']),
+          thumb: css(toggle.firstElementChild!, [
+            'width',
+            'height',
+            'transform',
+            'background-color',
+            'box-shadow',
+          ]),
+        },
+      };
+    }, local);
+
+  const results: {
+    width: number;
+    theme: string;
+    state: number;
+    stock: Awaited<ReturnType<typeof read>>;
+    local: Awaited<ReturnType<typeof read>>;
+  }[] = [];
+  try {
+    for (const width of [1440, 390]) {
+      await page.setViewportSize({ width, height: width === 390 ? 844 : 900 });
+      for (const theme of ['light', 'dark'] as const) {
+        await options.setTheme(theme);
+        await page.waitForFunction(
+          (dark) => document.body.hasAttribute('data-ds-dark-theme') === dark,
+          theme === 'dark',
+        );
+        await page.evaluate(() => document.fonts.ready);
+        const stock = [];
+        await native.waitFor();
+        for (const [index, { text, team }] of states.entries()) {
+          await options.nativeTeam(team);
+          const editor = native.locator(
+            '[data-composer-input][contenteditable="true"]',
+          );
+          await editor.fill(text);
+          await page.mouse.move(0, 0);
+          stock.push(await read(native, false));
+          if (artifacts && index < 2)
+            await native.screenshot({
+              path: join(artifacts, `native-${width}-${theme}-${index}.png`),
+              animations: 'disabled',
+            });
+        }
+        await clearGuideDraft(native.locator('[data-composer-input]'));
+        await options.nativeTeam(false);
+        await options.openDraft();
+        const toggle = draft.getByRole('switch', { name: switchName });
+        await toggle.waitFor();
+        const editor = draft.getByRole('textbox');
+        for (const [index, { text, team }] of states.entries()) {
+          if ((await toggle.getAttribute('aria-checked')) !== String(team))
+            await toggle.click();
+          await editor.fill(text);
+          await page.mouse.move(0, 0);
+          results.push({
+            width,
+            theme,
+            state: index,
+            stock: stock[index]!,
+            local: await read(draft, true),
+          });
+          if (artifacts && index < 2)
+            await draft.screenshot({
+              path: join(artifacts, `draft-${width}-${theme}-${index}.png`),
+              animations: 'disabled',
+            });
+        }
+        await editor.fill('');
+        await options.openNative();
+      }
+    }
+    if (artifacts) {
+      await writeFile(
+        join(artifacts, 'composer-parity.json'),
+        JSON.stringify(results, null, 2) + '\n',
+      );
+      console.info('Draft and native Composer evidence', artifacts);
+    }
+    for (const { width, theme, state, stock, local } of results) {
+      const label = `${width} ${theme} state ${state}`;
+      expect(local.viewport, label).toEqual([width, width]);
+      expect(local.x, label).toBeCloseTo(stock.x, 0);
+      expect(local.width, label).toBeCloseTo(stock.width, 0);
+      expect(local.height, label).toBeCloseTo(stock.height, 0);
+      expect(stock.bottom, label).toBeCloseTo(30, 0);
+      expect(local.bottom, label).toBeCloseTo(
+        width === 390 ? 56 : stock.bottom,
+        0,
+      );
+      for (const key of ['card', 'groups'] as const)
+        expect(local[key], label).toEqual(stock[key]);
+      for (const key of ['input', 'scroll', 'row', 'attach', 'send'] as const) {
+        expect(local[key].style, `${label} ${key}`).toEqual(stock[key].style);
+        for (const dimension of ['left', 'top', 'width', 'height'] as const)
+          expect(
+            local[key].box[dimension],
+            `${label} ${key} ${dimension}`,
+          ).toBeCloseTo(stock[key].box[dimension], 0);
+      }
+      expect(local.scroll.scrollable, label).toBe(state === 2);
+      expect(stock.scroll.scrollable, label).toBe(state === 2);
+      expect(local.team.label, label).toEqual(stock.team.label);
+      expect(local.team.switch, label).toEqual(stock.team.switch);
+      expect(local.team.thumb, label).toEqual(stock.team.thumb);
+      for (const dimension of ['left', 'top', 'width', 'height'] as const)
+        expect(local.team.box[dimension], label).toBeCloseTo(
+          stock.team.box[dimension],
+          0,
+        );
+    }
+  } finally {
+    await page.setViewportSize(viewport);
+    await options.setTheme('light');
+  }
+}
+
 export async function timeIdleNewSessionClick(page: Page, plus: Locator) {
   const measurement = await plus.evaluateHandle((button) => {
     const measured = Promise.withResolvers<number>();

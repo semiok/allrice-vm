@@ -115,6 +115,103 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       return { db, f, context, host, employee, preset, createTarget };
     }
 
+    it('skips the session query for empty native candidates and retains the unfiltered directory', async () => {
+      const { db, context, host, preset, createTarget } = await setupAccount();
+      const targets = [];
+      const pinned = [];
+      const snapshot = {
+        ...preset,
+        instructions: 'Schedule directory fixture',
+      };
+      for (let i = 0; i < 50; i++) {
+        const target = await createTarget(`Visible schedule root ${i}`);
+        const nativeSessionId = randomUUID();
+        await db.begin(async (tx) => {
+          expect(
+            await claimDEntryEmployeeSessionRoot(tx, target, snapshot),
+          ).toBeTruthy();
+          await pinDEntryEmployeeSession(tx, {
+            ...target,
+            nativeSessionId,
+            parentNativeSessionId: null,
+            preset,
+          });
+        });
+        targets.push(target);
+        pinned.push(nativeSessionId);
+      }
+      const { workspaceId, employeeInstanceId, threadId } = targets[0]!;
+      const selection = { workspaceId, employeeInstanceId, threadId };
+      const queries: { connection: number; sql: string }[] = [];
+      const previous = db.options.debug;
+      db.options.debug = (connection, sql) => queries.push({ connection, sql });
+      const costs = [];
+      try {
+        for (const count of [0, 1, 8, 50]) {
+          const nativeSessionIds = pinned.slice(0, count);
+          const started = performance.now();
+          const directory = await readDEntryAccountDirectory(
+            context,
+            selection,
+            host.vmId,
+            signal,
+            {
+              allowArchivedAnchor: true,
+              nativeSessionIds,
+            },
+          );
+          costs.push({
+            count,
+            elapsedMs: Math.round((performance.now() - started) * 100) / 100,
+            statements: queries.length,
+            connections: new Set(queries.map(({ connection }) => connection))
+              .size,
+            sessionReads: queries.filter(({ sql }) =>
+              sql.includes('as cursor_updated_at'),
+            ).length,
+          });
+          expect(directory.workspace.employees).toContainEqual(
+            expect.objectContaining({ instanceId: employeeInstanceId }),
+          );
+          expect(directory.workspace.sessions).toHaveLength(count);
+          expect(
+            directory.roots
+              .map(({ nativeSessionId }) => nativeSessionId)
+              .toSorted(),
+          ).toEqual(nativeSessionIds.toSorted());
+          expect(directory.nextCursor).toBeUndefined();
+          queries.length = 0;
+        }
+        console.info(
+          'Account directory PostgreSQL cost',
+          JSON.stringify(costs),
+        );
+        expect(costs.map(({ sessionReads }) => sessionReads)).toEqual([
+          0, 1, 1, 1,
+        ]);
+        expect(
+          new Set(costs.slice(1).map(({ statements }) => statements)).size,
+        ).toBe(1);
+        expect(costs[0]!.statements + 1).toBe(costs[1]!.statements);
+
+        const full = await readDEntryAccountDirectory(
+          context,
+          selection,
+          host.vmId,
+          signal,
+          { allowArchivedAnchor: true },
+        );
+        expect(
+          full.roots.map(({ nativeSessionId }) => nativeSessionId).toSorted(),
+        ).toEqual(pinned.toSorted());
+        expect(
+          queries.filter(({ sql }) => sql.includes('as cursor_updated_at')),
+        ).toHaveLength(1);
+      } finally {
+        db.options.debug = previous;
+      }
+    });
+
     async function runAtWriteGate<T>(
       table:
         | 'allrice_d_entry_employee_presets'

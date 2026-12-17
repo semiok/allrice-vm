@@ -1137,7 +1137,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                 Symbol.for('allrice.d-entry.schedule-directory'),
                 {
                   configurable: true,
-                  value: directory,
+                  value: { directory, catalog: { manager: true, records: [] } },
                 },
               );
               document.dispatchEvent(
@@ -1463,7 +1463,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const editor = local.getByRole('textbox');
         expect(
           await editor.evaluate((node) => node.getBoundingClientRect().height),
-        ).toBeCloseTo(52, 0); // The installed DSH blank-session Composer uses 52px.
+        ).toBeCloseTo(36, 0); // The account Hero overrides the rc.2 editor to 36px.
         const send = local.getByRole('button', {
           name: '发送消息',
           exact: true,

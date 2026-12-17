@@ -636,6 +636,8 @@ async function readAccountDirectorySessions(
   ];
   const cursor = decodeAccountDirectoryCursor(options.cursor);
   const limit = Math.min(Math.max(options.limit ?? 200, 1), 200);
+  if (candidates?.length === 0)
+    return { sessions: [], roots: [], nextCursor: null };
   type DirectorySessionRow = {
     id: string;
     employee_assignment_id: string;

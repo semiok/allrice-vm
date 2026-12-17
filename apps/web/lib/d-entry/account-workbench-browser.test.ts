@@ -37,6 +37,7 @@ import {
 } from './account-workbench-wire';
 import {
   getScheduleDirectory,
+  getScheduleSnapshot,
   registerScheduleManager,
   subscribeScheduleDirectory,
 } from './schedule-directory';
@@ -3153,18 +3154,18 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     });
     await vi.waitFor(() => expect(pendingUpstream).toHaveLength(4));
     pendingUpstream[3]!.resolve(
-      serverOk('sched-1', { items: [] }, { scheduleDirectory: scheduleDir }),
+      serverOk('sched-1', [], { scheduleDirectory: scheduleDir }),
     );
     const [rC1, rC2] = await Promise.all([c1, c2]);
     expect(await rC1.json()).toEqual({
       type: 'server-response',
       rpcId: 'sched-1',
-      result: { ok: true, value: { items: [] } },
+      result: { ok: true, value: [] },
     });
     expect(await rC2.json()).toEqual({
       type: 'server-response',
       rpcId: 'sched-2',
-      result: { ok: true, value: { items: [] } },
+      result: { ok: true, value: [] },
     });
     expect(getScheduleDirectory()).toEqual(scheduleDir);
   });
@@ -3184,6 +3185,10 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         args: env.payload.args,
         rpcId: env.rpcId,
       });
+      if (body.endpoint === 'schedule/catalog')
+        return serverOk(env.rpcId, [], {
+          scheduleDirectory: { employees: [], tasks: [] },
+        });
       return serverOk(env.rpcId, { echo: env.payload.args });
     });
 
@@ -3815,11 +3820,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         if (env.payload.args.includeUnopened && failManager) {
           return new Response(null, { status: 500 });
         }
-        return serverOk(
-          env.rpcId,
-          { count: scheduleUpstream },
-          { scheduleDirectory: dirBasic },
-        );
+        return serverOk(env.rpcId, [], { scheduleDirectory: dirBasic });
       }
       if (body.endpoint === 'settings/describe') {
         return serverOk(env.rpcId, {
@@ -4114,16 +4115,24 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     let modelVersion = 0;
     let holdUpstream = false;
 
+    const recordsAt = (id: string) => [
+      { id, sessionId: f.first.nativeSessionId, status: 'active' },
+    ];
     const dirAt = (label: string) => ({
       employees: [
         {
-          id: crypto.randomUUID(),
+          id: f.first.employeeInstanceId,
           workspaceId: f.first.workspaceId,
           name: label,
           available: true,
         },
       ],
-      tasks: [],
+      tasks: recordsAt(label).map(({ id, sessionId }) => ({
+        id,
+        sessionId,
+        employeeId: f.first.employeeInstanceId,
+        threadId: f.first.threadId,
+      })),
     });
 
     vi.stubGlobal('fetch', async (_path: string, init: RequestInit) => {
@@ -4144,11 +4153,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       }
       if (body.endpoint === 'schedule/catalog') {
         scheduleVersion++;
-        return serverOk(
-          env.rpcId,
-          { version: scheduleVersion },
-          { scheduleDirectory: dirAt(`sched-${scheduleVersion}`) },
-        );
+        return serverOk(env.rpcId, recordsAt(`sched-${scheduleVersion}`), {
+          scheduleDirectory: dirAt(`sched-${scheduleVersion}`),
+        });
       }
       if (body.endpoint === 'session/modelCatalog') {
         modelVersion++;
@@ -4177,7 +4184,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           })
         ).json()
       ).result.value,
-    ).toEqual({ version: 1 });
+    ).toEqual(recordsAt('sched-1'));
     expect(
       (
         await (
@@ -4285,7 +4292,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
             })
           ).json()
         ).result.value,
-      ).toEqual({ version: 1 });
+      ).toEqual(recordsAt('sched-1'));
       expect(scheduleVersion).toBe(1);
 
       // schedule/changed evicts schedule/catalog before DSH listener runs.
@@ -4304,9 +4311,10 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         }),
       );
       expect(refetchPromise).toBeDefined();
-      expect((await (await refetchPromise!).json()).result.value).toEqual({
-        version: 2,
-      });
+      expect(getScheduleSnapshot()).toBeNull();
+      expect((await (await refetchPromise!).json()).result.value).toEqual(
+        recordsAt('sched-2'),
+      );
       expect(scheduleVersion).toBe(2);
       expect(getScheduleDirectory()?.employees[0]?.name).toBe('sched-2');
     } finally {
@@ -4375,6 +4383,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       method: 'POST',
       body: rpcEnvelope('schedule/catalog', 'pre-sc', { scope: 'inflight' }),
     });
+    const superseded = expect(preSchedule).rejects.toMatchObject({
+      name: 'AbortError',
+    });
     const preModel = f.transport.fetch('api/session/modelCatalog', {
       method: 'POST',
       body: rpcEnvelope('session/modelCatalog', 'pre-mc', {
@@ -4428,15 +4439,13 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     // Resolve pre-event flights AFTER the WS events -> must NOT backfill stale values or overwrite scheduleDirectory!
     pendingUpstream[0]!.resolve(serverOk('pre-s', { stale: 'settings' }));
     pendingUpstream[1]!.resolve(
-      serverOk(
-        'pre-sc',
-        { stale: 'schedule' },
-        { scheduleDirectory: dirAt('stale-pre-event') },
-      ),
+      serverOk('pre-sc', recordsAt('stale-pre-event'), {
+        scheduleDirectory: dirAt('stale-pre-event'),
+      }),
     );
     pendingUpstream[2]!.resolve(serverOk('pre-mc', { stale: 'model' }));
-    await Promise.all([preSettings, preSchedule, preModel]);
-    expect(getScheduleDirectory()?.employees[0]?.name).toBe('sched-2');
+    await Promise.all([preSettings, superseded, preModel]);
+    expect(getScheduleSnapshot()).toBeNull();
 
     // Subsequent calls MUST go upstream fresh (not hitting stale backfilled cache).
     holdUpstream = false;
@@ -4463,7 +4472,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           })
         ).json()
       ).result.value,
-    ).toEqual({ version: 3 });
+    ).toEqual(recordsAt('sched-3'));
     expect(
       (
         await (
@@ -4524,7 +4533,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       method: 'POST',
       body: rpcEnvelope('schedule/catalog', 'rename-1', {}),
     });
-    expect((await beforeRename.json()).result.value).toEqual({ version: 4 });
+    expect((await beforeRename.json()).result.value).toEqual(
+      recordsAt('sched-4'),
+    );
     const renamedDirectory = {
       ...f.initialProjection,
       revision: f.initialProjection.revision + 1,
@@ -4540,7 +4551,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       method: 'POST',
       body: rpcEnvelope('schedule/catalog', 'rename-2', {}),
     });
-    expect((await afterRename.json()).result.value).toEqual({ version: 5 });
+    expect((await afterRename.json()).result.value).toEqual(
+      recordsAt('sched-5'),
+    );
   });
 
   it('prevents concurrent reads during in-flight mutating writes from backfilling stale cache and re-invalidates on write completion (P1-2)', async () => {
@@ -4736,7 +4749,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         {
           id: empId,
           workspaceId: f.first.workspaceId,
-          name: '策划',
+          name: '新版本策划',
           available: true,
         },
       ],
@@ -4750,6 +4763,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         },
       ],
     };
+    const records = [
+      { id: 'task-new', sessionId: f.first.nativeSessionId, status: 'active' },
+    ];
 
     let upstreamCalls = 0;
     const pendingCatalog: {
@@ -4773,16 +4789,14 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         });
       }
       if (upstreamCalls === 1) {
-        return serverOk(env.rpcId, { seq: 1 }, { scheduleDirectory: dirOld });
+        return serverOk(env.rpcId, [], { scheduleDirectory: dirOld });
       }
       if (upstreamCalls === 2) {
-        return serverOk(env.rpcId, { seq: 2 }, { scheduleDirectory: dirNew });
+        return serverOk(env.rpcId, records, { scheduleDirectory: dirNew });
       }
-      return serverOk(
-        env.rpcId,
-        { seq: upstreamCalls },
-        { scheduleDirectory: dirLatestNonManager },
-      );
+      return serverOk(env.rpcId, records, {
+        scheduleDirectory: dirLatestNonManager,
+      });
     });
 
     // Part 1: non-manager caches dirOld -> manager publishes dirNew -> close manager -> non-manager MUST NOT regress to dirOld!
@@ -4805,6 +4819,8 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           body: rpcEnvelope('schedule/catalog', 'sc-mgr-1', {}),
         });
         expect(getScheduleDirectory()).toEqual(dirNew);
+        const paired = getScheduleSnapshot();
+        expect(paired?.catalog).toEqual({ manager: true, records });
         expect(upstreamCalls).toBe(2);
 
         // Second identical manager call hits cache WITHOUT firing redundant schedule-directory change events.
@@ -4816,6 +4832,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         expect((await mgrCached.json()).rpcId).toBe('sc-mgr-2');
         expect(upstreamCalls).toBe(2);
         expect(directoryChangeEvents).toBe(eventsBeforeHit);
+        expect(getScheduleSnapshot()).toBe(paired);
       } finally {
         stopManager();
       }
@@ -4825,9 +4842,10 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         method: 'POST',
         body: rpcEnvelope('schedule/catalog', 'sc-after-close', {}),
       });
-      expect((await afterClose.json()).result.value).toEqual({ seq: 3 });
+      expect((await afterClose.json()).result.value).toEqual(records);
       expect(upstreamCalls).toBe(3);
       expect(getScheduleDirectory()).toEqual(dirLatestNonManager);
+      expect(getScheduleSnapshot()?.catalog?.manager).toBe(false);
 
       // Part 2: Aborted delayed flight MUST NOT advance scheduleRead and suppress an earlier valid in-flight read!
       deferCatalog = true;
@@ -4865,7 +4883,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         tasks: [],
       };
       pendingCatalog[0]!.resolve(
-        serverOk('sc-legit', { ok: true }, { scheduleDirectory: dirLegit }),
+        serverOk('sc-legit', [], { scheduleDirectory: dirLegit }),
       );
       await legitPromise;
       // Earlier legitimate flight must still be latest and publish dirLegit!
@@ -4874,6 +4892,101 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       stopSub();
     }
   });
+
+  it.each([
+    'schedule/update',
+    'schedule/delete',
+    'employee version',
+    'read denied',
+  ])(
+    'invalidates a warm schedule pair before delivering a superseded reply on %s',
+    async (event) => {
+      const f = fixture();
+      const sock = f.socket();
+      let replyToRead: ((response: Response) => void) | undefined;
+      let replyToWrite: ((response: Response) => void) | undefined;
+      const directory = {
+        employees: [
+          {
+            id: f.first.employeeInstanceId,
+            workspaceId: f.first.workspaceId,
+            name: '策划',
+            available: true,
+          },
+        ],
+        tasks: [],
+      };
+      vi.stubGlobal('fetch', async (_path: string, init: RequestInit) => {
+        const { endpoint, envelope } = JSON.parse(String(init.body));
+        const { rpcId } = JSON.parse(envelope);
+        if (endpoint === 'schedule/update' || endpoint === 'schedule/delete') {
+          return new Promise<Response>((resolve) => (replyToWrite = resolve));
+        }
+        if (rpcId === 'late') {
+          return new Promise<Response>((resolve) => (replyToRead = resolve));
+        }
+        if (rpcId === 'denied') return new Response(null, { status: 403 });
+        return serverOk(rpcId, [], { scheduleDirectory: directory });
+      });
+      const read = (id: string, args = {}) =>
+        f.transport.fetch('api/schedule/catalog', {
+          method: 'POST',
+          body: rpcEnvelope('schedule/catalog', id, args),
+        });
+      const stop = registerScheduleManager();
+      try {
+        await read('warm');
+        const warm = getScheduleSnapshot();
+        expect(warm?.catalog).toEqual({ manager: true, records: [] });
+        stop();
+        expect(getScheduleSnapshot()).toBe(warm);
+        const stopNext = registerScheduleManager();
+        try {
+          const late = expect(read('late', { page: 1 })).rejects.toMatchObject({
+            name: 'AbortError',
+          });
+          await vi.waitFor(() => expect(replyToRead).toBeTypeOf('function'));
+          expect(getScheduleSnapshot()).toBe(warm);
+          if (event === 'employee version') {
+            const before = f.initialProjection;
+            f.publishMux(sock, f.connectionId, {
+              ...before,
+              revision: before.revision + 1,
+              workspace: {
+                ...before.workspace,
+                employees: before.workspace.employees.map((row) => ({
+                  ...row,
+                  currentVersion: {
+                    ...row.currentVersion,
+                    id: crypto.randomUUID(),
+                  },
+                })),
+              },
+            });
+          } else if (event === 'read denied') {
+            expect((await read('denied', { page: 2 })).status).toBe(403);
+          } else {
+            const write = f.transport.fetch('api/' + event, {
+              method: 'POST',
+              body: rpcEnvelope(event, 'write', {}),
+            });
+            await vi.waitFor(() => expect(replyToWrite).toBeTypeOf('function'));
+            expect(getScheduleSnapshot()).toBeNull();
+            replyToWrite!(serverOk('write', {}));
+            await write;
+          }
+          expect(getScheduleSnapshot()).toBeNull();
+          replyToRead!(serverOk('late', [], { scheduleDirectory: directory }));
+          await late;
+          expect(getScheduleSnapshot()).toBeNull();
+        } finally {
+          stopNext();
+        }
+      } finally {
+        stop();
+      }
+    },
+  );
 
   it('auto-disconnects composer MutationObserver after 60s timeout, guards onExecEnd re-entrancy, and classifies locally aborted secondary dedupe callers as local-error (P2-2 & P2-3)', async () => {
     vi.useFakeTimers();

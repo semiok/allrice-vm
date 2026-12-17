@@ -2,6 +2,8 @@ import {
   useLayoutEffect,
   useRef,
   useSyncExternalStore,
+  type ComponentProps,
+  type ComponentType,
   type CSSProperties,
   type ReactNode,
 } from 'react';
@@ -11,20 +13,10 @@ import {
   IconPlusOutlineMedium,
   Switch,
 } from '@deepseek-ai/dsh-client-ui-primitives';
-import {
-  Button,
-  ComposerFrame,
-  Select,
-  SelectContent,
-  SelectItem,
-  SelectTrigger,
-  SelectValue,
-  StatusNotice,
-  UserMessageBubble,
-} from '@allrice/ui/workbench';
 import { DshTextarea } from '../../../apps/web/components/dsh-textarea';
 import type { DraftGuideInput } from './employee-new-session-guide';
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
+import teamStyles from './employee-ant-collab.module.css';
 import css from './employee-new-session-guide.module.css';
 
 export type DraftModel = {
@@ -140,13 +132,29 @@ export class EmployeeSessionDraft {
   }
 }
 
+export type DraftModelPickerProps = {
+  models: readonly DraftModel[];
+  selected: DraftModel | undefined;
+  disabled: boolean;
+  loading: boolean;
+  onSelect(key: string): void;
+};
+
 export function EmployeeSessionDraftView({
+  Frame,
+  ModelPicker,
+  Notice,
+  PendingMessage,
   draft,
   renderGuide,
   send,
   checkReceipt,
   overlay = false,
 }: {
+  Frame: ComponentType<ComponentProps<'form'>>;
+  ModelPicker: ComponentType<DraftModelPickerProps>;
+  Notice: ComponentType<{ tone: 'neutral' | 'danger'; children: ReactNode }>;
+  PendingMessage: ComponentType<{ className?: string; children: ReactNode }>;
   draft: EmployeeSessionDraft;
   renderGuide(input: DraftGuideInput): ReactNode;
   send(): void;
@@ -155,6 +163,7 @@ export function EmployeeSessionDraftView({
 }) {
   const input = useSyncExternalStore(draft.subscribe, draft.snapshot);
   const field = useRef<HTMLDivElement>(null);
+  const controls = useRef<HTMLDivElement>(null);
   const attachments = useRef<HTMLInputElement>(null);
   const composingUntil = useRef(0);
   useLayoutEffect(() => {
@@ -185,6 +194,40 @@ export function EmployeeSessionDraftView({
 
   const editable = () => !draft.signal.aborted && !draft.snapshot().busy;
   const selectedModel = input.model ?? input.currentModel;
+  useLayoutEffect(() => {
+    const row = controls.current;
+    if (!row) return;
+    const measure = () => {
+      row.removeAttribute('data-model-compact');
+      const style = getComputedStyle(row);
+      const innerWidth =
+        row.getBoundingClientRect().width -
+        parseFloat(style.paddingLeft) -
+        parseFloat(style.paddingRight);
+      const groups = [...row.children]
+        .map((child) => child.getBoundingClientRect().width)
+        .filter((width) => width > 0);
+      const total =
+        groups.reduce((sum, width) => sum + width, 0) +
+        Math.max(0, groups.length - 1) * parseFloat(style.columnGap);
+      row.toggleAttribute('data-model-compact', total > innerWidth);
+    };
+    const resize = new ResizeObserver(measure);
+    resize.observe(row);
+    for (const child of row.children) resize.observe(child);
+    document.fonts.addEventListener('loadingdone', measure);
+    measure();
+    return () => {
+      resize.disconnect();
+      document.fonts.removeEventListener('loadingdone', measure);
+    };
+  }, [
+    selectedModel,
+    input.modelsLoading,
+    input.models.length,
+    input.teamAllowed,
+    input.failure,
+  ]);
   const canSend =
     !input.busy && (!!input.text.trim() || input.files.length > 0);
   const submit = () => {
@@ -219,17 +262,17 @@ export function EmployeeSessionDraftView({
               </span>
             ))}
             {input.text.trim() && (
-              <UserMessageBubble className={css.draftPendingText}>
+              <PendingMessage className={css.draftPendingText}>
                 {input.text}
-              </UserMessageBubble>
+              </PendingMessage>
             )}
             <span role="status" className={css.draftPendingStatus}>
               {input.checkingReceipt ? '正在核对首条消息…' : '正在发送…'}
             </span>
             {input.checkingReceipt && checkReceipt && (
-              <Button variant="outline" size="sm" onClick={checkReceipt}>
+              <DshButton variant="outline" size="sm" onClick={checkReceipt}>
                 核对状态
-              </Button>
+              </DshButton>
             )}
           </div>
         </div>
@@ -252,7 +295,7 @@ export function EmployeeSessionDraftView({
       )}
       <div className={`${css.column} ${css.draftDock}`}>
         {input.failure && (
-          <StatusNotice tone={input.failure === 'check' ? 'neutral' : 'danger'}>
+          <Notice tone={input.failure === 'check' ? 'neutral' : 'danger'}>
             {input.failure === 'check'
               ? '暂时无法确认会话是否已创建。'
               : input.failure === 'retry-create'
@@ -260,15 +303,37 @@ export function EmployeeSessionDraftView({
                 : input.failure === 'create'
                   ? '暂时无法创建会话。可以重试。'
                   : '暂时无法发送首条消息。可以重试。'}
-          </StatusNotice>
+          </Notice>
         )}
-        <ComposerFrame
+        <Frame
+          className={css.draftFrame}
           aria-busy={input.busy}
           onSubmit={(event) => {
             event.preventDefault();
             submit();
           }}
         >
+          {!input.busy && input.files.length > 0 && (
+            <ul className={css.draftFiles}>
+              {input.files.map((file, index) => (
+                <li key={index}>
+                  <DshButton
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    aria-label={`移除附件 ${file.name}`}
+                    onClick={() =>
+                      draft.patch({
+                        files: input.files.filter((_, i) => i !== index),
+                      })
+                    }
+                  >
+                    {file.name} ×
+                  </DshButton>
+                </li>
+              ))}
+            </ul>
+          )}
           <div className={css.draftEditor} ref={field}>
             <DshTextarea
               data-composer-input=""
@@ -302,29 +367,7 @@ export function EmployeeSessionDraftView({
               }}
             />
           </div>
-          {!input.busy && input.files.length > 0 && (
-            <ul className={css.draftFiles}>
-              {input.files.map((file, index) => (
-                <li key={index}>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    disabled={input.busy}
-                    aria-label={`移除附件 ${file.name}`}
-                    onClick={() =>
-                      draft.patch({
-                        files: input.files.filter((_, i) => i !== index),
-                      })
-                    }
-                  >
-                    {file.name} ×
-                  </Button>
-                </li>
-              ))}
-            </ul>
-          )}
-          <div className={css.draftControls}>
+          <div className={css.draftControls} ref={controls}>
             <input
               ref={attachments}
               type="file"
@@ -341,73 +384,59 @@ export function EmployeeSessionDraftView({
                 event.target.value = '';
               }}
             />
-            <DshButton
-              type="button"
-              variant="ghost"
-              size="sm"
-              data-composer-action="attach"
-              aria-label="添加附件"
-              disabled={input.busy}
-              onClick={() => attachments.current?.click()}
-            >
-              <IconPlusOutlineMedium size={14} />
-            </DshButton>
-            {input.teamAllowed && (
-              <label className={css.draftTeam}>
-                <span>团队任务</span>
-                <Switch
-                  label="当前会话的团队任务"
-                  checked={input.teamEnabled !== false}
-                  disabled={input.busy}
-                  onChange={() =>
-                    draft.patch({ teamEnabled: input.teamEnabled === false })
-                  }
-                />
-              </label>
-            )}
+            <div className={css.draftTools}>
+              <DshButton
+                type="button"
+                variant="ghost"
+                size="sm"
+                data-composer-action="attach"
+                aria-label="添加附件"
+                disabled={input.busy}
+                onClick={() => attachments.current?.click()}
+              >
+                <IconPlusOutlineMedium size={14} />
+              </DshButton>
+              {input.teamAllowed && (
+                <label className={teamStyles.toggle}>
+                  <span>团队任务</span>
+                  <Switch
+                    label="当前会话的团队任务"
+                    className={teamStyles.switch}
+                    checked={input.teamEnabled !== false}
+                    disabled={input.busy}
+                    onChange={() => {
+                      const current = draft.snapshot();
+                      if (editable() && current.teamAllowed)
+                        draft.patch({
+                          teamEnabled: current.teamEnabled === false,
+                        });
+                    }}
+                  />
+                </label>
+              )}
+            </div>
             <div className={css.draftTrailing}>
-              <Select
-                value={selectedModel?.key ?? ''}
+              <ModelPicker
+                selected={selectedModel}
+                models={input.models}
+                loading={input.modelsLoading}
                 disabled={input.busy || !input.models.length}
-                onValueChange={(key) => {
+                onSelect={(key) => {
                   if (!editable()) return;
                   const model = input.models.find(
                     (option) => option.key === key,
                   );
                   if (model) draft.patch({ model });
                 }}
-              >
-                <SelectTrigger aria-label="选择模型">
-                  <SelectValue>
-                    {selectedModel ? (
-                      <DraftModelLabel model={selectedModel} />
-                    ) : input.modelsLoading ? (
-                      '正在加载模型…'
-                    ) : input.models.length ? (
-                      '选择模型'
-                    ) : input.models.length ? (
-                      '选择模型'
-                    ) : (
-                      '模型不可用'
-                    )}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent>
-                  {input.models.map((model) => (
-                    <SelectItem key={model.key} value={model.key}>
-                      <DraftModelLabel model={model} />
-                    </SelectItem>
-                  ))}
-                </SelectContent>
-              </Select>
+              />
               {input.failure ? (
-                <Button type="submit" size="sm" disabled={!canSend}>
+                <DshButton type="submit" size="sm" disabled={!canSend}>
                   {input.failure === 'check'
                     ? '核对状态'
                     : input.failure === 'retry-create'
                       ? '重试原请求'
                       : '重试'}
-                </Button>
+                </DshButton>
               ) : (
                 <DshButton
                   type="submit"
@@ -421,26 +450,8 @@ export function EmployeeSessionDraftView({
               )}
             </div>
           </div>
-        </ComposerFrame>
+        </Frame>
       </div>
     </section>
-  );
-}
-
-function DraftModelLabel({ model }: { model: DraftModel }) {
-  const effort = model.reasoningEffort;
-  return (
-    <>
-      {model.label}
-      {effort && (
-        <>
-          {' '}
-          <span className={css.draftEffort}>
-            {effort[0]?.toUpperCase()}
-            {effort.slice(1)}
-          </span>
-        </>
-      )}
-    </>
   );
 }

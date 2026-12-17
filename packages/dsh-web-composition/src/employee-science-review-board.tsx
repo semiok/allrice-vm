@@ -54,6 +54,7 @@ import {
   type ScienceManifestType,
 } from '@allrice/contracts';
 import '@allrice/ui/tokens.css';
+import { employeeChoice } from '../../../apps/web/app/chatflow/employee-instances';
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
@@ -3838,6 +3839,8 @@ export function bindEmployeeScienceReviewBoard(
   // One request per five-part authorization scope. Changing threads within
   // the same grant does not discard the pack result or the pending refresh.
   let packKey: ReturnType<typeof sciencePackScopeKey> | null = null;
+  let employeeVersion: string | undefined;
+  let workspaceWritable: boolean | undefined;
   let packController: AbortController | undefined;
   let packRead: 'failed' | 'denied' | undefined;
 
@@ -3860,9 +3863,12 @@ export function bindEmployeeScienceReviewBoard(
     return view;
   }
 
-  function syncScope(refresh = false) {
+  function syncScope(
+    reason: 'scope' | 'directory' | 'pack' | 'open' = 'scope',
+  ) {
     const signal = workbench.queryReadAuthority?.();
-    if (signal !== readAuthority) {
+    const authorityChanged = signal !== readAuthority;
+    if (authorityChanged) {
       packController?.abort();
       packController = undefined;
       readAuthority?.removeEventListener('abort', onAuthorityAbort);
@@ -3878,13 +3884,33 @@ export function bindEmployeeScienceReviewBoard(
         ? packScopeFromView(view, workbench.loginSessionId)
         : undefined;
     const key = pScope ? sciencePackScopeKey(pScope) : null;
-    if (key !== packKey) {
+    const scopeChanged = key !== packKey;
+    const workspace = workbench.getDirectory?.()?.workspace;
+    const version =
+      workspace && pScope
+        ? employeeChoice(workspace, pScope.employeeInstanceId)?.currentVersion
+            .id
+        : undefined;
+    const grantChanged =
+      !scopeChanged &&
+      (employeeVersion !== version ||
+        workspaceWritable !== workspace?.writable);
+    employeeVersion = version;
+    workspaceWritable = workspace?.writable;
+    const refresh =
+      reason === 'pack' ||
+      grantChanged ||
+      (reason === 'directory' && !workbench.getDirectory);
+    if (!scopeChanged && !authorityChanged && !refresh && reason !== 'open')
+      return;
+    if (scopeChanged || authorityChanged || grantChanged) {
       packController?.abort();
       packController = undefined;
       packRead = undefined;
       packKey = key;
       sharedScienceReviewBoardCache.switchScope(key);
       switchIndustryPackScope(key);
+      if (!scopeChanged) invalidateIndustryPackCache();
     }
     if (refresh) {
       packController?.abort();
@@ -3952,7 +3978,7 @@ export function bindEmployeeScienceReviewBoard(
       !readAuthority?.aborted &&
       activeViewForSession(sessionId) === view
     )
-      syncScope();
+      syncScope('open');
   }
 
   function useSessionSciencePack(
@@ -3962,19 +3988,19 @@ export function bindEmployeeScienceReviewBoard(
     view: EmployeeAccountActiveRoot | null;
     status: 'loading' | 'failed' | 'disabled' | 'enabled';
   } {
-    const tick = useSyncExternalStore(
+    useSyncExternalStore(
       useCallback((listener: () => void) => {
         packListeners.add(listener);
-        const offSel = selection.subscribe(listener);
-        return () => {
-          packListeners.delete(listener);
-          offSel();
-        };
+        return () => packListeners.delete(listener);
       }, []),
       () => packVersion,
       () => 0,
     );
-    void tick;
+    const selected = useSyncExternalStore(
+      selection.subscribe,
+      selection.getSnapshot,
+      () => null,
+    );
     const view = activeViewForSession(sessionId);
     const denied = readAuthority?.aborted || packRead === 'denied';
     const packScope =
@@ -3993,9 +4019,9 @@ export function bindEmployeeScienceReviewBoard(
         !packRead &&
         activeViewForSession(sessionId) === view
       ) {
-        syncScope();
+        syncScope('open');
       }
-    }, [active, fresh, sessionId, view]);
+    }, [active, sessionId, selected]);
     if (!view) return { view, status: 'loading' };
     if (!cached)
       return {
@@ -4025,14 +4051,16 @@ export function bindEmployeeScienceReviewBoard(
         const view = selection.getSnapshot();
         if (panelQueries.isDenied(view?.root.target ?? {})) onAuthorityAbort();
       });
-      const offDirectory = workbench.subscribeDirectory(() => syncScope(true));
+      const offDirectory = workbench.subscribeDirectory(() =>
+        syncScope('directory'),
+      );
       const offPackChanges = subscribeIndustryPackChanges(() => {
         // An explicit pack change can revoke the current employee's grant.
         packController?.abort();
         packController = undefined;
         sharedScienceReviewBoardCache.switchScope(null);
         invalidateIndustryPackCache();
-        syncScope(true);
+        syncScope('pack');
       }, active);
       syncScope();
 

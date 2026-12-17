@@ -5949,11 +5949,19 @@ suite(
       });
       const published: string[][] = [];
       const publishedHttp: string[][] = [];
+      let beforeWebPublication: (() => Promise<unknown>) | undefined;
       // The open account carrier can send directory updates during the HTTP
       // RPC. Each assertion must see the publication for its own transport.
       const recordPublication =
         (destination: string[][]): typeof publishDEntryAccountOutput =>
         async (proof, token, active, write) => {
+          if (
+            destination === publishedHttp &&
+            proof.sources.some(
+              ({ nativeSessionId }) => nativeSessionId === sessions[1],
+            )
+          )
+            await beforeWebPublication?.();
           destination.push(
             proof.sources.flatMap(({ nativeSessionId }) =>
               nativeSessionId ? [nativeSessionId] : [],
@@ -6234,10 +6242,18 @@ suite(
         expect(statusDir.roots.map((r) => r.nativeSessionId)).not.toContain(
           sessions[1],
         );
-        for (const expected of [[], [sessions[1]!], sessions]) {
+        const catalogTimes: { tasks: number; elapsedMs: number }[] = [];
+        for (const expected of [
+          [],
+          sessions.slice(1, 2),
+          sessions.slice(1, 9),
+          sessions.slice(1, 51),
+          sessions,
+        ]) {
           scheduled = expected.length ? [...expected, foreign] : [];
           const count = catalogHeaders.length;
           const publicationsBefore = publishedHttp.length;
+          const started = performance.now();
           const response = await post('rpc', {
             endpoint: 'schedule/catalog',
             envelope: JSON.stringify({
@@ -6247,9 +6263,13 @@ suite(
               payload: { args: {} },
             }),
           });
+          const result = await response.json();
+          catalogTimes.push({
+            tasks: expected.length,
+            elapsedMs: Math.round(performance.now() - started),
+          });
           expect(response.status).toBe(200);
           expect(response.headers.has(accountPublicationHeader)).toBe(false);
-          const result = await response.json();
           expect(result).not.toHaveProperty('publication');
           expect(result.result.ok).toBe(true);
           const sessionId = (row: { sessionId: string }) => row.sessionId;
@@ -6265,6 +6285,7 @@ suite(
           expect(catalogHeaders).toHaveLength(count + 1);
           expect(catalogHeaders.at(-1)).toBeLessThan(maxHeaderSize);
         }
+        console.info('Web schedule/catalog time', JSON.stringify(catalogTimes));
         const continuation = await post('status', {
           workspaceId: f.owner.workspaceId,
           cursor: statusDir.nextCursor,
@@ -6388,6 +6409,19 @@ suite(
           workspaceId: f.owner.workspaceId,
         });
         expect((await reload.json()).roots).toContainEqual(root);
+        scheduled = [root.nativeSessionId];
+        beforeWebPublication = () => revokeSession(f.login.token);
+        const denied = await post('rpc', {
+          endpoint: 'schedule/catalog',
+          envelope: JSON.stringify({
+            type: 'client-request',
+            rpcId: randomUUID(),
+            method: 'schedule/catalog',
+            payload: { args: {} },
+          }),
+        });
+        expect(denied.status).toBe(401);
+        expect(await denied.text()).not.toContain(root.nativeSessionId);
         ws.close();
       } finally {
         if (previousWorkerUrl === undefined)

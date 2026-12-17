@@ -1155,12 +1155,36 @@
   overflow: hidden;
 }
 
+.draftShell {
+  --draft-seat-inset: 2px;
+  --draft-side-clearance: var(--dsh-composer-side-clearance, 16px);
+}
+
+.draftShell .column {
+  /* Account for the native seat's trailing inset without shrinking the
+     container used to resolve the Composer's preferred width. */
+  position: relative;
+  inset-inline-end: calc(var(--draft-seat-inset) / 2);
+  inline-size: calc(
+    100% - 2 * var(--draft-side-clearance) - var(--draft-seat-inset)
+  );
+}
+
 .draftDock {
   flex: none;
-  padding-block: 0 var(--ar-space-6);
+  margin-block-start: auto;
+  padding-block: 0
+    calc(
+      var(--ar-space-1) +
+        var(
+          --ar-conversation-dock-height,
+          calc(26px + var(--dsh-content-font-delta-secondary, 0px))
+        )
+    );
 }
 
 .draftOverlay {
+  --draft-seat-inset: 0px;
   background: var(--dsw-alias-bg-base);
   visibility: visible;
 }
@@ -1198,34 +1222,79 @@
 }
 
 .draftEditor {
-  display: grid;
+  max-block-size: var(--dsh-composer-text-max-height, 336px);
+  margin-inline-end: var(--ar-space-1);
+  overflow-y: auto;
+  --dsh-scrollbar-thumb: var(--dsw-alias-scrollbar-bg-l2);
+  --dsh-scrollbar-thumb-hover: var(--dsw-alias-scrollbar-hover-l2);
 }
 
-.draftControls {
-  padding: 2px var(--ar-space-2) 6px;
+.draftEditor::-webkit-scrollbar-track {
+  margin-block-start: var(--ar-space-2);
+}
+
+.draftFrame .draftEditor [data-composer-input] {
+  display: block;
+  min-block-size: 36px;
+  max-block-size: none;
+  border-radius: 0;
+  overflow-wrap: anywhere;
 }
 
 .draftControls,
+.draftTools,
 .draftTrailing,
 .draftFiles {
   display: flex;
   align-items: center;
-  gap: var(--ar-space-2);
+  min-inline-size: 0;
+  gap: var(--ar-space-3);
+}
+
+.draftControls {
+  flex-wrap: wrap;
+  justify-content: space-between;
+  padding: 2px var(--ar-space-2) 6px;
+  container-type: inline-size;
+}
+
+.draftTools > label {
+  /* Match the second gap around the native permission and plan seat. */
+  margin-inline-start: var(--ar-space-3);
 }
 
 .draftTrailing {
+  flex: none;
+  max-inline-size: 100%;
   margin-inline-start: auto;
-  min-inline-size: 0;
 }
 
-.draftTeam {
-  display: inline-flex;
-  align-items: center;
-  gap: var(--ar-space-2);
-  padding-inline: var(--ar-space-2);
-  color: var(--dsw-alias-label-secondary);
-  font: var(--ar-font-label);
-  white-space: nowrap;
+.draftFrame .draftTrailing [data-slot='workbench-select-trigger'] {
+  max-inline-size: 220px;
+}
+
+.draftFrame .draftTrailing [data-composer-action='send'] {
+  color: var(--dsw-static-neutral-00);
+}
+
+.draftModelIcon,
+.draftControls[data-model-compact] .draftModelText {
+  display: none;
+}
+
+.draftControls[data-model-compact] .draftModelIcon {
+  display: block;
+}
+
+@container (width <= 560px) {
+  .draftTools,
+  .draftTrailing {
+    gap: var(--ar-space-2);
+  }
+
+  .draftTools > label {
+    margin-inline-start: var(--ar-space-2);
+  }
 }
 
 .draftEffort {
@@ -1234,7 +1303,8 @@
 
 .draftFiles {
   margin: 0;
-  padding-inline: var(--ar-space-2);
+  gap: var(--ar-space-2);
+  padding: 10px var(--ar-space-3) 0;
   flex-wrap: wrap;
   list-style: none;
 }
@@ -1245,6 +1315,10 @@
 }
 
 @media (width < 768px) {
+  .draftShell {
+    --draft-side-clearance: var(--ar-space-3);
+  }
+
   .draftDock {
     /* Leave the existing fixed panel menu below the composer. */
     padding-block-end: calc(

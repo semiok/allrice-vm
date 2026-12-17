@@ -73,7 +73,7 @@ import {
   readAccountPromptReceipt,
 } from './account-first-prompt';
 import {
-  publishScheduleDirectory,
+  createAccountScheduleDirectory,
   scheduleManagerSignal,
 } from './schedule-directory';
 import statusCss from './account-workbench-status.module.css';
@@ -793,6 +793,8 @@ function buildStartupRpcCallerResponse(
   callerRpcId: string,
 ) {
   if (settled.kind === 'ok-envelope') {
+    if (settled.canHitCache?.() === false)
+      throw new DOMException('Schedule read superseded', 'AbortError');
     return new Response(
       JSON.stringify({ ...settled.envelope, rpcId: callerRpcId }),
       {
@@ -825,13 +827,20 @@ function directoryMateriallyChanged(
   previous: ReturnType<
     ReturnType<typeof createAccountDirectory>['getDirectory']
   >,
-  next: AccountDirectory,
+  next: NonNullable<
+    ReturnType<ReturnType<typeof createAccountDirectory>['getDirectory']>
+  >,
 ) {
   if (!previous) return true;
   if (previous.workspace.writable !== next.workspace.writable) return true;
   if (previous.roots.length !== next.roots.length) return true;
   for (let i = 0; i < previous.roots.length; i++) {
-    if (!sameAccountWorkbenchRoot(previous.roots[i]!.target, next.roots[i]!))
+    if (
+      !sameAccountWorkbenchRoot(
+        previous.roots[i]!.target,
+        next.roots[i]!.target,
+      )
+    )
       return true;
   }
   const prevEmployees = previous.workspace.employees;
@@ -975,6 +984,7 @@ export function createAccountWorkbenchBrowser(
   const { profile } = bootstrap;
   const { organizationId, viewerId, workspaceId } =
     bootstrap.directory.workspace;
+  const scheduleView = createAccountScheduleDirectory(workspaceId);
   const headers = {
     'content-type': 'application/json',
     'x-allrice-organization-id': organizationId,
@@ -996,6 +1006,7 @@ export function createAccountWorkbenchBrowser(
     });
   }
   let scheduleRead = 0;
+  let scheduleWrites = 0;
   let initialRestoration = 'threadId' in bootstrap.initial;
   let reconnectCheck: AbortController | undefined;
   let needsRenewal = false;
@@ -1154,6 +1165,27 @@ export function createAccountWorkbenchBrowser(
     }
   }
 
+  function invalidateScheduleCatalog() {
+    scheduleRead++;
+    invalidateStartupReadRpcEndpoint('schedule/catalog');
+    scheduleView.clear();
+  }
+
+  let observedDirectory = directory.getDirectory();
+  directory.subscribeDirectory(() => {
+    const current = directory.getDirectory();
+    const previous = observedDirectory;
+    observedDirectory = current;
+    if (
+      !current ||
+      directoryMateriallyChanged(previous, current) ||
+      (hostRoot && hostRoot !== knownRoot(hostRoot.target))
+    ) {
+      invalidateScheduleCatalog();
+      invalidateStartupReadRpcs();
+    }
+  });
+
   async function runMutatingWrite<T>(task: () => Promise<T>): Promise<T> {
     inFlightMutatingWrites++;
     clearHistoryCache();
@@ -1191,8 +1223,7 @@ export function createAccountWorkbenchBrowser(
       if (item.event === 'settings/document-updated') {
         invalidateStartupReadRpcEndpoint('settings/describe');
       } else if (item.event === 'schedule/changed') {
-        scheduleRead++;
-        invalidateStartupReadRpcEndpoint('schedule/catalog');
+        invalidateScheduleCatalog();
       } else if (item.event === 'api-session/status') {
         invalidateStartupReadRpcEndpoint('session/modelCatalog');
         invalidateDraftModels();
@@ -1525,7 +1556,6 @@ export function createAccountWorkbenchBrowser(
     renewed = false,
   ) {
     const previous = directoryRevision;
-    const before = directory.getDirectory();
     if (!cursor && !snapshot.taskStatusFor)
       directoryRevision = renewed
         ? snapshot.revision
@@ -1534,13 +1564,6 @@ export function createAccountWorkbenchBrowser(
       const published = directory.publish(snapshot, cursor, renewed);
       if (snapshot.taskStatusFor && snapshot.revision > directoryRevision)
         recoverTaskDirectory(snapshot.revision);
-      if (
-        published &&
-        ((!snapshot.taskStatusFor &&
-          directoryMateriallyChanged(before, snapshot)) ||
-          (hostRoot && hostRoot !== knownRoot(hostRoot.target)))
-      )
-        invalidateStartupReadRpcs();
       if (published) publishSelectedAddress();
       return published;
     } catch (error) {
@@ -1609,10 +1632,10 @@ export function createAccountWorkbenchBrowser(
     } finally {
       focusCheck?.abort();
       reconnectCheck?.abort();
+      invalidateScheduleCatalog();
       invalidateStartupReadRpcs();
       owner.abort(reason);
       businessReads.abort();
-      publishScheduleDirectory(null);
       socket?.close();
     }
   }
@@ -1913,6 +1936,7 @@ export function createAccountWorkbenchBrowser(
       ? { workspaceId, employeeInstanceId, threadId }
       : { workspaceId, employeeInstanceId, mode: 'draft' };
     needsRenewal = true;
+    invalidateScheduleCatalog();
     const previousAccount = accountId;
     const selectionSignal = currentNavigation.signal;
     const ended = new AbortController();
@@ -1929,6 +1953,7 @@ export function createAccountWorkbenchBrowser(
       hostRoot = undefined;
       businessReads.abort();
       navigationPeer.controller.abort();
+      invalidateScheduleCatalog();
       invalidateStartupReadRpcs();
       socket?.close();
     }
@@ -2047,6 +2072,7 @@ export function createAccountWorkbenchBrowser(
           accountDirectoryFloor = next.directory.revision;
           navigationPeer.controller.abort();
           socket?.close();
+          invalidateScheduleCatalog();
           invalidateStartupReadRpcs();
           invalidateDelegationReads();
           catalogFocus?.stop.abort();
@@ -2077,6 +2103,7 @@ export function createAccountWorkbenchBrowser(
     reconnectCheck?.abort();
     const check = new AbortController();
     reconnectCheck = check;
+    invalidateScheduleCatalog();
     invalidateStartupReadRpcs();
     try {
       if (replaced) await renewAccount();
@@ -4217,8 +4244,22 @@ export function createAccountWorkbenchBrowser(
       active: AbortSignal,
     ): Promise<SettledStartupRpcResult> => {
       active.throwIfAborted();
+      businessReads.signal.throwIfAborted();
+      if (scheduleWrites)
+        throw new DOMException('Schedule write pending', 'AbortError');
       const revision = ++scheduleRead;
+      const current = () =>
+        revision === scheduleRead &&
+        !businessReads.signal.aborted &&
+        scheduleView.isCurrent();
+      const assertCurrent = () => {
+        active.throwIfAborted();
+        businessReads.signal.throwIfAborted();
+        if (!current())
+          throw new DOMException('Schedule read superseded', 'AbortError');
+      };
       try {
+        assertCurrent();
         const response = await request(
           'rpc',
           {
@@ -4227,12 +4268,9 @@ export function createAccountWorkbenchBrowser(
           },
           active,
         );
-        active.throwIfAborted();
+        assertCurrent();
         if (!response.ok) {
-          if (revision === scheduleRead) {
-            publishScheduleDirectory(null);
-            invalidateStartupReadRpcEndpoint('schedule/catalog');
-          }
+          invalidateScheduleCatalog();
           const bodyText = await response.text().catch(() => '');
           active.throwIfAborted();
           return {
@@ -4243,25 +4281,32 @@ export function createAccountWorkbenchBrowser(
           };
         }
         const result = await response.json();
-        active.throwIfAborted();
+        assertCurrent();
         const { scheduleDirectory, ...native } = result;
-        const ok = isOkServerEnvelope(native, message.rpcId);
-        const latest = revision === scheduleRead;
-        if (latest) {
-          publishScheduleDirectory(ok ? scheduleDirectory : null);
-          if (!ok) invalidateStartupReadRpcEndpoint('schedule/catalog');
-          else clearStartupReadRpcCacheEndpoint('schedule/catalog');
-        }
-        if (response.status === 200 && ok && latest) {
+        if (
+          response.status === 200 &&
+          isOkServerEnvelope(native, message.rpcId)
+        ) {
+          // A different RPC key can never replay a catalog against these links.
+          clearStartupReadRpcCacheEndpoint('schedule/catalog');
+          if (
+            !scheduleView.commit(
+              scheduleDirectory,
+              result.result.value,
+              !!manager,
+            )
+          )
+            throw Error('Schedule catalog and directory mismatch');
           return {
             kind: 'ok-envelope',
             status: 200,
             contentType: 'application/json',
             envelope: native,
             leaderRpcId: message.rpcId,
-            canHitCache: () => revision === scheduleRead,
+            canHitCache: current,
           };
         }
+        invalidateScheduleCatalog();
         return {
           kind: 'passthrough',
           status: response.status,
@@ -4274,10 +4319,7 @@ export function createAccountWorkbenchBrowser(
           leaderRpcId: message.rpcId,
         };
       } catch (error) {
-        if (!active.aborted && revision === scheduleRead) {
-          publishScheduleDirectory(null);
-          invalidateStartupReadRpcEndpoint('schedule/catalog');
-        }
+        if (!active.aborted && current()) invalidateScheduleCatalog();
         throw error;
       }
     };
@@ -4693,6 +4735,30 @@ export function createAccountWorkbenchBrowser(
                 ])
               : init.signal,
           );
+        if (
+          fields.endpoint === 'schedule/update' ||
+          fields.endpoint === 'schedule/delete'
+        ) {
+          scheduleWrites++;
+          invalidateScheduleCatalog();
+          return trackRpc(
+            runMutatingWrite(dispatch).finally(() => {
+              scheduleWrites--;
+              invalidateScheduleCatalog();
+            }),
+          );
+        }
+        if (
+          fields.endpoint === 'schedule/list' ||
+          fields.endpoint === 'schedule/history'
+        )
+          return trackRpc(
+            dispatch().then((reply) => {
+              if ([403, 404].includes(reply.status))
+                invalidateScheduleCatalog();
+              return reply;
+            }),
+          );
         return trackRpc(
           isMutatingRpc ? runMutatingWrite(dispatch) : dispatch(),
         );
@@ -4873,6 +4939,7 @@ export function createAccountWorkbenchBrowser(
         if (replacement) {
           navigationPeer.controller.abort();
           clearHistoryCache();
+          invalidateScheduleCatalog();
           navigationPeer = createNavigationPeer();
         }
         const peer = navigationPeer;

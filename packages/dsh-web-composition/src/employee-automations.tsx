@@ -29,7 +29,9 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {} from '@deepseek-ai/dsh-client-ui-schedule/client';
 import {
-  getScheduleDirectory,
+  type getScheduleDirectory,
+  getScheduleSnapshot,
+  hasAccountScheduleDirectory,
   registerScheduleManager,
   subscribeScheduleDirectory,
 } from '../../../apps/web/lib/d-entry/schedule-directory';
@@ -57,6 +59,12 @@ type NativeProps = {
   onRetry(): Promise<void>;
   t(key: string, ...values: unknown[]): string;
 };
+
+function panelSchedule(manager: boolean, snapshot = getScheduleSnapshot()) {
+  if (manager && hasAccountScheduleDirectory() && !snapshot?.catalog?.manager)
+    return null;
+  return snapshot;
+}
 
 function showEmployeeLabels(
   root: HTMLElement,
@@ -113,19 +121,20 @@ function wrapSchedule(
 ) {
   return function EmployeeSchedule(input: object) {
     const props = input as NativeProps;
-    const directory = useSyncExternalStore(
+    const snapshot = useSyncExternalStore(
       subscribeScheduleDirectory,
-      getScheduleDirectory,
+      getScheduleSnapshot,
     );
+    const schedule = panelSchedule(manager, snapshot);
+    const directory = schedule?.directory;
     const [choosing, setChoosing] = useState(false);
     const { ignoreEscape } = useEmployeeDialogKeyboard(choosing);
     const picker = useEmployeeDialogLayer(() => setChoosing(false), choosing);
     const [failure, setFailure] = useState(false);
-    const [managerReadFinished, setManagerReadFinished] = useState(false);
     const [readingEmployees, setReadingEmployees] = useState(false);
     const container = useRef<HTMLDivElement>(null);
     const firstChoice = useRef<HTMLButtonElement>(null);
-    const choosingIntent = useRef<(() => boolean) | null>(null);
+    const choosingIntent = useRef<AbortSignal | null>(null);
     const newTaskPending = useRef<AbortController | null>(null);
     const directoryRead = useRef<Promise<void>>(undefined);
     const readDirectory = useCallback(() => {
@@ -144,7 +153,6 @@ function wrapSchedule(
     const employees = new Map(
       directory?.employees.map((employee) => [employee.id, employee]),
     );
-    const tasks = new Map(directory?.tasks.map((row) => [row.id, row]));
     const links = new Map(directory?.tasks.map((row) => [row.sessionId, row]));
     const projected = {
       ...sessions,
@@ -170,7 +178,7 @@ function wrapSchedule(
           : undefined,
       };
     }
-    useEffect(() => {
+    useLayoutEffect(() => {
       if (manager && container.current && directory)
         return showEmployeeLabels(container.current, directory);
     }, [directory]);
@@ -185,23 +193,36 @@ function wrapSchedule(
       // once the manager is mounted even when its first response is pending.
       queueMicrotask(() => {
         if (mounted)
-          void readDirectory().then(
-            () => {
-              if (mounted) setManagerReadFinished(true);
-            },
-            () => {
-              if (mounted) setFailure(true);
-            },
-          );
+          void readDirectory().catch(() => {
+            if (mounted) setFailure(true);
+          });
       });
       return () => {
         mounted = false;
       };
     }, [readDirectory]);
 
+    useEffect(() => {
+      if (
+        manager &&
+        hasAccountScheduleDirectory() &&
+        !schedule &&
+        catalog.status === 'ready'
+      )
+        void readDirectory().catch(() => setFailure(true));
+    }, [schedule, catalog.status, readDirectory]);
+
     useEffect(() => () => newTaskPending.current?.abort(), []);
+    useLayoutEffect(() => {
+      const intent = choosingIntent.current;
+      if (!choosing || !intent) return;
+      const close = () => setChoosing(false);
+      if (intent.aborted || !directory) close();
+      else intent.addEventListener('abort', close, { once: true });
+      return () => intent.removeEventListener('abort', close);
+    }, [choosing, directory]);
     function start() {
-      if (newTaskPending.current) return;
+      if (newTaskPending.current || choosing) return;
       const intent = new AbortController();
       const navigationSignal = beginNavigation();
       const isCurrent = () => !navigationSignal.aborted;
@@ -216,18 +237,19 @@ function wrapSchedule(
         complete();
       };
       navigationSignal.addEventListener('abort', superseded, { once: true });
-      const ready =
-        directoryRead.current ?? (directory ? undefined : readDirectory());
+      const ready = panelSchedule(manager)?.directory
+        ? undefined
+        : readDirectory();
       if (ready) setReadingEmployees(true);
       void (ready ?? Promise.resolve())
         .then(
           () => {
             if (intent.signal.aborted || !isCurrent()) return;
-            const people = getScheduleDirectory()?.employees ?? [];
+            const people = panelSchedule(manager)?.directory.employees ?? [];
             setFailure(people.length === 0);
             if (people.length === 1) navigation.create(people[0]!);
             else if (people.length > 1) {
-              choosingIntent.current = isCurrent;
+              choosingIntent.current = navigationSignal;
               setChoosing(true);
             }
           },
@@ -247,25 +269,34 @@ function wrapSchedule(
     const oversized = directory?.employees.filter(
       ({ snapshotTooLarge }) => snapshotTooLarge,
     );
+    const panelCatalog = hasAccountScheduleDirectory()
+      ? {
+          ...catalog,
+          records: schedule?.catalog?.records ?? [],
+          status: schedule?.catalog
+            ? 'ready'
+            : catalog.status === 'error'
+              ? 'error'
+              : 'loading',
+        }
+      : manager
+        ? {
+            ...catalog,
+            records: catalog.records.filter(({ id }) =>
+              directory?.tasks.some((task) => task.id === id),
+            ),
+          }
+        : catalog;
     const native = (
       <Native
         {...props}
         useSessions={(select) => select(projected)}
-        useCatalog={(select) =>
-          select(
-            manager
-              ? {
-                  ...catalog,
-                  records: directory
-                    ? catalog.records.filter(({ id }) => tasks.has(id))
-                    : [],
-                }
-              : catalog,
-          )
-        }
+        useCatalog={(select) => select(panelCatalog)}
         onOpenSession={(id) => {
-          const link = links.get(id);
-          const employee = link && employees.get(link.employeeId);
+          const current = panelSchedule(manager)?.directory;
+          const link = current?.tasks.find(({ sessionId }) => sessionId === id);
+          const employee =
+            link && current?.employees.find(({ id }) => id === link.employeeId);
           if (link?.threadId && employee)
             navigation.open(employee, link.threadId);
           else setFailure(true);
@@ -284,10 +315,7 @@ function wrapSchedule(
       <>
         {manager ? (
           <div className={styles.panel} ref={container}>
-            {((managerReadFinished &&
-              (!!offline?.length || !!oversized?.length) &&
-              catalog.status !== 'loading') ||
-              failure) && (
+            {offline?.length || oversized?.length || failure ? (
               <div className={styles.noticeColumn}>
                 <div className={styles.notice} role="status">
                   <Badge className={styles.warningTag}>
@@ -317,7 +345,7 @@ function wrapSchedule(
                   </Button>
                 </div>
               </div>
-            )}
+            ) : null}
             {native}
           </div>
         ) : (
@@ -363,9 +391,16 @@ function wrapSchedule(
                     startIcon={<IconUserOutlineRegular />}
                     endIcon={<IconChevronRightOutlineRegular />}
                     onClick={() => {
+                      const intent = choosingIntent.current;
+                      choosingIntent.current = null;
                       setChoosing(false);
-                      if (choosingIntent.current?.())
-                        navigation.create(employee);
+                      if (!intent || intent.aborted) return;
+                      const current = panelSchedule(
+                        manager,
+                      )?.directory.employees.find(
+                        ({ id }) => id === employee.id,
+                      );
+                      if (current) navigation.create(current);
                     }}
                   >
                     <span>{employee.name}</span>
