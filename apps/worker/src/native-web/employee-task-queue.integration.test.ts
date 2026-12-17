@@ -82,6 +82,7 @@ import {
   changeReferencePublication,
   createChatSession,
   createDEntryAccountHostStore,
+  DEntryDraftPromptConflict,
   createDEntryCutoverGateStore,
   findExistingDEntryAccountThread,
   listChatSessions,
@@ -1488,6 +1489,66 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }),
     30_000,
   );
+
+  it('rejects a new draft after Team revocation and preserves an exact prior admission', async () => {
+    const f = await setup();
+    const { db } = isolated;
+    const employee = await requireEmployeePanelsAccess(f.context, f.a, db);
+    await changeTeamTaskPlugin(
+      f.context,
+      employee,
+      {
+        operation: 'install',
+        revision: 0,
+        employeeIds: [f.a.employeeInstanceId],
+      },
+      signal,
+      db,
+    );
+    const grantEpoch = await db.begin((tx) => readTeamTaskPluginGrant(tx, f.a));
+    if (!grantEpoch) throw Error('Missing Team grant');
+    const request = {
+      requestId: 'draft-original',
+      input: { text: 'draft body' },
+    };
+    const preferences = {
+      guardFirstPrompt: true as const,
+      admittedTeamIntent: {
+        rootSessionId: f.a.nativeSessionId,
+        enabled: true as const,
+        grantEpoch,
+        preferenceRevision: 1,
+      },
+      draft: { team: { enabled: true, grantEpoch, revision: 1 } },
+    };
+    const admit = (input = request) =>
+      f.queue.enqueuePrompt(
+        f.context,
+        f.a,
+        input,
+        signal,
+        undefined,
+        preferences,
+      );
+    const original = await admit();
+    await changeTeamTaskPlugin(
+      f.context,
+      employee,
+      { operation: 'uninstall', revision: 1 },
+      signal,
+      db,
+    );
+    await expect(
+      admit({ ...request, requestId: 'draft-after-revocation' }),
+    ).rejects.toBeInstanceOf(DEntryDraftPromptConflict);
+    await expect(admit()).resolves.toEqual(original);
+    await expect(
+      admit({ ...request, input: { text: 'different body' } }),
+    ).rejects.toThrow('D_ENTRY_TASK_REQUEST_CONFLICT');
+    expect(
+      await db`select request_id from allrice_d_entry_task_queue where person_id=${f.a.personId}`,
+    ).toEqual([{ request_id: 'draft-original' }]);
+  });
 
   async function verifyTeamFirstWrite(
     f: Awaited<ReturnType<typeof setup>>,

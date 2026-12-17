@@ -189,7 +189,7 @@ export function bindEmployeeNewSessionGuide(
       sources.brandEmployees,
       signal,
       (brandInstalled, status) =>
-        update({ brandInstalled, ...(status && { brandStatus: status }) }),
+        update({ brandInstalled, brandStatus: status }),
       (brandMedia) => update({ brandMedia }),
       {
         current() {
@@ -212,7 +212,7 @@ export function bindEmployeeNewSessionGuide(
         update({
           teamInstalled,
           teamAllowed,
-          ...(status && { teamStatus: status }),
+          teamStatus: status,
         }),
       visibility,
       false,
@@ -225,15 +225,14 @@ export function bindEmployeeNewSessionGuide(
         update({
           subagentInstalled,
           subagentAllowed,
-          ...(status && { subagentStatus: status }),
+          subagentStatus: status,
         }),
       visibility,
     );
     sources.watchIndustry(
       scope,
       signal,
-      (industry, status) =>
-        update({ industry, ...(status && { industryStatus: status }) }),
+      (industry, status) => update({ industry, industryStatus: status }),
       visibility,
     );
   });
@@ -289,13 +288,22 @@ export function bindEmployeeNewSessionGuide(
     watchDraftTeam(
       target: VocationalSkillScope,
       signal: AbortSignal,
-      publish: (allowed: boolean) => void,
+      publish: (allowed: boolean | undefined) => void,
     ) {
       const scoped = sources.catalogScope(target, signal);
       if (!scoped) return;
       const stop = cache.watch(scoped.key, scoped.signal, target);
-      const report = () =>
-        publish(cache.get(scoped.key, scoped.signal).teamAllowed);
+      const report = () => {
+        const { teamStatus, teamAllowed } = cache.get(
+          scoped.key,
+          scoped.signal,
+        );
+        publish(
+          teamStatus === 'ready' || teamStatus === 'denied'
+            ? teamAllowed
+            : undefined,
+        );
+      };
       const off = cache.subscribe(report);
       signal.addEventListener(
         'abort',

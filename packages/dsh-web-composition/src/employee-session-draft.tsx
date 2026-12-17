@@ -160,10 +160,27 @@ export function EmployeeSessionDraftView({
   useLayoutEffect(() => {
     if (draft.signal.aborted || input.busy) return;
     const editor = field.current;
-    editor?.focus({ preventScroll: true });
-    const range = draft.selection;
-    if (range)
-      editor?.setSelectionRange(range.start, range.end, range.direction);
+    if (!editor) return;
+    const previous = document.activeElement;
+    const focus = () => {
+      editor.focus({ preventScroll: true });
+      const range = draft.selection;
+      if (range)
+        editor.setSelectionRange(range.start, range.end, range.direction);
+    };
+    focus();
+    // A sidebar collapse can restore the old button's focus in this commit.
+    const frame = requestAnimationFrame(() => {
+      if (
+        editor.isConnected &&
+        !draft.signal.aborted &&
+        !draft.snapshot().busy &&
+        (document.activeElement === previous ||
+          document.activeElement === document.body)
+      )
+        focus();
+    });
+    return () => cancelAnimationFrame(frame);
   }, [draft, input.busy, input.focusRequest]);
 
   const editable = () => !draft.signal.aborted && !draft.snapshot().busy;
@@ -356,13 +373,7 @@ export function EmployeeSessionDraftView({
                   const model = input.models.find(
                     (option) => option.key === key,
                   );
-                  if (model)
-                    draft.patch({
-                      model:
-                        model.key === input.currentModel?.key
-                          ? undefined
-                          : model,
-                    });
+                  if (model) draft.patch({ model });
                 }}
               >
                 <SelectTrigger aria-label="选择模型">

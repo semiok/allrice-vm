@@ -10,6 +10,7 @@ import { EmployeeAccentColorSchema } from './employee-colors.ts';
 import { UuidSchema } from './common.ts';
 import { DEntryAccountWorkbenchRootSchema } from './d-entry-employee-session.ts';
 import {
+  DEntryDraftModelSchema,
   DEntryTaskQueueStateSchema,
   DEntryTaskSteerRequestSchema,
 } from './d-entry-task-queue.ts';
@@ -204,6 +205,9 @@ export const accountAntCollabEndpointSchema = z.enum([
   'allrice-ant-collab/set',
 ]);
 
+export const accountModelSelectionRevisionHeader =
+  'x-allrice-model-selection-revision';
+
 export const accountDraftModelCatalogEndpoint = 'allrice-draft/model-catalog';
 export const accountDraftModelCatalogInput = z.strictObject({
   workspaceId: UuidSchema,
@@ -245,6 +249,7 @@ export const accountRpcSchema = z
     teamThreadId: UuidSchema.optional(),
     promptReceipt: z.strictObject({ taskId: UuidSchema.optional() }).optional(),
     draftTeam: accountAntCollabStateSchema.optional(),
+    draftModel: DEntryDraftModelSchema.optional(),
     envelope: z.string().max(accountPromptMaxEnvelopeBytes),
   })
   .refine(
@@ -252,8 +257,8 @@ export const accountRpcSchema = z
       promptReceipt === undefined || endpoint === 'session/prompt',
   )
   .refine(
-    ({ endpoint, promptReceipt, draftTeam }) =>
-      draftTeam === undefined ||
+    ({ endpoint, promptReceipt, draftTeam, draftModel }) =>
+      (draftTeam === undefined && draftModel === undefined) ||
       (endpoint === 'session/prompt' && !promptReceipt),
   )
   .refine(

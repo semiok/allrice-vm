@@ -12001,13 +12001,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const pickerBeforeDefaultSend = await savedEmployeeChoices();
               await taskQueue.configureAccount(viewerId, 2);
               const draftRuntime = startDraftPromptRuntime();
+              let failedReceiptReads = 0;
               const holdFirst = async (route: Route) => {
                 const body = route.request().postDataJSON();
-                if (body.endpoint !== 'session/prompt' || body.promptReceipt)
-                  return route.fallback();
+                if (body.endpoint !== 'session/prompt') return route.fallback();
                 const { request } = JSON.parse(body.envelope).payload.args;
                 if (request.sessionId !== recovered.nativeSessionId)
                   return route.fallback();
+                if (body.promptReceipt) {
+                  failedReceiptReads++;
+                  return route.fulfill({ status: 503 });
+                }
                 nativePrompts++;
                 expect(request.content).toEqual([{ type: 'text', text }]);
                 expect(
@@ -12018,7 +12022,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ).toBe(true);
                 promptArrived.resolve(route);
                 await releasePrompt.promise;
-                return route.fallback();
+                const first = await route.fetch();
+                expect([200, 202]).toContain(first.status());
+                const [ticket] = await db<{ id: string }[]>`
+                  select id from allrice_d_entry_task_queue
+                  where request_id=${request.requestId} and native_session_id=${request.sessionId}
+                `;
+                expect(ticket?.id).toEqual(expect.any(String));
+                return route.fulfill({
+                  status: 202,
+                  json: { taskId: ticket!.id, requestId: request.requestId },
+                });
               };
               await page.route(teamRpcUrl, holdFirst);
               try {
@@ -12105,7 +12119,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ).toBe(0);
                 const nativeEditor = editor(recovered);
                 await expect.poll(() => nativeEditor.isEditable()).toBe(true);
-                await nativeEditor.focus();
+                await expect.poll(() => failedReceiptReads).toBeGreaterThan(0);
+                await expect
+                  .poll(() =>
+                    nativeEditor.evaluate(
+                      (node) => node === document.activeElement,
+                    ),
+                  )
+                  .toBe(true);
                 const renamed = '已核对的清单';
                 await renameAccountSessionFromConversation(page, renamed);
                 await recoveredRow
@@ -12925,6 +12946,36 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             return route.fallback();
           };
+          const rejectStaleModel = async (route: Route) => {
+            const body = route.request().postDataJSON();
+            if (
+              body.endpoint !== 'session/prompt' ||
+              body.promptReceipt ||
+              !body.draftModel
+            )
+              return route.fallback();
+            const { request } = JSON.parse(body.envelope).payload.args;
+            const refused = await route.fetch({
+              postData: {
+                ...body,
+                draftModel: {
+                  ...body.draftModel,
+                  revision: body.draftModel.revision + 1,
+                },
+              },
+            });
+            expect(await refused.json()).toMatchObject({
+              result: {
+                ok: false,
+                error: { message: 'ENTRY_PROMPT_NOT_ACCEPTED' },
+              },
+            });
+            expect(
+              await db`select id from allrice_d_entry_task_queue where request_id=${request.requestId}`,
+            ).toEqual([]);
+            return route.fallback();
+          };
+          await page.route(teamRpcUrl, rejectStaleModel);
           await page.route(selectUrl, denyFirst);
           try {
             await offDraft.getByRole('button', { name: '发送消息' }).click();
@@ -12983,6 +13034,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(
             antPreferences.get(offRoot.nativeSessionId)?.enabled ?? false,
           ).toBe(false);
+          await page.unroute(teamRpcUrl, rejectStaleModel);
           await offRuntime.close();
           phase = 'draft-zero-history';
           const zeroName = '新入职科研助理';

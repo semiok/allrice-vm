@@ -431,3 +431,54 @@ it('ends the shared intent on direct cancellation or recovery of the exact durab
     expect(mark).toHaveBeenLastCalledWith(root, 'accepted', 'lost'),
   );
 });
+
+it('continues checking a failed ticket without a native refusal, then accepts only the original receipt', async () => {
+  const blankState = vi.fn();
+  const { tracker, root } = fixture(blankState);
+  tracker.begin(root, 'original', '保存这条问题');
+  const transport = Promise.withResolvers<Response>();
+  const dispatch = tracker.dispatch(
+    root,
+    'original',
+    'rpc',
+    () => transport.promise,
+  );
+  tracker.restore(root, {
+    requestId: 'original',
+    text: '保存这条问题',
+    state: 'failed',
+    nativeAccepted: false,
+  });
+  expect(tracker.read(root)?.phase).toBe('checking');
+  expect(tracker.draftReceipt(root, 'original')).toBeUndefined();
+  expect(tracker.begin(root, 'retry', '原请求仍在核对')).toBe(false);
+  expect(blankState).not.toHaveBeenCalledWith(root, 'retired', 'original');
+  tracker.observed(root, 'original');
+  expect(tracker.draftReceipt(root, 'original')).toBe('accepted');
+  expect(tracker.draftReceipt(root, 'another')).toBeUndefined();
+  transport.resolve(new Response(null, { status: 503 }));
+  await dispatch;
+  expect(tracker.draftReceipt(root, 'original')).toBe('accepted');
+});
+
+it('distinguishes a confirmed cancellation from rejection and allows a fresh attempt', async () => {
+  const { tracker, root } = fixture();
+  tracker.begin(root, 'original', '被取消的问题');
+  await tracker.dispatch(root, 'original', 'rpc', async () =>
+    Response.json({
+      type: 'server-response',
+      rpcId: 'rpc',
+      result: { ok: false, error: { message: 'ENTRY_TASK_CANCELLED' } },
+    }),
+  );
+  expect(tracker.read(root)).toBeUndefined();
+  expect(tracker.draftReceipt(root, 'original')).toBe('cancelled');
+  tracker.restore(root, {
+    requestId: 'original',
+    text: '被取消的问题',
+    state: 'queued',
+    nativeAccepted: false,
+  });
+  expect(tracker.read(root)).toBeUndefined();
+  expect(tracker.begin(root, 'retry', '新首问')).toBe(true);
+});

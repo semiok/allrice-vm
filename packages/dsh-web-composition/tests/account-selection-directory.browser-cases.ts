@@ -1317,6 +1317,84 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       }
     }, 30_000);
 
+    it('restores the attempted draft after another session wins the navigation', async () => {
+      const { page, bootstrap, third, interceptSelect } = await open(
+        undefined,
+        true,
+      );
+      const entered = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      const sidebar = page.locator('#chat-sidebar');
+      const plus = sidebar.getByRole('button', {
+        name: '和 ' + name.b + ' 开新会话',
+        exact: true,
+      });
+      try {
+        interceptSelect(async (route) => {
+          const { operationId, selection } = route.request().postDataJSON();
+          if (operationId) {
+            entered.resolve();
+            await release.promise;
+            await route.fulfill({ status: 503 }).catch(() => {});
+            return;
+          }
+          await route.fulfill({
+            json: {
+              threadId: selection.threadId,
+              directory: bootstrap.directory,
+            },
+          });
+        });
+        await plus.click();
+        const local = localSessionDraft(page);
+        const editor = local.getByRole('textbox');
+        const text = '切换历史会话时保留本次提交。';
+        await editor.fill(text);
+        await local.locator('input[type=file]').setInputFiles({
+          name: 'draft-proof.txt',
+          mimeType: 'text/plain',
+          buffer: Buffer.from('attachment remains in the draft'),
+        });
+        await editor.evaluate((node: HTMLTextAreaElement) =>
+          node.setSelectionRange(2, 5, 'backward'),
+        );
+        await local.getByRole('button', { name: '发送消息' }).click();
+        await entered.promise;
+        await local
+          .locator('[data-allrice-draft-pending]')
+          .getByText(text)
+          .waitFor();
+        const group = sidebar.getByRole('region', {
+          name: name.c,
+          exact: true,
+        });
+        await group.getByText(name.c, { exact: true }).click();
+        await sidebar
+          .locator(`[data-row-key="session:${third.root.threadId}"]`)
+          .click();
+        await page.waitForFunction(
+          (thread) => window.__f0.selection().thread === thread,
+          third.root.threadId,
+        );
+        release.resolve();
+        await plus.click();
+        expect(await editor.inputValue()).toBe(text);
+        await local.getByText('draft-proof.txt', { exact: true }).waitFor();
+        await expect
+          .poll(() =>
+            editor.evaluate((node: HTMLTextAreaElement) => [
+              node.selectionStart,
+              node.selectionEnd,
+              node.selectionDirection,
+            ]),
+          )
+          .toEqual([2, 5, 'backward']);
+      } finally {
+        release.resolve();
+        await page.close();
+      }
+    }, 30_000);
+
     it('keeps the draft outside history and preserves the mobile composer geometry', async () => {
       const { page, third, calls } = await open(undefined, true);
       const sidebar = page.locator('#chat-sidebar');

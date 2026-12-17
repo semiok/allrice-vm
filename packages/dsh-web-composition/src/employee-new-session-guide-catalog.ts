@@ -260,7 +260,6 @@ export function watchGuidePluginInstallation(
   let reading: AbortController | undefined;
   let stale = true;
   let installed = false;
-  let settled = false;
   async function refresh() {
     if (signal.aborted || !stale || !visibility.current()) return;
     stale = false;
@@ -271,7 +270,6 @@ export function watchGuidePluginInstallation(
       const plugin = await client.request(scope, attempt);
       if (!attempt.aborted) {
         installed = plugin.installed;
-        settled = true;
         publish(
           installed,
           canUseGuidePlugin(plugin, scope.employeeInstanceId),
@@ -285,11 +283,10 @@ export function watchGuidePluginInstallation(
         [401, 403, 404].includes(error.status)
       ) {
         installed = false;
-        settled = true;
         publish(false, false, 'denied');
       } else {
         stale = true;
-        if (!settled) publish(false, false, 'unavailable');
+        publish(false, false, 'unavailable');
       }
     } finally {
       if (reading === controller) reading = undefined;
@@ -328,7 +325,6 @@ export function watchGuideIndustry(
 ) {
   let reading: AbortController | undefined;
   let stale = true;
-  let settled = false;
   function readEnabled(
     packs: Awaited<ReturnType<typeof readScopedIndustryPacks>>['packs'],
   ) {
@@ -350,7 +346,6 @@ export function watchGuideIndustry(
     try {
       const { packs } = await readScopedIndustryPacks(scope, attempt);
       if (attempt.aborted || !view.current()) return;
-      settled = true;
       publish(
         readEnabled(packs).map((pack) => ({
           id: pack.packId,
@@ -392,11 +387,10 @@ export function watchGuideIndustry(
     } catch (error) {
       if (!attempt.aborted) {
         if (panelReadDenied(error)) {
-          settled = true;
           publish([], 'denied');
         } else {
           stale = true;
-          if (!settled) publish([], 'unavailable');
+          publish([], 'unavailable');
         }
       }
     } finally {

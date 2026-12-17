@@ -16,6 +16,7 @@ import {
   accountAttachmentRequestIdHeader,
   accountDraftModelCatalogEndpoint,
   accountDraftModelCatalogInput,
+  accountModelSelectionRevisionHeader,
   accountFirstEntryRequest,
   accountFirstEntryResult,
   accountPortalDeadlineHeader,
@@ -780,6 +781,7 @@ export async function controlAccountWorkbench(
           operation === 'rpc'
             ? (upstream.headers.get('content-type') ?? 'application/json')
             : 'application/javascript';
+        let selectionRevision: number | undefined;
         if (upstream.headers.get(accountPublicationHeader) === 'catalog') {
           if (!('endpoint' in fields) || !isAccountCatalog(fields.endpoint))
             throw new DataAccessError('authorization_denied');
@@ -800,6 +802,27 @@ export async function controlAccountWorkbench(
           payload = new TextEncoder().encode(JSON.stringify(frame));
         } else {
           const proof = bindBrowserReply(request, upstream, input, fields);
+          if (
+            upstream.ok &&
+            'endpoint' in fields &&
+            fields.endpoint === 'session/selectModel' &&
+            proof
+          ) {
+            const { payload } = z
+              .object({
+                payload: z.object({
+                  args: z.object({
+                    request: z.object({ sessionId: z.string() }),
+                  }),
+                }),
+              })
+              .parse(JSON.parse(fields.envelope));
+            selectionRevision =
+              proof.sources.find(
+                (source) =>
+                  source.nativeSessionId === payload.args.request.sessionId,
+              )?.modelSelectionRevision ?? undefined;
+          }
           if (
             upstream.ok &&
             'endpoint' in fields &&
@@ -831,6 +854,10 @@ export async function controlAccountWorkbench(
             status: upstream.status,
             headers: {
               'content-type': contentType,
+              ...(selectionRevision && {
+                [accountModelSelectionRevisionHeader]:
+                  String(selectionRevision),
+              }),
             },
           }),
           // Prevent Next.js compression middleware from re-chunking the

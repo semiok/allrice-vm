@@ -5,6 +5,7 @@ import type {
   AccountAntCollabState,
   DEntryAccountHostKey,
   DEntryAdmittedTeamIntent,
+  DEntryDraftModel,
   DEntryEmployeeSessionBinding,
   DEntryTaskEnqueue,
   DEntryTaskSteer,
@@ -17,6 +18,7 @@ import {
   DataAccessError,
   databaseErrorCode,
   DEntryAccountHostFenceError,
+  DEntryDraftPromptConflict,
   getDatabase,
   readDEntryTeamReturns,
   subscribeDEntryScopedChanges,
@@ -886,6 +888,7 @@ export function createAccountTaskRuntime(input: {
         lookup?: { taskId?: string };
         deadline?: number;
         draftTeam?: AccountAntCollabState;
+        draftModel?: DEntryDraftModel;
       },
     ) {
       using activeLink = createLinkedAbortSignal([signal, lifetime]);
@@ -925,20 +928,31 @@ export function createAccountTaskRuntime(input: {
             requestId,
             input: args,
           });
-          const enqueue = (admittedTeamIntent?: DEntryAdmittedTeamIntent) =>
+          const enqueue = (
+            admittedTeamIntent?: DEntryAdmittedTeamIntent,
+            replayOnly = false,
+          ) =>
             queue.enqueuePrompt(context, target, submitted, active, undefined, {
               guardFirstPrompt: true,
               admittedTeamIntent,
+              ...(replayOnly || options?.draftTeam || options?.draftModel
+                ? {
+                    draft: {
+                      team: options?.draftTeam,
+                      model: options?.draftModel,
+                      replayOnly,
+                    },
+                  }
+                : {}),
             });
           const read = input.readTeamIntent;
-          if (!read) return options?.draftTeam ? undefined : enqueue();
+          if (!read) return enqueue();
           return withTeamTaskRootPreference(
             binding,
             'readback',
             active,
             async () => {
-              // Retrying an admitted request never depends on the new toggle
-              // or on another Guest preference read. The queue checks the body.
+              // An original ticket does not depend on the current toggle.
               if (
                 await queue.readPromptAcceptance(
                   context,
@@ -948,19 +962,12 @@ export function createAccountTaskRuntime(input: {
                   active,
                 )
               )
-                return enqueue();
-              const team = await read(binding, active);
-              const expected = options?.draftTeam;
-              if (
-                expected &&
-                (team.enabled !== expected.enabled ||
-                  team.grantEpoch !== expected.grantEpoch ||
-                  team.preferenceRevision !== expected.revision)
-              )
-                return;
-              return enqueue(team);
+                return enqueue(undefined, true);
+              return enqueue(await read(binding, active));
             },
           );
+        }).catch((error: unknown) => {
+          if (!(error instanceof DEntryDraftPromptConflict)) throw error;
         });
         if (!task)
           return Response.json({

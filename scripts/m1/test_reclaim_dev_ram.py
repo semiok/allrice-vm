@@ -1,5 +1,4 @@
 import json
-import os
 from pathlib import Path
 import subprocess
 import sys
@@ -26,6 +25,9 @@ job_state() {
     [ ! -f "$DEV/web-exited" ] && echo 'running 11' || echo gone
   elif [ -f "$DEV/worker-exited" ]; then
     echo gone
+  elif [ -e "$DEV/worker-replacement" ] ||
+    { [ "$scenario" = replaced-by-web ] && [ -e "$DEV/web-exited" ]; }; then
+    echo 'running 13'
   elif [ -f "$DEV/worker-exiting" ]; then
     [ "$scenario" = restarted ] && echo 'running 13' || echo loaded
   else
@@ -36,10 +38,12 @@ fake_launchctl() {
   if [ "$1" = print ]; then
     if [ "$scenario" = failed-exit ]; then echo 'last exit code = 1';
     else echo 'last exit code = 0'; fi
+    if [ "$scenario" = replaced-before-bootout ]; then touch "$DEV/worker-replacement"; fi
     return 0
   fi
-  echo "$*"
-  touch "$DEV/worker-exiting"
+  [ "$1" = bootout ] && [ "$2" = "gui/$M1_UID/$WORKER" ] || return 2
+  echo "bootout $WORKER"
+  touch "$DEV/worker-exited"
 }
 stop_job() {
   echo "bootout $1"
@@ -52,9 +56,14 @@ machines() {
 }
 kill() {
   if [ "$1" = -TERM ]; then
-    [ -e "$DEV/worker-exited" ] || return 2
     echo "kill $*"
-    touch "$DEV/vm-terminated"
+    if [ "$2" = 12 ]; then
+      [ -e "$DEV/web-exited" ] || return 2
+      touch "$DEV/worker-exiting"
+    else
+      [ "$2" = 45 ] && [ -e "$DEV/worker-exited" ] || return 2
+      touch "$DEV/vm-terminated"
+    fi
   else
     [ "$1" = -0 ] && [ ! -f "$DEV/worker-exiting" ]
   fi
@@ -91,7 +100,7 @@ class ReclaimDevRamTest(unittest.TestCase):
         ]
         self.assertEqual(actions, [
             'bootout ai.bplabs.allrice40-dev-web',
-            f'kill SIGTERM gui/{os.getuid()}/ai.bplabs.allrice40-dev-worker',
+            'kill -TERM 12',
             'bootout ai.bplabs.allrice40-dev-worker',
             'kill -TERM 45',
             'sleep 3',
@@ -99,11 +108,15 @@ class ReclaimDevRamTest(unittest.TestCase):
         self.assertIn('Dev msb machines: none', result.stdout)
 
     def test_refuses_on_deploy_lock_or_worker_restart(self):
-        for scenario, code in [('locked', 3), ('restarted', 1), ('failed-exit', 1)]:
+        for scenario, code in [('locked', 3), ('restarted', 1), ('failed-exit', 1),
+                               ('replaced-by-web', 1), ('replaced-before-bootout', 1)]:
             with self.subTest(scenario=scenario):
                 result = self.invoke(scenario)
                 self.assertEqual(result.returncode, code, result.stdout + result.stderr)
-                self.assertNotIn('kill -TERM', result.stdout)
+                self.assertNotIn('kill -TERM 45', result.stdout)
+                self.assertNotIn('kill -TERM 13', result.stdout)
+                if scenario == 'replaced-by-web':
+                    self.assertNotIn('kill -TERM 12', result.stdout)
                 self.assertNotIn('bootout ai.bplabs.allrice40-dev-worker', result.stdout)
                 self.assertNotIn('After cleanup', result.stdout)
 
@@ -126,14 +139,18 @@ class ReclaimDevRamTest(unittest.TestCase):
                 vm_id = '00000000-0000-0000-0000-00000000000' + suffix
                 mount = owner / vm_id
                 mount.mkdir()
-                (sockets / vm_id).symlink_to(mount)
+                (mount / 'microsandbox').mkdir()
+                (mount / 'msb-config.json').touch()
+                (sockets / vm_id).symlink_to(mount / 'microsandbox')
             (dev / 'config/person-vm-host.json').write_text(json.dumps({
                 'native': {'binary': str(runtime), 'socketRoot': str(sockets)},
                 'disk': {'root': str(disk)},
             }))
             runner = dev / 'ps-fixture'
             runner.write_text(f'#!{sys.executable}\n' + r'''
-import os, subprocess, sys
+import ctypes, os, struct, subprocess, sys
+from pathlib import Path
+root = Path(__file__).parent
 binary = os.path.join(os.path.dirname(__file__), 'native/msb')
 def process(pid, command, suffix='1', uid=None):
     return '{} {} Wed Dec 16 00:00:00 2026 {}\n'.format(
@@ -148,8 +165,26 @@ subprocess.check_output = lambda *a, **kw: (
     process(48, 'msb /other/bin/msb machine --name') +
     process(49, 'cloudflared /bin/cloudflared tunnel --name') +
     process(50, 'postgres /bin/postgres --name') +
-    process(51, 'msb {} exec --name')
+    process(51, 'msb {} exec --name') +
+    process(52, 'msb {} machine --name', '3') +
+    process(53, 'msb msb machine --name')
 )
+class Kernel:
+    def sysctl(self, mib, n, data, size, _, zero):
+        pid = mib[2]
+        suffix = {46: '2', 52: '3'}.get(pid, '1')
+        vm = '00000000-0000-0000-0000-00000000000' + suffix
+        actual_binary = '/other/bin/msb' if pid == 48 else binary
+        home = root / ('sockets' if pid in (45, 48) else 'other') / vm
+        args = [actual_binary, 'machine', '--name', 'allrice-' + vm]
+        config = root / ('disks' if pid == 45 else 'other') / vm / 'msb-config.json'
+        fields = [actual_binary, '', *args, f'MSB_HOME={home}', f'MSB_CONFIG_PATH={config}', '']
+        evidence = struct.pack('=i', len(args)) + '\0'.join(fields).encode()
+        ctypes.memmove(data, evidence, len(evidence))
+        ctypes.cast(size, ctypes.POINTER(ctypes.c_size_t))[0] = len(evidence)
+        return 0
+
+ctypes.CDLL = lambda *args, **kwargs: Kernel()
 sys.argv.pop(1)
 exec(sys.stdin.read())
 ''')

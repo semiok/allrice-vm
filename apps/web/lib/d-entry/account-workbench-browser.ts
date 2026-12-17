@@ -8,6 +8,9 @@ import {
   accountDraftModelCatalogEndpoint,
   accountDraftModelCatalogResult,
   type AccountAntCollabState,
+  accountModelSelectionRevisionHeader,
+  DEntryDraftModelSchema,
+  type DEntryDraftModel,
   accountPromptPendingSchema,
   accountPreparationResult,
   DEntrySelectionInputSchema,
@@ -1012,10 +1015,17 @@ export function createAccountWorkbenchBrowser(
       }
     | undefined;
   let openingThread: Promise<void> | undefined;
-  const draftPromptTeams = new WeakMap<
+  const draftPrompts = new WeakMap<
     AccountWorkbenchRoot,
-    { requestId: string; state: AccountAntCollabState }
+    {
+      requestId: string;
+      draftTeam?: AccountAntCollabState;
+      draftModel?: DEntryDraftModel;
+    }
   >();
+  const draftModelListeners = new Set<() => void>();
+  const invalidateDraftModels = () =>
+    draftModelListeners.forEach((listener) => listener());
   let teamReads = new AbortController();
   let delegationView = new AbortController();
   let delegationRoot = hostRoot;
@@ -1153,9 +1163,11 @@ export function createAccountWorkbenchBrowser(
         invalidateStartupReadRpcEndpoint('schedule/catalog');
       } else if (item.event === 'api-session/status') {
         invalidateStartupReadRpcEndpoint('session/modelCatalog');
+        invalidateDraftModels();
       }
     } else if (item.type === 'projection' && item.key === 'modelSelection') {
       invalidateStartupReadRpcEndpoint('session/modelCatalog');
+      invalidateDraftModels();
     }
   }
 
@@ -1957,6 +1969,7 @@ export function createAccountWorkbenchBrowser(
         try {
           publishDirectory(next.directory, undefined, newCarrier);
           hostRoot = knownRoot(next.initial);
+          if (newCarrier) invalidateDraftModels();
         } catch {
           cancel('denied');
         }
@@ -3331,6 +3344,10 @@ export function createAccountWorkbenchBrowser(
     initial: bootstrap.initial,
     loginSessionId,
     firstPrompt,
+    subscribeDraftModelCatalog(listener) {
+      draftModelListeners.add(listener);
+      return () => draftModelListeners.delete(listener);
+    },
     async readDraftModelCatalog(args, active) {
       const method = accountDraftModelCatalogEndpoint;
       const rpcId = crypto.randomUUID();
@@ -3357,8 +3374,50 @@ export function createAccountWorkbenchBrowser(
         (frame.result as { value?: unknown }).value,
       );
     },
-    prepareDraftPromptTeam(root, requestId, state) {
-      draftPromptTeams.set(root, { requestId, state });
+    async selectDraftModel(root, selection, active) {
+      if (hostRoot !== root || root.signal.aborted) return;
+      const method = 'session/selectModel';
+      const rpcId = crypto.randomUUID();
+      const reply = await runMutatingWrite(() =>
+        request(
+          'rpc',
+          {
+            endpoint: method,
+            envelope: JSON.stringify({
+              type: 'client-request',
+              rpcId,
+              method,
+              payload: {
+                args: {
+                  request: {
+                    sessionId: root.target.nativeSessionId,
+                    provider: selection.provider,
+                    model: selection.model,
+                    reasoningEffort: selection.reasoningEffort,
+                  },
+                },
+              },
+            }),
+          },
+          active,
+        ),
+      );
+      if (!reply.ok) return;
+      const frame: unknown = await reply.json();
+      active.throwIfAborted();
+      if (!isOkServerEnvelope(frame, rpcId) || hostRoot !== root) return;
+      const { selected } = z
+        .object({ selected: DEntryDraftModelSchema.omit({ revision: true }) })
+        .parse((frame.result as { value?: unknown }).value);
+      return DEntryDraftModelSchema.parse({
+        ...selected,
+        revision: Number(
+          reply.headers.get(accountModelSelectionRevisionHeader),
+        ),
+      });
+    },
+    prepareDraftPrompt(root, requestId, draftTeam, draftModel) {
+      draftPrompts.set(root, { requestId, draftTeam, draftModel });
     },
     get accountId() {
       return accountId;
@@ -4135,12 +4194,10 @@ export function createAccountWorkbenchBrowser(
             }
             const tracked = firstPrompt.read(root);
             const { requestId } = prompt;
-            const preparedTeam = draftPromptTeams.get(root);
-            const draftTeam =
-              preparedTeam?.requestId === requestId
-                ? preparedTeam?.state
-                : undefined;
-            if (draftTeam) draftPromptTeams.delete(root);
+            const prepared = draftPrompts.get(root);
+            const draft =
+              prepared?.requestId === requestId ? prepared : undefined;
+            if (draft) draftPrompts.delete(root);
             if (
               tracked &&
               ['sending', 'checking'].includes(tracked.phase) &&
@@ -4175,7 +4232,10 @@ export function createAccountWorkbenchBrowser(
                   envelope,
                   ...(promptTiming?.id && { timingId: promptTiming.id }),
                   ...(promptReceipt && { promptReceipt }),
-                  ...(!promptReceipt && draftTeam && { draftTeam }),
+                  ...(!promptReceipt &&
+                    draft?.draftTeam && { draftTeam: draft.draftTeam }),
+                  ...(!promptReceipt &&
+                    draft?.draftModel && { draftModel: draft.draftModel }),
                 },
                 caller,
               );
@@ -4234,13 +4294,14 @@ export function createAccountWorkbenchBrowser(
                 payload: { args: { request: prompt } },
               });
               const discovery = AbortSignal.timeout(18_000);
+              // The draft observes the original receipt independently after
+              // the Native RPC wait ends. Don't retain that transport forever.
+              const receiptWait = AbortSignal.any([active, discovery]);
               // A validated 202 already names the durable ticket. The first
               // read can enter the Worker's receipt wait immediately.
               let backoff = taskId === undefined;
               for (;;) {
-                const checking = taskId
-                  ? active
-                  : AbortSignal.any([active, discovery]);
+                const checking = taskId && !draft ? active : receiptWait;
                 let timer: ReturnType<typeof setTimeout> | undefined;
                 try {
                   if (backoff)
@@ -4269,7 +4330,7 @@ export function createAccountWorkbenchBrowser(
                   else void reply.body?.cancel().catch(() => {});
                 } catch (error) {
                   active.throwIfAborted();
-                  if (!taskId && discovery.aborted) {
+                  if (checking.aborted && discovery.aborted) {
                     return Response.json({
                       type: 'server-response',
                       rpcId: envelope.rpcId,
