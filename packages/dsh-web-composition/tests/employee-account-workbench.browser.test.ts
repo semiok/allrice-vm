@@ -78,6 +78,8 @@ import {
   readPlatformModelSettings,
   withDEntryAccountModelPoolDispatch,
   subscribeDEntryEmployeeArchive,
+  subscribeDEntryTaskWakeups,
+  prepareDEntryAccountThread,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
 import { preparePersonNativeWebRoster } from '../../database/src/employees/native-web-roster';
@@ -3633,27 +3635,39 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             Parameters<DEntryAccountDocument['mux']>[0]['publish'] | undefined;
           let unlistedThread: string | undefined;
           const unloadedTitle = '员工会话待载入';
-          const browserDirectory = (): AccountDirectory =>
-            !unlistedThread
-              ? directory
-              : {
-                  ...directory,
-                  workspace: {
-                    ...directory.workspace,
-                    sessions: directory.workspace.sessions.map((session) =>
-                      session.id === unlistedThread
-                        ? { ...session, title: unloadedTitle }
-                        : session,
-                    ),
-                  },
-                  roots: directory.roots.filter(
-                    (root) => root.threadId !== unlistedThread,
-                  ),
-                };
           let fixtureHostThread = directory.roots[0]!.threadId;
+          const browserDirectory = (
+            selected = fixtureHostThread,
+          ): AccountDirectory => {
+            const sessions = directory.workspace.sessions
+              .filter((row) => !row.awaitingFirstPrompt || row.id === selected)
+              .map((row) =>
+                row.id === unlistedThread
+                  ? { ...row, title: unloadedTitle }
+                  : row,
+              );
+            const ids = new Set(sessions.map(({ id }) => id));
+            return {
+              ...directory,
+              workspace: { ...directory.workspace, sessions },
+              roots: directory.roots.filter(
+                (root) =>
+                  ids.has(root.threadId) && root.threadId !== unlistedThread,
+              ),
+            };
+          };
           const focusFixtureRoot = (root: (typeof directory.roots)[number]) => {
             fixtureHostThread = root.threadId;
-            modelCarrier!.setSelection?.(root, directory.revision);
+            const draft = directory.workspace.sessions.some(
+              (row) => row.id === root.threadId && row.awaitingFirstPrompt,
+            );
+            if (draft)
+              modelCarrier!.setSelection?.(
+                root,
+                directory.revision,
+                root.threadId,
+              );
+            else modelCarrier!.setSelection?.(root, directory.revision);
           };
           let benchmarkDocument: DEntryAccountDocument | undefined;
           let fixtureMuxSignal: AbortSignal | undefined;
@@ -3754,15 +3768,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   },
                 }),
               );
-              const { id: threadId } = await createChatSession(
-                context,
-                {
-                  workspaceId,
-                  employeeInstanceId: target.employeeInstanceId,
-                  title: dEntryNewSessionTitle,
-                },
-                { executionGeneration: '4.0', sessionId: operationId },
-              );
+              const threadId = request.draft
+                ? (
+                    await prepareDEntryAccountThread(
+                      next,
+                      selection,
+                      operationId,
+                      signal,
+                      undefined,
+                      'draft',
+                    )
+                  ).chosen.threadId
+                : (
+                    await createChatSession(
+                      context,
+                      {
+                        workspaceId,
+                        employeeInstanceId: target.employeeInstanceId,
+                        title: dEntryNewSessionTitle,
+                      },
+                      { executionGeneration: '4.0', sessionId: operationId },
+                    )
+                  ).id;
               const root = {
                 ...target,
                 threadId,
@@ -3790,11 +3817,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ...previous,
                 id: threadId,
                 title: dEntryNewSessionTitle,
+                ...(request.draft && { awaitingFirstPrompt: true as const }),
               });
               directory.roots.push(root);
               directory.revision++;
               explicitCreates.push(root);
-              const receipt = { threadId, directory };
+              const receipt = {
+                threadId,
+                directory: browserDirectory(threadId),
+              };
               await publish!(receipt, () => focusFixtureRoot(root));
               return receipt;
             },
@@ -3886,6 +3917,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 publishDirectory,
                 publishDirectory,
               );
+              const stopReceipts = subscribeDEntryTaskWakeups(viewerId, {
+                receive({ acceptedThreadId }) {
+                  const row = directory.workspace.sessions.find(
+                    ({ id }) => id === acceptedThreadId,
+                  );
+                  if (!row?.awaitingFirstPrompt || signal.aborted) return;
+                  delete row.awaitingFirstPrompt;
+                  directory.revision++;
+                  void publish(browserDirectory()).catch(() => {});
+                },
+                rescan() {},
+              });
               const ownedFrames = new PassThrough({ objectMode: true });
               const streams = new Set<string>();
               const eventStreams = new Set<string>();
@@ -4001,6 +4044,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 try {
                   await controlled;
                 } finally {
+                  await stopReceipts();
                   await unsubscribe();
                 }
               }
@@ -4227,6 +4271,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     'application/json',
                   );
                 }
+                const receiptThreadId = url.searchParams.get('threadId');
+                const receiptRequestId = url.searchParams.get('requestId');
+                if (receiptThreadId && receiptRequestId)
+                  return send(
+                    JSON.stringify({
+                      receipt: await taskQueue.readPromptReceipt(
+                        context,
+                        receiptThreadId,
+                        receiptRequestId,
+                      ),
+                    }),
+                    'application/json',
+                  );
                 return send(
                   JSON.stringify(
                     await taskQueue.read(
@@ -12144,14 +12201,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const recoveredRow = sessionRow(recovered.threadId);
                 const expectedTitle =
                   Array.from(text).slice(0, 36).join('') + '…';
-                await expect
-                  .poll(async () =>
-                    (await recoveredRow.count())
-                      ? (await recoveredRow.innerText()).split('\n')[0]
-                      : '',
-                  )
-                  .toBe(expectedTitle);
-                await waitForThreadAddress(recovered.threadId);
+                expect(await recoveredRow.count()).toBe(0);
+                expect(
+                  new URL(page.url()).searchParams.get('threadId'),
+                ).not.toBe(recovered.threadId);
                 expect(nativePrompts).toBe(1);
                 const prompt = heldPrompt.request().postDataJSON();
                 const prepared = accountAntCollabStateSchema.parse(
@@ -12176,6 +12229,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ).toEqual([]);
                 releasePrompt.resolve();
                 await expectDraftTeamMode(recovered.nativeSessionId, true);
+                await waitForThreadAddress(recovered.threadId);
+                await expect
+                  .poll(async () =>
+                    (await recoveredRow.count())
+                      ? (await recoveredRow.innerText()).split('\n')[0]
+                      : '',
+                  )
+                  .toBe(expectedTitle);
                 expect(await savedEmployeeChoices()).toEqual(
                   pickerBeforeDefaultSend,
                 );
@@ -13079,9 +13140,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await expect
               .poll(() => explicitCreates.length)
               .toBe(creationsBeforeOff + 1);
-            await page.waitForURL(
-              (url) => url.searchParams.get('threadId') === replayAttempts[0],
-              { waitUntil: 'commit', timeout: 15_000 },
+            expect(await sessionRow(replayAttempts[0]!).count()).toBe(0);
+            expect(new URL(page.url()).searchParams.get('threadId')).not.toBe(
+              replayAttempts[0],
             );
           } finally {
             await page.unroute(selectUrl, denyFirst);
@@ -13125,6 +13186,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .click();
           await modelRetry.click();
           await expectDraftTeamMode(offRoot.nativeSessionId, false);
+          await waitForThreadAddress(offRoot.threadId);
+          await sessionRow(offRoot.threadId).waitFor();
           await expect(
             readDEntryAccountModelSelection(offRoot, db),
           ).resolves.toMatchObject({

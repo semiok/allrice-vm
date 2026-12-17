@@ -1187,6 +1187,99 @@ it.each(['transactional', 'standard'] as const)(
   },
 );
 
+it('publishes a late first-prompt ACK without retaking the selected session', async () => {
+  const connected = deferred<void>();
+  const disconnected = deferred<void>();
+  const delivered = deferred<DEntryAccountDirectory>();
+  const f = await fixture(undefined, undefined, {
+    mux() {
+      connected.resolve();
+      return disconnected.promise;
+    },
+  });
+  const stopTasks = vi.fn(async () => {});
+  vi.mocked(database.subscribeDEntryTaskWakeups).mockReturnValueOnce(stopTasks);
+  vi.mocked(database.subscribeDEntryEmployeeArchive).mockResolvedValueOnce(
+    async () => {},
+  );
+  const original = {
+    ...f.root,
+    threadId: randomUUID(),
+    nativeSessionId: 'draft-native-root',
+  };
+  const initial = f.directory;
+  const accepted = { ...initial, roots: [...initial.roots, original] };
+  const reads = vi.mocked(database.readDEntryAccountDirectory);
+  reads.mockResolvedValueOnce(initial);
+  const connection = new AbortController();
+  const mux = f.document.mux({
+    signal: connection.signal,
+    current: async () => f.context,
+    incoming: (async function* () {})(),
+    async send() {},
+    async publish(result) {
+      const snapshot = await result;
+      if (snapshot.roots.some((root) => root.threadId === original.threadId))
+        delivered.resolve(snapshot);
+    },
+  });
+  try {
+    await connected.promise;
+    const selection = {
+      workspaceId: f.root.workspaceId,
+      employeeInstanceId: f.root.employeeInstanceId,
+    };
+    // A4 acknowledges the draft only after history has taken focus.
+    vi.mocked(database.prepareDEntryAccountThread)
+      .mockResolvedValueOnce({
+        chosen: { ...selection, threadId: original.threadId },
+        identity: { ...f.identity, threadId: original.threadId },
+      })
+      .mockResolvedValueOnce({
+        chosen: { ...selection, threadId: f.root.threadId },
+        identity: f.identity,
+      });
+    f.openWorkbenchRoot.mockResolvedValueOnce(original);
+    reads
+      .mockResolvedValueOnce({ ...initial, roots: [original, f.root] })
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(accepted);
+    await f.document.select(
+      f.context,
+      { selection, operationId: original.threadId, draft: true },
+      f.lifetime,
+    );
+    await f.document.select(
+      f.context,
+      { selection: { ...selection, threadId: f.root.threadId } },
+      f.lifetime,
+    );
+    const wake = vi.mocked(database.subscribeDEntryTaskWakeups).mock
+      .lastCall![1];
+    wake.receive({
+      personId: f.identity.personId,
+      kind: 'receipt',
+      taskId: randomUUID(),
+      acceptedThreadId: original.threadId,
+    });
+    const snapshot = await delivered.promise;
+    expect(snapshot.taskStatusFor).toBeUndefined();
+    expect(snapshot.roots).toEqual([f.root, original]);
+    expect(f.setSelection.mock.calls.map(([root]) => root.threadId)).toEqual([
+      original.threadId,
+      f.root.threadId,
+    ]);
+    expect(reads.mock.lastCall?.[1]).toMatchObject({
+      threadId: f.root.threadId,
+    });
+  } finally {
+    connection.abort();
+    disconnected.resolve();
+    await Promise.allSettled([mux]);
+    await f.owner.close();
+  }
+});
+
 it('waits for an older in-flight directory after the newest reservation fails', async () => {
   const connected = deferred<void>();
   const disconnected = deferred<void>();
@@ -1465,6 +1558,9 @@ it('prepares a second employee once and sets focus only while publishing its own
   const f = await brandMediaFixture();
   try {
     const next = f.anotherEmployee();
+    vi.mocked(database.readDEntryAccountDirectory).mockResolvedValueOnce(
+      f.directory,
+    );
     const previous = await f.document.directory(f.context, f.lifetime);
     f.publish.mockImplementationOnce((view, assertLive) => {
       expect(view.identity).toEqual(next.identity);

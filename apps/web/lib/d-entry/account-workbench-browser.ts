@@ -68,7 +68,10 @@ import {
   sealedProfileBundleFetch,
 } from './profile-download';
 import { z } from 'zod';
-import { createAccountFirstPromptTracker } from './account-first-prompt';
+import {
+  createAccountFirstPromptTracker,
+  readAccountPromptReceipt,
+} from './account-first-prompt';
 import {
   publishScheduleDirectory,
   scheduleManagerSignal,
@@ -386,6 +389,16 @@ export function createAccountBlankIntents() {
           ),
         );
       }).catch(() => {});
+    },
+    readPendingDraft(scope: string, signal: AbortSignal, threadId?: string) {
+      return access(storageKey(scope), signal, (entries) =>
+        entries.find(
+          (entry) =>
+            entry.phase === 'sending' &&
+            entry.requestId &&
+            (!threadId || entry.id === threadId),
+        ),
+      );
     },
     readIntent(
       scope: string,
@@ -1546,6 +1559,27 @@ export function createAccountWorkbenchBrowser(
     );
   }
 
+  function rememberDraftAddress(root: AccountWorkbenchRoot) {
+    if (signal.aborted || hostRoot !== root || pendingAddress?.root !== root)
+      return;
+    const { workspaceId, employeeInstanceId } = root.target;
+    const url = new URL(location.href);
+    if (url.pathname !== '/chatflow/4.0/account') return;
+    url.search = new URLSearchParams({
+      mode: 'draft',
+      workspaceId,
+      employeeInstanceId,
+    }).toString();
+    if (url.href !== location.href) {
+      history.pushState(history.state, '', url);
+      pendingAddress = {
+        ...pendingAddress,
+        replace: true,
+        expectedHref: url.href,
+      };
+    }
+  }
+
   function publishSelectedAddress() {
     if (signal.aborted || !pendingAddress) return;
     const { root, replace, expectedHref } = pendingAddress;
@@ -2178,7 +2212,21 @@ export function createAccountWorkbenchBrowser(
     };
   }
 
-  function blankScope(selection: DEntrySelectionInput) {
+  function draftPromptScope(selection: DEntrySelectionInput) {
+    // A first-prompt receipt belongs to the current login and employee. A
+    // replacement Host can settle it without inheriting native navigation.
+    return JSON.stringify([
+      loginSessionId,
+      viewerId,
+      organizationId,
+      workspaceId,
+      selection.employeeInstanceId,
+      'draft-first-prompt',
+    ]);
+  }
+
+  function blankScope(selection: DEntrySelectionInput, draft?: true) {
+    if (draft) return draftPromptScope(selection);
     const workspace = directory.getDirectory()?.workspace;
     const version =
       workspace &&
@@ -2202,16 +2250,28 @@ export function createAccountWorkbenchBrowser(
     requestId?: string,
     replacedRequestId?: string,
   ) {
-    const scope = blankScope(root.target);
-    if (scope && knownRoot(root.target) === root)
-      return blankIntents.change(
+    const localDraft =
+      draftPrompts.has(root) || awaitingFirstPrompt(root.target.threadId);
+    const scope = blankScope(root.target, localDraft ? true : undefined);
+    if (scope && knownRoot(root.target) === root) {
+      // The login-scoped receipt can outlive the native root. Its readback
+      // still checks current thread and login authority on the server.
+      const persisted = blankIntents.change(
         scope,
         root.target.threadId,
         next,
-        root.signal,
+        localDraft ? signal : root.signal,
         requestId,
         replacedRequestId,
       );
+      if (
+        localDraft &&
+        next === 'sending' &&
+        awaitingFirstPrompt(root.target.threadId)
+      )
+        return persisted.then(() => rememberDraftAddress(root));
+      return persisted;
+    }
     if (next === 'sending')
       return Promise.reject(
         new DOMException('First prompt scope unavailable', 'InvalidStateError'),
@@ -2242,7 +2302,9 @@ export function createAccountWorkbenchBrowser(
     );
     const admission = options.create && whenAdmitted();
     if (admission) await admission;
-    const scope = options.create ? blankScope(selection) : undefined;
+    const scope = options.create
+      ? blankScope(selection, options.draft)
+      : undefined;
     if (options.create && !scope) throw Error('Session creation unavailable');
     const lease = scope && crypto.randomUUID();
     let reusedRoot: AccountWorkbenchRoot | undefined;
@@ -2311,7 +2373,7 @@ export function createAccountWorkbenchBrowser(
       createId?: string,
     ) {
       const reply = await withTicket((navigation) => {
-        if (createId && scope !== blankScope(target))
+        if (createId && scope !== blankScope(target, options.draft))
           throw new DOMException(
             'Session creation scope changed',
             'NotAllowedError',
@@ -3471,6 +3533,49 @@ export function createAccountWorkbenchBrowser(
     subscribeDraftModelCatalog(listener) {
       draftModelListeners.add(listener);
       return () => draftModelListeners.delete(listener);
+    },
+    async readDraftReceipt(selection, caller, threadId) {
+      if (!directory.isWorkspace(selection)) return;
+      const active = AbortSignal.any([caller, signal]);
+      const scope = draftPromptScope(selection);
+      const saved = await blankIntents.readPendingDraft(
+        scope,
+        active,
+        threadId,
+      );
+      const requestId = saved?.requestId;
+      if (!saved || !requestId) return;
+      const reading = AbortSignal.any([active, AbortSignal.timeout(4000)]);
+      const result = await readAccountPromptReceipt(
+        {
+          threadId: saved.id,
+          personId: viewerId,
+          organizationId,
+          workspaceId,
+          loginSessionId,
+        },
+        requestId,
+        reading,
+      ).catch(() => undefined);
+      active.throwIfAborted();
+      const receipt = result?.receipt;
+      const state = result?.withdrawn
+        ? 'withdrawn'
+        : receipt?.nativeAccepted
+          ? 'accepted'
+          : receipt?.nativeNotAccepted || receipt?.state === 'cancelled'
+            ? 'rejected'
+            : 'checking';
+      if (state !== 'checking')
+        await blankIntents.change(
+          scope,
+          saved.id,
+          state === 'accepted' ? 'accepted' : 'retired',
+          active,
+          requestId,
+        );
+      if (state === 'accepted') await readDirectory(active);
+      return { threadId: saved.id, state };
     },
     async readDraftModelCatalog(args, active) {
       const method = accountDraftModelCatalogEndpoint;

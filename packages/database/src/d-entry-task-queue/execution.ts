@@ -303,6 +303,8 @@ export function createExecutionMethods(
                 ? 'receipt'
                 : 'observe',
           taskId: row.id,
+          ...(acknowledged &&
+            row.source === 'prompt' && { acceptedThreadId: row.thread_id }),
         });
       return row;
     });

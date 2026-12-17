@@ -7271,6 +7271,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(
       await f.queue.unsent(f.initial, firstAttempt, false, randomUUID()),
     ).toBe(true);
+    await expect(
+      f.queue.readPromptReceipt(f.context, thread.threadId, rejected.requestId),
+    ).resolves.toMatchObject({
+      requestId: rejected.requestId,
+      nativeNotAccepted: true,
+      nativeAccepted: false,
+    });
     async function expectUnpublished() {
       const fresh = await directory();
       expect(fresh.workspace.sessions.map(({ id }) => id)).not.toContain(
@@ -7295,6 +7302,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(task.id).toBe(retry.id);
     const armed = (await f.queue.arm(f.initial, task, 'dispatch'))!;
     await expectUnpublished();
+    const readOriginal = () =>
+      f.queue.readPromptReceipt(f.context, thread.threadId, retry.requestId);
+    await expect(readOriginal()).resolves.toEqual({
+      requestId: retry.requestId,
+      state: 'dispatching',
+      nativeAccepted: false,
+    });
     expect(await f.queue.accepted(f.initial, armed, acceptance(armed))).toBe(
       true,
     );
@@ -7309,6 +7323,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(
       await isolated.db`select id from allrice_chat_sessions where id=${operationId}`,
     ).toHaveLength(1);
+    await expect(readOriginal()).resolves.toMatchObject({
+      requestId: retry.requestId,
+      nativeAccepted: true,
+    });
+    await isolated.db`update allrice_sessions set revoked_at=clock_timestamp()
+      where id=${f.context.sessionId}`;
+    await expect(readOriginal()).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
   });
 
   it('opens and binds a DSH-family thread after cutover, independently of the Host generation', async (test) => {

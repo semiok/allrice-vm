@@ -1119,6 +1119,7 @@ export function createStageAAccountWorkbenchOwner(input: {
       let revision = 0;
       let selectionOrder = 0;
       let publishedRevision = 0;
+      let publishedThreadIds = new Set<string>();
       const directoryReads = new Set<Promise<void>>();
       function reserveDirectoryRevision() {
         const gate = createAttemptWaitSignal();
@@ -1345,6 +1346,11 @@ export function createStageAAccountWorkbenchOwner(input: {
         if (snapshot.revision <= publishedRevision) return;
         carrier.didPublishDirectory?.(snapshot);
         publishedRevision = snapshot.revision;
+        publishedThreadIds = new Set(
+          snapshot.workspace.sessions
+            .filter((row) => !row.awaitingFirstPrompt)
+            .map(({ id }) => id),
+        );
       }
 
       async function archiveShortcut(
@@ -1922,7 +1928,7 @@ export function createStageAAccountWorkbenchOwner(input: {
                     refreshAgain = false;
                     // A newer directory or selection invalidated this read.
                     // Recover the same wake on its current grants and revision.
-                    if (discoverNewThread && !activeSelection.threadId) {
+                    if (discoverNewThread) {
                       discoverNewThread = false;
                       await publishDirectory();
                     } else {
@@ -1943,8 +1949,14 @@ export function createStageAAccountWorkbenchOwner(input: {
                 });
             };
             const stopTasks = subscribeDEntryTaskWakeups(identity.personId, {
-              receive({ kind }) {
-                if (kind === 'receipt' && !activeSelection.threadId)
+              receive({ kind, acceptedThreadId }) {
+                // An A4 ACK can publish a draft after the user has switched
+                // away. The wake is a lookup hint; the full directory
+                // still checks the current release and ownership.
+                if (
+                  acceptedThreadId &&
+                  !publishedThreadIds.has(acceptedThreadId)
+                )
                   discoverNewThread = true;
                 if (
                   kind === 'receipt' ||

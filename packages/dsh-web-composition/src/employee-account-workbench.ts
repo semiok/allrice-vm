@@ -192,6 +192,17 @@ export interface EmployeeAccountWorkbenchPort {
     model?: DEntryDraftModel,
   ): void;
   subscribeDraftModelCatalog?(listener: () => void): () => void;
+  readDraftReceipt?(
+    selection: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
+    signal: AbortSignal,
+    threadId?: string,
+  ): Promise<
+    | {
+        threadId: string;
+        state: 'checking' | 'accepted' | 'rejected' | 'withdrawn';
+      }
+    | undefined
+  >;
   blankCreationIntent?(
     root: AccountWorkbenchRoot,
   ): Promise<BlankCreationPhase | undefined>;
@@ -384,6 +395,7 @@ export function bindEmployeeAccountWorkbench(
         stop: AbortController;
         authority: AbortSignal;
         preparation?: AbortController;
+        recovery?: Promise<void>;
         modelRead?: number;
         modelAccount?: string;
         threadId?: string;
@@ -921,7 +933,9 @@ export function bindEmployeeAccountWorkbench(
           renderGuide: (input) => guideCatalog?.renderDraft(input),
           send: () => void sendDraft(owner),
           checkReceipt: () => {
-            if (owner.opening)
+            if (owner.view.snapshot().checkingReceipt && !owner.releasePending)
+              void recoverDraftReceipt(owner);
+            else if (owner.opening)
               void port.firstPrompt?.reconcile(
                 owner.opening,
                 owner.view.signal,
@@ -1027,6 +1041,8 @@ export function bindEmployeeAccountWorkbench(
             owner.view.focus();
           }
           publish();
+          if (owner.view.snapshot().checkingReceipt && !owner.releasePending)
+            void recoverDraftReceipt(owner);
           return;
         }
         const column = readConversationColumn();
@@ -1075,6 +1091,55 @@ export function bindEmployeeAccountWorkbench(
               });
           });
         void loadDraftModels(next);
+        void recoverDraftReceipt(next);
+      }
+
+      function recoverDraftReceipt(owner: DraftOwner) {
+        if (!port.readDraftReceipt || owner.view.signal.aborted) return;
+        if (owner.recovery) return owner.recovery;
+        const { view } = owner;
+        owner.recovery = port
+          .readDraftReceipt(view.scope, view.signal, owner.threadId)
+          .then((receipt) => {
+            if (view.signal.aborted || !receipt) return;
+            if (receipt.state === 'withdrawn') {
+              closeDraft(owner);
+              return;
+            }
+            owner.threadId = receipt.threadId;
+            owner.receivedCreation = true;
+            if (receipt.state === 'accepted') {
+              const visible = draft === owner;
+              closeDraft(owner);
+              if (visible)
+                void select(
+                  {
+                    workspaceId: view.scope.workspaceId,
+                    employeeInstanceId: view.scope.employeeInstanceId,
+                    threadId: receipt.threadId,
+                  },
+                  false,
+                  'history',
+                );
+              return;
+            }
+            const checking = receipt.state === 'checking';
+            if (checking) retainedDrafts.set(draftKey(owner), owner);
+            view.patch({
+              busy: checking,
+              checkingReceipt: checking,
+              failure: checking ? undefined : 'prepare',
+            });
+          })
+          .catch(() => {
+            if (view.snapshot().checkingReceipt) return;
+            if (owner.threadId && !view.signal.aborted)
+              view.patch({ busy: true, checkingReceipt: true });
+          })
+          .finally(() => {
+            owner.recovery = undefined;
+          });
+        return owner.recovery;
       }
 
       async function loadDraftModels(owner: DraftOwner, fresh = false) {
@@ -1179,6 +1244,7 @@ export function bindEmployeeAccountWorkbench(
       }
 
       async function sendDraft(owner: DraftOwner) {
+        if (owner.recovery) await owner.recovery;
         const { view } = owner;
         const input = view.snapshot();
         const text = input.text.trim() ? input.text : '';
@@ -1210,7 +1276,9 @@ export function bindEmployeeAccountWorkbench(
         try {
           const { workspaceId, employeeInstanceId } = view.scope;
           const marker =
-            owner.threadId && port.accountId
+            (replaying || input.failure === 'prepare') &&
+            owner.threadId &&
+            port.accountId
               ? draftReplayCookie(
                   port.accountId,
                   workspaceId,
@@ -1466,7 +1534,23 @@ export function bindEmployeeAccountWorkbench(
             (submittedRoot &&
               port.firstPrompt?.readAuthority(submittedRoot).aborted)
           ) {
-            closeDraft(owner);
+            if (
+              owner.authority.aborted ||
+              !submittedRoot?.signal.aborted ||
+              !port.readDraftReceipt
+            ) {
+              closeDraft(owner);
+              return;
+            }
+            // The selected native root can retire while its A4 request is
+            // still executing. Retain the employee's draft and check that
+            // exact request under the current login.
+            view.patch({
+              busy: false,
+              checkingReceipt: false,
+              failure: 'prepare',
+            });
+            void recoverDraftReceipt(owner);
             return;
           }
           if (submittedRoot && firstMessageTitles.delete(submittedRoot)) {
@@ -3168,6 +3252,18 @@ export function bindEmployeeAccountWorkbench(
       );
       const offDirectory = port.subscribeDirectory(() => {
         reconcileDirectoryQueryScopes();
+        const sessions = port.getDirectory()?.workspace.sessions;
+        for (const owner of retainedDrafts.values()) {
+          if (
+            owner.threadId &&
+            owner.view.snapshot().checkingReceipt &&
+            !owner.releasePending &&
+            sessions?.some(
+              (row) => row.id === owner.threadId && !row.awaitingFirstPrompt,
+            )
+          )
+            void recoverDraftReceipt(owner);
+        }
         refreshSidebarCatalog(
           request?.signal.aborted ? undefined : request?.creationReceipt,
         );

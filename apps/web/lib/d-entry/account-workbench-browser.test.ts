@@ -2234,6 +2234,113 @@ it('renews the authenticated draft without an exact Session or a navigation', as
 });
 
 it.each([
+  ['reload', 'checking'],
+  ['renew', 'checking'],
+  ['reload', 'rejected'],
+  ['reload', 'accepted'],
+  ['reload', 'withdrawn'],
+] as const)(
+  'reads the original first-prompt receipt after %s with result %s',
+  async (resume, expected) => {
+    const f = fixture(true, false, true, 'draft');
+    const login = f.workbench.loginSessionId!;
+    const root = f.workbench.getDirectory()!.roots[0]!;
+    const requestId = crypto.randomUUID();
+    f.workbench.prepareDraftPrompt!(root, requestId);
+    const tracker = f.workbench.firstPrompt!;
+    expect(tracker.begin(root, requestId, '未确认的首问')).toBe(true);
+    const dispatch = vi.fn(async () => new Response(null, { status: 202 }));
+    await tracker.dispatch(root, requestId, 'prompt-rpc', dispatch);
+    const directory = {
+      ...f.bootstrap.directory,
+      revision: 0,
+      roots: [],
+      workspace: { ...f.bootstrap.directory.workspace, sessions: [] },
+    };
+    const next = { ...f.bootstrap, accountId: crypto.randomUUID(), directory };
+    const fetchOriginal = fetch;
+    const receipt = vi.fn(async (_url: string, _init: RequestInit) =>
+      expected === 'withdrawn'
+        ? new Response(null, { status: 403 })
+        : Response.json({
+            receipt: {
+              requestId,
+              state:
+                expected === 'accepted'
+                  ? 'running'
+                  : expected === 'rejected'
+                    ? 'failed'
+                    : 'queued',
+              nativeAccepted: expected === 'accepted',
+              ...(expected === 'rejected' && { nativeNotAccepted: true }),
+            },
+          }),
+    );
+    vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
+      if (url.startsWith('/api/v1/me/native-task-queue?'))
+        return receipt(url, init);
+      if (url.endsWith('/renew')) return Promise.resolve(Response.json(next));
+      if (url.endsWith('/status'))
+        return Promise.resolve(Response.json(directory));
+      return fetchOriginal(url, init);
+    });
+    const unrelated = createAccountWorkbenchBrowser(next, crypto.randomUUID(), {
+      root: '',
+      bundles: [],
+    });
+    const checking = new AbortController().signal;
+    expect(
+      await unrelated.workbench.readDraftReceipt!(next.initial, checking),
+    ).toBeUndefined();
+    expect(receipt).not.toHaveBeenCalled();
+    unrelated.profileTransport.cancel();
+
+    const reopened =
+      resume === 'reload'
+        ? createAccountWorkbenchBrowser(next, login, { root: '', bundles: [] })
+        : undefined;
+    if (reopened) f.cancel();
+    else {
+      f.socket().close(1012);
+      await vi.waitFor(() =>
+        expect(f.workbench.accountId).toBe(next.accountId),
+      );
+    }
+    const workbench = reopened?.workbench ?? f.workbench;
+    try {
+      expect(workbench.getDirectory()?.roots).toEqual([]);
+      expect(await workbench.readDraftReceipt!(next.initial, checking)).toEqual(
+        {
+          threadId: root.target.threadId,
+          state: expected,
+        },
+      );
+      expect(receipt).toHaveBeenCalledOnce();
+      const [url, init] = receipt.mock.calls[0]!;
+      expect(
+        Object.fromEntries(new URL(url, location.origin).searchParams),
+      ).toEqual({
+        threadId: root.target.threadId,
+        requestId,
+      });
+      expect(
+        new Headers(init.headers).get('x-allrice-expected-session-id'),
+      ).toBe(login);
+      if (expected !== 'checking')
+        expect(
+          await workbench.readDraftReceipt!(next.initial, checking),
+        ).toBeUndefined();
+      expect(dispatch).toHaveBeenCalledOnce();
+      expect(f.requests.some(({ path }) => path.endsWith('/select'))).toBe(
+        false,
+      );
+    } finally {
+      (reopened?.profileTransport.cancel ?? f.cancel)();
+    }
+  },
+);
+
+it.each([
   { code: dEntrySavedThreadUnavailable, knownThread: true, unavailable: true },
   { code: 'RESOURCE_NOT_FOUND', knownThread: true, unavailable: false },
   {
