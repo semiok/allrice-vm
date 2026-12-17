@@ -642,7 +642,19 @@ export function registerVocationalCatalogTests() {
           let subagentEmployees = [peer];
           let holdSubagentRead: (() => Promise<void>) | undefined;
           let failPeerModules = true;
+          let denyPeerModule = false;
+          let awaitingBrandAnchor = false;
+          const checkedBrandAnchor = Promise.withResolvers<void>();
+          let heldBrandAnchor: Promise<void> | undefined;
           let brandShelfReads = 0;
+          let teamStatusReads = 0;
+          let subagentStatusReads = 0;
+          let heldPluginStatus: Promise<void> | undefined;
+          const pluginStatusReads = () => [
+            brandShelfReads,
+            teamStatusReads,
+            subagentStatusReads,
+          ];
           let holdPeerModules = false;
           let holdBulkPeerRead = false;
           const bulkPeerRequested = Promise.withResolvers<void>();
@@ -770,12 +782,25 @@ export function registerVocationalCatalogTests() {
               if (shelf) {
                 brandShelfReads++;
                 expect(new Set(ids)).toEqual(
-                  new Set([target.employeeInstanceId, peer]),
+                  new Set(
+                    denyPeerModule && !ids.includes(peer)
+                      ? [target.employeeInstanceId]
+                      : [target.employeeInstanceId, peer],
+                  ),
                 );
+                await heldPluginStatus;
               }
               const includesPeer = shelf
                 ? ids.includes(peer)
                 : instance === peer;
+              if (shelf && includesPeer && denyPeerModule) {
+                awaitingBrandAnchor = true;
+                return route.fulfill({
+                  status: 404,
+                  headers: { 'x-allrice-panel-access-loss': 'employee' },
+                  json: {},
+                });
+              }
               if (includesPeer && failPeerModules) {
                 await route.fulfill({ status: 503, json: {} });
                 return;
@@ -819,8 +844,18 @@ export function registerVocationalCatalogTests() {
               platformSkills: [],
             };
             if (url.pathname.endsWith('/vocational-skills')) {
-              if (request.method() === 'HEAD')
-                return route.fulfill({ status: 204 });
+              if (request.method() === 'HEAD') {
+                if (awaitingBrandAnchor) {
+                  checkedBrandAnchor.resolve();
+                  await heldBrandAnchor;
+                }
+                return route.fulfill({
+                  status: 204,
+                  headers: canManage
+                    ? {}
+                    : { 'x-allrice-panel-read-only': '1' },
+                });
+              }
               if (request.method() === 'GET') {
                 await route.fulfill({
                   json: { employee, library, official },
@@ -970,6 +1005,9 @@ export function registerVocationalCatalogTests() {
               } else if (!teamReadable) {
                 await route.fulfill({ status: 403, json: {} });
                 return;
+              } else {
+                teamStatusReads++;
+                await heldPluginStatus;
               }
               await route.fulfill({
                 json: teamEnabled
@@ -995,7 +1033,11 @@ export function registerVocationalCatalogTests() {
                 installed: subagentInstalled,
                 enabledEmployeeIds: subagentEmployees,
               };
-              if (request.method() === 'GET') await holdSubagentRead?.();
+              if (request.method() === 'GET') {
+                subagentStatusReads++;
+                await heldPluginStatus;
+                await holdSubagentRead?.();
+              }
               await route.fulfill({ json });
             } else if (
               url.pathname.endsWith('/modules') &&
@@ -1491,7 +1533,6 @@ export function registerVocationalCatalogTests() {
               promptRequests++;
           });
 
-          await openCatalog(page);
           const shelf = page.getByRole('region', {
             name: '职业技能',
             exact: true,
@@ -1519,6 +1560,128 @@ export function registerVocationalCatalogTests() {
             });
           const dialog = (name: string) =>
             page.getByRole('dialog', { name, exact: true });
+
+          const pluginCards = shelf.getByRole('article');
+          const rects = () =>
+            pluginCards.evaluateAll((cards) =>
+              cards.map((node) => node.getBoundingClientRect().toJSON()),
+            );
+          const loadingRects: Awaited<ReturnType<typeof rects>>[] = [];
+          const firstPluginReply = Promise.withResolvers<void>();
+          const prefetched = pluginStatusReads().map((count) => count + 1);
+          failPeerModules = false;
+          heldPluginStatus = firstPluginReply.promise;
+          try {
+            await page
+              .getByRole('button', { name: '职业技能', exact: true })
+              .hover();
+            await expect.poll(pluginStatusReads).toEqual(prefetched);
+            expect(await shelf.count()).toBe(0);
+            await openCatalog(page);
+            await select(/^应用插件 /);
+            const skeletons = shelf.locator(
+              '[data-slot="plugin-status-skeleton"]',
+            );
+            expect(await skeletons.count()).toBe(3);
+            expect(await shelf.getByText('正在读取插件状态…').count()).toBe(0);
+            expect(
+              await skeletons.evaluateAll((nodes) =>
+                nodes.map((node) => {
+                  const { width, height } = node.getBoundingClientRect();
+                  return { width, height };
+                }),
+              ),
+            ).toEqual(Array(3).fill({ width: 40, height: 12 }));
+            await capture(page, shelf, out, 'plugin-status-loading', {
+              columns: 3,
+              verify: async () => {
+                loadingRects.push(await rects());
+              },
+            });
+            expect(pluginStatusReads()).toEqual(prefetched);
+          } finally {
+            heldPluginStatus = undefined;
+            firstPluginReply.resolve();
+          }
+          await card('品牌自媒体')
+            .getByRole('button', { name: '安装', exact: true })
+            .waitFor();
+          await card('团队任务')
+            .getByRole('button', { name: '安装', exact: true })
+            .waitFor();
+          await card('子智能体')
+            .getByRole('button', { name: '已安装', exact: true })
+            .waitFor();
+          expect(
+            await shelf.locator('[data-slot="plugin-status-skeleton"]').count(),
+          ).toBe(0);
+          await capture(page, shelf, out, 'plugin-status-loaded', {
+            columns: 3,
+            verify: async () => {
+              expect(await rects()).toEqual(loadingRects.shift());
+            },
+          });
+          await select(/^通用技能 /);
+          await select(/^应用插件 /);
+          expect(pluginStatusReads()).toEqual(prefetched);
+
+          const brandDirectoryChanged = () =>
+            page.evaluate(() =>
+              window.dispatchEvent(
+                new Event('allrice.employee-plugin-directory-changed'),
+              ),
+            );
+          denyPeerModule = true;
+          const anchorReply = Promise.withResolvers<void>();
+          heldBrandAnchor = anchorReply.promise;
+          try {
+            await brandDirectoryChanged();
+            await awaitBrowserGate(
+              checkedBrandAnchor.promise,
+              'anchor access after a batch denial',
+            );
+            expect(await shelf.getByRole('article').count()).toBe(0);
+            anchorReply.resolve();
+            await select(/^应用插件 /);
+            await shelf
+              .getByRole('region', { name: '品牌自媒体状态' })
+              .getByText('暂时无法读取启用状态。', { exact: true })
+              .waitFor();
+            await card('子智能体')
+              .getByRole('button', { name: '已安装', exact: true })
+              .click();
+            const narrowed = dialog('子智能体');
+            expect(
+              await narrowed.getByRole('switch', { name: '产品策划' }).count(),
+            ).toBe(0);
+            await narrowed
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+          } catch (error) {
+            await writeFile(
+              join(out, 'batch-denial-failure.json'),
+              JSON.stringify(
+                {
+                  text: await shelf.innerText().catch(() => ''),
+                  reads: pluginStatusReads(),
+                  errors,
+                },
+                null,
+                2,
+              ),
+            );
+            throw error;
+          } finally {
+            heldBrandAnchor = undefined;
+            anchorReply.resolve();
+            denyPeerModule = false;
+            await renewPanelAuthority();
+          }
+          await select(/^应用插件 /);
+          await card('品牌自媒体')
+            .getByRole('button', { name: '安装', exact: true })
+            .waitFor();
+          await select(/^通用技能 /);
 
           try {
             await card('Office 文档处理')
@@ -1917,6 +2080,8 @@ export function registerVocationalCatalogTests() {
           const brandStatus = shelf.getByRole('region', {
             name: '品牌自媒体状态',
           });
+          failPeerModules = true;
+          await brandDirectoryChanged();
           await select(/^员工启停 /);
           await brandStatus
             .getByRole('button', { name: '重新读取启用状态' })
@@ -2571,11 +2736,7 @@ export function registerVocationalCatalogTests() {
               new URL(response.url()).pathname ===
               `/api/v1/employee-instances/${other.instanceId}/modules`,
           );
-          await page.evaluate(() =>
-            window.dispatchEvent(
-              new Event('allrice.employee-plugin-directory-changed'),
-            ),
-          );
+          await brandDirectoryChanged();
           expect((await refreshed).status()).toBe(200);
           loseBrandReplyFor = peer;
           await reconcile.click();
@@ -2764,7 +2925,34 @@ export function registerVocationalCatalogTests() {
           await draft.waitFor();
           expect(await draft.innerText()).toBe('请保留这段原输入。');
           expect(await readSession()).toEqual(originalSession);
+          await page.evaluate(() =>
+            window.dispatchEvent(
+              new Event('allrice.employee-plugin-directory-changed'),
+            ),
+          );
+          const beforeReadOnly = pluginStatusReads();
+          await page
+            .getByRole('button', { name: '职业技能', exact: true })
+            .hover();
+          await expect
+            .poll(pluginStatusReads)
+            .toEqual([beforeReadOnly[0]! + 1, ...beforeReadOnly.slice(1)]);
           await openCatalog(page);
+          await select(/^应用插件 /);
+          await card('品牌自媒体')
+            .getByText('已安装', { exact: true })
+            .waitFor();
+          expect(
+            await card('子智能体').getByText('已安装', { exact: true }).count(),
+          ).toBe(0);
+          expect(
+            await card('团队任务').getByText('已安装', { exact: true }).count(),
+          ).toBe(0);
+          expect(pluginStatusReads()).toEqual([
+            beforeReadOnly[0]! + 1,
+            ...beforeReadOnly.slice(1),
+          ]);
+          await select(/^通用技能 /);
           await card('前端设计')
             .getByText(/^官方技能 · \d/)
             .waitFor();

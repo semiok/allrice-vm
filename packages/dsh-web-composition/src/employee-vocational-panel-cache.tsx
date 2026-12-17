@@ -1,8 +1,19 @@
 import type { EmployeeWorkbenchQueryHub } from './employee-account-workbench';
-import type { VocationalSkillScope } from './employee-vocational-skills-http';
+import {
+  verifyVocationalPanelAccess,
+  type VocationalCatalog,
+  type VocationalSkillScope,
+} from './employee-vocational-skills-http';
 
 export type VocationalPanelRead =
   'skills' | 'brand-media' | 'team-task' | 'subagent' | 'industry-packs';
+
+export function vocationalPluginVariant(
+  roster: readonly string[],
+  writable: boolean,
+) {
+  return JSON.stringify([writable, roster]);
+}
 
 export interface VocationalPanelCacheOptions {
   queryHub?: EmployeeWorkbenchQueryHub;
@@ -78,13 +89,17 @@ function readKey(
   return JSON.stringify([scopeKey(scope), resource, variant ?? null]);
 }
 
-type PanelRead = {
-  key: string;
+type PanelReadAddress = {
   scope: string;
   employee: string;
   workspaceId: string;
   employeeInstanceId: string;
   resource: VocationalPanelRead;
+  roster?: readonly string[];
+};
+
+type PanelRead = PanelReadAddress & {
+  key: string;
   controller: AbortController;
   result: Promise<unknown>;
   discard: boolean;
@@ -110,12 +125,7 @@ export class VocationalPanelCache {
   readonly #queryHub?: EmployeeWorkbenchQueryHub;
   #entries = new Map<
     string,
-    {
-      scope: string;
-      employee: string;
-      workspaceId: string;
-      employeeInstanceId: string;
-      resource: VocationalPanelRead;
+    PanelReadAddress & {
       value: unknown;
       receivedAt: number;
     }
@@ -125,6 +135,7 @@ export class VocationalPanelCache {
   #denied = new Set<string>();
   #deniedEmployees = new Set<string>();
   #deniedWorkspaces = new Set<string>();
+  #unqualifiedPluginRosters = new Set<string>();
   #revision = 0;
   #skillRevision = 0;
   #loginLost = false;
@@ -163,27 +174,21 @@ export class VocationalPanelCache {
           }
           let purged = false;
           for (const [key, entry] of this.#entries) {
-            if (
-              hub.document.isDenied({
-                workspaceId: entry.workspaceId,
-                employeeInstanceId: entry.employeeInstanceId,
-                moduleId: 'vocational',
-                scopeKey: entry.scope,
-              })
-            ) {
+            if (this.#documentDenied(entry)) {
               this.#entries.delete(key);
+              const queryScope = hub.peekEmployeeScope(
+                entry.workspaceId,
+                entry.employeeInstanceId,
+                'vocational',
+              );
+              if (queryScope && !queryScope.signal.aborted)
+                void queryScope.evict(key).catch(() => {});
+              this.#trackedScopes.get(entry.employee)?.keys.delete(key);
               purged = true;
             }
           }
           for (const request of this.#requests) {
-            if (
-              hub.document.isDenied({
-                workspaceId: request.workspaceId,
-                employeeInstanceId: request.employeeInstanceId,
-                moduleId: 'vocational',
-                scopeKey: request.scope,
-              })
-            ) {
+            if (this.#documentDenied(request)) {
               request.discard = true;
               request.controller.abort();
               purged = true;
@@ -212,6 +217,31 @@ export class VocationalPanelCache {
         }
       }
     }
+  }
+
+  #deniedRoster(workspaceId: string, roster?: readonly string[]) {
+    const document = this.#queryHub?.document;
+    return (
+      document &&
+      roster?.some((employeeInstanceId) =>
+        document.isDenied({
+          workspaceId,
+          employeeInstanceId,
+          moduleId: 'vocational',
+        }),
+      )
+    );
+  }
+
+  #documentDenied(entry: PanelReadAddress) {
+    return (
+      this.#queryHub?.document.isDenied({
+        workspaceId: entry.workspaceId,
+        employeeInstanceId: entry.employeeInstanceId,
+        moduleId: 'vocational',
+        scopeKey: entry.scope,
+      }) || this.#deniedRoster(entry.workspaceId, entry.roster)
+    );
   }
 
   #openQueryScope(scope: VocationalSkillScope) {
@@ -333,6 +363,49 @@ export class VocationalPanelCache {
     return undefined;
   }
 
+  #freshEntry(key: string) {
+    const entry = this.#entries.get(key);
+    return entry && Date.now() - entry.receivedAt < this.freshMs
+      ? entry
+      : undefined;
+  }
+
+  hasFresh(
+    scope: VocationalSkillScope,
+    resource: VocationalPanelRead,
+    variant?: string,
+  ) {
+    return (
+      !!scope.loginSessionId &&
+      !this.blocked(scope) &&
+      this.#freshEntry(readKey(scope, resource, variant)) !== undefined
+    );
+  }
+
+  async checkAccess(scope: VocationalSkillScope, lifetime: AbortSignal) {
+    // Each opening requalifies its own Cookie even during an earlier hover.
+    const revision = this.#revision;
+    const bounded = AbortSignal.any([lifetime, AbortSignal.timeout(8_000)]);
+    const { readOnly } = await verifyVocationalPanelAccess(
+      scope,
+      bounded,
+    ).catch((failure: unknown) => {
+      if (!lifetime.aborted && revision === this.#revision)
+        this.readFailed(scope, 'skills', failure);
+      throw failure;
+    });
+    lifetime.throwIfAborted();
+    if (revision !== this.#revision)
+      throw new DOMException('Superseded', 'AbortError');
+    const catalog = this.get<VocationalCatalog>(scope, 'skills');
+    if (
+      catalog
+        ? catalog.canManageModules === readOnly
+        : readOnly && this.hasReads(scope)
+    )
+      this.invalidateAuthority();
+  }
+
   invalidate(...resources: VocationalPanelRead[]) {
     if (!resources.length) {
       this.#resetEpoch += 1;
@@ -385,14 +458,40 @@ export class VocationalPanelCache {
     }
   }
 
-  reset() {
+  invalidateAuthority() {
     this.invalidate();
+    this.#revision++;
+    for (const listener of this.#listeners) listener();
+  }
+
+  restrictPluginRoster(scope: VocationalSkillScope) {
+    // A batch rejection establishes uncertainty about the roster. Retire its
+    // projections before the next panel opening requalifies the anchor.
+    this.#unqualifiedPluginRosters.add(workspaceKey(scope));
+    this.invalidate('brand-media', 'team-task', 'subagent');
+    this.#revision++;
+    for (const listener of this.#listeners) listener();
+  }
+
+  canReadPluginEmployee(
+    scope: VocationalSkillScope,
+    employeeInstanceId: string,
+  ) {
+    if (employeeInstanceId === scope.employeeInstanceId)
+      return !this.blocked(scope);
+    return (
+      !this.#unqualifiedPluginRosters.has(workspaceKey(scope)) &&
+      !this.blocked({ ...scope, employeeInstanceId, threadId: undefined })
+    );
+  }
+
+  reset() {
     this.#denied.clear();
     this.#deniedEmployees.clear();
     this.#deniedWorkspaces.clear();
+    this.#unqualifiedPluginRosters.clear();
     this.#trackedScopes.clear();
-    this.#revision++;
-    for (const listener of this.#listeners) listener();
+    this.invalidateAuthority();
   }
 
   readFailed(
@@ -461,10 +560,14 @@ export class VocationalPanelCache {
       revalidate?: true;
       variant?: string;
       store?: false;
+      roster?: readonly string[];
     },
   ): Promise<T> {
     signal.throwIfAborted();
-    if (this.blocked(scope))
+    if (
+      this.blocked(scope) ||
+      options?.roster?.some((id) => !this.canReadPluginEmployee(scope, id))
+    )
       throw new DOMException('Access lost', 'AbortError');
     const key = readKey(scope, resource, options?.variant);
     // A consumer may leave the tab while the document still owns this read.
@@ -477,13 +580,8 @@ export class VocationalPanelCache {
           !pending.controller.signal.aborted
         )
           return waitForRead(pending.result as Promise<T>, signal);
-      const entry = this.#entries.get(key);
-      if (
-        !options?.revalidate &&
-        entry &&
-        Date.now() - entry.receivedAt < this.freshMs
-      )
-        return entry.value as T;
+      const entry = this.#freshEntry(key);
+      if (!options?.revalidate && entry) return entry.value as T;
     }
     const request: PanelRead = {
       key,
@@ -492,6 +590,7 @@ export class VocationalPanelCache {
       employee: employeeKey(scope),
       workspaceId: scope.workspaceId,
       employeeInstanceId: scope.employeeInstanceId,
+      roster: options?.roster,
       controller: new AbortController(),
       discard: false,
       result: Promise.resolve().then(() =>
@@ -535,6 +634,7 @@ export class VocationalPanelCache {
           employee,
           workspaceId: scope.workspaceId,
           employeeInstanceId: scope.employeeInstanceId,
+          roster: request.roster,
           resource,
           value,
           receivedAt: Date.now(),

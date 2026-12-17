@@ -37,7 +37,10 @@ import {
   type Ref,
 } from 'react';
 import type { EmployeeVersion } from '../../../apps/web/app/chatflow/chatflow-types';
-import { employeeChoices } from '../../../apps/web/app/chatflow/employee-instances';
+import {
+  employeeChoiceId,
+  employeeChoices,
+} from '../../../apps/web/app/chatflow/employee-instances';
 import { employeeSkillHostCopy } from '../../../apps/web/app/chatflow/employee-skill-host-copy';
 import {
   EmployeeSkillsHost,
@@ -52,7 +55,6 @@ import type {
 } from './employee-account-workbench';
 import {
   readVocationalCatalog,
-  verifyVocationalPanelAccess,
   vocationalSkillHeaders,
   vocationalWriteSchema,
   VocationalSkillRequestError,
@@ -63,10 +65,14 @@ import {
 } from './employee-vocational-skills-http';
 import type { EmployeeApplicationPluginChange } from '@allrice/contracts/employee-application-plugin';
 import {
+  loadVocationalBrandMedia,
   useVocationalBrandMedia,
   type BrandMediaPendingChanges,
 } from './employee-brand-media-shelf';
-import { useManagedVocationalPlugins } from './employee-team-task-plugin';
+import {
+  loadManagedVocationalPlugin,
+  useManagedVocationalPlugins,
+} from './employee-team-task-plugin';
 import {
   subagentPluginClient,
   teamTaskPluginClient,
@@ -111,6 +117,7 @@ import {
   panelReadRetryable,
   panelReadStatus,
   VocationalPanelCache,
+  vocationalPluginVariant,
 } from './employee-vocational-panel-cache';
 import css from './employee-vocational-catalog.module.css';
 
@@ -133,6 +140,18 @@ type SelectedEmployeeState = {
   selectedId: string;
 };
 type EmployeeGroupKey = 'skills' | 'plugins' | 'solutions';
+
+const managedPluginReads = ['team-task', 'subagent'] as const;
+const employeeRoster = (employees: readonly ShelfEmployee[]) =>
+  employees.map(({ id }) => id).sort();
+
+function readablePluginEmployees(
+  cache: VocationalPanelCache,
+  scope: VocationalSkillScope,
+  employees: readonly ShelfEmployee[],
+) {
+  return employees.filter(({ id }) => cache.canReadPluginEmployee(scope, id));
+}
 
 export function bindEmployeeVocationalSkills(
   ctx: Context,
@@ -174,19 +193,24 @@ export function bindEmployeeVocationalSkills(
   const clearBrandMedia = () => cache.invalidate('brand-media');
   function syncReadAuthority() {
     const workspace = workbench.getDirectory()?.workspace;
+    const liveVersions = new Map(
+      workspace &&
+        employeeChoices(workspace).map((employee) => [
+          employeeChoiceId(employee),
+          employee.currentVersion.id,
+        ]),
+    );
     if (
       priorWorkspace &&
       (!workspace ||
         priorWorkspace.organizationId !== workspace.organizationId ||
         priorWorkspace.viewerId !== workspace.viewerId ||
+        priorWorkspace.loginSessionId !== workspace.loginSessionId ||
         priorWorkspace.workspaceId !== workspace.workspaceId ||
-        priorWorkspace.employees.some(
-          (previous) =>
-            !workspace.employees.some(
-              (next) =>
-                next.instanceId === previous.instanceId &&
-                next.currentVersion.id === previous.currentVersion.id,
-            ),
+        employeeChoices(priorWorkspace).some(
+          (employee) =>
+            liveVersions.get(employeeChoiceId(employee)) !==
+            employee.currentVersion.id,
         ) ||
         priorWorkspace.sessions.some(
           (previous) =>
@@ -239,7 +263,9 @@ export function bindEmployeeVocationalSkills(
     const employees =
       workspace &&
       workspace.organizationId === workbench.principal.organizationId &&
-      workspace.viewerId === workbench.principal.personId
+      workspace.viewerId === workbench.principal.personId &&
+      (!workspace.loginSessionId ||
+        workspace.loginSessionId === workbench.loginSessionId)
         ? employeeChoices(workspace).flatMap(
             ({ instanceId, currentVersion }) =>
               instanceId
@@ -462,10 +488,12 @@ export function bindEmployeeVocationalSkills(
       return;
     const workspace = workbench.getDirectory()?.workspace;
     if (!workspace) return;
-    const { owned, employeeId: employeeInstanceId } = resolveTargetEmployee(
-      workspace,
-      selection.getSnapshot(),
-    );
+    const target = selection.getSnapshot();
+    const {
+      employees,
+      owned,
+      employeeId: employeeInstanceId,
+    } = resolveTargetEmployee(workspace, target);
     if (!employeeInstanceId) return;
     const scope: VocationalSkillScope = {
       organizationId: workbench.principal.organizationId,
@@ -476,10 +504,60 @@ export function bindEmployeeVocationalSkills(
       ...(owned && { threadId: owned.root.target.threadId }),
     };
     if (cache.blocked(scope)) return;
+    const lifetime = AbortSignal.any([
+      workbench.signal,
+      readSignal,
+      ...(owned ? [owned.signal] : []),
+    ]);
+    const cached = cache.get<VocationalCatalog>(scope, 'skills');
     void cache
-      .load(scope, 'skills', readSignal, (signal) =>
+      .load(scope, 'skills', lifetime, (signal) =>
         readVocationalCatalog(scope, signal),
       )
+      .then(async (catalog) => {
+        if (selection.getSnapshot() !== target || lifetime.aborted) return;
+        const roster = employeeRoster(
+          readablePluginEmployees(cache, scope, employees),
+        );
+        const variant = vocationalPluginVariant(
+          roster,
+          catalog.canManageModules,
+        );
+        const brand = !cache.hasFresh(scope, 'brand-media', variant);
+        // Both DSH plugin reads require a writable workspace principal.
+        const managed =
+          catalog.canManageModules && !inFlightPluginChanges.size
+            ? managedPluginReads.filter(
+                (resource) => !cache.hasFresh(scope, resource, variant),
+              )
+            : [];
+        if (!brand && !managed.length) return;
+        if (cached === catalog) await cache.checkAccess(scope, lifetime);
+        lifetime.throwIfAborted();
+        if (
+          selection.getSnapshot() !== target ||
+          cache.get(scope, 'skills') !== catalog
+        )
+          return;
+        if (brand)
+          void loadVocationalBrandMedia(
+            cache,
+            scope,
+            roster,
+            variant,
+            lifetime,
+          ).catch(() => {});
+        if (!inFlightPluginChanges.size)
+          for (const resource of managed)
+            void loadManagedVocationalPlugin(
+              cache,
+              scope,
+              resource,
+              roster,
+              variant,
+              lifetime,
+            ).catch(() => {});
+      })
       .catch(() => {});
   };
   options?.onPrefetchReady?.(prefetchCatalog);
@@ -581,16 +659,13 @@ function VerifiedVocationalView(props: ComponentProps<typeof VocationalView>) {
     if (verified) return;
     const active = new AbortController();
     const lifetime = AbortSignal.any([active.signal, scopeSignal]);
-    const bounded = AbortSignal.any([lifetime, AbortSignal.timeout(8_000)]);
-    void verifyVocationalPanelAccess(scope, bounded).then(
-      ({ readOnly }) => {
+    void cache.checkAccess(scope, lifetime).then(
+      () => {
         if (lifetime.aborted) return;
-        if (readOnly) cache.invalidate();
         setVerified(true);
       },
       (failure) => {
         if (lifetime.aborted) return;
-        cache.readFailed(scope, 'skills', failure);
         setError(panelReadRetryable(failure) ? 'retry' : 'error');
       },
     );
@@ -757,6 +832,7 @@ function VocationalView({
   const [catalog, setCatalog] = useState(() =>
     cache.get<VocationalCatalog>(scope, 'skills'),
   );
+  const lastWritable = useRef(catalog?.canManageModules);
   const [loadFailed, setLoadFailed] = useState<'retry' | 'error'>();
   const [catalogVerified, setCatalogVerified] = useState(false);
   const [readingCatalog, setReadBusy] = useState(true);
@@ -891,14 +967,28 @@ function VocationalView({
   const employeeName = employees.find(
     ({ id }) => id === scope.employeeInstanceId,
   )?.name;
+  const pluginEmployees = useMemo(
+    () => readablePluginEmployees(cache, scope, employees),
+    [cache, scope, employees],
+  );
+  const roster = useMemo(
+    () => employeeRoster(pluginEmployees),
+    [pluginEmployees],
+  );
+  const pluginVariant = catalog
+    ? vocationalPluginVariant(roster, catalog.canManageModules)
+    : undefined;
+  const canManagePlugins =
+    catalog?.canManageModules === true && catalogVerified && !loadFailed;
   const brand = useVocationalBrandMedia({
     scope,
     scopeSignal,
     cache,
+    roster,
+    variant: pluginVariant,
     employees,
     pendingChanges: recovery.brand,
-    canManage:
-      catalog?.canManageModules === true && catalogVerified && !loadFailed,
+    canManage: canManagePlugins,
     active: loadPlugins,
     refresh: pluginRead,
     open: (signal, launcher) =>
@@ -908,11 +998,12 @@ function VocationalView({
     scope,
     scopeSignal,
     cache,
-    employees,
+    roster,
+    variant: catalog?.canManageModules ? pluginVariant : undefined,
+    employees: pluginEmployees,
     pendingChanges: pendingPluginChanges,
     inFlightChanges: inFlightPluginChanges,
-    canManage:
-      catalog?.canManageModules === true && catalogVerified && !loadFailed,
+    canManage: canManagePlugins,
     active: loadPlugins,
     refresh: pluginRead,
     back,
@@ -950,6 +1041,14 @@ function VocationalView({
       .then(
         (next) => {
           if (signal.aborted) return;
+          if (
+            lastWritable.current !== undefined &&
+            lastWritable.current !== next.canManageModules
+          ) {
+            cache.invalidate('brand-media', ...managedPluginReads);
+            setPluginSelection(undefined);
+          }
+          lastWritable.current = next.canManageModules;
           setCatalog(next);
           setCatalogVerified(true);
           setReadBusy(false);
@@ -1169,6 +1268,13 @@ function VocationalView({
       return;
     if (!employeeIds.current.has(batch.employeeId)) {
       finishRemovedBatch(batch.employeeId);
+      return;
+    }
+    if (
+      batch.changes.length &&
+      !cache.canReadPluginEmployee(scope, batch.employeeId)
+    ) {
+      setNotice('当前账号或员工的面板权限已变化。');
       return;
     }
     batchInFlight.current = true;
@@ -1437,6 +1543,7 @@ function VocationalView({
       <EmployeeVocationalPluginCard
         key={plugin.id}
         plugin={plugin}
+        loading={plugin.initialReading || (!catalog && !loadFailed)}
         onDetails={(launcher) => showPluginDetails(plugin, 'details', launcher)}
         onManage={(launcher) => showPluginDetails(plugin, 'manage', launcher)}
       />
@@ -1535,25 +1642,16 @@ function VocationalView({
   }
 
   function pluginFeedback() {
-    return (
-      <>
-        {plugins.some(({ initialReading }) => initialReading) && (
-          <div className={css.peopleNotice}>
-            <StatusNotice>正在读取插件状态…</StatusNotice>
-          </div>
-        )}
-        {plugins.map(({ id, title, feedback }) =>
-          feedback ? (
-            <section
-              key={id}
-              className={css.peopleNotice}
-              aria-label={`${title}状态`}
-            >
-              {feedback}
-            </section>
-          ) : null,
-        )}
-      </>
+    return plugins.map(({ id, title, feedback }) =>
+      feedback ? (
+        <section
+          key={id}
+          className={css.peopleNotice}
+          aria-label={`${title}状态`}
+        >
+          {feedback}
+        </section>
+      ) : null,
     );
   }
 
@@ -1576,6 +1674,7 @@ function VocationalView({
     if (section === 'plugins')
       return (
         <>
+          {!catalog && loadFailed && catalogFeedback()}
           {pluginFeedback()}
           {groupedDirectory(
             'plugins',
@@ -1951,7 +2050,11 @@ function VocationalView({
                         ))}
                       </ul>
                     ) : (
-                      <p className={css.muted}>暂无已安装项目。</p>
+                      <p className={css.muted}>
+                        {pluginsReady
+                          ? '暂无已安装项目。'
+                          : '部分插件的安装状态尚未确认。'}
+                      </p>
                     ),
                   )}
                   {industryPackages.length > 0 &&
