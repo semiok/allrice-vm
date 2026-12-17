@@ -4,6 +4,7 @@ import {
   DEntryProfileInjectionSchema,
   DEntryPageUnarySchema,
   DEntrySelectionInputSchema,
+  type DEntrySelectionInput,
   DEntrySessionChangeRequestSchema,
 } from './d-entry.ts';
 import { EmployeeAccentColorSchema } from './employee-colors.ts';
@@ -96,6 +97,7 @@ export const accountDirectorySchema = z.strictObject({
           })
           .optional(),
         teamSession: z.boolean().optional(),
+        awaitingFirstPrompt: z.literal(true).optional(),
       }),
     ),
   }),
@@ -105,10 +107,37 @@ export const accountDirectorySchema = z.strictObject({
   taskStatusFor: z.array(z.string().min(1).max(512)).min(1).max(200).optional(),
 });
 
+export const accountThreadStartupSchema = DEntrySelectionInputSchema.extend({
+  threadId: UuidSchema,
+});
+
+export const accountDraftStartupSchema = DEntrySelectionInputSchema.omit({
+  threadId: true,
+}).extend({ mode: z.literal('draft') });
+
+/** Exact restores keep their original wire format. An employee-only startup
+ * is admitted only as an explicit local draft. */
+export const accountStartupSelectionSchema = z.union([
+  accountThreadStartupSchema,
+  accountDraftStartupSchema,
+]);
+export type AccountStartupSelection = z.infer<
+  typeof accountStartupSelectionSchema
+>;
+
+export function accountStartupTarget(
+  selection: AccountStartupSelection,
+): DEntrySelectionInput {
+  const { workspaceId, employeeInstanceId } = selection;
+  return 'threadId' in selection
+    ? { workspaceId, employeeInstanceId, threadId: selection.threadId }
+    : { workspaceId, employeeInstanceId };
+}
+
 export const accountBootstrapSchema = z.strictObject({
   accountId: UuidSchema,
   vmId: UuidSchema,
-  initial: DEntrySelectionInputSchema.extend({ threadId: UuidSchema }),
+  initial: accountStartupSelectionSchema,
   profile: DEntryProfileAddressSchema.pick({ manifestSha256: true }).extend({
     graph: DEntryProfileGraphSchema,
     injections: z.array(DEntryProfileInjectionSchema).min(1),
@@ -127,6 +156,7 @@ export const accountSelectSchema = z.strictObject({
   accountId: UuidSchema,
   selection: DEntrySelectionInputSchema,
   operationId: UuidSchema.optional(),
+  draft: z.literal(true).optional(),
   navigation: accountNavigationSchema.optional(),
 });
 
@@ -334,7 +364,7 @@ export const accountFrameSchema = z.discriminatedUnion('type', [
 
 export type DEntryAccountBootstrap = z.infer<typeof accountBootstrapSchema>;
 export const accountPreparationRequest = z.strictObject({
-  selection: DEntrySelectionInputSchema.extend({ threadId: UuidSchema }),
+  selection: accountStartupSelectionSchema,
   retry: z.literal(true).optional(),
 });
 export const accountPreparationResult = z.strictObject({
@@ -356,11 +386,7 @@ export const accountFirstEntryResult = z.discriminatedUnion('state', [
   }),
   z.strictObject({
     state: z.literal('created'),
-    selection: z.strictObject({
-      workspaceId: UuidSchema,
-      employeeInstanceId: UuidSchema,
-      threadId: UuidSchema,
-    }),
+    selection: accountDraftStartupSchema,
   }),
 ]);
 export type DEntryAccountDirectory = z.infer<typeof accountDirectorySchema>;

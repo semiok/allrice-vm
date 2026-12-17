@@ -158,8 +158,15 @@ export function LoginForm(props: {
         className="auth-submit"
         suppressHydrationWarning
       >
-        <span data-lf="label" suppressHydrationWarning>
-          {!ready ? '准备登录…' : pending ? '登录中…' : '登录'}
+        <span>
+          <span data-lf="label" suppressHydrationWarning>
+            {!ready ? '准备登录…' : pending ? '登录中…' : '登录'}
+          </span>
+          <span className="auth-submit-target">
+            {props.bootstrap?.homePath === '/runtime-console'
+              ? '管理控制台'
+              : '工作台'}
+          </span>
         </span>
         <svg
           width="18"

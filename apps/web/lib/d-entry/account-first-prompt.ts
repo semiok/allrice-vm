@@ -61,6 +61,51 @@ export function accountFirstPromptDisplayPhase(
   return phase ?? local?.phase;
 }
 
+export async function readAccountPromptReceipt(
+  {
+    threadId,
+    workspaceId,
+    organizationId,
+    personId,
+    loginSessionId,
+  }: {
+    threadId: string;
+    workspaceId: string;
+    organizationId: string;
+    personId: string;
+    loginSessionId: string;
+  },
+  requestId: string,
+  signal: AbortSignal,
+) {
+  const response = await fetch(
+    '/api/v1/me/native-task-queue?' +
+      new URLSearchParams({ threadId, requestId }),
+    {
+      credentials: 'same-origin',
+      cache: 'no-store',
+      signal,
+      headers: {
+        'x-allrice-organization-id': organizationId,
+        'x-allrice-workspace-id': workspaceId,
+        'x-allrice-expected-viewer-id': personId,
+        'x-allrice-expected-session-id': loginSessionId,
+        'x-allrice-expected-organization-id': organizationId,
+        'x-allrice-expected-workspace-id': workspaceId,
+      },
+    },
+  );
+  signal.throwIfAborted();
+  if (!response.ok)
+    return { withdrawn: [401, 403, 404, 409, 410].includes(response.status) };
+  const { receipt } = receiptEnvelope.parse(await response.json());
+  signal.throwIfAborted();
+  return {
+    withdrawn: false,
+    ...(receipt?.requestId === requestId && { receipt }),
+  };
+}
+
 /** Track only the first native prompt of an admitted view, using the original
  * RPC identity. The POST is never replayed by this reconciliation. */
 export function createAccountFirstPromptTracker(
@@ -162,31 +207,13 @@ export function createAccountFirstPromptTracker(
     requestId: string,
     signal: AbortSignal,
   ) {
-    const { threadId, workspaceId, organizationId, personId } = root.target;
-    const response = await fetch(
-      '/api/v1/me/native-task-queue?' +
-        new URLSearchParams({ threadId, requestId }),
-      {
-        credentials: 'same-origin',
-        cache: 'no-store',
-        signal,
-        headers: {
-          'x-allrice-organization-id': organizationId,
-          'x-allrice-workspace-id': workspaceId,
-          'x-allrice-expected-viewer-id': personId,
-          'x-allrice-expected-session-id': loginSessionId,
-          'x-allrice-expected-organization-id': organizationId,
-          'x-allrice-expected-workspace-id': workspaceId,
-        },
-      },
+    const { withdrawn, receipt } = await readAccountPromptReceipt(
+      { ...root.target, loginSessionId },
+      requestId,
+      signal,
     );
-    signal.throwIfAborted();
-    if ([401, 403, 404, 409, 410].includes(response.status))
-      tracker.withdraw(root);
-    if (!response.ok) return;
-    const { receipt } = receiptEnvelope.parse(await response.json());
-    signal.throwIfAborted();
-    if (receipt?.requestId === requestId) return receipt;
+    if (withdrawn) tracker.withdraw(root);
+    return receipt;
   }
   const tracker = {
     subscribe(listener: () => void) {

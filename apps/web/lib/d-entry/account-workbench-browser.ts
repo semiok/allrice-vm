@@ -13,7 +13,9 @@ import {
   type DEntryDraftModel,
   accountPromptPendingSchema,
   accountPreparationResult,
-  DEntrySelectionInputSchema,
+  accountStartupSelectionSchema,
+  accountStartupTarget,
+  type AccountStartupSelection,
   DEntryPageUnarySchema,
   DEntryPromptRequestIdSchema,
   UuidSchema,
@@ -66,7 +68,10 @@ import {
   sealedProfileBundleFetch,
 } from './profile-download';
 import { z } from 'zod';
-import { createAccountFirstPromptTracker } from './account-first-prompt';
+import {
+  createAccountFirstPromptTracker,
+  readAccountPromptReceipt,
+} from './account-first-prompt';
 import {
   publishScheduleDirectory,
   scheduleManagerSignal,
@@ -384,6 +389,16 @@ export function createAccountBlankIntents() {
           ),
         );
       }).catch(() => {});
+    },
+    readPendingDraft(scope: string, signal: AbortSignal, threadId?: string) {
+      return access(storageKey(scope), signal, (entries) =>
+        entries.find(
+          (entry) =>
+            entry.phase === 'sending' &&
+            entry.requestId &&
+            (!threadId || entry.id === threadId),
+        ),
+      );
     },
     readIntent(
       scope: string,
@@ -981,7 +996,7 @@ export function createAccountWorkbenchBrowser(
     });
   }
   let scheduleRead = 0;
-  let initialRestoration = true;
+  let initialRestoration = 'threadId' in bootstrap.initial;
   let reconnectCheck: AbortController | undefined;
   let needsRenewal = false;
   let renewal: Promise<void> | undefined;
@@ -1005,7 +1020,7 @@ export function createAccountWorkbenchBrowser(
   let directoryRevision = bootstrap.directory.revision;
   let accountDirectoryFloor = directoryRevision;
   let hostRoot = knownRoot(bootstrap.initial);
-  let catalogSelection: DEntrySelectionInput = bootstrap.initial;
+  let catalogSelection = accountStartupTarget(bootstrap.initial);
   let pendingAddress:
     | {
         root: AccountWorkbenchRoot;
@@ -1015,6 +1030,7 @@ export function createAccountWorkbenchBrowser(
       }
     | undefined;
   let openingThread: Promise<void> | undefined;
+  const localDraftRoots = new WeakSet<AccountWorkbenchRoot>();
   const draftPrompts = new WeakMap<
     AccountWorkbenchRoot,
     {
@@ -1525,10 +1541,43 @@ export function createAccountWorkbenchBrowser(
           (hostRoot && hostRoot !== knownRoot(hostRoot.target)))
       )
         invalidateStartupReadRpcs();
+      if (published) publishSelectedAddress();
       return published;
     } catch (error) {
       if (directoryRevision === snapshot.revision) directoryRevision = previous;
       throw error;
+    }
+  }
+
+  function awaitingFirstPrompt(threadId: string | undefined) {
+    return Boolean(
+      threadId &&
+      directory
+        .getDirectory()
+        ?.workspace.sessions.some(
+          (row) => row.id === threadId && row.awaitingFirstPrompt,
+        ),
+    );
+  }
+
+  function rememberDraftAddress(root: AccountWorkbenchRoot) {
+    if (signal.aborted || hostRoot !== root || pendingAddress?.root !== root)
+      return;
+    const { workspaceId, employeeInstanceId } = root.target;
+    const url = new URL(location.href);
+    if (url.pathname !== '/chatflow/4.0/account') return;
+    url.search = new URLSearchParams({
+      mode: 'draft',
+      workspaceId,
+      employeeInstanceId,
+    }).toString();
+    if (url.href !== location.href) {
+      history.pushState(history.state, '', url);
+      pendingAddress = {
+        ...pendingAddress,
+        replace: true,
+        expectedHref: url.href,
+      };
     }
   }
 
@@ -1537,7 +1586,11 @@ export function createAccountWorkbenchBrowser(
     const { root, replace, expectedHref } = pendingAddress;
     if (!sameSelection(root.target, catalogSelection) || hostRoot !== root)
       return;
-    if (knownRoot(root.target) !== root) return;
+    if (
+      knownRoot(root.target) !== root ||
+      awaitingFirstPrompt(root.target.threadId)
+    )
+      return;
     pendingAddress = undefined;
     if (expectedHref !== undefined && location.href !== expectedHref) return;
     const { workspaceId, employeeInstanceId, threadId } = root.target;
@@ -1831,6 +1884,7 @@ export function createAccountWorkbenchBrowser(
       ...(selection.threadId && { threadId: selection.threadId }),
     });
     if (result === 'failed') query.set('openError', 'failed');
+    if (result === 'ready' && !selection.threadId) query.set('mode', 'draft');
     const path = result === 'ready' ? '/chatflow/4.0/account' : '/chatflow/4.0';
     cancel();
     if (typeof location.replace === 'function')
@@ -1841,7 +1895,23 @@ export function createAccountWorkbenchBrowser(
     if (signal.aborted) return;
     if (renewal) return renewal;
     const selection = catalogSelection;
-    if (!selection.threadId || !knownRoot(selection)) return;
+    if (awaitingFirstPrompt(selection.threadId)) {
+      // A replacement document must reauthorize from the employee draft.
+      // A pending attempt only grants its Session to the originating Host.
+      navigateAfterPreparation(
+        {
+          workspaceId: selection.workspaceId,
+          employeeInstanceId: selection.employeeInstanceId,
+        },
+        'changed',
+      );
+      return;
+    }
+    if (selection.threadId && !knownRoot(selection)) return;
+    const { workspaceId, employeeInstanceId, threadId } = selection;
+    const startup: AccountStartupSelection = threadId
+      ? { workspaceId, employeeInstanceId, threadId }
+      : { workspaceId, employeeInstanceId, mode: 'draft' };
     needsRenewal = true;
     const previousAccount = accountId;
     const selectionSignal = currentNavigation.signal;
@@ -1863,7 +1933,7 @@ export function createAccountWorkbenchBrowser(
       socket?.close();
     }
     const changedAddress = () => {
-      const parsed = DEntrySelectionInputSchema.safeParse(
+      const parsed = accountStartupSelectionSchema.safeParse(
         Object.fromEntries(new URL(location.href).searchParams),
       );
       if (parsed.success && !sameSelection(parsed.data, selection)) {
@@ -1890,7 +1960,7 @@ export function createAccountWorkbenchBrowser(
           headers,
           signal: renewing,
           body: JSON.stringify({
-            selection: selectionInput(selection),
+            selection: startup,
             vmId: bootstrap.vmId,
             manifestSha256: profile.manifestSha256,
           }),
@@ -1921,7 +1991,7 @@ export function createAccountWorkbenchBrowser(
                 redirect: 'error',
                 headers,
                 signal: bounded,
-                body: JSON.stringify({ selection: selectionInput(selection) }),
+                body: JSON.stringify({ selection: startup }),
               }).catch((error: unknown) => {
                 active.throwIfAborted();
                 if (bounded.aborted || error instanceof TypeError) return;
@@ -2143,7 +2213,21 @@ export function createAccountWorkbenchBrowser(
     };
   }
 
-  function blankScope(selection: DEntrySelectionInput) {
+  function draftPromptScope(selection: DEntrySelectionInput) {
+    // A first-prompt receipt belongs to the current login and employee. A
+    // replacement Host can settle it without inheriting native navigation.
+    return JSON.stringify([
+      loginSessionId,
+      viewerId,
+      organizationId,
+      workspaceId,
+      selection.employeeInstanceId,
+      'draft-first-prompt',
+    ]);
+  }
+
+  function blankScope(selection: DEntrySelectionInput, draft?: true) {
+    if (draft) return draftPromptScope(selection);
     const workspace = directory.getDirectory()?.workspace;
     const version =
       workspace &&
@@ -2167,16 +2251,28 @@ export function createAccountWorkbenchBrowser(
     requestId?: string,
     replacedRequestId?: string,
   ) {
-    const scope = blankScope(root.target);
-    if (scope && knownRoot(root.target) === root)
-      return blankIntents.change(
+    const localDraft =
+      localDraftRoots.has(root) || awaitingFirstPrompt(root.target.threadId);
+    const scope = blankScope(root.target, localDraft ? true : undefined);
+    if (scope && knownRoot(root.target) === root) {
+      // The login-scoped receipt can outlive the native root. Its readback
+      // still checks current thread and login authority on the server.
+      const persisted = blankIntents.change(
         scope,
         root.target.threadId,
         next,
-        root.signal,
+        localDraft ? signal : root.signal,
         requestId,
         replacedRequestId,
       );
+      if (
+        localDraft &&
+        next === 'sending' &&
+        awaitingFirstPrompt(root.target.threadId)
+      )
+        return persisted.then(() => rememberDraftAddress(root));
+      return persisted;
+    }
     if (next === 'sending')
       return Promise.reject(
         new DOMException('First prompt scope unavailable', 'InvalidStateError'),
@@ -2207,7 +2303,9 @@ export function createAccountWorkbenchBrowser(
     );
     const admission = options.create && whenAdmitted();
     if (admission) await admission;
-    const scope = options.create ? blankScope(selection) : undefined;
+    const scope = options.create
+      ? blankScope(selection, options.draft)
+      : undefined;
     if (options.create && !scope) throw Error('Session creation unavailable');
     const lease = scope && crypto.randomUUID();
     let reusedRoot: AccountWorkbenchRoot | undefined;
@@ -2276,7 +2374,7 @@ export function createAccountWorkbenchBrowser(
       createId?: string,
     ) {
       const reply = await withTicket((navigation) => {
-        if (createId && scope !== blankScope(target))
+        if (createId && scope !== blankScope(target, options.draft))
           throw new DOMException(
             'Session creation scope changed',
             'NotAllowedError',
@@ -2299,6 +2397,7 @@ export function createAccountWorkbenchBrowser(
             navigation,
             ...(selectTiming.timingId && { timingId: selectTiming.timingId }),
             ...(createId && { operationId: createId }),
+            ...(options.draft && { draft: true }),
           },
           active,
         );
@@ -3436,6 +3535,49 @@ export function createAccountWorkbenchBrowser(
       draftModelListeners.add(listener);
       return () => draftModelListeners.delete(listener);
     },
+    async readDraftReceipt(selection, caller, threadId) {
+      if (!directory.isWorkspace(selection)) return;
+      const active = AbortSignal.any([caller, signal]);
+      const scope = draftPromptScope(selection);
+      const saved = await blankIntents.readPendingDraft(
+        scope,
+        active,
+        threadId,
+      );
+      const requestId = saved?.requestId;
+      if (!saved || !requestId) return;
+      const reading = AbortSignal.any([active, AbortSignal.timeout(4000)]);
+      const result = await readAccountPromptReceipt(
+        {
+          threadId: saved.id,
+          personId: viewerId,
+          organizationId,
+          workspaceId,
+          loginSessionId,
+        },
+        requestId,
+        reading,
+      ).catch(() => undefined);
+      active.throwIfAborted();
+      const receipt = result?.receipt;
+      const state = result?.withdrawn
+        ? 'withdrawn'
+        : receipt?.nativeAccepted
+          ? 'accepted'
+          : receipt?.nativeNotAccepted || receipt?.state === 'cancelled'
+            ? 'rejected'
+            : 'checking';
+      if (state !== 'checking')
+        await blankIntents.change(
+          scope,
+          saved.id,
+          state === 'accepted' ? 'accepted' : 'retired',
+          active,
+          requestId,
+        );
+      if (state === 'accepted') await readDirectory(active);
+      return { threadId: saved.id, state };
+    },
     async readDraftModelCatalog(args, active) {
       const method = accountDraftModelCatalogEndpoint;
       const rpcId = crypto.randomUUID();
@@ -3505,6 +3647,7 @@ export function createAccountWorkbenchBrowser(
       });
     },
     prepareDraftPrompt(root, requestId, draftTeam, draftModel) {
+      localDraftRoots.add(root);
       draftPrompts.set(root, { requestId, draftTeam, draftModel });
     },
     get accountId() {

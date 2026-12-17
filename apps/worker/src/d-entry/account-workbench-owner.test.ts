@@ -39,7 +39,7 @@ vi.mock('@allrice/database', async (original) => ({
   prepareDEntryAccountThread: vi.fn(),
   isDEntryFirstEmployee: vi.fn(),
   publishDEntryBrandMediaBootstrap: vi.fn(),
-  requireDEntryNativeIdentity: vi.fn(),
+  requireDEntryAccountStartupIdentity: vi.fn(),
   readDEntryAccountDirectory: vi.fn(),
   readDEntrySessionPublicationSource: vi.fn(),
   subscribeDEntryEmployeeArchive: vi.fn(),
@@ -240,6 +240,35 @@ async function fixture(
   };
 }
 
+it('opens an authorized draft using the existing Host without allocating a native Session', async () => {
+  const f = await fixture();
+  const { workspaceId, employeeInstanceId } = f.root;
+  const draft = { mode: 'draft' as const, workspaceId, employeeInstanceId };
+  const nativeOpens = f.openWorkbenchRoot.mock.calls.length;
+  vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValueOnce(
+    { ...f.identity, threadId: null },
+  );
+  vi.mocked(database.readDEntryAccountDirectory).mockResolvedValueOnce({
+    ...f.directory,
+    roots: [],
+  });
+  try {
+    const bootstrap = await f.owner.bootstrap(f.context, draft, f.lifetime);
+    expect(bootstrap.initial).toEqual(draft);
+    expect(bootstrap.directory.roots).toEqual([]);
+    expect(f.openWorkbenchRoot).toHaveBeenCalledTimes(nativeOpens);
+    expect(database.readDEntryAccountDirectory).toHaveBeenLastCalledWith(
+      f.context,
+      { workspaceId, employeeInstanceId },
+      f.root.vmId,
+      expect.any(AbortSignal),
+      expect.objectContaining({ draftStartup: true }),
+    );
+  } finally {
+    await f.owner.close();
+  }
+});
+
 it('sends the native archive shortcut through the same owned session writer', async () => {
   const f = await fixture();
   const archivedAt = new Date().toISOString();
@@ -412,7 +441,7 @@ it(
     const boot = deferred<void>();
     f.start.mockReturnValueOnce(boot.promise);
     f.resolve.mockRejectedValue(new PersonVmError('LEASE_CONFLICT'));
-    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
       f.identity,
     );
     try {
@@ -428,11 +457,13 @@ it(
         f.owner.prepare(refreshedLogin, { selection }, f.lifetime),
       ).resolves.toEqual({ state: 'preparing' });
       expect(f.start).toHaveBeenCalledTimes(1);
-      expect(database.requireDEntryNativeIdentity).toHaveBeenCalledWith(
+      expect(database.requireDEntryAccountStartupIdentity).toHaveBeenCalledWith(
         refreshedLogin,
         selection,
       );
-      vi.mocked(database.requireDEntryNativeIdentity).mockRejectedValueOnce(
+      vi.mocked(
+        database.requireDEntryAccountStartupIdentity,
+      ).mockRejectedValueOnce(
         new database.DataAccessError('authorization_denied'),
       );
       await expect(
@@ -446,7 +477,7 @@ it(
       expect(f.start).toHaveBeenCalledTimes(1);
     } finally {
       boot.resolve();
-      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
       await f.owner.close();
     }
   },
@@ -469,7 +500,9 @@ it('keeps the wake demand after idle stop owns the VM lease and the page disconn
     expect(signal.aborted).toBe(false);
     restarted.resolve();
   });
-  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(f.identity);
+  vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
+    f.identity,
+  );
   try {
     await expect(
       f.owner.prepare(f.context, { selection }, request.signal),
@@ -478,7 +511,7 @@ it('keeps the wake demand after idle stop owns the VM lease and the page disconn
     await restarted.promise;
     expect(f.start).toHaveBeenCalledTimes(2);
   } finally {
-    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
     await f.owner.close();
   }
 });
@@ -557,7 +590,7 @@ it.each(['first account', 'retained employee account'] as const)(
         signal.throwIfAborted();
         f.resolve.mockResolvedValue(f.host);
       });
-    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
       f.identity,
     );
     vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
@@ -583,7 +616,7 @@ it.each(['first account', 'retained employee account'] as const)(
     } finally {
       await f.owner.close();
       timeout.mockRestore();
-      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
       vi.mocked(database.isDEntryFirstEmployee).mockReset();
     }
   },
@@ -623,7 +656,7 @@ it.each(['ready', 'failed'] as const)(
       >();
     const f = await fixture(wait, resume);
     f.resolve.mockRejectedValue(new EgressError('STALE_BINDING'));
-    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
       f.identity,
     );
     if (state === 'ready') {
@@ -656,7 +689,7 @@ it.each(['ready', 'failed'] as const)(
       expect(wait).not.toHaveBeenCalled();
       expect(f.start).not.toHaveBeenCalled();
     } finally {
-      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
       await f.owner.close();
     }
   },
@@ -678,7 +711,7 @@ it.each(['native inspection', 'gateway fence'] as const)(
     });
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
     f.resolve.mockRejectedValue(new EgressError('STALE_BINDING'));
-    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
       f.identity,
     );
     const prepare = () =>
@@ -708,7 +741,7 @@ it.each(['native inspection', 'gateway fence'] as const)(
     } finally {
       joined.resolve();
       vi.useRealTimers();
-      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
       await f.owner.close();
     }
   },
@@ -742,7 +775,7 @@ it(
     const prepare = () =>
       f.owner.prepare!(f.context, { selection }, f.lifetime);
     f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
-    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
       f.identity,
     );
     try {
@@ -754,7 +787,7 @@ it(
         .toEqual({ state: 'ready' });
       expect(f.start).not.toHaveBeenCalled();
     } finally {
-      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
       await f.owner.close();
     }
   },
@@ -1154,6 +1187,107 @@ it.each(['transactional', 'standard'] as const)(
   },
 );
 
+it('publishes a late first-prompt ACK without retaking the selected session', async () => {
+  const connected = deferred<void>();
+  const disconnected = deferred<void>();
+  const delivered = deferred<DEntryAccountDirectory>();
+  const f = await fixture(undefined, undefined, {
+    mux() {
+      connected.resolve();
+      return disconnected.promise;
+    },
+  });
+  const stopTasks = vi.fn(async () => {});
+  vi.mocked(database.subscribeDEntryTaskWakeups).mockReturnValueOnce(stopTasks);
+  vi.mocked(database.subscribeDEntryEmployeeArchive).mockResolvedValueOnce(
+    async () => {},
+  );
+  const original = {
+    ...f.root,
+    threadId: randomUUID(),
+    nativeSessionId: 'draft-native-root',
+  };
+  const initial = f.directory;
+  const accepted = { ...initial, roots: [...initial.roots, original] };
+  const reads = vi.mocked(database.readDEntryAccountDirectory);
+  reads.mockResolvedValueOnce(initial);
+  const connection = new AbortController();
+  const mux = f.document.mux({
+    signal: connection.signal,
+    current: async () => f.context,
+    incoming: (async function* () {})(),
+    async send() {},
+    async publish(result) {
+      const snapshot = await result;
+      if (snapshot.roots.some((root) => root.threadId === original.threadId))
+        delivered.resolve(snapshot);
+    },
+  });
+  try {
+    await connected.promise;
+    const selection = {
+      workspaceId: f.root.workspaceId,
+      employeeInstanceId: f.root.employeeInstanceId,
+    };
+    // A4 acknowledges the draft only after history has taken focus.
+    vi.mocked(database.prepareDEntryAccountThread)
+      .mockResolvedValueOnce({
+        chosen: { ...selection, threadId: original.threadId },
+        identity: { ...f.identity, threadId: original.threadId },
+      })
+      .mockResolvedValueOnce({
+        chosen: { ...selection, threadId: f.root.threadId },
+        identity: f.identity,
+      });
+    f.openWorkbenchRoot.mockResolvedValueOnce(original);
+    reads
+      .mockResolvedValueOnce({ ...initial, roots: [original, f.root] })
+      .mockResolvedValueOnce(initial)
+      .mockResolvedValueOnce(accepted);
+    await f.document.select(
+      f.context,
+      {
+        accountId: f.accountId,
+        selection,
+        operationId: original.threadId,
+        draft: true,
+      },
+      f.lifetime,
+    );
+    await f.document.select(
+      f.context,
+      {
+        accountId: f.accountId,
+        selection: { ...selection, threadId: f.root.threadId },
+      },
+      f.lifetime,
+    );
+    const wake = vi.mocked(database.subscribeDEntryTaskWakeups).mock
+      .lastCall![1];
+    wake.receive({
+      personId: f.identity.personId,
+      kind: 'receipt',
+      taskId: randomUUID(),
+      acceptedThreadId: original.threadId,
+    });
+    const snapshot = await delivered.promise;
+    expect(snapshot.taskStatusFor).toBeUndefined();
+    expect(snapshot.roots).toEqual([f.root, original]);
+    expect(f.setSelection.mock.calls.map(([root]) => root.threadId)).toEqual([
+      original.threadId,
+      f.root.threadId,
+    ]);
+    expect(reads.mock.lastCall?.[1]).toMatchObject({
+      threadId: f.root.threadId,
+    });
+  } finally {
+    connection.abort();
+    disconnected.resolve();
+    await Promise.allSettled([mux]);
+    await f.owner.close();
+  }
+});
+
 it('waits for an older in-flight directory after the newest reservation fails', async () => {
   const connected = deferred<void>();
   const disconnected = deferred<void>();
@@ -1432,6 +1566,9 @@ it('prepares a second employee once and sets focus only while publishing its own
   const f = await brandMediaFixture();
   try {
     const next = f.anotherEmployee();
+    vi.mocked(database.readDEntryAccountDirectory).mockResolvedValueOnce(
+      f.directory,
+    );
     const previous = await f.document.directory(f.context, f.lifetime);
     f.publish.mockImplementationOnce((view, assertLive) => {
       expect(view.identity).toEqual(next.identity);
@@ -1706,10 +1843,15 @@ it.each(['first account', 'retained employee account'] as const)(
     f.start.mockReturnValueOnce(boot.promise);
     f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
     vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
-    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
       f.identity,
     );
-    vi.mocked(database.createDEntryFirstEmployee).mockResolvedValue(selection);
+    const draft = {
+      mode: 'draft' as const,
+      workspaceId: selection.workspaceId,
+      employeeInstanceId: selection.employeeInstanceId,
+    };
+    vi.mocked(database.createDEntryFirstEmployee).mockResolvedValue(draft);
     const secondLogin: RequestContext = {
       ...f.context,
       sessionId: randomUUID(),
@@ -1750,7 +1892,7 @@ it.each(['first account', 'retained employee account'] as const)(
           },
           f.lifetime,
         );
-        expect(created).toEqual({ state: 'created', selection });
+        expect(created).toEqual({ state: 'created', selection: draft });
       } else {
         expect(reply).toEqual({ state: 'ready' });
         // Prove full readyHost(context, caller) executed after waking up.
@@ -1761,7 +1903,7 @@ it.each(['first account', 'retained employee account'] as const)(
     } finally {
       boot.resolve();
       vi.mocked(database.isDEntryFirstEmployee).mockReset();
-      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
       vi.mocked(database.createDEntryFirstEmployee).mockReset();
       await f.owner.close();
     }
@@ -1781,7 +1923,7 @@ it.each(['first account', 'retained employee account'] as const)(
     f.start.mockReturnValueOnce(boot.promise);
     f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
     vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
-    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
       f.identity,
     );
     const invoke = (retry?: true) =>
@@ -1819,7 +1961,7 @@ it.each(['first account', 'retained employee account'] as const)(
     } finally {
       boot.resolve();
       vi.mocked(database.isDEntryFirstEmployee).mockReset();
-      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
       await f.owner.close();
     }
   },
@@ -1839,7 +1981,7 @@ it.each(['first account', 'retained employee account'] as const)(
     f.start.mockReturnValueOnce(boot.promise);
     f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
     vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
-    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
       f.identity,
     );
     const invoke = () =>
@@ -1861,7 +2003,7 @@ it.each(['first account', 'retained employee account'] as const)(
     } finally {
       boot.resolve();
       vi.mocked(database.isDEntryFirstEmployee).mockReset();
-      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
       await f.owner.close();
     }
   },
@@ -1880,7 +2022,7 @@ it.each(['first account', 'retained employee account'] as const)(
     f.start.mockReturnValueOnce(boot.promise);
     f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
     vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
-    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
       f.identity,
     );
     const invoke = (signal: AbortSignal) =>
@@ -1913,7 +2055,7 @@ it.each(['first account', 'retained employee account'] as const)(
     } finally {
       boot.resolve();
       vi.mocked(database.isDEntryFirstEmployee).mockReset();
-      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
       await f.owner.close();
     }
   },
@@ -1938,7 +2080,7 @@ it.each(['first account', 'retained employee account'] as const)(
     });
     f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
     vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
-    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
       f.identity,
     );
     const invoke = (signal: AbortSignal) =>
@@ -1963,7 +2105,7 @@ it.each(['first account', 'retained employee account'] as const)(
       await f.owner.close();
     } finally {
       vi.mocked(database.isDEntryFirstEmployee).mockReset();
-      vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+      vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
       await f.owner.close();
     }
   },
@@ -1991,7 +2133,9 @@ it('long-polls and wakes cleanly when a concurrent prepare inserts an attempt du
     return f.host;
   });
   f.start.mockReturnValueOnce(boot.promise);
-  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(f.identity);
+  vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
+    f.identity,
+  );
   try {
     // Request A passes the top-of-prepare check and pauses inside readyHost.
     const reqA = f.owner.prepare!(f.context, { selection }, f.lifetime);
@@ -2010,7 +2154,7 @@ it('long-polls and wakes cleanly when a concurrent prepare inserts an attempt du
   } finally {
     releaseFirstResolve.resolve();
     boot.resolve();
-    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
     await f.owner.close();
   }
 });
@@ -2025,7 +2169,9 @@ it('returns preparing immediately without waiting when prepare is called with lo
   const boot = deferred<void>();
   f.start.mockReturnValueOnce(boot.promise);
   f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
-  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(f.identity);
+  vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
+    f.identity,
+  );
   try {
     await expect(
       f.owner.prepare!(f.context, { selection }, f.lifetime),
@@ -2040,7 +2186,7 @@ it('returns preparing immediately without waiting when prepare is called with lo
     expect(f.start).toHaveBeenCalledTimes(1);
   } finally {
     boot.resolve();
-    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
     await f.owner.close();
   }
 });
@@ -2088,7 +2234,9 @@ it('does not spawn a second detached VM start from a post-wait firstEntry retry 
     threadId: f.root.threadId,
   };
   vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
-  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(f.identity);
+  vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
+    f.identity,
+  );
   f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
   try {
     // 1. firstEntry(retry: true) waiting on a failing attempt returns 'failed'
@@ -2134,7 +2282,7 @@ it('does not spawn a second detached VM start from a post-wait firstEntry retry 
     expect(f.start).toHaveBeenCalledTimes(2);
   } finally {
     vi.mocked(database.isDEntryFirstEmployee).mockReset();
-    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
     await f.owner.close();
   }
 });
@@ -2150,7 +2298,7 @@ it('rejects prepare with not_found if the employee is archived while waiting on 
   f.start.mockReturnValueOnce(boot.promise);
   f.resolve.mockRejectedValue(new PersonVmError('RUNTIME_NOT_READY'));
   let archived = false;
-  vi.mocked(database.requireDEntryNativeIdentity).mockImplementation(
+  vi.mocked(database.requireDEntryAccountStartupIdentity).mockImplementation(
     async () => {
       if (archived)
         throw new database.EmployeeInstanceError('instance_archived');
@@ -2170,7 +2318,7 @@ it('rejects prepare with not_found if the employee is archived while waiting on 
     await expect(waiting).rejects.toMatchObject({ code: 'not_found' });
   } finally {
     boot.resolve();
-    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
     await f.owner.close();
   }
 });
@@ -2567,7 +2715,9 @@ it('runs admitAttempt before returning preparing and forwards attempt to resumeR
     },
   );
   vi.mocked(database.isDEntryFirstEmployee).mockResolvedValue(true);
-  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(f.identity);
+  vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
+    f.identity,
+  );
   f.resolve.mockRejectedValue(new PersonVmError('NOT_FOUND'));
   f.start.mockImplementation(async (...args: unknown[]) => {
     startAttempts.push(args.at(-1));
@@ -2611,7 +2761,7 @@ it('runs admitAttempt before returning preparing and forwards attempt to resumeR
   } finally {
     gate.resolve();
     vi.mocked(database.isDEntryFirstEmployee).mockReset();
-    vi.mocked(database.requireDEntryNativeIdentity).mockReset();
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockReset();
     await f.owner.close();
   }
 });

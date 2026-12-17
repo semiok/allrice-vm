@@ -14,6 +14,7 @@ const wakeSchema = z.strictObject({
   personId: UuidSchema,
   kind: z.enum(['ready', 'observe', 'receipt', 'settled', 'goal', 'retry']),
   taskId: UuidSchema.optional(),
+  acceptedThreadId: UuidSchema.optional(),
 });
 export type DEntryTaskWake = z.infer<typeof wakeSchema>;
 

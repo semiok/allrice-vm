@@ -1,7 +1,7 @@
 'use client';
 
 import { useLayoutEffect, useRef } from 'react';
-import { StatusNotice, Button } from '@allrice/ui/workbench';
+import { Button } from '@allrice/ui/workbench';
 import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
 import { accountEntryWaitingCss } from '../../../lib/d-entry/account-entry-waiting-style';
 import { accountPreparingText } from '../../../lib/d-entry/account-workbench-timing';
@@ -32,10 +32,7 @@ export type EmployeeEntryStatus =
 const messages = {
   warming: ['正在打开对话', '马上就好。'],
   'account-preparing': accountPreparingText,
-  'first-employee-creating': [
-    'AI 员工创建中',
-    '正在创建第一段对话，完成后会自动打开。',
-  ],
+  'first-employee-creating': ['AI 员工创建中', '创建完成后会自动打开工作台。'],
   'first-employee-failed': ['暂时无法创建小 A', '点重试，继续完成首次设置。'],
   accepted: ['正在准备你的工作台', '准备好会自动打开对话。'],
   starting: ['正在启动工作台', '第一次启动需要一两分钟，留在这页就行。'],
@@ -194,35 +191,5 @@ export function EmployeeAccountUnavailable({
       settled
       retry={() => (retryTo ? location.assign(retryTo) : location.reload())}
     />
-  );
-}
-
-export function EmployeeFirstConversationPrompt({
-  creating,
-  failed,
-  onCreate,
-}: {
-  creating: boolean;
-  failed: boolean;
-  onCreate(): void;
-}) {
-  return (
-    <main className={styles.status}>
-      <section>
-        <h1>开始与员工对话</h1>
-        <Button
-          variant="default"
-          type="button"
-          className={styles.action}
-          disabled={creating}
-          onClick={onCreate}
-        >
-          {creating ? '正在创建会话' : '新建会话'}
-        </Button>
-        {failed && (
-          <StatusNotice tone="danger">暂时无法创建会话，请重试。</StatusNotice>
-        )}
-      </section>
-    </main>
   );
 }

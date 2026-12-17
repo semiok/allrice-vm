@@ -64,6 +64,7 @@ export function EmployeeSidebarView({
   showSelection = true,
   pendingEmployeeAssignmentId,
   pendingThreadId,
+  draftEmployeeInstanceId,
   onNewSession,
   nativeReads = {},
   onVisibleSessionsChange,
@@ -87,6 +88,7 @@ export function EmployeeSidebarView({
   showSelection?: boolean;
   pendingEmployeeAssignmentId?: string | null;
   pendingThreadId?: string;
+  draftEmployeeInstanceId?: string;
   onNewSession?: (assignmentId: string) => void;
   nativeReads?: Record<string, NativeSubagentRead>;
   onVisibleSessionsChange?: (ids: string[]) => void;
@@ -533,6 +535,7 @@ export function EmployeeSidebarView({
                   </div>
                 ))}
                 {group.sessionCount === 0 &&
+                  draftEmployeeInstanceId !== group.key &&
                   (activeId || pendingEmployeeAssignmentId !== group.key) && (
                     <span className={css.empty}>点卡片上的加号开始</span>
                   )}

@@ -31,7 +31,7 @@ vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof database>()),
   assertDEntryCutoverOpen: vi.fn(async () => {}),
   isDEntryFirstEmployee: vi.fn(async () => true),
-  requireDEntryNativeIdentity: vi.fn(),
+  requireDEntryAccountStartupIdentity: vi.fn(),
 }));
 
 const tempDirs: string[] = [];
@@ -1227,7 +1227,9 @@ describe('account-first-entry end-to-end observability without behavior change',
       employeeVersionId: randomUUID(),
       threadId,
     };
-    vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(identity);
+    vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
+      identity,
+    );
 
     let ready = false;
     const reports: DEntryStartupTimingReport[] = [];

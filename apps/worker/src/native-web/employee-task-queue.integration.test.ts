@@ -89,6 +89,7 @@ import {
   listDEntryNativeRunCandidates,
   lockDEntryAccountModelSelection,
   openDEntryAccountThread,
+  requireDEntryAccountStartupIdentity,
   readPersonAutomationRoster,
   pinDEntryEmployeeSession,
   publishDEntryNativeRunTerminal,
@@ -7196,6 +7197,163 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await Promise.allSettled([model]);
     }
   }, 30_000);
+
+  it('keeps a rejected draft first send out of fresh directories until the native receipt', async (test) => {
+    const f = await setup();
+    await openModelGate(test);
+    const { workspaceId, employeeInstanceId } = f.a;
+    const selection = { workspaceId, employeeInstanceId };
+    const operationId = randomUUID();
+    const open = () =>
+      openDEntryAccountThread(
+        f.context,
+        selection,
+        operationId,
+        signal,
+        undefined,
+        'draft',
+      );
+    const [thread, same] = await Promise.all([open(), open()]);
+    expect(same).toEqual(thread);
+    const binding = await f.sessionAuthority.open(
+      f.context,
+      f.initial,
+      {
+        ...thread,
+        organizationId: f.initial.organizationId,
+        personId: f.initial.personId,
+        vmId: f.initial.vmId,
+        nativeWorkspaceId: f.a.nativeWorkspaceId,
+        cwd: f.a.cwd,
+      },
+      signal,
+    );
+    const directory = (active?: string) =>
+      readDEntryAccountDirectory(
+        f.context,
+        active ? thread : selection,
+        f.initial.vmId,
+        signal,
+        active
+          ? { requireActiveAnchor: true, activeDraftThreadId: active }
+          : { draftStartup: true },
+      );
+    const send = async () => {
+      const requestId = randomUUID();
+      const ticket = await f.queue.enqueuePrompt(
+        f.context,
+        binding,
+        {
+          requestId,
+          input: {
+            request: {
+              requestId,
+              sessionId: binding.nativeSessionId,
+              content: [{ type: 'text', text: 'Draft-only first send' }],
+            },
+          },
+        },
+        signal,
+      );
+      return { ...ticket, requestId };
+    };
+    const rejected = await send();
+    expect(
+      (await directory(thread.threadId)).workspace.sessions,
+    ).toContainEqual(
+      expect.objectContaining({
+        id: thread.threadId,
+        awaitingFirstPrompt: true,
+      }),
+    );
+    const firstTask = (await f.queue.reserve(f.initial))!;
+    expect(firstTask.id).toBe(rejected.id);
+    const firstAttempt = (await f.queue.arm(f.initial, firstTask, 'dispatch'))!;
+    expect(
+      await f.queue.unsent(f.initial, firstAttempt, false, randomUUID()),
+    ).toBe(true);
+    await expect(
+      f.queue.readPromptReceipt(f.context, thread.threadId, rejected.requestId),
+    ).resolves.toMatchObject({
+      requestId: rejected.requestId,
+      nativeNotAccepted: true,
+      nativeAccepted: false,
+    });
+    async function expectUnpublished() {
+      const fresh = await directory();
+      expect(fresh.workspace.sessions.map(({ id }) => id)).not.toContain(
+        thread.threadId,
+      );
+      expect(fresh.roots.map(({ threadId }) => threadId)).not.toContain(
+        thread.threadId,
+      );
+      expect(
+        (
+          await readDEntrySessionArchivePage(f.context, workspaceId, {})
+        ).sessions.map(({ id }) => id),
+      ).not.toContain(thread.threadId);
+      await expect(
+        requireDEntryAccountStartupIdentity(f.context, thread),
+      ).rejects.toMatchObject({ code: 'not_found' });
+    }
+    await expectUnpublished();
+    const readback = (login = f.context, target = thread) =>
+      openDEntryAccountThread(
+        login,
+        target,
+        undefined,
+        signal,
+        undefined,
+        'draft',
+      );
+    await expect(readback()).resolves.toEqual(thread);
+    await expect(
+      readback({ ...f.context, sessionId: randomUUID() }),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    const missing = { ...thread, threadId: randomUUID() };
+    await expect(readback(f.context, missing)).rejects.toMatchObject({
+      code: 'not_found',
+    });
+    expect(
+      await isolated.db`select id from allrice_chat_sessions where id=${missing.threadId}`,
+    ).toEqual([]);
+    await expect(open()).resolves.toEqual(thread);
+    const retry = await send();
+    const task = (await f.queue.reserve(f.initial))!;
+    expect(task.id).toBe(retry.id);
+    const armed = (await f.queue.arm(f.initial, task, 'dispatch'))!;
+    await expectUnpublished();
+    const readOriginal = () =>
+      f.queue.readPromptReceipt(f.context, thread.threadId, retry.requestId);
+    await expect(readOriginal()).resolves.toEqual({
+      requestId: retry.requestId,
+      state: 'dispatching',
+      nativeAccepted: false,
+    });
+    expect(await f.queue.accepted(f.initial, armed, acceptance(armed))).toBe(
+      true,
+    );
+    const publicRow = (await directory()).workspace.sessions.find(
+      ({ id }) => id === thread.threadId,
+    );
+    expect(publicRow?.id).toBe(thread.threadId);
+    expect(publicRow?.awaitingFirstPrompt).toBeUndefined();
+    await expect(
+      requireDEntryAccountStartupIdentity(f.context, thread),
+    ).resolves.toMatchObject({ threadId: thread.threadId });
+    expect(
+      await isolated.db`select id from allrice_chat_sessions where id=${operationId}`,
+    ).toHaveLength(1);
+    await expect(readOriginal()).resolves.toMatchObject({
+      requestId: retry.requestId,
+      nativeAccepted: true,
+    });
+    await isolated.db`update allrice_sessions set revoked_at=clock_timestamp()
+      where id=${f.context.sessionId}`;
+    await expect(readOriginal()).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+  });
 
   it('opens and binds a DSH-family thread after cutover, independently of the Host generation', async (test) => {
     const f = await setup();

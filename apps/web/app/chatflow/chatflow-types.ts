@@ -42,6 +42,7 @@ export interface Session {
   employeeName?: string;
   running?: boolean;
   teamSession?: boolean;
+  awaitingFirstPrompt?: true;
   activeRunIds?: string[];
   pendingInteraction?: 'approval' | 'plan-review' | 'question';
   nativeTask?: { state: DEntryTaskQueueState; terminalTurn?: number };

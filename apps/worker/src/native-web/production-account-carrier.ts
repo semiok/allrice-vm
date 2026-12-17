@@ -1,3 +1,4 @@
+import { once } from 'node:events';
 import {
   createLinkedAbortSignal,
   withLinkedAbortSignal,
@@ -716,6 +717,12 @@ export function createProductionAccountCarrier(
     ]).signal;
     const operations = new Set<Promise<unknown>>();
     let selection = input.initial;
+    let activeDraftThreadId: string | undefined;
+    const firstSelection = new AbortController();
+    function requireSelection() {
+      if (!selection) throw denied();
+      return selection;
+    }
     // The account document owns the RPC id across reconnects. An admitted
     // stop cannot be re-bound to another A4 occurrence, even after a lost
     // reply. Keep every marker until retirement instead of evicting old ids.
@@ -796,6 +803,33 @@ export function createProductionAccountCarrier(
       return operation;
     }
 
+    function projectDirectory(
+      context: RequestContext,
+      tx: BusinessTransaction,
+      signal: AbortSignal,
+      anchor: AccountRoot | undefined,
+      nativeSessionIds?: readonly string[],
+    ) {
+      const employeeInstanceId =
+        anchor?.employeeInstanceId ?? input.draftEmployeeInstanceId;
+      if (!employeeInstanceId) throw denied();
+      return readDEntryAccountDirectory(
+        context,
+        anchor ?? { workspaceId: input.workspaceId, employeeInstanceId },
+        native.host.vmId,
+        signal,
+        {
+          ...(anchor ? { allowArchivedAnchor: true } : { draftStartup: true }),
+          activeDraftThreadId:
+            anchor?.threadId === activeDraftThreadId
+              ? activeDraftThreadId
+              : undefined,
+          transaction: tx,
+          nativeSessionIds,
+        },
+      );
+    }
+
     async function directory(
       context: RequestContext,
       caller: AbortSignal,
@@ -807,12 +841,12 @@ export function createProductionAccountCarrier(
           signal,
           async (tx, active) => {
             await native.assertCurrent(context, active, tx);
-            const value = await readDEntryAccountDirectory(
+            const value = await projectDirectory(
               context,
-              anchor,
-              native.host.vmId,
+              tx,
               active,
-              { allowArchivedAnchor: true, transaction: tx, nativeSessionIds },
+              anchor,
+              nativeSessionIds,
             );
             native.revoked.throwIfAborted();
             active.throwIfAborted();
@@ -838,12 +872,12 @@ export function createProductionAccountCarrier(
         signal,
         options,
         async (login, tx, active) => {
-          visible = await readDEntryAccountDirectory(
+          visible = await projectDirectory(
             login,
-            anchor,
-            native.host.vmId,
+            tx,
             active,
-            { allowArchivedAnchor: true, transaction: tx, nativeSessionIds },
+            anchor,
+            nativeSessionIds,
           );
         },
       );
@@ -860,7 +894,7 @@ export function createProductionAccountCarrier(
     async function pin(
       context: RequestContext,
       target: Pick<
-        typeof selection,
+        AccountRoot,
         'workspaceId' | 'employeeInstanceId' | 'threadId' | 'nativeSessionId'
       >,
       signal: AbortSignal,
@@ -895,7 +929,7 @@ export function createProductionAccountCarrier(
 
     async function examineTeam(
       context: RequestContext,
-      source: typeof selection,
+      source: AccountRoot,
       focus: AbortSignal,
       signal: AbortSignal,
       targetThreadId: string,
@@ -942,6 +976,7 @@ export function createProductionAccountCarrier(
       const hint = teamCatalog;
       if (found.workspaceId !== input.workspaceId || teamThreadId) {
         if (
+          !source ||
           teamThreadId !== source.threadId ||
           found.parentNativeSessionId !== null ||
           !hint ||
@@ -1130,19 +1165,20 @@ export function createProductionAccountCarrier(
       // directory can settle it. Never attach the entire paginated catalog
       // to a single background event or projection.
       const pending =
+        selection &&
         focusedCatalogStreams.has(endpoint) &&
         publishedRevision <= selectionDirectoryRevision &&
         !publishedRoots.has(selection.nativeSessionId);
       if (endpoint === 'workspace/follow') {
         const roots = [...publishedRoots.values()];
-        if (pending) roots.push(selection);
+        if (pending && selection) roots.push(selection);
         return { roots };
       }
       const roots: AccountRoot[] = [];
       for (const id of new Set(catalogSessions(endpoint, item))) {
         const root = publishedRoots.get(id);
         if (root) roots.push(root);
-        else if (pending && id === selection.nativeSessionId)
+        else if (pending && id === selection?.nativeSessionId)
           roots.push(selection);
       }
       return { roots };
@@ -1160,7 +1196,9 @@ export function createProductionAccountCarrier(
         let candidates: string[];
         if (endpoint === 'workspace/follow') {
           const { sessions, workspaces } = workspaceTargets(item);
-          for (const root of [selection, ...publishedRoots.values()]) {
+          for (const root of selection
+            ? [selection, ...publishedRoots.values()]
+            : publishedRoots.values()) {
             if (workspaces.delete(root.nativeWorkspaceId))
               sessions.add(root.nativeSessionId);
             if (!workspaces.size) break;
@@ -1484,7 +1522,7 @@ export function createProductionAccountCarrier(
 
     async function modelCatalog(
       value: JsonValue | undefined,
-      target: typeof selection,
+      target: AccountRoot,
     ) {
       const codec =
         TYPERT_REMOTE.methods['session/modelCatalog'].result.create();
@@ -2233,7 +2271,7 @@ export function createProductionAccountCarrier(
       if (presentation && !presentation.success) {
         const ns = accountPresentationNamespace.safeParse(args.ns);
         if (!ns.success) return;
-        await pin(context, selection, signal, true);
+        await pin(context, requireSelection(), signal, true);
         return rpcFailure(
           rpcId,
           new RemoteError(
@@ -2247,7 +2285,8 @@ export function createProductionAccountCarrier(
         ? await invocation(context, method, payload, 'http', signal)
         : undefined;
       const facts =
-        checked?.resource.proof ?? (await pin(context, selection, signal));
+        checked?.resource.proof ??
+        (await pin(context, requireSelection(), signal));
       return use(context, facts, signal, async (scope, scopeId, active) => {
         try {
           const reply = presentation
@@ -2294,7 +2333,7 @@ export function createProductionAccountCarrier(
       signal: AbortSignal,
       teamThreadId?: string,
     ) {
-      const selected = selection;
+      const selected = requireSelection();
       const loginId = context.sessionId;
       const { args } = DEntryPageRpcRequestSchema.shape.payload.parse(payload);
       const { allriceTurnStart, ...nativeArgs } = args;
@@ -2551,7 +2590,7 @@ export function createProductionAccountCarrier(
             })
             .parse(args);
           const target =
-            request.sessionId === selection.nativeSessionId
+            request.sessionId === selection?.nativeSessionId
               ? selection
               : publishedRoots.get(request.sessionId);
           if (target)
@@ -2572,7 +2611,7 @@ export function createProductionAccountCarrier(
         signal.throwIfAborted();
         captureDEntryAccountPublicationOwner(
           { host: native.host, jobId: native.jobId },
-          rootSource(selection),
+          selection ? rootSource(selection) : undefined,
         );
       },
       ...(native.delegationStatus && {
@@ -2588,7 +2627,7 @@ export function createProductionAccountCarrier(
           (async () => {
             const source = selection;
             const focus = goalSelection.signal;
-            if (source.threadId !== threadId) throw denied();
+            if (!source || source.threadId !== threadId) throw denied();
             using budget = createDEntryAccountReadBudget(caller, [
               revoked,
               focus,
@@ -2636,8 +2675,10 @@ export function createProductionAccountCarrier(
             return board;
           })(),
         ),
-      setSelection(next, directoryRevision = publishedRevision) {
+      setSelection(next, directoryRevision = publishedRevision, draftThreadId) {
+        activeDraftThreadId = draftThreadId;
         const same =
+          selection &&
           sameActivityParent(selection, next) &&
           selection.workspaceId === next.workspaceId &&
           selection.organizationId === next.organizationId &&
@@ -2655,6 +2696,7 @@ export function createProductionAccountCarrier(
           goalSelection = new AbortController();
           teamCatalog = undefined;
           selection = next;
+          firstSelection.abort();
         }
         selectionDirectoryRevision = directoryRevision;
         notifiedPublicationVersion = publicationVersion;
@@ -2794,7 +2836,7 @@ export function createProductionAccountCarrier(
                   .input({ strict: true })
                   .create()
                   .parse(args);
-                const currentRoot = selection;
+                const currentRoot = requireSelection();
                 const selected = goalSelection.signal;
                 const target = await authorize(context, agentId, signal);
                 if (
@@ -2883,7 +2925,7 @@ export function createProductionAccountCarrier(
                   .create()
                   .parse(args);
                 const id = requested.agentId;
-                const currentRoot = selection;
+                const currentRoot = requireSelection();
                 const selected = goalSelection.signal;
                 const target = await authorize(context, id, signal);
                 if (
@@ -2974,7 +3016,7 @@ export function createProductionAccountCarrier(
             if (antEndpoint.success) {
               const { args } =
                 DEntryPageRpcRequestSchema.shape.payload.parse(payload);
-              const root = selection;
+              const root = requireSelection();
 
               const { sessionId, state, readbackGrantEpoch, rootProof } = z
                 .strictObject({
@@ -3560,7 +3602,12 @@ export function createProductionAccountCarrier(
                 ).proof
               : checked
                 ? checked.resource.proof
-                : await pin(context, selectedRoot, signal, true);
+                : await pin(
+                    context,
+                    selectedRoot ?? requireSelection(),
+                    signal,
+                    true,
+                  );
             using team = checked?.resource.teamSource
               ? createLinkedAbortSignal([signal, checked.resource.teamSource])
               : undefined;
@@ -3618,7 +3665,10 @@ export function createProductionAccountCarrier(
                   let value = sidebar
                     ? sidebar.value
                     : method === 'session/modelCatalog'
-                      ? await modelCatalog(result.value, selectedRoot)
+                      ? await modelCatalog(
+                          result.value,
+                          selectedRoot ?? requireSelection(),
+                        )
                       : method === 'commands/list'
                         ? commandCatalogRows
                             .parse(result.value)
@@ -3637,6 +3687,7 @@ export function createProductionAccountCarrier(
                   );
                   if (
                     crossWorkspaceSidebar &&
+                    selectedRoot &&
                     hasDEntryAccountPublicationCapture()
                   ) {
                     using focusedLink = createLinkedAbortSignal([
@@ -3739,6 +3790,7 @@ export function createProductionAccountCarrier(
                     sidebar &&
                     team?.signal === selectedFocus &&
                     team.crossWorkspace.size &&
+                    selectedRoot &&
                     !result.attachments.length &&
                     !hasDEntryAccountPublicationCapture()
                   )
@@ -3899,7 +3951,7 @@ export function createProductionAccountCarrier(
                 }
               | undefined;
             function selectionCatalog() {
-              const root = selection;
+              const root = requireSelection();
               const focus = goalSelection.signal;
               const revision = selectionDirectoryRevision;
               const version = publicationVersion;
@@ -4721,6 +4773,13 @@ export function createProductionAccountCarrier(
                   }
                   if (!streamEndpoints.has(endpoint)) throw denied();
                   const follow = endpoint === 'session/follow';
+                  // DSH opens these shared streams during shell startup.
+                  // Hold them at the account boundary until an exact Session
+                  // is selected. No native stream or PG connection is held.
+                  if (!selection && !follow)
+                    await once(firstSelection.signal, 'abort', {
+                      signal: child,
+                    });
                   const address =
                     follow && !teamThreadId
                       ? parseDEntryNativeInvocation(
@@ -4768,11 +4827,15 @@ export function createProductionAccountCarrier(
                     !checked &&
                     socket.publication &&
                     publishedRevision > selectionDirectoryRevision &&
+                    focused &&
                     !publishedRoots.has(focused.nativeSessionId)
                       ? publishedRoots.values().next().value
                       : undefined;
                   const streamRoot =
-                    checked?.resource.root ?? survivingRoot ?? focused;
+                    checked?.resource.root ??
+                    survivingRoot ??
+                    focused ??
+                    requireSelection();
                   const facts =
                     checked?.resource.proof ??
                     (await pin(context, streamRoot, child, socket.publication));
@@ -4985,7 +5048,7 @@ export function createProductionAccountCarrier(
                             );
                         });
                       const publishModels = async (
-                        sessionId = selection.nativeSessionId,
+                        sessionId = requireSelection().nativeSessionId,
                       ) => {
                         const option = native.adapter?.accountModelSelection;
                         if (
@@ -5081,8 +5144,9 @@ export function createProductionAccountCarrier(
                           }
                         }
                       };
-                      const notifyModel = (id = selection.nativeSessionId) =>
-                        queueRefresh(() => publishModels(id));
+                      const notifyModel = (
+                        id = requireSelection().nativeSessionId,
+                      ) => queueRefresh(() => publishModels(id));
                       let queuedCatalog:
                         ReturnType<typeof selectionCatalog> | undefined;
                       let deliveredCatalog:
@@ -5530,7 +5594,7 @@ export function createProductionAccountCarrier(
                                   await notifyModel(frame.sessionId);
                                   if (
                                     frame.sessionId ===
-                                    selection.nativeSessionId
+                                    selection?.nativeSessionId
                                   )
                                     for (const notify of selectionObservers)
                                       notify(true, true);
@@ -5549,7 +5613,7 @@ export function createProductionAccountCarrier(
                                   : sealed.roots.map(rootSource);
                               if (endpoint === '$events') {
                                 const event = jsonObject.parse(value);
-                                const root = selection;
+                                const root = requireSelection();
                                 const selectedEvent =
                                   catalogEventSession(event) ===
                                   root.nativeSessionId;
@@ -5599,7 +5663,7 @@ export function createProductionAccountCarrier(
                               native.adapter?.accountModelSelection
                             ) {
                               const frame = jsonObject.parse(value);
-                              const id = selection.nativeSessionId;
+                              const id = requireSelection().nativeSessionId;
                               // rc.2 can reuse the last model projection when
                               // consecutive turns use the same fallback route.
                               if (

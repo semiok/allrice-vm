@@ -1,3 +1,4 @@
+import { accountThreadAwaitingFirstPrompt } from '../d-entry-first-prompt.ts';
 import {
   accountDelegationPrepared,
   accountDelegationPublished,
@@ -866,7 +867,7 @@ async function readChatSessionPage(
     : options.includeArchived
       ? sql``
       : sql`and s.archived_at is null`;
-  const publishedSession = sql`and (s.execution_generation <> '4.0' or ${
+  const publishedSession = sql`and (s.execution_generation <> '4.0' or (not ${accountThreadAwaitingFirstPrompt(sql)} and (${
     dEntry?.includeTeamSessions
       ? accountDelegationPublished(sql)
       : sql`not ${accountDelegationPrepared(sql)}
@@ -875,7 +876,7 @@ async function readChatSessionPage(
             ? sql`or (s.archived_at is not null and ${accountDelegationPublished(sql)})`
             : sql``
         }`
-  })`;
+  })))`;
   const dEntryFilter = dEntry
     ? sql`and s.owner_id=${requireUser(context)}
       and s.execution_generation='4.0'

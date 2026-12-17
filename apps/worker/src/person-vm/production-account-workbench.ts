@@ -497,7 +497,7 @@ export function createProductionAccountWorkbench(input: {
           {
             workspaceId: identity.workspaceId,
             employeeInstanceId: identity.employeeInstanceId,
-            threadId: identity.threadId,
+            ...(identity.threadId && { threadId: identity.threadId }),
           },
           transaction
             ? {

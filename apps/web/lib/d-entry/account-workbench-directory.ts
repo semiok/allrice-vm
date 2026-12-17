@@ -19,6 +19,7 @@ type TaskStatus = {
   employeeVersion: string | undefined;
   employeeVersionId: string;
   task: DirectoryRow['nativeTask'];
+  awaitingFirstPrompt: DirectoryRow['awaitingFirstPrompt'];
 };
 const employeeKey = (employee: { instanceId?: string; id: string }) =>
   employee.instanceId ?? employee.id;
@@ -148,11 +149,14 @@ export function createAccountDirectory(
       const nativeTask = status.task;
       if (
         nativeTask?.state === row.nativeTask?.state &&
-        nativeTask?.terminalTurn === row.nativeTask?.terminalTurn
+        nativeTask?.terminalTurn === row.nativeTask?.terminalTurn &&
+        status.awaitingFirstPrompt === row.awaitingFirstPrompt
       )
         return [row];
       changed = true;
-      return [{ ...row, nativeTask }];
+      return [
+        { ...row, nativeTask, awaitingFirstPrompt: status.awaitingFirstPrompt },
+      ];
     });
     if (!changed) return false;
     if (withdrawn.size) roots = roots.filter((root) => !withdrawn.has(root));
@@ -208,6 +212,7 @@ export function createAccountDirectory(
             ? {
                 target,
                 task: row.nativeTask,
+                awaitingFirstPrompt: row.awaitingFirstPrompt,
                 employeeVersion: employeeVersions.get(
                   target.employeeInstanceId,
                 ),

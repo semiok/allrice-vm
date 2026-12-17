@@ -2865,7 +2865,7 @@ suite(
               if (carrierRead) await carrierRead(active, async () => {});
               captureDEntryAccountPublicationOwner(
                 { host, jobId },
-                {
+                currentRoot && {
                   employeeInstanceId: currentRoot.employeeInstanceId,
                   threadId: currentRoot.threadId,
                   nativeSessionId: currentRoot.nativeSessionId,
@@ -2879,14 +2879,23 @@ suite(
               const push = (frame: string) =>
                 muxSignal.aborted
                   ? Promise.resolve()
-                  : send(frame, undefined, undefined, undefined, [
-                      {
-                        employeeInstanceId: currentRoot.employeeInstanceId,
-                        threadId: currentRoot.threadId,
-                        nativeSessionId: currentRoot.nativeSessionId,
-                        nativeWorkspaceId: currentRoot.nativeWorkspaceId,
-                      },
-                    ]);
+                  : send(
+                      frame,
+                      undefined,
+                      undefined,
+                      undefined,
+                      currentRoot
+                        ? [
+                            {
+                              employeeInstanceId:
+                                currentRoot.employeeInstanceId,
+                              threadId: currentRoot.threadId,
+                              nativeSessionId: currentRoot.nativeSessionId,
+                              nativeWorkspaceId: currentRoot.nativeWorkspaceId,
+                            },
+                          ]
+                        : [],
+                    );
               muxSenders.add(push);
               muxOpenCount += 1;
               for (const wake of [...muxOpenWaiters]) wake();
@@ -3040,6 +3049,7 @@ suite(
           workspaceId: string;
           employeeInstanceId: string;
           threadId?: string | null;
+          mode?: 'draft';
         },
         overrideAuth?: { token: string; organizationId: string },
       ) {
@@ -3068,7 +3078,8 @@ suite(
             initial?: {
               workspaceId: string;
               employeeInstanceId: string;
-              threadId: string;
+              threadId?: string;
+              mode?: 'draft';
             };
             directory?: {
               workspace: {
@@ -3798,6 +3809,7 @@ suite(
         //    A2 write: confirmPhysicalStop during purge-disk must settle the A2 write cleanly.
         const host2 = (await f.accountStore.read(f.personId))!;
         const root2 = doc2.json.initial!;
+        expect(root2.threadId).toBe(replacement.threadId);
         const root2SessionId = doc2.json.directory!.roots.find(
           (r) => r.threadId === root2.threadId,
         )!.nativeSessionId;
@@ -3824,7 +3836,7 @@ suite(
               vmId: recreated!.vmId,
               workspaceId: root2.workspaceId,
               employeeInstanceId: root2.employeeInstanceId,
-              threadId: root2.threadId,
+              threadId: replacement.threadId,
               nativeWorkspaceId: session2!.native_workspace_id,
               cwd: session2!.cwd,
               nativeSessionId: root2SessionId,
@@ -3911,14 +3923,18 @@ suite(
           proofId: secondReady.proofId,
         });
         expect(created.status, JSON.stringify(created.json)).toBe(200);
-        expect(created.json).toMatchObject({
+        expect(created.json).toEqual({
           state: 'created',
           selection: {
+            mode: 'draft',
             workspaceId: f.owner.workspaceId,
             employeeInstanceId: expect.any(String),
-            threadId: expect.any(String),
           },
         });
+        const sessions = await fixture.db`select id from allrice_chat_sessions
+          where organization_id=${f.owner.organizationId}
+            and workspace_id=${f.owner.workspaceId} and owner_id=${f.personId}`;
+        expect(sessions).toEqual([]);
       } finally {
         await f.close();
       }
@@ -5005,7 +5021,7 @@ suite(
       }
     }, 30_000);
 
-    it('P2-3: opens an explicit new Web conversation after purge-disk, persists its roots and fences revoked HTTP and WS delivery', async () => {
+    it('P2-3: opens a draft after purge-disk and fences revoked Web HTTP and WS delivery', async () => {
       const f = await accountWorkbenchDeletionTarget({
         useProductionRoster: true,
       });
@@ -5036,7 +5052,6 @@ suite(
         { AllRiceHttpServer, handleDEntryBrowserHttp },
         { createDEntryNativeGateway },
         { controlAccountWorkbench, renderAccountWorkbenchDocument },
-        { POST: createConversation },
         { default: employeeEntryPage },
       ] = await Promise.all([
         vi.importActual<{
@@ -5071,9 +5086,6 @@ suite(
           ): Promise<Response>;
           renderAccountWorkbenchDocument(request: Request): Promise<Response>;
         }>('../../../web/lib/d-entry/account-workbench-http.ts'),
-        vi.importActual<{
-          POST(request: Request): Promise<Response>;
-        }>('../../../web/app/api/v1/sessions/route.ts'),
         vi.importActual<{
           default(input: {
             searchParams: Promise<Record<string, string>>;
@@ -5119,8 +5131,6 @@ suite(
                     }
                     if (url.pathname === '/api/v1/d-entry/account/document')
                       return renderAccountWorkbenchDocument(webReq);
-                    if (url.pathname === '/api/v1/sessions')
-                      return createConversation(webReq);
                     const op = url.pathname.split('/').at(-1) ?? '';
                     return controlAccountWorkbench(webReq, op);
                   },
@@ -5281,8 +5291,8 @@ suite(
           nativeStates.set(initial.vmId, 'stopped');
           await f.purge(initial.vmId);
 
-          // 1) No-threadId Web entry leads to explicit conversation creation
-          // when both existing threads belong to the erased disk.
+          // 1) The employee draft can prepare and open a new Host before the
+          // browser asks for any new native Session.
           const noThreadEntry = await fetch(
             `${webOrigin}/api/v1/d-entry/account/document?` +
               new URLSearchParams(employeeSelection),
@@ -5304,28 +5314,20 @@ suite(
           const recoveredEntry = await entryFor(employeeSelection);
           expect(recoveredEntry.status).toBe(200);
           const recoveredView = await recoveredEntry.json();
-          expect(recoveredView.kind).toBe('first-conversation');
-          expect(recoveredView.selection).toEqual(employeeSelection);
-          const operationId = randomUUID();
-          const created = await fetch(
-            `${webOrigin}/api/v1/sessions?entry=4.1`,
-            {
-              method: 'POST',
-              headers: webHeaders,
-              body: JSON.stringify({
-                selection: employeeSelection,
-                operationId,
-              }),
-            },
-          );
-          expect(created.status).toBe(200);
-          const replacement = { ...employeeSelection, threadId: operationId };
-          expect(await created.json()).toEqual(replacement);
+          expect(recoveredView.kind).toBe('opening');
+          const draft = { mode: 'draft' as const, ...employeeSelection };
+          expect(recoveredView.selection).toEqual(draft);
+          const stale = await entryFor(sel1);
+          expect(stale.status).toBe(200);
+          expect(await stale.json()).toMatchObject({
+            kind: 'opening',
+            selection: draft,
+          });
           let preparedState = '';
           const prepDeadline = Date.now() + 10_000;
           while (preparedState !== 'ready' && Date.now() < prepDeadline) {
             const prepRes = await webPost('prepare', {
-              selection: replacement,
+              selection: draft,
             });
             expect(prepRes.status).toBe(200);
             preparedState = ((await prepRes.json()) as { state: string }).state;
@@ -5335,19 +5337,32 @@ suite(
           const recreated = (await f.accountVmStore.read(f.personId))!;
           expect(recreated.vmId).not.toBe(initial.vmId);
 
-          // 2) The explicit thread anchors V2. Old links remain unavailable
-          // and Web /select can add another independent root.
+          // 2) A V2 draft publishes the old rows without V1 native targets.
+          // A first-send allocation grants its root to the originating tab.
           const lost = await f.bootstrap(sel1);
           expect(lost.status).toBe(404);
           expect(lost.json.directory).toBeUndefined();
-          const boot2 = await f.bootstrap(replacement);
+          const boot2 = await f.bootstrap(draft);
           expect(boot2.status).toBe(200);
-          expect(boot2.json.initial!.threadId).toBe(operationId);
+          expect(boot2.json.initial).toEqual(draft);
+          expect(boot2.json.directory?.roots).toEqual([]);
           expect(
             boot2.json.directory!.workspace.sessions.map((s) => s.id),
           ).toEqual(expect.arrayContaining([sel1.threadId, sel2.threadId]));
           expect(JSON.stringify(boot2.json)).not.toContain(v1Root1);
           expect(JSON.stringify(boot2.json)).not.toContain(v1Root2);
+
+          expect(
+            await fixture.db`select id from allrice_chat_sessions where owner_id=${f.personId}`,
+          ).toEqual(
+            expect.arrayContaining([
+              { id: sel1.threadId },
+              { id: sel2.threadId },
+            ]),
+          );
+          expect(
+            await fixture.db`select id from allrice_chat_sessions where owner_id=${f.personId}`,
+          ).toHaveLength(2);
 
           const mux2 = await openWebMux(boot2.json.accountId!);
           try {
@@ -5360,6 +5375,40 @@ suite(
             expect(await lostSelect.json()).toMatchObject({
               error: { code: dEntrySavedThreadUnavailable },
             });
+            const operationId = randomUUID();
+            const firstSend = await webPost('select', {
+              accountId: boot2.json.accountId!,
+              selection: employeeSelection,
+              operationId,
+              draft: true,
+              navigation: mux2.nextNavigation(),
+            });
+            expect(firstSend.status).toBe(200);
+            expect(await firstSend.json()).toMatchObject({
+              threadId: operationId,
+              directory: {
+                workspace: {
+                  sessions: expect.arrayContaining([
+                    expect.objectContaining({
+                      id: operationId,
+                      awaitingFirstPrompt: true,
+                    }),
+                  ]),
+                },
+                roots: expect.arrayContaining([
+                  expect.objectContaining({
+                    vmId: recreated.vmId,
+                    threadId: operationId,
+                  }),
+                ]),
+              },
+            });
+            const freshDraft = await f.bootstrap(draft);
+            expect(freshDraft.status).toBe(200);
+            expect(
+              freshDraft.json.directory?.workspace.sessions.map(({ id }) => id),
+            ).not.toContain(operationId);
+
             const otherThreadId = randomUUID();
             const select2Res = await webPost('select', {
               accountId: boot2.json.accountId!,
@@ -5389,16 +5438,12 @@ suite(
               expect.arrayContaining([
                 expect.objectContaining({
                   vmId: recreated.vmId,
-                  threadId: operationId,
-                }),
-                expect.objectContaining({
-                  vmId: recreated.vmId,
                   threadId: otherThreadId,
                 }),
               ]),
             );
 
-            // Reload persistence: real Web POST /status returns both persisted V2 roots and zero V1 IDs!
+            // Reload lists the committed history and the ordinary V2 root.
             const reloadStatus = await webPost('status', {
               accountId: boot2.json.accountId!,
               workspaceId: f.owner.workspaceId,
@@ -5407,6 +5452,7 @@ suite(
             const reloadText = await reloadStatus.text();
             expect(reloadText).toContain(secondTitle);
             expect(reloadText).toContain(v2RootOther);
+            expect(reloadText).not.toContain(operationId);
             expect(reloadText).not.toContain(v1Root1);
             expect(reloadText).not.toContain(v1Root2);
 

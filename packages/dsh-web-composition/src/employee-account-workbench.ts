@@ -22,6 +22,8 @@ import type {} from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import {
   brandMediaModule,
   DEntrySelectionInputSchema,
+  accountStartupSelectionSchema,
+  type AccountStartupSelection,
   type DEntrySelectionInput,
   type DEntryDelegationStatus,
   type DEntryDelegationTeam,
@@ -170,7 +172,7 @@ type BlankCreationPhase =
 export interface EmployeeAccountWorkbenchPort {
   readonly principal: AccountWorkbenchPrincipal;
   readonly signal: AbortSignal;
-  readonly initial: DEntrySelectionInput;
+  readonly initial: AccountStartupSelection;
   readonly sessionMuxBudget?: EmployeeSessionMuxBudget;
   readonly loginSessionId?: string;
   readonly firstPrompt?: AccountFirstPromptTracker;
@@ -190,6 +192,17 @@ export interface EmployeeAccountWorkbenchPort {
     model?: DEntryDraftModel,
   ): void;
   subscribeDraftModelCatalog?(listener: () => void): () => void;
+  readDraftReceipt?(
+    selection: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
+    signal: AbortSignal,
+    threadId?: string,
+  ): Promise<
+    | {
+        threadId: string;
+        state: 'checking' | 'accepted' | 'rejected' | 'withdrawn';
+      }
+    | undefined
+  >;
   blankCreationIntent?(
     root: AccountWorkbenchRoot,
   ): Promise<BlankCreationPhase | undefined>;
@@ -237,6 +250,7 @@ export interface EmployeeAccountWorkbenchPort {
     options: {
       readonly create: boolean;
       readonly independent?: boolean;
+      readonly draft?: true;
       readonly historicalThreadId?: string;
       readonly reusableBlank?: (root: AccountWorkbenchRoot) => boolean;
       readonly onCreationClaimed?: (threadId: string) => void;
@@ -381,6 +395,7 @@ export function bindEmployeeAccountWorkbench(
         stop: AbortController;
         authority: AbortSignal;
         preparation?: AbortController;
+        recovery?: Promise<void>;
         modelRead?: number;
         modelAccount?: string;
         threadId?: string;
@@ -824,9 +839,9 @@ export function bindEmployeeAccountWorkbench(
         const workspace = port.getDirectory()?.workspace;
         const sidebar = sidebarStatus.getSnapshot();
         const { nativeSessionIds } = sidebar;
-        const sessions = stagingThreads.size
-          ? sidebar.sessions.filter(({ id }) => !stagingThreads.has(id))
-          : sidebar.sessions;
+        const sessions = sidebar.sessions.filter(
+          (row) => !row.awaitingFirstPrompt && !stagingThreads.has(row.id),
+        );
         const creating =
           request?.signal.aborted || request?.localDraft
             ? undefined
@@ -849,6 +864,7 @@ export function bindEmployeeAccountWorkbench(
                   workspace,
                   sessions,
                   activeId,
+                  draftEmployeeInstanceId: draft?.view.scope.employeeInstanceId,
                   pendingEmployeeAssignmentId: creating?.employeeInstanceId,
                   ...(creatingThreadId && {
                     pendingThreadId: creatingThreadId,
@@ -917,7 +933,9 @@ export function bindEmployeeAccountWorkbench(
           renderGuide: (input) => guideCatalog?.renderDraft(input),
           send: () => void sendDraft(owner),
           checkReceipt: () => {
-            if (owner.opening)
+            if (owner.view.snapshot().checkingReceipt && !owner.releasePending)
+              void recoverDraftReceipt(owner);
+            else if (owner.opening)
               void port.firstPrompt?.reconcile(
                 owner.opening,
                 owner.view.signal,
@@ -1023,6 +1041,8 @@ export function bindEmployeeAccountWorkbench(
             owner.view.focus();
           }
           publish();
+          if (owner.view.snapshot().checkingReceipt && !owner.releasePending)
+            void recoverDraftReceipt(owner);
           return;
         }
         const column = readConversationColumn();
@@ -1071,6 +1091,53 @@ export function bindEmployeeAccountWorkbench(
               });
           });
         void loadDraftModels(next);
+        void recoverDraftReceipt(next);
+      }
+
+      function recoverDraftReceipt(owner: DraftOwner) {
+        if (!port.readDraftReceipt || owner.view.signal.aborted) return;
+        if (owner.recovery) return owner.recovery;
+        const { view } = owner;
+        owner.recovery = port
+          .readDraftReceipt(view.scope, view.signal, owner.threadId)
+          .then((receipt) => {
+            if (view.signal.aborted || !receipt) return;
+            if (receipt.state === 'withdrawn') {
+              const visible = draft === owner;
+              closeDraft(owner);
+              if (visible) startDraft(view.scope.employeeInstanceId);
+              return;
+            }
+            owner.threadId = receipt.threadId;
+            owner.receivedCreation = true;
+            if (receipt.state === 'accepted') {
+              const visible = draft === owner;
+              closeDraft(owner);
+              if (visible)
+                void select(
+                  {
+                    workspaceId: view.scope.workspaceId,
+                    employeeInstanceId: view.scope.employeeInstanceId,
+                    threadId: receipt.threadId,
+                  },
+                  false,
+                  'history',
+                );
+              return;
+            }
+            const checking = receipt.state === 'checking';
+            if (checking) retainedDrafts.set(draftKey(owner), owner);
+            view.patch({
+              busy: checking,
+              checkingReceipt: checking,
+              failure: checking ? undefined : 'prepare',
+            });
+          })
+          .catch(() => {})
+          .finally(() => {
+            owner.recovery = undefined;
+          });
+        return owner.recovery;
       }
 
       async function loadDraftModels(owner: DraftOwner, fresh = false) {
@@ -1175,6 +1242,7 @@ export function bindEmployeeAccountWorkbench(
       }
 
       async function sendDraft(owner: DraftOwner) {
+        if (owner.recovery) await owner.recovery;
         const { view } = owner;
         const input = view.snapshot();
         const text = input.text.trim() ? input.text : '';
@@ -1443,8 +1511,7 @@ export function bindEmployeeAccountWorkbench(
               () => onReturned(false),
             ),
           ]);
-          if (result === 'rejected') throw Error('Draft prompt rejected');
-          if (result === 'cancelled') firstMessageTitles.delete(root);
+          if (result !== 'accepted') throw Error('Draft prompt not accepted');
           const focused = draft === owner && getSelected() === rootView;
           closeDraft(owner);
           if (focused)
@@ -1463,7 +1530,23 @@ export function bindEmployeeAccountWorkbench(
             (submittedRoot &&
               port.firstPrompt?.readAuthority(submittedRoot).aborted)
           ) {
-            closeDraft(owner);
+            if (
+              owner.authority.aborted ||
+              !submittedRoot?.signal.aborted ||
+              !port.readDraftReceipt
+            ) {
+              closeDraft(owner);
+              return;
+            }
+            // The selected native root can retire while its A4 request is
+            // still executing. Retain the employee's draft and check that
+            // exact request under the current login.
+            view.patch({
+              busy: false,
+              checkingReceipt: false,
+              failure: 'prepare',
+            });
+            void recoverDraftReceipt(owner);
             return;
           }
           if (submittedRoot && firstMessageTitles.delete(submittedRoot)) {
@@ -1922,6 +2005,7 @@ export function bindEmployeeAccountWorkbench(
         id: SessionReference['sessionId'],
         source: 'initial' | 'history' | 'user' | 'plugin' | 'restore',
         current: () => boolean,
+        deferNavigation: boolean,
         authorized?: () => boolean,
         restoreAddress?: string,
         continuation?: {
@@ -2027,7 +2111,7 @@ export function bindEmployeeAccountWorkbench(
         committingSelection = true;
         try {
           try {
-            if (source === 'initial') native.layout.beginNavigation();
+            if (deferNavigation) native.layout.beginNavigation();
             keepalive.beginHandoff(root, previous.selected?.root);
             {
               // Release the previous team's retain before rc.2 reuses this
@@ -2228,7 +2312,14 @@ export function bindEmployeeAccountWorkbench(
         } else if (isPendingPanel(shown))
           native.layout.selectPanel(pendingFallbackPanel);
         const current = new AbortController();
-        const navigation = initial
+        // The shared native catalog becomes ready on the first draft
+        // selection. Its automatic restore must yield to the admitted root.
+        const deferNavigation =
+          initial ||
+          ('mode' in port.initial &&
+            !selected &&
+            (source === 'user' || source === 'history'));
+        const navigation = deferNavigation
           ? undefined
           : native.layout.beginNavigation();
         const signal = AbortSignal.any([
@@ -2456,7 +2547,7 @@ export function bindEmployeeAccountWorkbench(
             if (port.isHostSelectionCurrent?.(root.target) === false)
               return 'unavailable';
             if (!preparation) {
-              if (initial) native.layout.beginNavigation();
+              if (deferNavigation) native.layout.beginNavigation();
               const opening = { root, opened: false };
               preparation = opening;
               void openBeforeMount(opening, id);
@@ -2484,6 +2575,7 @@ export function bindEmployeeAccountWorkbench(
               id,
               source,
               currentIntent,
+              deferNavigation,
               authorized,
               restoreAddress,
               navigation && brandMedia
@@ -2525,9 +2617,15 @@ export function bindEmployeeAccountWorkbench(
           }
         }
         if (!initial) port.onSelectionStarted?.(signal);
-        if (initial) {
+        if (deferNavigation) {
+          const expectedPanel = initial
+            ? null
+            : native.layout.panelInfo.getSnapshot().activePanelId;
           const openedPanel = () => {
-            if (native.layout.panelInfo.getSnapshot().activePanelId !== null)
+            if (
+              native.layout.panelInfo.getSnapshot().activePanelId !==
+              expectedPanel
+            )
               current.abort();
           };
           const off = native.layout.panelInfo.subscribe(openedPanel);
@@ -2831,6 +2929,7 @@ export function bindEmployeeAccountWorkbench(
                   create,
                   signal,
                   ...(independent && { independent }),
+                  ...(localDraft && { draft: true as const }),
                   ...(historicalThreadId && { historicalThreadId }),
                   ...(create && {
                     reusableBlank,
@@ -3149,6 +3248,18 @@ export function bindEmployeeAccountWorkbench(
       );
       const offDirectory = port.subscribeDirectory(() => {
         reconcileDirectoryQueryScopes();
+        const sessions = port.getDirectory()?.workspace.sessions;
+        for (const owner of retainedDrafts.values()) {
+          if (
+            owner.threadId &&
+            owner.view.snapshot().checkingReceipt &&
+            !owner.releasePending &&
+            sessions?.some(
+              (row) => row.id === owner.threadId && !row.awaitingFirstPrompt,
+            )
+          )
+            void recoverDraftReceipt(owner);
+        }
         refreshSidebarCatalog(
           request?.signal.aborted ? undefined : request?.creationReceipt,
         );
@@ -3665,7 +3776,10 @@ export function bindEmployeeAccountWorkbench(
             const result = DEntrySelectionInputSchema.safeParse(
               (event as CustomEvent).detail,
             );
-            if (result.success) select(result.data, false);
+            if (result.success) {
+              if (result.data.threadId) select(result.data, false);
+              else startDraft(result.data.employeeInstanceId);
+            }
           },
           { signal: active },
         );
@@ -3673,14 +3787,14 @@ export function bindEmployeeAccountWorkbench(
           'popstate',
           () => {
             const query = new URLSearchParams(location.search);
-            const result = DEntrySelectionInputSchema.safeParse(
+            if (query.size !== new Set(query.keys()).size) return;
+            const result = accountStartupSelectionSchema.safeParse(
               Object.fromEntries(query),
             );
-            if (
-              result.success &&
-              query.size === [...new Set(query.keys())].length
-            )
+            if (!result.success) return;
+            if ('threadId' in result.data)
               select(result.data, false, 'history');
+            else startDraft(result.data.employeeInstanceId);
           },
           { signal: active },
         );
@@ -3690,7 +3804,9 @@ export function bindEmployeeAccountWorkbench(
       // The first catalog may already be loaded. Keep it ahead of the native
       // fallback navigation once the A1 guarded Session becomes visible.
       queueMicrotask(() => {
-        if (!request) select(port.initial, false, 'initial');
+        if (request || draft) return;
+        if ('threadId' in port.initial) select(port.initial, false, 'initial');
+        else startDraft(port.initial.employeeInstanceId);
       });
       const clear = () => {
         offDirectory();

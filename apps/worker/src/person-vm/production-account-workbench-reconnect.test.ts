@@ -64,7 +64,7 @@ vi.mock('@allrice/database', async (original) => ({
   hasUnfinishedDEntryHostToolOperations: vi.fn(async () => false),
   prepareDEntryAccountThread: vi.fn(),
   readDEntryAccountDirectory: vi.fn(),
-  requireDEntryNativeIdentity: vi.fn(),
+  requireDEntryAccountStartupIdentity: vi.fn(),
   subscribeDEntryEmployeeArchive: vi.fn(async () => async () => {}),
 }));
 
@@ -185,7 +185,9 @@ async function createReconnectHarness(idleMs: number) {
     chosen: selection,
     identity,
   });
-  vi.mocked(database.requireDEntryNativeIdentity).mockResolvedValue(identity);
+  vi.mocked(database.requireDEntryAccountStartupIdentity).mockResolvedValue(
+    identity,
+  );
   vi.mocked(database.readDEntryAccountDirectory).mockResolvedValue(directory);
   runtimeFixture.resolve.mockResolvedValue(host);
   runtimeFixture.assertCurrentBinding.mockResolvedValue(undefined);

@@ -3979,6 +3979,35 @@ it.for(['first-entry', 'prepare'] as const)(
   },
 );
 
+it('admits an explicit draft startup but rejects an omitted or mixed thread selector', async (t) => {
+  const f = await fixture(t);
+  const employee = {
+    workspaceId: f.scope.workspaceId,
+    employeeInstanceId: randomUUID(),
+  };
+  const draft = { mode: 'draft', ...employee };
+  const prepare = vi.fn<NonNullable<DEntryAccountWorkbenchOwner['prepare']>>(
+    async () => ({ state: 'preparing' }),
+  );
+  f.owner.prepare = prepare;
+  for (const operation of ['prepare', 'bootstrap']) {
+    expect((await f.post(operation, { selection: employee })).status).toBe(400);
+    expect(
+      (
+        await f.post(operation, {
+          selection: { ...draft, threadId: randomUUID() },
+        })
+      ).status,
+    ).toBe(400);
+    expect(prepare).not.toHaveBeenCalled();
+    const response = await f.post(operation, { selection: draft });
+    expect(response.status).toBe(operation === 'prepare' ? 200 : 202);
+    expect(await response.json()).toEqual({ state: 'preparing' });
+    expect(prepare.mock.calls[0]?.[1]).toEqual({ selection: draft });
+    prepare.mockClear();
+  }
+});
+
 it('calls owner.prepare with longPoll disabled on /bootstrap entry and LEASE_LOST recovery', async (t) => {
   const f = await fixture(t);
   const selection = {

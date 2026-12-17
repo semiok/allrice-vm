@@ -79,6 +79,7 @@ it.each([true, false])(
     expect(forwarded.operationId).toBe(
       matching ? selection.threadId : undefined,
     );
+    expect(forwarded.draft).toBe(matching ? true : undefined);
     expect(forwarded.selection.threadId).toBe(
       matching ? undefined : selection.threadId,
     );
@@ -123,7 +124,16 @@ function admission() {
         organizationId: context.organizationId,
         workspaceId: selection.workspaceId,
         viewerId: context.actor.id,
-        employees: [],
+        employees: [
+          {
+            id: selection.employeeInstanceId,
+            instanceId: selection.employeeInstanceId,
+            employeeId: vmId,
+            isDefault: true,
+            currentVersion: { id: vmId, manifest: { name: '小 A' } },
+            versions: [{ id: vmId, manifest: { name: '小 A' } }],
+          },
+        ],
         sessions: [
           {
             id: selection.threadId,
@@ -148,6 +158,25 @@ function admission() {
           nativeWorkspaceId: 'native-workspace',
         },
       ],
+    },
+  };
+}
+
+const draftSelection = {
+  mode: 'draft' as const,
+  workspaceId: selection.workspaceId,
+  employeeInstanceId: selection.employeeInstanceId,
+};
+
+function draftAdmission() {
+  const boot = admission();
+  return {
+    ...boot,
+    initial: draftSelection,
+    directory: {
+      ...boot.directory,
+      roots: [],
+      workspace: { ...boot.directory.workspace, sessions: [] },
     },
   };
 }
@@ -223,6 +252,29 @@ it('redirects an expired login before contacting the account Host', async () => 
   const response = await account(request());
   expect(response.status).toBe(307);
   expect(response.headers.get('location')).toMatch(/^\/login\?next=/);
+  expect(requestAccount).not.toHaveBeenCalled();
+});
+
+it('preserves an employee draft deep link across a new login', async () => {
+  authenticated.mockRejectedValueOnce(
+    new DataAccessError('authentication_required'),
+  );
+  const response = await account(
+    request(new URLSearchParams(draftSelection).toString()),
+  );
+  const redirect = new URL(
+    response.headers.get('location')!,
+    'https://allrice.test',
+  );
+  expect(response.status).toBe(307);
+  expect(redirect.pathname).toBe('/login');
+  expect(redirect.searchParams.get('next')).toBe(
+    '/chatflow/4.0?' +
+      new URLSearchParams({
+        workspaceId: selection.workspaceId,
+        employeeInstanceId: selection.employeeInstanceId,
+      }),
+  );
   expect(requestAccount).not.toHaveBeenCalled();
 });
 
@@ -341,11 +393,11 @@ it.each(['first-entry', 'bootstrap'] as const)(
       if (operation === 'rpc') return res.end('{}');
       const result =
         operation === 'first-entry'
-          ? { state: 'created', selection }
+          ? { state: 'created', selection: draftSelection }
           : operation === 'prepare'
             ? { state: 'ready' }
             : operation === 'bootstrap'
-              ? admission()
+              ? draftAdmission()
               : undefined;
       if (!result) return res.writeHead(404).end();
       const respond = () => res.end(JSON.stringify(result));
@@ -379,16 +431,16 @@ it.each(['first-entry', 'bootstrap'] as const)(
         }),
         'first-entry',
       );
-      expect(await created.json()).toEqual({ state: 'created', selection });
-      const response = await account(request());
+      expect(await created.json()).toEqual({
+        state: 'created',
+        selection: draftSelection,
+      });
+      const response = await account(
+        request(new URLSearchParams(draftSelection).toString()),
+      );
       expect(response.status, response.headers.get('location') ?? '').toBe(200);
       expect(await response.text()).toContain('allrice-account-bootstrap');
-      expect(operations).toEqual([
-        'first-entry',
-        'prepare',
-        'bootstrap',
-        'rpc',
-      ]);
+      expect(operations).toEqual(['first-entry', 'prepare', 'bootstrap']);
     } finally {
       clearTimeout(deferredResponse);
       server.closeAllConnections();
@@ -612,6 +664,38 @@ it('requires the current login scope and sealed assets before publishing the top
   const missing = await account(request());
   expect(missing.headers.get('location')).toContain('openError=failed');
   expect(await missing.text()).toBe('');
+});
+
+it('publishes a draft document without reading or pinning a native Session', async () => {
+  requestAccount.mockImplementation(async (_input, operation) => {
+    if (operation === 'prepare') return Response.json({ state: 'ready' });
+    if (operation !== 'bootstrap')
+      throw Error('Unexpected native Session call');
+    return Response.json(draftAdmission());
+  });
+  const response = await account(
+    new Request(
+      'https://allrice.test/chatflow/4.0/account?' +
+        new URLSearchParams(draftSelection),
+    ),
+  );
+  expect(response.status).toBe(200);
+  expect(
+    requestAccount.mock.calls.map(([, operation, fields]) => [
+      operation,
+      fields,
+    ]),
+  ).toEqual([
+    ['prepare', { selection: draftSelection }],
+    ['bootstrap', { selection: draftSelection }],
+  ]);
+  const html = await response.text();
+  const state = html.match(
+    /id="allrice-account-bootstrap">([^<]+)<\/script>/,
+  )?.[1];
+  expect(JSON.parse(state!).bootstrap.initial).toEqual(draftSelection);
+  expect(html).not.toContain(selection.threadId);
+  expect(html).not.toContain('native-session');
 });
 
 it('drops a delayed document result after its navigation is aborted', async () => {

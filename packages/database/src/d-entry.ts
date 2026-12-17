@@ -1,3 +1,4 @@
+import { accountThreadAwaitingFirstPrompt } from './d-entry-first-prompt.ts';
 import { terminalTurnKey } from './d-entry-task-queue/types.ts';
 import type { DEntryTaskQueueState } from '@allrice/contracts';
 import { Buffer } from 'node:buffer';
@@ -518,6 +519,8 @@ type DirectoryOptions = {
   documentOnly?: boolean;
   accountVmId?: string;
   accountWorkspaceOnly?: boolean;
+  requireEmployeeAnchor?: true;
+  activeDraftThreadId?: string;
   nativeSessionIds?: readonly string[];
   anchorThreadId?: string | null;
   retainThreadId?: string;
@@ -623,6 +626,7 @@ async function readAccountDirectorySessions(
     nativeSessionIds?: readonly string[];
     anchorThreadId?: string | null;
     retainThreadId?: string;
+    activeDraftThreadId?: string;
   } = {},
 ) {
   // Native calls identify candidates, never grants. Intersect the entire
@@ -641,6 +645,7 @@ async function readAccountDirectorySessions(
     native_workspace_id: string | null;
     native_session_id: string | null;
     team_session: boolean;
+    awaiting_first_prompt: boolean;
     title: string;
     created_at: Date;
     updated_at: Date;
@@ -665,6 +670,11 @@ async function readAccountDirectorySessions(
         task.state native_task_state,task.terminal_turn native_terminal_turn,
         coalesce(case when ${personalInstanceNameSql(sql)} then i.profile->>'name' end,v.name) employee_name,
         ${accountDelegationPrepared(sql)} team_session,
+        ${
+          options.activeDraftThreadId
+            ? sql`(s.id=${options.activeDraftThreadId} and ${accountThreadAwaitingFirstPrompt(sql)})`
+            : sql`false`
+        } awaiting_first_prompt,
         array(select er.run_id from allrice_employee_runs er join allrice_runs r on r.id=er.run_id
           and r.organization_id=er.organization_id and r.workspace_id=er.workspace_id and r.owner_id=er.owner_id
           where er.session_id=s.id and er.organization_id=s.organization_id and er.workspace_id=s.workspace_id
@@ -707,6 +717,8 @@ async function readAccountDirectorySessions(
         ${candidates ? sql`and n.native_session_id=any(${candidates}::text[])` : sql``}
         ${filterThreadId ? sql`and s.id=${filterThreadId}` : sql``}
         and not ${accountBrandMediaRoot(sql)} and ${accountDelegationPublished(sql)}
+        and (${options.activeDraftThreadId ? sql`s.id=${options.activeDraftThreadId} or ` : sql``}
+          not ${accountThreadAwaitingFirstPrompt(sql)})
         and (
           n.native_session_id is not null
           or exists (
@@ -758,6 +770,7 @@ async function readAccountDirectorySessions(
       createdAt: row.created_at.toISOString(),
       updatedAt: row.updated_at.toISOString(),
       archivedAt: null,
+      ...(row.awaiting_first_prompt && { awaitingFirstPrompt: true as const }),
       pinnedAt: row.pinned_at?.toISOString() ?? null,
       activeRunIds: row.active_run_ids,
       running: row.active_run_ids.length > 0,
@@ -909,7 +922,10 @@ export async function readDEntryEmployeeDirectoryProjection(
       options.documentOnly,
     );
     const employeeIds = employees.map(({ instanceId }) => instanceId);
-    if (employee && !employeeIds.includes(identity.employeeInstanceId))
+    if (
+      (employee || options.requireEmployeeAnchor) &&
+      !employeeIds.includes(identity.employeeInstanceId)
+    )
       throw new DataAccessError('authorization_denied');
     signal.throwIfAborted();
     const threadId = options.documentOnly ? identity.threadId : null;
@@ -928,6 +944,7 @@ export async function readDEntryEmployeeDirectoryProjection(
                 ? (options.anchorThreadId ?? identity.threadId)
                 : null,
             retainThreadId: options.retainThreadId,
+            activeDraftThreadId: options.activeDraftThreadId,
           },
         )
       : undefined;
@@ -936,7 +953,7 @@ export async function readDEntryEmployeeDirectoryProjection(
     >[number] &
       Pick<
         DEntryAccountDirectory['workspace']['sessions'][number],
-        'nativeTask'
+        'nativeTask' | 'awaitingFirstPrompt'
       >)[] =
       account?.sessions ??
       (await readLegacyDirectorySessions(

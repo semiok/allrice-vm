@@ -42,13 +42,12 @@ suite('4.1 account entry cache warmup', () => {
         stdin: {
           contents: `
             import { createRoot } from 'react-dom/client';
-            import { EmployeeAccountOpening, EmployeeAccountFirstConversation } from './employee-entry-transition';
-            const { first, startupAssets, selection } = JSON.parse(document.getElementById('fixture').textContent);
-            createRoot(document.getElementById('root')).render(first
-              ? <EmployeeAccountFirstConversation selection={selection}
-                  organizationId="org" sessionId="login" startupAssets={startupAssets} />
-              : <EmployeeAccountOpening href="/chatflow/4.0/account" organizationId="org" sessionId="login"
-                  selection={{...selection, threadId: "00000000-0000-4000-8000-000000000003"}} startupAssets={startupAssets} />);
+            import { EmployeeAccountOpening } from './employee-entry-transition';
+            const { startupAssets, selection } = JSON.parse(document.getElementById('fixture').textContent);
+            createRoot(document.getElementById('root')).render(
+              <EmployeeAccountOpening href={'/chatflow/4.0/account?' + new URLSearchParams(selection)}
+                organizationId="org" sessionId="login" selection={selection} startupAssets={startupAssets} />);
+
           `,
           resolveDir: fileURLToPath(new URL('.', import.meta.url)),
           loader: 'tsx',
@@ -74,15 +73,16 @@ suite('4.1 account entry cache warmup', () => {
       executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
     });
     try {
-      for (const mode of ['existing', 'first', 'retry', 'partial'] as const) {
-        const first = mode === 'first' || mode === 'retry';
-        let rejectFirst = mode === 'retry';
-        let acceptAssets = !rejectFirst;
-        const failedCreate = deferred();
+      for (const mode of ['existing', 'draft', 'retry', 'partial'] as const) {
+        const target =
+          mode === 'existing'
+            ? { ...selection, threadId: '00000000-0000-4000-8000-000000000003' }
+            : { ...selection, mode: 'draft' };
+        let acceptAssets = mode !== 'retry';
+        const failedPrepare = deferred();
         const account = deferred();
         let prepared = false;
         let prepareReads = 0;
-        const create = deferred();
         const commit = deferred();
         const starts: string[] = [];
         const failedDownloads = new Set<string>();
@@ -119,11 +119,21 @@ suite('4.1 account entry cache warmup', () => {
               directory + 'unknown.html',
             ];
             res.end(`<!doctype html><div id="root"></div>
-              <script type="application/json" id="fixture">${JSON.stringify({ first, startupAssets, selection })}</script>
+              <script type="application/json" id="fixture">${JSON.stringify({ startupAssets, selection: target })}</script>
               <script type="module" src="/entry.js"></script>`);
           } else if (pathname === preparePath) {
             ++prepareReads;
             expect(req.headers['x-allrice-expected-session-id']).toBe('login');
+            const chunks = [];
+            for await (const chunk of req) chunks.push(chunk);
+            const fields = JSON.parse(Buffer.concat(chunks).toString());
+            expect(fields.selection).toEqual(target);
+            if (mode === 'retry' && prepareReads === 1) {
+              await failedPrepare.promise;
+              res.writeHead(200, { 'content-type': 'application/json' });
+              res.end(JSON.stringify({ state: 'failed' }));
+              return;
+            }
             if (mode === 'existing' && prepareReads === 1) {
               res.writeHead(503).end();
               return;
@@ -132,24 +142,9 @@ suite('4.1 account entry cache warmup', () => {
             res.end(
               JSON.stringify({ state: prepared ? 'ready' : 'preparing' }),
             );
-          } else if (pathname === '/api/v1/sessions') {
-            starts.push('create');
-            const chunks = [];
-            for await (const chunk of req) chunks.push(chunk);
-            const { operationId } = JSON.parse(
-              Buffer.concat(chunks).toString(),
-            );
-            if (rejectFirst) {
-              rejectFirst = false;
-              await failedCreate.promise;
-              res.writeHead(503).end();
-              return;
-            }
-            await create.promise;
-            res.writeHead(200, { 'content-type': 'application/json' });
-            res.end(JSON.stringify({ ...selection, threadId: operationId }));
           } else if (pathname === '/chatflow/4.0/account') {
             starts.push('document');
+            expect(Object.fromEntries(url.searchParams)).toEqual(target);
             await account.promise;
             res.writeHead(200, {
               'content-type': 'text/html; charset=utf-8',
@@ -202,39 +197,25 @@ suite('4.1 account entry cache warmup', () => {
           page.setDefaultTimeout(browserStep.timeout);
           // Navigation commit can precede loading the entry bundle and React's
           // first effect. Subscribe to the actual prepare response before going.
-          const prepare = first
-            ? undefined
-            : page.waitForResponse(
-                (response) =>
-                  response.url() === origin + preparePath &&
-                  response.request().method() === 'POST',
-              );
-          const [firstPrepare] = await Promise.all([
-            prepare,
-            page.goto(origin + '/open', { waitUntil: 'commit' }),
-          ]);
-          if (firstPrepare)
-            expect(firstPrepare.status()).toBe(mode === 'existing' ? 503 : 200);
-          if (first) {
-            const button = page.getByRole('button', { name: '新建会话' });
-            await button.waitFor();
-            expect(downloads).toHaveLength(0);
-            await button.click();
-            if (mode === 'retry') {
-              await expect
-                .poll(() => failedDownloads.size, browserStep)
-                .toBe(publicAssets.size);
-              failedCreate.resolve();
-              await page.getByRole('alert').waitFor();
-              starts.length = 0;
-              acceptAssets = true;
-              await button.click();
-            }
+          const prepare = page.waitForResponse(
+            (response) =>
+              response.url() === origin + preparePath &&
+              response.request().method() === 'POST',
+          );
+          await page.goto(origin + '/open', { waitUntil: 'commit' });
+          if (mode === 'retry') {
+            await expect
+              .poll(() => failedDownloads.size, browserStep)
+              .toBe(publicAssets.size);
+            failedPrepare.resolve();
+            await page.getByRole('alert').waitFor();
+            acceptAssets = true;
+            await page.getByRole('button', { name: '重试' }).click();
           }
+          const firstPrepare = await prepare;
+          expect(firstPrepare.status()).toBe(mode === 'existing' ? 503 : 200);
           phase = 'checking navigation and warm downloads';
-          if (first)
-            await expect.poll(() => starts, browserStep).toEqual(['create']);
-          else expect(starts).toEqual([]);
+          expect(starts).toEqual([]);
           await expect
             .poll(() => downloads.length, browserStep)
             .toBe(publicAssets.size);
@@ -251,13 +232,15 @@ suite('4.1 account entry cache warmup', () => {
               mode === 'partial' ? publicAssets.size - 1 : publicAssets.size,
             );
           phase = 'checking the admitted document and cache reuse';
-          create.resolve();
           prepared = true;
           account.resolve();
           if (mode === 'partial') {
-            await page.waitForURL('**/chatflow/4.0/account', {
-              waitUntil: 'commit',
-            });
+            await page.waitForURL(
+              (url) => url.pathname === '/chatflow/4.0/account',
+              {
+                waitUntil: 'commit',
+              },
+            );
             expect(completed.has(css)).toBe(false);
             commit.resolve();
           }
@@ -275,7 +258,7 @@ suite('4.1 account entry cache warmup', () => {
               .getByRole('textbox', { name: '对话' })
               .evaluate((element) => getComputedStyle(element).color),
           ).toBe('rgb(17, 36, 54)');
-          expect(starts).toEqual(first ? ['create', 'document'] : ['document']);
+          expect(starts).toEqual(['document']);
           expect(
             downloads.filter(({ path }) => mode !== 'partial' || path !== css),
           ).toHaveLength(
@@ -288,8 +271,7 @@ suite('4.1 account entry cache warmup', () => {
             { cause },
           );
         } finally {
-          failedCreate.resolve();
-          create.resolve();
+          failedPrepare.resolve();
           account.resolve();
           commit.resolve();
           await context.close();

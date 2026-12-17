@@ -716,14 +716,22 @@ async function expectLoginFits(page: Page) {
     }),
   ).toEqual([0, 0, 0, 0]);
   const panel = page.getByRole('region', { name: '登录工作台' });
+  const narrow = width <= 900;
   const controls = [
     page.getByText('Do it right. Make it nice.', { exact: true }),
-    panel.getByRole('heading'),
-    panel.getByText('欢迎回来，使用你的账号继续。', { exact: true }),
+    ...(narrow
+      ? []
+      : [
+          panel.getByRole('heading'),
+          panel.getByText('欢迎回来，使用你的账号继续。', { exact: true }),
+        ]),
     panel.getByRole('textbox', { name: '账号', exact: true }),
     panel.locator('[name="password"]'),
     panel.getByRole('button', { name: /^(显示|隐藏)密码$/ }),
-    panel.getByRole('button', { name: '登录', exact: true }),
+    panel.getByRole('button', {
+      name: narrow ? '登录工作台' : '登录',
+      exact: true,
+    }),
     panel.getByText('还没有账号？请联系你的团队。', { exact: true }),
   ];
   const alert = panel.getByRole('alert');
@@ -948,7 +956,9 @@ suite('login V1 layout, teams and failures in plain words', () => {
               .toBe(text);
             expect(answered).toBe(index + 1);
             await expect.poll(() => submit.isEnabled()).toBe(true);
-            expect(await submit.innerText()).toBe('登录');
+            expect(await submit.innerText()).toBe(
+              viewport.width <= 900 ? '登录工作台' : '登录',
+            );
             if (name !== 'wrong entry')
               expect(text, name).not.toMatch(/[A-Za-z0-9]/);
             const screen = await page.locator('main').innerText();
@@ -991,6 +1001,78 @@ suite('login V1 layout, teams and failures in plain words', () => {
           await page.close();
         }
       });
+
+  it('animates the four H5 relays, pauses on both credential fields, and resumes on blur', async () => {
+    const page = await browser.newPage({ viewport: mobileViewport });
+    try {
+      await page.goto(origin);
+      const artwork = page.locator('.auth-relay-art');
+      await artwork.waitFor();
+      expect(await artwork.locator('.auth-relay-node').count()).toBe(4);
+      expect(await artwork.locator('.auth-relay-pearl').count()).toBe(4);
+      const state = () =>
+        artwork.evaluate((node) =>
+          Array.from(
+            node.getAnimations({ subtree: true }),
+            ({ playState }) => playState,
+          ),
+        );
+      await expect.poll(state).toEqual(Array(22).fill('running'));
+      for (const name of ['username', 'password']) {
+        const field = page.locator(`input[name="${name}"]`);
+        await field.fill('synthetic');
+        await expect.poll(state).toEqual(Array(22).fill('paused'));
+        const pearl = artwork.locator('.auth-relay-pearl').first();
+        const [before, after] = await pearl.evaluate(async (node) => {
+          const [animation] = node.getAnimations();
+          if (!animation) throw Error('Missing relay animation');
+          await animation.ready;
+          const before = animation.currentTime;
+          await new Promise<void>((done) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => done())),
+          );
+          return [before, animation.currentTime];
+        });
+        expect(after).toBe(before);
+        await field.blur();
+        await expect.poll(state).toEqual(Array(22).fill('running'));
+      }
+      await page
+        .getByRole('button', { name: '登录工作台', exact: true })
+        .waitFor();
+      await expectLoginFits(page);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('shows all four static H5 avatars with reduced motion and restores the desktop lockup on resize', async () => {
+    const page = await browser.newPage({
+      viewport: mobileViewport,
+      reducedMotion: 'reduce',
+    });
+    try {
+      await page.goto(origin);
+      const artwork = page.locator('.auth-relay-art');
+      await artwork.waitFor();
+      expect(await artwork.locator('.auth-relay-node:visible').count()).toBe(4);
+      expect(await artwork.locator('.auth-relay-pearl:visible').count()).toBe(
+        0,
+      );
+      expect(
+        await artwork.evaluate(
+          (node) => node.getAnimations({ subtree: true }).length,
+        ),
+      ).toBe(0);
+      await expectLoginFits(page);
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await artwork.waitFor({ state: 'hidden' });
+      await page.getByRole('tablist', { name: '选择团队' }).waitFor();
+      await expectLoginFits(page);
+    } finally {
+      await page.close();
+    }
+  });
 
   it.each(desktopViewports)(
     'shows the 2.4 second relay and opens each team sample at $width × $height',
