@@ -2142,7 +2142,11 @@ describe('account command catalog, office preview, and publication terminal mux'
       async (
         call: { endpoint: string; args: Record<string, unknown> },
         signal: AbortSignal,
-      ) => {
+      ): Promise<{
+        endpoint?: string;
+        value: unknown;
+        attachments: unknown[];
+      }> => {
         signal.throwIfAborted();
         if (call.endpoint === 'commands/list') {
           return {
@@ -2368,8 +2372,157 @@ describe('account command catalog, office preview, and publication terminal mux'
       terminalInputs,
       terminalStreamControllers,
       authorityRevoke,
+      carrierRoot,
     };
   }
+
+  it('publishes final timing and usage together under the direct child pin', async () => {
+    const f = await setupCarrier();
+    const child = 'direct-child';
+    const parent = f.carrierRoot;
+    const ready = deferred<void>();
+    const row = {
+      sessionId: child,
+      parentSessionId: parent.nativeSessionId,
+      origin: 'subagent',
+      running: false,
+      blank: false,
+      agentAvailable: false,
+      updatedAt: 1,
+    };
+    const tokenUsage = {
+      uncachedInputTokens: 220,
+      outputTokens: 43,
+      cacheReadTokens: 0,
+      cacheWriteTokens: 0,
+    };
+    const subagentTiming = { settledMs: 1521, lastTurnCompleted: false };
+    const edge = {
+      type: 'projection',
+      key: 'subagentTiming',
+      value: subagentTiming,
+      seq: 28,
+      sessionId: child,
+    };
+    const origins = vi
+      .spyOn(database, 'readDEntryEmployeeSessionOriginsWithRoots')
+      .mockResolvedValue(
+        new Map([
+          [
+            child,
+            {
+              binding: {
+                ...parent,
+                nativeSessionId: child,
+                parentNativeSessionId: parent.nativeSessionId,
+              },
+              rootNativeSessionId: parent.nativeSessionId,
+            },
+          ],
+        ]) as Awaited<
+          ReturnType<typeof database.readDEntryEmployeeSessionOriginsWithRoots>
+        >,
+      );
+    f.carrier.didPublishDirectory?.({
+      revision: 1,
+      roots: [parent],
+    } as DEntryAccountDirectory);
+    const receipt = (asOfSeq: number) => ({
+      endpoint: 'allrice/subagent-publication',
+      attachments: [],
+      value: {
+        observedMs: 0,
+        validForMs: 745,
+        list: {
+          items: [
+            {
+              ...row,
+              projections: {
+                kind: 'sequenced',
+                asOfSeq,
+                values: { tokenUsage, subagentTiming },
+              },
+            },
+          ],
+        },
+        removed: [],
+      },
+    });
+    f.invokePage
+      .mockResolvedValueOnce(receipt(27))
+      .mockResolvedValueOnce(receipt(31));
+    const output: unknown[] = [];
+    const sendPinned = vi.fn<
+      NonNullable<Parameters<typeof f.carrier.mux>[0]['sendPinned']>
+    >(async (_sources, signal, claim) => {
+      const held = await claim(signal);
+      if (held && Array.isArray(held.frame))
+        output.push(...held.frame.map((frame) => JSON.parse(frame).value));
+    });
+    const send = vi.fn<(frame: string) => Promise<void>>(async () => {});
+    const mux = f.carrier
+      .mux({
+        signal: f.life.signal,
+        current: async () => f.context,
+        publication: true,
+        publish: vi.fn(),
+        send,
+        sendPinned,
+        incoming: (async function* () {
+          yield {
+            type: 'open' as const,
+            streamId: 'control',
+            endpoint: 'session/control',
+            payload: { args: {} },
+          };
+          await ready.promise;
+        })(),
+      })
+      .catch((error: unknown) => {
+        if (!f.life.signal.aborted) throw error;
+      });
+    try {
+      await vi.waitFor(() => {
+        expect(
+          send.mock.calls.map(([frame]) => JSON.parse(frame)),
+        ).not.toContainEqual(
+          expect.objectContaining({ type: 'error', streamId: 'control' }),
+        );
+        expect(f.terminalStreamControllers).toHaveLength(1);
+      });
+      const stream = f.terminalStreamControllers[0]!;
+      stream.push({ type: 'baseline', value: { projections: {} } });
+      stream.push(edge);
+      stream.push(edge);
+      await expect
+        .poll(() => output)
+        .toEqual([
+          { ...edge, key: 'tokenUsage', value: tokenUsage, seq: 31 },
+          { ...edge, seq: 31 },
+        ]);
+      expect(sendPinned).toHaveBeenCalledTimes(2);
+      for (const [sources, , , streamId, mode] of sendPinned.mock.calls) {
+        expect(sources).toEqual([
+          expect.objectContaining({
+            nativeSessionId: parent.nativeSessionId,
+            directSubagentIds: [child],
+          }),
+        ]);
+        expect([streamId, mode]).toEqual(['control', 'activity']);
+      }
+      expect(origins).toHaveBeenCalledTimes(2);
+      expect(f.pinRoot).toHaveBeenCalledOnce();
+      expect(f.invokePage.mock.calls.map(([call]) => call.args)).toEqual([
+        { targets: [[child, parent.nativeSessionId]], terminalSeq: 28 },
+        { targets: [[child, parent.nativeSessionId]], terminalSeq: 28 },
+      ]);
+    } finally {
+      f.life.abort();
+      ready.resolve();
+      await mux;
+      await f.carrier.close();
+    }
+  });
 
   it('filters /plan and /compact from commands/list while keeping /goal tied to native.goal', async () => {
     const withoutGoal = await setupCarrier({ goalEnabled: false });

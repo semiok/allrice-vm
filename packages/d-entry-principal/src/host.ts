@@ -27,7 +27,10 @@ import type {} from '@deepseek-ai/dsh-api-session-controller';
 import type {} from '@deepseek-ai/dsh-agent';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { API_REMOTE_FORWARDED_EVENTS } from '@deepseek-ai/dsh-api-remotes';
-import type { SessionSummary } from '@deepseek-ai/dsh-api-session-controller/types';
+import type {
+  SessionProjectionsValue,
+  SessionSummary,
+} from '@deepseek-ai/dsh-api-session-controller/types';
 import { appendPluginRecord } from '@deepseek-ai/dsh-session';
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
 import { TYPERT_REMOTE as Access } from '@deepseek-ai/dsh-api-remote-access/remote';
@@ -81,6 +84,9 @@ import {
 } from './page-capability-policy.js';
 
 const object = z.record(z.string(), z.unknown());
+const activeSubagentTiming = z.object({
+  active: z.object({ since: z.number(), through: z.number() }),
+});
 const terminalId = z.string().min(1).max(128);
 const terminalCreate = z.object({
   agentId: z.string().min(1),
@@ -1859,56 +1865,187 @@ class PrincipalService extends TypertRemoteService {
     ) {
       if (scope.issue.access !== 'page' || !scope.issue.root)
         throw followDenied();
-      const { targets, removal } = z
+      const { targets, removal, terminal, terminalSeq, restoreCatalog } = z
         .strictObject({
           targets: z
             .array(z.tuple([z.string().min(1), z.string().min(1)]))
             .min(1),
           removal: z.literal(true).optional(),
+          terminal: z.literal(true).optional(),
+          terminalSeq: z.int().nonnegative().optional(),
+          restoreCatalog: z.literal(true).optional(),
         })
         .parse(raw.args);
-      if (removal && targets.length !== 1) throw followDenied();
+      if (
+        (removal || terminal || terminalSeq !== undefined) &&
+        targets.length !== 1
+      )
+        throw followDenied();
       const receivedAt = performance.now();
       return scope.own(async () => {
         const active = AbortSignal.any([signal, scope.abort.signal]);
         const endpoint = 'allrice/subagent-publication';
         return scope.current(async () => {
-          const catalog = await this.ctx.sessionController.list({}, active);
-          active.throwIfAborted();
-          const entries = new Map(
-            catalog.items.map((row) => [String(row.sessionId), row]),
+          const rejectRead = (error: unknown) => {
+            active.throwIfAborted();
+            const code = remoteErrorOf(error)?.code;
+            if (
+              code &&
+              code !== 'gateway/internal' &&
+              code !== 'session/projections-unavailable'
+            )
+              throw error;
+            this.ctx.logger.warn(
+              'Subagent publication recovery read unavailable',
+            );
+          };
+          const readTargets = async (recovering: boolean) => {
+            const read = this.ctx.sessionController.list({}, active);
+            const catalog = await (recovering ? read.catch(rejectRead) : read);
+            active.throwIfAborted();
+            if (!catalog) return;
+            const entries = new Map(
+              catalog.items.map((row) => [String(row.sessionId), row]),
+            );
+            const workspace = this.ctx.get('workspaceRegistry') as
+              FollowWorkspaceRegistry | undefined;
+            const archived = new Set(workspace?.archivedSessionIds);
+            const rows: SessionSummary[] = [];
+            const removed: string[] = [];
+            for (const [id, parentId] of targets) {
+              const parent = entries.get(parentId);
+              if (
+                !parent ||
+                parent.origin === 'subagent' ||
+                parent.parentSessionId ||
+                archived.has(parent.sessionId)
+              )
+                continue;
+              const child = entries.get(id);
+              if (
+                child &&
+                (child.origin !== 'subagent' ||
+                  child.parentSessionId !== parent.sessionId)
+              )
+                continue;
+              if (child && !archived.has(child.sessionId)) {
+                rows.push(child);
+              } else if (removal) removed.push(id);
+            }
+            return { rows, removed, entries };
+          };
+          const empty = {
+            kind: 'page' as const,
+            endpoint,
+            value: null,
+            attachments: [],
+          };
+          const before = await readTargets(
+            Boolean(
+              terminal ||
+              removal ||
+              terminalSeq !== undefined ||
+              restoreCatalog,
+            ),
           );
-          const workspace = this.ctx.get('workspaceRegistry') as
-            FollowWorkspaceRegistry | undefined;
-          const archived = new Set(workspace?.archivedSessionIds);
-          const rows: SessionSummary[] = [];
-          const removed: string[] = [];
-          const pins = new Set<SessionId>();
-          for (const [id, parentId] of targets) {
-            const parent = entries.get(parentId);
-            if (
-              !parent ||
-              parent.origin === 'subagent' ||
-              parent.parentSessionId ||
-              archived.has(parent.sessionId)
-            )
-              continue;
-            const child = entries.get(id);
-            if (
-              child &&
-              (child.origin !== 'subagent' ||
-                child.parentSessionId !== parent.sessionId)
-            )
-              continue;
-            if (child && !archived.has(child.sessionId)) {
-              rows.push(child);
-              pins.add(child.sessionId);
-            } else if (removal) removed.push(id);
-            else continue;
-            pins.add(parent.sessionId);
+          if (!before) return empty;
+          let { rows, removed } = before;
+          const recover = rows.filter(
+            ({ formatStatus, running, projections }) => {
+              if (formatStatus === 'migration-required') return false;
+              if (terminalSeq !== undefined)
+                return (
+                  projections?.kind !== 'sequenced' ||
+                  projections.asOfSeq < terminalSeq
+                );
+              return (
+                !running &&
+                projections?.kind !== 'sequenced' &&
+                (terminal ||
+                  removal ||
+                  (restoreCatalog &&
+                    activeSubagentTiming.safeParse(
+                      projections?.values.subagentTiming,
+                    ).success))
+              );
+            },
+          );
+          if (recover.length) {
+            // A child may resume under the same ID and detach again before
+            // the catalog recheck. A cold checkpoint has no comparable seq.
+            const sources = new Set(
+              recover.flatMap(({ sessionId, parentSessionId }) => [
+                sessionId,
+                parentSessionId!,
+              ]),
+            );
+            const changed = new Set<SessionId>();
+            const markChanged = (id: SessionId) => {
+              if (sources.has(id)) changed.add(id);
+            };
+            const added = this.hostContext.on(
+              'api-session/added',
+              ({ sessionId }) => markChanged(sessionId),
+            );
+            const detached = this.hostContext.on(
+              'api-session/removed',
+              markChanged,
+            );
+            const cuts = new Map<
+              SessionId,
+              Extract<SessionProjectionsValue, { kind: 'sequenced' }>
+            >();
+            try {
+              // The ordinary list never opens a child's journal. On restore,
+              // exact reads are limited to the rows with a cold active checkpoint.
+              for (const { sessionId } of recover) {
+                active.throwIfAborted();
+                const exact = await this.ctx.sessionController
+                  .projections({ sessionId }, active)
+                  .catch(rejectRead);
+                if (exact?.kind === 'sequenced') cuts.set(sessionId, exact);
+              }
+              const latest = await readTargets(true);
+              if (!latest) return empty;
+              removed = latest.removed;
+              rows = latest.rows.flatMap((current) => {
+                const { sessionId, parentSessionId, cwd, projections } =
+                  current;
+                if (!sources.has(sessionId)) return [current];
+                const parentId = parentSessionId!;
+                if (
+                  cwd !== before.entries.get(sessionId)?.cwd ||
+                  latest.entries.get(parentId)?.cwd !==
+                    before.entries.get(parentId)?.cwd
+                )
+                  return [];
+                if (changed.has(sessionId) || changed.has(parentId))
+                  return projections?.kind === 'sequenced' ? [current] : [];
+                const exact = cuts.get(sessionId);
+                if (
+                  exact &&
+                  current.formatStatus !== 'migration-required' &&
+                  (terminalSeq === undefined || exact.asOfSeq >= terminalSeq) &&
+                  (projections?.kind === 'sequenced'
+                    ? exact.asOfSeq > projections.asOfSeq
+                    : !current.running)
+                )
+                  return [{ ...current, projections: exact }];
+                return [current];
+              });
+            } finally {
+              added();
+              detached();
+            }
           }
-          if (!pins.size)
-            return { kind: 'page', endpoint, value: null, attachments: [] };
+          const pins = new Set(
+            rows.flatMap(({ sessionId, parentSessionId }) => [
+              sessionId,
+              parentSessionId!,
+            ]),
+          );
+          if (removed.length) pins.add(targets[0]![1] as SessionId);
+          if (!pins.size) return empty;
           const descriptor = this.ctx.typert.local.get('session/list');
           if (!descriptor) throw Error('PRINCIPAL_ENDPOINT_DENIED');
           const { value, attachments } = encodePageNativeResult(descriptor, {

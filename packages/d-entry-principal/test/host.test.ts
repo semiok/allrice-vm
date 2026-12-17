@@ -242,7 +242,15 @@ it('holds an ordinary native follow frame across a queued archive writer', async
   expect(await controlFrames.next()).toMatchObject({
     value: { type: 'opened' },
   });
-  const activity = (targets: string[][]) =>
+  const activity = (
+    targets: string[][],
+    edge: {
+      terminal?: true;
+      terminalSeq?: number;
+      removal?: true;
+      restoreCatalog?: true;
+    } = {},
+  ) =>
     TYPERT_REMOTE.methods['allricePrincipal/invokeScoped'].invoke(
       fixture.node.remote,
       {
@@ -250,7 +258,7 @@ it('holds an ordinary native follow frame across a queued archive writer', async
           kind: 'page',
           scopeId: fixture.selected.scopeId,
           endpoint: 'allrice/subagent-publication',
-          args: { targets },
+          args: { targets, ...edge },
         },
       },
     );
@@ -274,6 +282,181 @@ it('holds an ordinary native follow frame across a queued archive writer', async
     ok: true,
     value: { value: null },
   });
+
+  const finalCut = {
+    kind: 'sequenced' as const,
+    asOfSeq: 51,
+    values: {
+      tokenUsage: {
+        uncachedInputTokens: 113,
+        outputTokens: 47,
+        cacheReadTokens: 0,
+        cacheWriteTokens: 0,
+      },
+      subagentTiming: { settledMs: 2141, lastTurnCompleted: true },
+    },
+  };
+  const cold = {
+    ...summary(child, root),
+    projections: {
+      ...finalCut,
+      kind: 'cached' as const,
+      asOfSeq: 48,
+      values: {
+        subagentTiming: {
+          settledMs: 0,
+          active: { since: 10, through: 40 },
+        },
+      },
+    },
+  };
+  const setChild = (row: ReturnType<typeof summary>) => {
+    fixture.catalog.items = [
+      summary(root),
+      summary('other-parent'),
+      row,
+      summary('nested', child),
+    ];
+  };
+  setChild(cold);
+  const projections = vi
+    .spyOn(fixture.host.sessionController, 'projections')
+    .mockResolvedValue(finalCut);
+  expect(await activity([[child, root]])).toMatchObject({
+    ok: true,
+    value: { value: { list: { items: [cold] } } },
+  });
+  for (const target of [
+    ['nested', child],
+    ['nested', root],
+    [child, 'other-parent'],
+  ]) {
+    expect(await activity([target], { terminal: true })).toMatchObject({
+      ok: true,
+      value: { value: null },
+    });
+  }
+  expect(projections).not.toHaveBeenCalled();
+  expect(
+    await activity([[child, root]], { terminalSeq: finalCut.asOfSeq }),
+  ).toMatchObject({
+    ok: true,
+    value: {
+      value: {
+        list: { items: [{ ...cold, projections: finalCut }] },
+        validForMs: expect.any(Number),
+      },
+    },
+  });
+  expect(projections).toHaveBeenCalledExactlyOnceWith(
+    { sessionId: child },
+    expect.any(AbortSignal),
+  );
+
+  const pending = deferred<typeof finalCut>();
+  projections.mockImplementationOnce(() => pending.promise);
+  const reparented = activity([[child, root]], { terminal: true });
+  try {
+    await vi.waitFor(() => expect(projections).toHaveBeenCalledTimes(2));
+    setChild(summary(child, 'other-parent'));
+  } finally {
+    pending.resolve(finalCut);
+  }
+  expect(await reparented).toMatchObject({
+    ok: true,
+    value: { value: null },
+  });
+
+  const next = deferred<typeof finalCut>();
+  projections.mockImplementationOnce(() => next.promise);
+  setChild(cold);
+  const resumed = activity([[child, root]], { removal: true });
+  const runningAgain = {
+    ...cold,
+    agentAvailable: true,
+    running: true,
+    projections: {
+      kind: 'sequenced' as const,
+      asOfSeq: 57,
+      values: {
+        subagentTiming: {
+          settledMs: finalCut.values.subagentTiming.settledMs,
+          active: { since: 2222, through: 2233 },
+        },
+      },
+    },
+  };
+  try {
+    await vi.waitFor(() => expect(projections).toHaveBeenCalledTimes(3));
+    setChild(runningAgain);
+  } finally {
+    next.resolve(finalCut);
+  }
+  expect(await resumed).toMatchObject({
+    ok: true,
+    value: { value: { list: { items: [runningAgain] }, removed: [] } },
+  });
+
+  setChild(cold);
+  const staleRead = deferred<typeof finalCut>();
+  projections.mockImplementationOnce(() => staleRead.promise);
+  const detachedTwice = activity([[child, root]], { terminal: true });
+  const cancelled = {
+    ...cold,
+    projections: {
+      kind: 'cached' as const,
+      asOfSeq: 71,
+      values: { subagentTiming: { settledMs: 3193, lastTurnCompleted: false } },
+    },
+  };
+  try {
+    await vi.waitFor(() => expect(projections).toHaveBeenCalledTimes(4));
+    fixture.host.emit('api-session/added', runningAgain);
+    setChild(cancelled);
+    fixture.host.emit('api-session/removed', child);
+  } finally {
+    staleRead.resolve(finalCut);
+  }
+  expect(await detachedTwice).toMatchObject({
+    ok: true,
+    value: { value: null },
+  });
+
+  setChild(cold);
+  projections.mockImplementationOnce(async () => {
+    fixture.catalog.beforeList = async () => {
+      fixture.catalog.beforeList = undefined;
+      throw Error('temporary native directory read failure');
+    };
+    return finalCut;
+  });
+  expect(await activity([[child, root]], { terminal: true })).toMatchObject({
+    ok: true,
+    value: { value: null },
+  });
+  fixture.catalog.beforeList = async () => {
+    fixture.catalog.beforeList = undefined;
+    throw Error('temporary native directory read failure on reconnect');
+  };
+  expect(
+    await activity([[child, root]], { restoreCatalog: true }),
+  ).toMatchObject({
+    ok: true,
+    value: { value: null },
+  });
+  expect(
+    await activity(
+      [
+        [child, root],
+        ['nested', child],
+      ],
+      { restoreCatalog: true },
+    ),
+  ).toMatchObject({
+    ok: true,
+    value: { value: { list: { items: [{ ...cold, projections: finalCut }] } } },
+  });
+  expect(projections).toHaveBeenCalledTimes(6);
 
   const followId = randomUUID();
   const scopeId = fixture.selected.scopeId;
@@ -339,6 +522,11 @@ it('holds an ordinary native follow frame across a queued archive writer', async
   await writer;
   expect(store).toHaveBeenCalledOnce();
   expect(fixture.host.workspaceRegistry.archivedSessionIds).toEqual([root]);
+  expect(await activity([[child, root]], { terminal: true })).toMatchObject({
+    ok: true,
+    value: { value: null },
+  });
+  expect(projections).toHaveBeenCalledTimes(6);
   await close(control, controlFrames);
 });
 
