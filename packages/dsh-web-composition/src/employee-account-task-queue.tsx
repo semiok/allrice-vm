@@ -670,7 +670,9 @@ export function bindEmployeeAccountTaskQueue(
       !visibleCheck.scope.aborted;
     const showFailure =
       (phase === 'rejected' && !received) ||
-      (phase === 'failed' && nativePrompt !== 'failed');
+      (nativePrompt !== 'failed' &&
+        (phase === 'failed' ||
+          (phase === 'checking' && receipt?.state === 'failed')));
     const showOptimisticPrompt =
       (phase === 'checking' || phase === 'accepted' || phase === 'failed') &&
       !received &&
@@ -679,7 +681,9 @@ export function bindEmployeeAccountTaskQueue(
     return target ? (
       <>
         {phase && (showOptimisticPrompt || showFailure || showChecking) && (
-          <FirstPromptDisplay phase={phase}>
+          <FirstPromptDisplay
+            phase={phase === 'checking' && showFailure ? 'failed' : phase}
+          >
             {showOptimisticPrompt && (
               <p data-role="user">{promptText || '含附件的消息'}</p>
             )}
