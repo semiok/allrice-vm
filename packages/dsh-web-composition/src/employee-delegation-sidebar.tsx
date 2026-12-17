@@ -148,7 +148,11 @@ function ConversationStatus({
   retry?(): void;
 }) {
   return (
-    <div className={css.conversationStatus} role="status">
+    <div
+      className={css.conversationStatus}
+      role="status"
+      aria-label={loading ? children : undefined}
+    >
       {loading && <StateDot state="ongoing" />}
       <span>{children}</span>
       {retry && (
@@ -687,6 +691,7 @@ export function bindEmployeeDelegationSidebar(
         ) {
           clearBoard(state);
           state.denied = true;
+          dock.invalidateTriggerAppearance(source);
           for (const [id, target] of state.tabs) {
             if (target && target !== 'read-failed') forget(target);
             else state.tabs.set(id, null);
@@ -1498,8 +1503,7 @@ export function bindEmployeeDelegationSidebar(
       }: PropsRuntime<'sidebar.right.pane.tab.title'>) {
         const { tab } = useTabInfo();
         const target = useTarget(tab, sessionId);
-        if (target === undefined || target === 'opening') return loadingText;
-        return target && target !== 'read-failed'
+        return target && target !== 'opening' && target !== 'read-failed'
           ? target.label
           : fallbackTitle;
       },
@@ -1596,19 +1600,6 @@ export function bindEmployeeDelegationSidebar(
           reopenMember,
           { onDenied: forget, retryDelays: teamRetryDelay },
         );
-        if (target === 'opening')
-          return (
-            <div
-              className={css.skeleton}
-              data-team-conversation=""
-              role="status"
-              aria-label={loadingText}
-            >
-              <span aria-hidden="true" />
-              <span aria-hidden="true" />
-              <span aria-hidden="true" />
-            </div>
-          );
         return (
           <div className={css.transcript} data-team-conversation="">
             {member && stopTaskInDrawer && stopStatus !== 'finished' && (

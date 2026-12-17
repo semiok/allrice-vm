@@ -57,6 +57,7 @@ type Trace = {
   setTeamGrant(enabled: boolean): void;
   failTeamPreference(): void;
   holdTeamGrant(nativeSessionId: string): void;
+  teamGrantPending(nativeSessionId: string): boolean;
   releaseTeamGrant(): void;
   preferenceFailures(): number;
   rotateTeamGrant(): void;
@@ -213,7 +214,7 @@ async function accountBrowserBundle() {
       resolveDir: fileURLToPath(new URL('../../../', import.meta.url)),
       contents: `
         import { createAccountWorkbenchBrowser } from './apps/web/lib/d-entry/account-workbench-browser';
-        window.installDelegationNavigation = (bootstrap, target, board, teamLogin, trackHeader) => {
+        window.installDelegationNavigation = (bootstrap, target, board, teamLogin, holdInitialGrant) => {
           const events = [];
           const directoryListeners = new Set();
           const fetch = window.fetch.bind(window);
@@ -238,11 +239,15 @@ async function accountBrowserBundle() {
           let granted = true;
           let failPreference = false;
           let preferenceFailures = 0;
-          let grantHold;
+          const hold = () => ({ pending: false, ...Promise.withResolvers() });
+          const initialRoot = bootstrap.directory.roots.find(({ threadId }) => threadId === bootstrap.initial.threadId);
+          const grantHolds = new Map();
+          if (holdInitialGrant && initialRoot) grantHolds.set(initialRoot.nativeSessionId, hold());
           let grantEpoch = bootstrap.accountId;
           let teamState = { enabled: true, revision: 1 };
           window.__delegationNavigation = {
-            target, workbench, events, directoryListeners, roster: board, trackHeader,
+            target, workbench, events, directoryListeners, roster: board,
+            trackHeader: holdInitialGrant && !teamLogin,
             rosterSettled: () => rosterSettled,
             directoryUpdates: () => directoryUpdates,
             directoryHasRoot(threadId) {
@@ -258,12 +263,13 @@ async function accountBrowserBundle() {
               window.dispatchEvent(new Event('focus'));
             },
             holdTeamGrant(nativeId) {
-              grantHold = { nativeId, ...Promise.withResolvers() };
+              grantHolds.get(nativeId)?.resolve();
+              grantHolds.set(nativeId, hold());
             },
+            teamGrantPending: (nativeId) => grantHolds.get(nativeId)?.pending ?? false,
             releaseTeamGrant() {
-              const held = grantHold;
-              grantHold = undefined;
-              held?.resolve();
+              for (const held of grantHolds.values()) held.resolve();
+              grantHolds.clear();
             },
             rotateTeamGrant() {
               grantEpoch = crypto.randomUUID();
@@ -289,8 +295,11 @@ async function accountBrowserBundle() {
               };
             },
             antCollab: board ? async (root, wanted, signal) => {
-              if (!wanted && grantHold?.nativeId === root.nativeSessionId)
+              const grantHold = grantHolds.get(root.nativeSessionId);
+              if (!wanted && grantHold) {
+                grantHold.pending = true;
                 await grantHold.promise;
+              }
               signal.throwIfAborted();
               if (!granted) throw new DOMException('Team plugin revoked', 'NotAllowedError');
               if (!wanted && failPreference) {
@@ -1078,6 +1087,7 @@ type TeamReads = {
   sources: string[];
   hold?: Promise<void>;
   removeColleague: boolean;
+  denyNext?: boolean;
   failNext?: boolean;
   failing?: boolean;
   receiptFailNext?: boolean;
@@ -1282,11 +1292,55 @@ async function assertTeamStop(
   expect(await editor.textContent()).toBe('保留负责人的草稿');
 }
 
+async function conversationStatus(
+  pane: Locator,
+  text: string,
+  loading: boolean,
+) {
+  const message = pane.getByText(text, { exact: true });
+  await message.waitFor();
+  expect(
+    await message.evaluate((element) => {
+      const state = element.closest('[role="status"]')!;
+      const bounds = state.getBoundingClientRect();
+      const panel = state.parentElement!.getBoundingClientRect();
+      const toolbarHeight =
+        state
+          .parentElement!.querySelector(':scope > header')
+          ?.getBoundingClientRect().height ?? 0;
+      const style = getComputedStyle(state);
+      const native = document.createElement('span');
+      native.style.color = 'var(--dsw-alias-label-secondary)';
+      state.append(native);
+      try {
+        return {
+          font: style.fontSize,
+          secondary: style.color === getComputedStyle(native).color,
+          centered:
+            style.justifyContent === 'center' &&
+            style.alignItems === 'center' &&
+            Math.abs(bounds.height + toolbarHeight - panel.height) < 1,
+          spinner: state.querySelector('svg') !== null,
+        };
+      } finally {
+        native.remove();
+      }
+    }),
+  ).toEqual({
+    font: '13px',
+    secondary: true,
+    centered: true,
+    spinner: loading,
+  });
+  return message;
+}
+
 async function assertTeamRestored(
   page: Page,
   fixture: ReturnType<typeof accountFixture>,
   unrelated: { threadId: string; nativeSessionId: string },
   reads: TeamReads,
+  grantOtherRoot: (enabled: boolean) => void,
   setGrant: (enabled: boolean) => Promise<void>,
   reconnectNative: () => Promise<void>,
 ) {
@@ -1328,49 +1382,29 @@ async function assertTeamRestored(
       await page.setViewportSize({ width: 1440, height: 900 });
     }
   };
-  const status = async (text: string, loading = false) => {
-    const message = pane.getByText(text, { exact: true });
-    await message.waitFor();
-    expect(
-      await message.evaluate((element) => {
-        const state = element.closest('[role="status"]')!;
-        const bounds = state.getBoundingClientRect();
-        const panel = state.parentElement!.getBoundingClientRect();
-        const toolbarHeight =
-          state
-            .parentElement!.querySelector(':scope > header')
-            ?.getBoundingClientRect().height ?? 0;
-        const style = getComputedStyle(state);
-        const native = document.createElement('span');
-        native.style.color = 'var(--dsw-alias-label-secondary)';
-        state.append(native);
-        try {
-          return {
-            font: style.fontSize,
-            secondary: style.color === getComputedStyle(native).color,
-            centered:
-              style.justifyContent === 'center' &&
-              style.alignItems === 'center' &&
-              Math.abs(bounds.height + toolbarHeight - panel.height) < 1,
-            spinner: state.querySelector('svg') !== null,
-          };
-        } finally {
-          native.remove();
-        }
-      }),
-    ).toEqual({
-      font: '13px',
-      secondary: true,
-      centered: true,
-      spinner: loading,
-    });
-    return message;
-  };
+  const status = (text: string, loading = false) =>
+    conversationStatus(pane, text, loading);
 
   const row = (threadId: string) =>
     page.locator(`[data-row-key="session:${threadId}"]`);
   const trigger = page.getByRole('button', { name: '智能体团队', exact: true });
+  const preview = page.locator('[data-team-trigger-preview]');
   const menu = page.getByRole('dialog', { name: '智能体团队' });
+  const waitForGrant = (nativeId = first.nativeSessionId) =>
+    page.waitForFunction(
+      (id) => window.__delegationNavigation.teamGrantPending(id),
+      nativeId,
+    );
+  const releaseGrant = () =>
+    page.evaluate(() => window.__delegationNavigation.releaseTeamGrant());
+  const expectNoTrigger = async () => {
+    expect(await trigger.count()).toBe(0);
+    expect(await preview.count()).toBe(0);
+  };
+  await waitForGrant();
+  await expectNoTrigger();
+  await releaseGrant();
+  await trigger.waitFor();
   const show = async (name: string) => {
     const before = reads.sources.length;
     try {
@@ -1480,26 +1514,92 @@ async function assertTeamRestored(
         return (await button.boundingBox())!.x;
       }),
     );
-  await away();
-  await page.evaluate(
-    (id) => window.__delegationNavigation.holdTeamGrant(id),
-    first.nativeSessionId,
-  );
+  grantOtherRoot(true);
   try {
+    await away();
+    await page.evaluate(
+      (id) => window.__delegationNavigation.holdTeamGrant(id),
+      first.nativeSessionId,
+    );
     await back();
+    await waitForGrant();
+    await preview.waitFor();
     expect(await trigger.count()).toBe(0);
+    expect(await preview.getAttribute('aria-hidden')).toBe('true');
+    const label = preview.getByText('智能体团队', { exact: true });
+    await label.waitFor();
+    expect(await preview.locator('svg').count()).toBe(1);
+    expect(
+      await preview.evaluate((element) => ({
+        tag: element.tagName,
+        width: element.parentElement!.getBoundingClientRect().width,
+        tabIndex: (element as HTMLElement).tabIndex,
+        pointerEvents: getComputedStyle(element).pointerEvents,
+        containsFocus: element.contains(document.activeElement),
+      })),
+    ).toEqual({
+      tag: 'SPAN',
+      width: 93,
+      tabIndex: -1,
+      pointerEvents: 'none',
+      containsFocus: false,
+    });
+    const readsBeforePreview = reads.sources.length;
+    const bounds = (await preview.boundingBox())!;
+    await page.mouse.click(
+      bounds.x + bounds.width / 2,
+      bounds.y + bounds.height / 2,
+    );
+    expect(await menu.count()).toBe(0);
     const desktopPending = await siblingPositions();
+    await capture('team-grant-pending-1440-light');
     await page.setViewportSize({ width: 390, height: 844 });
+    await label.waitFor({ state: 'hidden' });
+    expect(await trigger.count()).toBe(0);
+    expect((await preview.boundingBox())?.width).toBe(28);
     const mobilePending = await siblingPositions();
-    await page.evaluate(() => window.__delegationNavigation.releaseTeamGrant());
+    await capture('team-grant-pending-390-light');
+    expect(reads.sources.length).toBe(readsBeforePreview);
+    await releaseGrant();
     await trigger.waitFor();
+    expect(await preview.count()).toBe(0);
     expect(await siblingPositions()).toEqual(mobilePending);
+    await capture('team-grant-confirmed-390-light');
     await page.setViewportSize({ width: 1440, height: 900 });
-    expect(await siblingPositions()).toEqual(desktopPending);
+    // rc.2 restores the desktop sidebar asynchronously after a mobile resize.
+    await expect.poll(siblingPositions).toEqual(desktopPending);
+    await capture('team-grant-confirmed-1440-light');
   } finally {
-    await page.evaluate(() => window.__delegationNavigation.releaseTeamGrant());
+    grantOtherRoot(false);
+    await releaseGrant();
     await page.setViewportSize({ width: 1440, height: 900 });
   }
+
+  // Hold both roots so the round trip cannot replace the denied appearance
+  // with a fresh proof before we inspect the original session's header.
+  reads.denyNext = true;
+  await trigger.press('Enter');
+  await menu.getByText('团队进展已失去访问权限。', { exact: true }).waitFor();
+  await closeMenu();
+  grantOtherRoot(true);
+  try {
+    await page.evaluate(
+      (ids) => {
+        for (const id of ids) window.__delegationNavigation.holdTeamGrant(id);
+      },
+      [unrelated.nativeSessionId, first.nativeSessionId],
+    );
+    await away();
+    await waitForGrant(unrelated.nativeSessionId);
+    await back();
+    await waitForGrant();
+    await siblingPositions();
+    await expectNoTrigger();
+  } finally {
+    grantOtherRoot(false);
+    await releaseGrant();
+  }
+  await trigger.waitFor();
 
   // The menu can close while it is the only consumer of a slow response.
   // Reopening must start a fresh read, even before the old response arrives.
@@ -1596,7 +1696,11 @@ async function assertTeamRestored(
         .poll(() => reads.sources.slice(before))
         .toEqual([first.threadId]);
       const pending = await status('正在读取会话', true);
-      expect(await fallback.count()).toBe(0);
+      expect(await tab.count()).toBe(0);
+      expect(await emptyTab.count()).toBe(0);
+      expect(
+        await fallback.and(page.getByRole('tab', { selected: true })).count(),
+      ).toBe(1);
       expect(await reply.count()).toBe(0);
       expect(await retainCount()).toBe(0);
       await captureState('loading', mode, pending);
@@ -1721,6 +1825,9 @@ async function assertTeamRestored(
   }
   const beforeReload = reads.sources.length;
   await page.reload();
+  await waitForGrant();
+  await expectNoTrigger();
+  await releaseGrant();
   await tab.waitFor();
   await reply.waitFor();
   await message.waitFor();
@@ -1874,7 +1981,17 @@ async function assertTeamRestored(
   expect(await tab.count()).toBe(0);
   reads.removeColleague = true;
   before = reads.sources.length;
-  await setGrant(true);
+  await page.evaluate(
+    (id) => window.__delegationNavigation.holdTeamGrant(id),
+    first.nativeSessionId,
+  );
+  try {
+    await setGrant(true);
+    await waitForGrant();
+    await expectNoTrigger();
+  } finally {
+    await releaseGrant();
+  }
   await expect
     .poll(() => reads.sources.slice(before))
     .toEqual([first.threadId]);
@@ -2143,6 +2260,7 @@ suite(
               let catalogRevealed = false;
               let catalogReads = 0;
               let teamEnabled = !receiving;
+              let otherRootGranted = false;
               let denyOpenedReceipt = false;
               const selects: unknown[] = [];
               const teamStatuses: number[] = [];
@@ -2232,13 +2350,12 @@ suite(
                   },
                 );
                 await page.addInitScript({
-                  content: `${bundle}\nwindow.installDelegationNavigation(${JSON.stringify(initial)}, ${JSON.stringify(target)}, ${roster}, ${mode === 'teamStopDrawer'}, ${restoring});`,
+                  content: `${bundle}\nwindow.installDelegationNavigation(${JSON.stringify(initial)}, ${JSON.stringify(target)}, ${roster}, ${mode === 'teamStopDrawer' || restoring}, ${restoring});`,
                 });
-                if (mode === 'teamStopDrawer') {
+                if (mode === 'teamStopDrawer' || restoring) {
                   const { organizationId, workspaceId, viewerId } =
                     bootstrap.directory.workspace;
-                  // The QueueDock race supplies a login and activates these
-                  // independent account readers in the installed profile.
+                  // These signed-in cases also start the independent account readers.
                   await page.route(
                     (url) => url.pathname === '/api/v1/me/native-task-queue',
                     (route) =>
@@ -2295,7 +2412,9 @@ suite(
                   await page.route('**/team-task-plugin?*', (route) => {
                     const enabled =
                       teamEnabled &&
-                      (!restoring || serverThread === first.threadId);
+                      (!restoring ||
+                        otherRootGranted ||
+                        serverThread === first.threadId);
                     return route.fulfill({
                       json: {
                         installed: enabled,
@@ -2401,6 +2520,11 @@ suite(
                           fixture.colleague.threadId,
                         ]).toContain(serverThread);
                         reads.sources.push(request.threadId);
+                        if (reads.denyNext) {
+                          reads.denyNext = false;
+                          await route.fulfill({ status: 403, json: {} });
+                          return;
+                        }
                         if (reads.failNext || reads.failing) {
                           reads.failNext = false;
                           await route.fulfill({ json: {} });
@@ -2581,6 +2705,9 @@ suite(
                     fixture,
                     unrelated,
                     reads,
+                    (enabled) => {
+                      otherRootGranted = enabled;
+                    },
                     async (enabled) => {
                       teamEnabled = enabled;
                       await page.evaluate(
@@ -2609,6 +2736,7 @@ suite(
                     },
                   );
                   expect(pageErrors).toEqual([
+                    'Failed to load resource: the server responded with a status of 403 (Forbidden)',
                     '[connection] connection lost, retry #1',
                   ]);
                   continue;
@@ -2832,11 +2960,14 @@ suite(
                   if (revokedCard) {
                     const main = page.url();
                     await link.click();
-                    const skeleton = page.getByRole('status', {
+                    const drawer = page.locator(
+                      '[data-team-conversation]:visible',
+                    );
+                    const loading = drawer.getByRole('status', {
                       name: '正在读取会话',
                       exact: true,
                     });
-                    await skeleton.waitFor();
+                    await loading.waitFor();
                     // Both HTTP requests reach the server with the roster
                     // still held. The visible drawer has no native follow.
                     await Promise.all([
@@ -2846,15 +2977,22 @@ suite(
                       statusInFlight.promise,
                       pageInFlight.promise,
                     ]);
-                    expect(await skeleton.locator('span').count()).toBe(3);
+                    await conversationStatus(drawer, '正在读取会话', true);
+                    expect(await drawer.getByRole('status').count()).toBe(1);
+                    expect(
+                      await page.getByRole('tab', { name: '协作会话' }).count(),
+                    ).toBe(1);
                     expect(
                       await page.getByRole('tab', { name: '数据分析' }).count(),
                     ).toBe(0);
-                    expect(await skeleton.getByRole('button').count()).toBe(0);
                     expect(
-                      await skeleton
-                        .locator('img, a, [data-chat-flow]')
+                      await drawer
+                        .getByText('数据分析', { exact: true })
                         .count(),
+                    ).toBe(0);
+                    expect(await drawer.getByRole('button').count()).toBe(0);
+                    expect(
+                      await drawer.locator('img, a, [data-chat-flow]').count(),
                     ).toBe(0);
                     expect(nativeOpens).not.toContain(
                       fixture.colleague.nativeSessionId,

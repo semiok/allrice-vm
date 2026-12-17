@@ -20,6 +20,15 @@
   font: var(--dsw-font-xxs-12);
 }
 
+.preview {
+  display: inline-flex;
+  box-sizing: border-box;
+  align-items: center;
+  justify-content: center;
+  block-size: 28px;
+  pointer-events: none;
+}
+
 .root .trigger:hover:not(:disabled),
 .root .trigger:focus-visible {
   background: transparent;

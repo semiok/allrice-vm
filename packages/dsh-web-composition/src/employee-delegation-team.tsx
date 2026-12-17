@@ -576,16 +576,27 @@ export function bindEmployeeDelegationTeam(
           sidebar.subscribeDirectory,
           () => !!owner && isTeamSession(owner.root.target.threadId),
         );
-        const authorized =
+        const current =
           owner &&
           !owner.signal.aborted &&
-          owner.root.target.nativeSessionId === sessionId &&
-          (state.historyGrant === true || receiving);
+          owner.root.target.nativeSessionId === sessionId;
+        const authorized =
+          current && (state.historyGrant === true || receiving);
+        const preview = current && !authorized && state.showPendingTrigger;
         return (
-          <div className={css.slot}>
-            {authorized && (
+          <div className={preview ? `${css.slot} ${css.root}` : css.slot}>
+            {authorized ? (
               <TeamAction key={owner.root.target.threadId} owner={owner} />
-            )}
+            ) : preview ? (
+              <span
+                className={`${css.trigger} ${css.preview}`}
+                data-team-trigger-preview=""
+                aria-hidden="true"
+              >
+                <IconUsersOutlineRegular size={14} />
+                <span className={css.triggerLabel}>智能体团队</span>
+              </span>
+            ) : null}
           </div>
         );
       },
