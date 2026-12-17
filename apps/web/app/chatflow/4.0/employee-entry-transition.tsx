@@ -30,10 +30,7 @@ import {
   waitForAccountPreparation,
   type AccountPreparationPollSample,
 } from '../../../lib/d-entry/account-workbench-timing';
-import {
-  EmployeeAccountUnavailable,
-  EntryStatus,
-} from './employee-entry-status';
+import { EntryStatus } from './employee-entry-status';
 import { EmployeeFirstStart } from './employee-first-start';
 import styles from './employee-native-page.module.css';
 
@@ -171,27 +168,38 @@ function useAccountEntryLifetime(
 
 const accountEntryPath = '/chatflow/4.0';
 
-export function EmployeeAccountEntry() {
+export function EmployeeAccountEntry({
+  initiallyFailed = false,
+}: {
+  initiallyFailed?: boolean;
+}) {
   const [view, setView] = useState<AccountEntryView>();
-  const [failure, setFailure] = useState<{
-    status: 'failed' | 'denied' | 'selection-unavailable';
-    retryTo?: string;
-  }>();
+  const [failure, setFailure] = useState<
+    'failed' | 'denied' | 'selection-unavailable' | undefined
+  >(initiallyFailed ? 'failed' : undefined);
+  const [attempt, setAttempt] = useState(0);
   const clear = useCallback(() => {
     setView(undefined);
     setFailure(undefined);
   }, []);
   const { authority } = useAccountEntryLifetime(undefined, clear);
 
+  function retryFromEntry() {
+    // Rediscover under the current login from the bare entry path. The next
+    // authorized opening may explicitly retry a failed Host preparation.
+    window.history.replaceState(window.history.state, '', accountEntryPath);
+    clear();
+    setAttempt((current) => current + 1);
+  }
+
   useEffect(() => {
+    if (initiallyFailed && attempt === 0) return;
     const login = authority.current?.signal;
     if (!login || login.aborted) return;
-    const signal = login;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([login, controller.signal]);
     const query = new URLSearchParams(window.location.search);
     const search = query.toString();
-    query.delete('openError');
-    query.delete('openProof');
-    const retryTo = accountEntryPath + (query.size ? '?' + query : '');
     async function resolve() {
       const response = await fetch(
         '/api/v1/d-entry/account/entry' + (search ? '?' + search : ''),
@@ -208,18 +216,19 @@ export function EmployeeAccountEntry() {
       );
       signal.throwIfAborted();
       if (response.status === 401) {
-        window.location.replace(
-          '/login?' + new URLSearchParams({ next: retryTo }),
-        );
+        query.delete('openError');
+        query.delete('openProof');
+        const next = accountEntryPath + (query.size ? '?' + query : '');
+        window.location.replace('/login?' + new URLSearchParams({ next }));
       } else if (
         response.status === 409 &&
         response.headers.get('x-allrice-entry-recover') === '1'
       ) {
         window.location.replace(accountEntryPath);
       } else if (response.status === 403) {
-        setFailure({ status: 'denied' });
+        setFailure('denied');
       } else if (response.status === 400) {
-        setFailure({ status: 'selection-unavailable' });
+        setFailure('selection-unavailable');
       } else {
         if (!response.ok) throw Error('Account entry unavailable');
         const current = (await response.json()) as AccountEntryView;
@@ -241,11 +250,13 @@ export function EmployeeAccountEntry() {
       }
     }
     void resolve().catch(() => {
-      if (!signal.aborted) setFailure({ status: 'failed', retryTo });
+      if (!signal.aborted) setFailure('failed');
     });
-  }, [authority]);
+    return () => controller.abort();
+  }, [attempt, authority, initiallyFailed]);
 
-  if (failure) return <EmployeeAccountUnavailable {...failure} />;
+  if (failure)
+    return <EntryStatus status={failure} settled retry={retryFromEntry} />;
   if (view?.kind === 'first-employee') return <EmployeeFirstStart {...view} />;
 
   return (
@@ -258,6 +269,8 @@ export function EmployeeAccountEntry() {
             organizationId={view.organizationId}
             sessionId={view.sessionId}
             startupAssets={view.startupAssets}
+            entryAttempt={attempt}
+            onRetry={retryFromEntry}
           />
         ) : view?.kind === 'initial-setup' ? (
           <EmployeeAccountInitialSetup
@@ -265,13 +278,10 @@ export function EmployeeAccountEntry() {
             workspaceId={view.workspaceId}
             sessionId={view.sessionId}
             startupAssets={view.startupAssets}
+            entryAttempt={attempt}
           />
         ) : (
-          <EntryStatus
-            status="account-preparing"
-            settled={false}
-            retry={() => {}}
-          />
+          <EntryStatus status="account-preparing" settled={false} />
         )}
       </EmployeeEntryTransition>
     </main>
@@ -284,15 +294,20 @@ export function EmployeeAccountOpening({
   organizationId,
   sessionId,
   startupAssets,
+  entryAttempt = 0,
+  onRetry,
 }: {
   href: string;
   selection: AccountStartupSelection;
   organizationId: string;
   sessionId: string;
   startupAssets?: readonly string[];
+  entryAttempt?: number;
+  onRetry?(): void;
 }) {
-  const [attempt, setAttempt] = useState(0);
   const [failed, setFailed] = useState(false);
+  const [retries, setRetries] = useState(0);
+  const attempt = entryAttempt + retries;
   const { authority, warm, stop } = useAccountEntryLifetime(startupAssets);
   useEffect(() => {
     const login = authority.current?.signal;
@@ -415,12 +430,20 @@ export function EmployeeAccountOpening({
   return (
     <>
       <EntryStatus
-        status={failed ? 'failed' : 'account-preparing'}
+        status={failed ? 'failed' : 'opening'}
         settled={failed}
-        retry={() => {
-          setFailed(false);
-          setAttempt((value) => value + 1);
-        }}
+        retry={
+          onRetry ??
+          (() => {
+            window.history.replaceState(
+              window.history.state,
+              '',
+              accountEntryPath,
+            );
+            setFailed(false);
+            setRetries((current) => current + 1);
+          })
+        }
       />
       <noscript>
         <a href={href}>打开员工工作台</a>
@@ -434,13 +457,16 @@ export function EmployeeAccountInitialSetup({
   workspaceId,
   sessionId,
   startupAssets,
+  entryAttempt = 0,
 }: {
   organizationId: string;
   workspaceId: string;
   sessionId: string;
   startupAssets: readonly string[];
+  entryAttempt?: number;
 }) {
-  const [attempt, setAttempt] = useState(0);
+  const [retries, setRetries] = useState(0);
+  const attempt = entryAttempt + retries;
   const [status, setStatus] = useState<
     'account-preparing' | 'first-employee-creating' | 'first-employee-failed'
   >('account-preparing');
@@ -644,7 +670,7 @@ export function EmployeeAccountInitialSetup({
       settled={status === 'first-employee-failed'}
       retry={() => {
         setStatus('account-preparing');
-        setAttempt((value) => value + 1);
+        setRetries((value) => value + 1);
       }}
     />
   );

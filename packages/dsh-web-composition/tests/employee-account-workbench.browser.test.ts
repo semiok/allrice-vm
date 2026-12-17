@@ -13580,12 +13580,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
           await page.route(packRoute, fillPack);
           try {
-            const catalogReply = page.waitForResponse(
-              (response) =>
-                response.url() === teamRpcUrl &&
-                response.request().postDataJSON().endpoint ===
-                  accountDraftModelCatalogEndpoint,
-            );
+            const catalogReply = page.waitForResponse((response) => {
+              const request = response.request();
+              if (response.url() !== teamRpcUrl || request.method() !== 'POST')
+                return false;
+              const { endpoint, envelope } = request.postDataJSON();
+              return (
+                endpoint === accountDraftModelCatalogEndpoint &&
+                JSON.parse(envelope).payload.args.employeeInstanceId === zero.id
+              );
+            });
             await timeIdleNewSessionClick(page, zeroPlus);
             const newDraft = localSessionDraft(page);
             const skeleton = newDraft.getByRole('status', {

@@ -893,19 +893,34 @@ suite('U1 employee archive lifecycle', () => {
     },
     60_000,
   );
-  it('restores the last employee from the 4.0 no-active-employee page', async () => {
+  it('only offers employee creation on the 4.0 no-active-employee page', async () => {
+    const { page, close } = await fixture({ zero: true, archived: true });
+    try {
+      await page
+        .getByRole('heading', { name: '还没有 AI 员工', exact: true })
+        .waitFor();
+      await page
+        .getByRole('button', { name: '创建 AI 员工', exact: true })
+        .waitFor();
+      expect(await page.getByRole('button').count()).toBe(1);
+      expect(await page.getByRole('link').count()).toBe(0);
+    } finally {
+      await close();
+    }
+  });
+
+  it('restores an eligible employee from the paginated 4.0 workbench archive', async () => {
     const { page, state, close } = await fixture({
-      zero: true,
       archived: true,
       paginate: true,
     });
     try {
       state.instances[0]!.archivedAt = now;
       state.withdrawnInstanceIds.add(id(7));
-      await page.route('**/chatflow/4.0?**', (route) =>
-        route.fulfill({ body: 'Entry rechecked' }),
-      );
-      await page.getByRole('button', { name: '查看归档' }).click();
+      await page
+        .locator('#chat-sidebar')
+        .getByRole('button', { name: '查看归档', exact: true })
+        .click();
       const dialog = page.getByRole('dialog', { name: '已归档', exact: true });
       await dialog
         .getByRole('heading', { name: '流程哥', exact: true })
@@ -922,19 +937,24 @@ suite('U1 employee archive lifecycle', () => {
       });
       expect(await restore.count()).toBe(1);
       await restore.click();
-      await page.waitForURL(
-        (url) =>
-          url.pathname === '/chatflow/4.0' &&
-          url.searchParams.get('employeeInstanceId') === state.instances[1]?.id,
-      );
+      await dialog
+        .getByText('当前没有可恢复的已归档员工', { exact: true })
+        .waitFor();
+      expect(await restore.count()).toBe(0);
       expect(state.instances[1]).toMatchObject({
         archivedAt: null,
         revision: 3,
       });
-      expect(state.writes).toHaveLength(1);
-      expect(state.writes[0]?.path).toBe(
-        `/api/v1/employee-instances/${id(17)}/lifecycle`,
-      );
+      expect(state.writes).toEqual([
+        {
+          path: `/api/v1/employee-instances/${id(17)}/lifecycle`,
+          body: expect.objectContaining({
+            operation: 'restore',
+            expectedRevision: 2,
+            sourceRevision: 2,
+          }),
+        },
+      ]);
     } finally {
       await close();
     }

@@ -1,4 +1,6 @@
+import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
+import { join } from 'node:path';
 import { createRequire } from 'node:module';
 import { setTimeout as delay } from 'node:timers/promises';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -13,6 +15,32 @@ import { appearanceScript } from '../../../lib/theme/theme-script';
 import { GET as account } from './account/route';
 import EmployeeNativeEntryPage from './page';
 import { EmployeeAccountEntry } from './employee-entry-transition';
+import type { EmployeeEntryStatus } from './employee-entry-status';
+
+const renderedStates = {
+  warming: ['workbench-load', 'status'],
+  'account-preparing': ['workspace-start', 'status'],
+  'first-employee-creating': ['employee-create', 'status'],
+  'first-employee-failed': ['employee-create-failed', 'alert'],
+  accepted: ['workspace-start', 'status'],
+  starting: ['workspace-start', 'status'],
+  restarting: ['reconnect', 'status'],
+  'waiting-for-capacity': ['workspace-start', 'status'],
+  'restart-confirmation': ['reconnect', 'status'],
+  opening: ['workbench-load', 'status'],
+  cancelled: ['reconnect', 'status'],
+  failed: ['workbench-failed', 'alert'],
+  'asset-timeout': ['workbench-failed', 'alert'],
+  'selection-unavailable': ['conversation-unavailable', 'alert'],
+  'sign-in': ['sign-in', 'alert'],
+  forbidden: ['access-denied', 'alert'],
+  denied: ['access-denied', 'alert'],
+  closing: ['reconnect', 'status'],
+  unknown: ['reconnect', 'alert'],
+} as const satisfies Record<
+  Exclude<EmployeeEntryStatus, 'ready'>,
+  readonly [string, 'status' | 'alert']
+>;
 
 const { coldContext, coldSelection } = vi.hoisted(() => {
   const selection = {
@@ -79,6 +107,8 @@ suite('4.1 single-document workbench entry', () => {
     } = await build({
       stdin: {
         contents: `
+          import '../../dsh-upstream/design-platform.css';
+          import '../../dsh-upstream/base.css';
           import '@allrice/ui/tokens.css';
           import '../../styles/base.css';
           import { createRoot, hydrateRoot } from 'react-dom/client';
@@ -88,10 +118,20 @@ suite('4.1 single-document workbench entry', () => {
           import { EmployeeFirstStart } from './employee-first-start';
           const root = document.getElementById('root');
           const path = location.pathname;
-          if (path === '/onboarding') {
+          if (path === '/states') {
+            const app = createRoot(root);
+            window.renderEntryStatus = (status) => {
+              app.render(status === 'no-employees'
+                ? <EmployeeFirstStart organizationId="org" workspaceId="workspace" viewerId="viewer" />
+                : <EntryStatus status={status} activeLimit={24} settled
+                    stop={status === 'waiting-for-capacity' ? () => {} : undefined}
+                    retry={() => {}} />);
+
+            };
+          } else if (path === '/onboarding') {
             createRoot(root).render(<EmployeeEntryTransition><EmployeeAccountInitialSetup organizationId="org" workspaceId="11111111-1111-4111-8111-111111111111" sessionId="login" startupAssets={[]} /></EmployeeEntryTransition>);
           } else if (window.resolveEntry) {
-            createRoot(root).render(<EmployeeAccountEntry />);
+            createRoot(root).render(<EmployeeAccountEntry initiallyFailed={window.initiallyFailed} />);
           } else if (path === '/empty') {
             createRoot(root).render(<EmployeeFirstStart organizationId="org" workspaceId="workspace" viewerId="viewer" />);
           } else if (path === '/portal' || path === '/creating' || path === '/failed') {
@@ -137,12 +177,12 @@ suite('4.1 single-document workbench entry', () => {
     describe.each([1440, 390])('%i px viewport', (width) => {
       it('keeps the waiting dialog centered when the page reserves a scrollbar gutter', async () => {
         const page = await browser.newPage({
-          viewport: { width, height: 800 },
+          viewport: { width, height: width === 390 ? 844 : 900 },
           colorScheme: 'light',
         });
         const background = () =>
           page
-            .locator('[data-allrice-account-wait-surface]')
+            .locator('[data-employee-entry-status]')
             .evaluate((element) => getComputedStyle(element).backgroundColor);
         page.setDefaultTimeout(5_000);
         let phase = 'loading the fixture';
@@ -315,7 +355,10 @@ suite('4.1 single-document workbench entry', () => {
                 : 'http://entry.test/portal',
             );
             const heading = page.getByRole('heading', {
-              name: '正在启动工作空间…',
+              name:
+                stage === 'before-hydration'
+                  ? '正在加载工作台'
+                  : '正在启动工作空间',
             });
             await heading.waitFor();
             const viewport = await heading.evaluate((element) => {
@@ -348,7 +391,9 @@ suite('4.1 single-document workbench entry', () => {
           await page.emulateMedia({ reducedMotion: 'reduce' });
           await page.goto('http://entry.test/portal');
           const preparing = page.getByRole('status');
-          await preparing.getByText('准备好后会自动继续。').waitFor();
+          await preparing
+            .getByText('准备好后会自动继续', { exact: true })
+            .waitFor();
           expect(await background()).toBe('rgb(255, 255, 255)');
           const readTypography = (element: Element) =>
             Array.from(element.querySelectorAll('h1, p'), (child) => {
@@ -359,20 +404,24 @@ suite('4.1 single-document workbench entry', () => {
           const preparingTypography = await preparing.evaluate(readTypography);
           expect(preparingTypography).toMatchObject([
             { fontSize: '20px', fontWeight: '600', lineHeight: '28px' },
-            { fontSize: '14px', fontWeight: '400', lineHeight: '22px' },
+            width === 390
+              ? { fontSize: '14px', fontWeight: '400', lineHeight: '22px' }
+              : { fontSize: '15px', fontWeight: '400', lineHeight: '26px' },
           ]);
-          const spinner = preparing.locator('[data-state="ongoing"]');
-          expect(await spinner.count()).toBe(1);
-          const preparingRing = await spinner.boundingBox();
+          const preparingArt = preparing.locator(
+            '[data-entry-scene="workspace-start"]',
+          );
+          expect(await preparingArt.count()).toBe(1);
+          const preparingBox = (await preparingArt.boundingBox())!;
           expect(
-            await spinner.evaluate(
+            await preparingArt.evaluate(
               (el) => el.getAnimations({ subtree: true }).length,
             ),
           ).toBe(0);
           await page.goto('http://entry.test/creating');
           const creating = page.getByRole('status');
           await creating
-            .getByRole('heading', { name: 'AI 员工创建中' })
+            .getByRole('heading', { name: '正在创建 AI 员工' })
             .waitFor();
           expect(await background()).toBe('rgb(255, 255, 255)');
           await page.evaluate(() =>
@@ -385,15 +434,17 @@ suite('4.1 single-document workbench entry', () => {
           expect(await creating.evaluate(readTypography)).toEqual(
             preparingTypography,
           );
-          const creatingRing = creating.locator('[data-state="ongoing"]');
-          const creatingBox = await creatingRing.boundingBox();
+          const creatingArt = creating.locator(
+            '[data-entry-scene="employee-create"]',
+          );
+          const creatingBox = await creatingArt.boundingBox();
           expect(creatingBox).toMatchObject({
-            width: preparingRing!.width,
-            height: preparingRing!.height,
-            x: preparingRing!.x,
+            width: preparingBox.width,
+            height: preparingBox.height,
+            x: preparingBox.x,
           });
           expect(
-            await creatingRing.evaluate(
+            await creatingArt.evaluate(
               (el) => el.getAnimations({ subtree: true }).length,
             ),
           ).toBe(0);
@@ -404,7 +455,7 @@ suite('4.1 single-document workbench entry', () => {
           await page.goto('http://entry.test/failed');
           await page
             .getByRole('alert')
-            .getByText('点重试，继续完成首次设置。')
+            .getByText('请重试，继续完成首次设置', { exact: true })
             .waitFor();
           await page.getByRole('button', { name: '重试', exact: true }).click();
           expect(await page.locator('#root').getAttribute('data-retried')).toBe(
@@ -412,28 +463,37 @@ suite('4.1 single-document workbench entry', () => {
           );
           await page.goto('http://entry.test/empty');
           await page.getByRole('heading', { name: '还没有 AI 员工' }).waitFor();
+          const createButton = page.getByRole('button', {
+            name: '创建 AI 员工',
+            exact: true,
+          });
+          expect(await page.getByRole('button').count()).toBe(1);
+          expect(await page.getByRole('link').count()).toBe(0);
+          const action = await createButton.evaluate((button) => {
+            const box = button.getBoundingClientRect();
+            return {
+              center: (box.left + box.right) / 2,
+              viewportCenter: document.documentElement.clientWidth / 2,
+            };
+          });
+          expect(Math.abs(action.center - action.viewportCenter)).toBeLessThan(
+            0.5,
+          );
+          await createButton.press('Enter');
+          const creation = page.getByRole('dialog', { name: '创建 AI 员工' });
+          await creation.getByPlaceholder('例如：文案专家、财务专员').waitFor();
           expect(
-            await page.getByRole('button', { name: '创建员工' }).count(),
-          ).toBe(1);
-          expect(
-            await page.getByRole('button', { name: '查看归档' }).count(),
-          ).toBe(1);
-          const actions = await page
-            .getByRole('button')
-            .evaluateAll((buttons) => {
-              const [first, last] = buttons.map((button) =>
-                button.getBoundingClientRect(),
-              );
-              return {
-                center: (first!.left + last!.right) / 2,
-                gap: last!.left - first!.right,
-                viewportCenter: document.documentElement.clientWidth / 2,
-              };
-            });
-          expect(
-            Math.abs(actions.center - actions.viewportCenter),
-          ).toBeLessThan(0.5);
-          expect(Math.abs(actions.gap - 8)).toBeLessThan(0.5);
+            await page.locator('main').getAttribute('inert'),
+          ).not.toBeNull();
+          await creation.getByRole('button', { name: '关闭' }).click();
+          await creation.waitFor({ state: 'hidden' });
+          await expect
+            .poll(() =>
+              createButton.evaluate(
+                (button) => button.ownerDocument.activeElement === button,
+              ),
+            )
+            .toBe(true);
           expect(requests).toBe(0);
           await page.goto(beforeHydrationUrl);
           phase = 'opening the returned account document';
@@ -449,13 +509,18 @@ suite('4.1 single-document workbench entry', () => {
           expect(requests).toBe(1);
           phase = 'retrying the real initial setup control';
           await page.goto('http://entry.test/onboarding');
-          await page.getByRole('alert').getByText('暂时无法创建小 A').waitFor();
+          await page
+            .getByRole('alert')
+            .getByRole('heading', { name: '暂时无法创建员工', exact: true })
+            .waitFor();
           expect(attempts).toEqual(['prepare']);
           await page.getByRole('button', { name: '重试', exact: true }).click();
-          await page.getByRole('heading', { name: 'AI 员工创建中' }).waitFor();
+          await page
+            .getByRole('heading', { name: '正在创建 AI 员工' })
+            .waitFor();
           await page
             .getByRole('status')
-            .locator('[data-state="ongoing"]')
+            .locator('[data-entry-scene="employee-create"]')
             .waitFor();
           releaseCreation!();
           await page
@@ -521,6 +586,7 @@ suite('4.1 single-document workbench entry', () => {
           expect(serializedTimings).not.toContain(
             '11111111-1111-4111-8111-111111111111',
           );
+          expect(errors).toEqual([]);
         } catch (cause) {
           throw new Error(
             `${width}px: ${phase}, url=${page.url()}, requests=${requests}, errors=${errors.join(', ')}`,
@@ -535,7 +601,286 @@ suite('4.1 single-document workbench entry', () => {
     });
   });
 
-  it.each(['prepare', 'archive', 'create'] as const)(
+  it.each([1440, 390])(
+    'renders the ten illustrations and every live region within a %ipx viewport in both themes',
+    async (width) => {
+      const page = await browser.newPage({
+        viewport: { width, height: width === 390 ? 844 : 900 },
+        reducedMotion: 'reduce',
+      });
+      const screenshotDir = process.env.ALLRICE_E2E_SCREENSHOT_DIR;
+      if (screenshotDir) await mkdir(screenshotDir, { recursive: true });
+      await page.route('http://entry.test/**', (route) => {
+        const path = new URL(route.request().url()).pathname;
+        if (path === '/entry.js')
+          return route.fulfill({
+            contentType: 'text/javascript',
+            body: entryScript,
+          });
+        if (path === '/entry.css')
+          return route.fulfill({ contentType: 'text/css', body: entryStyles });
+        return route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body: '<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/entry.css"><div id="root"></div><script type="module" src="/entry.js"></script>',
+        });
+      });
+      const states = Object.entries({
+        ...renderedStates,
+        'no-employees': ['no-employees', 'status'] as const,
+      });
+      const errors: string[] = [];
+      page.on('pageerror', (error) => errors.push(error.message));
+      page.setDefaultTimeout(5_000);
+      try {
+        await page.goto('http://entry.test/states');
+        await page.waitForFunction(() => 'renderEntryStatus' in window);
+
+        for (const theme of ['light', 'dark'] as const) {
+          await page.evaluate((color) => {
+            document.documentElement.dataset.theme = color;
+            document.body.toggleAttribute(
+              'data-ds-dark-theme',
+              color === 'dark',
+            );
+          }, theme);
+          const captured = new Set<string>();
+          for (const [status, [scene, role]] of states) {
+            await page.evaluate((value) => {
+              (
+                window as unknown as { renderEntryStatus(status: string): void }
+              ).renderEntryStatus(value);
+            }, status);
+            const card = page.locator(
+              `[data-employee-entry-status="${status}"]`,
+            );
+            const live = card.getByRole(role);
+            const art = live.locator(`[data-entry-scene="${scene}"]`);
+            await art.waitFor();
+            expect(await art.getAttribute('aria-hidden')).toBe('true');
+            expect(await live.getAttribute('aria-atomic')).toBe('true');
+            const viewport = await card.evaluate((element) => {
+              const root = document.documentElement;
+              const controlsAndArt = element.querySelectorAll(
+                'h1, p, svg g[data-slot], button, a',
+              );
+              return {
+                background: getComputedStyle(element).backgroundColor,
+                horizontalOverflow: root.scrollWidth - root.clientWidth,
+                verticalOverflow: root.scrollHeight - root.clientHeight,
+                clipped: Array.from(controlsAndArt).some((node) => {
+                  const box = node.getBoundingClientRect();
+                  return (
+                    box.width <= 0 ||
+                    box.height <= 0 ||
+                    box.left < 0 ||
+                    box.right > root.clientWidth ||
+                    box.top < 0 ||
+                    box.bottom > root.clientHeight
+                  );
+                }),
+                animations: element.getAnimations({ subtree: true }).length,
+              };
+            });
+            expect(viewport, `${status} (${theme}, ${width}px)`).toEqual({
+              background:
+                theme === 'light' ? 'rgb(255, 255, 255)' : 'rgb(21, 21, 23)',
+              horizontalOverflow: 0,
+              verticalOverflow: 0,
+              clipped: false,
+              animations: 0,
+            });
+            if (screenshotDir && !captured.has(scene)) {
+              await page.screenshot({
+                path: join(screenshotDir, `${scene}-${width}-${theme}.png`),
+              });
+            }
+            captured.add(scene);
+          }
+          expect(captured.size).toBe(10);
+        }
+
+        await page.evaluate(() => {
+          (
+            window as unknown as { renderEntryStatus(status: string): void }
+          ).renderEntryStatus('first-employee-creating');
+        });
+        const creating = page.locator('[data-entry-scene="employee-create"]');
+        await creating.waitFor();
+        await page.emulateMedia({ reducedMotion: 'no-preference' });
+        expect(
+          await creating.evaluate(
+            (art) => art.getAnimations({ subtree: true }).length,
+          ),
+        ).toBeGreaterThan(0);
+        await page.emulateMedia({ reducedMotion: 'reduce' });
+        expect(
+          await creating.evaluate(
+            (art) => art.getAnimations({ subtree: true }).length,
+          ),
+        ).toBe(0);
+        expect(errors).toEqual([]);
+      } finally {
+        await page.close();
+      }
+    },
+    30_000,
+  );
+
+  it.each([
+    { failure: 'entry', next: 'opening' },
+    { failure: 'prepare', next: 'opening' },
+    { failure: 'entry', next: 'initial-setup' },
+    { failure: 'server', next: 'initial-setup' },
+  ] as const)(
+    'rediscovers $next at the bare URL after one retry on $failure failure',
+    async ({ failure, next }) => {
+      const page = await browser.newPage({
+        viewport: { width: 390, height: 844 },
+      });
+      page.setDefaultTimeout(5_000);
+      const path = '/chatflow/4.0';
+      const original = {
+        workspaceId: coldSelection.workspaceId,
+        employeeInstanceId: '77777777-7777-4777-8777-777777777777',
+        threadId: '33333333-3333-4333-8333-333333333333',
+      };
+      const originalQuery = new URLSearchParams(original);
+      if (failure === 'entry') originalQuery.set('openError', 'failed');
+      const discoveries: string[] = [];
+      const preparations: unknown[] = [];
+      const creates: unknown[] = [];
+      const proofId = '88888888-8888-4888-8888-888888888888';
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+
+      await page.route('http://entry.test/**', async (route) => {
+        const request = route.request();
+        const url = new URL(request.url());
+        if (url.pathname === '/entry.js')
+          return route.fulfill({
+            contentType: 'text/javascript',
+            body: entryScript,
+          });
+        if (url.pathname === '/entry.css')
+          return route.fulfill({
+            contentType: 'text/css',
+            body: entryStyles,
+          });
+        if (url.pathname === '/api/v1/d-entry/account/entry') {
+          discoveries.push(url.search);
+          if (url.search && failure === 'entry')
+            return route.fulfill({ status: 503 });
+          if (!url.search && next === 'initial-setup')
+            return route.fulfill({
+              json: {
+                kind: 'initial-setup',
+                ...coldContext,
+                startupAssets: [],
+              },
+            });
+          const selection = url.search ? original : coldSelection;
+          return route.fulfill({
+            json: {
+              kind: 'opening',
+              ...coldContext,
+              selection,
+              href: path + '/account?' + new URLSearchParams(selection),
+            },
+          });
+        }
+        if (url.pathname === '/api/v1/d-entry/account/prepare') {
+          expect(request.headers()['x-allrice-expected-session-id']).toBe(
+            coldContext.sessionId,
+          );
+          preparations.push(request.postDataJSON());
+          if (discoveries.length === 1)
+            return route.fulfill({ json: { state: 'failed' } });
+          await held;
+          return route.fulfill({ json: { state: 'ready' } });
+        }
+        if (url.pathname === '/api/v1/d-entry/account/first-entry') {
+          expect(request.headers()['x-allrice-expected-session-id']).toBe(
+            coldContext.sessionId,
+          );
+          const body = request.postDataJSON();
+          if (body.phase === 'create') {
+            creates.push(body);
+            return route.fulfill({
+              json: { state: 'created', selection: coldSelection },
+            });
+          }
+          preparations.push(body);
+          await held;
+          return route.fulfill({ json: { state: 'ready', proofId } });
+        }
+        return route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body:
+            url.pathname === path + '/account'
+              ? '<!doctype html><h1>员工工作台</h1>'
+              : `<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="stylesheet" href="/entry.css"><div id="root"></div><script>window.resolveEntry=true;window.initiallyFailed=${failure === 'server'}</script><script type="module" src="/entry.js"></script>`,
+        });
+      });
+
+      try {
+        await page.goto('http://entry.test' + path + '?' + originalQuery);
+        const retry = page.getByRole('button', { name: '重试', exact: true });
+        await page
+          .getByRole('alert')
+          .getByRole('heading', {
+            name: '暂时打不开工作台',
+            exact: true,
+          })
+          .waitFor();
+        expect(await page.getByRole('button').count()).toBe(1);
+        expect(await page.getByRole('link').count()).toBe(0);
+        const attemptedQueries =
+          failure === 'server' ? [] : ['?' + originalQuery];
+        expect(discoveries).toEqual(attemptedQueries);
+        await retry.click();
+        await expect
+          .poll(() => preparations.length)
+          .toBe(failure === 'prepare' ? 2 : 1);
+        expect(page.url()).toBe('http://entry.test' + path);
+        expect(discoveries).toEqual([...attemptedQueries, '']);
+        expect(preparations).toEqual([
+          ...(failure === 'prepare' ? [{ selection: original }] : []),
+          next === 'opening'
+            ? { selection: coldSelection, retry: true }
+            : {
+                workspaceId: coldSelection.workspaceId,
+                phase: 'prepare',
+                retry: true,
+              },
+        ]);
+        release();
+        await page.waitForURL((url) => url.pathname === path + '/account');
+        expect(Object.fromEntries(new URL(page.url()).searchParams)).toEqual(
+          coldSelection,
+        );
+        await page.getByRole('heading', { name: '员工工作台' }).waitFor();
+        expect(creates).toEqual(
+          next === 'opening'
+            ? []
+            : [
+                {
+                  workspaceId: coldSelection.workspaceId,
+                  phase: 'create',
+                  proofId,
+                },
+              ],
+        );
+      } finally {
+        release();
+        await page.close();
+      }
+    },
+    15_000,
+  );
+
+  it.each(['prepare', 'create'] as const)(
     'retires the old login with %s in flight when a sibling logs in',
     async (operation) => {
       const browserContext = await browser.newContext();
@@ -554,18 +899,36 @@ suite('4.1 single-document workbench entry', () => {
         operation === 'prepare'
           ? '/api/v1/d-entry/account/prepare'
           : '/api/v1/employee-instances';
+      let settlePending!: () => void;
+      const pendingSettled = new Promise<void>((resolve) => {
+        settlePending = resolve;
+      });
       let switched = false;
       const oldNavigations: string[] = [];
       await page.addInitScript((target) => {
         const fetch = window.fetch.bind(window);
         window.fetch = (input, init) => {
-          if (typeof input === 'string' && input.split('?')[0] === target)
-            init?.signal?.addEventListener(
-              'abort',
-              () => sessionStorage.setItem('old-operation-aborted', 'yes'),
-              { once: true },
-            );
-          return fetch(input, init);
+          const signal = init?.signal;
+          if (
+            typeof input !== 'string' ||
+            input.split('?')[0] !== target ||
+            !signal
+          )
+            return fetch(input, init);
+          signal.addEventListener(
+            'abort',
+            () => sessionStorage.setItem('old-operation-aborted', 'yes'),
+            { once: true },
+          );
+          return fetch(input, init).catch((error: unknown) => {
+            if (
+              signal.aborted &&
+              error instanceof DOMException &&
+              error.name === 'AbortError'
+            )
+              sessionStorage.setItem('old-operation-rejected', 'yes');
+            throw error;
+          });
         };
       }, pendingPath);
       await sibling.route('**/login-tab', (route) =>
@@ -604,6 +967,7 @@ suite('4.1 single-document workbench entry', () => {
           await route
             .fulfill({ json: { state: 'ready', instances: [] } })
             .catch(() => {});
+          settlePending();
           return;
         }
         if (path.startsWith('/api/'))
@@ -623,10 +987,10 @@ suite('4.1 single-document workbench entry', () => {
       try {
         await sibling.goto('http://127.0.0.1/login-tab');
         await page.goto('http://127.0.0.1/chatflow/4.0');
-        if (operation === 'archive')
-          await page.getByRole('button', { name: '查看归档' }).click();
         if (operation === 'create') {
-          await page.getByRole('button', { name: '创建员工' }).click();
+          await page
+            .getByRole('button', { name: '创建 AI 员工', exact: true })
+            .click();
           const dialog = page.getByRole('dialog');
           await dialog
             .getByPlaceholder('例如：文案专家、财务专员')
@@ -635,11 +999,6 @@ suite('4.1 single-document workbench entry', () => {
           await dialog.getByRole('button', { name: '确认创建' }).press('Enter');
         }
         await expect.poll(() => started, { timeout: 6_000 }).toBe(true);
-        const oldRequestFailed = page.waitForEvent('requestfailed', {
-          predicate: (request) =>
-            new URL(request.url()).pathname === pendingPath,
-          timeout: 6_000,
-        });
         switched = true;
         await sibling.evaluate((name) => {
           const channel = new BroadcastChannel(name);
@@ -651,14 +1010,15 @@ suite('4.1 single-document workbench entry', () => {
           });
           channel.close();
         }, AUTH_AUTHORITY_CHANNEL);
-        await oldRequestFailed;
-        release();
         await page.getByRole('heading', { name: '当前登录入口' }).waitFor();
         expect(
-          await page.evaluate(() =>
-            sessionStorage.getItem('old-operation-aborted'),
-          ),
-        ).toBe('yes');
+          await page.evaluate(() => ({
+            aborted: sessionStorage.getItem('old-operation-aborted'),
+            rejected: sessionStorage.getItem('old-operation-rejected'),
+          })),
+        ).toEqual({ aborted: 'yes', rejected: 'yes' });
+        release();
+        await pendingSettled;
         expect(oldNavigations).toEqual([]);
         expect(errors).toEqual([]);
       } finally {
@@ -756,9 +1116,7 @@ suite('4.1 single-document workbench entry', () => {
         origin = `http://127.0.0.1:${address.port}`;
         await page.goto(origin + '/chatflow/4.0/account');
         expect(bareRedirect).toBe('/chatflow/4.0');
-        await page
-          .getByRole('heading', { name: '正在启动工作空间…' })
-          .waitFor();
+        await page.getByRole('heading', { name: '正在加载工作台' }).waitFor();
         await expect.poll(() => prepareCalls).toBeGreaterThan(0);
         expect(page.url()).toBe(origin + '/chatflow/4.0');
         ready = true;

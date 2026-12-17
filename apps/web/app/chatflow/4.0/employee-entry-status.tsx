@@ -1,10 +1,12 @@
 'use client';
 
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, type ReactNode, type Ref } from 'react';
 import { Button } from '@allrice/ui/workbench';
-import { StateDot } from '@deepseek-ai/dsh-client-ui-primitives';
-import { accountEntryWaitingCss } from '../../../lib/d-entry/account-entry-waiting-style';
-import { accountPreparingText } from '../../../lib/d-entry/account-workbench-timing';
+import {
+  EntryActionIcon,
+  EntryIllustration,
+  type EntryScene,
+} from './employee-entry-illustrations';
 import styles from './employee-entry-status.module.css';
 
 export type EmployeeEntryStatus =
@@ -29,33 +31,184 @@ export type EmployeeEntryStatus =
   | 'closing'
   | 'unknown';
 
-const messages = {
-  warming: ['正在打开对话', '马上就好。'],
-  'account-preparing': accountPreparingText,
-  'first-employee-creating': ['AI 员工创建中', '创建完成后会自动打开工作台。'],
-  'first-employee-failed': ['暂时无法创建小 A', '点重试，继续完成首次设置。'],
-  accepted: ['正在准备你的工作台', '准备好会自动打开对话。'],
-  starting: ['正在启动工作台', '第一次启动需要一两分钟，留在这页就行。'],
-  'waiting-for-capacity': [
-    '正在等待工作台名额',
-    '有空位会自动继续，也可以取消等待。',
-  ],
-  restarting: ['版本已更新，正在重新启动员工', '重启后会继续打开工作台。'],
-  'restart-confirmation': ['版本已更新', '打开员工工作台需要先重启员工。'],
-  opening: ['工作台已就绪', '正在打开对话。'],
-  failed: ['暂时打不开工作台', '可以点重试，或者返回员工页。'],
-  'asset-timeout': [
-    '工作台资源下载超时',
-    '自动重试后仍未下载完成，可以点重试。',
-  ],
-  cancelled: ['已取消等待', '可以继续打开工作台。'],
-  'selection-unavailable': ['暂时打不开这条对话', '可以返回员工页重选。'],
-  'sign-in': ['请重新登录', '登录后再打开工作台。'],
-  forbidden: ['当前请求未获授权', '请确认登录账号和工作区权限。'],
-  denied: ['当前账号无法打开这个工作台', '请确认登录账号和工作区权限。'],
-  closing: ['正在结束上一次连接', '旧连接结束后可以继续。'],
-  unknown: ['暂时无法打开工作台', '无法确认旧连接已关闭。'],
+const entryPath = '/chatflow/4.0';
+const signInPath = '/login?next=%2Fchatflow%2F4.0';
+const navigation = {
+  'sign-in': { href: signInPath, label: '重新登录', icon: 'login' },
+  'switch-account': { href: signInPath, label: '切换账号', icon: 'swap' },
+  workbench: { href: entryPath, label: '打开工作台', icon: 'arrow' },
 } as const;
+const defaultRetryAction = { label: '重试', icon: 'retry' } as const;
+
+type Presentation = {
+  scene: EntryScene;
+  title: string;
+  description: string;
+  moving?: boolean;
+  cancellable?: boolean;
+  alert?: boolean;
+  retryAction?: { label: string; icon?: 'retry' };
+  link?: keyof typeof navigation;
+};
+
+const workspaceStarting = {
+  scene: 'workspace-start',
+  title: '正在启动工作空间',
+  description: '准备好后会自动继续',
+  moving: true,
+} as const;
+
+const workbenchLoading = {
+  scene: 'workbench-load',
+  title: '正在加载工作台',
+  description: '准备好后会自动打开',
+  moving: true,
+  cancellable: true,
+} as const;
+
+const workbenchFailed = {
+  scene: 'workbench-failed',
+  title: '暂时打不开工作台',
+  description: '如果一直打不开，请关闭当前页面再次进入',
+  alert: true,
+  retryAction: defaultRetryAction,
+} as const;
+
+const accessDenied = {
+  scene: 'access-denied',
+  title: '当前账号无法访问工作台',
+  description: '请确认工作区权限，或切换其他账号登录',
+  alert: true,
+  link: 'switch-account',
+} as const;
+
+// The ready result hands off to the workbench and does not render an entry card.
+const presentations: Record<
+  Exclude<EmployeeEntryStatus, 'ready'>,
+  Presentation
+> = {
+  warming: workbenchLoading,
+  'account-preparing': workspaceStarting,
+  'first-employee-creating': {
+    scene: 'employee-create',
+    title: '正在创建 AI 员工',
+    description: '正在为你和小 A 准备专属工作台',
+    moving: true,
+  },
+  'first-employee-failed': {
+    scene: 'employee-create-failed',
+    title: '暂时无法创建员工',
+    description: '请重试，继续完成首次设置',
+    alert: true,
+    retryAction: defaultRetryAction,
+  },
+  accepted: { ...workspaceStarting, cancellable: true },
+  starting: { ...workspaceStarting, cancellable: true },
+  restarting: {
+    scene: 'reconnect',
+    title: '正在重新连接',
+    description: '连接恢复后会自动继续',
+    moving: true,
+    cancellable: true,
+  },
+  'waiting-for-capacity': {
+    scene: 'workspace-start',
+    title: '正在等待工作台名额',
+    description: '有空位会自动继续，也可以取消等待。',
+    moving: true,
+    cancellable: true,
+  },
+  'restart-confirmation': {
+    scene: 'reconnect',
+    title: '版本已更新',
+    description: '打开员工工作台需要先重启员工。',
+    retryAction: { label: '打开员工' },
+  },
+  opening: workbenchLoading,
+  cancelled: {
+    scene: 'reconnect',
+    title: '已取消等待',
+    description: '可以继续打开工作台。',
+    retryAction: { label: '继续' },
+  },
+  failed: workbenchFailed,
+  'asset-timeout': workbenchFailed,
+  'selection-unavailable': {
+    scene: 'conversation-unavailable',
+    title: '暂时打不开这条对话',
+    description: '你可以先进入工作台，打开其他对话',
+    alert: true,
+    link: 'workbench',
+  },
+  'sign-in': {
+    scene: 'sign-in',
+    title: '登录状态已失效',
+    description: '请重新登录以继续打开工作台',
+    alert: true,
+    link: 'sign-in',
+  },
+  forbidden: accessDenied,
+  denied: accessDenied,
+  closing: {
+    scene: 'reconnect',
+    title: '正在结束上一次连接',
+    description: '旧连接结束后可以继续。',
+    moving: true,
+  },
+  unknown: {
+    scene: 'reconnect',
+    title: '暂时无法打开工作台',
+    description: '无法确认旧连接已关闭。',
+    alert: true,
+  },
+};
+
+function StatusSurface({
+  status,
+  presentation,
+  descriptionPrefix,
+  children,
+}: {
+  status: Exclude<EmployeeEntryStatus, 'ready'> | 'no-employees';
+  presentation: Presentation;
+  descriptionPrefix?: string;
+  children?: ReactNode;
+}) {
+  const surface = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const node = surface.current;
+    const dialog = node
+      ?.closest('[data-employee-transition]')
+      ?.closest<HTMLElement>('[role="dialog"]');
+    if (node && dialog && !dialog.contains(node.ownerDocument.activeElement))
+      dialog.focus({ preventScroll: true });
+  }, [status]);
+
+  return (
+    <div
+      ref={surface}
+      className={styles.status}
+      data-employee-entry-status={status}
+    >
+      <section className={styles.panel}>
+        <div role={presentation.alert ? 'alert' : 'status'} aria-atomic="true">
+          <EntryIllustration
+            scene={presentation.scene}
+            moving={presentation.moving ?? false}
+          />
+          <div className={styles.copy}>
+            <h1>{presentation.title}</h1>
+            <p>
+              {descriptionPrefix}
+              {presentation.description}
+            </p>
+          </div>
+        </div>
+        <div className={styles.actions}>{children}</div>
+      </section>
+    </div>
+  );
+}
 
 export function EntryStatus({
   status,
@@ -68,128 +221,100 @@ export function EntryStatus({
   activeLimit?: number;
   settled: boolean;
   stop?(): void;
-  retry(): void;
+  retry?(): void;
 }) {
-  const surface = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    const node = surface.current;
-    const dialog = node
-      ?.closest('[data-employee-transition]')
-      ?.closest<HTMLElement>('[role="dialog"]');
-    if (node && dialog && !dialog.contains(node.ownerDocument.activeElement))
-      dialog.focus({ preventScroll: true });
-  }, [status]);
-  const [title, description] = messages[status];
-  const starting = [
-    'warming',
-    'accepted',
-    'starting',
-    'waiting-for-capacity',
-    'restarting',
-    'opening',
-  ].includes(status);
-  const failedOpening = status === 'failed' || status === 'asset-timeout';
-  const failedCreation = status === 'first-employee-failed';
-  const setup =
-    status === 'account-preparing' ||
-    status === 'first-employee-creating' ||
-    failedCreation;
-  const setupWaiting = setup && !failedCreation;
-  const resumable =
-    status === 'cancelled' ||
-    status === 'restart-confirmation' ||
-    failedOpening ||
-    failedCreation;
-  const canReturn =
-    status === 'failed' ||
-    status === 'selection-unavailable' ||
-    status === 'denied';
-  const attention =
-    failedOpening ||
-    failedCreation ||
-    [
-      'selection-unavailable',
-      'sign-in',
-      'forbidden',
-      'denied',
-      'unknown',
-    ].includes(status);
+  const presentation = presentations[status];
+  const { retryAction } = presentation;
+  const link = presentation.link && navigation[presentation.link];
   return (
-    <div
-      className={
-        setup ? `${styles.status} ${styles.setupStatus}` : styles.status
+    <StatusSurface
+      status={status}
+      presentation={presentation}
+      descriptionPrefix={
+        status === 'waiting-for-capacity' && activeLimit !== undefined
+          ? `当前工作台的 ${activeLimit} 个运行名额已占用。`
+          : undefined
       }
-      ref={surface}
-      data-allrice-account-wait-surface={setupWaiting || undefined}
     >
-      {setupWaiting && <style>{accountEntryWaitingCss}</style>}
-      <section>
-        <div
-          role={attention ? 'alert' : 'status'}
-          aria-atomic="true"
-          data-allrice-account-wait={setupWaiting || undefined}
+      {presentation.cancellable && stop && (
+        <Button variant="outline" className={styles.action} onClick={stop}>
+          取消等待
+        </Button>
+      )}
+      {retryAction && (
+        <Button
+          className={styles.action}
+          disabled={!settled}
+          onClick={retry ?? (() => window.location.assign(entryPath))}
+          startIcon={
+            retryAction.icon && <EntryActionIcon name={retryAction.icon} />
+          }
         >
-          {starting && <StateDot state="ongoing" size={28} />}
-          {setupWaiting && (
-            <div data-allrice-account-wait-indicator>
-              <StateDot state="ongoing" size={28} />
-            </div>
-          )}
-          <h1>{title}</h1>
-          <p>
-            {status === 'waiting-for-capacity' &&
-              activeLimit !== undefined &&
-              `当前工作台的 ${activeLimit} 个运行名额已占用。`}
-            {description}
-          </p>
-          {failedOpening && (
-            <p>如果一直打不开，请关闭浏览器扩展或者用无痕窗口再试</p>
-          )}
-        </div>
-        {starting && stop && (
-          <Button variant="outline" className={styles.action} onClick={stop}>
-            取消等待
-          </Button>
-        )}
-        {resumable && (
-          <Button className={styles.action} disabled={!settled} onClick={retry}>
-            {status === 'restart-confirmation'
-              ? '打开员工'
-              : status === 'cancelled'
-                ? '继续'
-                : '重试'}
-          </Button>
-        )}
-        {status === 'unknown' && (
-          <Button
-            variant="outline"
-            className={styles.action}
-            onClick={() => location.reload()}
-          >
-            刷新页面
-          </Button>
-        )}
-        {canReturn && settled && <a href="/chatflow/4.0">返回员工页</a>}
-        {status === 'sign-in' && settled && (
-          <a href="/login?next=%2Fchatflow%2F4.0">重新登录</a>
-        )}
-      </section>
-    </div>
+          {retryAction.label}
+        </Button>
+      )}
+      {status === 'unknown' && (
+        <Button
+          variant="outline"
+          className={styles.action}
+          onClick={() => window.location.reload()}
+        >
+          刷新页面
+        </Button>
+      )}
+      {link && settled && (
+        <Button
+          className={styles.action}
+          render={<a href={link.href} />}
+          nativeButton={false}
+          role="link"
+          startIcon={
+            link.icon !== 'arrow' ? (
+              <EntryActionIcon name={link.icon} />
+            ) : undefined
+          }
+          endIcon={
+            link.icon === 'arrow' ? <EntryActionIcon name="arrow" /> : undefined
+          }
+        >
+          {link.label}
+        </Button>
+      )}
+    </StatusSurface>
+  );
+}
+
+const noEmployees = {
+  scene: 'no-employees',
+  title: '还没有 AI 员工',
+  description: '创建一位 AI 员工，就可以开始对话',
+} as const;
+
+export function EmptyEmployeeEntry({
+  createButton,
+  onCreate,
+}: {
+  createButton: Ref<HTMLButtonElement>;
+  onCreate(): void;
+}) {
+  return (
+    <StatusSurface status="no-employees" presentation={noEmployees}>
+      <Button
+        ref={createButton}
+        className={styles.action}
+        startIcon={<EntryActionIcon name="plus" />}
+        onClick={onCreate}
+      >
+        创建 AI 员工
+      </Button>
+    </StatusSurface>
   );
 }
 
 export function EmployeeAccountUnavailable({
   status,
-  retryTo,
 }: {
-  status: 'failed' | 'selection-unavailable' | 'denied';
-  retryTo?: string;
+  status: 'selection-unavailable' | 'denied';
 }) {
-  return (
-    <EntryStatus
-      status={status}
-      settled
-      retry={() => (retryTo ? location.assign(retryTo) : location.reload())}
-    />
-  );
+  return <EntryStatus status={status} settled />;
 }

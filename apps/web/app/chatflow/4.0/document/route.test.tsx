@@ -1,8 +1,12 @@
 import { beforeEach, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { DataAccessError } from '@allrice/database';
 import { dEntrySavedThreadUnavailable } from '@allrice/contracts';
 import { GET, HEAD } from './route';
+import EmployeeNativeEntryPage from '../page';
+import { EmployeeAccountUnavailable } from '../employee-entry-status';
+import { EmployeeAccountEntry } from '../employee-entry-transition';
 import { HEAD as bootstrapHead } from '../../../api/v1/d-entry/profile/bootstrap/route';
 import { GET as account, HEAD as accountHead } from '../account/route';
 import { GET as presentedHost } from '../api/present.host/route';
@@ -22,6 +26,7 @@ const authenticated = vi.hoisted(() => vi.fn());
 const requestAccount = vi.hoisted(() => vi.fn());
 const releasedAssets = vi.hoisted(() => vi.fn());
 vi.mock('next/headers', () => ({
+  headers: async () => new Headers(),
   cookies: async () => ({
     get: () => ({ value: 'the-original-login-session' }),
   }),
@@ -33,6 +38,7 @@ vi.mock('../../../../lib/d-entry/native-worker', async (importOriginal) => ({
 vi.mock('../../../../lib/identity/session', async (importOriginal) => ({
   ...(await importOriginal<typeof SessionIdentity>()),
   requireRequestContext: authenticated,
+  getRequestContext: authenticated,
 }));
 vi.mock('../../../../lib/d-entry/released-profile-assets', () => ({
   readReleasedProfileAssets: releasedAssets,
@@ -738,6 +744,35 @@ it('leaves a forged openError invalid when returning a malformed account navigat
   ]);
   expect(requestAccount).not.toHaveBeenCalled();
   expect(await response.text()).toBe('');
+
+  const entry = await EmployeeNativeEntryPage({
+    searchParams: Promise.resolve({
+      ...selection,
+      openError: location.searchParams.getAll('openError'),
+    }),
+  });
+  expect(entry.type).toBe(EmployeeAccountUnavailable);
+  expect(entry.props).toEqual({ status: 'selection-unavailable' });
+  const html = renderToStaticMarkup(entry);
+  expect(html).toContain('role="alert"');
+  expect(html).toContain('href="/chatflow/4.0"');
+  expect(html).toContain('打开工作台');
+  expect(html).not.toContain(selection.threadId);
+  expect(requestAccount).not.toHaveBeenCalled();
+});
+
+it('renders a retryable entry shell when the server cannot read the current login', async () => {
+  authenticated.mockRejectedValueOnce(new Error('identity lookup unavailable'));
+  const entry = await EmployeeNativeEntryPage({
+    searchParams: Promise.resolve(selection),
+  });
+  expect(entry.type).toBe(EmployeeAccountEntry);
+  expect(entry.props).toEqual({ initiallyFailed: true });
+  const html = renderToStaticMarkup(entry);
+  expect(html).toContain('role="alert"');
+  expect(html).toContain('重试');
+  expect(html).not.toContain(selection.threadId);
+  expect(requestAccount).not.toHaveBeenCalled();
 });
 
 it('redirects a bare account navigation to discovery after authenticating', async () => {
