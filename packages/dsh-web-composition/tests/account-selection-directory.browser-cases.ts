@@ -1320,11 +1320,16 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           timeout: 7_000,
         });
         await retry.click();
+        // This fixture exercises history opening. The real Worker/browser
+        // case proves when the pending draft can reveal the native Composer.
+        await page.waitForFunction(
+          (thread) => window.__f0.selection().thread === thread,
+          operationId,
+          { timeout: 7_000 },
+        );
         await page
-          .locator(
-            `[data-conversation-session="${next.root.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
-          )
-          .waitFor({ timeout: 7_000 });
+          .locator(`[data-conversation-session="${next.root.nativeSessionId}"]`)
+          .waitFor({ state: 'attached', timeout: 7_000 });
         expect(creates).toBe(1);
         expect(calls.at(-1)).toEqual({
           ...next.selection,
@@ -1335,6 +1340,95 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         );
       } finally {
         heldRestore.resolve();
+        await page.close();
+      }
+    }, 30_000);
+
+    it('restores the attempted draft after another session wins the navigation', async () => {
+      const { page, bootstrap, third, interceptSelect } = await open(
+        undefined,
+        true,
+      );
+      let began = false;
+      const release = Promise.withResolvers<void>();
+      const sidebar = page.locator('#chat-sidebar');
+      const plus = sidebar.getByRole('button', {
+        name: '和 ' + name.b + ' 开新会话',
+        exact: true,
+      });
+      try {
+        interceptSelect(async (route) => {
+          const { operationId, selection } = route.request().postDataJSON();
+          if (operationId) {
+            began = true;
+            await release.promise;
+            await route.fulfill({ status: 503 }).catch(() => {});
+            return;
+          }
+          await route.fulfill({
+            json: {
+              threadId: selection.threadId,
+              directory: bootstrap.directory,
+            },
+          });
+        });
+        await plus.click();
+        const local = localSessionDraft(page);
+        const editor = local.getByRole('textbox');
+        const text = '切换历史会话时保留本次提交。';
+        await editor.fill(text);
+        await local.locator('input[type=file]').setInputFiles({
+          name: 'draft-proof.txt',
+          mimeType: 'text/plain',
+          buffer: Buffer.from('attachment remains in the draft'),
+        });
+        await editor.evaluate((node: HTMLTextAreaElement) =>
+          node.setSelectionRange(2, 5, 'backward'),
+        );
+        await local.getByRole('button', { name: '发送消息' }).click();
+        await expect
+          .poll(() => began, {
+            timeout: 6_000,
+            message: 'draft create dispatched',
+          })
+          .toBe(true);
+        await local
+          .locator('[data-allrice-draft-pending]')
+          .getByText(text)
+          .waitFor({ timeout: 7_000 });
+        const group = sidebar.getByRole('region', {
+          name: name.c,
+          exact: true,
+        });
+        await group.getByText(name.c, { exact: true }).click();
+        await sidebar
+          .locator(`[data-row-key="session:${third.root.threadId}"]`)
+          .click();
+        await page.waitForFunction(
+          (thread) => window.__f0.selection().thread === thread,
+          third.root.threadId,
+          { timeout: 7_000 },
+        );
+        release.resolve();
+        await plus.click();
+        expect(await editor.inputValue({ timeout: 7_000 })).toBe(text);
+        await local
+          .getByRole('button', {
+            name: '移除附件 draft-proof.txt',
+            exact: true,
+          })
+          .waitFor({ timeout: 7_000 });
+        await expect
+          .poll(() =>
+            editor.evaluate((node: HTMLTextAreaElement) => [
+              node.selectionStart,
+              node.selectionEnd,
+              node.selectionDirection,
+            ]),
+          )
+          .toEqual([2, 5, 'backward']);
+      } finally {
+        release.resolve();
         await page.close();
       }
     }, 30_000);
@@ -1362,7 +1456,17 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const editor = local.getByRole('textbox');
         expect(
           await editor.evaluate((node) => node.getBoundingClientRect().height),
-        ).toBeCloseTo(36, 0);
+        ).toBeCloseTo(52, 0); // The installed DSH blank-session Composer uses 52px.
+        const send = local.getByRole('button', {
+          name: '发送消息',
+          exact: true,
+        });
+        expect(
+          await send.evaluate((node) => {
+            const { width, height } = node.getBoundingClientRect();
+            return [width, height, getComputedStyle(node).borderRadius];
+          }),
+        ).toEqual([34, 34, '50%']);
         expect(
           await page.locator('header[data-window-drag]:visible').count(),
         ).toBe(0);

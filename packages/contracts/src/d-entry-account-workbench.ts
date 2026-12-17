@@ -10,6 +10,7 @@ import { EmployeeAccentColorSchema } from './employee-colors.ts';
 import { UuidSchema } from './common.ts';
 import { DEntryAccountWorkbenchRootSchema } from './d-entry-employee-session.ts';
 import {
+  DEntryDraftModelSchema,
   DEntryTaskQueueStateSchema,
   DEntryTaskSteerRequestSchema,
 } from './d-entry-task-queue.ts';
@@ -188,6 +189,7 @@ export const accountAntCollabStateSchema = z.strictObject({
   revision: z.int().nonnegative(),
   grantEpoch: z.uuid(),
 });
+export type AccountAntCollabState = z.infer<typeof accountAntCollabStateSchema>;
 
 export const accountAntCollabRootProofSchema = z.base64url().length(43);
 export const accountAntCollabViewStateSchema =
@@ -203,8 +205,35 @@ export const accountAntCollabEndpointSchema = z.enum([
   'allrice-ant-collab/set',
 ]);
 
+export const accountModelSelectionRevisionHeader =
+  'x-allrice-model-selection-revision';
+
+export const accountDraftModelCatalogEndpoint = 'allrice-draft/model-catalog';
+export const accountDraftModelCatalogInput = z.strictObject({
+  workspaceId: UuidSchema,
+  employeeInstanceId: UuidSchema,
+  employeeVersionId: UuidSchema,
+});
+const accountDraftModel = z.strictObject({
+  label: z.string().min(1),
+  provider: z.enum(['openai-codex', 'openai']),
+  model: z.string().min(1),
+  reasoningEffort: z.string().min(1),
+});
+export const accountDraftModelCatalogResult = z.strictObject({
+  options: z.array(accountDraftModel),
+  current: accountDraftModel.nullable(),
+});
+export type AccountDraftModelCatalogInput = z.infer<
+  typeof accountDraftModelCatalogInput
+>;
+export type AccountDraftModelCatalog = z.infer<
+  typeof accountDraftModelCatalogResult
+>;
+
 export const accountRpcEndpointSchema = z.union([
   accountAntCollabEndpointSchema,
+  z.literal(accountDraftModelCatalogEndpoint),
   DEntryPageUnarySchema,
 ]);
 
@@ -219,11 +248,18 @@ export const accountRpcSchema = z
     endpoint: accountRpcEndpointSchema,
     teamThreadId: UuidSchema.optional(),
     promptReceipt: z.strictObject({ taskId: UuidSchema.optional() }).optional(),
+    draftTeam: accountAntCollabStateSchema.optional(),
+    draftModel: DEntryDraftModelSchema.optional(),
     envelope: z.string().max(accountPromptMaxEnvelopeBytes),
   })
   .refine(
     ({ endpoint, promptReceipt }) =>
       promptReceipt === undefined || endpoint === 'session/prompt',
+  )
+  .refine(
+    ({ endpoint, promptReceipt, draftTeam, draftModel }) =>
+      (draftTeam === undefined && draftModel === undefined) ||
+      (endpoint === 'session/prompt' && !promptReceipt),
   )
   .refine(
     ({ endpoint, teamThreadId }) =>

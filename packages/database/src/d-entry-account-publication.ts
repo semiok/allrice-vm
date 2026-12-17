@@ -843,68 +843,34 @@ async function lockSources(
   const roots = threads.filter(
     (source) => source.nativeSessionId !== undefined,
   );
-  if (!roots.length) return;
-  if (!owner) return deny();
-  const children = [
-    ...new Set(roots.flatMap((root) => root.directSubagentIds ?? [])),
-  ];
-  const native = await tx<
-    {
-      thread_id: string;
-      employee_instance_id: string;
-      native_session_id: string;
-      native_workspace_id: string;
-      native_row: string;
-      parent_native_session_id: string | null;
-    }[]
-  >`select thread_id,employee_instance_id,native_session_id,native_workspace_id,
-      xmin::text as native_row,parent_native_session_id
-    from allrice_d_entry_employee_sessions
-    where thread_id=any(${roots.map((root) => root.threadId!)}::uuid[]) and vm_id=${owner.vmId}
-      and organization_id=${organizationId} and person_id=${personId} and workspace_id=${workspaceId}
-      and (parent_native_session_id is null or native_session_id=any(${children}::text[]))
-    order by thread_id,parent_native_session_id nulls first,native_session_id for share`;
-  const byThread = new Map(
-    native
-      .filter(
-        ({ parent_native_session_id }) => parent_native_session_id === null,
-      )
-      .map((row) => [row.thread_id, row]),
-  );
-  const byId = new Map(native.map((row) => [row.native_session_id, row]));
-  if (
-    roots.some((root) => {
-      const row = byThread.get(root.threadId!);
-      return (
-        row?.native_session_id !== root.nativeSessionId ||
-        row?.employee_instance_id !== root.employeeInstanceId ||
-        (root.nativeRowVersion !== undefined &&
-          row?.native_row !== root.nativeRowVersion) ||
-        (root.nativeWorkspaceId !== undefined &&
-          row?.native_workspace_id !== root.nativeWorkspaceId) ||
-        root.directSubagentIds?.some((id) => {
-          const child = byId.get(id);
-          return (
-            child?.parent_native_session_id !== root.nativeSessionId ||
-            child?.thread_id !== root.threadId ||
-            child?.employee_instance_id !== root.employeeInstanceId ||
-            child?.native_workspace_id !== row.native_workspace_id
-          );
-        })
-      );
-    })
-  )
-    return deny();
+  if (roots.length) {
+    if (!owner) return deny();
+    await lockNativeSources(tx, scope, owner.vmId, roots);
+  }
   let issue:
     DEntryAccountModelPolicyBusy | DEntryAccountPublicationStale | undefined;
-  for (const source of roots) {
-    const target = {
+  for (const source of sources) {
+    if (
+      source.modelSelectionRevision === undefined &&
+      !source.modelRoutes?.length
+    )
+      continue;
+    const employee = {
       organizationId,
       workspaceId,
       personId,
       employeeInstanceId: source.employeeInstanceId,
-      threadId: source.threadId!,
     };
+    // Draft catalog receipts bind the current employee version without a thread.
+    const target =
+      source.threadId && source.nativeSessionId
+        ? { ...employee, threadId: source.threadId }
+        : !source.threadId &&
+            !source.nativeSessionId &&
+            source.employeeVersionId
+          ? { ...employee, employeeVersionId: source.employeeVersionId }
+          : undefined;
+    if (!target) return deny();
     if (source.modelSelectionRevision !== undefined) {
       // Serialize absence with the picker writer's first insert.
       await lockDEntryAccountModelSelection(tx, source);
@@ -940,6 +906,64 @@ async function lockSources(
         return deny();
   }
   return issue;
+}
+
+async function lockNativeSources(
+  tx: TransactionSql,
+  { organizationId, workspaceId, personId }: DEntryAccountPublication,
+  vmId: string,
+  roots: DEntryAccountPublicationSource[],
+) {
+  const children = [
+    ...new Set(roots.flatMap((root) => root.directSubagentIds ?? [])),
+  ];
+  const native = await tx<
+    {
+      thread_id: string;
+      employee_instance_id: string;
+      native_session_id: string;
+      native_workspace_id: string;
+      native_row: string;
+      parent_native_session_id: string | null;
+    }[]
+  >`select thread_id,employee_instance_id,native_session_id,native_workspace_id,
+      xmin::text as native_row,parent_native_session_id
+    from allrice_d_entry_employee_sessions
+    where thread_id=any(${roots.map((root) => root.threadId!)}::uuid[]) and vm_id=${vmId}
+      and organization_id=${organizationId} and person_id=${personId} and workspace_id=${workspaceId}
+      and (parent_native_session_id is null or native_session_id=any(${children}::text[]))
+    order by thread_id,parent_native_session_id nulls first,native_session_id for share`;
+  const byThread = new Map(
+    native
+      .filter(
+        ({ parent_native_session_id }) => parent_native_session_id === null,
+      )
+      .map((row) => [row.thread_id, row]),
+  );
+  const byId = new Map(native.map((row) => [row.native_session_id, row]));
+  if (
+    roots.some((root) => {
+      const row = byThread.get(root.threadId!);
+      return (
+        row?.native_session_id !== root.nativeSessionId ||
+        row?.employee_instance_id !== root.employeeInstanceId ||
+        (root.nativeRowVersion !== undefined &&
+          row?.native_row !== root.nativeRowVersion) ||
+        (root.nativeWorkspaceId !== undefined &&
+          row?.native_workspace_id !== root.nativeWorkspaceId) ||
+        root.directSubagentIds?.some((id) => {
+          const child = byId.get(id);
+          return (
+            child?.parent_native_session_id !== root.nativeSessionId ||
+            child?.thread_id !== root.threadId ||
+            child?.employee_instance_id !== root.employeeInstanceId ||
+            child?.native_workspace_id !== row.native_workspace_id
+          );
+        })
+      );
+    })
+  )
+    return deny();
 }
 
 /** The callback enqueues bytes synchronously. Waiting for a socket or a

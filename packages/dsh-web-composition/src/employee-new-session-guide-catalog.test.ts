@@ -9,6 +9,8 @@ import { readBrandMediaBindingShelf } from './employee-brand-media-shelf';
 import {
   canShowNewSessionGuide,
   createGuideCatalogCache,
+  draftGuideCatalogState,
+  emptyGuideCatalog,
   newSessionGuidePages,
   watchGuideBrandMedia,
 } from './employee-new-session-guide-catalog';
@@ -240,4 +242,31 @@ it('keeps a warm guide catalog across views and rejects an old employee grant', 
   });
   expect(watch).toHaveBeenCalledTimes(2);
   cache.dispose();
+});
+
+it('keeps a cold draft on its skeleton until all card sources settle', () => {
+  const appsReady = {
+    ...emptyGuideCatalog,
+    brandStatus: 'ready',
+    teamStatus: 'ready',
+    subagentStatus: 'ready',
+  } as const;
+  expect(draftGuideCatalogState(appsReady)).toBe('loading');
+  expect(
+    draftGuideCatalogState({ ...appsReady, industryStatus: 'ready' }),
+  ).toBe('empty');
+  expect(
+    draftGuideCatalogState({ ...appsReady, industryStatus: 'denied' }),
+  ).toBe('denied');
+  expect(
+    draftGuideCatalogState({ ...appsReady, industryStatus: 'unavailable' }),
+  ).toBe('unavailable');
+  expect(
+    draftGuideCatalogState({
+      ...appsReady,
+      teamInstalled: true,
+      industry: packs,
+      industryStatus: 'ready',
+    }),
+  ).toBe('ready');
 });

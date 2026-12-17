@@ -13,6 +13,8 @@ import {
 import { reconcileAdoptedBrandMediaImage } from '../account-brand-media-image-meter.js';
 import {
   DEntryDelegationOriginSchema,
+  DEntryDraftModelSchema,
+  dEntryDraftModelKey,
   readDEntryAdmittedTeamIntent,
   DEntryTeamReturnAuthorizationSchema,
   BrandMediaAiTicketSchema,
@@ -1219,6 +1221,19 @@ export function createAccountHostTaskRuntime(
             entry.adapter,
             binding.nativeSessionId,
           );
+          const draftModel = DEntryDraftModelSchema.optional().parse(
+            task.input[dEntryDraftModelKey],
+          );
+          if (draftModel && !needsPicker) return noAcceptance(false);
+          const assertDraftRoute = (route: AccountPreparedModelRoute) => {
+            if (!draftModel) return;
+            const { revision, ...selected } = draftModel;
+            if (
+              route.pickerRevision !== revision ||
+              !isDeepStrictEqual(route.selected, selected)
+            )
+              throw denied();
+          };
           const previousModel = readAccountTaskModelSelection(task);
           const reuseSyncedModel = Boolean(
             previousModel?.synced && previousModel.jobId === job.jobId,
@@ -1311,6 +1326,7 @@ export function createAccountHostTaskRuntime(
               }
               let preparedRoute: AccountPreparedModelRoute | null =
                 previousModel?.route ?? null;
+              if (preparedRoute) assertDraftRoute(preparedRoute);
               const assertPrepared = (staged: AccountTurnCandidate) => {
                 if (!('authority' in staged)) throw unavailable();
                 const { authority: proof, locator, preparation } = staged;
@@ -1342,6 +1358,7 @@ export function createAccountHostTaskRuntime(
                     !isDeepStrictEqual(preparedRoute, stagedRoute)
                   )
                     throw denied();
+                  assertDraftRoute(stagedRoute);
                   preparedRoute = stagedRoute;
                 }
                 return staged;
@@ -1428,6 +1445,7 @@ export function createAccountHostTaskRuntime(
                 }
                 const route = await modelForRoot(entry, binding, tx);
                 if (!route) throw denied();
+                assertDraftRoute(route);
                 return route;
               };
               const readPinnedInbox: Parameters<

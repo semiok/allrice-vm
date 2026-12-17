@@ -261,6 +261,44 @@ export function findEnabledSciencePack(
   return employee?.enabled ? pack : undefined;
 }
 
+/** Guide views already hold their own employee-scoped catalog and lifetime. */
+export async function readIndustryPackCatalog(
+  scope: SciencePackClientScope,
+  signal: AbortSignal,
+  assertCurrent = () => signal.throwIfAborted(),
+): Promise<MeIndustryPacksResponse> {
+  assertCurrent();
+  const query = new URLSearchParams({ workspaceId: scope.workspaceId });
+  const response = await fetch(`/api/v1/me/industry-packs?${query}`, {
+    cache: 'no-store',
+    credentials: 'same-origin',
+    headers: sciencePackHeaders(scope),
+    signal,
+  });
+  assertCurrent();
+  if (
+    [401, 403, 404].includes(response.status) ||
+    response.headers.get('x-allrice-panel-access-loss') !== null
+  ) {
+    recordScopeAccessLoss(scope, response);
+    throw vocationalRequestError(response);
+  }
+  if (!response.ok) throw vocationalRequestError(response);
+  const parsed = MeIndustryPacksResponseSchema.parse(await response.json());
+  assertCurrent();
+  if (
+    parsed.organizationId !== scope.organizationId.toLowerCase() ||
+    parsed.workspaceId !== scope.workspaceId.toLowerCase() ||
+    parsed.viewerId !== scope.personId.toLowerCase()
+  ) {
+    boundQueryHub?.document.denyScope('workspace', {
+      workspaceId: scope.workspaceId,
+    });
+    throw new VocationalSkillRequestError(403, 'workspace');
+  }
+  return parsed;
+}
+
 /**
  * Scope-isolated cached read with in-flight deduplication and immediate
  * invalidation on account/employee switch or 401/403/404 access loss (D3).
@@ -299,54 +337,29 @@ export async function readScopedIndustryPacks(
       controller,
       waiters: 0,
       promise: (async () => {
-        const query = new URLSearchParams({ workspaceId: scope.workspaceId });
-        const response = await fetch(`/api/v1/me/industry-packs?${query}`, {
-          cache: 'no-store',
-          credentials: 'same-origin',
-          headers: sciencePackHeaders(scope),
-          signal: controller.signal,
+        const assertCurrent = () => {
+          if (
+            capturedEpoch !== scopeEpoch ||
+            capturedWriteEpoch !== writeEpoch ||
+            currentScope !== key ||
+            controller.signal.aborted
+          )
+            throw new DOMException('Scope stale', 'AbortError');
+        };
+        const parsed = await readIndustryPackCatalog(
+          scope,
+          controller.signal,
+          assertCurrent,
+        ).catch((error: unknown) => {
+          if (
+            currentScope === key &&
+            error instanceof VocationalSkillRequestError &&
+            ([401, 403, 404].includes(error.status) || error.panelAccessLoss)
+          )
+            switchIndustryPackScope(null);
+          throw error;
         });
-        if (
-          capturedEpoch !== scopeEpoch ||
-          capturedWriteEpoch !== writeEpoch ||
-          currentScope !== key ||
-          controller.signal.aborted
-        ) {
-          throw new DOMException('Scope stale', 'AbortError');
-        }
-        if (
-          response.status === 401 ||
-          response.status === 403 ||
-          response.status === 404 ||
-          response.headers.get('x-allrice-panel-access-loss') !== null
-        ) {
-          recordScopeAccessLoss(scope, response);
-          switchIndustryPackScope(null);
-          throw vocationalRequestError(response);
-        }
-        if (!response.ok) throw vocationalRequestError(response);
-        const parsed = MeIndustryPacksResponseSchema.parse(
-          await response.json(),
-        );
-        if (
-          parsed.organizationId !== scope.organizationId.toLowerCase() ||
-          parsed.workspaceId !== scope.workspaceId.toLowerCase() ||
-          parsed.viewerId !== scope.personId.toLowerCase()
-        ) {
-          boundQueryHub?.document.denyScope('workspace', {
-            workspaceId: scope.workspaceId,
-          });
-          switchIndustryPackScope(null);
-          throw new VocationalSkillRequestError(403, 'workspace');
-        }
-        if (
-          capturedEpoch !== scopeEpoch ||
-          capturedWriteEpoch !== writeEpoch ||
-          currentScope !== key ||
-          controller.signal.aborted
-        ) {
-          throw new DOMException('Scope stale', 'AbortError');
-        }
+        assertCurrent();
         // Withdrawal takes precedence over request order, even if a later
         // request already registered its sequence and is still in flight.
         if (!findEnabledSciencePack(parsed.packs, scope.employeeInstanceId)) {

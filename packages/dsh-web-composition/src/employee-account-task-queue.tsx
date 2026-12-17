@@ -377,6 +377,7 @@ export function bindEmployeeAccountTaskQueue(
   selection: EmployeeAccountSelection,
   readAccountId?: () => string | undefined,
   firstPrompt?: AccountFirstPromptTracker,
+  ownsDraft?: (root: AccountWorkbenchRoot) => boolean,
 ) {
   const refreshers = new Map<string, SessionTaskQueueRefreshHandle>();
   const queueReady = new WeakSet<AccountWorkbenchRoot>();
@@ -545,6 +546,8 @@ export function bindEmployeeAccountTaskQueue(
     useEffect(() => {
       if (
         !active ||
+        ownsDraft?.(active.root) ||
+        firstPrompt?.wasAccepted(active.root) ||
         phase !== 'rejected' ||
         !promptText ||
         restored.current === requestId
@@ -559,6 +562,8 @@ export function bindEmployeeAccountTaskQueue(
           closed ||
           restored.current === requestId ||
           active.signal.aborted ||
+          ownsDraft?.(active.root) ||
+          firstPrompt?.wasAccepted(active.root) ||
           firstPrompt?.readAuthority(active.root).aborted ||
           ctx.sessions.binding(sessionId) !== binding
         )
@@ -578,7 +583,16 @@ export function bindEmployeeAccountTaskQueue(
         closed = true;
         off();
       };
-    }, [active, ctx, firstPrompt, phase, promptText, requestId, sessionId]);
+    }, [
+      active,
+      ctx,
+      firstPrompt,
+      ownsDraft,
+      phase,
+      promptText,
+      requestId,
+      sessionId,
+    ]);
     useLayoutEffect(() => {
       if (
         active &&
@@ -656,7 +670,9 @@ export function bindEmployeeAccountTaskQueue(
       !visibleCheck.scope.aborted;
     const showFailure =
       (phase === 'rejected' && !received) ||
-      (phase === 'failed' && nativePrompt !== 'failed');
+      (nativePrompt !== 'failed' &&
+        (phase === 'failed' ||
+          (phase === 'checking' && receipt?.state === 'failed')));
     const showOptimisticPrompt =
       (phase === 'checking' || phase === 'accepted' || phase === 'failed') &&
       !received &&
@@ -665,7 +681,9 @@ export function bindEmployeeAccountTaskQueue(
     return target ? (
       <>
         {phase && (showOptimisticPrompt || showFailure || showChecking) && (
-          <FirstPromptDisplay phase={phase}>
+          <FirstPromptDisplay
+            phase={phase === 'checking' && showFailure ? 'failed' : phase}
+          >
             {showOptimisticPrompt && (
               <p data-role="user">{promptText || '含附件的消息'}</p>
             )}

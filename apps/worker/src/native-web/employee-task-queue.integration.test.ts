@@ -82,10 +82,12 @@ import {
   changeReferencePublication,
   createChatSession,
   createDEntryAccountHostStore,
+  DEntryDraftPromptConflict,
   createDEntryCutoverGateStore,
   findExistingDEntryAccountThread,
   listChatSessions,
   listDEntryNativeRunCandidates,
+  lockDEntryAccountModelSelection,
   openDEntryAccountThread,
   readPersonAutomationRoster,
   pinDEntryEmployeeSession,
@@ -1491,6 +1493,164 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       }),
     30_000,
   );
+
+  it('rejects a new draft after Team revocation and preserves an exact prior admission', async () => {
+    const f = await setup();
+    const { db } = isolated;
+    const employee = await requireEmployeePanelsAccess(
+      f.context,
+      {
+        workspaceId: f.a.workspaceId,
+        employeeInstanceId: f.a.employeeInstanceId,
+      },
+      db,
+    );
+    await changeTeamTaskPlugin(
+      f.context,
+      employee,
+      {
+        operation: 'install',
+        revision: 0,
+        employeeIds: [f.a.employeeInstanceId],
+      },
+      signal,
+      db,
+    );
+    const grantEpoch = await db.begin((tx) => readTeamTaskPluginGrant(tx, f.a));
+    if (!grantEpoch) throw Error('Missing Team grant');
+    const request = {
+      requestId: 'draft-original',
+      input: { text: 'draft body' },
+    };
+    const preferences = {
+      guardFirstPrompt: true as const,
+      admittedTeamIntent: {
+        rootSessionId: f.a.nativeSessionId,
+        enabled: true as const,
+        grantEpoch,
+        preferenceRevision: 1,
+      },
+      draft: { team: { enabled: true, grantEpoch, revision: 1 } },
+    };
+    const admit = (input = request) =>
+      f.queue.enqueuePrompt(
+        f.context,
+        f.a,
+        input,
+        signal,
+        undefined,
+        preferences,
+      );
+    const original = await admit();
+    await changeTeamTaskPlugin(
+      f.context,
+      employee,
+      { operation: 'uninstall', revision: 1 },
+      signal,
+      db,
+    );
+    await expect(
+      admit({ ...request, requestId: 'draft-after-revocation' }),
+    ).rejects.toBeInstanceOf(DEntryDraftPromptConflict);
+    await expect(admit()).resolves.toEqual(original);
+    await expect(
+      admit({ ...request, input: { text: 'different body' } }),
+    ).rejects.toThrow('D_ENTRY_TASK_REQUEST_CONFLICT');
+    expect(
+      await db`select request_id from allrice_d_entry_task_queue where person_id=${f.a.personId}`,
+    ).toEqual([{ request_id: 'draft-original' }]);
+  });
+
+  it('preserves the unresolved original unless a legacy root already has a native receipt', async () => {
+    const f = await setup();
+    const prompt = (requestId: string, guard = false) =>
+      f.queue.enqueuePrompt(
+        f.context,
+        f.a,
+        {
+          requestId,
+          input: {
+            request: {
+              sessionId: f.a.nativeSessionId,
+              requestId,
+              content: [{ type: 'text', text: requestId }],
+            },
+          },
+        },
+        signal,
+        undefined,
+        guard ? { guardFirstPrompt: true } : undefined,
+      );
+    const unknown = await prompt('legacy-unconfirmed');
+    const first = (await f.queue.reserve(f.initial))!;
+    expect(first.id).toBe(unknown.id);
+    const dispatched = (await f.queue.arm(f.initial, first, 'dispatch'))!;
+    expect(await f.queue.closeUnconfirmedDispatch(f.initial, dispatched)).toBe(
+      true,
+    );
+    await expect(
+      f.queue.read(f.context, undefined, f.a.threadId),
+    ).resolves.toMatchObject({
+      firstPrompt: {
+        requestId: 'legacy-unconfirmed',
+        state: 'failed',
+        nativeAccepted: false,
+      },
+    });
+    await expect(prompt('blocked-unconfirmed', true)).resolves.toMatchObject({
+      unresolvedFirstPrompt: true,
+      originalRequestId: 'legacy-unconfirmed',
+    });
+
+    // This ticket represents a subsequent message admitted by the old behavior.
+    const next = await prompt('legacy-followup');
+    const reserved = (await f.queue.reserve(f.initial))!;
+    expect(reserved.id).toBe(next.id);
+    const armed = (await f.queue.arm(f.initial, reserved, 'dispatch'))!;
+    expect(await f.queue.accepted(f.initial, armed, acceptance(armed))).toBe(
+      true,
+    );
+    const [accepted] = await f.queue.readActiveAttempts(f.initial);
+    expect(
+      await f.queue.terminal(f.initial, accepted!, 'succeeded', 'terminal'),
+    ).toBe(true);
+    expect(
+      (await f.queue.read(f.context, undefined, f.a.threadId)).firstPrompt,
+    ).toBeUndefined();
+    await expect(prompt('current-followup', true)).resolves.toMatchObject({
+      state: 'queued',
+    });
+  });
+
+  it('definitively rejects a new draft before enqueue on a competing model selection lock', async () => {
+    const f = await setup();
+    const { db } = isolated;
+    await db.begin(async (tx) => {
+      await lockDEntryAccountModelSelection(tx, f.a, true);
+      await expect(
+        f.queue.enqueuePrompt(
+          f.context,
+          f.a,
+          { requestId: 'model-busy', input: { text: 'not inserted' } },
+          signal,
+          undefined,
+          {
+            draft: {
+              model: {
+                revision: 1,
+                provider: 'openai-codex',
+                model: 'gpt-6.2-sol',
+                reasoningEffort: 'high',
+              },
+            },
+          },
+        ),
+      ).rejects.toBeInstanceOf(DEntryDraftPromptConflict);
+    });
+    expect(
+      await db`select id from allrice_d_entry_task_queue where request_id='model-busy'`,
+    ).toEqual([]);
+  });
 
   async function verifyTeamFirstWrite(
     f: Awaited<ReturnType<typeof setup>>,

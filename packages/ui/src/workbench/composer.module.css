@@ -1,0 +1,72 @@
+.frame {
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l2);
+  display: flex;
+  flex-direction: column;
+  gap: var(--ar-space-3);
+  padding-block-start: var(--ar-space-2);
+  border-radius: var(--dsw-radius-panel);
+  background: var(--dsw-specific-input-major);
+  box-shadow: var(--dsw-elevation-soft);
+}
+
+.frame textarea[data-composer-input] {
+  box-sizing: border-box;
+  min-inline-size: 0;
+  min-block-size: 52px;
+  max-block-size: var(--dsh-composer-text-max-height, 336px);
+  field-sizing: content;
+  padding: 4px 8px 0 14px;
+  border: 0;
+  resize: none;
+  color: var(--dsw-alias-label-primary);
+  caret-color: var(--dsw-alias-state-business-primary);
+  background: transparent;
+  font-family: var(--dsw-font-family);
+  font-size: var(--dsh-content-font-size, var(--dsw-font-s-14-font-size));
+  line-height: calc(
+    var(--dsw-font-base-16-line-height) + var(--dsh-content-font-delta, 0px)
+  );
+}
+
+.frame [data-composer-input]::placeholder {
+  color: var(--dsw-alias-label-caption);
+}
+
+.frame [data-composer-action] {
+  flex: none;
+  padding: 0;
+  border-radius: 50%;
+  corner-shape: round;
+}
+
+.frame [data-composer-action='attach'] {
+  inline-size: 28px;
+  block-size: 28px;
+  background: var(--dsw-specific-selector);
+}
+
+.frame [data-composer-action='attach']:hover:not(:disabled) {
+  background: var(--dsw-alias-interactive-bg-hover-solid);
+}
+
+.frame [data-composer-action='send'] {
+  inline-size: 34px;
+  block-size: 34px;
+  background: var(--dsw-alias-button-info-fill);
+  font: var(--dsw-font-xl-24);
+  font-weight: var(--ar-font-weight-medium);
+  transform: translateY(-2px);
+}
+
+.frame [data-composer-action='send']:hover:not(:disabled) {
+  background: var(--dsw-alias-button-info-hover);
+}
+
+.frame [data-slot='workbench-select-trigger'] {
+  --ar-workbench-fill: transparent;
+  --ar-workbench-edge: transparent;
+  min-inline-size: 0;
+  padding-inline: var(--ar-space-2);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}

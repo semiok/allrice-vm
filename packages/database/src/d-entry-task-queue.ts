@@ -16,7 +16,10 @@ export {
   readLockedDEntryTaskModelAdmission,
   readLockedDEntryTaskSucceededTerminal,
 } from './d-entry-task-queue/model-admission.ts';
-export { assertDEntryTeamReturnDisclosures } from './d-entry-task-queue/intake.ts';
+export {
+  assertDEntryTeamReturnDisclosures,
+  DEntryDraftPromptConflict,
+} from './d-entry-task-queue/intake.ts';
 export type { AuthorizeQueuedSchedule } from './d-entry-task-queue/intake.ts';
 export { readLockedDEntryGoalModelAdmission } from './d-entry-task-queue/goal-admission.ts';
 export {

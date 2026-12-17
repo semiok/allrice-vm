@@ -17,6 +17,7 @@ import {
 } from './employee-plugin-carrier-http';
 import type { EmployeePluginScope } from './employee-plugin-carrier-authority';
 import {
+  readIndustryPackCatalog,
   readScopedIndustryPacks,
   subscribeIndustryPackChanges,
 } from './employee-science-pack-http';
@@ -61,10 +62,11 @@ export interface IndustryPackGuide {
 }
 
 type WatchCapability<T> = (
-  scope: EmployeePluginScope,
+  scope: VocationalSkillScope,
   signal: AbortSignal,
-  publish: (value: T) => void,
+  publish: (value: T, status?: GuideReadStatus) => void,
 ) => void;
+export type GuideReadStatus = 'ready' | 'denied' | 'unavailable';
 
 /** Provider values represent only confirmed grants for this exact scope.
  * A provider clears a revoked or uncertain grant before rereading. */
@@ -81,7 +83,7 @@ export interface NewSessionGuideSources {
     ): Promise<boolean | undefined>;
   };
   readonly brandEmployees: {
-    getIds(scope: EmployeePluginScope): readonly string[];
+    getIds(scope: VocationalSkillScope): readonly string[];
     subscribe(listener: () => void): () => void;
   };
   readonly watchIndustry: WatchCapability<readonly IndustryPackGuide[]>;
@@ -99,12 +101,16 @@ export function newSessionGuidePages(
 }
 
 export function watchGuideBrandMedia(
-  scope: EmployeePluginScope,
+  scope: VocationalSkillScope,
   loginSessionId: string,
   employees: NewSessionGuideSources['brandEmployees'],
   signal: AbortSignal,
-  installed: (value: boolean) => void,
+  installed: (value: boolean, status?: GuideReadStatus) => void,
   allowed: (value: boolean) => void,
+  selected?: {
+    current(): EmployeePluginScope | undefined;
+    subscribe(listener: () => void): () => void;
+  },
 ) {
   if (signal.aborted) return;
   function readRoster() {
@@ -114,28 +120,48 @@ export function watchGuideBrandMedia(
   }
   let roster = readRoster();
   let reading: AbortController | undefined;
+  let grantRead: AbortController | undefined;
+  let enabled = false;
+  let selectedThread = selected?.current()?.threadId;
+  function clearGrant() {
+    grantRead?.abort();
+    allowed(false);
+  }
   async function refresh() {
     if (signal.aborted) return;
     reading?.abort();
     reading = new AbortController();
     const attempt = AbortSignal.any([signal, reading.signal]);
-    allowed(false);
+    enabled = false;
+    clearGrant();
     const bindings = await readBrandMediaBindingShelf(
       { ...scope, loginSessionId },
       roster,
       attempt,
     ).catch((error) => {
-      if (!attempt.aborted && panelReadDenied(error)) installed(false);
+      if (!attempt.aborted)
+        installed(false, panelReadDenied(error) ? 'denied' : 'unavailable');
       return undefined;
     });
     if (attempt.aborted) return;
-    if (bindings) {
-      installed([...bindings.values()].some(({ binding }) => !!binding));
-      if (!bindings.get(scope.employeeInstanceId)?.enabled) return;
-    }
+    if (!bindings) return;
+    installed(
+      [...bindings.values()].some(({ binding }) => !!binding),
+      'ready',
+    );
+    enabled = bindings.get(scope.employeeInstanceId)?.enabled === true;
+    void refreshGrant();
+  }
+  async function refreshGrant() {
+    const target = selected
+      ? selected.current()
+      : scope.threadId && { ...scope, threadId: scope.threadId };
+    if (!enabled || !target || signal.aborted) return;
+    grantRead = new AbortController();
+    const attempt = AbortSignal.any([signal, grantRead.signal]);
     try {
       const grant = await readEmployeePluginGrant(
-        scope,
+        target,
         brandMediaRelease.moduleId,
         attempt,
         loginSessionId,
@@ -151,7 +177,7 @@ export function watchGuideBrandMedia(
         return;
       let revoked = false;
       await observeBrandMediaGrant(
-        { scope, grant, signal: attempt, loginSessionId },
+        { scope: target, grant, signal: attempt, loginSessionId },
         attempt,
         () => {
           revoked = true;
@@ -181,6 +207,15 @@ export function watchGuideBrandMedia(
     void refresh();
   });
   signal.addEventListener('abort', stop, { once: true });
+  const stopSelection = selected?.subscribe(() => {
+    const next = selected.current()?.threadId;
+    if (next === selectedThread) return;
+    selectedThread = next;
+    clearGrant();
+    void refreshGrant();
+  });
+  if (stopSelection)
+    signal.addEventListener('abort', stopSelection, { once: true });
   window.addEventListener(employeePluginGrantChanged(scope), refresh, {
     signal,
   });
@@ -205,7 +240,7 @@ export function canUseGuidePlugin(
   );
 }
 
-type GuideVisibility = {
+export type GuideVisibility = {
   current(): boolean;
   subscribe(listener: () => void): () => void;
 };
@@ -214,8 +249,13 @@ export function watchGuidePluginInstallation(
   client: typeof teamTaskPluginClient,
   scope: VocationalSkillScope,
   signal: AbortSignal,
-  publish: (installed: boolean, allowed: boolean) => void,
+  publish: (
+    installed: boolean,
+    allowed: boolean,
+    status?: GuideReadStatus,
+  ) => void,
   visibility: GuideVisibility,
+  watchWorkspace = true,
 ) {
   if (signal.aborted) return;
   let reading: AbortController | undefined;
@@ -231,7 +271,11 @@ export function watchGuidePluginInstallation(
       const plugin = await client.request(scope, attempt);
       if (!attempt.aborted) {
         installed = plugin.installed;
-        publish(installed, canUseGuidePlugin(plugin, scope.employeeInstanceId));
+        publish(
+          installed,
+          canUseGuidePlugin(plugin, scope.employeeInstanceId),
+          'ready',
+        );
       }
     } catch (error) {
       if (attempt.aborted) return;
@@ -240,8 +284,11 @@ export function watchGuidePluginInstallation(
         [401, 403, 404].includes(error.status)
       ) {
         installed = false;
-        publish(false, false);
-      } else stale = true;
+        publish(false, false, 'denied');
+      } else {
+        stale = true;
+        publish(false, false, 'unavailable');
+      }
     } finally {
       if (reading === controller) reading = undefined;
     }
@@ -252,7 +299,7 @@ export function watchGuidePluginInstallation(
     publish(installed, false);
     void refresh();
   }
-  const stop = client.watch(scope, invalidate, true);
+  const stop = client.watch(scope, invalidate, watchWorkspace);
   const off = visibility.subscribe(() => {
     if (visibility.current()) void refresh();
   });
@@ -271,8 +318,11 @@ export function watchGuidePluginInstallation(
 export function watchGuideIndustry(
   scope: VocationalSkillScope,
   signal: AbortSignal,
-  publish: (packs: readonly IndustryPackGuide[]) => void,
-  view: { current(): boolean; subscribe(listener: () => void): () => void },
+  publish: (
+    packs: readonly IndustryPackGuide[],
+    status?: GuideReadStatus,
+  ) => void,
+  view: GuideVisibility,
 ) {
   let reading: AbortController | undefined;
   let stale = true;
@@ -295,7 +345,7 @@ export function watchGuideIndustry(
     reading = controller;
     const attempt = AbortSignal.any([signal, controller.signal]);
     try {
-      const { packs } = await readScopedIndustryPacks(scope, attempt);
+      const { packs } = await readIndustryPackCatalog(scope, attempt);
       if (attempt.aborted || !view.current()) return;
       publish(
         readEnabled(packs).map((pack) => ({
@@ -333,11 +383,16 @@ export function watchGuideIndustry(
             return undefined;
           },
         })),
+        'ready',
       );
     } catch (error) {
       if (!attempt.aborted) {
-        if (panelReadDenied(error)) publish([]);
-        else stale = true;
+        if (panelReadDenied(error)) {
+          publish([], 'denied');
+        } else {
+          stale = true;
+          publish([], 'unavailable');
+        }
       }
     } finally {
       if (reading === controller) reading = undefined;
@@ -371,25 +426,49 @@ export function watchGuideIndustry(
 
 export type GuideCatalog = Readonly<{
   industry: readonly IndustryPackGuide[];
+  industryStatus?: GuideReadStatus;
   brandInstalled?: boolean;
+  brandStatus?: GuideReadStatus;
   brandMedia: boolean;
   teamInstalled?: boolean;
+  teamAllowed: boolean;
+  teamStatus?: GuideReadStatus;
   subagentInstalled?: boolean;
+  subagentStatus?: GuideReadStatus;
   subagentAllowed: boolean;
 }>;
 
 export const emptyGuideCatalog: GuideCatalog = {
   industry: [],
   brandMedia: false,
+  teamAllowed: false,
   subagentAllowed: false,
 };
+
+export function draftGuideCatalogState(catalog: GuideCatalog) {
+  const status = [
+    catalog.industryStatus,
+    catalog.brandStatus,
+    catalog.teamStatus,
+    catalog.subagentStatus,
+  ];
+  if (status.some((value) => value === undefined)) return 'loading';
+  if (status.includes('unavailable')) return 'unavailable';
+  if (status.includes('denied')) return 'denied';
+  return catalog.industry.length ||
+    catalog.brandInstalled ||
+    catalog.teamInstalled ||
+    catalog.subagentInstalled
+    ? 'ready'
+    : 'empty';
+}
 
 /** Owned by the signed-in document. Watch each occupied employee scope once,
  * publishing warm data across blank views and revalidating on existing grant,
  * roster, and visibility signals. */
 export function createGuideCatalogCache(
   watch: (
-    scope: EmployeePluginScope,
+    scope: VocationalSkillScope,
     signal: AbortSignal,
     update: (patch: Partial<GuideCatalog>) => void,
     visibility: GuideVisibility,
@@ -420,7 +499,7 @@ export function createGuideCatalogCache(
       listeners.add(listener);
       return () => listeners.delete(listener);
     },
-    watch(key: string, authority: AbortSignal, scope: EmployeePluginScope) {
+    watch(key: string, authority: AbortSignal, scope: VocationalSkillScope) {
       if (authority.aborted) return;
       const existing = entries.get(key);
       if (existing?.authority === authority) {

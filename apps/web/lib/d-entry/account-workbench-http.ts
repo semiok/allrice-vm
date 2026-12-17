@@ -15,6 +15,9 @@ import {
   accountAttachmentMaxBytes,
   accountAttachmentQuerySchema,
   accountAttachmentRequestIdHeader,
+  accountDraftModelCatalogEndpoint,
+  accountDraftModelCatalogInput,
+  accountModelSelectionRevisionHeader,
   accountFirstEntryRequest,
   accountFirstEntryResult,
   accountPortalDeadlineHeader,
@@ -212,6 +215,29 @@ export function bindBrowserReply(
       : receipt.sources,
   });
   return receipt;
+}
+
+export function accountPublishedModelRevision(
+  proof: DEntryAccountPublication | undefined,
+  envelope: string,
+) {
+  if (!proof) return;
+  const { payload } = z
+    .object({
+      payload: z.object({
+        args: z.object({
+          request: z.object({ sessionId: z.string() }),
+        }),
+      }),
+    })
+    .parse(JSON.parse(envelope));
+  return (
+    proof.sources.find(
+      (source) =>
+        source.nativeSessionId === payload.args.request.sessionId &&
+        source.modelSelectionRevision != null,
+    )?.modelSelectionRevision ?? undefined
+  );
 }
 
 function assertDirectoryIdentity(
@@ -1131,6 +1157,7 @@ export async function controlAccountWorkbench(
           operation === 'rpc'
             ? (upstream.headers.get('content-type') ?? 'application/json')
             : 'application/javascript';
+        let selectionRevision: number | undefined;
         if (upstream.headers.get(accountPublicationHeader) === 'catalog') {
           if (!('endpoint' in fields) || !isAccountCatalog(fields.endpoint))
             throw new DataAccessError('authorization_denied');
@@ -1149,13 +1176,52 @@ export async function controlAccountWorkbench(
             publication,
           );
           payload = new TextEncoder().encode(JSON.stringify(frame));
-        } else bindBrowserReply(request, upstream, input, fields);
+        } else {
+          const proof = bindBrowserReply(request, upstream, input, fields);
+          if (
+            upstream.ok &&
+            'endpoint' in fields &&
+            fields.endpoint === 'session/selectModel'
+          )
+            selectionRevision = accountPublishedModelRevision(
+              proof,
+              fields.envelope,
+            );
+          if (
+            upstream.ok &&
+            'endpoint' in fields &&
+            fields.endpoint === accountDraftModelCatalogEndpoint
+          ) {
+            const { payload } = z
+              .object({
+                payload: z.object({ args: accountDraftModelCatalogInput }),
+              })
+              .parse(JSON.parse(fields.envelope));
+            const { workspaceId, employeeInstanceId, employeeVersionId } =
+              payload.args;
+            if (
+              proof?.workspaceId !== workspaceId ||
+              !proof.sources.some(
+                (source) =>
+                  source.employeeInstanceId === employeeInstanceId &&
+                  source.employeeVersionId === employeeVersionId &&
+                  !source.threadId &&
+                  !source.nativeSessionId,
+              )
+            )
+              throw new DataAccessError('authorization_denied');
+          }
+        }
         measure(timingId, 'verified-reply');
         return reply(
           new Response([204, 304].includes(upstream.status) ? null : payload, {
             status: upstream.status,
             headers: {
               'content-type': contentType,
+              ...(selectionRevision && {
+                [accountModelSelectionRevisionHeader]:
+                  String(selectionRevision),
+              }),
             },
           }),
           // Prevent Next.js compression middleware from re-chunking the

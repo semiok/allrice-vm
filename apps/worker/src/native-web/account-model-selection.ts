@@ -331,8 +331,9 @@ export async function readAccountModelSelection(
 export async function readAccountModelChoices(
   target: Parameters<typeof readDEntryAccountModelPool>[0],
   option: SelectionOption,
+  sql?: ModelQuery,
 ) {
-  const authorized = await readAuthorizedAccountModels(target, option);
+  const authorized = await readAuthorizedAccountModels(target, option, sql);
   const choices = selectableAccountModels(authorized);
   return {
     choices,

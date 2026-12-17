@@ -2,8 +2,10 @@ import { accountUpgradeAdmission } from '../person-vm/host-lifecycle/account-upg
 import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
+  AccountAntCollabState,
   DEntryAccountHostKey,
   DEntryAdmittedTeamIntent,
+  DEntryDraftModel,
   DEntryEmployeeSessionBinding,
   DEntryTaskEnqueue,
   DEntryTaskSteer,
@@ -16,6 +18,7 @@ import {
   DataAccessError,
   databaseErrorCode,
   DEntryAccountHostFenceError,
+  DEntryDraftPromptConflict,
   getDatabase,
   readDEntryTeamReturns,
   subscribeDEntryScopedChanges,
@@ -881,7 +884,12 @@ export function createAccountTaskRuntime(input: {
       context: RequestContext,
       envelope: string,
       signal: AbortSignal,
-      options?: { lookup?: { taskId?: string }; deadline?: number },
+      options?: {
+        lookup?: { taskId?: string };
+        deadline?: number;
+        draftTeam?: AccountAntCollabState;
+        draftModel?: DEntryDraftModel;
+      },
     ) {
       using activeLink = createLinkedAbortSignal([signal, lifetime]);
       const active = activeLink.signal;
@@ -920,10 +928,22 @@ export function createAccountTaskRuntime(input: {
             requestId,
             input: args,
           });
-          const enqueue = (admittedTeamIntent?: DEntryAdmittedTeamIntent) =>
+          const enqueue = (
+            admittedTeamIntent?: DEntryAdmittedTeamIntent,
+            replayOnly = false,
+          ) =>
             queue.enqueuePrompt(context, target, submitted, active, undefined, {
               guardFirstPrompt: true,
               admittedTeamIntent,
+              ...(replayOnly || options?.draftTeam || options?.draftModel
+                ? {
+                    draft: {
+                      team: options?.draftTeam,
+                      model: options?.draftModel,
+                      replayOnly,
+                    },
+                  }
+                : {}),
             });
           const read = input.readTeamIntent;
           if (!read) return enqueue();
@@ -932,8 +952,7 @@ export function createAccountTaskRuntime(input: {
             'readback',
             active,
             async () => {
-              // Retrying an admitted request never depends on the new toggle
-              // or on another Guest preference read. The queue checks the body.
+              // An original ticket does not depend on the current toggle.
               if (
                 await queue.readPromptAcceptance(
                   context,
@@ -943,11 +962,26 @@ export function createAccountTaskRuntime(input: {
                   active,
                 )
               )
-                return enqueue();
+                return enqueue(undefined, true);
               return enqueue(await read(binding, active));
             },
           );
+        }).catch((error: unknown) => {
+          if (!(error instanceof DEntryDraftPromptConflict)) throw error;
         });
+        if (!task)
+          return Response.json({
+            type: 'server-response',
+            rpcId: message.rpcId,
+            result: {
+              ok: false,
+              error: {
+                code: 'gateway/unavailable',
+                message: 'ENTRY_PROMPT_NOT_ACCEPTED',
+                details: {},
+              },
+            },
+          });
         if (task.unresolvedFirstPrompt)
           return Response.json({
             type: 'server-response',

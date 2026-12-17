@@ -37,7 +37,8 @@ type PromptReceipt = z.infer<typeof DEntryPromptReceiptSchema>;
 export function accountFirstPromptReceiptPhase(receipt: PromptReceipt) {
   if (receipt.state === 'cancelled') return;
   if (receipt.nativeNotAccepted) return 'rejected';
-  if (receipt.state === 'failed') return 'failed';
+  if (receipt.state === 'failed')
+    return receipt.nativeAccepted ? 'failed' : 'checking';
   if (receipt.state === 'uncertain' || receipt.state === 'recovering')
     return 'checking';
   return receipt.nativeAccepted ? 'accepted' : 'checking';
@@ -73,7 +74,8 @@ export function createAccountFirstPromptTracker(
   ) => void | Promise<void>,
 ) {
   const records = new Map<AbortSignal, Pending>();
-  const confirmed = new WeakSet<AbortSignal>();
+  const confirmed = new WeakMap<AbortSignal, string>();
+  const cancelled = new WeakMap<AbortSignal, string>();
   const authority = new WeakMap<AbortSignal, AbortController>();
   function owner(root: AccountWorkbenchRoot) {
     let current = authority.get(root.signal);
@@ -89,12 +91,14 @@ export function createAccountFirstPromptTracker(
   function noteAcceptance(record: Pending) {
     if (get(record.root) !== record || confirmed.has(record.root.signal))
       return;
-    confirmed.add(record.root.signal);
+    confirmed.set(record.root.signal, record.value.requestId);
     void recordBlank(record, 'accepted');
+    return true;
   }
   function retire(record: Pending) {
     if (get(record.root) !== record) return;
-    void recordBlank(record, 'retired');
+    cancelled.set(record.root.signal, record.value.requestId);
+    if (!confirmed.has(record.root.signal)) void recordBlank(record, 'retired');
     record.forget();
   }
   function update(
@@ -114,7 +118,7 @@ export function createAccountFirstPromptTracker(
     )
       return;
     if (phase === 'accepted' && !durable && record.awaitingReceipt) {
-      noteAcceptance(record);
+      if (noteAcceptance(record)) publish();
       return;
     }
     const { requestId, text, checkingNoticeAt } = record.value;
@@ -128,25 +132,26 @@ export function createAccountFirstPromptTracker(
     if (phase === 'accepted') noteAcceptance(record);
     else if (phase === 'checking')
       void Promise.resolve(recordBlank(record, 'checking')).catch(() => {});
-    else if (
-      phase === 'rejected' ||
-      (phase === 'failed' && !confirmed.has(record.root.signal))
-    )
-      void recordBlank(record, 'retired');
+    else if (phase === 'rejected') void recordBlank(record, 'retired');
     publish();
   }
   function applyReceipt(record: Pending, receipt: PromptReceipt) {
     if (receipt.requestId !== record.value.requestId) return;
-    if (receipt.nativeAccepted) noteAcceptance(record);
+    const accepted = receipt.nativeAccepted && noteAcceptance(record);
     const phase = accountFirstPromptReceiptPhase(receipt);
     if (!phase) retire(record);
-    else if (receipt.state === 'uncertain' || receipt.state === 'recovering') {
+    else if (
+      receipt.state === 'uncertain' ||
+      receipt.state === 'recovering' ||
+      (receipt.state === 'failed' && phase === 'checking')
+    ) {
       record.awaitingReceipt = true;
       update(record, phase, true);
     } else if (phase !== 'checking' || record.finished) {
       if (phase !== 'checking') record.awaitingReceipt = undefined;
       update(record, phase, true);
     }
+    if (accepted) publish();
   }
   function get(root: AccountWorkbenchRoot) {
     const record = records.get(root.signal);
@@ -193,6 +198,13 @@ export function createAccountFirstPromptTracker(
     },
     wasAccepted(root: AccountWorkbenchRoot) {
       return confirmed.has(root.signal);
+    },
+    draftReceipt(root: AccountWorkbenchRoot, requestId: string) {
+      if (confirmed.get(root.signal) === requestId) return 'accepted' as const;
+      if (cancelled.get(root.signal) === requestId) return 'cancelled' as const;
+      const current = get(root)?.value;
+      if (current?.requestId === requestId && current.phase === 'rejected')
+        return 'rejected' as const;
     },
     readAuthority(root: AccountWorkbenchRoot) {
       return owner(root).signal;
@@ -270,10 +282,13 @@ export function createAccountFirstPromptTracker(
       const record = get(root);
       if (record?.value.requestId !== requestId) return;
       record.witnessed = true;
-      noteAcceptance(record);
+      const accepted = noteAcceptance(record);
       // A user message proves intake. The exact task may still need a
       // terminal readback, even after the native message is visible.
-      if (record.value.phase === 'checking') return;
+      if (record.value.phase === 'checking') {
+        if (accepted) publish();
+        return;
+      }
       update(record, 'accepted');
       if (record.finished) record.forget();
     },
@@ -281,6 +296,7 @@ export function createAccountFirstPromptTracker(
       root: AccountWorkbenchRoot,
       receipt: z.infer<typeof DEntryFirstPromptSchema>,
     ) {
+      if (cancelled.get(root.signal) === receipt.requestId) return;
       let record = get(root);
       if (
         (!record ||
@@ -403,11 +419,7 @@ export function createAccountFirstPromptTracker(
             accountFirstPromptReceiptPhase(receipt) !== 'checking'
           )
             await blankState?.(root, 'accepted', requestId);
-          else if (
-            receipt.nativeNotAccepted ||
-            receipt.state === 'cancelled' ||
-            receipt.state === 'failed'
-          )
+          else if (receipt.nativeNotAccepted || receipt.state === 'cancelled')
             await blankState?.(root, 'retired', requestId);
         })
         .catch(() => {})

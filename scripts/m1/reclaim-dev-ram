@@ -1,0 +1,192 @@
+#!/bin/bash
+# Stop local 4.0 Dev Web/Worker and reclaim their residual Person VM memory.
+set -euo pipefail
+BIN=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)
+. "$BIN/lib.sh"
+WEB=ai.bplabs.allrice40-dev-web
+WORKER=ai.bplabs.allrice40-dev-worker
+DEV="$HOME/allrice40-dev"
+
+die() { echo "reclaim-dev-ram: $1" >&2; exit "${2:-1}"; }
+usage() { echo 'Usage: scripts/m1/reclaim-dev-ram [--dry-run]'; }
+
+machines() {
+  # Read argv and the inherited MSB paths from the PID. Inspecting just a
+  # matching disk alias would also match a separate instance with the same ID.
+  "$M1_PY" - "$DEV/config/person-vm-host.json" <<'PY'
+import ctypes, os, re, struct, subprocess, sys, json
+from pathlib import Path
+
+def process_arguments(pid):
+    kernel = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
+    mib = (ctypes.c_int * 3)(1, 49, pid)  # CTL_KERN, KERN_PROCARGS2
+    size = ctypes.c_size_t(os.sysconf('SC_ARG_MAX'))
+    data = ctypes.create_string_buffer(size.value)
+    if kernel.sysctl(mib, len(mib), data, ctypes.byref(size), None, 0) != 0:
+        error = ctypes.get_errno()
+        raise OSError(error, os.strerror(error))
+    argc = struct.unpack_from('=i', data)[0]
+    executable, rest = data.raw[4:size.value].split(b'\0', 1)
+    fields = rest.lstrip(b'\0').split(b'\0')
+    args = [os.fsdecode(item) for item in fields[:argc]]
+    env = dict(os.fsdecode(item).split('=', 1) for item in fields[argc:] if b'=' in item)
+    return Path(os.fsdecode(executable)), args, env
+
+output = subprocess.check_output(
+    ['/bin/ps', '-axww', '-o', 'uid=,pid=,lstart=,ucomm=,command='],
+    text=True, env={'LC_ALL': 'C'},
+)
+configuration = None
+for line in output.splitlines():
+    fields = line.split(None, 8)
+    if len(fields) != 9 or fields[0] != str(os.getuid()) or fields[7] != 'msb':
+        continue
+    match = re.fullmatch(
+        r'(?:\S*/msb|msb) machine --name (allrice-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?:-web)?)(?:\s.*)?',
+        fields[8],
+    )
+    if not match:
+        continue
+    name, vm_id = match.groups()
+    try:
+        executable, args, env = process_arguments(int(fields[1]))
+        if args[1:4] != ['machine', '--name', name]:
+            continue
+        if configuration is None:
+            configuration = json.loads(Path(sys.argv[1]).read_text())
+        if executable.resolve() != Path(configuration['native']['binary']).resolve():
+            continue
+        socket_home = Path(configuration['native']['socketRoot']) / vm_id
+        if env['MSB_HOME'] != str(socket_home):
+            print(f'Skipping external VM {name} (PID {fields[1]})', file=sys.stderr)
+            continue
+        disk_root = Path(configuration['disk']['root']).resolve(strict=True)
+        target = socket_home.resolve(strict=True)
+        config = Path(env['MSB_CONFIG_PATH']).resolve(strict=True)
+        if (not target.is_relative_to(disk_root) or target.name != 'microsandbox'
+                or config != target.parent / 'msb-config.json'):
+            raise ValueError('Dev process paths do not agree')
+        print(fields[1], name, ' '.join(fields[2:7]), sep='\t')
+    except ProcessLookupError:
+        continue
+    except (OSError, ValueError, TypeError, KeyError) as error:
+        sys.exit(f'Cannot verify VM ownership for {name}: {type(error).__name__}')
+PY
+}
+
+report() {
+  local web worker residual free
+  web=$(job_state "$WEB") || return 1
+  worker=$(job_state "$WORKER") || return 1
+  if [ "$#" -eq 2 ]; then residual=$2; else residual=$(machines) || return 1; fi
+  free=$(/usr/bin/memory_pressure -Q |
+    /usr/bin/awk '/^System-wide memory free percentage:/ {print $NF}') || return 1
+  [ -n "$free" ] || return 1
+  printf '%s\n  %s: %s\n  %s: %s\n  Dev msb machines: %s\n  Free memory: %s\n' \
+    "$1" "$WEB" "$web" "$WORKER" "$worker" "${residual:-none}" "$free"
+}
+
+worker_directory() {
+  "$M1_PY" - "$WORKER" "$1" <<'PY'
+import plistlib, sys
+with open(sys.argv[2], 'rb') as file:
+    config = plistlib.load(file)
+policy = config.get('KeepAlive', False)
+if (config.get('Label') != sys.argv[1]
+        or not (policy is False or policy == {'SuccessfulExit': False})
+        or config.keys() & {'MachServices', 'Sockets', 'LaunchEvents', 'StartInterval',
+                            'StartCalendarInterval', 'WatchPaths', 'QueueDirectories'}):
+    sys.exit('Unexpected Worker launch policy')
+print(config['WorkingDirectory'])
+PY
+}
+
+stop_worker() {
+  local status=$1 plist=$2 cwd=$3 pid i target="gui/$M1_UID/$WORKER"
+  [ "$(job_state "$WORKER" "$plist" "$cwd")" = "$status" ] || return 1
+  if [[ "$status" =~ ^running\ ([1-9][0-9]*)$ ]]; then
+    pid="${BASH_REMATCH[1]}"
+    kill -TERM "$pid" || return 1
+    for ((i=0; i<90; i++)); do
+      status=$(job_state "$WORKER" "$plist" "$cwd") || return 1
+      if [ "$status" = loaded ]; then
+        if ! kill -0 "$pid" 2>/dev/null && port_closed 3312; then break; fi
+      elif [ "$status" != "running $pid" ]; then
+        return 1
+      fi
+      /bin/sleep 1
+    done
+    [ "$i" -lt 90 ] || return 1
+  fi
+  if [ "$status" = loaded ]; then
+    # SuccessfulExit-based KeepAlive will restart a failed exit. A gap with
+    # no PID is not sufficient evidence that this service has stopped.
+    "$M1_LAUNCHCTL" print "$target" |
+      /usr/bin/awk '
+        $1=="last" && $2=="exit" && $3=="code" && $4=="=" { seen++; code=$5 }
+        $1=="pid" && $2=="=" { pid++ }
+        END { exit !(seen==1 && code=="0" && !pid) }' || return 1
+    # The verified LaunchAgent has no on-demand triggers. The Dev lock
+    # fences concurrent deploy/start commands and its clean exit won't restart it.
+    [ "$(job_state "$WORKER" "$plist" "$cwd")" = loaded ] || return 1
+    "$M1_LAUNCHCTL" bootout "$target" || return 1
+  fi
+  worker_stopped
+}
+
+worker_stopped() {
+  [ "$(job_state "$WORKER")" = gone ] && port_closed 3312
+}
+
+main() {
+  case "${1:-}" in
+    -h|--help) usage; return 0 ;;
+    ''|--dry-run) [ "$#" -le 1 ] || { usage; return 2; } ;;
+    *) usage; return 2 ;;
+  esac
+  [ "$(/usr/bin/uname -s -m)" = "Darwin arm64" ] || die 'run on the Apple Silicon Dev host' 2
+  report 'Before cleanup' || die 'cannot read Dev process or memory state'
+  if [ "${1:-}" = --dry-run ]; then
+    echo 'Dry run. Would stop Dev Web, wait for graceful Worker exit, and TERM its residual msb machines.'
+    return
+  fi
+
+  exec 9>>"$DEV/.local/deploy.lock"
+  flock_fd 9 0 || die 'Dev deploy lock is busy' 3
+  [ ! -e "$DEV/qa/deploy-inflight" ] || die 'Dev deployment recovery is pending'
+  local worker_plist worker_cwd="" worker residual entry pid now
+  worker_plist=$(dev_plist worker)
+  worker=$(job_state "$WORKER") || die 'cannot read the Dev Worker'
+  if [ "$worker" != gone ]; then
+    worker_cwd=$(worker_directory "$worker_plist") || die 'cannot verify Worker launch policy'
+    worker=$(job_state "$WORKER" "$worker_plist" "$worker_cwd") || die 'Worker launch identity changed'
+  fi
+  stop_job "$WEB" 3311 || die 'Web did not stop'
+  if ! stop_worker "$worker" "$worker_plist" "$worker_cwd"; then
+    report 'After attempted cleanup' || true
+    die 'Worker graceful exit unconfirmed. No VM signals were sent.'
+  fi
+
+  residual=$(machines) || die 'cannot identify Dev msb machines'
+  if [ -n "$residual" ]; then
+    while IFS= read -r entry; do
+      # Verify the identity again immediately before addressing a PID.
+      now=$(machines) || die 'cannot recheck Dev msb machines'
+      if /usr/bin/grep -Fqx -- "$entry" <<< "$now"; then
+        worker_stopped || die 'Worker restarted during VM cleanup'
+        pid=${entry%%$'\t'*}
+        kill -TERM "$pid" 2>/dev/null || true
+      fi
+    done <<< "$residual"
+    /bin/sleep 3
+  fi
+  residual=$(machines) || die 'cannot confirm VM exit'
+  report 'After cleanup' "$residual" || die 'cannot read final Dev process or memory state'
+  [ -z "$residual" ] || die 'Dev msb machines remain after TERM'
+  [ "$(job_state "$WEB")" = gone ] && [ "$(job_state "$WORKER")" = gone ] ||
+    die 'Dev services did not stay stopped'
+}
+
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main "$@"
+fi

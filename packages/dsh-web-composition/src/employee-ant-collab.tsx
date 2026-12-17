@@ -5,17 +5,10 @@ import type { AccountAntCollabViewState } from '@allrice/contracts';
 import styles from './employee-ant-collab.module.css';
 import {
   requestTeamTaskPlugin,
-  teamTaskPluginClient,
   watchTeamTaskPluginChanges,
 } from './employee-team-task-plugin-http';
-import {
-  VocationalSkillRequestError,
-  type VocationalSkillScope,
-} from './employee-vocational-skills-http';
-import {
-  watchGuidePluginInstallation,
-  type NewSessionGuideSources,
-} from './employee-new-session-guide-catalog';
+import { VocationalSkillRequestError } from './employee-vocational-skills-http';
+import type { NewSessionGuideSources } from './employee-new-session-guide-catalog';
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
@@ -28,23 +21,6 @@ const teamGrantRefreshMs = 2_000;
 const teamGrantResponseMs = 8_000;
 const teamAvailabilityRefreshMs = 10_000;
 const maxReceiptReadFailures = 3;
-
-export function watchDraftTeamTask(
-  scope: VocationalSkillScope,
-  lifetime: AbortSignal,
-  report: (allowed: boolean) => void,
-) {
-  watchGuidePluginInstallation(
-    teamTaskPluginClient,
-    scope,
-    lifetime,
-    (_, allowed) => report(allowed),
-    {
-      current: () => true,
-      subscribe: () => () => {},
-    },
-  );
-}
 
 function teamTaskDenied(error: unknown) {
   return (
@@ -67,8 +43,10 @@ export interface EmployeeTeamTaskDock {
     preference?: AccountAntCollabViewState;
   };
   subscribe(listener: () => void): () => void;
-  readPreference(
+  setDraftPreference(
     owns: EmployeeAccountActiveRoot,
+    enabled: boolean,
+    expected: AccountAntCollabViewState,
     caller: AbortSignal,
   ): Promise<AccountAntCollabViewState | undefined>;
   setEnabled(
@@ -225,7 +203,11 @@ export function bindEmployeeAntCollab(
     });
   }
 
-  async function load(enabled?: boolean, caller?: AbortSignal) {
+  async function load(
+    enabled?: boolean,
+    caller?: AbortSignal,
+    admitted?: Preference,
+  ) {
     if (
       !current ||
       busy ||
@@ -242,29 +224,35 @@ export function bindEmployeeAntCollab(
       enabled !== undefined && state ? { ...state, enabled } : undefined;
     busy = true;
     publish();
-    let checkedGrant = false;
+    let checkedGrant = !!admitted;
+    const preferenceReadback = admitted && {
+      readbackGrantEpoch: admitted.grantEpoch,
+      rootProof: admitted.rootProof,
+    };
     try {
       const request = AbortSignal.any([
         signal,
         AbortSignal.timeout(teamGrantResponseMs),
       ]);
-      const plugin = await requestTeamTaskPlugin(target, request);
-      if (signal.aborted) return;
-      retryEntitlement = false;
-      installed = plugin.installed;
-      if (!hasGrant(plugin, owns)) {
-        grantedEmployees.delete(target.employeeInstanceId);
-        forgetRoot(target.nativeSessionId);
-        granted = false;
-        historyGrant = false;
-        retryable = false;
-        state = undefined;
-        composerPreview = undefined;
-        remember(owns);
-        return;
+      if (!admitted) {
+        const plugin = await requestTeamTaskPlugin(target, request);
+        if (signal.aborted) return;
+        retryEntitlement = false;
+        installed = plugin.installed;
+        if (!hasGrant(plugin, owns)) {
+          grantedEmployees.delete(target.employeeInstanceId);
+          forgetRoot(target.nativeSessionId);
+          granted = false;
+          historyGrant = false;
+          retryable = false;
+          state = undefined;
+          composerPreview = undefined;
+          remember(owns);
+          return;
+        }
+        grantedEmployees.add(target.employeeInstanceId);
+        checkedGrant = true;
       }
-      grantedEmployees.add(target.employeeInstanceId);
-      checkedGrant = true;
       // A dismissed guide can cancel an unissued write. Once sent, still
       // reconcile with the server and publish the authoritative root state.
       if (wanted && caller?.aborted) return;
@@ -293,6 +281,7 @@ export function bindEmployeeAntCollab(
         composerPreview = undefined;
         remember(owns);
         if (wanted) channel?.postMessage(target.nativeSessionId);
+        if (observed === preferenceVersion) return response;
       }
     } catch (error) {
       if (signal.aborted) return;
@@ -338,9 +327,11 @@ export function bindEmployeeAntCollab(
           signal,
           AbortSignal.timeout(teamGrantResponseMs),
         ]);
-        const restored = await readOrWrite(target, undefined, recovery).catch(
-          () => undefined,
-        );
+        const restored = await readOrWrite(
+          target,
+          preferenceReadback,
+          recovery,
+        ).catch(() => undefined);
         if (!signal.aborted && restored && observed === preferenceVersion) {
           granted = true;
           historyGrant = true;
@@ -348,6 +339,7 @@ export function bindEmployeeAntCollab(
           state = restored;
           remember(owns);
           channel?.postMessage(target.nativeSessionId);
+          return restored;
         }
       }
     } finally {
@@ -787,41 +779,21 @@ export function bindEmployeeAntCollab(
   return {
     subscribe,
     getSnapshot: () => snapshot,
-    async readPreference(owns, caller) {
+    async setDraftPreference(owns, enabled, expected, caller) {
       if (
         !ownsCurrent(owns) ||
         !granted ||
         !read ||
         caller.aborted ||
-        snapshot.busy
+        snapshot.busy ||
+        preferenceInvalidated ||
+        state?.grantEpoch !== expected.grantEpoch ||
+        state.revision !== expected.revision ||
+        state.enabled !== expected.enabled
       )
         return;
-      const owner = read;
-      const version = preferenceVersion;
-      const previous = state;
-      const signal = AbortSignal.any([
-        owns.signal,
-        owner.signal,
-        caller,
-        AbortSignal.timeout(teamGrantResponseMs),
-      ]);
-      const next = await readOrWrite(owns.root.target, undefined, signal);
-      if (
-        !signal.aborted &&
-        ownsCurrent(owns) &&
-        granted &&
-        !snapshot.busy &&
-        read === owner &&
-        version === preferenceVersion &&
-        (!state ||
-          (state.grantEpoch === next.grantEpoch &&
-            state.revision <= next.revision)) &&
-        (state === previous ||
-          (state?.revision === next.revision &&
-            state.grantEpoch === next.grantEpoch &&
-            state.enabled === next.enabled))
-      )
-        return next;
+      if (state.enabled === enabled) return state;
+      return load(enabled, caller, state);
     },
     setEnabled,
     retry(owns) {

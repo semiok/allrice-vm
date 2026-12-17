@@ -6,19 +6,21 @@ import {
   type ReactNode,
 } from 'react';
 import {
+  Button as DshButton,
   IconPaperclipOutlineRegular,
-  IconSendOutlineRegular,
+  IconPlusOutlineMedium,
   Switch,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   Button,
-  IconButton,
+  ComposerFrame,
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
   StatusNotice,
+  UserMessageBubble,
 } from '@allrice/ui/workbench';
 import { DshTextarea } from '../../../apps/web/components/dsh-textarea';
 import type { DraftGuideInput } from './employee-new-session-guide';
@@ -65,20 +67,29 @@ type DraftInput = {
   text: string;
   files: readonly File[];
   models: readonly DraftModel[];
-  model?: DraftModel | 'default';
+  currentModel?: DraftModel;
+  model?: DraftModel;
+  modelsLoading: boolean;
   teamEnabled?: boolean;
   teamAllowed: boolean;
   busy: boolean;
+  checkingReceipt?: boolean;
   focusRequest: number;
   failure?: 'create' | 'check' | 'retry-create' | 'prepare';
 };
 
 export class EmployeeSessionDraft {
   private readonly listeners = new Set<() => void>();
+  selection?: {
+    start: number;
+    end: number;
+    direction: 'forward' | 'backward' | 'none';
+  };
   private value: DraftInput = {
     text: '',
     files: [],
     models: [],
+    modelsLoading: false,
     teamAllowed: false,
     busy: false,
     focusRequest: 0,
@@ -100,6 +111,7 @@ export class EmployeeSessionDraft {
           files: [],
           models: [],
           model: undefined,
+          currentModel: undefined,
           teamAllowed: false,
           teamEnabled: undefined,
         };
@@ -132,48 +144,112 @@ export function EmployeeSessionDraftView({
   draft,
   renderGuide,
   send,
+  checkReceipt,
+  overlay = false,
 }: {
   draft: EmployeeSessionDraft;
   renderGuide(input: DraftGuideInput): ReactNode;
   send(): void;
+  checkReceipt?(): void;
+  overlay?: boolean;
 }) {
   const input = useSyncExternalStore(draft.subscribe, draft.snapshot);
   const field = useRef<HTMLDivElement>(null);
   const attachments = useRef<HTMLInputElement>(null);
+  const composingUntil = useRef(0);
   useLayoutEffect(() => {
-    if (!draft.signal.aborted)
-      field.current?.querySelector('textarea')?.focus({ preventScroll: true });
-  }, [draft, input.focusRequest]);
+    if (draft.signal.aborted || input.busy) return;
+    const editor = field.current?.querySelector('textarea');
+    if (!editor) return;
+    const previous = document.activeElement;
+    const focus = () => {
+      editor.focus({ preventScroll: true });
+      const range = draft.selection;
+      if (range)
+        editor.setSelectionRange(range.start, range.end, range.direction);
+    };
+    focus();
+    // A sidebar collapse can restore the old button's focus in this commit.
+    const frame = requestAnimationFrame(() => {
+      if (
+        editor.isConnected &&
+        !draft.signal.aborted &&
+        !draft.snapshot().busy &&
+        (document.activeElement === previous ||
+          document.activeElement === document.body)
+      )
+        focus();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [draft, input.busy, input.focusRequest]);
 
   const editable = () => !draft.signal.aborted && !draft.snapshot().busy;
-  const selectedModel =
-    typeof input.model === 'object' ? input.model : undefined;
-  const modelValue =
-    input.model === 'default' ? 'default' : (selectedModel?.key ?? 'current');
+  const selectedModel = input.model ?? input.currentModel;
   const canSend =
     !input.busy && (!!input.text.trim() || input.files.length > 0);
+  const submit = () => {
+    if (!canSend || !editable()) return;
+    const editor = field.current?.querySelector('textarea');
+    if (editor)
+      draft.selection = {
+        start: editor.selectionStart,
+        end: editor.selectionEnd,
+        direction: editor.selectionDirection ?? 'none',
+      };
+    send();
+  };
   return (
     <section
       aria-label="新建对话"
-      className={`${css.shell} ${css.draftShell}`}
+      className={`${css.shell} ${css.draftShell}${overlay ? ` ${css.draftOverlay}` : ''}`}
       data-allrice-session-draft=""
+      data-allrice-draft-overlay={overlay ? '' : undefined}
       style={draft.column}
     >
-      {renderGuide({
-        target: draft.scope,
-        signal: draft.signal,
-        name: draft.name,
-        teamAllowed: input.teamAllowed,
-        current: editable,
-        insert(text) {
-          if (!editable()) return;
-          const previous = draft.snapshot().text;
-          draft.patch({ text: previous ? previous + '\n' + text : text });
-          field.current
-            ?.querySelector('textarea')
-            ?.focus({ preventScroll: true });
-        },
-      })}
+      {input.busy ? (
+        <div className={css.scroll}>
+          <div
+            className={`${css.column} ${css.draftPending}`}
+            data-allrice-draft-pending=""
+          >
+            {input.files.map((file, index) => (
+              <span key={index} className={css.draftPendingFile}>
+                <IconPaperclipOutlineRegular size={16} />
+                {file.name}
+              </span>
+            ))}
+            {input.text.trim() && (
+              <UserMessageBubble className={css.draftPendingText}>
+                {input.text}
+              </UserMessageBubble>
+            )}
+            <span role="status" className={css.draftPendingStatus}>
+              {input.checkingReceipt ? '正在核对首条消息…' : '正在发送…'}
+            </span>
+            {input.checkingReceipt && checkReceipt && (
+              <Button variant="outline" size="sm" onClick={checkReceipt}>
+                核对状态
+              </Button>
+            )}
+          </div>
+        </div>
+      ) : (
+        renderGuide({
+          target: draft.scope,
+          signal: draft.signal,
+          name: draft.name,
+          teamAllowed: input.teamAllowed,
+          current: editable,
+          insert(text) {
+            if (!editable()) return;
+            const previous = draft.snapshot().text;
+            draft.patch({ text: previous ? previous + '\n' + text : text });
+            field.current
+              ?.querySelector('textarea')
+              ?.focus({ preventScroll: true });
+          },
+        })
+      )}
       <div className={`${css.column} ${css.draftDock}`}>
         {input.failure && (
           <StatusNotice tone={input.failure === 'check' ? 'neutral' : 'danger'}>
@@ -186,38 +262,47 @@ export function EmployeeSessionDraftView({
                   : '暂时无法发送首条消息。可以重试。'}
           </StatusNotice>
         )}
-        <form
-          className={css.draftCard}
+        <ComposerFrame
           aria-busy={input.busy}
           onSubmit={(event) => {
             event.preventDefault();
-            if (canSend) send();
+            submit();
           }}
         >
           <div className={css.draftEditor} ref={field}>
             <DshTextarea
               data-composer-input=""
               aria-label="写下第一条消息"
-              placeholder={`发消息给${draft.name}…`}
+              placeholder="描述你想要构建的内容, / 调用指令, @ 文件或对话"
               name="draft"
               autoComplete="off"
               rows={1}
-              value={input.text}
+              value={input.busy ? '' : input.text}
               readOnly={input.busy}
-              onChange={(event) => draft.patch({ text: event.target.value })}
+              onChange={(event) => {
+                if (editable()) draft.patch({ text: event.target.value });
+              }}
+              onCompositionStart={() => {
+                composingUntil.current = Infinity;
+              }}
+              onCompositionEnd={() => {
+                composingUntil.current = Date.now() + 10;
+              }}
               onKeyDown={(event) => {
                 if (
                   event.key === 'Enter' &&
                   !event.shiftKey &&
-                  !event.nativeEvent.isComposing
+                  !event.nativeEvent.isComposing &&
+                  event.keyCode !== 229 &&
+                  Date.now() >= composingUntil.current
                 ) {
                   event.preventDefault();
-                  if (canSend) send();
+                  submit();
                 }
               }}
             />
           </div>
-          {input.files.length > 0 && (
+          {!input.busy && input.files.length > 0 && (
             <ul className={css.draftFiles}>
               {input.files.map((file, index) => (
                 <li key={index}>
@@ -256,15 +341,17 @@ export function EmployeeSessionDraftView({
                 event.target.value = '';
               }}
             />
-            <IconButton
+            <DshButton
               type="button"
               variant="ghost"
+              size="sm"
+              data-composer-action="attach"
               aria-label="添加附件"
               disabled={input.busy}
               onClick={() => attachments.current?.click()}
             >
-              <IconPaperclipOutlineRegular size={16} />
-            </IconButton>
+              <IconPlusOutlineMedium size={14} />
+            </DshButton>
             {input.teamAllowed && (
               <label className={css.draftTeam}>
                 <span>团队任务</span>
@@ -280,34 +367,35 @@ export function EmployeeSessionDraftView({
             )}
             <div className={css.draftTrailing}>
               <Select
-                value={modelValue}
+                value={selectedModel?.key ?? ''}
                 disabled={input.busy || !input.models.length}
                 onValueChange={(key) => {
-                  if (key === 'current') {
-                    draft.patch({ model: undefined });
-                    return;
-                  }
-                  const model =
-                    key === 'default'
-                      ? 'default'
-                      : input.models.find((option) => option.key === key);
+                  if (!editable()) return;
+                  const model = input.models.find(
+                    (option) => option.key === key,
+                  );
                   if (model) draft.patch({ model });
                 }}
               >
-                <SelectTrigger aria-label="选择模型" className={css.draftModel}>
+                <SelectTrigger aria-label="选择模型">
                   <SelectValue>
-                    {selectedModel?.label ??
-                      (input.model === 'default' || !input.models.length
-                        ? '默认模型'
-                        : '沿用当前模型')}
+                    {selectedModel ? (
+                      <DraftModelLabel model={selectedModel} />
+                    ) : input.modelsLoading ? (
+                      '正在加载模型…'
+                    ) : input.models.length ? (
+                      '选择模型'
+                    ) : input.models.length ? (
+                      '选择模型'
+                    ) : (
+                      '模型不可用'
+                    )}
                   </SelectValue>
                 </SelectTrigger>
                 <SelectContent>
-                  <SelectItem value="current">沿用当前模型</SelectItem>
-                  <SelectItem value="default">默认模型</SelectItem>
                   {input.models.map((model) => (
                     <SelectItem key={model.key} value={model.key}>
-                      {model.label}
+                      <DraftModelLabel model={model} />
                     </SelectItem>
                   ))}
                 </SelectContent>
@@ -321,19 +409,38 @@ export function EmployeeSessionDraftView({
                       : '重试'}
                 </Button>
               ) : (
-                <IconButton
+                <DshButton
                   type="submit"
+                  variant="primary"
+                  data-composer-action="send"
                   aria-label="发送消息"
-                  shape="circle"
                   disabled={!canSend}
                 >
-                  <IconSendOutlineRegular size={18} />
-                </IconButton>
+                  <span aria-hidden="true">↑</span>
+                </DshButton>
               )}
             </div>
           </div>
-        </form>
+        </ComposerFrame>
       </div>
     </section>
+  );
+}
+
+function DraftModelLabel({ model }: { model: DraftModel }) {
+  const effort = model.reasoningEffort;
+  return (
+    <>
+      {model.label}
+      {effort && (
+        <>
+          {' '}
+          <span className={css.draftEffort}>
+            {effort[0]?.toUpperCase()}
+            {effort.slice(1)}
+          </span>
+        </>
+      )}
+    </>
   );
 }

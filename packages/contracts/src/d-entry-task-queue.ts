@@ -15,6 +15,14 @@ export const DEntryTaskActiveLimitSchema = z
   .max(2_147_483_647);
 export const D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT = 16;
 export const dEntryTaskModelSelectionKey = 'modelDispatchSelection';
+export const dEntryDraftModelKey = 'draftModelExpectation';
+export const DEntryDraftModelSchema = z.strictObject({
+  revision: z.int().positive(),
+  provider: z.enum(['openai-codex', 'openai']),
+  model: z.string().min(1).max(256),
+  reasoningEffort: z.string().min(1).max(32),
+});
+export type DEntryDraftModel = z.infer<typeof DEntryDraftModelSchema>;
 export const D_ENTRY_DELEGATION_RESERVE_THRESHOLD = 13;
 export const D_ENTRY_DELEGATION_ACTIVE_TASK_LIMIT = 13;
 

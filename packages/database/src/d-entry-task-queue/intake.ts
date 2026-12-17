@@ -5,6 +5,9 @@ import {
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
   D_ENTRY_DELEGATION_RESERVE_THRESHOLD,
   dEntryTaskModelSelectionKey,
+  dEntryDraftModelKey,
+  type DEntryDraftModel,
+  type AccountAntCollabState,
   dEntryAdmittedTeamIntentKey,
   DEntryAdmittedTeamIntentSchema,
   type DEntryAdmittedTeamIntent,
@@ -29,7 +32,12 @@ import { accountBrandMediaRoot } from '../brand-media/account-root.ts';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { DataAccessError } from '../data.ts';
 import { hasUnfinishedDEntryTaskWrites } from '../d-entry-a2-write-revocation.ts';
-import { readDEntryLoginDispatchDeadline } from '../d-entry-account-model-selection.ts';
+import {
+  DEntryAccountModelPolicyBusy,
+  lockDEntryAccountModelSelection,
+  readDEntryAccountModelSelection,
+  readDEntryLoginDispatchDeadline,
+} from '../d-entry-account-model-selection.ts';
 import { hasUnsettledDEntryRootEffects } from '../d-entry-business-authority.ts';
 import type { DEntryTeamReturn } from '../d-entry-team-returns.ts';
 import { deny } from './errors.ts';
@@ -63,10 +71,22 @@ import {
 } from './steer.ts';
 import { stageDEntryTaskWake } from './wakeups.ts';
 
+export class DEntryDraftPromptConflict extends Error {
+  constructor() {
+    super('D_ENTRY_DRAFT_PROMPT_CONFLICT');
+  }
+}
+type DraftAdmission = {
+  team?: AccountAntCollabState;
+  model?: DEntryDraftModel;
+  replayOnly?: boolean;
+};
+
 const ownerSkipKey = 'ownerSkipRequest';
 const reservedInputKeys = [
   ownerSkipKey,
   dEntryTaskModelSelectionKey,
+  dEntryDraftModelKey,
   dEntryAdmittedTeamIntentKey,
   steerAttemptKey,
   steeredIntoKey,
@@ -109,6 +129,16 @@ function promptPosition(tx: TransactionSql) {
     and (q.state<>'cancelled' or ${nativePromptAccepted(tx)})`;
 }
 
+function lacksNativePromptHistory(
+  tx: TransactionSql,
+  root: ReturnType<typeof nativePromptAccepted>,
+) {
+  return tx`not exists (
+    select 1 from allrice_d_entry_task_queue q
+    where ${root} and ${promptPosition(tx)} and ${nativePromptAccepted(tx)}
+  )`;
+}
+
 type FirstPromptProjection = {
   requestId: string;
   state: DEntryTaskQueueState;
@@ -136,6 +166,7 @@ function firstPromptSql(
             where part->>'type'='text' and jsonb_typeof(part->'text')='string'), ''), 131072) as text
         from (
           select q.request_id, q.state, ${nativePromptAccepted(tx)} as native_accepted,
+            q.vm_id, q.native_session_id,
             q.input->'request'->'content' as content, q.native_prompt_not_accepted
           from allrice_d_entry_task_queue q
           where q.thread_id=${thread} and ${promptPosition(tx)}
@@ -152,8 +183,17 @@ function firstPromptSql(
             case when q.native_prompt_not_accepted then -q.position else q.position end
           limit 1
         ) first
-        where first.state in ('failed', 'uncertain')
-          or (first.state not in ('succeeded', 'cancelled') and not first.native_accepted)
+        where (first.state in ('failed', 'uncertain')
+          or (first.state not in ('succeeded', 'cancelled') and not first.native_accepted))
+          and (case when first.state='failed' and not first.native_accepted
+             and first.native_prompt_not_accepted is not true
+            then ${lacksNativePromptHistory(
+              tx,
+              tx`q.thread_id=${thread}
+              and q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
+              and q.vm_id=first.vm_id and q.native_session_id=first.native_session_id`,
+            )}
+            else true end)
     ) prompt
   )`;
 }
@@ -469,6 +509,7 @@ export function createIntakeMethods(
     quotaLocked = false,
     guardFirstPrompt = false,
     admittedTeamIntent?: DEntryAdmittedTeamIntent,
+    draft?: DraftAdmission,
   ): Promise<{
     id: string;
     state: DEntryTaskQueueState;
@@ -516,19 +557,30 @@ export function createIntakeMethods(
         await assertDEntryAccountHostWriter(tx, teamReturnHost, false, true);
       }
       const priorPrompt = async () => {
-        const [prior] = await tx<{ id: string; state: DEntryTaskQueueState }[]>`
-          select id,state from allrice_d_entry_task_queue where person_id=${binding.personId}
-            and organization_id=${binding.organizationId} and source='prompt'
-            and request_id=${input.requestId} and vm_id=${binding.vmId}
-            and native_session_id=${binding.nativeSessionId}
-            and login_session_id=${login}
+        const [prior] = await tx<
+          {
+            id: string;
+            state: DEntryTaskQueueState;
+            same_request: boolean;
+          }[]
+        >`
+          select id,state,(vm_id=${binding.vmId}
+            and native_session_id=${binding.nativeSessionId} and login_session_id=${login}
             and input - ${terminalTurnKey} - ${dispatchReplayedKey} - 'teamReturnDismissed'
-              - ${dEntryTaskModelSelectionKey} - ${dEntryAdmittedTeamIntentKey}
+              - ${dEntryTaskModelSelectionKey} - ${dEntryAdmittedTeamIntentKey} - ${dEntryDraftModelKey}
               - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey}
-              = ${tx.json(input.input)}::jsonb`;
-        return prior;
+              = ${tx.json(input.input)}::jsonb) is true as same_request
+          from allrice_d_entry_task_queue where person_id=${binding.personId}
+            and organization_id=${binding.organizationId} and source='prompt'
+            and request_id=${input.requestId}`;
+        if (prior && !prior.same_request)
+          throw Error('D_ENTRY_TASK_REQUEST_CONFLICT');
+        if (prior) return { id: prior.id, state: prior.state };
       };
-      const stored = source === 'prompt' ? await priorPrompt() : undefined;
+      const stored =
+        source === 'prompt' && (!draft || draft.replayOnly)
+          ? await priorPrompt()
+          : undefined;
       if (stored) return stored;
       if (!quotaLocked) {
         await tx`insert into allrice_d_entry_task_quotas(person_id)
@@ -538,9 +590,19 @@ export function createIntakeMethods(
       // submissions in unrelated accounts from gaps in a global sequence.
       const nextPosition = await allocateQuotaPosition(tx, binding.personId);
       if (nextPosition === null) return deny();
+      if (draft) {
+        // The quota row serializes submitters. A concurrent exact replay must
+        // see the original before any stale preference can cause a rejection.
+        const stored = await priorPrompt();
+        if (stored) return stored;
+        if (draft.replayOnly) throw new DEntryDraftPromptConflict();
+      }
       if (guardFirstPrompt) {
         // The quota lock serializes simultaneous browser submissions to a
         // blank root, including separate documents with different request IDs.
+        const root = tx`q.thread_id=${binding.threadId} and q.vm_id=${binding.vmId}
+          and q.native_session_id=${binding.nativeSessionId}
+          and q.person_id=${binding.personId} and q.organization_id=${binding.organizationId}`;
         const [first] = await tx<
           {
             id: string;
@@ -548,20 +610,24 @@ export function createIntakeMethods(
             login_session_id: string | null;
             state: DEntryTaskQueueState;
             native_accepted: boolean;
+            lacks_native_history: boolean;
           }[]
         >`
-          select q.id,q.request_id,q.login_session_id,q.state,
-            ${nativePromptAccepted(tx)} as native_accepted
-          from allrice_d_entry_task_queue q
-          where q.thread_id=${binding.threadId} and q.vm_id=${binding.vmId}
-            and q.native_session_id=${binding.nativeSessionId}
-            and ${promptPosition(tx)} and not q.native_prompt_not_accepted
-          order by q.position limit 1`;
+          select first.*, (case when first.state='failed' and not first.native_accepted
+            then ${lacksNativePromptHistory(tx, root)} else true end) as lacks_native_history
+          from (
+            select q.id,q.request_id,q.login_session_id,q.state,
+              ${nativePromptAccepted(tx)} as native_accepted
+            from allrice_d_entry_task_queue q
+            where ${root} and ${promptPosition(tx)} and not q.native_prompt_not_accepted
+            order by q.position limit 1
+          ) first`;
         if (
           first &&
           first.request_id !== input.requestId &&
           !first.native_accepted &&
-          !['succeeded', 'failed', 'cancelled'].includes(first.state)
+          first.lacks_native_history &&
+          !['succeeded', 'cancelled'].includes(first.state)
         ) {
           return {
             id: first.id,
@@ -585,6 +651,13 @@ export function createIntakeMethods(
       }
 
       const admittedInput = { ...input.input };
+      if (
+        draft?.team &&
+        (admittedTeamIntent?.enabled !== draft.team.enabled ||
+          admittedTeamIntent.grantEpoch !== draft.team.grantEpoch ||
+          admittedTeamIntent.preferenceRevision !== draft.team.revision)
+      )
+        throw new DEntryDraftPromptConflict();
       if (admittedTeamIntent) {
         const intent = DEntryAdmittedTeamIntentSchema.parse(admittedTeamIntent);
         if (
@@ -599,10 +672,31 @@ export function createIntakeMethods(
           if (
             (await readTeamTaskPluginGrant(tx, binding, true)) !==
             intent.grantEpoch
-          )
+          ) {
+            if (draft?.team) throw new DEntryDraftPromptConflict();
             return deny();
+          }
         }
         admittedInput[dEntryAdmittedTeamIntentKey] = intent;
+      }
+      if (draft?.model) {
+        await lockDEntryAccountModelSelection(tx, binding).catch(
+          (error: unknown) => {
+            // The account quota lock has already fenced an exact replay. This
+            // busy result is known before the new prompt can be inserted.
+            if (error instanceof DEntryAccountModelPolicyBusy)
+              throw new DEntryDraftPromptConflict();
+            throw error;
+          },
+        );
+        const { revision, ...selected } = draft.model;
+        const saved = await readDEntryAccountModelSelection(binding, tx, true);
+        if (
+          saved?.revision !== revision ||
+          !isDeepStrictEqual(saved.selected, selected)
+        )
+          throw new DEntryDraftPromptConflict();
+        admittedInput[dEntryDraftModelKey] = draft.model;
       }
 
       signal.throwIfAborted();
@@ -695,6 +789,7 @@ export function createIntakeMethods(
       promptOptions?: {
         guardFirstPrompt?: true;
         admittedTeamIntent?: DEntryAdmittedTeamIntent;
+        draft?: DraftAdmission;
       },
     ) {
       if (
@@ -738,6 +833,7 @@ export function createIntakeMethods(
         false,
         promptOptions?.guardFirstPrompt,
         promptOptions?.admittedTeamIntent,
+        promptOptions?.draft,
       );
     },
 
