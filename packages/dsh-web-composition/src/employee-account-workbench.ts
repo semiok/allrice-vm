@@ -4,17 +4,31 @@ import {
   type EmployeePluginSelectionAdmission,
 } from './employee-detail-plugins';
 import { bindEmployeeAntCollab } from './employee-ant-collab.js';
-import { createElement, useSyncExternalStore, type ReactNode } from 'react';
+import {
+  createElement,
+  type ComponentProps,
+  useLayoutEffect,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react';
 import {
   Button,
+  ComposerFrame,
   createWorkbenchQueryDocument,
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
   StatusNotice,
+  UserMessageBubble,
   WorkbenchQueryProvider,
   type WorkbenchQueryDocument,
   type WorkbenchQueryScope,
 } from '@allrice/ui/workbench';
 import type { MainPanelId } from '@deepseek-ai/dsh-client-ui-layout/client';
 import type { Context } from '@deepseek-ai/cordis';
+import { IconDatabaseOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client';
 import type { ConversationController } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type {} from '@deepseek-ai/dsh-client-ui-workspace/client';
@@ -84,13 +98,20 @@ import {
   UnavailableSavedSession,
 } from './employee-account-navigation-panels';
 import { bindEmployeeAutomations } from './employee-automations';
+import {
+  getScheduleSnapshot,
+  hasAccountScheduleDirectory,
+  subscribeScheduleDirectory,
+} from '../../../apps/web/lib/d-entry/schedule-directory';
 import { bindEmployeeNewSessionGuide } from './employee-new-session-guide';
 import {
   EmployeeSessionDraft,
   EmployeeSessionDraftView,
   waitForDraftSnapshot,
   type DraftModel,
-} from './employee-session-draft';
+  type DraftModelPickerProps,
+} from './employee-session-draft.js';
+import draftStyles from './employee-new-session-guide.module.css';
 import { watchGuideIndustry } from './employee-new-session-guide-catalog';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
 import { bindEmployeeDelegationCard } from './employee-delegation-card';
@@ -108,6 +129,86 @@ import {
 import { bindEmployeeScienceMention } from './employee-science-mention';
 import { bindSciencePackQueryHub } from './employee-science-pack-http';
 import { bindEmployeeScienceReviewBoard } from './employee-science-review-board';
+
+// The account owns the model picker and first-send notices. The draft
+// supplies its editor and native Team switch independently of those controls.
+function AccountDraftView(
+  props: Omit<
+    ComponentProps<typeof EmployeeSessionDraftView>,
+    'Frame' | 'ModelPicker' | 'Notice' | 'PendingMessage'
+  >,
+) {
+  return createElement(EmployeeSessionDraftView, {
+    ...props,
+    Frame: ComposerFrame,
+    ModelPicker: AccountDraftModelPicker,
+    Notice: StatusNotice,
+    PendingMessage: UserMessageBubble,
+  });
+}
+
+function AccountDraftModelPicker({
+  models,
+  selected,
+  disabled,
+  loading,
+  onSelect,
+}: DraftModelPickerProps) {
+  const label = ({ label, reasoningEffort }: DraftModel) =>
+    reasoningEffort
+      ? [
+          label + ' ',
+          createElement(
+            'span',
+            { key: 'effort', className: draftStyles.draftEffort },
+            reasoningEffort[0]?.toUpperCase() + reasoningEffort.slice(1),
+          ),
+        ]
+      : label;
+  const fallback = loading
+    ? '正在加载模型…'
+    : models.length
+      ? '选择模型'
+      : '模型不可用';
+  return createElement(
+    Select<string>,
+    {
+      value: selected?.key ?? '',
+      disabled,
+      onValueChange: (key: string | null) => {
+        if (key) onSelect(key);
+      },
+    },
+    createElement(
+      SelectTrigger,
+      { 'aria-label': '选择模型', title: selected?.label ?? fallback },
+      createElement(
+        SelectValue,
+        null,
+        createElement(
+          'span',
+          { className: draftStyles.draftModelText },
+          selected ? label(selected) : fallback,
+        ),
+        createElement(IconDatabaseOutlineRegular, {
+          size: 16,
+          className: draftStyles.draftModelIcon,
+        }),
+      ),
+    ),
+    createElement(
+      SelectContent,
+      null,
+      models.map((model) =>
+        createElement(
+          SelectItem,
+          { key: model.key, value: model.key },
+          label(model),
+        ),
+      ),
+    ),
+  );
+}
 
 declare module '@deepseek-ai/dsh-api-session-controller/client' {
   interface SessionReferenceSourceMap {
@@ -192,6 +293,9 @@ export interface EmployeeAccountWorkbenchPort {
     model?: DEntryDraftModel,
   ): void;
   subscribeDraftModelCatalog?(listener: () => void): () => void;
+  bindScheduleAccess?(
+    access: Pick<WorkbenchQueryDocument, 'isDenied' | 'subscribeAccess'>,
+  ): () => void;
   readDraftReceipt?(
     selection: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
     signal: AbortSignal,
@@ -444,6 +548,14 @@ export function bindEmployeeAccountWorkbench(
       let pendingColumn: ReturnType<typeof readConversationColumn>;
       let guideCatalog:
         ReturnType<typeof bindEmployeeNewSessionGuide> | undefined;
+      const guideCatalogListeners = new Set<() => void>();
+      const subscribeGuideCatalog = (listener: () => void) => {
+        guideCatalogListeners.add(listener);
+        return () => guideCatalogListeners.delete(listener);
+      };
+      const readGuideCatalog = () => guideCatalog;
+      const notifyGuideCatalog = () =>
+        guideCatalogListeners.forEach((listener) => listener());
       let clearSelected: (() => void) | undefined;
       let committingSelection = false;
       let selectionOrder = 0;
@@ -468,7 +580,8 @@ export function bindEmployeeAccountWorkbench(
         records: readonly { sessionId: string; status: string }[];
       }>;
       let scheduleSource: ScheduleSource | undefined;
-      let scheduleReady = true;
+      let scheduleReady = !hasAccountScheduleDirectory();
+      let sidebarScheduleKnown = scheduleReady;
       let scheduled = new Set<string>();
       const sidebarStatus = createEmployeeSidebarStatus(
         {
@@ -480,7 +593,7 @@ export function bindEmployeeAccountWorkbench(
         port.firstPrompt,
         () => (active.aborted ? Promise.resolve() : native.sessions.refresh()),
         (root) =>
-          !scheduleReady ||
+          !sidebarScheduleKnown ||
           scheduled.has(root.target.nativeSessionId) ||
           observedDrafts.get(root),
         port.confirmedSidebarTitle,
@@ -518,6 +631,9 @@ export function bindEmployeeAccountWorkbench(
       };
       const directoryReadAuthority = port.queryReadAuthority?.bind(port);
       const queryDocument = documentQueriesFor(port);
+      const offScheduleAccess = port.bindScheduleAccess?.(queryDocument);
+      if (offScheduleAccess)
+        active.addEventListener('abort', offScheduleAccess, { once: true });
       const effectiveReadAuthority = () => directoryReadAuthority?.() ?? active;
       const workspaceControllers = new Map<string, AbortController>();
       const employeeControllers = new Map<
@@ -926,11 +1042,37 @@ export function bindEmployeeAccountWorkbench(
       const retryPanel = 'allrice-session-history-retry' as MainPanelId;
       function DraftPanel() {
         const owner = useSyncExternalStore(subscribe, () => draft);
+        const binding = useSyncExternalStore(
+          subscribeGuideCatalog,
+          readGuideCatalog,
+        );
+        useLayoutEffect(() => {
+          if (!owner || owner.view.signal.aborted) return;
+          const { view } = owner;
+          const stop = new AbortController();
+          const signal = AbortSignal.any([view.signal, stop.signal]);
+          const update = (allowed: boolean | undefined) => {
+            if (signal.aborted || draft !== owner || guideCatalog !== binding)
+              return;
+            const current = view.snapshot();
+            if (
+              current.teamAllowed !== (allowed === true) ||
+              (allowed === false && current.teamEnabled !== undefined)
+            )
+              view.patch({
+                teamAllowed: allowed === true,
+                ...(allowed === false && { teamEnabled: undefined }),
+              });
+          };
+          update(undefined);
+          if (teamDock) binding?.watchDraftTeam(view.scope, signal, update);
+          return () => stop.abort();
+        }, [owner, binding]);
         if (!owner || owner.view.signal.aborted) return null;
-        return createElement(EmployeeSessionDraftView, {
+        return createElement(AccountDraftView, {
           key: owner.view.key,
           draft: owner.view,
-          renderGuide: (input) => guideCatalog?.renderDraft(input),
+          renderGuide: (input) => binding?.renderDraft(input),
           send: () => void sendDraft(owner),
           checkReceipt: () => {
             if (owner.view.snapshot().checkingReceipt && !owner.releasePending)
@@ -959,7 +1101,7 @@ export function bindEmployeeAccountWorkbench(
                 sessionId === root.target.nativeSessionId ? {} : null,
             },
             () =>
-              createElement(EmployeeSessionDraftView, {
+              createElement(AccountDraftView, {
                 draft: owner.view,
                 renderGuide: () => null,
                 send: () => {},
@@ -1078,18 +1220,6 @@ export function bindEmployeeAccountWorkbench(
         });
         native.layout.selectPanel(draftPanel);
         publish();
-        if (teamDock)
-          guideCatalog?.watchDraftTeam(view.scope, signal, (allowed) => {
-            const current = view.snapshot();
-            if (
-              current.teamAllowed !== (allowed === true) ||
-              (allowed === false && current.teamEnabled !== undefined)
-            )
-              view.patch({
-                teamAllowed: allowed === true,
-                ...(allowed === false && { teamEnabled: undefined }),
-              });
-          });
         void loadDraftModels(next);
         void recoverDraftReceipt(next);
       }
@@ -1880,7 +2010,11 @@ export function bindEmployeeAccountWorkbench(
       }
 
       function reusableBlank(root: AccountWorkbenchRoot) {
-        if (rootFor(root.target) !== root || observedDrafts.get(root) !== false)
+        if (
+          !scheduleReady ||
+          rootFor(root.target) !== root ||
+          observedDrafts.get(root) !== false
+        )
           return false;
         const binding = native.sessions.binding(
           root.target.nativeSessionId as SessionReference['sessionId'],
@@ -3269,6 +3403,28 @@ export function bindEmployeeAccountWorkbench(
       });
       const offStatus = sidebarStatus.subscribe(publish);
       let offSchedule: (() => void) | undefined;
+      function updateSchedule() {
+        const native = scheduleSource?.getSnapshot();
+        const account = hasAccountScheduleDirectory();
+        const catalog = getScheduleSnapshot()?.catalog;
+        scheduleReady =
+          (!account && !native) ||
+          (native?.status === 'ready' &&
+            native.settled &&
+            (!account || !!catalog));
+        // An authorized pair still describes the sidebar during revalidation.
+        // Reuse additionally requires the current native read to have settled.
+        sidebarScheduleKnown =
+          scheduleReady || (native?.status === 'loading' && !!catalog);
+        const records = catalog?.records ?? (account ? [] : native?.records);
+        scheduled = new Set(
+          records
+            ?.filter(({ status }) => status === 'active')
+            .map(({ sessionId }) => sessionId),
+        );
+        publish();
+      }
+      const offScheduleDirectory = subscribeScheduleDirectory(updateSchedule);
       function syncScheduleSource() {
         const entry = native.slots
           .entriesOfSlot(scheduleSeat)
@@ -3280,19 +3436,8 @@ export function bindEmployeeAccountWorkbench(
         if (next === scheduleSource) return;
         offSchedule?.();
         scheduleSource = next;
-        const update = () => {
-          const snapshot = next?.getSnapshot();
-          scheduleReady =
-            !snapshot || (snapshot.settled && snapshot.status === 'ready');
-          scheduled = new Set(
-            snapshot?.records
-              .filter(({ status }) => status === 'active')
-              .map(({ sessionId }) => sessionId),
-          );
-          publish();
-        };
-        offSchedule = next?.subscribe(update);
-        update();
+        offSchedule = next?.subscribe(updateSchedule);
+        updateSchedule();
       }
       const offScheduleSlot = native.on('slots/changed', (name) => {
         if (name === scheduleSeat) syncScheduleSource();
@@ -3302,6 +3447,7 @@ export function bindEmployeeAccountWorkbench(
         () => {
           offScheduleSlot();
           offSchedule?.();
+          offScheduleDirectory();
         },
         { once: true },
       );
@@ -3680,8 +3826,12 @@ export function bindEmployeeAccountWorkbench(
               },
             );
             guideCatalog = binding;
+            notifyGuideCatalog();
             return () => {
-              if (guideCatalog === binding) guideCatalog = undefined;
+              if (guideCatalog === binding) {
+                guideCatalog = undefined;
+                notifyGuideCatalog();
+              }
               binding.dispose();
             };
           }),
@@ -3752,23 +3902,25 @@ export function bindEmployeeAccountWorkbench(
         bindEmployeeScienceMention(native, port, selection);
         bindEmployeeScienceReviewBoard(native, port, selection);
         bindEmployeeAutomations(native, {
-          create: (employee) =>
-            select(
-              {
+          create: (employee) => {
+            if (
+              port.getDirectory()?.workspace.workspaceId ===
+                employee.workspaceId &&
+              !queryDocument.isDenied({
                 workspaceId: employee.workspaceId,
                 employeeInstanceId: employee.id,
-              },
-              true,
-            ),
-          open: (employee, threadId) =>
-            select(
-              {
-                workspaceId: employee.workspaceId,
-                employeeInstanceId: employee.id,
-                threadId,
-              },
-              false,
-            ),
+              })
+            )
+              startDraft(employee.id);
+          },
+          open: (employee, threadId) => {
+            const target = {
+              workspaceId: employee.workspaceId,
+              employeeInstanceId: employee.id,
+              threadId,
+            };
+            if (!queryDocument.isDenied(target)) select(target, false);
+          },
         });
         window.addEventListener(
           'allrice-account-navigate',

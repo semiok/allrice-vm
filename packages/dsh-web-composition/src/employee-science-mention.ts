@@ -333,6 +333,7 @@ export function bindEmployeeScienceMention(
   const lifetime = new AbortController();
   const active = AbortSignal.any([workbench.signal, lifetime.signal]);
   let readAuthority: AbortSignal | undefined;
+  let packKey: ReturnType<typeof sciencePackScopeKey> | null = null;
 
   function activeViewForSession(
     sessionId: string,
@@ -359,28 +360,37 @@ export function bindEmployeeScienceMention(
 
   function syncAuthority() {
     const view = selection.getSnapshot();
-    if (!view || view.signal.aborted) {
-      switchIndustryPackScope(null);
-    } else {
-      switchIndustryPackScope(
-        sciencePackScopeKey(scopeFromView(view, workbench.loginSessionId)),
-      );
-    }
     const signal = workbench.queryReadAuthority?.();
-    if (signal === readAuthority) return;
-    readAuthority?.removeEventListener('abort', onReadAuthorityAbort);
-    readAuthority = signal;
-    if (signal?.aborted) switchIndustryPackScope(null);
-    else
-      signal?.addEventListener('abort', onReadAuthorityAbort, {
-        once: true,
-      });
+    const key =
+      view && !view.signal.aborted && !signal?.aborted
+        ? sciencePackScopeKey(scopeFromView(view, workbench.loginSessionId))
+        : null;
+    if (key === packKey && signal === readAuthority) return;
+    if (signal !== readAuthority) {
+      readAuthority?.removeEventListener('abort', onReadAuthorityAbort);
+      readAuthority = signal;
+      if (!signal?.aborted)
+        signal?.addEventListener('abort', onReadAuthorityAbort, { once: true });
+    }
+    packKey = key;
+    switchIndustryPackScope(key);
+    if (key) warmActiveView(view);
   }
 
   function warmActiveView(view: EmployeeAccountActiveRoot | null) {
-    if (!view || view.signal.aborted || active.aborted) return;
+    if (
+      !view ||
+      view.signal.aborted ||
+      active.aborted ||
+      readAuthority?.aborted
+    )
+      return;
     const scope = scopeFromView(view, workbench.loginSessionId);
-    const attempt = AbortSignal.any([active, view.signal]);
+    const attempt = AbortSignal.any([
+      active,
+      view.signal,
+      ...(readAuthority ? [readAuthority] : []),
+    ]);
     void readScopedIndustryPacks(scope, attempt).catch(() => {});
   }
 
@@ -555,10 +565,7 @@ export function bindEmployeeScienceMention(
   });
 
   ctx.inject(['inputTriggers', 'sidebarRight'], (native) => {
-    const offSelection = selection.subscribe(() => {
-      syncAuthority();
-      warmActiveView(selection.getSnapshot());
-    });
+    const offSelection = selection.subscribe(syncAuthority);
     const offDirectory = workbench.subscribeDirectory(syncAuthority);
     const offPackChanges = subscribeIndustryPackChanges(() => {
       invalidateIndustryPackCache();
@@ -566,7 +573,6 @@ export function bindEmployeeScienceMention(
     }, active);
 
     syncAuthority();
-    warmActiveView(selection.getSnapshot());
 
     native.effect(() =>
       native.inputTriggers.registerSource({

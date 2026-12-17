@@ -131,7 +131,7 @@ export function createEmployeeSidebarStatus(
   getDirectory: () => AccountWorkbenchDirectory | null,
   prompt?: Pick<AccountFirstPromptTracker, 'read' | 'readAuthority'>,
   refreshCompletion?: () => Promise<void>,
-  hasDraft?: (root: AccountWorkbenchRoot) => boolean | undefined,
+  blocksBlank?: (root: AccountWorkbenchRoot) => boolean | undefined,
   confirmedTitle?: (
     root: AccountWorkbenchRoot,
     directoryTitle: string,
@@ -385,10 +385,11 @@ export function createEmployeeSidebarStatus(
         !pendingInteraction &&
         !thread.nativeTask &&
         !thread.activeRunIds?.length &&
-        !runningSubagentCount &&
+        !children?.length &&
         !!root &&
+        lastTurn === undefined &&
         !pendingTitle &&
-        (!hasDraft || hasDraft(root) === false) &&
+        (!blocksBlank || blocksBlank(root) === false) &&
         !prompt?.read(root);
       const previous = snapshot.sessions[index];
       if (
