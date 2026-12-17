@@ -899,18 +899,33 @@ suite('4.1 single-document workbench entry', () => {
         operation === 'prepare'
           ? '/api/v1/d-entry/account/prepare'
           : '/api/v1/employee-instances';
+      const pendingSettled = Promise.withResolvers<void>();
       let switched = false;
       const oldNavigations: string[] = [];
       await page.addInitScript((target) => {
         const fetch = window.fetch.bind(window);
         window.fetch = (input, init) => {
-          if (typeof input === 'string' && input.split('?')[0] === target)
-            init?.signal?.addEventListener(
-              'abort',
-              () => sessionStorage.setItem('old-operation-aborted', 'yes'),
-              { once: true },
-            );
-          return fetch(input, init);
+          const signal = init?.signal;
+          if (
+            typeof input !== 'string' ||
+            input.split('?')[0] !== target ||
+            !signal
+          )
+            return fetch(input, init);
+          signal.addEventListener(
+            'abort',
+            () => sessionStorage.setItem('old-operation-aborted', 'yes'),
+            { once: true },
+          );
+          return fetch(input, init).catch((error: unknown) => {
+            if (
+              signal.aborted &&
+              error instanceof DOMException &&
+              error.name === 'AbortError'
+            )
+              sessionStorage.setItem('old-operation-rejected', 'yes');
+            throw error;
+          });
         };
       }, pendingPath);
       await sibling.route('**/login-tab', (route) =>
@@ -949,6 +964,7 @@ suite('4.1 single-document workbench entry', () => {
           await route
             .fulfill({ json: { state: 'ready', instances: [] } })
             .catch(() => {});
+          pendingSettled.resolve();
           return;
         }
         if (path.startsWith('/api/'))
@@ -980,11 +996,6 @@ suite('4.1 single-document workbench entry', () => {
           await dialog.getByRole('button', { name: '确认创建' }).press('Enter');
         }
         await expect.poll(() => started, { timeout: 6_000 }).toBe(true);
-        const oldRequestFailed = page.waitForEvent('requestfailed', {
-          predicate: (request) =>
-            new URL(request.url()).pathname === pendingPath,
-          timeout: 6_000,
-        });
         switched = true;
         await sibling.evaluate((name) => {
           const channel = new BroadcastChannel(name);
@@ -996,14 +1007,15 @@ suite('4.1 single-document workbench entry', () => {
           });
           channel.close();
         }, AUTH_AUTHORITY_CHANNEL);
-        await oldRequestFailed;
-        release();
         await page.getByRole('heading', { name: '当前登录入口' }).waitFor();
         expect(
-          await page.evaluate(() =>
-            sessionStorage.getItem('old-operation-aborted'),
-          ),
-        ).toBe('yes');
+          await page.evaluate(() => ({
+            aborted: sessionStorage.getItem('old-operation-aborted'),
+            rejected: sessionStorage.getItem('old-operation-rejected'),
+          })),
+        ).toEqual({ aborted: 'yes', rejected: 'yes' });
+        release();
+        await pendingSettled.promise;
         expect(oldNavigations).toEqual([]);
         expect(errors).toEqual([]);
       } finally {
