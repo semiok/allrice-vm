@@ -1307,8 +1307,6 @@ export async function controlAccountWorkbench(
       error.status === 403
     )
       return reply(new Response(null, { status: 403 }));
-    if (request.signal.aborted)
-      return reply(new Response(null, { status: 499 }));
     const response = reply(dEntryErrorResponse(error));
     if (entryToken) markAccountEntryAttempt(response, entryToken);
     if (operation === 'attachment' && error instanceof DEntryWorkerProblem)

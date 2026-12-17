@@ -240,26 +240,38 @@ export function EmployeeAccountEntry() {
   }, [authority]);
 
   if (failure) return <EmployeeAccountUnavailable {...failure} />;
-  switch (view?.kind) {
-    case 'opening':
-      return <EmployeeAccountOpening {...view} />;
-    case 'initial-setup':
-      return <EmployeeAccountInitialSetup {...view} />;
-    case 'first-employee':
-      return <EmployeeFirstStart {...view} />;
-    case 'first-conversation':
-      return <EmployeeAccountFirstConversation {...view} />;
-    default:
-      return (
-        <EmployeeEntryTransition>
+  if (view?.kind === 'first-employee') return <EmployeeFirstStart {...view} />;
+  if (view?.kind === 'first-conversation')
+    return <EmployeeAccountFirstConversation {...view} />;
+
+  return (
+    <main>
+      <EmployeeEntryTransition>
+        {view?.kind === 'opening' ? (
+          <EmployeeAccountOpening
+            href={view.href}
+            selection={view.selection}
+            organizationId={view.organizationId}
+            sessionId={view.sessionId}
+            startupAssets={view.startupAssets}
+          />
+        ) : view?.kind === 'initial-setup' ? (
+          <EmployeeAccountInitialSetup
+            organizationId={view.organizationId}
+            workspaceId={view.workspaceId}
+            sessionId={view.sessionId}
+            startupAssets={view.startupAssets}
+          />
+        ) : (
           <EntryStatus
             status="account-preparing"
             settled={false}
             retry={() => {}}
           />
-        </EmployeeEntryTransition>
-      );
-  }
+        )}
+      </EmployeeEntryTransition>
+    </main>
+  );
 }
 
 export function EmployeeAccountOpening({
@@ -393,7 +405,7 @@ export function EmployeeAccountOpening({
     stop,
   ]);
   return (
-    <EmployeeEntryTransition>
+    <>
       <EntryStatus
         status={failed ? 'failed' : 'account-preparing'}
         settled={failed}
@@ -405,7 +417,7 @@ export function EmployeeAccountOpening({
       <noscript>
         <a href={href}>打开员工工作台</a>
       </noscript>
-    </EmployeeEntryTransition>
+    </>
   );
 }
 
@@ -619,16 +631,14 @@ export function EmployeeAccountInitialSetup({
   }, [attempt, authority, organizationId, workspaceId, sessionId, warm, stop]);
 
   return (
-    <EmployeeEntryTransition>
-      <EntryStatus
-        status={status}
-        settled={status === 'first-employee-failed'}
-        retry={() => {
-          setStatus('account-preparing');
-          setAttempt((value) => value + 1);
-        }}
-      />
-    </EmployeeEntryTransition>
+    <EntryStatus
+      status={status}
+      settled={status === 'first-employee-failed'}
+      retry={() => {
+        setStatus('account-preparing');
+        setAttempt((value) => value + 1);
+      }}
+    />
   );
 }
 

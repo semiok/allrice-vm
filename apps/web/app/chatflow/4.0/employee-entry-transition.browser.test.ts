@@ -89,7 +89,7 @@ suite('4.1 single-document workbench entry', () => {
           const root = document.getElementById('root');
           const path = location.pathname;
           if (path === '/onboarding') {
-            createRoot(root).render(<EmployeeAccountInitialSetup organizationId="org" workspaceId="11111111-1111-4111-8111-111111111111" sessionId="login" startupAssets={[]} />);
+            createRoot(root).render(<EmployeeEntryTransition><EmployeeAccountInitialSetup organizationId="org" workspaceId="11111111-1111-4111-8111-111111111111" sessionId="login" startupAssets={[]} /></EmployeeEntryTransition>);
           } else if (window.resolveEntry) {
             createRoot(root).render(<EmployeeAccountEntry />);
           } else if (path === '/empty') {
@@ -101,9 +101,9 @@ suite('4.1 single-document workbench entry', () => {
               <EntryStatus status={status} settled={path === '/failed'} retry={() => { root.dataset.retried = 'true'; }} />
             </EmployeeEntryTransition>);
           } else {
-            const view = <EmployeeAccountOpening href="/chatflow/4.0/account?employeeInstanceId=fixture"
+            const view = <EmployeeEntryTransition><EmployeeAccountOpening href="/chatflow/4.0/account?employeeInstanceId=fixture"
               organizationId="org" sessionId="login"
-              selection={{workspaceId:"11111111-1111-4111-8111-111111111111",employeeInstanceId:"22222222-2222-4222-8222-222222222222",threadId:"33333333-3333-4333-8333-333333333333"}} />;
+              selection={{workspaceId:"11111111-1111-4111-8111-111111111111",employeeInstanceId:"22222222-2222-4222-8222-222222222222",threadId:"33333333-3333-4333-8333-333333333333"}} /></EmployeeEntryTransition>;
             root.innerHTML = renderToString(view);
             window.hydrateEntryFixture = () => { hydrateRoot(root, view); };
           }
