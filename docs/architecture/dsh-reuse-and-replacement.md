@@ -1,6 +1,6 @@
 # DSH 复用与替换清单
 
-> 2026-10-27 起，复用 DSH 但和 DSH 默认不同的地方，总览以 Linear MET-225（DSH 定制点清单）为准，规则见 `AGENTS.md` 第 0 节。本文继续保留 `CONTRIBUTING.md` 和 `pnpm dsh:verify` 要求的逐项决策记录（每个 `patch-ledger.json` id）：新增、删除 patch-ledger 项或升级 DSH 时，按 `CONTRIBUTING.md` 更新对应 id 的段落；其余按日期记的流水账不再续写。
+> 按 [AGENTS.md](../../AGENTS.md) `R5`，DSH 差异以本文、[patch-ledger.json](../../apps/worker/dsh/patch-ledger.json)、[compatibility.json](../../apps/worker/dsh/compatibility.json) 与 `pnpm dsh:verify` 为唯一真源，并做人工语义复核。文内 MET-225 登记为历史出处。增删 patch 或升级 DSH 时按 `CONTRIBUTING.md` 更新对应 ID 的决策记录。
 
 ## MET-268：VM外模型网关与实际尝试账本
 
@@ -999,7 +999,7 @@ instance/profile、线程配置和导出时机须由MET-273/原生route owner绑
 
 4.2 账号 Host 沿用上述认证接缝。受管模型依据 rc.2 的 assistant stream、原生 compaction bracket 和同一 Guest 的模型 recipient 确认首写。活动轮次的 preset 通过 rc.2 已加载 Session 的 projection 复证。定时编辑继续走原生 `schedule/update` 与 `schedule/delete`，投递历史在业务写事务外读回。AllRice 的租约只负责排序账号接管、Team 开关提交和请求或回报写出。Guest 无法确认原 writer 已结束时，接任前先确认原 job 退出，并沿原账本保留外部效果证据。
 
-MET-308 技能门卫沿用 `allrice-native-web-local-auth-v1`。原生 Skill Provider 负责发现和读正文，原生 inbox 按接收时的父子归属和主体证明交付子 Agent 输入。AllRice 在原生轮次内串行计算同技能尝试次数，第四次调用前调用本 Agent 的 `cancel` 并保留 inbox。权限可能变化时暂停技能交付，按 0275 的语义通知及现有提交屏障复核授权摘要。相同摘要沿用观察，撤权或失去证明时作废。升级 DSH 时核对原生 turn 边界、并行工具调度、取消和 inbox 事件。
+MET-308 技能门卫沿用 `allrice-native-web-local-auth-v1`。原生 Skill Provider 负责发现和读正文，原生 inbox 按接收时的父子归属和主体证明交付子 Agent 输入。历史策略是在第四次调用前 `cancel` 并保留 inbox，已由 [#450](https://github.com/semiok/allrice-vm/pull/450) 取消，见上文 PR-13C。当前按原生结果及重复调用提示纠偏，连续已完成步骤无进展时沿现有预算止损。权限可能变化时暂停技能交付，按 0275 的语义通知及现有提交屏障复核授权摘要。相同摘要沿用观察，撤权或失去证明时作废。升级 DSH 时核对原生 turn 边界、并行工具调度、取消和 inbox 事件。
 
 4.2 账号工作台能力门控（W2-4b，P1-07）：DSH `0.2.1-rc.2` 的 `@deepseek-ai/dsh-api-gateway`（`lib/index.js:965, 1011, 1104–1105`）硬约束仅 `owner` Peer 可接收并应答 forwarded Remote 交互提问，而账号页面 Peer 为非 owner 的 `allrice-d-entry` 主体、Worker owner 连接为 `interactions:'none'`，且 `#356` 已在页面命令目录收口 `/plan`。因此在 `apps/worker/src/native-web/account-capabilities/registry.ts` 中，属于 SaaS 四类“门卫”的受管工具清单将全部两个消费 `ctx.userQuestions` 的包——`@deepseek-ai/dsh-tool-ask-user`（`ask_user_question`）与同源 `@deepseek-ai/dsh-plan-mode`（`exit_plan_mode`）——移出 `nativeTools` 放入 `withheldToolPackages`，同时保留在 `managedToolPackages` 内，使 `accountEmployeePresetTools`（`hostControls`）持续从 `standard.patch.yml` 等预设（含嵌套 `cordis:group` / `@deepseek-ai/cordis-plugin-group` / `group: true`）中剥离它们，避免预设绕过重挂并在同一授权下维持稳定工具有序列表；同步将 `accountEmployeeToolPromptProof` 递增至 `account-employee-tool-prompt-v16`，确保发布后存量保留态（retained）账号 Guest 被 `recoverRetained` 淘汰重拉而不继续暴露旧工具面。不修改 DSH bundle，既有历史投影（`team-history.ts` 等）、`$events/result` 与 `userQuestions/answer` 拒绝语义，以及 `owner` / 3.x 路径（`allrice-restricted.cordis.yml`、`runtime-pool.ts`）均不受影响。退场条件：上游 DSH 提供非 owner scoped principal 的公开交互回答通道并获准在账号工作台开放提问卡（及计划模式）后，将对应包移出 `withheldToolPackages` 回归原生能力；MET-225 同步登记该账号工作台定制点行。
 

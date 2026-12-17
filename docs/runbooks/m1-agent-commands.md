@@ -9,7 +9,7 @@
 | 用途                | 位置                                               | 说明                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                        |
 | ------------------- | -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 主仓库              | `~/allrice40-repo`                                 | `semiok/allrice-vm`（repo ID `1469490636`）canonical clone，commonDir `~/allrice40-repo/.git`。所有 worktree 从此建，保证本地分支可被 `qa-instance --ref` 使用。**主仓库不切分支、不改文件、不构建**。                                                                                                                                                                                                                                                                                                                                      |
-| 任务代码            | `~/allrice40-worktrees/<任务名>`                   | `git -C ~/allrice40-repo fetch && git -C ~/allrice40-repo worktree add ~/allrice40-worktrees/<任务名> -b <分支> origin/main`。多任务可并行构建；暂停任务在 worktree 根放 `.KEEP` 说明原因。                                                                                                                                                                                                                                                                                                                                                 |
+| 任务代码            | `~/allrice40-worktrees/<任务名>`                   | `git -C ~/allrice40-repo fetch && git -C ~/allrice40-repo worktree add ~/allrice40-worktrees/<任务名> -b <分支> origin/main`。并行按 §1.2 实测资源与冲突；暂停任务在 worktree 根放 `.KEEP` 说明原因。                                                                                                                                                                                                                                                                                                                                       |
 | 共享 Dev 发布       | `~/allrice40-dev-releases/<版本名>`                | 只由 `deploy-dev` 创建；清理时保留当前版本、上一版本及最近 3 个。                                                                                                                                                                                                                                                                                                                                                                                                                                                                           |
 | 共享 Dev 数据和配置 | `~/allrice40-dev/.env`、`~/allrice40-dev/.local/`  | launchd：`ai.bplabs.allrice40-dev-web`（Web `3311`）/ `-worker`（Worker `3312`）/ `-postgres`（PG 17 `127.0.0.1:5434`，库 `allrice40_dev`）。公网 `allrice.bplabs.xyz` / `allrice-admin.bplabs.xyz`。均须在授权内维护，不复制 3.x `.env`、库或整份凭据。                                                                                                                                                                                                                                                                                    |
 | 临时验收实例        | `~/allrice-qa/<任务名>/`                           | 含 `release/`、`.env`、`.local/`、`logs/`、`creds.json`、`instance.json`。端口 `3200–3299`（第 `n` 个实例 Web `3200+2n`、Worker `3201+2n`，由 `qa-instance` 分配）。                                                                                                                                                                                                                                                                                                                                                                        |
@@ -22,6 +22,7 @@
 ### 1.2 固定工具链
 
 - **M1**：**Node 必须为 `22.23.2`**（`~/.local/opt/node-22.23.2/bin`，禁止用 Homebrew Node 构建或运行 AllRice）；pnpm `10.33.3`；PostgreSQL 17 + pgvector；colima + arm64 gVisor；`cloudflared` 在 `~/.local/bin/cloudflared`；`gh` 在 `/opt/homebrew/bin/gh`（已登录，非交互 shell 须用完整路径）。
+- **M1 并发**：仅独立业务域且无文件/共享协议冲突的任务可并行。逐项启动，前后记 `uptime`、`memory_pressure -Q` 与 `sysctl vm.swapusage`，比较全机负载和 Swap 增量。内存压力须正常且 free `>= 40%`，优先保 VM。各线 Vitest 显式 `--maxWorkers=1`，构建和浏览器计入同一负载。出现实压停止加并发并收缩本线，禁停他人任务或绕过共享锁、QA 三席及 M5 预算。主线外同时实施仍最多三条。
 - **M5**：由发布负责人用 `m5-test setup` 在用户目录安装同版本 Node、pnpm（corepack 缓存 `~/allrice-test/corepack`）、PostgreSQL 17.11 + pgvector 0.8.7，**不动 Homebrew**（避免连带升级用户 `postgresql@16` 依赖）。浏览器测试用 `/Applications/Google Chrome.app`；Codex 用 `/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex`（复用用户既有登录）。
 
 ### 1.3 数据库清单
@@ -38,6 +39,7 @@
 
 ## 2. 共享 Dev 部署与锁（`deploy-dev` / `deploy-lock` / `smoke-test`）
 
+- **回收 M1 内存**：`scripts/m1/reclaim-dev-ram` 会停止共享 Dev Web、等待 Worker 正常退出并向核实后的残留 Dev VM 发 TERM。仅唯一发布负责人在已获用户授权且确认共享 Dev 空闲时执行；脚本自带部署锁，锁忙立即退出；业务线只用 `deploy-dev --status`、`deploy-lock status`、`qa-instance list` 及系统内存命令查看，严禁自行停共享 Dev。
 - **权限与节奏**：仅唯一发布负责人取得用户当次同意后可执行 `deploy-dev`（目标节奏每日北京时间 12:00 / 18:00，**无自动触发**；MET 请求不替代当次同意；紧急修复边界相同）。未带 `--release-manager` 直接拒绝（退出码 `6`）。
 - **核心命令**：
   ```bash
@@ -91,17 +93,17 @@
 ### 4.1 常用命令
 
 ```bash
-~/allrice40-dev/bin/m5-test --wait 0 --build 'pnpm typecheck' -- --help
-~/allrice40-dev/bin/m5-test --wait 0 --build 'pnpm lint' -- --help
-~/allrice40-dev/bin/m5-test [<提交>] --db -- packages/database/src/<名字>.integration.test.ts
-~/allrice40-dev/bin/m5-test --browser -- apps/web/app/chatflow/<名字>.browser.test.ts
-~/allrice40-dev/bin/m5-test --wait 0 --build 'pnpm --filter @allrice/contracts build && node --test --test-concurrency=1 scripts/ci-integration-tests.node.test.mjs' -- --maxWorkers=2
+~/allrice40-dev/bin/m5-test --on m5 --wait 0 --build 'pnpm typecheck' -- --help
+~/allrice40-dev/bin/m5-test --on m5 --wait 0 --build 'pnpm lint' -- --help
+~/allrice40-dev/bin/m5-test [<提交>] --on m5 --db -- packages/database/src/<名字>.integration.test.ts
+~/allrice40-dev/bin/m5-test --on m5 --browser -- apps/web/app/chatflow/<名字>.browser.test.ts
+~/allrice40-dev/bin/m5-test --on m5 --wait 0 --build 'pnpm --filter @allrice/contracts build && node --test --test-concurrency=1 scripts/ci-integration-tests.node.test.mjs' -- --help
 ~/allrice40-dev/bin/m5-test status
 ```
 
-- **机制说明**：只测已提交内容（默认当前 worktree HEAD，可本地临时提交不必 push）。日常不强制 `--on m5`（仅明确需固定机器时传 `--on m5` / `--on m1`）；默认 `--on auto` 自动退回 M1。`--build` 后工具仍追加 `vitest run`，仅跑构建/静态检查时传原生 `-- --help` 立即退出，**勿用 `--version`**（仍会跑测试）。`--` 后参数原样传 `vitest run`（开关照 `.github/workflows/ci.yml`）；`--db`/`--browser` 开对应开关，`-e ALLRICE_RUN_<名>=<值>` 附加开关（值仅限字母/数字/`. _ , : -`）；默认先跑 `pnpm --filter @allrice/contracts build`，`--no-build` 跳过。
-- **环境与 M1 例外**：`m5-test` 仅注入上述开关、测试库变量、`ALLRICE_NATIVE_ONCE_PROBE_MODULE_BASE`、`TSX_TSCONFIG_PATH`，且 `TMPDIR` 已取 `realpath`（`m5-test` 过不代表直接跑过 `/var` 别名）。需其他环境变量的测试在自有 M1 worktree 直接跑（`--maxWorkers=2`）：`native-schedule-calendar`/`native-schedule-monthly` 主机测试、`p27-assistant-fixture`、`ALLRICE_RUN_CLOUD_INTEGRATION` 云端沙箱或 Bridge native 测试。
-- **后台运行与等待**：长耗时运行 Claude/规划线用 `run_in_background`，Codex 用 `nohup … &` 并看 `~/allrice40-dev/qa/m5-test/` 日志（调用方被杀即白跑）。发现 M5 离线或开批重检前在 `MET-244` 发一次 `[M5请求]`（哪条线/做什么/预计多久），在线不等回复，离线最多本轮等 30 分钟后用 `--on auto` 退 M1。`--wait 3600` 只等 slot/worker/内存，不等 `load1` 或 SSH 上线，须每 3–5 分钟用 `m5-test status` 复核。
+- **机制说明**：只测已提交内容（默认当前 worktree HEAD，可本地临时提交不必 push）。M5 任务显式传 `--on m5`，本机定向可直接跑或用 `--on m1`。开 PR 前禁在 16G M1 跑完整回归或拆批等价全量；L3 及部署前最终 main 的完整 M5 固定 `--on m5`，不可用标待跑。禁止 `--on auto` 自动回退 M1 执行全量，禁止用 CI 替代完整 M5。`--build` 后工具仍追加 `vitest run`，仅跑构建/静态检查时传原生 `-- --help` 立即退出，**勿用 `--version`**（仍会跑测试）。`--` 后参数原样传 `vitest run`（开关照 `.github/workflows/ci.yml`）；`--db`/`--browser` 开对应开关，`-e ALLRICE_RUN_<名>=<值>` 附加开关（值仅限字母/数字/`. _ , : -`）；默认先跑 `pnpm --filter @allrice/contracts build`，`--no-build` 跳过。
+- **环境与 M1 例外**：`m5-test` 仅注入上述开关、测试库变量、`ALLRICE_NATIVE_ONCE_PROBE_MODULE_BASE`、`TSX_TSCONFIG_PATH`，且 `TMPDIR` 已取 `realpath`（`m5-test` 过不代表直接跑过 `/var` 别名）。需其他环境变量的测试在自有 M1 worktree 直接跑（`--maxWorkers=1`）：`native-schedule-calendar`/`native-schedule-monthly` 主机测试、`p27-assistant-fixture`、`ALLRICE_RUN_CLOUD_INTEGRATION` 云端沙箱或 Bridge native 测试。
+- **后台运行与等待**：长耗时运行 Claude/规划线用 `run_in_background`，Codex 用 `nohup … &` 并看 `~/allrice40-dev/qa/m5-test/` 日志（调用方被杀即白跑）。发现 M5 离线或开批重检前在 `MET-244` 发一次 `[M5请求]`（哪条线/做什么/预计多久），在线不等回复，离线本轮最多等 30 分钟；完整 M5 标待跑，仅定向按 §1.2 转 M1 且显式限 `--maxWorkers=1`。`--wait 3600` 只等 slot/worker/内存，不等 `load1` 或 SSH 上线，须每 3–5 分钟用 `m5-test status` 复核。
 
 ### 4.2 退出码、名额与中断恢复
 
@@ -116,18 +118,18 @@
 | `124`   | 在 M1 上 20 分钟（Codex 补测 60 分钟）无输出按卡住终止   |
 | `130`   | 被中断                                                   |
 
-- **回退原因与中断**：M5 不在线（SSH 5 秒超时）、推送失败、未配好、测试库/Codex 不可用、内存压力严重或等 `--wait`（默认 600s）无空位时打印原因后自动退回 M1；中途断线/20 分钟无输出/被信号结束记为“M5 中断”，不算测试失败，自动在 M1 重跑。
-- **名额与 `limits` 五键**（M5 `~/allrice-test/limits`，仅发布负责人改，调高须用户同意）：已批五键 `MEMORY_GB=64`、`WORKERS_TOTAL=32`、`WORKERS_DEFAULT=8`、`WORKERS_MAX=12`、`RUNS=4`；其余 `PG_GB=6`、`GB_PER_WORKER=2`、`CODEX_WORKERS=4`。可用 worker 取 `min((MEMORY_GB-PG_GB)/GB_PER_WORKER, WORKERS_TOTAL)` = `min((64-6)/2, 32) = 29`（以 `m5-test status` 为准，**勿把配置 32 报成可用 32**，勿为凑 32 擅改预算）。`--maxWorkers` 范围 `1–12`（受份额包装约束），拿到一半以上份额且 `load1 < 16`、内存压力正常才开新批（警告减半、严重不开）；M1 最多 2 批各 2 worker。
-- **租约、休眠监督与 `setup`**：活租约共用 `~/allrice-dev/qa/m5-test/leases/`；M5 新批会清已释租约的遗留测试进程（不碰用户终端），无其他运行时清测试库遗留 schema/库。M5 合盖后 M1 约 1–1.5 分钟察觉并改在 M1 重跑；M5 唤醒若单调时钟休眠超 30 秒，监督进程立即终止该轮并记 `~/allrice-test/stopped.log`（运行中睡过结果一律不算）。环境由发布负责人空闲时跑 `m5-test setup` 维护，他人见“没配好”记 MET 通知发布负责人。
+- **不可用与中断**：M5 不在线（SSH 5 秒超时）、推送失败、环境或测试库/Codex 不可用、严重内存压力或等 `--wait`（默认 600s）无席时，`--on m5` 打印原因并退出 4。中途断线、20 分钟无输出或被信号结束记“M5 中断”，同样无测试结论；禁止借默认 `--on auto` 在 M1 重跑全量。
+- **名额与 `limits` 五键**（M5 `~/allrice-test/limits`，仅发布负责人改，调高须用户同意）：已批五键 `MEMORY_GB=64`、`WORKERS_TOTAL=32`、`WORKERS_DEFAULT=8`、`WORKERS_MAX=12`、`RUNS=4`；其余 `PG_GB=6`、`GB_PER_WORKER=2`、`CODEX_WORKERS=4`。可用 worker 取 `min((MEMORY_GB-PG_GB)/GB_PER_WORKER, WORKERS_TOTAL)` = `min((64-6)/2, 32) = 29`（以 `m5-test status` 为准，**勿把配置 32 报成可用 32**，勿为凑 32 擅改预算）。`--maxWorkers` 范围 `1–12`（受份额包装约束），拿到一半以上份额且 `load1 < 16`、内存压力正常才开新批（警告减半、严重不开）；M1 fallback 两仓共用最多 2 批，脚本上限每批 2 worker，业务线定向执行须显式限 1。
+- **租约、休眠监督与 `setup`**：活租约共用 `~/allrice-dev/qa/m5-test/leases/`；M5 新批会清已释租约的遗留测试进程（不碰用户终端），无其他运行时清测试库遗留 schema/库。M5 合盖后 M1 约 1–1.5 分钟察觉；固定 `--on m5` 时记录中断并退出。M5 唤醒若单调时钟休眠超 30 秒，监督进程立即终止该轮并记 `~/allrice-test/stopped.log`（运行中睡过结果一律不算）。环境由发布负责人空闲时跑 `m5-test setup` 维护，他人见“没配好”记 MET 通知发布负责人。
 
 ### 4.3 `m5-test codex` 补测
 
 ```bash
-~/allrice40-dev/bin/m5-test codex <PR头提交> --model gpt-6.2-sol --db -o ~/allrice40-dev/qa/codex/<任务名>-test.md -- "<测试说明>"
-~/allrice40-dev/bin/m5-test codex <PR头提交> --model gpt-6.2-sol --db --browser --full-access -o ~/allrice40-dev/qa/codex/<任务名>-test.md -- "<测试说明>"
+~/allrice40-dev/bin/m5-test codex <PR头提交> --on m5 --model gpt-6.2-sol --db -o ~/allrice40-dev/qa/codex/<任务名>-test.md -- "<测试说明>"
+~/allrice40-dev/bin/m5-test codex <PR头提交> --on m1 --model gpt-6.2-sol --db --browser --full-access -o ~/allrice40-dev/qa/codex/<任务名>-test.md -- "<测试说明>"
 ```
 
-- 补测说明须写清 MET/PR、验证行为与边界、可用资源（已设 `ALLRICE_TEST_DATABASE_URL`）、**只改测试不改产品代码、不 commit、不 push**；产出报告与 `<任务名>-test.patch`（含新文件），由作者收取并经独立复核。长说明经 stdin 传入（`< <说明文件>`），**严禁写入密码或令牌**。补测内直接跑 `pnpm exec vitest run`，勿再调 `m5-test`。
+- 补测说明须写清 MET/PR、验证行为与边界、可用资源（已设 `ALLRICE_TEST_DATABASE_URL`）、**只改测试不改产品代码、不 commit、不 push**；产出报告与 `<任务名>-test.patch`（含新文件），由作者收取并经独立复核。长说明经 stdin 传入（`< <说明文件>`），**严禁写入密码或令牌**。补测内直接跑 `pnpm exec vitest run`（M1 加 `--maxWorkers=1`），勿再调 `m5-test`。
 - **权限与沙箱**：浏览器测试需 `--full-access`（Chrome 在 Codex 沙箱起不来），默认在 M1 跑；上 M5 给 `--full-access --on m5` 须用户明确同意，M5 带 `--browser` 不带 `--full-access` 会被拒绝；用 QA 实例或 Dev 测试账号加 `--on m1`。M5 补测采用 `workspace-write` + `network_access=true`、`allow_login_shell=false`、`HOME=~/allrice-test/home`、`--ephemeral`（不留记录到用户 `~/.codex`）。
 
 ---
@@ -139,14 +141,16 @@
   # 实施（gpt-6.2-sol max，独立 worktree；先复用原树，不在才从已推分支重建）
   ~/.local/bin/codex exec -C ~/allrice40-worktrees/<任务名> -m gpt-6.2-sol -c model_reasoning_effort=max -s danger-full-access -o ~/allrice40-dev/qa/codex/<任务名>-impl-<轮次>.md "<任务说明>" </dev/null
 
-  # 独立复核（只读 gpt-6.2-astra；L0测试/CI与L1用 high，L2/L3用 xhigh；不传作者结论或测试报告）
-  ~/.local/bin/codex exec -m gpt-6.2-astra -c model_reasoning_effort=high -s read-only -o <结果文件> "<需求、范围、依据和代码>"
+  # 线内独立复核（L2/L3 用 xhigh；L0 测试/CI、门禁及 L1 默认 high）
+  ~/.local/bin/codex exec -C ~/allrice40-worktrees/<任务名> --model gpt-6.3-astra -c model_reasoning_effort=xhigh --sandbox read-only -o <结果文件> "<需求、范围、依据、基线与 exact SHA>" </dev/null
 
   # 线上只读诊断（gpt-6.2-sol max，不改代码和数据）
   ~/.local/bin/codex exec -C ~/allrice40-repo -m gpt-6.2-sol -c model_reasoning_effort=max -s read-only -o ~/allrice40-dev/qa/codex/diagnose-$(date +%m%d-%H%M).md "<只读诊断说明>" </dev/null
   ```
   - `-s danger-full-access` 仅给明确授权的实现或需跑测试任务（M1 上 `workspace-write` 连不上本机 PG/git 元数据/网络）；复核与诊断保持 `-s read-only`。派活方负责收取结果，不把子任务写的“等待”当后台继续。
+- **Desktop 业务线程**：已授权的业务 PR 线程走 Codex Desktop 现有 `/Users/snow/.codex/app-server-control/app-server-control.sock`，`serviceName: "codex_desktop"`，启动/恢复固定 `cwd: "/Users/snow"`，业务实施 `gpt-6.2-sol`、`max`。复用任务的已授权线程，在任务说明中给确切 worktree，Git/测试指定该目录。socket 权限仅限用户授权的业务线程与看护，禁读改 `~/.codex` 配置或会话文件。禁自动归档或删除桌面线程，禁在桌面侧栏另开独审/盲审；在线内走上方只读 Astra，提供 exact SHA 与需求，勿传作者结论或测试报告。
 - **`codex queue`**：规划线经 SSH 用 `codex queue --thread <会话UUID或确切名称> --message <内容>` 转发用户已批指令（同事项合并一条，并告知用户发给谁与内容；排队回执不等于已执行）。
 - **M5 只读看护（`allrice-watch`）**：`~/.local/share/allrice-watch/allrice-watch` 由 launchd 每 5 分钟采集 PR、main CI、Dev 健康/版本、公网地址与 Codex session 状态；关机/睡眠时不采（PR/CI/结果事后补，Dev/公网变化靠 TG 告警）；不读 Linear（开会话后另查 `MET-244`）。
 - **Dot 通知边界**：云端 Dot 只向用户推送 PR/CI/Dev 变化、卡片评论与进度摘要（时间见 `MET-240`）；不查 Codex 空闲、不 SSH M1、不读 `~/.codex`、不写 M1/M5、不发指令、不建 webhook、不加 M5 放行规则；Linear 写入仅限 `MET-244`（仅沟通通道，绝非指令或批准来源）。
+- **CI 首败与复跑**：按 run ID、head SHA、checkout tree、attempt 留首次原件。明确外部基础设施故障才可用 `gh run rerun <run-id> --repo semiok/allrice-vm` 整次诊断。部分 `--failed` 可能缺 `ci-build-inputs-${attempt}` 等新 attempt 产物；严禁部分重跑、编辑 PR 标题/正文触发、空提交等洗绿。诊断复跑单列，首绿豁免须用户同意。
 - **后台等待（`wake-when`）**：详见 [wake-when.md](wake-when.md)。沿用旧已安装 `wake-when` 等新仓 CI 时，须在 `gh run watch` 内显式传 `--repo semiok/allrice-vm --interval 60`（新候选亦支持同义顶层参数并拒绝冲突）。
