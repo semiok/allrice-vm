@@ -55,6 +55,10 @@ import {
   readArtifactBrowserVerification,
   reserveDEntryBrowserRun,
   readDEntryRunInputFile,
+  readDEntryReturnFileProofs,
+  readSkillDispatchFence,
+  matchesSkillDispatchFence,
+  RuntimePolicyError,
   revokeSession,
   runtimePolicyDigest,
   setRuntimePolicyControls,
@@ -3727,6 +3731,22 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         select,
         vocationalManagedTools,
       );
+      const science = skills.find(
+        ({ name }) => name === 'scientific-analysis',
+      )!;
+      await manageOfficialVocationalSkill(
+        f.context,
+        {
+          ...selection,
+          installationId: science.id,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          operation: 'enable',
+          instanceId: f.a.employeeInstanceId,
+        },
+        select,
+        vocationalManagedTools,
+      );
       async function uploadNote(text: string) {
         const content = Buffer.from(text);
         const objectId = randomUUID();
@@ -3913,6 +3933,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           authority,
           readPrompt: async () => null,
           async prepareLock() {
+            const fence = await readSkillDispatchFence(f.a, signal, db);
             const preference = {
               snapshot: { enabled: true, revision: 1 },
               mutationVersion: readTeamTaskEmployeeVersion(f.a),
@@ -3930,6 +3951,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 false,
                 locked,
               );
+              if (!(await matchesSkillDispatchFence(f.a, fence, active, tx)))
+                throw new RuntimePolicyError(
+                  'd_entry_tool_authority_unavailable',
+                );
             };
             return lock;
           },
@@ -4114,12 +4139,61 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           await db`update allrice_d_entry_task_queue set input=${db.json(input)} where id=${runId}`;
         }
       }
+      async function testRevisionRecovery(parentObjectId: string) {
+        const args = {
+          fileName: label + '-report',
+          format: 'docx',
+          content: 'Revised total 43',
+          parentObjectId,
+        };
+        const original = await call('workspace.export.create', args).pending;
+        expect(original.outcome).toBe('result');
+        const artifact = JSON.parse(original.text);
+        expect(artifact.version).toBe(2);
+        const countObjects = async () => {
+          const [row] = await db<{ count: number }[]>`
+            select count(*)::int as count from allrice_storage_objects
+            where organization_id=${organizationId} and workspace_id=${workspaceId}`;
+          return row!.count;
+        };
+        const totalObjects = await countObjects();
+        await db`insert into allrice_storage_quotas(organization_id,workspace_id,limit_bytes)
+          select ${organizationId},${workspaceId},sum(size_bytes)
+          from allrice_storage_objects where organization_id=${organizationId} and workspace_id=${workspaceId}
+            and state<>'deleted'`;
+        try {
+          const retry = call('workspace.export.create', args);
+          expect(JSON.parse((await retry.pending).text)).toMatchObject({
+            objectId: artifact.objectId,
+            versionId: artifact.versionId,
+          });
+          expect(await countObjects()).toBe(totalObjects);
+          confirmedWorkspaceExportCalls.push({ turn: 2, callId: retry.callId });
+        } finally {
+          await db`delete from allrice_storage_quotas where organization_id=${organizationId} and workspace_id=${workspaceId}`;
+        }
+      }
+      async function testFileWithdrawal(id: string) {
+        expect(
+          await db.begin((tx) =>
+            readDEntryReturnFileProofs(tx, f.a, [id], true),
+          ),
+        ).toEqual([id]);
+        await db`update allrice_storage_objects set retention_until=clock_timestamp() where id=${selected.objectId}`;
+        expect(
+          await db.begin((tx) =>
+            readDEntryReturnFileProofs(tx, f.a, [id], true),
+          ),
+        ).toEqual([]);
+      }
       return {
         call,
         countPublished,
         confirmedWorkspaceExportCalls,
         revokeSkill,
         revokeTeam,
+        testRevisionRecovery,
+        testFileWithdrawal,
         rejectForgedReturn,
         selected: selected.objectId,
         unrelated: unrelated.objectId,
@@ -4145,14 +4219,20 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           );
         }
         expect(await scoped.countPublished()).toBe(0);
-        expect(
-          await scoped.call('workspace.document.read', {
-            objectId: scoped.selected,
-          }).pending,
-        ).toMatchObject({
+        const selected = await scoped.call('workspace.document.read', {
+          objectId: scoped.selected,
+        }).pending;
+        expect(selected).toMatchObject({
           outcome: 'result',
           text: expect.stringContaining('Lead input selected for ' + label),
+          skillSource: { returnFileProofId: expect.any(String) },
         });
+        if (
+          selected.outcome !== 'result' ||
+          !selected.skillSource?.returnFileProofId
+        )
+          throw Error('Expected an exact document history proof');
+        await scoped.testFileWithdrawal(selected.skillSource.returnFileProofId);
         expect(
           await scoped.call('workspace.document.read', {
             objectId: scoped.unrelated,
@@ -4203,6 +4283,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               callId: retry.callId,
             });
             if (label === 'S1') otherTenantFile = artifact.objectId;
+            await scoped.testRevisionRecovery(artifact.objectId);
           } else {
             scoped.confirmedWorkspaceExportCalls.push({
               turn: 2,
@@ -4210,7 +4291,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             });
           }
         }
-        expect(await scoped.countPublished()).toBe(4);
+        expect(await scoped.countPublished()).toBe(5);
       }
       const foreign = await second
         .call('workspace.document.read', { objectId: otherTenantFile })
@@ -4220,15 +4301,6 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         code: 'TOOL_RESOURCE_UNAVAILABLE',
       });
       expect(JSON.stringify(foreign)).not.toContain(otherTenantFile);
-      await first.revokeSkill();
-      const revokedSkill = await first.call('workspace.skill.read', {
-        skill: 'operations-review',
-        path: 'references/delivery.md',
-      }).pending;
-      expect(revokedSkill).toMatchObject({
-        outcome: 'rejected',
-        code: 'TOOL_SKILL_NOT_AVAILABLE',
-      });
       const put = LocalStorageAdapter.prototype.put;
       const pendingWrite = vi
         .spyOn(LocalStorageAdapter.prototype, 'put')
@@ -4238,7 +4310,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         ) {
           const written = await put.apply(this, args);
           // Revocation commits after reservation and staging, before final publication.
-          await first.revokeTeam();
+          await first.revokeSkill();
           return written;
         });
       try {
@@ -4257,8 +4329,28 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
       } finally {
         pendingWrite.mockRestore();
       }
-      expect(await first.countPublished()).toBe(4);
-      expect(await second.countPublished()).toBe(4);
+      expect(await first.countPublished()).toBe(5);
+      expect(await second.countPublished()).toBe(5);
+      const revokedSkill = await first.call('workspace.skill.read', {
+        skill: 'operations-review',
+        path: 'references/delivery.md',
+      }).pending;
+      expect(revokedSkill).toMatchObject({
+        outcome: 'rejected',
+        code: 'TOOL_SKILL_NOT_AVAILABLE',
+      });
+      await first.revokeTeam();
+      expect(
+        await first.call('workspace.export.create', {
+          format: 'markdown',
+          fileName: 'team revoked',
+          content: 'must not publish',
+        }).pending,
+      ).toMatchObject({
+        outcome: 'rejected',
+        code: 'EXPORT_AUTHORITY_UNAVAILABLE',
+      });
+      expect(await first.countPublished()).toBe(5);
     } finally {
       gates.forEach((gate, index) => vi.stubEnv(gate, before[index]));
     }

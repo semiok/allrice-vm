@@ -145,7 +145,11 @@ export type NativeMemoryToolResult =
   | Readonly<{
       outcome: 'result' | 'unknown';
       text: string;
-      skillSource?: { name: string; revision: string };
+      skillSource?: {
+        name: string;
+        revision: string;
+        returnFileProofId?: string;
+      };
     }>
   | NativeToolInputRejection;
 export type PublishNativeMemoryCall<

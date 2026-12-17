@@ -57,6 +57,7 @@ export const AccountGuestReadSessionRequestSchema = z.strictObject({
     .strictObject({
       id: nativeId,
       peers: z.array(z.uuid()).optional(),
+      returnFileProofIds: z.array(z.uuid()).min(1).max(512).optional(),
       vocational: z
         .union([z.literal(true), z.literal('projection')])
         .optional(),

@@ -3244,12 +3244,6 @@ export function installAccountEmployeeToolGuard(
               ?.inspect(request.sessionId, signal)
           )?.events
         : undefined);
-    if (events)
-      request = redactAccountToolDenials(
-        request,
-        events,
-        'Error: ' + unavailable,
-      );
     const readTeamReturn = options.teamReturnHistory;
     const teamReturn =
       !special && !request.purpose && agent
@@ -3291,6 +3285,19 @@ export function installAccountEmployeeToolGuard(
           returnReplies.add(event.data.message.id);
       }
     }
+    let toolFeedback: readonly string[] | undefined;
+    if (events)
+      request = redactAccountToolDenials(
+        request,
+        events,
+        'Error: ' + unavailable,
+        {
+          replies: returnReplies,
+          accept(text) {
+            toolFeedback = text;
+          },
+        },
+      );
     const filterDerivedHistory = Boolean(
       special || turn === 'mixed' || vocationalReturn,
     );
@@ -3331,6 +3338,20 @@ export function installAccountEmployeeToolGuard(
           ((!special && readTeamReturn?.(agent)) || undefined)?.notice.id
       )
         throw Error(unavailable);
+      if (toolFeedback)
+        outgoing = {
+          ...outgoing,
+          messages: [
+            ...outgoing.messages,
+            {
+              role: 'user',
+              content: toolFeedback.map((text) => ({
+                type: 'text' as const,
+                text,
+              })),
+            },
+          ],
+        };
       return (
         failures?.projectRequest(
           agent,
@@ -4345,6 +4366,7 @@ export async function installAccountEmployeeTools(
     prepareSkillHistory: skillLoads.prepareHistory,
     observeSkillLoadContext: skillLoads.observeContext,
     recordSkillResource: skillLoads.recordSkillResource,
+    recordAccountToolDenial: input.appendSkillHistory,
     hasManagedWebSearch: registry.hasManagedWebSearch,
     hasScienceProxy: registry.hasScienceProxy,
   };

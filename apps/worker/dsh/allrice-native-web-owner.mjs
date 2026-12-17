@@ -1182,6 +1182,7 @@ export function observeNativePrompts(
   lifetime,
   capture,
   recordSkillResource,
+  recordAccountToolDenial,
 ) {
   const observers = new Map();
   const sources = new Map();
@@ -1776,6 +1777,16 @@ export function observeNativePrompts(
         observers.has(observer.id) &&
         (vocational || currentMemoryTools(attempt.memoryToolWitness))
       ) {
+        const recordRejection = (feedback) => {
+          if (attempt.teamReturn && vocational)
+            recordAccountToolDenial?.(session, {
+              version: 1,
+              phase: 'tool-denial',
+              assistantSeq: attempt.assistantSeq,
+              callSeq: call.sequence,
+              feedback,
+            });
+        };
         if (!inputRejection) {
           const unknownOutcome = vocationalDispatched && !vocationalReadOnly;
           const text = unknownOutcome
@@ -1783,6 +1794,7 @@ export function observeNativePrompts(
             : vocationalDispatched
               ? '本次只读工具暂不可用。'
               : '本次职业工具调用未通过执行前校验，请核对后再试。';
+          if (!vocationalDispatched) recordRejection(text);
           return {
             ...result,
             error: {
@@ -1815,6 +1827,12 @@ export function observeNativePrompts(
               .sort()
               .slice(0, 16)
           : [];
+        if (code !== 'TOOL_OUTCOME_UNKNOWN')
+          recordRejection(
+            resourceReceipt
+              ? '本次资料读取未执行。请核对当前技能与资源路径后再尝试。'
+              : text,
+          );
         const content = [{ type: 'text', text: 'Error: ' + text }];
         if (resourceReceipt === inputRejection)
           recordSkillResource?.(
@@ -3952,6 +3970,7 @@ export function applyNativeWebOwner(
             signal,
             current,
             account?.recordSkillResource,
+            account?.recordAccountToolDenial,
           );
           if (modelAdapter.vocationalTools?.length) {
             if (!account?.setVocationalTools)
@@ -4646,6 +4665,7 @@ export function applyNativeWebOwner(
                 !selection.teamGrantEpoch &&
                 !selection.teamHistorySubjects &&
                 !selection.teamHistoryReturns &&
+                !selection.returnFileProofIds &&
                 !selection.brandMediaGrant &&
                 !selection.brandMediaHistory
               ) {

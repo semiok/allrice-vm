@@ -1,10 +1,15 @@
 import {
   decodeEmployeeFileMention,
   StorageObjectSchema,
+  type DEntryEmployeeSessionBinding,
   UuidSchema,
 } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
 import { vocationalInputSource } from './d-entry-vocational-input.ts';
+import {
+  withDEntryDataAction,
+  type DEntryDataAction,
+} from './d-entry-data-action.ts';
 import type { DEntryToolOperationClaim } from './d-entry-tool-operation-claim.ts';
 import { RuntimePolicyError } from './runtime-policy-digest.ts';
 import { z } from 'zod';
@@ -18,6 +23,12 @@ const queuedContent = z.object({
 });
 
 export async function readDEntryRunInputFile(
+  ...args: Parameters<typeof readRunInputSource>
+) {
+  return (await readRunInputSource(...args)).object;
+}
+
+async function readRunInputSource(
   tx: TransactionSql,
   runId: string,
   claim: Pick<
@@ -32,8 +43,8 @@ export async function readDEntryRunInputFile(
   // A disclosed member's published delivery is useable in the return only
   // within this workspace. The Team authority has pinned these roots.
   if (teamReturn?.memberIds.length) {
-    const [member] = await tx<{ thread_id: string }[]>`
-      select q.thread_id from allrice_d_entry_task_queue q
+    const [member] = await tx<{ thread_id: string; run_id: string }[]>`
+      select q.thread_id,q.id as run_id from allrice_d_entry_task_queue q
       join allrice_workbench_artifacts a on a.run_id=q.id
         and a.organization_id=q.organization_id and a.workspace_id=q.workspace_id and a.owner_id=q.person_id
       join allrice_deliverable_versions v on v.id=a.version_id and v.session_id=q.thread_id
@@ -47,21 +58,27 @@ export async function readDEntryRunInputFile(
         and v.object_id=${input.objectId} and v.platform_test_run_id is null
       order by q.id limit 1 for share of q,a,v`;
     if (member)
-      return readDEntryOperationInputFile(
-        tx,
-        { ...session, threadId: member.thread_id },
-        input,
-      );
+      return {
+        object: await readDEntryOperationInputFile(
+          tx,
+          { ...session, threadId: member.thread_id },
+          input,
+        ),
+        threadId: member.thread_id,
+        artifactRunId: member.run_id,
+      };
   }
   const object = await readDEntryOperationInputFile(tx, session, input);
-  const [output] =
-    await tx`select a.version_id from allrice_workbench_artifacts a
+  const [output] = await tx<
+    { run_id: string }[]
+  >`select a.run_id from allrice_workbench_artifacts a
     join allrice_deliverable_versions v on v.id=a.version_id and v.session_id=${session.threadId}
       and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id and v.owner_id=a.owner_id
     where a.run_id=any(${[runId, inputRunId]}::uuid[]) and a.organization_id=${session.organizationId}
       and a.workspace_id=${session.workspaceId} and a.owner_id=${session.personId}
       and v.object_id=${object.id} for share of a,v`;
-  if (output) return object;
+  if (output)
+    return { object, threadId: session.threadId, artifactRunId: output.run_id };
   const [task] = await tx<
     { input: unknown; native_message_id: string | null }[]
   >`select input,native_message_id from allrice_d_entry_task_queue
@@ -85,7 +102,8 @@ export async function readDEntryRunInputFile(
           objectId: object.id,
           checksum: object.checksum,
         })}`;
-    if (adoptedUpload) return object;
+    if (adoptedUpload)
+      return { object, threadId: session.threadId, artifactRunId: null };
   }
   const content = queuedContent.safeParse(task?.input);
   const selected =
@@ -104,7 +122,108 @@ export async function readDEntryRunInputFile(
         }),
     );
   if (!selected) throw new RuntimePolicyError('cloud_input_not_authorized');
-  return object;
+  return { object, threadId: session.threadId, artifactRunId: null };
+}
+
+const returnFileSource = {
+  source: 'dsh-native-tool-operation-v1',
+  kind: 'return-document',
+} as const;
+
+/** Register the exact file backing a delivered result on the authorized Run.
+ * The model receives an opaque history pin rather than another file authority. */
+export function recordDEntryReturnFileProof(
+  tx: TransactionSql,
+  action: DEntryDataAction,
+  input: { objectId: string; checksum: string },
+) {
+  const { runId, claim } = action;
+  if (!claim.teamReturn)
+    throw new RuntimePolicyError('d_entry_tool_authority_unavailable');
+  const { organizationId, workspaceId, personId, threadId, nativeSessionId } =
+    claim.session;
+  return withDEntryDataAction(
+    tx,
+    action,
+    'workspace.document.read',
+    async () => {
+      const source = await readRunInputSource(tx, runId, claim, input);
+      const [receipt] = await tx<{ id: string }[]>`
+      insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
+      select ${organizationId},${workspaceId},${runId},coalesce(max(sequence)+1,0),'harness.native',
+        ${tx.json({
+          ...returnFileSource,
+          ownerId: personId,
+          threadId,
+          nativeSessionId,
+          objectId: source.object.id,
+          checksum: source.object.checksum,
+          fileThreadId: source.threadId,
+          artifactRunId: source.artifactRunId,
+          witnessId: claim.witnessId,
+        })}
+      from allrice_run_events where run_id=${runId} returning id`;
+      return receipt!.id;
+    },
+    true,
+  );
+}
+
+/** Check the exact backing relation and immutable object in one batch.
+ * Team and skill lineage are checked independently by their existing fences. */
+export async function readDEntryReturnFileProofs(
+  tx: TransactionSql,
+  session: DEntryEmployeeSessionBinding,
+  ids: readonly string[],
+  lock = false,
+) {
+  if (!ids.length || session.parentNativeSessionId !== null) return [];
+  const rows = await tx<{ id: string }[]>`
+    with proofs as materialized (
+      select event.id,event.organization_id,event.workspace_id,event.payload
+      from allrice_run_events event
+      where event.id=any(${[...ids]}::uuid[])
+        and event.organization_id=${session.organizationId} and event.workspace_id=${session.workspaceId}
+        and event.event_type='harness.native'
+        and event.payload @> ${tx.json({
+          ...returnFileSource,
+          ownerId: session.personId,
+          threadId: session.threadId,
+          nativeSessionId: session.nativeSessionId,
+        })}
+    )
+    select event.id from proofs event
+    join allrice_storage_objects o on o.id=(event.payload->>'objectId')::uuid
+      and o.organization_id=event.organization_id and o.workspace_id=event.workspace_id
+      and o.owner_id=${session.personId} and o.checksum=event.payload->>'checksum'
+      and o.state='ready' and o.deleted_at is null and o.immutable
+      and (o.retention_until is null or o.retention_until>clock_timestamp())
+    join allrice_chat_sessions s on s.id=(event.payload->>'fileThreadId')::uuid
+      and s.organization_id=o.organization_id and s.workspace_id=o.workspace_id
+      and s.owner_id=o.owner_id and s.archived_at is null and s.execution_generation='4.0'
+    where (
+        (event.payload->>'artifactRunId' is null and o.category='uploads' and exists (
+          select 1 from allrice_file_references f where f.object_id=o.id and f.session_id=s.id
+            and f.organization_id=o.organization_id and f.workspace_id=o.workspace_id and f.owner_id=o.owner_id
+          ${lock ? tx`for share of f` : tx``}))
+        or exists (
+          select 1 from allrice_deliverable_versions v
+          where v.object_id=o.id and v.session_id=s.id and v.owner_id=o.owner_id
+            and v.organization_id=o.organization_id and v.workspace_id=o.workspace_id
+            and v.platform_test_run_id is null
+            and (event.payload->>'artifactRunId' is null or exists (
+              select 1 from allrice_workbench_artifacts a where a.version_id=v.id
+                and a.run_id=(event.payload->>'artifactRunId')::uuid
+                and a.organization_id=o.organization_id and a.workspace_id=o.workspace_id and a.owner_id=o.owner_id
+              ${lock ? tx`for share of a` : tx``}))
+          ${lock ? tx`for share of v` : tx``})
+      )
+      and not exists(select 1 from allrice_company_asset_revisions r where r.snapshot_object_id=o.id)
+      and not exists(select 1 from allrice_knowledge_revisions r where r.file_object_id=o.id)
+      and not exists(select 1 from allrice_company_asset_materials m where m.object_id=o.id)
+      and not exists(select 1 from allrice_company_run_assets r where r.material_object_id=o.id)
+    order by o.id,event.id ${lock ? tx`for share of o,s` : tx``}`;
+  return rows.map(({ id }) => id);
 }
 
 /** Cloud input objects must belong to the admitted thread. A private object

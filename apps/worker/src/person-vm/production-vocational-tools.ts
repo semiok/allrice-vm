@@ -12,6 +12,7 @@ import {
 import {
   ArtifactReviewError,
   readDEntryWorkspaceExportRecovery,
+  recordDEntryReturnFileProof,
   browserControlEnabled,
   DataAccessError,
   getDatabase,
@@ -1139,10 +1140,42 @@ export async function executeVocationalCall(input: {
       outcome: 'unknown' as const,
       text: 'The result exceeded the delivery limit. Check the original operation before retrying.',
     };
+  const returnFileProofId =
+    returnAction &&
+    tool.ref === 'workspace.document.read' &&
+    result &&
+    typeof result === 'object' &&
+    'source' in result &&
+    result.source &&
+    typeof result.source === 'object' &&
+    'objectId' in result.source &&
+    typeof result.source.objectId === 'string' &&
+    'checksum' in result.source &&
+    typeof result.source.checksum === 'string'
+      ? await db
+          .begin((tx) =>
+            recordDEntryReturnFileProof(
+              tx,
+              returnAction,
+              result.source as { objectId: string; checksum: string },
+            ),
+          )
+          .catch(report('delivery'))
+      : undefined;
+  if (
+    returnAction &&
+    tool.ref === 'workspace.document.read' &&
+    !returnFileProofId
+  )
+    throw unavailable();
   const skillSource =
     personalResourceSource ??
     (resourceSource || admission.teamReturn
-      ? { name: publishedSkill.source.name, revision: publishedSkill.revision }
+      ? {
+          name: publishedSkill.source.name,
+          revision: publishedSkill.revision,
+          ...(returnFileProofId && { returnFileProofId }),
+        }
       : undefined);
   return {
     outcome: 'result' as const,

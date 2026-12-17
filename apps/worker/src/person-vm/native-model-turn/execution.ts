@@ -2263,7 +2263,7 @@ export function createProductionNativeModelExecution(
                 (!authorizeAccount || kind === 'session-title')) ||
               (wanted.subagentGrantEpoch &&
                 (!authorizeAccount || kind === 'session-title')) ||
-              (wanted.skillHistoryFence &&
+              ((wanted.skillHistoryFence || wanted.returnFileProofIds) &&
                 (!authorizeAccount || kind === 'session-title')) ||
               ((wanted.brandMediaGrant || wanted.brandMediaHistory) &&
                 (!authorizeAccount || kind !== 'assistant'))

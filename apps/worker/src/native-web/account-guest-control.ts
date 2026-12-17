@@ -1098,6 +1098,7 @@ export async function apply(ctx: Context, config: Configuration) {
     prepareSkillHistory,
     observeSkillLoadContext,
     recordSkillResource,
+    recordAccountToolDenial,
     hasManagedWebSearch,
     hasScienceProxy,
   } = await installAccountEmployeeTools(ctx, {
@@ -2659,9 +2660,32 @@ export async function apply(ctx: Context, config: Configuration) {
     admitMemoryTools,
     admitScienceProxyTool,
     prepareTeamModelRequest,
-    prepareSkillHistory,
+    prepareSkillHistory(
+      request: GenerateOptions,
+      signal: AbortSignal,
+      input: Parameters<typeof prepareSkillHistory>[2],
+    ) {
+      return prepareSkillHistory(request, signal, input, async (ids) => {
+        if (!request.sessionId) return [];
+        const response = await postAccountGuestControl(
+          config,
+          'read-session',
+          { id: request.sessionId, returnFileProofIds: ids },
+          signal,
+        );
+        if (!response.ok) {
+          await response.body?.cancel();
+          return [];
+        }
+        const { returnFileProofIds } = z
+          .object({ returnFileProofIds: z.array(z.uuid()) })
+          .parse(await response.json());
+        return returnFileProofIds;
+      });
+    },
     observeSkillLoadContext,
     recordSkillResource,
+    recordAccountToolDenial,
     pinTeamWritePreference: ant.pinWritePreference,
     subagentChildEpoch: subagentAuthority.childEpoch,
     setVocationalTools: vocational.tools.setVocationalTools,

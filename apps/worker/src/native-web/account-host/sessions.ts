@@ -12,6 +12,7 @@ import {
   getDatabase,
   prepareActiveOfficialSkillRead,
   readActiveOfficialSkills,
+  readDEntryReturnFileProofs,
   readCurrentPersonVmWakeEmployee,
   readDEntryActiveDelegationSessions,
   readDEntryEmployeeSessionOrigin,
@@ -195,10 +196,14 @@ export async function readAccountGuestSession(
       peer ? [peer.employeeInstanceId] : [],
     );
     const binding = session;
-    if (!request.vocational) return { binding, peerEmployeeIds };
-    return {
-      binding,
-      peerEmployeeIds,
+    const returnFiles = request.returnFileProofIds && {
+      returnFileProofIds: await readDEntryReturnFileProofs(
+        tx,
+        session,
+        request.returnFileProofIds,
+      ),
+    };
+    const vocational = request.vocational && {
       vocational: await readAccountGuestVocational(
         {
           ...input,
@@ -208,6 +213,7 @@ export async function readAccountGuestSession(
         tx,
       ),
     };
+    return { binding, peerEmployeeIds, ...returnFiles, ...vocational };
   };
   if (transaction) return read(transaction);
   // Load files before the SQL-only checkout. A catalog failure only matters

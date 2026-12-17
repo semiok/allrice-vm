@@ -18585,6 +18585,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         scope: unknown,
         lifetime: AbortSignal,
         capture: () => boolean,
+        recordSkillResource?: unknown,
+        recordAccountToolDenial?: unknown,
       ): ((value: unknown, req: { signal: AbortSignal }) => Response) & {
         attest(
           session: unknown,
@@ -18881,6 +18883,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
       const ready = ctx.get('allriceAccountGuestReady') as {
         allowsVocationalClaim(id: string): boolean;
+        recordAccountToolDenial: unknown;
         prepareTeamModelRequest(
           request: GenerateOptions,
           isTeamCompaction?: (
@@ -18896,6 +18899,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ctx,
         active,
         () => true,
+        undefined,
+        ready.recordAccountToolDenial,
       );
       const delegations = ownerModule.observeDelegatedInputs(
         ctx,
@@ -19401,6 +19406,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         activeObservers.push(reader);
         const sealedFacts: unknown[] = [];
         const resultText = 'fixture-export-receipt-only-from-sealed-handler';
+        const rejectedObjectId = randomUUID();
+        const rejectedReadId = ToolCallId(randomUUID());
+        const docTool = deliveryTools.find(
+          ({ ref }) => ref === 'workspace.document.read',
+        )!;
+        const correction = '请改用本任务已授权文件的标识。';
         const consume = (async () => {
           for (;;) {
             const { done, value } = await reader.read();
@@ -19416,7 +19427,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   action: 'memory-call-result',
                   ticket,
                   nativeRequestRef: null,
-                  result: { outcome: 'result', text: resultText },
+                  result:
+                    fact.name === docTool.name
+                      ? {
+                          outcome: 'rejected',
+                          code: 'TOOL_RESOURCE_UNAVAILABLE',
+                          text: correction,
+                        }
+                      : { outcome: 'result', text: resultText },
                 },
                 { signal: active },
               ).ok,
@@ -19438,6 +19456,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               }),
             },
             {
+              id: rejectedReadId,
+              name: docTool.name,
+              arguments: JSON.stringify({ objectId: rejectedObjectId }),
+            },
+            {
               id: blockedCallId,
               name: marketQuoteTool.name,
               arguments: JSON.stringify({ symbol: 'AAPL' }),
@@ -19448,18 +19471,20 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         owner.agent.send(returnNotice, 'next-turn', true);
         await owner.agent.whenIdle();
         await consume;
-        expect(sealedFacts).toEqual([
-          expect.objectContaining({
-            callId: exportedCallId,
-            teamReturn: expect.objectContaining({
+        expect(sealedFacts).toHaveLength(2);
+        for (const callId of [exportedCallId, rejectedReadId]) {
+          const exact = sealedFacts.find(
+            (fact) => (fact as { callId: string }).callId === callId,
+          );
+          expect(exact).toMatchObject({
+            callId,
+            teamReturn: {
               kind: 'team-return',
-              occurrence: expect.objectContaining({
-                messageId: returnNotice.id,
-              }),
-            }),
-          }),
-        ]);
-        expect(sealedFacts[0]).not.toHaveProperty('human');
+              occurrence: { messageId: returnNotice.id },
+            },
+          });
+          expect(exact).not.toHaveProperty('human');
+        }
         const outboundReturnTools = outboundToolNames.slice(returnRequestStart);
         expect(outboundReturnTools).toHaveLength(2);
         const expectedDelivery = deliveryTools.map(({ name }) => name).sort();
@@ -19475,6 +19500,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(subsequent).toContain(resultText);
         expect(subsequent).toContain('上一步有工具调用在执行前被拒绝');
         expect(subsequent).not.toContain('AAPL');
+        expect(subsequent).not.toContain(rejectedObjectId);
+        expect(subsequent).not.toContain(rejectedReadId);
+        expect(subsequent).toContain(correction);
         expect(
           owner.agent.session
             .snapshotEvents()

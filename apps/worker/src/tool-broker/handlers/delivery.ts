@@ -12,6 +12,8 @@ import {
   getDatabase,
   publishDEntryNativeData,
   readDEntryWorkspaceExportReceipt,
+  readDEntryWorkspaceExportRecovery,
+  withDEntryDataAction,
   stageDEntryNativeData,
   withRetryableTransaction,
   type DEntryDataAction,
@@ -93,6 +95,28 @@ export async function exportDEntryWorkspaceData(
   const args = dEntryWorkspaceExportArguments.parse(authority.arguments);
   authority.signal.throwIfAborted();
   let recovered = options.recovery;
+  if (authority.claim.teamReturn && !recovered) {
+    // Resolve the old operation before validation or storage for the new call.
+    // The publication transaction still checks for a concurrent publication.
+    recovered = await withRetryableTransaction(
+      db,
+      (tx) =>
+        withDEntryDataAction(
+          tx,
+          authority,
+          'workspace.export.create',
+          () =>
+            readDEntryWorkspaceExportRecovery(
+              tx,
+              authority,
+              options.confirmedCallKeys ?? [],
+              options.priorUnconfirmed,
+            ),
+          true,
+        ),
+      { site: 'd_entry_export_recovery', signal: authority.signal },
+    );
+  }
   if (recovered) {
     const result = await readDEntryWorkspaceExportReceipt(
       authority,

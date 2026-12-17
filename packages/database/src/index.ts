@@ -197,7 +197,11 @@ export {
 export type { DEntryDataAction } from './d-entry-data-action.ts';
 export { withDEntryDataAction } from './d-entry-data-action.ts';
 export { dEntryFrozenCloudCommandArguments } from './cloud-authority.ts';
-export { readDEntryRunInputFile } from './d-entry-operation-files.ts';
+export {
+  readDEntryRunInputFile,
+  readDEntryReturnFileProofs,
+  recordDEntryReturnFileProof,
+} from './d-entry-operation-files.ts';
 export {
   lockDEntryVocationalInputSkills,
   publishDEntryVocationalInputs,

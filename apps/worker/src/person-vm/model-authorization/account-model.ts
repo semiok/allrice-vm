@@ -42,6 +42,8 @@ import {
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   readDEntryLoginDispatchDeadline,
+  readDEntryReturnFileProofs,
+  RuntimePolicyError,
   readPersonVmWakeRoster,
   requireCurrentWorkspaceWriteAuthority,
   waitForDEntryAccountRead,
@@ -183,6 +185,7 @@ export function createProductionAccountModel(
       brandMediaGrant?: string;
       brandMediaHistory?: BrandMediaHistoryProof[];
       skillHistoryFence?: string;
+      returnFileProofIds?: readonly string[];
     },
     kind: NativeModelAttemptKind,
     caller: AbortSignal,
@@ -1696,9 +1699,23 @@ export function createProductionAccountModel(
     ) {
       return lockTaskAdmission(signal, tx, false);
     }
+    async function assertReturnFileContext(
+      tx: BusinessTransaction,
+      refuse = denied,
+    ) {
+      const fileProofs = wanted.returnFileProofIds;
+      if (
+        fileProofs &&
+        (await readDEntryReturnFileProofs(tx, session, fileProofs, true))
+          .length !== fileProofs.length
+      )
+        return refuse();
+    }
+
     async function assertSkillContext(
       signal: AbortSignal,
       tx: BusinessTransaction,
+      refuse = denied,
     ) {
       if (!wanted.skillHistoryFence) return;
       try {
@@ -1710,7 +1727,7 @@ export function createProductionAccountModel(
             tx,
           ))
         )
-          return denied();
+          return refuse();
       } catch (error) {
         if (
           error instanceof SkillAuthorityError &&
@@ -1739,7 +1756,10 @@ export function createProductionAccountModel(
         await assertFirstWriteRecipient(signal, tx);
       // The Guest's catalog result is only a proposal. Compare it while
       // holding the relevant SQL locks through the existing socket gate.
-      if (phase === 'first-write') await assertSkillContext(signal, tx);
+      if (phase === 'first-write') {
+        await assertSkillContext(signal, tx);
+        await assertReturnFileContext(tx);
+      }
       if (!pinned) return assertCurrent;
       return () => {
         pinned.signal.throwIfAborted();
@@ -2066,6 +2086,13 @@ export function createProductionAccountModel(
                   false,
                   delivery,
                 );
+                const refuse = () => {
+                  throw new RuntimePolicyError(
+                    'd_entry_tool_authority_unavailable',
+                  );
+                };
+                await assertSkillContext(active, tx, refuse);
+                await assertReturnFileContext(tx, refuse);
                 guest.revoked.throwIfAborted();
                 taskRuntimeRevoked?.throwIfAborted();
               };
@@ -2144,7 +2171,8 @@ export function createProductionAccountModel(
         wanted.brandMediaGrant ||
         wanted.brandMediaHistory ||
         wanted.subagentGrantEpoch ||
-        wanted.skillHistoryFence
+        wanted.skillHistoryFence ||
+        wanted.returnFileProofIds?.length
           ? async (...args: Parameters<typeof lockPluginModelDispatch>) => {
               if (teamMemberTask) await lockTaskAdmission(args[0], args[1]);
               return lockPluginModelDispatch(...args);
@@ -2157,7 +2185,8 @@ export function createProductionAccountModel(
         ? withProtectedDelivery
         : undefined,
       withSkillDelivery:
-        wanted.skillHistoryFence && !teamReturnTask
+        (wanted.skillHistoryFence || wanted.returnFileProofIds?.length) &&
+        !teamReturnTask
           ? withProtectedDelivery
           : undefined,
       withPreparedScheduleWrite: messages

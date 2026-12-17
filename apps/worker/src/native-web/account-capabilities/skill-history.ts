@@ -76,6 +76,7 @@ type SkillLoadReceipt = SkillLoadProof & {
 type Resource = Omit<Load, 'phase' | 'local'> & {
   phase: 'resource';
   rejected?: true;
+  returnFileProofId?: string;
 };
 type Catalog = Pick<Load, 'version' | 'callId' | 'digest'> & {
   phase: 'catalog';
@@ -99,6 +100,8 @@ export function skillHistorySource(
 ) {
   return `${mode}:${name}:${revision}`;
 }
+
+export const returnFileHistoryPrefix = 'return-file:';
 
 const readManagedName = (message: Pick<Message, 'content'>) => {
   const block = message.content[0];
@@ -675,7 +678,7 @@ function indexSkillHistory(
           !correction &&
           !fixedDenial &&
           catalogReceipt?.digest !== skillContentDigest(message.content);
-        const own =
+        const skillSources =
           name || (resource && !message.isError)
             ? [
                 name && revision
@@ -685,6 +688,18 @@ function indexSkillHistory(
             : unprovenCatalog
               ? [unknownSource]
               : noSources;
+        const fileProof =
+          exactCall &&
+          nativeCall.name ===
+            'mcp__allrice__vocational_workspace_document_read' &&
+          resourceProof?.returnFileProofId &&
+          Boolean(revision) &&
+          !message.isError
+            ? returnFileHistoryPrefix + resourceProof.returnFileProofId
+            : undefined;
+        const own = resourceProof?.returnFileProofId
+          ? [...skillSources, fileProof ?? unknownSource]
+          : skillSources;
         const call = byCall.get(message.toolCallId);
         if (
           call &&

@@ -48,6 +48,7 @@ export type AccountToolDenial = {
   phase: 'tool-denial';
   assistantSeq: SessionSeq;
   callSeq: SessionSeq;
+  feedback?: string;
 };
 export const accountDisclosurePolicy = 2;
 export const brandMediaCompactionPolicy = 1;
@@ -90,6 +91,7 @@ type DeniedHistory = {
   calls: Map<string, Set<ToolCallId>>;
   withheld: Set<string>;
   confirmed: Map<string, Set<ToolCallId>>;
+  feedback: Map<string, string[]>;
 };
 const denialSnapshots = new WeakMap<readonly SessionEvent[], DeniedHistory>();
 
@@ -103,6 +105,7 @@ function readDeniedHistory(
     calls: new Map(),
     withheld: new Set(),
     confirmed: new Map(),
+    feedback: new Map(),
   };
   const deniedSequences = new Set<number>();
   let deniedNames = new Set<string>();
@@ -117,10 +120,11 @@ function readDeniedHistory(
   for (const event of events as readonly (SessionEvent | PluginRecord)[]) {
     switch (event.type) {
       case 'turn/start':
-      case 'assistant/message':
         deniedNames = new Set();
-        currentAssistant =
-          event.type === 'assistant/message' ? event : undefined;
+        currentAssistant = undefined;
+        break;
+      case 'assistant/message':
+        currentAssistant = event;
         break;
       case skillHistoryRecord: {
         if (
@@ -164,6 +168,16 @@ function readDeniedHistory(
           history.confirmed.get(assistantId) ?? new Set<ToolCallId>();
         confirmed.add(call.data.callId);
         history.confirmed.set(assistantId, confirmed);
+        const feedback = 'feedback' in event.data && event.data.feedback;
+        if (
+          typeof feedback === 'string' &&
+          feedback &&
+          feedback.length <= 2_048
+        ) {
+          const previous = history.feedback.get(assistantId) ?? [];
+          previous.push(feedback);
+          history.feedback.set(assistantId, previous);
+        }
         deniedSequences.add(callSeq);
         break;
       }
@@ -228,8 +242,19 @@ export function redactAccountToolDenials(
   request: GenerateOptions,
   events: readonly SessionEvent[],
   legacyDenial: string,
+  returnFeedback?: {
+    replies: ReadonlySet<string>;
+    accept(text: readonly string[]): void;
+  },
 ): GenerateOptions {
-  const { calls, withheld } = readDeniedHistory(events, legacyDenial);
+  const { calls, withheld, feedback } = readDeniedHistory(events, legacyDenial);
+  const latest = request.messages.findLast(
+    (message) => message.role === 'assistant',
+  );
+  if (latest?.id && returnFeedback?.replies.has(latest.id)) {
+    const correction = feedback.get(latest.id);
+    if (correction?.length) returnFeedback.accept([...new Set(correction)]);
+  }
   if (!calls.size && !withheld.size) return request;
   return {
     ...request,
