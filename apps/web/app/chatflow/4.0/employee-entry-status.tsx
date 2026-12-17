@@ -38,6 +38,7 @@ const navigation = {
   'switch-account': { href: signInPath, label: '切换账号', icon: 'swap' },
   workbench: { href: entryPath, label: '打开工作台', icon: 'arrow' },
 } as const;
+const defaultRetryAction = { label: '重试', icon: 'retry' } as const;
 
 type Presentation = {
   scene: EntryScene;
@@ -46,7 +47,7 @@ type Presentation = {
   moving?: boolean;
   cancellable?: boolean;
   alert?: boolean;
-  retryLabel?: string;
+  retryAction?: { label: string; icon?: 'retry' };
   link?: keyof typeof navigation;
 };
 
@@ -70,7 +71,7 @@ const workbenchFailed = {
   title: '暂时打不开工作台',
   description: '如果一直打不开，请关闭当前页面再次进入',
   alert: true,
-  retryLabel: '重试',
+  retryAction: defaultRetryAction,
 } as const;
 
 const accessDenied = {
@@ -99,7 +100,7 @@ const presentations: Record<
     title: '暂时无法创建员工',
     description: '请重试，继续完成首次设置',
     alert: true,
-    retryLabel: '重试',
+    retryAction: defaultRetryAction,
   },
   accepted: { ...workspaceStarting, cancellable: true },
   starting: { ...workspaceStarting, cancellable: true },
@@ -121,14 +122,14 @@ const presentations: Record<
     scene: 'reconnect',
     title: '版本已更新',
     description: '打开员工工作台需要先重启员工。',
-    retryLabel: '打开员工',
+    retryAction: { label: '打开员工' },
   },
   opening: workbenchLoading,
   cancelled: {
     scene: 'reconnect',
     title: '已取消等待',
     description: '可以继续打开工作台。',
-    retryLabel: '继续',
+    retryAction: { label: '继续' },
   },
   failed: workbenchFailed,
   'asset-timeout': workbenchFailed,
@@ -223,7 +224,7 @@ export function EntryStatus({
   retry?(): void;
 }) {
   const presentation = presentations[status];
-  const retryLabel = presentation.retryLabel;
+  const { retryAction } = presentation;
   const link = presentation.link && navigation[presentation.link];
   return (
     <StatusSurface
@@ -240,16 +241,16 @@ export function EntryStatus({
           取消等待
         </Button>
       )}
-      {retryLabel && (
+      {retryAction && (
         <Button
           className={styles.action}
           disabled={!settled}
           onClick={retry ?? (() => window.location.assign(entryPath))}
           startIcon={
-            retryLabel === '重试' ? <EntryActionIcon name="retry" /> : undefined
+            retryAction.icon && <EntryActionIcon name={retryAction.icon} />
           }
         >
-          {retryLabel}
+          {retryAction.label}
         </Button>
       )}
       {status === 'unknown' && (
