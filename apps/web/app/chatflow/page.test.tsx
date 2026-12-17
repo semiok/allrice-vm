@@ -1,14 +1,19 @@
+import { createHmac } from 'node:crypto';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { encodeReferenceShortId } from '@allrice/contracts';
 import { DataAccessError, IdentityError } from '@allrice/database';
 import type * as Database from '@allrice/database';
+import type * as NativeWorker from '../../lib/d-entry/native-worker';
+import type * as Session from '../../lib/identity/session';
 import ChatFlowPage from './page';
 import ChatFlowEmployeesPage from './employees/page';
 import ChatFlowGovernancePage from './governance/page';
 import HomePage from '../page';
 import EmployeeNativeEntryPage from './4.0/page';
+import { controlAccountWorkbench } from '../../lib/d-entry/account-workbench-http';
 import { EmployeeFirstStart } from './4.0/employee-first-start';
 import {
+  EmployeeAccountEntry,
   EmployeeAccountFirstConversation,
   EmployeeAccountInitialSetup,
   EmployeeAccountOpening,
@@ -24,6 +29,7 @@ const entry = vi.hoisted(() => ({
   findThread: vi.fn(),
   first: vi.fn(),
   savedSelection: vi.fn(),
+  attempt: vi.fn(),
   assertSelection: vi.fn(),
   startup: vi.fn(),
   prime: vi.fn(),
@@ -34,9 +40,16 @@ vi.mock('@allrice/database', async (importOriginal) => ({
   findExistingDEntryAccountThread: entry.findThread,
   isDEntryFirstEmployee: entry.first,
   requireDEntryNativeIdentity: entry.assertSelection,
+  hasDEntryAccountHttpPublication: () => true,
 }));
 vi.mock('next/headers', () => ({
-  cookies: async () => ({ get: entry.savedSelection }),
+  cookies: async () => ({
+    get: (name: string) => {
+      if (name === 'allrice_session') return { value: 'fixture-login' };
+      if (name === 'allrice_entry_attempt') return entry.attempt();
+      return entry.savedSelection(name);
+    },
+  }),
   headers: async () => new Headers({ host: entry.host }),
 }));
 vi.mock('next/navigation', () => ({
@@ -44,11 +57,18 @@ vi.mock('next/navigation', () => ({
     throw Error(path);
   },
 }));
-vi.mock('../../lib/identity/session', () => ({
+vi.mock('../../lib/identity/session', async (original) => ({
+  ...(await original<typeof Session>()),
   getRequestContext: entry.context,
+  requireRequestContext: async () => {
+    const context = await entry.context();
+    if (!context) throw new DataAccessError('authentication_required');
+    return context;
+  },
 }));
-vi.mock('../../lib/d-entry/account-workbench-http', () => ({
-  primeAccountEntry: entry.prime,
+vi.mock('../../lib/d-entry/native-worker', async (original) => ({
+  ...(await original<typeof NativeWorker>()),
+  requestAccountWorkbench: entry.prime,
 }));
 vi.mock('../../lib/d-entry/released-profile-assets', () => ({
   readStartupProfileAssetUrls: entry.startup,
@@ -70,8 +90,42 @@ const currentLogin = {
   sessionId: 'current-login',
   workspaceId: null,
 };
-const openEntry = (selectors: Record<string, string | string[]>) =>
-  EmployeeNativeEntryPage({ searchParams: Promise.resolve(selectors) });
+const entryView = {
+  opening: EmployeeAccountOpening,
+  'initial-setup': EmployeeAccountInitialSetup,
+  'first-employee': EmployeeFirstStart,
+  'first-conversation': EmployeeAccountFirstConversation,
+};
+const entryProof = (value: string) =>
+  createHmac('sha256', 'fixture-login')
+    .update('d-entry:' + value)
+    .digest('hex');
+
+async function openEntry(selectors: Record<string, string | string[]> = {}) {
+  const url = new URL('http://localhost/api/v1/d-entry/account/entry');
+  for (const [key, value] of Object.entries(selectors))
+    for (const item of Array.isArray(value) ? value : [value])
+      url.searchParams.append(key, item);
+  const response = await controlAccountWorkbench(
+    new Request(url, { method: 'POST', headers: { origin: url.origin } }),
+    'entry',
+  );
+  if (response.ok) {
+    const { kind, ...props } = await response.json();
+    return { type: entryView[kind as keyof typeof entryView], props };
+  }
+  if (response.status === 409) {
+    expect(response.headers.get('x-allrice-entry-recover')).toBe('1');
+    throw Error('/chatflow/4.0');
+  }
+  const status =
+    response.status === 403
+      ? 'denied'
+      : response.status === 400
+        ? 'selection-unavailable'
+        : 'failed';
+  return { props: { status } };
+}
 
 describe('ChatFlow 4.2 default entry routing', () => {
   afterEach(() => {
@@ -151,22 +205,23 @@ describe('ChatFlow 4.2 default entry routing', () => {
     entry.context.mockResolvedValue({
       actor: { type: 'user', id: 'owner' },
       organizationId: 'organization',
+      sessionId: 'login',
     });
     entry.find.mockResolvedValue(null);
     entry.prepareAssignments.mockResolvedValue(null);
     entry.createWorkspace
       .mockResolvedValueOnce('writable')
       .mockResolvedValueOnce(null);
-    const input = { searchParams: Promise.resolve({}) };
-    const empty = await EmployeeNativeEntryPage(input);
+    const empty = await openEntry();
     expect(empty.type).toBe(EmployeeFirstStart);
     expect(entry.startup).not.toHaveBeenCalled();
     expect(empty.props).toEqual({
       organizationId: 'organization',
+      sessionId: 'login',
       workspaceId: 'writable',
       viewerId: 'owner',
     });
-    const denied = await EmployeeNativeEntryPage(input);
+    const denied = await openEntry();
     expect(denied.type).not.toBe(EmployeeFirstStart);
     expect(denied.props).toEqual({ status: 'denied' });
   });
@@ -182,20 +237,20 @@ describe('ChatFlow 4.2 default entry routing', () => {
     entry.createWorkspace.mockResolvedValue('writable');
     entry.first.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
     entry.startup.mockResolvedValue(['/sealed-account-entry']);
-    const input = { searchParams: Promise.resolve({}) };
-    const first = await EmployeeNativeEntryPage(input);
+    const first = await openEntry();
     expect(first.type).toBe(EmployeeAccountInitialSetup);
     expect(first.props).toMatchObject({
       sessionId: 'login',
       startupAssets: ['/sealed-account-entry'],
     });
     expect(entry.prime).toHaveBeenCalledExactlyOnceWith(
-      { ...owner, workspaceId: 'writable' },
+      expect.objectContaining({
+        context: { ...owner, workspaceId: 'writable' },
+      }),
+      'first-entry',
       { workspaceId: 'writable', phase: 'prepare' },
     );
-    expect((await EmployeeNativeEntryPage(input)).type).toBe(
-      EmployeeFirstStart,
-    );
+    expect((await openEntry()).type).toBe(EmployeeFirstStart);
   });
   it('opens the first conversation if another tab completes setup during discovery', async () => {
     const selected = {
@@ -213,9 +268,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     entry.first.mockResolvedValue(false);
     const threadId = '33333333-3333-4333-8333-333333333333';
     entry.findThread.mockResolvedValue(threadId);
-    const page = await EmployeeNativeEntryPage({
-      searchParams: Promise.resolve({}),
-    });
+    const page = await openEntry();
     expect(page.type).toBe(EmployeeAccountOpening);
     expect(page.props.href).toBe(
       '/chatflow/4.0/account?' + new URLSearchParams({ ...selected, threadId }),
@@ -229,7 +282,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     };
     entry.context.mockResolvedValue(owner);
     entry.savedSelection.mockReturnValue({ value: 'legacy-selection' });
-    await EmployeeNativeEntryPage({ searchParams: Promise.resolve({}) });
+    await openEntry();
     expect(entry.find).toHaveBeenCalledWith(owner);
     expect(entry.savedSelection).not.toHaveBeenCalled();
     expect(entry.assertSelection).not.toHaveBeenCalled();
@@ -252,9 +305,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     const threadId = '33333333-3333-4333-8333-333333333333';
     entry.findThread.mockResolvedValue(threadId);
     entry.startup.mockResolvedValue(['/sealed-account-entry']);
-    const page = await EmployeeNativeEntryPage({
-      searchParams: Promise.resolve({}),
-    });
+    const page = await openEntry();
     expect(entry.prepareAssignments).toHaveBeenCalledWith(owner);
     expect(page.type).toBe(EmployeeAccountOpening);
     expect(page.props).toEqual({
@@ -283,9 +334,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     entry.context.mockResolvedValue(context);
     entry.findThread.mockResolvedValue(null);
     entry.startup.mockResolvedValue(['/sealed-account-entry']);
-    const page = await EmployeeNativeEntryPage({
-      searchParams: Promise.resolve(selection),
-    });
+    const page = await openEntry(selection);
     expect(entry.findThread).toHaveBeenCalledExactlyOnceWith(
       context,
       selection,
@@ -315,9 +364,11 @@ describe('ChatFlow 4.2 default entry routing', () => {
     async (openError) => {
       entry.context.mockResolvedValue(null);
       const next = '/chatflow/4.0?' + new URLSearchParams(savedSelection);
-      await expect(openEntry({ ...savedSelection, openError })).rejects.toThrow(
-        '/login?' + new URLSearchParams({ next }),
-      );
+      await expect(
+        EmployeeNativeEntryPage({
+          searchParams: Promise.resolve({ ...savedSelection, openError }),
+        }),
+      ).rejects.toThrow('/login?' + new URLSearchParams({ next }));
       expect(entry.assertSelection).not.toHaveBeenCalled();
       expect(entry.find).not.toHaveBeenCalled();
     },
@@ -384,18 +435,59 @@ describe('ChatFlow 4.2 default entry routing', () => {
     },
   );
 
-  it('keeps the owned selection on the retry link when the document failed', async () => {
+  it('settles a document failure only for the login that observed it', async () => {
     entry.context.mockResolvedValue(currentLogin);
+    entry.attempt.mockReturnValue({ value: entryProof('attempt') });
     const page = await openEntry({ ...savedSelection, openError: 'failed' });
-    expect(page.props).toEqual({
-      status: 'failed',
-      retryTo: '/chatflow/4.0?' + new URLSearchParams(savedSelection),
-    });
+    expect(page.props).toEqual({ status: 'failed' });
     expect(entry.assertSelection).toHaveBeenCalledExactlyOnceWith(
       currentLogin,
       savedSelection,
     );
     expect(entry.prime).not.toHaveBeenCalled();
+  });
+
+  it.each(['denied', 'failed'])(
+    'honors an owned target after a new login with an old %s marker',
+    async (openError) => {
+      entry.context.mockResolvedValue(currentLogin);
+      entry.attempt.mockReturnValue({ value: 'a'.repeat(64) });
+      const shell = await EmployeeNativeEntryPage({
+        searchParams: Promise.resolve({ ...savedSelection, openError }),
+      });
+      expect(shell.type).toBe(EmployeeAccountEntry);
+      expect(shell.props).toEqual({});
+      expect(entry.assertSelection).not.toHaveBeenCalled();
+      const page = await openEntry({ ...savedSelection, openError });
+      expect(page.type).toBe(EmployeeAccountOpening);
+      expect(page.props.selection).toEqual(savedSelection);
+    },
+  );
+
+  it('replaces a proven missing native target without reopening the same default thread', async () => {
+    entry.context.mockResolvedValue(currentLogin);
+    const { threadId, ...selected } = savedSelection;
+    entry.find.mockResolvedValue(selected);
+    entry.findThread.mockResolvedValue(threadId);
+    const openProof = entryProof(
+      'missing:' + new URLSearchParams(savedSelection),
+    );
+    const page = await openEntry({
+      ...savedSelection,
+      openError: 'missing',
+      openProof,
+    });
+    expect(page.type).toBe(EmployeeAccountFirstConversation);
+    expect(page.props).toMatchObject({ selection: selected, replace: true });
+    expect(entry.find).toHaveBeenCalledExactlyOnceWith(currentLogin);
+    expect(entry.prime).not.toHaveBeenCalled();
+    const forged = await openEntry({
+      ...savedSelection,
+      openError: 'missing',
+      openProof: 'f'.repeat(64),
+    });
+    expect(forged.type).toBe(EmployeeAccountOpening);
+    expect(forged.props.selection).toEqual(savedSelection);
   });
 
   it.each([
@@ -444,9 +536,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
       .mockResolvedValueOnce(threadId);
     entry.startup.mockResolvedValue(['/sealed-account-entry']);
 
-    const page = await EmployeeNativeEntryPage({
-      searchParams: Promise.resolve({}),
-    });
+    const page = await openEntry();
     expect(entry.prepareAssignments).toHaveBeenCalledTimes(3);
     expect(entry.findThread).toHaveBeenCalledTimes(2);
     expect(page.type).toBe(EmployeeAccountOpening);
@@ -468,9 +558,7 @@ describe('ChatFlow 4.2 default entry routing', () => {
     entry.prepareAssignments.mockRejectedValue(
       Object.assign(new Error('lock_not_available'), { code: '55P03' }),
     );
-    const page = await EmployeeNativeEntryPage({
-      searchParams: Promise.resolve({}),
-    });
+    const page = await openEntry();
     expect(entry.prepareAssignments).toHaveBeenCalledTimes(4);
     expect(page.props).toEqual({ status: 'failed' });
   });

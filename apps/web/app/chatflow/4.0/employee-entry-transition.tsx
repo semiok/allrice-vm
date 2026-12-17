@@ -8,6 +8,7 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
+import { flushSync } from 'react-dom';
 import { Modal } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   DEntrySelectionInputSchema,
@@ -21,6 +22,7 @@ import {
   subscribeAuthEpoch,
 } from '../../../lib/d-entry/auth-authority-broadcast';
 import { waitForPrewarmPoll } from '../../../lib/d-entry/entry-client';
+import type { AccountEntryView } from '../../../lib/d-entry/account-workbench-http';
 import {
   accountLongPollObservedThresholdMs,
   accountPrepareRequestTimeoutMs,
@@ -29,9 +31,11 @@ import {
   type AccountPreparationPollSample,
 } from '../../../lib/d-entry/account-workbench-timing';
 import {
+  EmployeeAccountUnavailable,
   EmployeeFirstConversationPrompt,
   EntryStatus,
 } from './employee-entry-status';
+import { EmployeeFirstStart } from './employee-first-start';
 import styles from './employee-native-page.module.css';
 
 const subscribeToPortal = () => () => {};
@@ -115,7 +119,10 @@ export function EmployeeEntryTransition({ children }: { children: ReactNode }) {
   );
 }
 
-function useAccountEntryLifetime(urls: readonly string[] | undefined) {
+function useAccountEntryLifetime(
+  urls: readonly string[] | undefined,
+  clearLoginView?: () => void,
+) {
   const authority = useRef<AbortController | null>(null);
   const warmup = useRef<AbortController | null>(null);
   const stop = useCallback(() => {
@@ -129,25 +136,29 @@ function useAccountEntryLifetime(urls: readonly string[] | undefined) {
       controller.abort();
       stop();
     };
+    const hide = () => {
+      retire();
+      if (clearLoginView) flushSync(clearLoginView);
+    };
     subscribeAuthEpoch({
       sourceId: createAuthAuthoritySourceId(),
       signal: controller.signal,
       onAuthEpochChanged() {
-        retire();
+        hide();
         window.location.reload();
       },
     });
     const restore = (event: PageTransitionEvent) => {
       if (event.persisted) window.location.reload();
     };
-    window.addEventListener('pagehide', retire);
+    window.addEventListener('pagehide', hide);
     window.addEventListener('pageshow', restore);
     return () => {
-      window.removeEventListener('pagehide', retire);
+      window.removeEventListener('pagehide', hide);
       window.removeEventListener('pageshow', restore);
       retire();
     };
-  }, [stop]);
+  }, [clearLoginView, stop]);
   const warm = useCallback(() => {
     if (!urls?.length || warmup.current) return;
     const controller = new AbortController();
@@ -157,6 +168,98 @@ function useAccountEntryLifetime(urls: readonly string[] | undefined) {
     void warmPublicProfileAssets(urls, controller.signal);
   }, [urls]);
   return { authority, warm, stop };
+}
+
+const accountEntryPath = '/chatflow/4.0';
+
+export function EmployeeAccountEntry() {
+  const [view, setView] = useState<AccountEntryView>();
+  const [failure, setFailure] = useState<{
+    status: 'failed' | 'denied' | 'selection-unavailable';
+    retryTo?: string;
+  }>();
+  const clear = useCallback(() => {
+    setView(undefined);
+    setFailure(undefined);
+  }, []);
+  const { authority } = useAccountEntryLifetime(undefined, clear);
+
+  useEffect(() => {
+    const login = authority.current?.signal;
+    if (!login || login.aborted) return;
+    const signal = login;
+    const query = new URLSearchParams(window.location.search);
+    const search = query.toString();
+    query.delete('openError');
+    query.delete('openProof');
+    const retryTo = accountEntryPath + (query.size ? '?' + query : '');
+    async function resolve() {
+      const response = await fetch(
+        '/api/v1/d-entry/account/entry' + (search ? '?' + search : ''),
+        {
+          method: 'POST',
+          credentials: 'same-origin',
+          cache: 'no-store',
+          redirect: 'error',
+          signal: AbortSignal.any([
+            signal,
+            AbortSignal.timeout(accountPrepareRequestTimeoutMs),
+          ]),
+        },
+      );
+      signal.throwIfAborted();
+      if (response.status === 401) {
+        window.location.replace(
+          '/login?' + new URLSearchParams({ next: retryTo }),
+        );
+      } else if (
+        response.status === 409 &&
+        response.headers.get('x-allrice-entry-recover') === '1'
+      ) {
+        window.location.replace(accountEntryPath);
+      } else if (response.status === 403) {
+        setFailure({ status: 'denied' });
+      } else if (response.status === 400) {
+        setFailure({ status: 'selection-unavailable' });
+      } else {
+        if (!response.ok) throw Error('Account entry unavailable');
+        const current = (await response.json()) as AccountEntryView;
+        signal.throwIfAborted();
+        if (current.replace)
+          window.history.replaceState(
+            window.history.state,
+            '',
+            accountEntryPath,
+          );
+        setView(current);
+      }
+    }
+    void resolve().catch(() => {
+      if (!signal.aborted) setFailure({ status: 'failed', retryTo });
+    });
+  }, [authority]);
+
+  if (failure) return <EmployeeAccountUnavailable {...failure} />;
+  switch (view?.kind) {
+    case 'opening':
+      return <EmployeeAccountOpening {...view} />;
+    case 'initial-setup':
+      return <EmployeeAccountInitialSetup {...view} />;
+    case 'first-employee':
+      return <EmployeeFirstStart {...view} />;
+    case 'first-conversation':
+      return <EmployeeAccountFirstConversation {...view} />;
+    default:
+      return (
+        <EmployeeEntryTransition>
+          <EntryStatus
+            status="account-preparing"
+            settled={false}
+            retry={() => {}}
+          />
+        </EmployeeEntryTransition>
+      );
+  }
 }
 
 export function EmployeeAccountOpening({
@@ -370,6 +473,9 @@ export function EmployeeAccountInitialSetup({
       });
       signal.throwIfAborted();
       if (!response || response.status >= 500) return;
+      // A 404 from create can mean that the Host's preparation proof expired.
+      // Re-observe preparation before another write or a permission decision.
+      if (phase === 'create' && response.status === 404) return;
       if ([401, 403, 404].includes(response.status)) {
         controller.abort();
         stop();

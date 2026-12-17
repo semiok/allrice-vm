@@ -8,9 +8,11 @@ import type {
   chromium as Chromium,
 } from '../../../../worker/node_modules/playwright-core/index.js';
 import { AUTH_AUTHORITY_CHANNEL } from '../../../lib/d-entry/auth-authority-broadcast';
+import { controlAccountWorkbench } from '../../../lib/d-entry/account-workbench-http';
 import { appearanceScript } from '../../../lib/theme/theme-script';
 import { GET as account } from './account/route';
 import EmployeeNativeEntryPage from './page';
+import { EmployeeAccountEntry } from './employee-entry-transition';
 
 const { coldContext, coldSelection } = vi.hoisted(() => {
   const selection = {
@@ -40,6 +42,7 @@ vi.mock('../../../lib/identity/session', async (original) => ({
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
   findExistingDEntryAccountThread: async () => coldSelection.threadId,
+  hasDEntryAccountHttpPublication: () => true,
 }));
 vi.mock('../../../lib/d-entry/entry-threads', async (original) => ({
   ...(await original<object>()),
@@ -80,15 +83,15 @@ suite('4.1 single-document workbench entry', () => {
           import '../../styles/base.css';
           import { createRoot, hydrateRoot } from 'react-dom/client';
           import { renderToString } from 'react-dom/server.browser';
-          import { EmployeeAccountInitialSetup, EmployeeAccountOpening, EmployeeEntryTransition } from './employee-entry-transition';
+          import { EmployeeAccountEntry, EmployeeAccountInitialSetup, EmployeeAccountOpening, EmployeeEntryTransition } from './employee-entry-transition';
           import { EntryStatus } from './employee-entry-status';
           import { EmployeeFirstStart } from './employee-first-start';
           const root = document.getElementById('root');
           const path = location.pathname;
           if (path === '/onboarding') {
             createRoot(root).render(<EmployeeAccountInitialSetup organizationId="org" workspaceId="11111111-1111-4111-8111-111111111111" sessionId="login" startupAssets={[]} />);
-          } else if (window.coldOpening) {
-            createRoot(root).render(<EmployeeAccountOpening {...window.coldOpening} />);
+          } else if (window.resolveEntry) {
+            createRoot(root).render(<EmployeeAccountEntry />);
           } else if (path === '/empty') {
             createRoot(root).render(<EmployeeFirstStart organizationId="org" workspaceId="workspace" viewerId="viewer" />);
           } else if (path === '/portal' || path === '/creating' || path === '/failed') {
@@ -252,7 +255,7 @@ suite('4.1 single-document workbench entry', () => {
                   await delay(4_500);
                   return route.abort('timedout');
                 }
-                return route.fulfill({ status: 503 });
+                return route.fulfill({ status: 404 });
               }
               return route.fulfill({
                 headers: { 'x-fixture-body-disconnected': 'yes' },
@@ -529,84 +532,139 @@ suite('4.1 single-document workbench entry', () => {
     });
   });
 
-  it('aborts an old login preparation on auth change before it can navigate', async () => {
-    const page = await browser.newPage();
-    let start!: () => void;
-    const started = new Promise<void>((resolve) => {
-      start = resolve;
-    });
-    let release!: () => void;
-    const held = new Promise<void>((resolve) => {
-      release = resolve;
-    });
-    let switched = false;
-    const oldNavigations: string[] = [];
-    await page.addInitScript(() => {
-      const fetch = window.fetch.bind(window);
-      window.fetch = (input, init) => {
-        if (input === '/api/v1/d-entry/account/prepare')
-          init?.signal?.addEventListener(
-            'abort',
-            () => sessionStorage.setItem('old-prepare-aborted', 'yes'),
-            { once: true },
-          );
-        return fetch(input, init);
-      };
-    });
-    await page.route('http://entry.test/**', async (route) => {
-      const path = new URL(route.request().url()).pathname;
-      if (path === '/entry.js')
-        return route.fulfill({
-          contentType: 'text/javascript',
-          body: entryScript,
+  it.each(['prepare', 'archive', 'create'] as const)(
+    'retires the old login with %s in flight when a sibling logs in',
+    async (operation) => {
+      const browserContext = await browser.newContext();
+      const page = await browserContext.newPage();
+      const sibling = await browserContext.newPage();
+      let started = false;
+      const errors: string[] = [];
+      page.on('pageerror', (error) => errors.push(error.message));
+      page.setDefaultTimeout(6_000);
+      sibling.setDefaultTimeout(6_000);
+      let release!: () => void;
+      const held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const pendingPath =
+        operation === 'prepare'
+          ? '/api/v1/d-entry/account/prepare'
+          : '/api/v1/employee-instances';
+      let switched = false;
+      const oldNavigations: string[] = [];
+      await page.addInitScript((target) => {
+        const fetch = window.fetch.bind(window);
+        window.fetch = (input, init) => {
+          if (typeof input === 'string' && input.split('?')[0] === target)
+            init?.signal?.addEventListener(
+              'abort',
+              () => sessionStorage.setItem('old-operation-aborted', 'yes'),
+              { once: true },
+            );
+          return fetch(input, init);
+        };
+      }, pendingPath);
+      await sibling.route('**/login-tab', (route) =>
+        route.fulfill({
+          contentType: 'text/html',
+          body: '<!doctype html><title>登录</title>',
+        }),
+      );
+      await page.route('http://127.0.0.1/**', async (route) => {
+        const url = new URL(route.request().url());
+        const path = url.pathname;
+        if (path === '/entry.js')
+          return route.fulfill({
+            contentType: 'text/javascript',
+            body: entryScript,
+          });
+        if (path === '/api/v1/d-entry/account/entry')
+          return route.fulfill({
+            json:
+              operation === 'prepare'
+                ? {
+                    kind: 'opening',
+                    ...coldContext,
+                    selection: coldSelection,
+                    href: '/chatflow/4.0/account?old-login',
+                  }
+                : {
+                    kind: 'first-employee',
+                    ...coldContext,
+                    viewerId: coldContext.actor.id,
+                  },
+          });
+        if (path === pendingPath) {
+          started = true;
+          await held;
+          await route
+            .fulfill({ json: { state: 'ready', instances: [] } })
+            .catch(() => {});
+          return;
+        }
+        if (path.startsWith('/api/'))
+          return route.fulfill({ json: { sessions: [] } });
+        if (
+          path === '/chatflow/4.0/account' ||
+          url.searchParams.has('employeeInstanceId')
+        )
+          oldNavigations.push(url.href);
+        await route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body: switched
+            ? '<!doctype html><h1>当前登录入口</h1>'
+            : '<!doctype html><div id="root"></div><script>window.resolveEntry=true</script><script type="module" src="/entry.js"></script>',
         });
-      if (path === '/api/v1/d-entry/account/prepare') {
-        start();
-        await held;
-        // Even a late ready reply from the old login must not open its account.
-        await route.fulfill({ json: { state: 'ready' } }).catch(() => {});
-        return;
+      });
+      try {
+        await sibling.goto('http://127.0.0.1/login-tab');
+        await page.goto('http://127.0.0.1/chatflow/4.0');
+        if (operation === 'archive')
+          await page.getByRole('button', { name: '查看归档' }).click();
+        if (operation === 'create') {
+          await page.getByRole('button', { name: '创建员工' }).click();
+          const dialog = page.getByRole('dialog');
+          await dialog
+            .getByPlaceholder('例如：文案专家、财务专员')
+            .fill('旧登录员工');
+          await dialog.getByLabel('使命').fill('验证切换登录时取消员工创建');
+          await dialog.getByRole('button', { name: '确认创建' }).press('Enter');
+        }
+        await expect.poll(() => started, { timeout: 6_000 }).toBe(true);
+        const oldRequestFailed = page.waitForEvent('requestfailed', {
+          predicate: (request) =>
+            new URL(request.url()).pathname === pendingPath,
+          timeout: 6_000,
+        });
+        switched = true;
+        await sibling.evaluate((name) => {
+          const channel = new BroadcastChannel(name);
+          channel.postMessage({
+            epoch: 'new-session',
+            kind: 'login',
+            sourceId: 'login-tab',
+            at: Date.now(),
+          });
+          channel.close();
+        }, AUTH_AUTHORITY_CHANNEL);
+        await oldRequestFailed;
+        release();
+        await page.getByRole('heading', { name: '当前登录入口' }).waitFor();
+        expect(
+          await page.evaluate(() =>
+            sessionStorage.getItem('old-operation-aborted'),
+          ),
+        ).toBe('yes');
+        expect(oldNavigations).toEqual([]);
+        expect(errors).toEqual([]);
+      } finally {
+        release();
+        await browserContext.close();
       }
-      if (path === '/chatflow/4.0/account') oldNavigations.push(path);
-      await route.fulfill({
-        contentType: 'text/html; charset=utf-8',
-        body: switched
-          ? '<!doctype html><h1>当前登录入口</h1>'
-          : '<!doctype html><div id="root"></div><script type="module" src="/entry.js"></script>',
-      });
-    });
-    try {
-      await page.goto('http://entry.test/chatflow/4.0');
-      await page.evaluate(() => {
-        (
-          window as unknown as { hydrateEntryFixture(): void }
-        ).hydrateEntryFixture();
-      });
-      await started;
-      switched = true;
-      await page.evaluate((name) => {
-        const channel = new BroadcastChannel(name);
-        channel.postMessage({
-          epoch: 'new-session',
-          kind: 'login',
-          sourceId: 'login-tab',
-          at: Date.now(),
-        });
-        channel.close();
-      }, AUTH_AUTHORITY_CHANNEL);
-      await page.getByRole('heading', { name: '当前登录入口' }).waitFor();
-      expect(
-        await page.evaluate(() =>
-          sessionStorage.getItem('old-prepare-aborted'),
-        ),
-      ).toBe('yes');
-      release();
-      expect(oldNavigations).toEqual([]);
-    } finally {
-      release();
-      await page.close();
-    }
-  }, 15_000);
+    },
+    20_000,
+  );
 
   describe('bare account URL', () => {
     it('recovers through discovery and preparation', async () => {
@@ -640,10 +698,22 @@ suite('4.1 single-document workbench entry', () => {
             const opening = await EmployeeNativeEntryPage({
               searchParams: Promise.resolve({}),
             });
-            expect(opening.props).toMatchObject({ href: target });
+            expect(opening.type).toBe(EmployeeAccountEntry);
+            expect(opening.props).toEqual({});
             outgoing.setHeader('content-type', 'text/html; charset=utf-8');
             return outgoing.end(`<!doctype html><link rel="stylesheet" href="/entry.css"><div id="root"></div>
-              <script>window.coldOpening = ${JSON.stringify(opening.props)};</script><script type="module" src="/entry.js"></script>`);
+              <script>window.resolveEntry = true;</script><script type="module" src="/entry.js"></script>`);
+          }
+          if (url.pathname === '/api/v1/d-entry/account/entry') {
+            const response = await controlAccountWorkbench(
+              new Request(url, { method: 'POST', headers: { origin } }),
+              'entry',
+            );
+            outgoing.writeHead(
+              response.status,
+              Object.fromEntries(response.headers),
+            );
+            return outgoing.end(await response.text());
           }
           if (url.pathname === '/api/v1/d-entry/account/prepare') {
             const body = [];
