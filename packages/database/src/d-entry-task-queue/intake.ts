@@ -33,6 +33,7 @@ import { readContentPrincipal } from '../content-maintenance.ts';
 import { DataAccessError } from '../data.ts';
 import { hasUnfinishedDEntryTaskWrites } from '../d-entry-a2-write-revocation.ts';
 import {
+  DEntryAccountModelPolicyBusy,
   lockDEntryAccountModelSelection,
   readDEntryAccountModelSelection,
   readDEntryLoginDispatchDeadline,
@@ -128,6 +129,16 @@ function promptPosition(tx: TransactionSql) {
     and (q.state<>'cancelled' or ${nativePromptAccepted(tx)})`;
 }
 
+function lacksNativePromptHistory(
+  tx: TransactionSql,
+  root: ReturnType<typeof nativePromptAccepted>,
+) {
+  return tx`not exists (
+    select 1 from allrice_d_entry_task_queue q
+    where ${root} and ${promptPosition(tx)} and ${nativePromptAccepted(tx)}
+  )`;
+}
+
 type FirstPromptProjection = {
   requestId: string;
   state: DEntryTaskQueueState;
@@ -155,6 +166,7 @@ function firstPromptSql(
             where part->>'type'='text' and jsonb_typeof(part->'text')='string'), ''), 131072) as text
         from (
           select q.request_id, q.state, ${nativePromptAccepted(tx)} as native_accepted,
+            q.vm_id, q.native_session_id,
             q.input->'request'->'content' as content, q.native_prompt_not_accepted
           from allrice_d_entry_task_queue q
           where q.thread_id=${thread} and ${promptPosition(tx)}
@@ -171,8 +183,17 @@ function firstPromptSql(
             case when q.native_prompt_not_accepted then -q.position else q.position end
           limit 1
         ) first
-        where first.state in ('failed', 'uncertain')
-          or (first.state not in ('succeeded', 'cancelled') and not first.native_accepted)
+        where (first.state in ('failed', 'uncertain')
+          or (first.state not in ('succeeded', 'cancelled') and not first.native_accepted))
+          and (case when first.state='failed' and not first.native_accepted
+             and first.native_prompt_not_accepted is not true
+            then ${lacksNativePromptHistory(
+              tx,
+              tx`q.thread_id=${thread}
+              and q.person_id=${context.actor.id} and q.organization_id=${context.organizationId}
+              and q.vm_id=first.vm_id and q.native_session_id=first.native_session_id`,
+            )}
+            else true end)
     ) prompt
   )`;
 }
@@ -579,6 +600,9 @@ export function createIntakeMethods(
       if (guardFirstPrompt) {
         // The quota lock serializes simultaneous browser submissions to a
         // blank root, including separate documents with different request IDs.
+        const root = tx`q.thread_id=${binding.threadId} and q.vm_id=${binding.vmId}
+          and q.native_session_id=${binding.nativeSessionId}
+          and q.person_id=${binding.personId} and q.organization_id=${binding.organizationId}`;
         const [first] = await tx<
           {
             id: string;
@@ -586,19 +610,23 @@ export function createIntakeMethods(
             login_session_id: string | null;
             state: DEntryTaskQueueState;
             native_accepted: boolean;
+            lacks_native_history: boolean;
           }[]
         >`
-          select q.id,q.request_id,q.login_session_id,q.state,
-            ${nativePromptAccepted(tx)} as native_accepted
-          from allrice_d_entry_task_queue q
-          where q.thread_id=${binding.threadId} and q.vm_id=${binding.vmId}
-            and q.native_session_id=${binding.nativeSessionId}
-            and ${promptPosition(tx)} and not q.native_prompt_not_accepted
-          order by q.position limit 1`;
+          select first.*, (case when first.state='failed' and not first.native_accepted
+            then ${lacksNativePromptHistory(tx, root)} else true end) as lacks_native_history
+          from (
+            select q.id,q.request_id,q.login_session_id,q.state,
+              ${nativePromptAccepted(tx)} as native_accepted
+            from allrice_d_entry_task_queue q
+            where ${root} and ${promptPosition(tx)} and not q.native_prompt_not_accepted
+            order by q.position limit 1
+          ) first`;
         if (
           first &&
           first.request_id !== input.requestId &&
           !first.native_accepted &&
+          first.lacks_native_history &&
           !['succeeded', 'cancelled'].includes(first.state)
         ) {
           return {
@@ -652,7 +680,15 @@ export function createIntakeMethods(
         admittedInput[dEntryAdmittedTeamIntentKey] = intent;
       }
       if (draft?.model) {
-        await lockDEntryAccountModelSelection(tx, binding);
+        await lockDEntryAccountModelSelection(tx, binding).catch(
+          (error: unknown) => {
+            // The account quota lock has already fenced an exact replay. This
+            // busy result is known before the new prompt can be inserted.
+            if (error instanceof DEntryAccountModelPolicyBusy)
+              throw new DEntryDraftPromptConflict();
+            throw error;
+          },
+        );
         const { revision, ...selected } = draft.model;
         const saved = await readDEntryAccountModelSelection(binding, tx, true);
         if (
