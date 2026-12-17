@@ -5055,9 +5055,11 @@ export function createProductionAccountCarrier(
                       // Root selection reads can wait while the native event
                       // stream delivers a newer status. Order only child
                       // publications together and leave those reads outside.
-                      const queueChildActivity = (run: () => Promise<void>) => {
+                      const queueChildActivity = (
+                        publish: () => Promise<void>,
+                      ) => {
                         childActivity = childActivity
-                          .then(run)
+                          .then(publish)
                           .catch(refreshFailed);
                         return childActivity;
                       };
