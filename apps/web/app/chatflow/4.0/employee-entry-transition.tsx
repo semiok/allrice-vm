@@ -173,25 +173,31 @@ const accountEntryPath = '/chatflow/4.0';
 
 export function EmployeeAccountEntry() {
   const [view, setView] = useState<AccountEntryView>();
-  const [failure, setFailure] = useState<{
-    status: 'failed' | 'denied' | 'selection-unavailable';
-    retryTo?: string;
-  }>();
+  const [failure, setFailure] = useState<
+    'failed' | 'denied' | 'selection-unavailable'
+  >();
+  const [attempt, setAttempt] = useState(0);
   const clear = useCallback(() => {
     setView(undefined);
     setFailure(undefined);
   }, []);
   const { authority } = useAccountEntryLifetime(undefined, clear);
 
+  function retryFromEntry() {
+    // Rediscover under the current login from the bare entry path. The next
+    // authorized opening may explicitly retry a failed Host preparation.
+    window.history.replaceState(window.history.state, '', accountEntryPath);
+    clear();
+    setAttempt((current) => current + 1);
+  }
+
   useEffect(() => {
     const login = authority.current?.signal;
     if (!login || login.aborted) return;
-    const signal = login;
+    const controller = new AbortController();
+    const signal = AbortSignal.any([login, controller.signal]);
     const query = new URLSearchParams(window.location.search);
     const search = query.toString();
-    query.delete('openError');
-    query.delete('openProof');
-    const retryTo = accountEntryPath + (query.size ? '?' + query : '');
     async function resolve() {
       const response = await fetch(
         '/api/v1/d-entry/account/entry' + (search ? '?' + search : ''),
@@ -208,18 +214,19 @@ export function EmployeeAccountEntry() {
       );
       signal.throwIfAborted();
       if (response.status === 401) {
-        window.location.replace(
-          '/login?' + new URLSearchParams({ next: retryTo }),
-        );
+        query.delete('openError');
+        query.delete('openProof');
+        const next = accountEntryPath + (query.size ? '?' + query : '');
+        window.location.replace('/login?' + new URLSearchParams({ next }));
       } else if (
         response.status === 409 &&
         response.headers.get('x-allrice-entry-recover') === '1'
       ) {
         window.location.replace(accountEntryPath);
       } else if (response.status === 403) {
-        setFailure({ status: 'denied' });
+        setFailure('denied');
       } else if (response.status === 400) {
-        setFailure({ status: 'selection-unavailable' });
+        setFailure('selection-unavailable');
       } else {
         if (!response.ok) throw Error('Account entry unavailable');
         const current = (await response.json()) as AccountEntryView;
@@ -241,11 +248,15 @@ export function EmployeeAccountEntry() {
       }
     }
     void resolve().catch(() => {
-      if (!signal.aborted) setFailure({ status: 'failed', retryTo });
+      if (!signal.aborted) setFailure('failed');
     });
-  }, [authority]);
+    return () => controller.abort();
+  }, [attempt, authority]);
 
-  if (failure) return <EmployeeAccountUnavailable {...failure} />;
+  if (failure)
+    return (
+      <EmployeeAccountUnavailable status={failure} retry={retryFromEntry} />
+    );
   if (view?.kind === 'first-employee') return <EmployeeFirstStart {...view} />;
 
   return (
@@ -258,6 +269,8 @@ export function EmployeeAccountEntry() {
             organizationId={view.organizationId}
             sessionId={view.sessionId}
             startupAssets={view.startupAssets}
+            attempt={attempt}
+            onRetry={retryFromEntry}
           />
         ) : view?.kind === 'initial-setup' ? (
           <EmployeeAccountInitialSetup
@@ -267,11 +280,7 @@ export function EmployeeAccountEntry() {
             startupAssets={view.startupAssets}
           />
         ) : (
-          <EntryStatus
-            status="account-preparing"
-            settled={false}
-            retry={() => {}}
-          />
+          <EntryStatus status="account-preparing" settled={false} />
         )}
       </EmployeeEntryTransition>
     </main>
@@ -284,14 +293,17 @@ export function EmployeeAccountOpening({
   organizationId,
   sessionId,
   startupAssets,
+  attempt,
+  onRetry,
 }: {
   href: string;
   selection: AccountStartupSelection;
   organizationId: string;
   sessionId: string;
   startupAssets?: readonly string[];
+  attempt: number;
+  onRetry(): void;
 }) {
-  const [attempt, setAttempt] = useState(0);
   const [failed, setFailed] = useState(false);
   const { authority, warm, stop } = useAccountEntryLifetime(startupAssets);
   useEffect(() => {
@@ -415,12 +427,9 @@ export function EmployeeAccountOpening({
   return (
     <>
       <EntryStatus
-        status={failed ? 'failed' : 'account-preparing'}
+        status={failed ? 'failed' : 'opening'}
         settled={failed}
-        retry={() => {
-          setFailed(false);
-          setAttempt((value) => value + 1);
-        }}
+        retry={onRetry}
       />
       <noscript>
         <a href={href}>打开员工工作台</a>

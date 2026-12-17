@@ -216,6 +216,8 @@ integration(
           absWorkingDir: process.cwd(),
           stdin: {
             contents: `
+              import '../dsh-upstream/design-platform.css';
+              import '../dsh-upstream/base.css';
               import '@allrice/ui/tokens.css';
               import '../styles/base.css';
               import { createRoot } from 'react-dom/client';
@@ -1018,6 +1020,32 @@ integration(
           `${origin}/chatflow?workspaceId=${foreignWorkspace}`,
         );
         await memberPage.waitForURL(origin + ownDraftHref);
+
+        await memberPage.goto(
+          origin + foreignHref + '&openError=denied&openError=failed',
+        );
+        const unavailable = memberPage.getByRole('alert');
+        await unavailable
+          .getByRole('heading', {
+            name: '暂时打不开这条对话',
+            exact: true,
+          })
+          .waitFor();
+        const openWorkbench = memberPage.getByRole('link', {
+          name: '打开工作台',
+          exact: true,
+        });
+        expect(await openWorkbench.getAttribute('href')).toBe(entry);
+        const unavailableHtml = await memberPage.content();
+        for (const name of Object.values(privateNames))
+          expect(unavailableHtml).not.toContain(name);
+        await openWorkbench.click();
+        await memberPage.waitForURL(origin + ownDraftHref);
+        expect(
+          await memberPage
+            .locator('[data-employee-id]')
+            .getAttribute('data-employee-id'),
+        ).toBe(ownSelection.employeeInstanceId);
 
         // The real portal gate preserves stale markers when there is no cookie.
         // Both login clients must still open the authorized workbench selector.

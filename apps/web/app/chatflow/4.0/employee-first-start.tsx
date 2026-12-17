@@ -1,14 +1,8 @@
 'use client';
 
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { Workspace } from '../chatflow-types';
-import {
-  EmployeeFirstStartActions,
-  OpenEmployeeArchive,
-} from './employee-sidebar-management';
 import { EmployeeCreateDialog } from '../employee-create-dialog';
-import styles from './employee-native-page.module.css';
-import { EntryStatus } from './employee-entry-status';
+import { EmptyEmployeeEntry, EntryStatus } from './employee-entry-status';
 import { EmployeeEntryTransition } from './employee-entry-transition';
 
 export function EmployeeFirstStart({
@@ -22,7 +16,6 @@ export function EmployeeFirstStart({
 }) {
   const [open, setOpen] = useState(false);
   const [starting, setStarting] = useState(false);
-  const [showArchive, setShowArchive] = useState(false);
   const createButton = useRef<HTMLButtonElement>(null);
   const restoreCreateFocus = useRef(false);
   useLayoutEffect(() => {
@@ -30,19 +23,6 @@ export function EmployeeFirstStart({
     restoreCreateFocus.current = false;
     createButton.current?.focus({ preventScroll: true });
   }, [open, starting]);
-  const workspace = useMemo<Workspace>(
-    () => ({
-      organizationId,
-      workspaceId,
-      viewerId,
-      canAdminister: false,
-      employees: [],
-      employeeProfiles: [],
-      sessions: [],
-      sessionModels: [],
-    }),
-    [organizationId, workspaceId, viewerId],
-  );
   const headers = useMemo(
     () => ({
       'x-allrice-organization-id': organizationId,
@@ -55,68 +35,37 @@ export function EmployeeFirstStart({
   return (
     <>
       <main
-        className={`${styles.status} ${styles.setupStatus}`}
         inert={open || starting}
         aria-hidden={open || starting || undefined}
       >
-        <section>
-          <h1>还没有 AI 员工</h1>
-          <p>创建员工后，就可以开始对话。</p>
-          <EmployeeFirstStartActions
-            createButton={createButton}
-            onCreate={() => setOpen(true)}
-            onArchive={() => setShowArchive(true)}
-          />
-        </section>
-        {open && (
-          <EmployeeCreateDialog
-            personal
-            workspace={{ organizationId, workspaceId, viewerId }}
-            headers={headers}
-            onClose={() => {
-              restoreCreateFocus.current = true;
-              setOpen(false);
-            }}
-            onCreated={(instance) => {
-              const query = new URLSearchParams({
-                workspaceId: instance.workspaceId,
-                employeeInstanceId: instance.id,
-              });
-              setStarting(true);
-              setOpen(false);
-              window.location.assign(`/chatflow/4.0?${query}`);
-            }}
-          />
-        )}
-        {showArchive && (
-          <OpenEmployeeArchive
-            workspace={workspace}
-            management={{
-              scopeId: viewerId,
-              headers,
-              onEmployeeChanged: (instance) => {
-                if (!instance.archivedAt)
-                  window.location.assign(
-                    '/chatflow/4.0?' +
-                      new URLSearchParams({
-                        workspaceId: instance.workspaceId,
-                        employeeInstanceId: instance.id,
-                      }),
-                  );
-              },
-              onSessionChanged: () => {},
-            }}
-            onClose={() => setShowArchive(false)}
-          />
-        )}
+        <EmptyEmployeeEntry
+          createButton={createButton}
+          onCreate={() => setOpen(true)}
+        />
       </main>
+      {open && (
+        <EmployeeCreateDialog
+          personal
+          workspace={{ organizationId, workspaceId, viewerId }}
+          headers={headers}
+          onClose={() => {
+            restoreCreateFocus.current = true;
+            setOpen(false);
+          }}
+          onCreated={(instance) => {
+            const query = new URLSearchParams({
+              workspaceId: instance.workspaceId,
+              employeeInstanceId: instance.id,
+            });
+            setStarting(true);
+            setOpen(false);
+            window.location.assign(`/chatflow/4.0?${query}`);
+          }}
+        />
+      )}
       {starting && (
         <EmployeeEntryTransition>
-          <EntryStatus
-            status="account-preparing"
-            settled={false}
-            retry={() => location.reload()}
-          />
+          <EntryStatus status="account-preparing" settled={false} />
         </EmployeeEntryTransition>
       )}
     </>
