@@ -27,6 +27,7 @@ export type VocationalPlugin = Readonly<{
   revision: string;
   saving: boolean;
   reading?: boolean;
+  initialReading: boolean;
   denied: boolean;
   opening?: boolean;
   requiresEmployees?: boolean;
@@ -49,32 +50,50 @@ export type VocationalPlugin = Readonly<{
 
 export function EmployeeVocationalPluginCard({
   plugin,
+  loading,
   onDetails,
   onManage,
 }: {
   plugin: VocationalPlugin;
+  loading: boolean;
   onDetails(launcher: HTMLElement): void;
   onManage(launcher: HTMLElement): void;
 }) {
+  const waiting =
+    loading && plugin.installed === undefined && !plugin.canManage;
+  const meta = [plugin.source ?? 'AllRice 官方', plugin.version]
+    .filter(Boolean)
+    .join(' · ');
   return (
-    <EmployeeVocationalCatalogCard
-      title={plugin.title}
-      description={plugin.description}
-      icon={plugin.icon}
-      meta={[plugin.source ?? 'AllRice 官方', plugin.version]
-        .filter(Boolean)
-        .join(' · ')}
-      state={
-        plugin.installed
-          ? 'installed'
-          : plugin.installed === false || plugin.canManage
-            ? 'available'
-            : undefined
-      }
-      busy={plugin.saving}
-      onDetails={onDetails}
-      onManage={plugin.canManage ? onManage : undefined}
-    />
+    <div className={css.pluginCard} aria-busy={waiting || undefined}>
+      <EmployeeVocationalCatalogCard
+        title={plugin.title}
+        description={plugin.description}
+        icon={plugin.icon}
+        meta={
+          <>
+            {meta}
+            {waiting && (
+              <span
+                aria-hidden="true"
+                className={css.pluginStatusSkeleton}
+                data-slot="plugin-status-skeleton"
+              />
+            )}
+          </>
+        }
+        state={
+          plugin.installed
+            ? 'installed'
+            : plugin.installed === false || plugin.canManage
+              ? 'available'
+              : undefined
+        }
+        busy={plugin.saving}
+        onDetails={onDetails}
+        onManage={plugin.canManage ? onManage : undefined}
+      />
+    </div>
   );
 }
 

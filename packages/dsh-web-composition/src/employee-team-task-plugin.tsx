@@ -31,10 +31,45 @@ import {
 const responseTimeoutMs = 8_000;
 const uncertainWriteMessage = '暂时无法确认操作结果，请重新读取。';
 type PluginDefinition = typeof teamTaskPlugin | typeof subagentPlugin;
+const managedClients = {
+  'team-task': teamTaskPluginClient,
+  subagent: subagentPluginClient,
+};
+type ManagedPluginRead = keyof typeof managedClients;
+
+export function loadManagedVocationalPlugin(
+  cache: VocationalPanelCache,
+  scope: VocationalSkillScope,
+  resource: ManagedPluginRead,
+  roster: readonly string[],
+  variant: string,
+  signal: AbortSignal,
+  revalidate?: true,
+) {
+  return cache.load(
+    scope,
+    resource,
+    signal,
+    async (active) => {
+      const view = await managedClients[resource].request(scope, active);
+      const allowed = new Set(roster);
+      return {
+        ...view,
+        enabledEmployeeIds: view.enabledEmployeeIds.filter((id) =>
+          allowed.has(id),
+        ),
+      };
+    },
+    { variant, revalidate, roster },
+  );
+}
+
 type PluginProps = {
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
   cache: VocationalPanelCache;
+  roster: readonly string[];
+  variant: string | undefined;
   employees: readonly { id: string; name: string }[];
   pendingChanges: Map<string, EmployeeApplicationPluginChange>;
   inFlightChanges: Map<string, Promise<void>>;
@@ -60,13 +95,21 @@ function reflectsChange(
   );
 }
 
-export function useManagedVocationalPlugins(props: PluginProps) {
-  const team = useManagedPlugin(props, teamTaskPlugin, teamTaskPluginClient);
-  const subagent = useManagedPlugin(
-    props,
-    subagentPlugin,
-    subagentPluginClient,
+function canReadChange(
+  change: EmployeeApplicationPluginChange,
+  canReadEmployee: (id: string) => boolean,
+) {
+  if (change.operation === 'uninstall') return true;
+  if (change.operation === 'install')
+    return change.employeeIds.every(canReadEmployee);
+  return change.employeeChanges.every(({ employeeId }) =>
+    canReadEmployee(employeeId),
   );
+}
+
+export function useManagedVocationalPlugins(props: PluginProps) {
+  const team = useManagedPlugin(props, teamTaskPlugin, 'team-task');
+  const subagent = useManagedPlugin(props, subagentPlugin, 'subagent');
   return [team, subagent];
 }
 
@@ -75,6 +118,8 @@ function useManagedPlugin(
     scope,
     scopeSignal,
     cache,
+    roster,
+    variant,
     employees,
     pendingChanges,
     inFlightChanges,
@@ -84,14 +129,17 @@ function useManagedPlugin(
     back,
   }: PluginProps,
   plugin: PluginDefinition,
-  client: typeof teamTaskPluginClient,
-): VocationalPlugin & { initialReading: boolean } {
+  resource: ManagedPluginRead,
+): VocationalPlugin {
   const loadError = `暂时无法读取${plugin.name}状态。`;
-  const isTeam = plugin.id === teamTaskPlugin.id;
-  const resource = isTeam ? 'team-task' : 'subagent';
-  const [view, setView] = useState(() =>
-    cache.get<EmployeeApplicationPluginView>(scope, resource),
-  );
+  const isTeam = resource === 'team-task';
+  const client = managedClients[resource];
+  const [loaded, setView] = useState<EmployeeApplicationPluginView>();
+  const view =
+    !active || variant === undefined
+      ? undefined
+      : (loaded ??
+        cache.get<EmployeeApplicationPluginView>(scope, resource, variant));
   const [denied, setDenied] = useState(false);
   const [saving, setSaving] = useState(false);
   const [reading, setReading] = useState(false);
@@ -109,6 +157,21 @@ function useManagedPlugin(
   }, [canManage, reading, error]);
   const { organizationId, personId, workspaceId, employeeInstanceId } = scope;
   const pendingKey = plugin.id + ':' + workspaceId;
+  const canReadEmployee = useCallback(
+    (id: string) =>
+      roster.includes(id) && cache.canReadPluginEmployee(scope, id),
+    [cache, roster, scope],
+  );
+
+  useLayoutEffect(() => {
+    if (variant !== undefined) return;
+    authority.current++;
+    opening.current?.abort();
+    latest.current = undefined;
+    setView(undefined);
+    setReading(false);
+    setError('');
+  }, [variant]);
 
   const clearDenied = useCallback((cause: unknown) => {
     if (!panelReadDenied(cause)) return;
@@ -128,14 +191,16 @@ function useManagedPlugin(
       setView(next);
       setDenied(false);
       const change = pendingChanges.get(pendingKey);
-      if (change && next.revision >= change.revision) setError('');
-      if (change && next.revision > change.revision) {
-        pendingChanges.delete(pendingKey);
-        if (reflectsChange(next, change))
-          client.notify(
-            { organizationId, personId, workspaceId, employeeInstanceId },
-            change,
-          );
+      if (change && canReadChange(change, canReadEmployee)) {
+        if (next.revision >= change.revision) setError('');
+        if (next.revision > change.revision) {
+          pendingChanges.delete(pendingKey);
+          if (reflectsChange(next, change))
+            client.notify(
+              { organizationId, personId, workspaceId, employeeInstanceId },
+              change,
+            );
+        }
       }
       return next;
     },
@@ -147,11 +212,12 @@ function useManagedPlugin(
       personId,
       workspaceId,
       employeeInstanceId,
+      canReadEmployee,
     ],
   );
 
   useLayoutEffect(() => {
-    if (!active) return;
+    if (!active || variant === undefined) return;
     const stop = client.watch(
       { organizationId, personId, workspaceId, employeeInstanceId },
       (affectsEmployee) => {
@@ -174,35 +240,39 @@ function useManagedPlugin(
     workspaceId,
     employeeInstanceId,
     resource,
+    variant,
   ]);
 
   useLayoutEffect(() => {
-    if (!active) return;
+    if (!active || variant === undefined) return;
     setReading(true);
     const controller = new AbortController();
     const lifetime = AbortSignal.any([controller.signal, scopeSignal]);
     const read = () => {
       if (lifetime.aborted) return;
       const revision = authority.current;
-      void cache
-        .load(scope, resource, lifetime, (signal) =>
-          client.request(scope, signal),
-        )
-        .then(
-          (next) => {
-            if (lifetime.aborted || revision !== authority.current) return;
-            observe(next);
-            setReading(false);
-            setError('');
-          },
-          (cause: unknown) => {
-            if (lifetime.aborted || revision !== authority.current) return;
-            setReading(false);
-            clearDenied(cause);
-            setError((previous) => previous || loadError);
-            setRetryable(panelReadRetryable(cause));
-          },
-        );
+      void loadManagedVocationalPlugin(
+        cache,
+        scope,
+        resource,
+        roster,
+        variant,
+        lifetime,
+      ).then(
+        (next) => {
+          if (lifetime.aborted || revision !== authority.current) return;
+          observe(next);
+          setReading(false);
+          setError('');
+        },
+        (cause: unknown) => {
+          if (lifetime.aborted || revision !== authority.current) return;
+          setReading(false);
+          clearDenied(cause);
+          setError((previous) => previous || loadError);
+          setRetryable(panelReadRetryable(cause));
+        },
+      );
     };
     const priorWrite = writing.current
       ? undefined
@@ -213,7 +283,6 @@ function useManagedPlugin(
   }, [
     active,
     cache,
-    client,
     scope,
     scopeSignal,
     refresh,
@@ -224,6 +293,8 @@ function useManagedPlugin(
     inFlightChanges,
     pendingKey,
     resource,
+    roster,
+    variant,
   ]);
 
   async function applyChange(change: EmployeeApplicationPluginChange) {
@@ -232,7 +303,8 @@ function useManagedPlugin(
       writing.current ||
       inFlightChanges.has(pendingKey) ||
       opening.current ||
-      scopeSignal.aborted
+      scopeSignal.aborted ||
+      !canReadChange(change, canReadEmployee)
     )
       return false;
     let complete!: () => void;
@@ -252,7 +324,10 @@ function useManagedPlugin(
       );
       cache.invalidate(resource);
       if (scopeSignal.aborted) return false;
-      if (epoch !== authority.current) {
+      if (
+        epoch !== authority.current ||
+        !canReadChange(change, canReadEmployee)
+      ) {
         // A late receipt invalidates peers without restoring this denied view.
         client.notify(scope, change);
         return false;
@@ -290,19 +365,27 @@ function useManagedPlugin(
   }
 
   async function open() {
-    if (writing.current || opening.current || error || scopeSignal.aborted)
+    if (
+      variant === undefined ||
+      writing.current ||
+      opening.current ||
+      error ||
+      scopeSignal.aborted
+    )
       return;
     const controller = new AbortController();
     opening.current = controller;
     const lifetime = AbortSignal.any([scopeSignal, controller.signal]);
     setEntryOpening(true);
     try {
-      const next = await cache.load(
+      const next = await loadManagedVocationalPlugin(
+        cache,
         scope,
         resource,
+        roster,
+        variant,
         lifetime,
-        (signal) => client.request(scope, signal),
-        { revalidate: true },
+        true,
       );
       if (lifetime.aborted) return;
       const current = observe(next);
@@ -353,7 +436,7 @@ function useManagedPlugin(
     })),
     saving: saving || entryOpening || inFlightChanges.has(pendingKey),
     reading,
-    initialReading: active && !view && !error,
+    initialReading: active && variant !== undefined && !view && !error,
     opening: entryOpening,
     canManage: canManage && !!view && !error && !reading,
     denied,
@@ -380,7 +463,12 @@ function useManagedPlugin(
     ) : undefined,
     setEmployees(ids, enabled, expectedRevision) {
       const current = latest.current;
-      if (!canWrite.current || !current?.installed || scopeSignal.aborted)
+      if (
+        !canWrite.current ||
+        !current?.installed ||
+        scopeSignal.aborted ||
+        ids.some((id) => !canReadEmployee(id))
+      )
         return Promise.resolve(false);
       const employeeChanges = ids
         .filter((id) => current.enabledEmployeeIds.includes(id) !== enabled)
@@ -399,7 +487,12 @@ function useManagedPlugin(
     },
     saveSelection(ids, expectedRevision) {
       const current = latest.current;
-      if (!current || String(current.revision) !== expectedRevision)
+      if (
+        !current ||
+        String(current.revision) !== expectedRevision ||
+        roster.some((id) => !canReadEmployee(id)) ||
+        ids.some((id) => !canReadEmployee(id))
+      )
         return Promise.resolve(false);
       if (!current.installed)
         return applyChange({

@@ -195,7 +195,7 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
       (['light', 'dark'] as const).map((theme) => ({ width, theme })),
     ),
   )(
-    'shows one first-read notice for the three plugins at $width px ($theme)',
+    'keeps first reads inside the cards and preserves retry at $width px ($theme)',
     async ({ width, theme }) => {
       const page = await browser.newPage({
         viewport: { width, height: width === 390 ? 844 : 900 },
@@ -205,6 +205,7 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
       const brandRead = deferred();
       const subagentRead = deferred();
       let teamReads = 0;
+      let writable = true;
       const installed = {
         installed: true,
         revision: 1,
@@ -217,7 +218,10 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
             ? route.fulfill({ status: 204 })
             : route.fulfill({
                 json: {
-                  employee: skillTestCatalog(skillTestId(7)),
+                  employee: {
+                    ...skillTestCatalog(skillTestId(7)),
+                    canInstall: writable,
+                  },
                   library: [],
                   official: [],
                 },
@@ -258,10 +262,11 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
 
       try {
         await page.goto(`${origin}/vocational?theme=${theme}`);
-        const loading = page.getByText('正在读取插件状态…', { exact: true });
+        const notice = page.getByText('正在读取插件状态…', { exact: true });
+        const loading = page.locator('[data-slot="plugin-status-skeleton"]');
         await page.getByRole('tab', { name: /^应用插件/ }).click();
-        await loading.waitFor();
-        expect(await loading.count()).toBe(1);
+        await expect.poll(() => loading.count()).toBe(3);
+        expect(await notice.count()).toBe(0);
         expect(await page.getByText(/正在读取(安装|启用)状态/).count()).toBe(0);
         await page.screenshot({
           path: resolve(evidence, `plugin-loading-${width}-${theme}.png`),
@@ -275,19 +280,41 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
         await team
           .getByText('暂时无法读取团队任务状态。', { exact: true })
           .waitFor();
-        expect(await loading.count()).toBe(1);
+        expect(await loading.count()).toBe(2);
+        expect(await notice.count()).toBe(0);
         await team.getByRole('button', { name: '重试', exact: true }).click();
         await team.waitFor({ state: 'hidden' });
         expect(teamReads).toBe(2);
-        expect(await loading.count()).toBe(1);
+        expect(await loading.count()).toBe(2);
+        expect(await notice.count()).toBe(0);
         brandRead.resolve();
         subagentRead.resolve();
-        await loading.waitFor({ state: 'hidden' });
+        await expect.poll(() => loading.count()).toBe(0);
         await page
           .getByRole('heading', { name: '品牌自媒体', exact: true })
           .waitFor();
-        await page.getByRole('tab', { name: /^通用技能/ }).click();
+        await page
+          .getByRole('article', { name: '子智能体', exact: true })
+          .getByRole('button', { name: '已安装', exact: true })
+          .click();
+        const draft = page.getByRole('dialog', {
+          name: '子智能体',
+          exact: true,
+        });
+        const choice = draft.getByRole('switch');
+        await choice.click();
+        expect(await choice.getAttribute('aria-checked')).toBe('true');
+        writable = false;
+        // Refresh the live catalog with the draft still open.
+        await page.clock.setFixedTime(
+          (await page.evaluate(() => Date.now())) + 300_500,
+        );
+        await page
+          .getByRole('tab', { name: /^通用技能/, includeHidden: true })
+          .evaluate((tab) => (tab as HTMLElement).click());
+        await page.getByRole('dialog').waitFor({ state: 'detached' });
         expect(await loading.count()).toBe(0);
+        expect(await notice.count()).toBe(0);
       } finally {
         firstTeam.resolve();
         brandRead.resolve();

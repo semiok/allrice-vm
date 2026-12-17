@@ -28,6 +28,7 @@ import {
 } from './employee-vocational-controls';
 import type { VocationalPlugin } from './employee-vocational-plugin-card';
 import {
+  panelReadAccessLoss,
   panelReadDenied,
   panelReadRetryable,
   type VocationalPanelCache,
@@ -39,6 +40,7 @@ import {
 } from './employee-vocational-skills-http';
 
 type Entry = z.infer<typeof brandMediaModuleEntrySchema>;
+const emptyEntries: ReadonlyMap<string, Entry | null> = new Map();
 const shelfSchema = z.object({
   bindings: z.array(
     z.object({ instanceId: UuidSchema, entry: brandMediaModuleEntrySchema }),
@@ -192,10 +194,38 @@ export async function readBrandMediaBindingShelf(
   return snapshot;
 }
 
+export function loadVocationalBrandMedia(
+  cache: VocationalPanelCache,
+  scope: VocationalSkillScope,
+  roster: readonly string[],
+  variant: string,
+  signal: AbortSignal,
+) {
+  return cache.load(
+    scope,
+    'brand-media',
+    signal,
+    async (active) => {
+      try {
+        return await readBrandMediaBindingShelf(scope, roster, active);
+      } catch (cause) {
+        if (roster.length <= 1 || panelReadAccessLoss(cause) !== 'employee')
+          throw cause;
+        active.throwIfAborted();
+        cache.restrictPluginRoster(scope);
+        throw new DOMException('Employee roster superseded', 'AbortError');
+      }
+    },
+    { variant, roster },
+  );
+}
+
 export function useVocationalBrandMedia({
   scope,
   scopeSignal,
   cache,
+  roster,
+  variant,
   employees,
   pendingChanges,
   canManage,
@@ -206,13 +236,15 @@ export function useVocationalBrandMedia({
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
   cache: VocationalPanelCache;
+  roster: readonly string[];
+  variant: string | undefined;
   employees: readonly { id: string; name: string }[];
   pendingChanges: BrandMediaPendingChanges;
   canManage: boolean;
   active: boolean;
   refresh: number;
   open(signal: AbortSignal, launcher: HTMLElement): Promise<void>;
-}): VocationalPlugin & { initialReading: boolean } {
+}): VocationalPlugin {
   const clients = useMemo(
     () =>
       new Map(
@@ -234,13 +266,13 @@ export function useVocationalBrandMedia({
       ),
     [employees, scope],
   );
-  const roster = useMemo(() => [...clients.keys()].sort(), [clients]);
-  const variant = roster.join(',');
-  const [entries, setEntries] = useState<ReadonlyMap<string, Entry | null>>(
-    () =>
-      cache.get<ReadonlyMap<string, Entry>>(scope, 'brand-media', variant) ??
-      new Map(),
-  );
+  const [loaded, setEntries] = useState<ReadonlyMap<string, Entry | null>>();
+  const entries =
+    loaded ??
+    (active && variant !== undefined
+      ? cache.get<ReadonlyMap<string, Entry>>(scope, 'brand-media', variant)
+      : undefined) ??
+    emptyEntries;
   const [readFailures, setReadFailures] = useState<
     ReadonlyMap<string, 'retry' | 'denied' | 'error'>
   >(new Map());
@@ -287,13 +319,18 @@ export function useVocationalBrandMedia({
   }, [active, cache, scopeSignal]);
 
   useLayoutEffect(() => {
-    if (!active || !lifetime.current || !roster.length) return;
+    if (!active || !lifetime.current || variant === undefined || !roster.length)
+      return;
     reading.current = new Set(roster);
     setReadPending(reading.current);
     const read = new AbortController();
     const signal = AbortSignal.any([read.signal, lifetime.current]);
     const epoch = writeEpoch.current;
-    const before = latest.current;
+    const before =
+      (latest.current === emptyEntries &&
+        cache.get<ReadonlyMap<string, Entry>>(scope, 'brand-media', variant)) ||
+      latest.current;
+    latest.current = before;
     const receive = (
       snapshot: ReadonlyMap<string, Entry> | undefined,
       failure?: 'retry' | 'denied' | 'error',
@@ -320,43 +357,34 @@ export function useVocationalBrandMedia({
       latest.current = settled;
       setEntries(settled);
     };
-    void cache
-      .load(
-        scope,
-        'brand-media',
-        signal,
-        (active) => readBrandMediaBindingShelf(scope, roster, active),
-        { variant },
-      )
-      .then(
-        (snapshot) => receive(snapshot),
-        (cause: unknown) =>
-          receive(
-            undefined,
-            panelReadDenied(cause)
-              ? 'denied'
-              : panelReadRetryable(cause)
-                ? 'retry'
-                : 'error',
-          ),
-      );
+    void loadVocationalBrandMedia(cache, scope, roster, variant, signal).then(
+      (snapshot) => receive(snapshot),
+      (cause: unknown) =>
+        receive(
+          undefined,
+          panelReadDenied(cause)
+            ? 'denied'
+            : panelReadRetryable(cause)
+              ? 'retry'
+              : 'error',
+        ),
+    );
     return () => read.abort();
   }, [active, cache, roster, scope, revision, refresh, variant]);
 
   // Keep installed rows mounted during revalidation. Their revisions and
   // entry actions still require a current authorized read.
-  const hasBinding = employees.some(({ id }) => !!entries.get(id)?.binding);
-  const loading = employees.some(
-    ({ id }) => readPending.has(id) || !entries.has(id),
-  );
-  const waitingForFirstRead = employees.some(({ id }) => !entries.has(id));
-  const failed = employees.some(
-    ({ id }) => !readPending.has(id) && readFailures.has(id),
-  );
+  const hasBinding = roster.some((id) => !!entries.get(id)?.binding);
+  const allowed = new Set(roster);
+  const waitingForFirstRead = roster.some((id) => !entries.has(id));
+  const loading = readPending.size > 0 || waitingForFirstRead;
+  const failed =
+    roster.length < employees.length ||
+    employees.some(({ id }) => !readPending.has(id) && readFailures.has(id));
   const retryable = employees.some(
     ({ id }) => !readPending.has(id) && readFailures.get(id) === 'retry',
   );
-  const pending = employees.flatMap(({ id }) => {
+  const pending = roster.flatMap((id) => {
     const change = pendingChanges.get(id);
     return change ? [change] : [];
   });
@@ -372,7 +400,10 @@ export function useVocationalBrandMedia({
   const fingerprint = (snapshot: ReadonlyMap<string, Entry | null>) =>
     JSON.stringify(
       employees.map(({ id }) => {
-        const entry = reading.current.has(id) ? undefined : snapshot.get(id);
+        const entry =
+          !allowed.has(id) || reading.current.has(id)
+            ? undefined
+            : snapshot.get(id);
         return [
           id,
           isWritable(entry) && !pendingChanges.has(id),
@@ -382,7 +413,9 @@ export function useVocationalBrandMedia({
     );
 
   function readableEntry(employeeId: string) {
-    return reading.current.has(employeeId) || readFailures.has(employeeId)
+    return !allowed.has(employeeId) ||
+      reading.current.has(employeeId) ||
+      readFailures.has(employeeId)
       ? undefined
       : latest.current.get(employeeId);
   }
@@ -631,26 +664,32 @@ export function useVocationalBrandMedia({
       id,
       label: name,
       checked:
-        entries.get(id) === null
+        allowed.has(id) &&
+        (entries.get(id) === null
           ? (confirmedToggles.current.get(id) ?? false)
-          : isEnabled(entries.get(id)),
-      reading: readPending.has(id) || !entries.has(id),
-      readFailed: readFailures.has(id) && !readPending.has(id),
+          : isEnabled(entries.get(id))),
+      reading: allowed.has(id) && (readPending.has(id) || !entries.has(id)),
+      readFailed:
+        !allowed.has(id) || (readFailures.has(id) && !readPending.has(id)),
       unconfirmed: pendingChanges.get(id)?.attempted === true,
       disabled:
+        !allowed.has(id) ||
         readPending.has(id) ||
         readFailures.has(id) ||
         pendingChanges.has(id) ||
         !isWritable(entries.get(id)),
       revision:
-        readPending.has(id) || readFailures.has(id) || pendingChanges.has(id)
+        !allowed.has(id) ||
+        readPending.has(id) ||
+        readFailures.has(id) ||
+        pendingChanges.has(id)
           ? undefined
           : employeeRevision(entries.get(id)),
     })),
     canManage:
       canManage &&
-      employees.some(
-        ({ id }) =>
+      roster.some(
+        (id) =>
           !readPending.has(id) &&
           !readFailures.has(id) &&
           !pendingChanges.has(id) &&
@@ -658,7 +697,7 @@ export function useVocationalBrandMedia({
       ),
     saving: saving || entryOpening,
     reading: loading,
-    initialReading: active && waitingForFirstRead,
+    initialReading: active && variant !== undefined && waitingForFirstRead,
     opening: entryOpening,
     denied: false,
     requiresEmployees: true,

@@ -20,6 +20,7 @@ import {
 import {
   VocationalPanelCache,
   panelReadRetryable,
+  vocationalPluginVariant,
 } from '../src/employee-vocational-panel-cache';
 import { VocationalSkillRequestError } from '../src/employee-vocational-skills-http';
 
@@ -45,6 +46,44 @@ it('retains only projections for the exact login, tenant, workspace, employee, t
   cache.reset();
   expect(cache.get(scope, 'skills')).toBeUndefined();
 });
+
+it.each(['brand-media', 'team-task', 'subagent'] as const)(
+  'joins a prefetched %s read only for the same scope, roster and access',
+  async (resource) => {
+    const cache = new VocationalPanelCache();
+    const roster = ['colleague', scope.employeeInstanceId];
+    const variant = vocationalPluginVariant(roster, true);
+    const reply = Promise.withResolvers<string>();
+    const read = vi.fn(() => reply.promise);
+    const prefetched = cache.load(scope, resource, signal, read, { variant });
+    const tab = cache.load(scope, resource, signal, read, { variant });
+    const otherRoster = vocationalPluginVariant(
+      [scope.employeeInstanceId],
+      true,
+    );
+    const readOnly = vocationalPluginVariant(roster, false);
+    for (const limited of [otherRoster, readOnly])
+      expect(
+        await cache.load(scope, resource, signal, async () => limited, {
+          variant: limited,
+        }),
+      ).toBe(limited);
+    reply.resolve('matching projection');
+    expect(await Promise.all([prefetched, tab])).toEqual([
+      'matching projection',
+      'matching projection',
+    ]);
+    expect(read).toHaveBeenCalledOnce();
+    expect(cache.get(scope, resource, variant)).toBe('matching projection');
+    for (const field of Object.keys(scope))
+      expect(
+        cache.get({ ...scope, [field]: 'different' }, resource, variant),
+      ).toBeUndefined();
+    cache.invalidate(resource);
+    for (const key of [variant, otherRoster, readOnly])
+      expect(cache.get(scope, resource, key)).toBeUndefined();
+  },
+);
 
 it('drops responses started before a write invalidation and can refresh afterward', async () => {
   const cache = new VocationalPanelCache();
@@ -254,6 +293,127 @@ function createTestQueryHub(identity: {
   };
   return { hub, controller, document };
 }
+
+it('retires a cached and pending plugin shelf when a roster employee loses access', async () => {
+  const { hub, controller, document } = createTestQueryHub(scope);
+  const cache = new VocationalPanelCache({ queryHub: hub });
+  const colleague = {
+    workspaceId: scope.workspaceId,
+    employeeInstanceId: 'colleague',
+  };
+  const roster = [colleague.employeeInstanceId, scope.employeeInstanceId];
+  const variant = vocationalPluginVariant(roster, true);
+  const ownRoster = [scope.employeeInstanceId];
+  const ownVariant = vocationalPluginVariant(ownRoster, true);
+  const late = Promise.withResolvers<string>();
+  const started = Promise.withResolvers<void>();
+  try {
+    await cache.load(scope, 'brand-media', signal, async () => 'colleague', {
+      variant,
+      roster,
+    });
+    await cache.load(scope, 'brand-media', signal, async () => 'own', {
+      variant: ownVariant,
+      roster: ownRoster,
+    });
+    const pending = cache.load(
+      scope,
+      'brand-media',
+      signal,
+      () => {
+        started.resolve();
+        return late.promise;
+      },
+      {
+        revalidate: true,
+        variant,
+        roster,
+      },
+    );
+    const rejected = pending.catch((cause: unknown) => cause);
+    await started.promise;
+    document.denyScope('employee', colleague);
+    late.resolve('older colleague projection');
+    expect(cache.blocked(scope)).toBe(false);
+    expect(cache.get(scope, 'brand-media', variant)).toBeUndefined();
+    expect(cache.get(scope, 'brand-media', ownVariant)).toBe('own');
+    expect(await rejected).toMatchObject({ name: 'AbortError' });
+    await expect(
+      cache.load(scope, 'brand-media', signal, async () => 'denied', {
+        variant,
+        roster,
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    document.clearDenied(colleague);
+    expect(cache.get(scope, 'brand-media', variant)).toBeUndefined();
+  } finally {
+    controller.abort();
+  }
+});
+
+it('evicts projections for an unqualified batch before an anchor check can time out', async () => {
+  const cache = new VocationalPanelCache();
+  const roster = [scope.employeeInstanceId, 'colleague'];
+  const variant = vocationalPluginVariant(roster, true);
+  for (const resource of ['brand-media', 'team-task', 'subagent'] as const)
+    await cache.load(scope, resource, signal, async () => 'prior projection', {
+      variant,
+      roster,
+    });
+  const recheck = Promise.withResolvers<Response>();
+  vi.stubGlobal('fetch', () => recheck.promise);
+
+  cache.restrictPluginRoster(scope);
+  const access = cache.checkAccess(scope, signal);
+  const timeout = expect(access).rejects.toMatchObject({
+    name: 'TimeoutError',
+  });
+  for (const resource of ['brand-media', 'team-task', 'subagent'] as const)
+    expect(cache.get(scope, resource, variant)).toBeUndefined();
+  expect(cache.canReadPluginEmployee(scope, 'colleague')).toBe(false);
+  expect(cache.canReadPluginEmployee(scope, scope.employeeInstanceId)).toBe(
+    true,
+  );
+  recheck.reject(new DOMException('timeout', 'TimeoutError'));
+  await timeout;
+  expect(cache.blocked(scope)).toBe(false);
+  expect(cache.get(scope, 'brand-media', variant)).toBeUndefined();
+});
+
+it('retires mounted plugin projections on a read-only check and rejects a superseded writable check', async () => {
+  const cache = new VocationalPanelCache();
+  await cache.load(scope, 'skills', signal, async () => ({
+    canManageModules: true,
+  }));
+  await cache.load(scope, 'subagent', signal, async () => 'private plugin');
+  const writable = Promise.withResolvers<Response>();
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn()
+      .mockReturnValueOnce(writable.promise)
+      .mockResolvedValueOnce(
+        new Response(null, {
+          status: 204,
+          headers: { 'x-allrice-panel-read-only': '1' },
+        }),
+      ),
+  );
+  const onAccess = vi.fn();
+  cache.subscribe(onAccess);
+  const previous = cache.checkAccess(scope, signal);
+  const superseded = expect(previous).rejects.toMatchObject({
+    name: 'AbortError',
+  });
+  await cache.checkAccess(scope, signal);
+  expect(onAccess).toHaveBeenCalledOnce();
+  expect(cache.get(scope, 'subagent')).toBeUndefined();
+  expect(cache.blocked(scope)).toBe(false);
+  writable.resolve(new Response(null, { status: 204 }));
+  await superseded;
+  expect(cache.get(scope, 'skills')).toBeUndefined();
+  expect(cache.get(scope, 'subagent')).toBeUndefined();
+});
 
 function sciencePackPayload(
   s: { organizationId: string; workspaceId: string; personId: string },
