@@ -56,6 +56,8 @@ type Trace = {
   refreshNativeCatalog(): Promise<void>;
   setTeamGrant(enabled: boolean): void;
   failTeamPreference(): void;
+  holdTeamGrant(nativeSessionId: string): void;
+  releaseTeamGrant(): void;
   preferenceFailures(): number;
   rotateTeamGrant(): void;
   inspect(): {
@@ -211,7 +213,7 @@ async function accountBrowserBundle() {
       resolveDir: fileURLToPath(new URL('../../../', import.meta.url)),
       contents: `
         import { createAccountWorkbenchBrowser } from './apps/web/lib/d-entry/account-workbench-browser';
-        window.installDelegationNavigation = (bootstrap, target, board) => {
+        window.installDelegationNavigation = (bootstrap, target, board, teamLogin, trackHeader) => {
           const events = [];
           const directoryListeners = new Set();
           const fetch = window.fetch.bind(window);
@@ -236,10 +238,11 @@ async function accountBrowserBundle() {
           let granted = true;
           let failPreference = false;
           let preferenceFailures = 0;
+          let grantHold;
           let grantEpoch = bootstrap.accountId;
           let teamState = { enabled: true, revision: 1 };
           window.__delegationNavigation = {
-            target, workbench, events, directoryListeners, roster: board,
+            target, workbench, events, directoryListeners, roster: board, trackHeader,
             rosterSettled: () => rosterSettled,
             directoryUpdates: () => directoryUpdates,
             directoryHasRoot(threadId) {
@@ -253,6 +256,14 @@ async function accountBrowserBundle() {
             setTeamGrant(enabled) {
               granted = enabled;
               window.dispatchEvent(new Event('focus'));
+            },
+            holdTeamGrant(nativeId) {
+              grantHold = { nativeId, ...Promise.withResolvers() };
+            },
+            releaseTeamGrant() {
+              const held = grantHold;
+              grantHold = undefined;
+              held?.resolve();
             },
             rotateTeamGrant() {
               grantEpoch = crypto.randomUUID();
@@ -277,7 +288,10 @@ async function accountBrowserBundle() {
                 off();
               };
             },
-            antCollab: board ? async (_root, wanted) => {
+            antCollab: board ? async (root, wanted, signal) => {
+              if (!wanted && grantHold?.nativeId === root.nativeSessionId)
+                await grantHold.promise;
+              signal.throwIfAborted();
               if (!granted) throw new DOMException('Team plugin revoked', 'NotAllowedError');
               if (!wanted && failPreference) {
                 failPreference = false;
@@ -287,7 +301,7 @@ async function accountBrowserBundle() {
               if (wanted && 'enabled' in wanted) teamState = { enabled: wanted.enabled, revision: teamState.revision + 1 };
               return { ...teamState, grantEpoch, rootProof: 'A'.repeat(43) };
             } : undefined,
-            loginSessionId: undefined,
+            loginSessionId: teamLogin ? bootstrap.accountId : undefined,
             sidebar: { openEmployeeSettings() {} },
           };
         };
@@ -1052,7 +1066,7 @@ async function assertDelegationCard(
   await link.click();
   await receipt.getByText('已失去委派访问权限', { exact: true }).waitFor();
   expect(await link.count()).toBe(0);
-  expect(await pane.count()).toBe(0);
+  await pane.waitFor({ state: 'hidden' });
   expect(page.url()).toBe(mainUrl);
   expect(await editor.textContent()).toBe(draft);
   expect(
@@ -1093,6 +1107,25 @@ async function assertTeamStop(
   const main = page.url();
   const editor = composer(page, fixture.first.nativeSessionId);
   await editor.fill('保留负责人的草稿');
+  let queueCancellations = 0;
+  if (drawerFirst)
+    await page.route(
+      (url) => url.pathname === '/api/v1/me/native-task-queue',
+      async (route) => {
+        if (route.request().method() !== 'DELETE') return route.fallback();
+        const { searchParams } = new URL(route.request().url());
+        expect(Object.fromEntries(searchParams)).toEqual({
+          id: fixture.colleagues[0]!.id,
+          teamThreadId: fixture.first.threadId,
+        });
+        expect(route.request().headers()['x-allrice-expected-session-id']).toBe(
+          fixture.bootstrap.accountId,
+        );
+        queueCancellations++;
+        reads.queued = false;
+        await route.fulfill({ json: { outcome: 'already_started' } });
+      },
+    );
   await page.route('**/api/session/cancel', async (route) => {
     const wire = route.request().postDataJSON();
     requests.push(wire.payload.args.request.sessionId);
@@ -1128,6 +1161,8 @@ async function assertTeamStop(
       released.resolve();
     }
   });
+  const cancel = task.getByRole('button', { name: '取消任务', exact: true });
+  const view = task.getByRole('button', { name: '查看会话', exact: true });
   const submitted = () =>
     expect
       .poll(() => requests, { timeout: 7000 })
@@ -1142,7 +1177,12 @@ async function assertTeamStop(
           .getByRole('button', { name: '停止生成', exact: true })
           .count(),
       ).toBe(0);
-      reads.queued = false;
+      await trigger.click();
+      await cancel.click();
+      await task.getByText('进行中', { exact: true }).waitFor();
+      expect(queueCancellations).toBe(1);
+      expect(requests).toEqual([]);
+      await trigger.press('Escape');
       revealCatalog();
       await pane.getByRole('button', { name: '停止生成', exact: true }).click();
       await submitted();
@@ -1150,9 +1190,9 @@ async function assertTeamStop(
         await pane.getByRole('button', { name: '正在停止…' }).isDisabled(),
       ).toBe(true);
       await trigger.click();
-      await task.getByRole('button', { name: '正在停止…' }).waitFor();
+      await task.getByRole('button', { name: '正在取消…' }).waitFor();
       expect(
-        await task.getByRole('button', { name: '正在停止…' }).isDisabled(),
+        await task.getByRole('button', { name: '正在取消…' }).isDisabled(),
       ).toBe(true);
       await trigger.press('Escape');
     } else {
@@ -1171,10 +1211,18 @@ async function assertTeamStop(
         reads.hold = undefined;
         nextRoster.resolve();
       }
-      await task.getByRole('button', { name: '停止', exact: true }).click();
+      await cancel.waitFor();
+      const bounds = (await task.boundingBox())!;
+      const danger = (await cancel.boundingBox())!;
+      const safe = (await view.boundingBox())!;
+      expect(danger.x - bounds.x).toBeLessThan(15);
+      expect(safe.x - danger.x - danger.width).toBeGreaterThan(40);
+      expect(await cancel.getAttribute('data-tone')).toBe('neutral');
+      expect(await view.getAttribute('data-tone')).toBe('neutral');
+      await cancel.click();
       await submitted();
       expect(
-        await task.getByRole('button', { name: '正在停止…' }).isDisabled(),
+        await task.getByRole('button', { name: '正在取消…' }).isDisabled(),
       ).toBe(true);
       await task.getByRole('button', { name: '查看会话', exact: true }).click();
       await pane.getByRole('button', { name: '正在停止…' }).waitFor();
@@ -1198,9 +1246,9 @@ async function assertTeamStop(
       ).toBe(true);
       await switchLeadAndReturn();
       await trigger.click();
-      await task.getByRole('button', { name: '正在停止…' }).waitFor();
+      await task.getByRole('button', { name: '正在取消…' }).waitFor();
       expect(
-        await task.getByRole('button', { name: '正在停止…' }).isDisabled(),
+        await task.getByRole('button', { name: '正在取消…' }).isDisabled(),
       ).toBe(true);
       await trigger.press('Escape');
       expect(requests).toEqual([fixture.colleague.nativeSessionId]);
@@ -1415,6 +1463,43 @@ async function assertTeamRestored(
     );
   };
   await editor.fill(draft);
+
+  const siblingPositions = async () =>
+    Promise.all(
+      ['交付成果', '企业资料'].map(async (name) => {
+        const button = page.getByRole('button', {
+          name: new RegExp('^' + name),
+        });
+        await button.waitFor().catch(async (cause: unknown) => {
+          const buttons = (await page.locator('body').ariaSnapshot())
+            .split('\n')
+            .filter((line) => /button|toolbar/.test(line))
+            .join('\n');
+          throw Error(buttons, { cause });
+        });
+        return (await button.boundingBox())!.x;
+      }),
+    );
+  await away();
+  await page.evaluate(
+    (id) => window.__delegationNavigation.holdTeamGrant(id),
+    first.nativeSessionId,
+  );
+  try {
+    await back();
+    expect(await trigger.count()).toBe(0);
+    const desktopPending = await siblingPositions();
+    await page.setViewportSize({ width: 390, height: 844 });
+    const mobilePending = await siblingPositions();
+    await page.evaluate(() => window.__delegationNavigation.releaseTeamGrant());
+    await trigger.waitFor();
+    expect(await siblingPositions()).toEqual(mobilePending);
+    await page.setViewportSize({ width: 1440, height: 900 });
+    expect(await siblingPositions()).toEqual(desktopPending);
+  } finally {
+    await page.evaluate(() => window.__delegationNavigation.releaseTeamGrant());
+    await page.setViewportSize({ width: 1440, height: 900 });
+  }
 
   // The menu can close while it is the only consumer of a slow response.
   // Reopening must start a fresh read, even before the old response arrives.
@@ -1827,8 +1912,8 @@ suite(
       },
       {
         label:
-          'cancels a pending card open when the individual delegation is withdrawn',
-        modes: ['cardRevoked'] as const,
+          'clears pending and published card drawers when the individual delegation is withdrawn',
+        modes: ['cardRevoked', 'cardOpenedRevoked'] as const,
       },
       {
         label:
@@ -1932,10 +2017,12 @@ suite(
                 mode === 'teamStopPopover' || mode === 'teamStopDrawer';
               const receiving = mode === 'teamRecipient';
               const revokedCard = mode === 'cardRevoked';
+              const openedRevoked = mode === 'cardOpenedRevoked';
               const viaCard =
                 mode === 'cardDrawer' ||
                 mode === 'cardWorkspaceFallback' ||
-                revokedCard;
+                revokedCard ||
+                openedRevoked;
               const teamFixture =
                 restoring ||
                 stopping ||
@@ -1998,7 +2085,7 @@ suite(
               });
               let nativeSocket: WebSocketRoute | undefined;
               const nativeOpens: string[] = [];
-              if (restoring || stopping)
+              if (restoring || stopping || revokedCard || openedRevoked)
                 await page.routeWebSocket(/\/api\/remote\.mux/, (socket) => {
                   nativeSocket = socket;
                   const upstream = socket.connectToServer();
@@ -2049,15 +2136,26 @@ suite(
               const release = Promise.withResolvers<void>();
               const catalog = Promise.withResolvers<void>();
               const releaseRoster = Promise.withResolvers<void>();
+              const revokeStatus = Promise.withResolvers<void>();
+              const statusInFlight = Promise.withResolvers<void>();
+              const pageInFlight = Promise.withResolvers<void>();
               let waitForCatalog = false;
               let catalogRevealed = false;
               let catalogReads = 0;
               let teamEnabled = !receiving;
+              let denyOpenedReceipt = false;
               const selects: unknown[] = [];
               const teamStatuses: number[] = [];
               let delegationRequests = 0;
               const pageErrors: string[] = [];
+              const failedHttp: string[] = [];
               if (roster) {
+                page.on('response', (response) => {
+                  if (response.status() >= 400)
+                    failedHttp.push(
+                      `${response.request().method()} ${new URL(response.url()).pathname} ${response.status()}`,
+                    );
+                });
                 page.on('pageerror', (error) => pageErrors.push(error.message));
                 page.on('console', (message) => {
                   if (
@@ -2070,7 +2168,22 @@ suite(
               try {
                 page.setDefaultTimeout(7000);
                 const { bootstrap, first, colleagues } = fixture;
-                let directoryResponse = { ...bootstrap.directory, revision: 2 };
+                const pagedCard = revokedCard || openedRevoked;
+                const targetPage = 'member-page';
+                let directoryResponse: AccountBootstrap['directory'] = {
+                  ...bootstrap.directory,
+                  revision: 2,
+                  ...(pagedCard && {
+                    nextCursor: targetPage,
+                    roots: [first],
+                    workspace: {
+                      ...bootstrap.directory.workspace,
+                      sessions: bootstrap.directory.workspace.sessions.filter(
+                        ({ id }) => id === first.threadId,
+                      ),
+                    },
+                  }),
+                };
                 const target =
                   mode === 'cardWorkspaceFallback'
                     ? fixture.secondColleague
@@ -2080,10 +2193,11 @@ suite(
                   { connectionId: string; sequence: number } | undefined;
                 let serverThread = bootstrap.initial.threadId;
                 let mismatchedRow = false;
-                const initial =
-                  mode === 'coldRootUnknown' ||
-                  mode === 'teamSidebar' ||
-                  mode === 'cardDrawer'
+                const initial = pagedCard
+                  ? { ...bootstrap, directory: directoryResponse }
+                  : mode === 'coldRootUnknown' ||
+                      mode === 'teamSidebar' ||
+                      mode === 'cardDrawer'
                     ? {
                         ...bootstrap,
                         directory: { ...bootstrap.directory, roots: [first] },
@@ -2118,8 +2232,65 @@ suite(
                   },
                 );
                 await page.addInitScript({
-                  content: `${bundle}\nwindow.installDelegationNavigation(${JSON.stringify(initial)}, ${JSON.stringify(target)}, ${roster});`,
+                  content: `${bundle}\nwindow.installDelegationNavigation(${JSON.stringify(initial)}, ${JSON.stringify(target)}, ${roster}, ${mode === 'teamStopDrawer'}, ${restoring});`,
                 });
+                if (mode === 'teamStopDrawer') {
+                  const { organizationId, workspaceId, viewerId } =
+                    bootstrap.directory.workspace;
+                  // The QueueDock race supplies a login and activates these
+                  // independent account readers in the installed profile.
+                  await page.route(
+                    (url) => url.pathname === '/api/v1/me/native-task-queue',
+                    (route) =>
+                      route.request().method() === 'GET'
+                        ? route.fulfill({
+                            json: {
+                              activeLimit: 16,
+                              tasks: [],
+                              nextCursor: null,
+                            },
+                          })
+                        : route.fallback(),
+                  );
+                  await page.route('**/api/v1/me/industry-packs?*', (route) =>
+                    route.fulfill({
+                      json: {
+                        organizationId,
+                        workspaceId,
+                        viewerId,
+                        packs: [],
+                      },
+                    }),
+                  );
+                  await page.route('**/subagent-plugin?*', (route) =>
+                    route.fulfill({
+                      json: {
+                        installed: false,
+                        revision: 1,
+                        enabledEmployeeIds: [],
+                      },
+                    }),
+                  );
+                  await page.route(
+                    /\/api\/v1\/employee-instances\/[^/]+\/modules\?/,
+                    (route) => route.fulfill({ json: { bindings: [] } }),
+                  );
+                  await page.route(
+                    /\/api\/v1\/d-entry\/panels\/[^/]+\/modules\?/,
+                    (route) =>
+                      route.fulfill({
+                        json: {
+                          instanceId: new URL(route.request().url()).pathname
+                            .split('/')
+                            .at(-2),
+                          modules: [],
+                        },
+                      }),
+                  );
+                  await page.route('**/deliverables?*', (route) =>
+                    route.fulfill({ json: { viewerId, objectIds: [] } }),
+                  );
+                }
                 if (roster) {
                   await page.route('**/team-task-plugin?*', (route) => {
                     const enabled =
@@ -2137,10 +2308,32 @@ suite(
                   });
                   await page.route(
                     '**/api/v1/d-entry/account/status',
-                    (route) =>
-                      route.fulfill({
-                        json: directoryResponse,
-                      }),
+                    async (route) => {
+                      if (
+                        !pagedCard ||
+                        route.request().postDataJSON()?.cursor !== targetPage
+                      )
+                        return route.fulfill({ json: directoryResponse });
+                      pageInFlight.resolve();
+                      if (revokedCard) await releaseRoster.promise;
+                      const { directory } = bootstrap;
+                      return route.fulfill({
+                        json: {
+                          ...directory,
+                          nextCursor: null,
+                          revision: directoryResponse.revision,
+                          roots: directory.roots.filter(
+                            ({ threadId }) => threadId !== first.threadId,
+                          ),
+                          workspace: {
+                            ...directory.workspace,
+                            sessions: directory.workspace.sessions.filter(
+                              ({ id }) => id !== first.threadId,
+                            ),
+                          },
+                        },
+                      });
+                    },
                   );
                   if (mode === 'teamSidebar' || mode === 'teamStopDrawer')
                     await page.route('**/api/session/list', async (route) => {
@@ -2201,7 +2394,7 @@ suite(
                       if (viaCard || receiving)
                         reads.sources.push(request.threadId);
                       if (revokedCard) await releaseRoster.promise;
-                      if (stopping) await reads.hold;
+                      if (stopping || openedRevoked) await reads.hold;
                       if (restoring) {
                         expect([
                           first.threadId,
@@ -2229,6 +2422,8 @@ suite(
                               ? [
                                   {
                                     ...colleagues[0],
+                                    ...(!receiving &&
+                                      !reads.stopped && { canCancel: true }),
                                     state: reads.stopped
                                       ? 'cancelled'
                                       : reads.queued
@@ -2271,6 +2466,12 @@ suite(
                       return;
                     }
                     if (revokedCard && reads.sources.length) {
+                      statusInFlight.resolve();
+                      await revokeStatus.promise;
+                      await route.fulfill({ json: { statuses: [] } });
+                      return;
+                    }
+                    if (denyOpenedReceipt) {
                       await route.fulfill({ json: { statuses: [] } });
                       return;
                     }
@@ -2280,7 +2481,10 @@ suite(
                           {
                             ...selection,
                             id: delegationId,
-                            state: revokedCard ? 'running' : 'succeeded',
+                            state:
+                              revokedCard || openedRevoked
+                                ? 'running'
+                                : 'succeeded',
                             result: receiptMarkdown,
                           },
                         ],
@@ -2553,7 +2757,7 @@ suite(
                       ? [unrelated.threadId, first.threadId]
                       : [],
                   );
-                  expect(pageErrors).toEqual([]);
+                  expect(pageErrors, failedHttp.join('\n')).toEqual([]);
                   continue;
                 }
                 if (teamFixture) {
@@ -2628,9 +2832,34 @@ suite(
                   if (revokedCard) {
                     const main = page.url();
                     await link.click();
-                    await expect
-                      .poll(() => reads.sources)
-                      .toEqual([first.threadId]);
+                    const skeleton = page.getByRole('status', {
+                      name: '正在读取会话',
+                      exact: true,
+                    });
+                    await skeleton.waitFor();
+                    // Both HTTP requests reach the server with the roster
+                    // still held. The visible drawer has no native follow.
+                    await Promise.all([
+                      expect
+                        .poll(() => reads.sources)
+                        .toEqual([first.threadId]),
+                      statusInFlight.promise,
+                      pageInFlight.promise,
+                    ]);
+                    expect(await skeleton.locator('span').count()).toBe(3);
+                    expect(
+                      await page.getByRole('tab', { name: '数据分析' }).count(),
+                    ).toBe(0);
+                    expect(await skeleton.getByRole('button').count()).toBe(0);
+                    expect(
+                      await skeleton
+                        .locator('img, a, [data-chat-flow]')
+                        .count(),
+                    ).toBe(0);
+                    expect(nativeOpens).not.toContain(
+                      fixture.colleague.nativeSessionId,
+                    );
+                    revokeStatus.resolve();
                     await page
                       .getByText('已失去委派访问权限', { exact: true })
                       .waitFor();
@@ -2652,6 +2881,95 @@ suite(
                     expect(
                       await page.locator('[data-team-conversation]').count(),
                     ).toBe(0);
+                    expect(nativeOpens).not.toContain(
+                      fixture.colleague.nativeSessionId,
+                    );
+                    expect(page.url()).toBe(main);
+                    expect(
+                      await page.evaluate(
+                        (id) =>
+                          window.__delegationNavigation.directoryHasRoot(id),
+                        fixture.colleague.threadId,
+                      ),
+                    ).toBe(false);
+                  } else if (openedRevoked) {
+                    const main = page.url();
+                    await writeFile(
+                      join(host.root, 'fixture-plugin/release-b'),
+                      '',
+                    );
+                    await link.click();
+                    const pane = page.locator(
+                      '[data-team-conversation]:visible',
+                    );
+                    const transcript = pane.getByText(
+                      'A6-b-start A6-b-complete',
+                      { exact: true },
+                    );
+                    await transcript.waitFor().catch(async (cause: unknown) => {
+                      throw Error(
+                        JSON.stringify({
+                          errors: pageErrors,
+                          requests: reads.sources,
+                          natives: nativeOpens,
+                          memberKnown: await page.evaluate(
+                            (id) =>
+                              window.__delegationNavigation.directoryHasRoot(
+                                id,
+                              ),
+                            fixture.colleague.threadId,
+                          ),
+                          body: (
+                            await page.locator('body').ariaSnapshot()
+                          ).slice(0, 3300),
+                        }),
+                        { cause },
+                      );
+                    });
+                    await pageInFlight.promise;
+                    const title = page.getByRole('tab', {
+                      name: /^数据分析/,
+                    });
+                    await title.waitFor();
+                    const retained = () =>
+                      page.evaluate(
+                        (id) => window.__delegationNavigation.retained(id),
+                        fixture.colleague.nativeSessionId,
+                      );
+                    await expect.poll(retained).toBeGreaterThan(0);
+                    const beforeReopen = reads.sources.length;
+                    await link.click();
+                    await transcript.waitFor();
+                    expect(reads.sources).toHaveLength(beforeReopen);
+                    reads.hold = releaseRoster.promise;
+                    await page
+                      .getByRole('button', { name: '智能体团队', exact: true })
+                      .click();
+                    await expect
+                      .poll(() => reads.sources.length)
+                      .toBeGreaterThanOrEqual(2);
+                    denyOpenedReceipt = true;
+                    await page
+                      .getByText('已失去委派访问权限', { exact: true })
+                      .waitFor();
+                    await transcript.waitFor({ state: 'hidden' });
+                    await title.waitFor({ state: 'hidden' });
+                    await expect.poll(retained).toBe(0);
+                    expect(
+                      await pane
+                        .locator('img, a, [data-chat-flow], button')
+                        .count(),
+                    ).toBe(0);
+                    releaseRoster.resolve();
+                    await expect
+                      .poll(() =>
+                        page.evaluate(() =>
+                          window.__delegationNavigation.rosterSettled(),
+                        ),
+                      )
+                      .toBeGreaterThanOrEqual(2);
+                    expect(await transcript.count()).toBe(0);
+                    expect(await retained()).toBe(0);
                     expect(page.url()).toBe(main);
                   } else if (mode === 'cardDrawer') {
                     await writeFile(
@@ -2876,6 +3194,7 @@ suite(
                     JSON.stringify({ trace, teamStatuses, waiters: noWaiters }),
                 );
               } finally {
+                revokeStatus.resolve();
                 releaseRoster.resolve();
                 release.resolve();
                 catalog.resolve();

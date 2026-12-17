@@ -851,6 +851,7 @@ describe('account workbench browser focus', () => {
       vi.fn(() => read.getSnapshot(shared)),
       vi.fn(() => read.getSnapshot(shared)),
     ];
+    const mounted = read.getSnapshot(shared);
     const unsubscribe = copies.map((copy) => read.subscribe(copy));
     const withdrawn = expect(readCard(shared)).rejects.toMatchObject({
       name: 'DelegationStatusUnavailable',
@@ -858,6 +859,7 @@ describe('account workbench browser focus', () => {
     await vi.waitFor(() => expect(delegationBatches).toHaveLength(2));
     delegationBatches[1]!.reply(new Response(null, { status: 404 }));
     await withdrawn;
+    expect(mounted.aborted).toBe(true);
     for (const copy of copies)
       expect(copy.mock.results[0]?.value.aborted).toBe(true);
     expect(read.getSnapshot(sibling).aborted).toBe(false);
@@ -869,7 +871,8 @@ describe('account workbench browser focus', () => {
   });
 
   it('withdraws previously displayed receipts and in-flight reads omitted by the first roster', async () => {
-    const { workbench, first, delegationBatches, cancel } = fixture();
+    const { workbench, first, delegationBatches, transport, cancel } =
+      fixture();
     const read = workbench.readDelegation! as NonNullable<
       typeof workbench.readDelegation
     > & {
@@ -889,32 +892,53 @@ describe('account workbench browser focus', () => {
       ...task,
       state: 'succeeded',
     }));
+    let requestRoster!: () => void;
+    const rosterRequested = new Promise<void>((resolve) => {
+      requestRoster = resolve;
+    });
+    let releaseRoster!: () => void;
+    const heldRoster = new Promise<void>((resolve) => {
+      releaseRoster = resolve;
+    });
+    let attachmentSignal: AbortSignal | undefined;
+    const memberSession = 'removed-member';
     const upstream = fetch;
-    vi.stubGlobal('fetch', (path: string, init: RequestInit) =>
-      path.endsWith('/delegation?metrics=1')
-        ? Promise.resolve(
-            Response.json({
-              lead: {
-                workspaceId: first.workspaceId,
-                threadId: first.threadId,
-                employeeInstanceId: first.employeeInstanceId,
-                nativeSessionId: first.nativeSessionId,
-                employeeName: '负责人',
-              },
-              leadRunning: false,
-              tasks: [
-                {
-                  ...remaining,
-                  state: 'succeeded',
-                  description: '保留授权',
-                  nativeSessionId: 'remaining-member',
-                  employeeName: '同事',
-                },
-              ],
-            }),
-          )
-        : upstream(path, init),
-    );
+    vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
+      if (
+        path.endsWith('/rpc') &&
+        JSON.parse(String(init.body)).endpoint === 'session/attachment'
+      ) {
+        attachmentSignal = init.signal!;
+        return new Promise<Response>((_, reject) => {
+          const active = attachmentSignal!;
+          active.addEventListener('abort', () => reject(active.reason), {
+            once: true,
+          });
+        });
+      }
+      if (!path.endsWith('/delegation?metrics=1')) return upstream(path, init);
+      requestRoster();
+      await heldRoster;
+      return Response.json({
+        lead: {
+          workspaceId: first.workspaceId,
+          threadId: first.threadId,
+          employeeInstanceId: first.employeeInstanceId,
+          nativeSessionId: first.nativeSessionId,
+          employeeName: '负责人',
+        },
+        leadRunning: false,
+        tasks: [
+          {
+            ...remaining,
+            state: 'succeeded',
+            description: '保留授权',
+            nativeSessionId: 'remaining-member',
+            employeeName: '同事',
+          },
+        ],
+      });
+    });
     try {
       const results = Promise.all(statuses.map(({ id }) => read(id, signal)));
       await vi.waitFor(() => expect(delegationBatches).toHaveLength(1));
@@ -925,20 +949,142 @@ describe('account workbench browser focus', () => {
       );
       const unsubscribe = copies.map((notify) => read.subscribe(notify));
       expect(read.getSnapshot(removed.id).aborted).toBe(false);
-      const late = expect(read(removed.id, signal)).rejects.toMatchObject({
+      workbench.retainTeamHistory!(
+        first,
+        memberSession,
+        read.getSnapshot(removed.id),
+      );
+      const attachment = expect(
+        transport.fetch('api/session/attachment', {
+          method: 'POST',
+          body: JSON.stringify({
+            type: 'client-request',
+            rpcId: 'member-attachment',
+            method: 'session/attachment',
+            payload: {
+              args: {
+                request: {
+                  sessionId: memberSession,
+                  attachmentId: 'attachment',
+                },
+              },
+            },
+          }),
+        }),
+      ).rejects.toMatchObject({ name: 'DelegationStatusUnavailable' });
+      void attachment.catch(() => {});
+      await vi.waitFor(() => expect(attachmentSignal?.aborted).toBe(false));
+      const roster = workbench.readDelegationTeam!(first, signal);
+      void roster.catch(() => {});
+      await rosterRequested;
+      const delivered = vi.fn();
+      const late = expect(
+        read(removed.id, signal).then(delivered),
+      ).rejects.toMatchObject({
         name: 'DelegationStatusUnavailable',
       });
+      void late.catch(() => {});
       await vi.waitFor(() => expect(delegationBatches).toHaveLength(2));
-      await workbench.readDelegationTeam!(first, signal);
+      const statusResponse = Response.json({ statuses: [statuses[0]] });
+      const decoded = vi.spyOn(statusResponse, 'json');
+      delegationBatches[1]!.reply(statusResponse);
+      await vi.waitFor(() => expect(decoded).toHaveBeenCalledOnce());
+      expect(delivered).not.toHaveBeenCalled();
+      releaseRoster();
+      await roster;
       for (const notify of copies) expect(notify).toHaveReturnedWith(true);
       expect(read.getSnapshot(remaining.id).aborted).toBe(false);
-      delegationBatches[1]!.reply(Response.json({ statuses: [statuses[0]] }));
       await late;
+      await attachment;
+      expect(attachmentSignal?.aborted).toBe(true);
       unsubscribe.forEach((off) => off());
     } finally {
+      releaseRoster();
       cancel();
     }
   });
+
+  it.each([false, true])(
+    'covers a member in the next page after the same cursor changes authority (held root %s)',
+    async (held) => {
+      const {
+        workbench,
+        initialProjection,
+        first,
+        next,
+        socket,
+        connectionId,
+        publishMux,
+        cancel,
+      } = fixture(true, held);
+      const read = workbench.readDelegation! as NonNullable<
+        typeof workbench.readDelegation
+      > & {
+        holdTarget(
+          target: typeof next,
+          signal: AbortSignal,
+        ): AbortSignal | undefined;
+        coverTarget(target: typeof next, signal: AbortSignal): Promise<void>;
+      };
+      const caller = new AbortController();
+      const retained = held ? read.holdTarget(next, caller.signal) : undefined;
+      if (held) expect(retained).toBeDefined();
+      const page = (
+        root: typeof first,
+        revision: number,
+        nextCursor: string | null,
+      ) => ({
+        ...initialProjection,
+        revision,
+        nextCursor,
+        roots: [root],
+        workspace: {
+          ...initialProjection.workspace,
+          sessions: initialProjection.workspace.sessions.filter(
+            ({ id }) => id === root.threadId,
+          ),
+        },
+      });
+      const pending: {
+        signal: AbortSignal;
+        reply(response: Response): void;
+      }[] = [];
+      const upstream = fetch;
+      vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
+        if (
+          !path.endsWith('/status') ||
+          JSON.parse(String(init.body)).cursor !== 'members-page'
+        )
+          return upstream(path, init);
+        return new Promise<Response>((reply) =>
+          pending.push({ signal: init.signal!, reply }),
+        );
+      });
+      try {
+        publishMux(socket(), connectionId, page(first, 2, 'members-page'));
+        const left = read.coverTarget(next, caller.signal);
+        const right = read.coverTarget(next, caller.signal);
+        void Promise.allSettled([left, right]);
+        await vi.waitFor(() => expect(pending).toHaveLength(1));
+        publishMux(socket(), connectionId, page(first, 3, 'members-page'));
+        pending[0]!.reply(Response.json(page(next, 2, null)));
+        await vi.waitFor(() => expect(pending).toHaveLength(2));
+        expect(
+          workbench.getDirectory()?.roots.map(({ target }) => target),
+        ).toEqual([first]);
+        pending[1]!.reply(Response.json(page(next, 3, null)));
+        await Promise.all([left, right]);
+        const member = workbench
+          .getDirectory()
+          ?.roots.find(({ target }) => target.threadId === next.threadId);
+        expect(member?.target).toEqual(next);
+        if (held) expect(member?.signal).toBe(retained);
+      } finally {
+        caller.abort();
+        cancel();
+      }
+    },
+  );
 
   it.each([
     'unchanged',

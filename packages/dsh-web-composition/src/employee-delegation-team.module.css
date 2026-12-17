@@ -1,5 +1,13 @@
 /* Geometry follows rc.2 TeamAction. The anchored panel uses an opaque theme
    layer so the workbench beneath the roster does not show through. */
+.slot {
+  display: flex;
+  flex: none;
+  align-items: center;
+  /* 28px for the icon and padding, 5px for the gap, 60px for the label. */
+  inline-size: 93px;
+}
+
 .root {
   position: relative;
 }
@@ -19,6 +27,10 @@
 }
 
 @container (width <= 480px) {
+  .slot {
+    inline-size: 28px;
+  }
+
   .triggerLabel {
     display: none;
   }

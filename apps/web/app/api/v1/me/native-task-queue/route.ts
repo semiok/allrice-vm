@@ -134,8 +134,13 @@ async function handle(
         );
         return Response.json({ outcome }, { headers });
       }
+      const lead = UuidSchema.nullable().safeParse(params.get('teamThreadId'));
+      if (!lead.success) return errorResponse(400, 'invalid_thread');
       const outcome = await retryPgConcurrency(
-        () => createDEntryTaskQueue().cancel(context, id.data),
+        () =>
+          lead.data
+            ? createDEntryTaskQueue().cancel(context, id.data, lead.data)
+            : createDEntryTaskQueue().cancel(context, id.data),
         retryOptions,
       );
       return Response.json({ outcome }, { headers });

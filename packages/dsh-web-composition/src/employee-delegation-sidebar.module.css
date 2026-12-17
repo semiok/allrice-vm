@@ -7,6 +7,28 @@
   overflow: hidden;
 }
 
+.skeleton {
+  display: grid;
+  align-content: start;
+  gap: var(--ar-space-2);
+  padding: var(--ar-space-6);
+}
+
+.skeleton span {
+  inline-size: 75%;
+  block-size: var(--ar-space-2);
+  border-radius: var(--dsw-radius-xs);
+  background: var(--dsw-alias-border-l2);
+}
+
+.skeleton span:nth-child(2) {
+  inline-size: 90%;
+}
+
+.skeleton span:last-child {
+  inline-size: 55%;
+}
+
 .stopToolbar {
   display: flex;
   flex: none;

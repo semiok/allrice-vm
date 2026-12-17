@@ -14,7 +14,10 @@ import type {
   InterruptedSteerReceipt,
   NativeInboxLookup,
 } from './account-capabilities/native-proof.js';
-import { sameDEntryAccountHost } from '@allrice/contracts';
+import {
+  sameDEntryAccountHost,
+  type DEntryTaskTerminalOutcome,
+} from '@allrice/contracts';
 
 type ReadInbox = (
   root: string,
@@ -23,7 +26,7 @@ type ReadInbox = (
 ) => Promise<{
   messageId: string;
   cursor: number;
-  terminal: 'succeeded' | 'failed' | null;
+  terminal: DEntryTaskTerminalOutcome | null;
   terminalTurn?: number;
   coldReminder?: true;
   interruptedSteers?: InterruptedSteerReceipt[];

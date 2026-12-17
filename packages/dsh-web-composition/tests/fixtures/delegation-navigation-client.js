@@ -1,7 +1,7 @@
 /* global window */
 window.__ModuleLoader__.load({
   id: '@allrice/composition-test-fixture',
-  factory: () => ({
+  factory: (require) => ({
     inject: [
       'sessions',
       'workspaces',
@@ -15,6 +15,31 @@ window.__ModuleLoader__.load({
       const { target, workbench, events, directoryListeners, roster } =
         window.__delegationNavigation;
       const selection = ctx.allriceEmployeeAccountSelection;
+      if (window.__delegationNavigation.trackHeader) {
+        const React = require('react');
+        const { Button } = require('@deepseek-ai/dsh-client-ui-primitives');
+        const name = 'conversation.session.header.actions';
+        // The fixture omits the independent business panels. Put native
+        // buttons at the same order as the production panel contribution.
+        ctx.slots.inject(name, () =>
+          ctx.slots.register(
+            { name, id: 'fixture-panel-entries', order: 20 },
+            () =>
+              ['交付成果', '企业资料'].map((label) =>
+                React.createElement(
+                  Button,
+                  {
+                    key: label,
+                    'aria-label': label,
+                    size: 'sm',
+                    variant: 'ghost',
+                  },
+                  label,
+                ),
+              ),
+          ),
+        );
+      }
       let cold = { sessions: false, workspaces: false };
       const observedWaiters = new Set();
       let sidebarSession;

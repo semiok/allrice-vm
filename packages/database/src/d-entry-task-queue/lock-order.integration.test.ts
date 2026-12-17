@@ -28,6 +28,7 @@ import {
   withTeamTaskRootPreference,
 } from '../team-task-plugin.ts';
 import { lockTransitionRow } from './sql.ts';
+import { dEntryTaskWakeChannel } from './wakeups.ts';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
@@ -1750,6 +1751,132 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
     }
   }, 30_000);
 
+  it('authorizes queued member cancellation only from the exact issuing lead and login', async () => {
+    const f = await setupAccount();
+    const lead = await f.createThread('lead');
+    const unrelated = await f.createThread('lead');
+    const member = await f.createThread('colleague');
+    const issuer = await f.startRunningIssuer(lead);
+    const grantKey = teamTaskPluginSettingKey(f.host);
+    const install = () =>
+      f.db`insert into allrice_settings(scope_type,scope_id,key,value)
+        values('user',${f.host.personId},${grantKey},${f.db.json({
+          schemaVersion: 1,
+          revision: 1,
+          installed: true,
+          grants: [
+            {
+              employeeInstanceId: lead.employeeInstanceId,
+              workspaceId: lead.workspaceId,
+              epoch: randomUUID(),
+            },
+          ],
+        })})`;
+    const enqueue = (instructions: string) => {
+      const { requestId } = dEntryDelegationDeliveryIds(
+        issuer.id,
+        member.employeeInstanceId,
+        instructions,
+      );
+      return f.queue.enqueueDelegation(
+        f.host,
+        member,
+        {
+          requestId,
+          input: {
+            delegation: {
+              runId: issuer.id,
+              nativeSessionId: lead.nativeSessionId,
+              callId: randomUUID(),
+            },
+            request: {
+              requestId,
+              sessionId: member.nativeSessionId,
+              mode: 'queue',
+              content: [{ type: 'text', text: instructions }],
+            },
+          },
+        },
+        AbortSignal.timeout(5_000),
+      );
+    };
+    const task = await enqueue('核对任务取消的权限');
+    await expect(
+      f.queue.cancel(f.context, task.id, lead.threadId),
+    ).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    await install();
+    for (const thread of [undefined, unrelated.threadId, member.threadId])
+      await expect(
+        f.queue.cancel(f.context, task.id, thread),
+      ).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+    const login = randomUUID();
+    await f.db`insert into allrice_sessions (id,user_id,token_hash,expires_at)
+      values (${login},${f.host.personId},${randomBytes(32).toString('hex')},clock_timestamp()+interval '1 day')`;
+    await expect(
+      f.queue.cancel(
+        { ...f.context, sessionId: login },
+        task.id,
+        lead.threadId,
+      ),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    await expect(
+      f.queue.cancel(f.context, task.id, lead.threadId),
+    ).resolves.toBe('cancelled');
+    await expect(
+      f.queue.cancel(f.context, task.id, lead.threadId),
+    ).resolves.toBe('cancelled');
+    const began = await enqueue('核对领取与取消竞争');
+    expect((await f.queue.reserve(f.host))?.id).toBe(began.id);
+    await expect(
+      f.queue.cancel(f.context, began.id, lead.threadId),
+    ).resolves.toBe('already_started');
+    expect(
+      await f.db`select state from allrice_d_entry_task_queue where id=${began.id}`,
+    ).toEqual([{ state: 'reserved' }]);
+
+    const expiring = await enqueue('登录过期后不取消排队任务');
+    const [loginExpiry] = await f.db<{ expires_at: Date }[]>`
+      update allrice_sessions set expires_at=clock_timestamp()+interval '2 seconds'
+      where id=${f.context.sessionId!} returning expires_at`;
+    const pause = wrapDbWithQueryPause(f.db, (sql) =>
+      sql.includes('from allrice_settings'),
+    );
+    const queue = createDEntryTaskQueue(pause.db);
+    const wakes: unknown[] = [];
+    const listener = await f.db.listen(dEntryTaskWakeChannel, (value) => {
+      wakes.push(JSON.parse(value));
+    });
+    const cancelled = queue.cancel(f.context, expiring.id, lead.threadId);
+    try {
+      // Pause with the team setting and login rows locked. PostgreSQL's wall
+      // clock can still cross the authenticated login's expiration.
+      await raceEnter(pause.entered, cancelled, 'team settings share lock');
+      const [timing] = await f.db<{ live: boolean }[]>`
+        select ${loginExpiry!.expires_at}::timestamptz > clock_timestamp() as live`;
+      expect(timing?.live).toBe(true);
+      await f.db`select pg_sleep(greatest(0,extract(epoch from
+        (${loginExpiry!.expires_at}::timestamptz-clock_timestamp())))+0.01)`;
+      pause.release();
+      await expect(cancelled).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      expect(
+        await f.db`select state from allrice_d_entry_task_queue where id=${expiring.id}`,
+      ).toEqual([{ state: 'queued' }]);
+      expect(wakes).not.toContainEqual(
+        expect.objectContaining({ taskId: expiring.id, kind: 'settled' }),
+      );
+    } finally {
+      pause.release();
+      await cancelled.catch(() => {});
+      await listener.unlisten();
+    }
+  });
+
   it('enforces FOR UPDATE on cancel, guards lockTransitionRow without quota lock, and preserves O(1) SQL counts', async () => {
     const a = await setupAccount();
     const lead = await a.createThread('lead');
@@ -2073,6 +2200,21 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
     const budgetFillerThread = await budgetAccount.createThread('lead');
     const budgetColleague = await budgetAccount.createThread('colleague');
     const issuer = await budgetAccount.startRunningIssuer(budgetLead);
+    await budgetAccount.db`insert into allrice_settings(scope_type,scope_id,key,value)
+      values('user',${budgetAccount.host.personId},${teamTaskPluginSettingKey(budgetAccount.host)},${budgetAccount.db.json(
+        {
+          schemaVersion: 1,
+          revision: 1,
+          installed: true,
+          grants: [
+            {
+              employeeInstanceId: budgetLead.employeeInstanceId,
+              workspaceId: budgetLead.workspaceId,
+              epoch: randomUUID(),
+            },
+          ],
+        },
+      )})`;
     const counter = countQueries(budgetAccount.db);
     const countedQueue = createDEntryTaskQueue(
       counter.db,
@@ -2143,7 +2285,11 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
       counter.reset();
       const cancelStarted = performance.now();
       await expect(
-        countedQueue.cancel(budgetAccount.context, delegated.id),
+        countedQueue.cancel(
+          budgetAccount.context,
+          delegated.id,
+          budgetLead.threadId,
+        ),
       ).resolves.toBe('cancelled');
       const cancelMs = Number((performance.now() - cancelStarted).toFixed(2));
       const cancelSql = counter.value();
@@ -2160,7 +2306,9 @@ suite('A4 canonical quotas -> queue lock order (PG-C01)', () => {
     expect(new Set(observations.map((o) => o.delegationSql)).size).toBe(1);
     expect(observations[0]!.delegationSql).toBeLessThanOrEqual(34);
     expect(new Set(observations.map((o) => o.cancelSql)).size).toBe(1);
-    expect(observations[0]!.cancelSql).toBeLessThanOrEqual(12);
+    // Same-workspace team cancellation adds the exact issuing Run and
+    // the live employee plugin grant to the original cancellation budget.
+    expect(observations[0]!.cancelSql).toBeLessThanOrEqual(15);
 
     // 4) enqueueDelegation denies cleanly when no quota row exists without inserting a stray quota row.
     const noQuota = await setupAccount();

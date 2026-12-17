@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
 import { EventEmitter, on, once } from 'node:events';
 import {
@@ -6,8 +7,42 @@ import {
   type ServerResponse,
 } from 'node:http';
 import { isDeepStrictEqual } from 'node:util';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import * as PrincipalHost from '@allrice/d-entry-principal/host';
+import { TYPERT_REMOTE as Principal } from '@allrice/d-entry-principal/remote';
+import { Context } from '@deepseek-ai/cordis';
+import AgentRegistry from '@deepseek-ai/dsh-agent';
+import AgentLoop from '@deepseek-ai/dsh-agent-loop';
+import AgentDefaultModel from '@deepseek-ai/dsh-agent-default-model';
+import { SessionController } from '@deepseek-ai/dsh-api-session-controller';
+import type {
+  SessionFollowRequest,
+  SessionRequestId,
+} from '@deepseek-ai/dsh-api-session-controller/types';
+import LlmRuntime, {
+  createUserMessage,
+  LlmAdapter,
+  type GenerateOptions,
+  type StreamChunk,
+} from '@deepseek-ai/dsh-llm';
+import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
+import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import SqliteSessionQueryEngine from '@deepseek-ai/dsh-session-query-sqlite';
+import {
+  pluginRecordOf,
+  SessionLogOffset,
+  SessionStore,
+} from '@deepseek-ai/dsh-session';
+import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import ToolRuntime from '@deepseek-ai/dsh-tools';
+import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
+  dEntryMemberCancelRecord,
   accountMuxSeatStream,
   accountMuxStreamLimit,
   dEntryEmployeeAgentPresetId,
@@ -24,6 +59,9 @@ import {
   createChatSession,
   createDEntryAccountHostStore,
   createDEntryCutoverGateStore,
+  createDEntryTaskQueue,
+  finishDEntryA2Write,
+  recordDEntryA2Write,
   createEmployeeInstance,
   createSession,
   DEntryAccountModelPolicyBusy,
@@ -32,6 +70,7 @@ import {
   lockDEntryAccountModelSelection,
   pinDEntryEmployeeSession,
   publishDEntryAccountOutput,
+  readDEntryDelegationTeam,
   readDEntryEmployeeSessionOrigin,
   readDEntryAccountDirectory,
   readContentPrincipal,
@@ -39,9 +78,15 @@ import {
   withDatabaseShortRead,
   withContentPrincipalReadSnapshot,
 } from '@allrice/database';
-import { changeTeamTaskPlugin } from '@allrice/database/team-task-plugin';
+import {
+  changeTeamTaskPlugin,
+  readTeamTaskPluginGrant,
+} from '@allrice/database/team-task-plugin';
 import { expect, it, vi } from 'vitest';
-import type { DEntryPageNativeCall } from '@allrice/d-entry-principal/types';
+import type {
+  DEntryPageNativeCall,
+  DEntryPageNativeResult,
+} from '@allrice/d-entry-principal/types';
 import {
   RemoteSnapshotStream,
   RemoteStream,
@@ -60,14 +105,51 @@ import {
   closeServer,
   listen,
 } from '../../../packages/model-gateway/src/gateway.fixture.js';
-import { summary } from '../../../packages/d-entry-principal/test/host-fixture.js';
+import {
+  hostFixture,
+  summary,
+} from '../../../packages/d-entry-principal/test/host-fixture.js';
 import { deferred } from '../src/d-entry/native-entry.fixture.js';
 import * as profile from '../src/d-entry/released-profile.js';
 import { createDEntryAccountWorkbenchHandlers } from '../src/d-entry/account-workbench-http.js';
 import { createStageAAccountWorkbenchOwner } from '../src/d-entry/account-workbench-owner.js';
 import type { BusinessTransaction } from '../src/person-vm/production-dentry-business.js';
+import { createAccountTaskObserver } from '../src/native-web/account-task-observer.js';
+import {
+  readAccountNativeInbox,
+  nativeInboxFacts,
+  type NativeInboxLookup,
+} from '../src/native-web/account-capabilities/native-proof.js';
+import { createEmployeeTaskDispatcher } from '../src/native-web/employee-task-queue.js';
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
 import { createDEntryNativeGateway } from '../../web/server/d-entry-native.mjs';
+import {
+  accountFramePrefix,
+  type AccountBootstrap,
+} from '../../web/lib/d-entry/account-workbench-wire.js';
+import { startInstalledProfile } from '../../../packages/dsh-web-composition/tests/installed-profile.js';
+import { processSession } from '../../../packages/dsh-web-composition/tests/native-history.mjs';
+
+const nextCookie = vi.hoisted(() => ({
+  get: (): string | undefined => undefined,
+}));
+vi.mock('../../web/node_modules/next/headers.js', () => ({
+  async cookies() {
+    return {
+      get(name: string) {
+        const value = nextCookie.get();
+        if (name === 'allrice_session' && value) return { value };
+      },
+    };
+  },
+}));
+const accountCookie = new AsyncLocalStorage<string>();
+nextCookie.get = () => accountCookie.getStore();
+
+type TestNativeRoot = Pick<
+  DEntryAccountWorkbenchRoot,
+  'nativeSessionId' | 'nativeWorkspaceId'
+>;
 
 async function accountResource(
   db: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>['db'],
@@ -126,6 +208,7 @@ async function accountResource(
   async function createRoot(
     name?: string,
     prepared?: DEntryIdentity,
+    installed?: TestNativeRoot,
   ): Promise<DEntryAccountWorkbenchRoot> {
     const target = name
       ? await createEmployeeInstance(context, {
@@ -152,9 +235,9 @@ async function accountResource(
       organizationId,
       personId,
       vmId: host.vmId,
-      nativeWorkspaceId,
+      nativeWorkspaceId: installed?.nativeWorkspaceId ?? nativeWorkspaceId,
       threadId,
-      nativeSessionId: randomUUID(),
+      nativeSessionId: installed?.nativeSessionId ?? randomUUID(),
       cwd: '/work/employees/' + target.id,
     };
     const preset = {
@@ -180,6 +263,453 @@ async function accountResource(
     return root;
   }
   return { context, login, host, jobId, createRoot };
+}
+
+async function startNativeMemberTurn(
+  identity: DEntryIdentity,
+  nativeSessionId: string,
+  requestId: string,
+  attemptId: string,
+  signal: AbortSignal,
+  cleanup: (() => Promise<unknown>)[],
+) {
+  signal.throwIfAborted();
+  const journal = await mkdtemp(join(tmpdir(), 'allrice-member-stop-'));
+  cleanup.push(() => rm(journal, { recursive: true, force: true }));
+  const issue = {
+    scopeId: randomUUID(),
+    access: 'page' as const,
+    identity,
+    root: {
+      nativeSessionId,
+      rootOriginDigest: 'fixture-member-origin',
+      rootBindingRef: 'fixture-member-binding',
+    },
+  };
+  const fixture = await hostFixture({ ...issue, access: 'execute' }, false);
+  cleanup.push(() => fixture.close());
+  const ctx = new Context();
+  cleanup.push(() => ctx.fiber.dispose());
+  await ctx.plugin(AgentRegistry);
+  await ctx.plugin(jsonlPersistence, { root: journal, compression: 'none' });
+  await ctx.plugin(SessionStore);
+  await ctx.plugin(SessionProjectionRegistry);
+  await ctx.plugin(SystemPrompt, {});
+  await ctx.plugin(ToolRuntime, {});
+  await ctx.plugin(LlmRuntime);
+  await ctx.plugin(AgentLoop, {});
+  await ctx.plugin(TypertRegistry);
+  await ctx.plugin(AgentDefaultModel, { provider: 'fixture', model: 'test' });
+  await ctx.plugin(SqliteSessionQueryEngine, {
+    path: ':memory:',
+    openAt: 'never',
+  });
+  ctx.provide('fileUploads', {
+    registerAgentResolver: () => () => {},
+  } as unknown as typeof ctx.fileUploads);
+  fixture.host.provide('workspaceRegistry', {
+    archivedSessionIds: [],
+  } as unknown as typeof ctx.workspaceRegistry);
+  fixture.host.provide('allriceAccountWorkspaceScope', {
+    permits: async (target) =>
+      target.employeeInstanceId === identity.employeeInstanceId,
+  });
+  const controller = new SessionController(ctx, { nativeOpen: false });
+  fixture.host.provide('agents', ctx.agents);
+  fixture.host.provide('sessionQuery', ctx.sessionQuery);
+  Object.assign(fixture.catalog, {
+    cancel: controller.cancel.bind(controller),
+  });
+  fixture.catalog.items = [summary(nativeSessionId)];
+
+  await fixture.host.plugin(PrincipalHost, {
+    ...fixture.config,
+    profile: [fixture.config.profile],
+  });
+  const graph = fixture.host.allricePrincipal.observeProfileGraph({
+    graph: () => ({ rev: 'member-cancellation-fixture' }),
+    onGraphChanged: () => () => {},
+  });
+  fixture.host.effect(() => graph.close);
+  await graph.ready;
+  const started = deferred<void>();
+  const release = deferred<void>();
+  cleanup.push(async () => {
+    release.resolve();
+  });
+  class HeldModel extends LlmAdapter {
+    async *stream(request: GenerateOptions): AsyncGenerator<StreamChunk> {
+      started.resolve();
+      await release.promise;
+      request.signal?.throwIfAborted();
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    }
+  }
+  ctx.llm.registerAdapter(['fixture'], new HeldModel());
+  const id = SessionId(nativeSessionId);
+  const { agent } = await ctx.agents.create({
+    sessionId: id,
+    meta: { cwd: journal },
+    agentOptions: { provider: 'fixture', model: 'test' },
+  });
+  const message = createUserMessage({
+    source: {
+      kind: 'user',
+      rpcId: requestId as SessionRequestId,
+      principal: { kind: 'allrice-d-entry', scopeId: attemptId },
+    },
+    content: [{ type: 'text', text: '等待取消的成员任务' }],
+  });
+  const cursor = agent.session.seq;
+  agent.send(message, 'next-turn', true);
+  await Promise.race([
+    started.promise,
+    agent.whenIdle().then(() => {
+      throw Error('Member became idle before cancellation');
+    }),
+  ]);
+  const boundary = agent.session
+    .snapshotEvents()
+    .findLast(({ type }) => type === 'turn/start');
+  if (boundary?.type !== 'turn/start') throw Error('Missing real active turn');
+
+  const handle = Principal.methods['allricePrincipal/openScope'].invoke(
+    fixture.node.remote,
+    { issue },
+  );
+  const frames = handle[Symbol.asyncIterator]();
+  expect(await frames.next()).toMatchObject({ value: { type: 'opened' } });
+  cleanup.push(async () => {
+    handle.send('close');
+    handle.end();
+    await frames.next();
+    await frames.next();
+  });
+  return {
+    agent,
+    message,
+    cursor,
+    boundary,
+    release,
+    follow: (request: SessionFollowRequest, active: AbortSignal) =>
+      controller.follow(request, active),
+    async invoke(
+      call: DEntryPageNativeCall,
+      checking: AbortSignal,
+    ): Promise<DEntryPageNativeResult> {
+      const result = await Principal.methods[
+        'allricePrincipal/invokeScoped'
+      ].invoke(
+        fixture.node.remote,
+        { call: { ...call, scopeId: issue.scopeId } },
+        checking,
+      );
+      if (!result.ok)
+        throw new RemoteError(
+          result.error.code,
+          result.error.message,
+          result.error.details,
+        );
+      const value: unknown = result.value;
+      if (
+        typeof value !== 'object' ||
+        value === null ||
+        !('kind' in value) ||
+        value.kind !== 'page'
+      )
+        throw Error('Missing scoped native page result');
+      return value as DEntryPageNativeResult;
+    },
+    readInbox: (root: string, wanted: NativeInboxLookup, active: AbortSignal) =>
+      readAccountNativeInbox(
+        {
+          agents: ctx.agents,
+          sessions: ctx.sessions,
+          sessionPersistence: ctx.sessionPersistence,
+          sessionController: controller,
+        },
+        { id: root, ...wanted },
+        active,
+      ),
+  };
+}
+
+async function openTeamCancelProfile(cleanup: (() => Promise<unknown>)[]) {
+  const fixtures = new URL(
+    '../../../packages/dsh-web-composition/tests/fixtures/',
+    import.meta.url,
+  );
+  const profile = await startInstalledProfile(
+    new URL('team-cancel-client.js', fixtures),
+    {
+      stockLayout: true,
+      hostFixture: {
+        source: new URL('account-workbench-host.js', fixtures),
+        patch: [
+          {
+            id: 'composition-test-fixture',
+            config: { thirdEmployee: true, teamLeadSession: processSession },
+          },
+          {
+            id: 'agent-default-model',
+            config: {
+              provider: 'account-workbench-fixture',
+              model: 'workbench-model',
+            },
+          },
+        ],
+      },
+    },
+  );
+  cleanup.push(() => profile.close());
+  const roots = await vi.waitFor(
+    async () => {
+      const ready = JSON.parse(
+        await readFile(
+          join(profile.root, 'fixture-plugin/account-workbench.json'),
+          'utf8',
+        ),
+      ) as {
+        roots?: TestNativeRoot[];
+        teamLead?: TestNativeRoot;
+        error?: string;
+      };
+      if (ready.roots?.length !== 3 || !ready.teamLead)
+        throw Error(ready.error ?? 'Missing native roots');
+      return [ready.teamLead, ready.roots[1]!, ready.roots[2]!];
+    },
+    { timeout: 15_000 },
+  );
+  return { ...profile, roots };
+}
+
+async function clickTeamCancel(input: {
+  profile: Awaited<ReturnType<typeof openTeamCancelProfile>>;
+  bootstrap: AccountBootstrap;
+  loginId: string;
+  token: string;
+  webOrigin: string;
+  grantEpoch: string;
+  member: string;
+  turn: Awaited<ReturnType<typeof startNativeMemberTurn>>;
+  cleanup: (() => Promise<unknown>)[];
+}) {
+  const {
+    profile,
+    bootstrap,
+    loginId,
+    token,
+    webOrigin,
+    grantEpoch,
+    member,
+    turn,
+    cleanup,
+  } = input;
+  const require = createRequire(
+    new URL(
+      '../../../packages/dsh-web-composition/package.json',
+      import.meta.url,
+    ),
+  );
+  const bundle: { outputFiles: { path: string; text: string }[] } =
+    await require('esbuild').build({
+      bundle: true,
+      outdir: 'team-cancel-browser',
+      write: false,
+      define: { 'process.env.NODE_ENV': '"production"' },
+      stdin: {
+        resolveDir: fileURLToPath(new URL('../../../', import.meta.url)),
+        contents: `
+        import { createAccountWorkbenchBrowser } from './apps/web/lib/d-entry/account-workbench-browser';
+        const { workbench, profileTransport } = createAccountWorkbenchBrowser(
+          ${JSON.stringify(bootstrap)}, ${JSON.stringify(loginId)}, { root: '', bundles: [] },
+        );
+        const nativeFetch = window.fetch.bind(window);
+        window.fetch = async (request, init) => {
+          const path = new URL(request instanceof Request ? request.url : request, document.baseURI);
+          if (path.pathname !== '/api/session/cancel') return nativeFetch(request, init);
+          const options = request instanceof Request
+            ? { method: request.method, signal: request.signal, body: await request.clone().text(), ...init }
+            : init;
+          return profileTransport.transport.fetch('api/session/cancel', options);
+        };
+        window.__ALLRICE_ACCOUNT_WORKBENCH__ = {
+          ...workbench,
+          antCollab: async (_root, _wanted, signal) => {
+            signal.throwIfAborted();
+            return { enabled: true, revision: 1, grantEpoch: ${JSON.stringify(grantEpoch)}, rootProof: 'A'.repeat(43) };
+          },
+          sidebar: { openEmployeeSettings() {} },
+        };
+        const wire = new URL('/api/remote.mux', location.href);
+        wire.protocol = wire.protocol === 'https:' ? 'wss:' : 'ws:';
+        profileTransport.transport.createWebSocket(wire.href);
+      `,
+      },
+    });
+
+  const browser = await chromium.launch({
+    executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+  });
+  cleanup.push(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8000);
+  const errors: string[] = [];
+  page.on('pageerror', (error) => errors.push(error.message));
+  page.on('response', (response) => {
+    if (response.status() >= 400)
+      errors.push(`${response.status()} ${new URL(response.url()).pathname}`);
+  });
+  await page.goto(profile.authUrl);
+  const proceed = page.getByRole('button', { name: /^(Continue|继续)$/ });
+  if (await proceed.isVisible()) await proceed.click();
+
+  // Keep the installed AppFrame and its native catalog. Only the member
+  // follow is backed by the same live SessionController that receives Stop.
+  await page.routeWebSocket(/\/api\/remote\.mux/, (socket) => {
+    const upstream = socket.connectToServer();
+    const follows = new Map<string, AbortController>();
+    socket.onClose(() => {
+      for (const stop of follows.values()) stop.abort();
+      upstream.close();
+    });
+    socket.onMessage((raw) => {
+      const frame = typeof raw === 'string' ? JSON.parse(raw) : null;
+      const request = frame?.payload?.args?.request as
+        SessionFollowRequest | undefined;
+      if (
+        frame?.type === 'open' &&
+        frame.endpoint === 'session/follow' &&
+        request?.address.kind === 'session' &&
+        request.address.sessionId === member
+      ) {
+        const stop = new AbortController();
+        const id = frame.streamId as string;
+        follows.set(id, stop);
+        void (async () => {
+          try {
+            for await (const value of turn.follow(request, stop.signal))
+              socket.send(
+                JSON.stringify({ type: 'item', streamId: id, value }),
+              );
+          } catch (error) {
+            if (!stop.signal.aborted)
+              socket.send(
+                JSON.stringify({
+                  type: 'error',
+                  streamId: id,
+                  error: {
+                    code: 'gateway/internal',
+                    message: String(error),
+                    details: {},
+                  },
+                }),
+              );
+          } finally {
+            follows.delete(id);
+          }
+        })();
+      } else if (frame && follows.has(frame.streamId)) {
+        if (frame.type === 'close' || frame.type === 'cancel')
+          follows.get(frame.streamId)?.abort();
+      } else upstream.send(raw);
+    });
+  });
+  await page.routeWebSocket('**/api/v1/d-entry/account-mux?*', (socket) => {
+    socket.send(
+      accountFramePrefix +
+        JSON.stringify({
+          type: 'directory',
+          directory: bootstrap.directory,
+          brandMediaConnectionId: randomUUID(),
+        }),
+    );
+  });
+  await page.route('**/api/v1/d-entry/account/**', async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    const response = await route.fetch({
+      url: webOrigin + url.pathname + url.search,
+      headers: {
+        ...request.headers(),
+        cookie: 'allrice_session=' + token,
+        origin: webOrigin,
+      },
+    });
+    await route.fulfill({ response });
+  });
+  await page.route('**/team-task-plugin?*', (route) =>
+    route.fulfill({
+      json: {
+        installed: true,
+        revision: 1,
+        enabledEmployeeIds: [bootstrap.initial.employeeInstanceId],
+      },
+    }),
+  );
+  await page.route(
+    (url) => url.pathname === '/api/v1/me/native-task-queue',
+    (route) =>
+      route.fulfill({ json: { activeLimit: 16, tasks: [], nextCursor: null } }),
+  );
+  const { workspaceId, organizationId, viewerId } =
+    bootstrap.directory.workspace;
+  await page.route('**/api/v1/me/industry-packs?*', (route) =>
+    route.fulfill({
+      json: { workspaceId, organizationId, viewerId, packs: [] },
+    }),
+  );
+  await page.route('**/subagent-plugin?*', (route) =>
+    route.fulfill({
+      json: { installed: false, revision: 1, enabledEmployeeIds: [] },
+    }),
+  );
+  await page.route(/\/api\/v1\/employee-instances\/[^/]+\/modules\?/, (route) =>
+    route.fulfill({ json: { bindings: [] } }),
+  );
+  await page.route(/\/api\/v1\/d-entry\/panels\/[^/]+\/modules\?/, (route) =>
+    route.fulfill({
+      json: {
+        instanceId: new URL(route.request().url()).pathname.split('/').at(-2),
+        modules: [],
+      },
+    }),
+  );
+  await page.route('**/deliverables?*', (route) =>
+    route.fulfill({ json: { viewerId, objectIds: [] } }),
+  );
+  await page.addInitScript({
+    content: bundle.outputFiles.find(({ path }) => path.endsWith('.js'))!.text,
+  });
+  await page.goto(profile.origin);
+  const roster = page.getByRole('dialog', { name: '智能体团队' });
+  const openRoster = () =>
+    page.getByRole('button', { name: '智能体团队', exact: true }).click();
+  await openRoster().catch(async (cause: unknown) => {
+    throw Error(
+      JSON.stringify({
+        path: new URL(page.url()).pathname,
+        errors,
+        body: (await page.locator('body').ariaSnapshot()).slice(0, 3000),
+      }),
+      { cause },
+    );
+  });
+  const card = roster.getByRole('article').filter({ hasText: '委派成员' });
+  const received = page.waitForResponse(
+    (response) =>
+      new URL(response.url()).pathname === '/api/v1/d-entry/account/rpc' &&
+      response.request().postDataJSON()?.endpoint === 'session/cancel',
+  );
+  await card.getByRole('button', { name: '取消任务', exact: true }).click();
+  const reply = await received;
+  return {
+    page,
+    openRoster,
+    card,
+    status: reply.status(),
+    bytes: await reply.text(),
+  };
 }
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
@@ -218,7 +748,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'publishes account stop and archive receipts only for the admitted root and live login',
-  { timeout: 30_000 },
+  { timeout: 90_000 },
   async () => {
     const fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     const { db } = fixture;
@@ -250,9 +780,25 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     try {
       const { context, login, host, jobId, createRoot } =
         await accountResource(db);
-      const initial = await createRoot();
-      const sibling = await createRoot();
-      const member = await createRoot('委派成员');
+      const browserProfile =
+        process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
+          ? await openTeamCancelProfile(cleanup)
+          : undefined;
+      const initial = await createRoot(
+        undefined,
+        undefined,
+        browserProfile?.roots[0],
+      );
+      const sibling = await createRoot(
+        undefined,
+        undefined,
+        browserProfile?.roots[2],
+      );
+      const member = await createRoot(
+        '委派成员',
+        undefined,
+        browserProfile?.roots[1],
+      );
       const acceptedMessage = randomUUID();
       await db`insert into allrice_d_entry_task_quotas(person_id,next_position)
         values (${host.personId},3)`;
@@ -265,13 +811,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
          (2,2,${host.personId},${host.organizationId},${initial.workspaceId},
           ${initial.employeeInstanceId},${initial.threadId},${host.vmId},${initial.nativeSessionId},
           'prompt',${randomUUID()},${login.id},'{}')`;
-      const accept = (position: number, messageId: string) => {
-        const claim = randomUUID();
+      const accept = (
+        position: number,
+        messageId: string,
+        cursor = 1,
+        claim = randomUUID(),
+      ) => {
         return db`update allrice_d_entry_task_queue set state='running',claim_id=${claim},
         claim_generation=${host.generation},claim_instance_id=${host.instanceId},claim_epoch=${host.leaseEpoch},
         native_attempt_id=${claim},native_operation='dispatch',native_instance_id=${host.instanceId},
         native_generation=${host.generation},native_epoch=${host.leaseEpoch},native_message_id=${messageId},
-        native_receipt_id=${messageId},native_cursor=1,
+        native_receipt_id=${messageId},native_cursor=${cursor},
         input=case when source='delegation' then jsonb_set(input,'{nativeDispatchScopeId}',to_jsonb(${claim}::text)) else input end
         where person_id=${host.personId} and position=${position}`;
       };
@@ -279,16 +829,28 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       let guestOccurrence = acceptedMessage;
       let guestTurnStart = 0;
       let browserTurnStart = 0;
-      const invokePage = vi.fn(async (call: DEntryPageNativeCall) => {
-        if (
-          call.args.allriceOccurrence !== guestOccurrence ||
-          call.args.allriceTurnStart !== guestTurnStart
-        )
-          throw new RemoteError('session/not-found', 'Turn ended', {
-            sessionId: SessionId(initial.nativeSessionId),
-          });
-        return { value: { accepted: true }, attachments: [] };
-      });
+      let liveCancel: ReturnType<typeof startNativeMemberTurn> | undefined;
+      const invokePage = vi.fn(
+        async (
+          call: DEntryPageNativeCall,
+          checking: AbortSignal,
+        ): Promise<DEntryPageNativeResult> => {
+          if (liveCancel) return (await liveCancel).invoke(call, checking);
+          if (
+            call.args.allriceOccurrence !== guestOccurrence ||
+            call.args.allriceTurnStart !== guestTurnStart
+          )
+            throw new RemoteError('session/not-found', 'Turn ended', {
+              sessionId: SessionId(initial.nativeSessionId),
+            });
+          return {
+            kind: 'page',
+            endpoint: 'session/cancel',
+            value: { accepted: true },
+            attachments: [],
+          };
+        },
+      );
       type OpenNative = Parameters<typeof createProductionAccountCarrier>[0];
       let beforeOpen: (() => Promise<void>) | undefined;
       const native = {
@@ -373,7 +935,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         } as unknown as Runtime,
       });
       cleanup.push(() => owner.close());
-      const { accountId } = await owner.bootstrap(
+      const bootstrap = await owner.bootstrap(
         context,
         {
           workspaceId: initial.workspaceId,
@@ -382,6 +944,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         },
         active,
       );
+      const { accountId } = bootstrap;
       const handlers = createDEntryAccountWorkbenchHandlers(active, {
         owner: () => owner,
         authenticate: authenticateSession,
@@ -437,25 +1000,31 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }),
           }),
         });
-      const [{ handleDEntryBrowserHttp }, { bindBrowserReply }] =
-        await Promise.all([
-          vi.importActual<{
-            handleDEntryBrowserHttp(
-              request: IncomingMessage,
-              response: ServerResponse,
-              work: () => Promise<void>,
-              publish: typeof publishDEntryAccountOutput,
-            ): Promise<void>;
-          }>('../../web/server.mjs'),
-          vi.importActual<{
-            bindBrowserReply(
-              request: Request,
-              upstream: Response,
-              input: { context: RequestContext },
-              selection: { accountId: string },
-            ): unknown;
-          }>('../../web/lib/d-entry/account-workbench-http.ts'),
-        ]);
+      const [
+        { handleDEntryBrowserHttp },
+        { bindBrowserReply, controlAccountWorkbench },
+      ] = await Promise.all([
+        vi.importActual<{
+          handleDEntryBrowserHttp(
+            request: IncomingMessage,
+            response: ServerResponse,
+            work: () => Promise<void>,
+            publish: typeof publishDEntryAccountOutput,
+          ): Promise<void>;
+        }>('../../web/server.mjs'),
+        vi.importActual<{
+          bindBrowserReply(
+            request: Request,
+            upstream: Response,
+            input: { context: RequestContext },
+            selection: { accountId: string },
+          ): unknown;
+          controlAccountWorkbench(
+            request: Request,
+            operation: string,
+          ): Promise<Response>;
+        }>('../../web/lib/d-entry/account-workbench-http.ts'),
+      ]);
       async function sendThroughWeb(
         upstream: Response,
         beforePublish?: () => Promise<unknown>,
@@ -755,6 +1324,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             request: { sessionId: member.nativeSessionId },
             allriceOccurrence: memberMessage,
             allriceTurnStart: 0,
+            allriceMemberAttemptId: (
+              await db`select native_attempt_id from allrice_d_entry_task_queue where id=${delegated}`
+            )[0]!.native_attempt_id,
           },
         }),
         expect.any(AbortSignal),
@@ -859,23 +1431,259 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(await (await teamRequest()).json()).toMatchObject({
         result: { ok: false, error: { code: 'session/not-found' } },
       });
-      browserTurnStart = 21;
-      expect(
-        JSON.parse((await sendThroughWeb(await teamRequest())).bytes),
-      ).toMatchObject({
+      const attemptId = randomUUID();
+      const memberIdentity = await requireDEntryNativeIdentity(context, {
+        workspaceId: member.workspaceId,
+        employeeInstanceId: member.employeeInstanceId,
+        threadId: member.threadId,
+      });
+      liveCancel = startNativeMemberTurn(
+        { ...memberIdentity, threadId: member.threadId },
+        member.nativeSessionId,
+        'd'.repeat(64),
+        attemptId,
+        active,
+        cleanup,
+      );
+      const turn = await liveCancel;
+      await accept(3, turn.message.id, turn.cursor, attemptId);
+      await db`update allrice_d_entry_account_execution_fences
+        set stage='streaming', message_id=${turn.message.id}, cursor=${turn.cursor}
+        where execution_id=${delegated} and generation=${host.generation}`;
+      const memberStatus = async (sessionId: string) => {
+        const board = await readDEntryDelegationTeam(
+          { ...context, sessionId },
+          host,
+          initial.threadId,
+          active,
+        );
+        return board.tasks.find(({ id }) => id === delegated);
+      };
+      expect(await memberStatus(login.id)).toMatchObject({
+        state: 'running',
+        canCancel: true,
+      });
+      const memberInAnotherLogin = await memberStatus(otherLogin.id);
+      expect(memberInAnotherLogin).toMatchObject({
+        id: delegated,
+        state: 'running',
+      });
+      expect(memberInAnotherLogin?.canCancel).toBeUndefined();
+      await expect(db`update allrice_d_entry_task_queue set state='cancelled',
+          claim_id=null,claim_generation=null,claim_instance_id=null,claim_epoch=null
+        where id=${delegated}`).rejects.toMatchObject({
+        code: '23514',
+        constraint_name: 'allrice_d_entry_task_queue_cancel_receipt_check',
+      });
+      browserTurnStart = turn.boundary.seq;
+      const hostStore = createDEntryAccountHostStore(db);
+      const queue = createDEntryTaskQueue(db, hostStore);
+      const writeId = randomUUID();
+      const originProof = await readDEntryEmployeeSessionOrigin(member, db);
+      if (!originProof) throw Error('Missing persisted member binding');
+      await hostStore.withWriter(host, ({ tx }) =>
+        recordDEntryA2Write(tx, host, jobId, originProof.binding, writeId),
+      );
+      const unused = async () => {
+        throw Error('Unexpected dispatch in the observer fixture');
+      };
+      const dispatcher = createEmployeeTaskDispatcher({
+        host,
+        queue,
+        lifetime: active,
+        sessionAuthority: { dispatch: unused },
+        sessionNative: {
+          create: unused,
+          ensurePreset: unused,
+          inspect: unused,
+          selectBlankPreset: unused,
+        },
+        scheduleAuthority: { withCurrent: unused },
+        recoveryAuthority: { withCurrent: unused },
+        nativeInbox: {
+          send: unused,
+          resume: unused,
+          observe: createAccountTaskObserver({
+            host,
+            readInbox: turn.readInbox,
+            readCheckpoint: async () => null,
+            readTeam: async () => ({ busy: false, revision: 0 }),
+            readActivity: async () => ({ complete: true, work: new Set() }),
+          }),
+        },
+      });
+      const clickCancel = async () => sendThroughWeb(await teamRequest());
+      let browserProof: Awaited<ReturnType<typeof clickTeamCancel>> | undefined;
+      if (browserProfile) {
+        vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', origin);
+        const web = createServer((request, response) => {
+          void handleDEntryBrowserHttp(
+            request,
+            response,
+            async () => {
+              const url = new URL(
+                request.url!,
+                'http://' + request.headers.host,
+              );
+              const data: Buffer[] = [];
+              for await (const chunk of request) data.push(Buffer.from(chunk));
+              const browserRequest = new Request(url, {
+                method: request.method,
+                headers: request.headers as Record<string, string>,
+                body: data.length
+                  ? Uint8Array.from(Buffer.concat(data))
+                  : undefined,
+              });
+              const token = (request.headers.cookie ?? '')
+                .split('; ')
+                .find((cookie) => cookie.startsWith('allrice_session='))
+                ?.slice('allrice_session='.length);
+              if (token !== login.token) {
+                response.writeHead(401).end();
+                return;
+              }
+              const reply = await accountCookie.run(token, () =>
+                controlAccountWorkbench(
+                  browserRequest,
+                  url.pathname.split('/').at(-1)!,
+                ),
+              );
+              response.writeHead(
+                reply.status,
+                Object.fromEntries(reply.headers),
+              );
+              response.end(Buffer.from(await reply.arrayBuffer()));
+            },
+            (proof, token, signal, write) =>
+              publishDEntryAccountOutput(proof, token, signal, write, db),
+          ).catch((error: Error) => response.destroy(error));
+        });
+        const webOrigin = await listen(web);
+        cleanup.push(() => closeServer(web));
+        const grantEpoch = await readTeamTaskPluginGrant(db, leadIdentity);
+        if (!grantEpoch) throw Error('Missing Team grant for the lead');
+        browserProof = await clickTeamCancel({
+          profile: browserProfile,
+          bootstrap,
+          loginId: login.id,
+          token: login.token,
+          webOrigin,
+          grantEpoch,
+          member: member.nativeSessionId,
+          turn,
+          cleanup,
+        });
+      }
+      const confirmed = browserProof ?? (await clickCancel());
+      expect(confirmed.status).toBe(200);
+      expect(JSON.parse(confirmed.bytes), confirmed.bytes).toMatchObject({
         result: { ok: true, value: { accepted: true } },
       });
+      expect(
+        await db`select state from allrice_d_entry_task_queue where id=${delegated}`,
+      ).toEqual([{ state: 'running' }]);
       expect(invokePage).toHaveBeenLastCalledWith(
         expect.objectContaining({
           endpoint: 'session/cancel',
           args: {
             request: { sessionId: member.nativeSessionId },
-            allriceOccurrence: memberMessage,
-            allriceTurnStart: 21,
+            allriceOccurrence: turn.message.id,
+            allriceTurnStart: turn.boundary.seq,
+            allriceMemberAttemptId: attemptId,
           },
         }),
         expect.any(AbortSignal),
       );
+      turn.release.resolve();
+      await turn.agent.whenIdle();
+      expect(
+        turn.agent.session
+          .snapshotEvents()
+          .findLast(({ type }) => type === 'turn/end'),
+      ).toMatchObject({
+        data: {
+          turn: turn.boundary.data.turn,
+          reason: { kind: 'aborted', reason: { kind: 'user' } },
+        },
+      });
+      const journal = turn.agent.session.snapshotEvents();
+      const wanted = {
+        source: 'delegation',
+        requestId: 'd'.repeat(64),
+        messageId: turn.message.id,
+        terminalDetails: true,
+        settlement: { cursor: turn.cursor, dispatchScopeId: attemptId },
+      } as const;
+      const inheritedEventCount = SessionLogOffset(0);
+      expect(
+        nativeInboxFacts({ events: journal, inheritedEventCount }, wanted)
+          ?.terminal,
+      ).toBe('cancelled');
+      expect(
+        nativeInboxFacts(
+          {
+            events: journal.filter(
+              (event) =>
+                pluginRecordOf(event)?.type !== dEntryMemberCancelRecord,
+            ),
+            inheritedEventCount,
+          },
+          wanted,
+        )?.terminal,
+      ).toBe('failed');
+      expect(
+        nativeInboxFacts(
+          { events: journal, inheritedEventCount },
+          {
+            ...wanted,
+            settlement: { cursor: turn.cursor, dispatchScopeId: randomUUID() },
+          },
+        )?.terminal,
+      ).toBe('failed');
+      await dispatcher.observeRunning(active, [delegated]);
+      expect(
+        await db`select state from allrice_d_entry_task_queue where id=${delegated}`,
+      ).toEqual([{ state: 'running' }]);
+      await hostStore.withWriter(host, ({ tx }) =>
+        finishDEntryA2Write(tx, host, jobId, member.nativeSessionId, writeId),
+      );
+      const [memberClaim] = await queue.readActiveAttempts(host, active, {
+        ids: [delegated],
+      });
+      if (!memberClaim) throw Error('Missing member claim before settlement');
+      await expect(
+        queue.terminal(
+          host,
+          memberClaim,
+          'cancelled',
+          turn.message.id,
+          {
+            receiptId: turn.message.id,
+            messageId: turn.message.id,
+            cursor: turn.cursor + 1,
+          },
+          turn.boundary.data.turn,
+        ),
+      ).resolves.toBe(false);
+      await dispatcher.observeRunning(active, [delegated]);
+      expect(
+        await db`select q.state, f.stage from allrice_d_entry_task_queue q
+        join allrice_d_entry_account_execution_fences f on f.execution_id=q.id
+        and f.generation=${host.generation} where q.id=${delegated}`,
+      ).toEqual([{ state: 'cancelled', stage: 'finished' }]);
+      if (browserProof) {
+        await browserProof.page.reload();
+        await browserProof.openRoster();
+        const { card } = browserProof;
+        await card.getByText('已取消', { exact: true }).waitFor();
+        expect(await card.locator('[data-state="idle"]').count()).toBe(1);
+        expect(
+          await card
+            .getByRole('button', { name: '取消任务', exact: true })
+            .count(),
+        ).toBe(0);
+      }
+      liveCancel = undefined;
       const teamMutation = await post(
         'settings/mutate',
         {
@@ -896,6 +1704,21 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         result: { ok: false },
       });
       expect(invokePage).toHaveBeenCalledTimes(stoppedByLead);
+      // Exercise grant withdrawal against a different active task. Keep the
+      // cancellation above durable so no test rewrites its terminal row.
+      const nextMember = randomUUID();
+      const nextMessage = randomUUID();
+      await db`insert into allrice_d_entry_task_queue
+        (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+         thread_id,vm_id,native_session_id,source,request_id,login_session_id,input)
+        values (${nextMember},5,5,${host.personId},${host.organizationId},${member.workspaceId},
+          ${member.employeeInstanceId},${member.threadId},${host.vmId},${member.nativeSessionId},
+          'delegation',${'e'.repeat(64)},${login.id},${db.json(memberInput)})`;
+      await accept(5, nextMessage);
+      await db`insert into allrice_d_entry_account_execution_fences
+        (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
+        values (${host.personId},${host.organizationId},${nextMember},${host.generation},
+          ${host.vmId},${member.nativeSessionId},'streaming',${nextMessage},1)`;
       await select(initial);
       await document.delegationTeam!(context, initial.threadId, active);
       beforeRecheck = async () => {

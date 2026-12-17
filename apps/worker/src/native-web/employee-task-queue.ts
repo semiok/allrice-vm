@@ -1,5 +1,9 @@
 import { accountUpgradeAdmission } from '../person-vm/host-lifecycle/account-upgrade-drain.js';
-import { sameDEntryAccountHost } from '@allrice/contracts';
+import {
+  DEntryTaskTerminalOutcomeSchema,
+  sameDEntryAccountHost,
+  type DEntryTaskTerminalOutcome,
+} from '@allrice/contracts';
 import type {
   DEntryEmployeeSessionBinding,
   DEntryIdentity,
@@ -108,7 +112,7 @@ export type DEntryTaskInboxReceipt = Witness &
   );
 export type DEntryTaskTerminalReceipt = Witness &
   Readonly<{
-    kind: 'succeeded' | 'failed';
+    kind: DEntryTaskTerminalOutcome;
     acceptance: DEntryTaskNativeAcceptance;
     terminalTurn?: number;
   }>;
@@ -546,7 +550,7 @@ export function createEmployeeTaskDispatcher(input: {
 
   async function settleTerminal(
     task: DEntryTaskClaim,
-    outcome: 'succeeded' | 'failed',
+    outcome: DEntryTaskTerminalOutcome,
     receiptId: string,
     acceptance?: DEntryTaskNativeAcceptance,
     terminalTurn?: number,
@@ -1028,6 +1032,7 @@ export function createEmployeeTaskDispatcher(input: {
           break;
         case 'succeeded':
         case 'failed':
+        case 'cancelled':
           assertDEntryTaskNativeAcceptance(observed.acceptance);
           await settleTerminal(
             task,
@@ -1077,7 +1082,12 @@ export function createEmployeeTaskDispatcher(input: {
       await queue.accepted(host, task, observed);
       return;
     }
-    if (observed.kind !== 'succeeded' && observed.kind !== 'failed') return;
+    if (
+      observed.kind !== 'succeeded' &&
+      observed.kind !== 'failed' &&
+      observed.kind !== 'cancelled'
+    )
+      return;
     assertWitness(task, observed);
     assertDEntryTaskNativeAcceptance(observed.acceptance);
     await settleTerminal(
@@ -1346,7 +1356,7 @@ export function createEmployeeTaskDispatcher(input: {
     },
     finish(task: DEntryTaskClaim, receipt: DEntryTaskTerminalReceipt) {
       assertWitness(task, receipt);
-      if (receipt.kind !== 'succeeded' && receipt.kind !== 'failed')
+      if (!DEntryTaskTerminalOutcomeSchema.safeParse(receipt.kind).success)
         throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
       assertDEntryTaskNativeAcceptance(receipt.acceptance);
       return settleTerminal(

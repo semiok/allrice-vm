@@ -3144,71 +3144,80 @@ export function bindEmployeeAccountWorkbench(
         bindEmployeeDelegationCard(
           native,
           readDelegation,
-          async (receipt, caller, followWorkspace) => {
+          async (receipt, caller, followWorkspace, cover, authorization) => {
             const source = getSelected();
             if (!source) return;
-            const signal = AbortSignal.any([caller, source.signal]);
-            const current = () => !signal.aborted && getSelected() === source;
-            const target = await readDelegation(receipt.id, signal);
-            if (!current()) return;
-            const { id, workspaceId, employeeInstanceId, threadId } = target;
-            if (
-              id !== receipt.id ||
-              workspaceId !== receipt.workspaceId ||
-              employeeInstanceId !== receipt.employeeInstanceId ||
-              threadId !== receipt.threadId ||
-              !canShowDelegation(target)
-            )
-              throw Error('Delegation unavailable');
-
-            const root = source.root.target;
-            const crossWorkspace = workspaceId !== root.workspaceId;
-            if (followWorkspace) {
-              if (crossWorkspace) {
-                const query = new URLSearchParams({
-                  workspaceId,
-                  employeeInstanceId,
-                  threadId,
-                });
-                location.assign('/chatflow/4.0?' + query);
-              }
-              return;
-            }
-
             const sidebar = teamSidebar;
-            if (sidebar) {
-              const generation = sidebar.grantGeneration(source);
-              const team = await sidebar.readTeam(source, signal);
-              if (!current() || sidebar.grantGeneration(source) !== generation)
-                return;
-              if (!canShowDelegation(target))
+            if (
+              !followWorkspace &&
+              authorization &&
+              sidebar?.focusRetainedInline(source, receipt, authorization)
+            )
+              return;
+            const opening =
+              !followWorkspace &&
+              sidebar?.beginInlineOpen(source, receipt.threadId, caller);
+            const signal = opening
+              ? opening.signal
+              : AbortSignal.any([caller, source.signal]);
+            const current = () => !signal.aborted && getSelected() === source;
+            const root = source.root.target;
+            const crossWorkspace = receipt.workspaceId !== root.workspaceId;
+            try {
+              const [target, team] = await Promise.all([
+                readDelegation(receipt.id, signal),
+                opening && sidebar?.readTeamForOpen(source, signal),
+                cover(signal),
+              ]);
+              if (!current()) return;
+              const { id, workspaceId, employeeInstanceId, threadId } = target;
+              if (
+                id !== receipt.id ||
+                workspaceId !== receipt.workspaceId ||
+                employeeInstanceId !== receipt.employeeInstanceId ||
+                threadId !== receipt.threadId ||
+                !canShowDelegation(target)
+              )
                 throw Error('Delegation unavailable');
-              const roster = team ? [team.lead, ...team.tasks] : [];
-              const sourceIsMember = roster.some(
-                (member) =>
-                  member.threadId === root.threadId &&
-                  member.workspaceId === root.workspaceId &&
-                  member.employeeInstanceId === root.employeeInstanceId &&
-                  member.nativeSessionId === root.nativeSessionId,
-              );
-              const member =
-                sourceIsMember &&
-                roster.find(
+
+              if (followWorkspace) {
+                if (crossWorkspace) {
+                  const query = new URLSearchParams({
+                    workspaceId,
+                    employeeInstanceId,
+                    threadId,
+                  });
+                  location.assign('/chatflow/4.0?' + query);
+                }
+                return;
+              }
+
+              if (opening && team) {
+                const roster = [team.lead, ...team.tasks];
+                const sourceIsMember = roster.some(
+                  (member) =>
+                    member.threadId === root.threadId &&
+                    member.workspaceId === root.workspaceId &&
+                    member.employeeInstanceId === root.employeeInstanceId &&
+                    member.nativeSessionId === root.nativeSessionId,
+                );
+                const member = team.tasks.find(
                   (row) =>
+                    row.id === id &&
                     row.threadId === threadId &&
                     row.workspaceId === workspaceId &&
                     row.employeeInstanceId === employeeInstanceId &&
                     row.nativeSessionId !== root.nativeSessionId,
                 );
-              if (
-                member &&
-                native.sidebarRight.mounted.getSnapshot() ===
-                  root.nativeSessionId &&
-                sidebar.canOpen(member)
-              ) {
-                sidebar.open(member);
-                return;
+                if (
+                  sourceIsMember &&
+                  member &&
+                  opening.commit(member, authorization)
+                )
+                  return;
               }
+            } finally {
+              if (opening) opening.close();
             }
             return crossWorkspace ? 'workspace' : 'unavailable';
           },

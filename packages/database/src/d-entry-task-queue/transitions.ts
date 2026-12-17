@@ -50,6 +50,7 @@ export const queueTransitions = {
   failUnsent: { from: unsent, to: 'failed' },
   succeeded: { from: armed, to: 'succeeded' },
   failed: { from: armed, to: 'failed' },
+  cancelled: { from: armed, to: 'cancelled' },
   // DSH already adopted the scheduled inbox message. No second dispatch.
   adoptSchedule: { from: [], to: 'running' },
   reserveGoal: { from: [], to: 'dispatching' },

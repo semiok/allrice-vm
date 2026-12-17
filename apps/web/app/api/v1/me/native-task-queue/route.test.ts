@@ -155,6 +155,25 @@ describe('current account queue HTTP adapter', () => {
     expect((await DELETE(request('?id=' + id, 'DELETE'))).status).toBe(404);
   });
 
+  it('forwards the exact lead thread only for a valid team cancellation', async () => {
+    const id = randomUUID();
+    const teamThreadId = randomUUID();
+    expect(
+      (await DELETE(request('?id=' + id + '&teamThreadId=invalid', 'DELETE')))
+        .status,
+    ).toBe(400);
+    expect(ports.cancel).not.toHaveBeenCalled();
+    ports.cancel.mockResolvedValueOnce('already_started');
+    const query = '?' + new URLSearchParams({ id, teamThreadId });
+    const response = await DELETE(request(query, 'DELETE'));
+    expect(await response.json()).toEqual({ outcome: 'already_started' });
+    expect(ports.cancel).toHaveBeenCalledExactlyOnceWith(
+      context,
+      id,
+      teamThreadId,
+    );
+  });
+
   it('requires the exact task and session for a same-origin skip', async () => {
     const id = randomUUID();
     const threadId = randomUUID();
