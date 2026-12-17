@@ -783,7 +783,10 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
             window.__a6Creation!.receipt.resolve('reference-a');
             delete window.__a6Creation;
           });
-          expect(await draftBox.inputValue()).toBe('');
+          expect(await draftBox.inputValue()).toBe(draftText);
+          await local
+            .getByRole('button', { name: '移除附件 科研实验记录.txt' })
+            .waitFor();
           expect(await editor(a.referenceNativeSessionId).isVisible()).toBe(
             false,
           );

@@ -1299,11 +1299,16 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           '绑定后再发送这条消息',
         );
         await retry.click();
+        // This fixture exercises history opening. The real Worker/browser
+        // case proves when the pending draft can reveal the native Composer.
+        await page.waitForFunction(
+          (thread) => window.__f0.selection().thread === thread,
+          operationId,
+          { timeout: 7_000 },
+        );
         await page
-          .locator(
-            `[data-conversation-session="${next.root.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
-          )
-          .waitFor({ timeout: 7_000 });
+          .locator(`[data-conversation-session="${next.root.nativeSessionId}"]`)
+          .waitFor({ state: 'attached', timeout: 7_000 });
         expect(creates).toBe(1);
         expect(calls.at(-1)).toEqual({
           ...next.selection,
@@ -1386,7 +1391,10 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await plus.click();
         expect(await editor.inputValue({ timeout: 7_000 })).toBe(text);
         await local
-          .getByText('draft-proof.txt', { exact: true })
+          .getByRole('button', {
+            name: '移除附件 draft-proof.txt',
+            exact: true,
+          })
           .waitFor({ timeout: 7_000 });
         await expect
           .poll(() =>
@@ -1426,7 +1434,17 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const editor = local.getByRole('textbox');
         expect(
           await editor.evaluate((node) => node.getBoundingClientRect().height),
-        ).toBeCloseTo(36, 0);
+        ).toBeCloseTo(52, 0); // The installed DSH blank-session Composer uses 52px.
+        const send = local.getByRole('button', {
+          name: '发送消息',
+          exact: true,
+        });
+        expect(
+          await send.evaluate((node) => {
+            const { width, height } = node.getBoundingClientRect();
+            return [width, height, getComputedStyle(node).borderRadius];
+          }),
+        ).toEqual([34, 34, '50%']);
         expect(
           await page.locator('header[data-window-drag]:visible').count(),
         ).toBe(0);

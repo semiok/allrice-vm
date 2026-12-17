@@ -382,6 +382,7 @@ export function bindEmployeeAccountWorkbench(
         authority: AbortSignal;
         preparation?: AbortController;
         modelRead?: number;
+        modelAccount?: string;
         threadId?: string;
         receivedCreation?: true;
         opening?: AccountWorkbenchRoot;
@@ -1087,6 +1088,8 @@ export function bindEmployeeAccountWorkbench(
           employeeVersionId: version,
         };
         const accountId = port.accountId;
+        const changedAccount = owner.modelAccount !== accountId;
+        owner.modelAccount = accountId;
         const read = (owner.modelRead ?? 0) + 1;
         owner.modelRead = read;
         const current = () =>
@@ -1099,13 +1102,20 @@ export function bindEmployeeAccountWorkbench(
           'draft-model-catalog',
         );
         if (fresh) catalog.clearResourceData('models');
-        view.patch({ modelsLoading: true });
+        view.patch({
+          modelsLoading: true,
+          ...(changedAccount && { models: [], currentModel: undefined }),
+        });
         try {
           const result = await catalog.fetch({
             resource: 'models',
             params: [port.loginSessionId ?? null, accountId ?? null, version],
             staleTime: 1_500,
-            read: (active) => lookup(target, active),
+            async read(active) {
+              const value = await lookup(target, active);
+              if (!value) catalog.clearResourceData('models');
+              return value ?? { options: [], current: null };
+            },
           });
           if (!current()) return;
           const withKey = (
@@ -1316,8 +1326,12 @@ export function bindEmployeeAccountWorkbench(
                 current.revision !== 0 &&
                 (own?.revision !== current.revision ||
                   own.grantEpoch !== current.grantEpoch)
-              )
+              ) {
+                // Re-present the draft for a new user gesture after observing
+                // the intervening change. The current attempt never overwrites it.
+                owner.teamPreference = current;
                 throw Error('Draft team preference changed');
+              }
               teamPreference = await teamDock.setDraftPreference(
                 rootView,
                 enabled,
