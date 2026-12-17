@@ -47,12 +47,13 @@ const denied = () => new DataAccessError('authorization_denied');
 async function recordAccountThreadBirth(
   tx: TransactionSql,
   threadId: string,
-  draft: boolean,
+  draftLoginId?: string,
 ) {
   await tx`insert into allrice_audit_events
-    (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,occurred_at)
+    (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,occurred_at,metadata)
     select organization_id,workspace_id,owner_id,'session.account.initialize',
-      'chat_session',id,'recorded',${draft ? 'draft_first_prompt' : 'explicit_creation'},created_at
+      'chat_session',id,'recorded',${draftLoginId ? 'draft_first_prompt' : 'explicit_creation'},created_at,
+      ${tx.json(draftLoginId ? { loginSessionId: draftLoginId } : {})}
     from allrice_chat_sessions where id=${threadId}`;
 }
 
@@ -218,12 +219,12 @@ function readExistingAccountThread(
   >,
   operationId?: string,
   brandMedia = false,
+  draftLoginId?: string,
 ) {
-  // A cold entry can use the existing explicit-create screen when every
-  // historical root belongs to an erased or replaced disk. Keep the rows in
-  // the directory and let a targeted restore return its usual unavailable.
-  return tx<{ id: string; draft: boolean }[]>`
-    select s.id, ${operationId ? accountDraftThreadBirth(tx) : tx`false`} as draft
+  // A fixed operation can be retried only within its original creation scope.
+  return tx<{ id: string; draft: boolean; owns_draft: boolean }[]>`
+    select s.id, ${operationId ? accountDraftThreadBirth(tx) : tx`false`} as draft,
+      ${draftLoginId ? accountDraftThreadBirth(tx, draftLoginId) : tx`false`} as owns_draft
     from allrice_chat_sessions s
     ${operationId ? tx`` : tx`left join person_virtual_machines v on v.person_id=s.owner_id and v.organization_id=s.organization_id`}
     where s.organization_id=${identity.organizationId}
@@ -305,13 +306,15 @@ export async function prepareDEntryAccountThread(
   )
     throw denied();
   if (selection.threadId) {
-    if (operationId) throw denied();
+    if (operationId || (purpose === 'draft' && !context.sessionId))
+      throw denied();
     const identity = await requireDEntryNativeIdentity(context, selection);
     const sql = getDatabase();
     const [hidden] = await sql`select id from allrice_chat_sessions s
       where id=${selection.threadId} and (${accountBrandMediaRoot(sql)}
         or (${selection.threadId !== activeDraftThreadId}
-          and ${accountThreadAwaitingFirstPrompt(sql)}))`;
+          and ${accountThreadAwaitingFirstPrompt(sql)}
+          and not ${purpose === 'draft' ? accountDraftThreadBirth(sql, context.sessionId) : sql`false`}))`;
     if (hidden) throw denied();
     return { chosen: { ...selection, threadId: selection.threadId }, identity };
   }
@@ -349,9 +352,15 @@ export async function prepareDEntryAccountThread(
       target,
       operationId,
       purpose === 'brand-media',
+      purpose === 'draft' ? context.sessionId : undefined,
     );
     if (!existing && !operationId) throw new DataAccessError('not_found');
-    if (existing && existing.draft !== (purpose === 'draft')) throw denied();
+    if (
+      existing &&
+      (existing.draft !== (purpose === 'draft') ||
+        (purpose === 'draft' && !existing.owns_draft))
+    )
+      throw denied();
     const thread =
       existing ??
       (await createAssignedChatSession(
@@ -377,7 +386,11 @@ export async function prepareDEntryAccountThread(
           'session.delegation.prepare',
           'chat_session',${thread.id},'recorded','pending_native_queue_receipt')`;
     if (!existing && !authorizeDelegation)
-      await recordAccountThreadBirth(tx, thread.id, purpose === 'draft');
+      await recordAccountThreadBirth(
+        tx,
+        thread.id,
+        purpose === 'draft' ? context.sessionId : undefined,
+      );
     signal.throwIfAborted();
     return {
       chosen: { ...selection, threadId: thread.id },

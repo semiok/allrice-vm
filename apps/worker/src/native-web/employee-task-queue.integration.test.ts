@@ -7297,6 +7297,26 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ).rejects.toMatchObject({ code: 'not_found' });
     }
     await expectUnpublished();
+    const readback = (login = f.context, target = thread) =>
+      openDEntryAccountThread(
+        login,
+        target,
+        undefined,
+        signal,
+        undefined,
+        'draft',
+      );
+    await expect(readback()).resolves.toEqual(thread);
+    await expect(
+      readback({ ...f.context, sessionId: randomUUID() }),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    const missing = { ...thread, threadId: randomUUID() };
+    await expect(readback(f.context, missing)).rejects.toMatchObject({
+      code: 'not_found',
+    });
+    expect(
+      await isolated.db`select id from allrice_chat_sessions where id=${missing.threadId}`,
+    ).toEqual([]);
     await expect(open()).resolves.toEqual(thread);
     const retry = await send();
     const task = (await f.queue.reserve(f.initial))!;

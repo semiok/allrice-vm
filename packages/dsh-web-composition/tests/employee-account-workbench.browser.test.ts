@@ -3754,7 +3754,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const receipt = {
                   threadId: target.threadId,
                   directory: {
-                    ...(reveal ? directory : browserDirectory()),
+                    ...(reveal ? directory : browserDirectory(target.threadId)),
                     revision: directory.revision + 1,
                   },
                 };

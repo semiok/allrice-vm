@@ -2397,7 +2397,7 @@ export function createAccountWorkbenchBrowser(
             navigation,
             ...(selectTiming.timingId && { timingId: selectTiming.timingId }),
             ...(createId && { operationId: createId }),
-            ...(createId && options.draft && { draft: true }),
+            ...(options.draft && { draft: true }),
           },
           active,
         );

@@ -18,13 +18,17 @@ export function nativePromptAccepted(tx: Sql | TransactionSql) {
 
 /** Drafts begin in the browser. A real session allocated by the first-send
  * chain only enters history once the native Host accepted a prompt. */
-export function accountDraftThreadBirth(sql: Sql | TransactionSql) {
+export function accountDraftThreadBirth(
+  sql: Sql | TransactionSql,
+  loginSessionId?: string,
+) {
   return sql`exists (
     select 1 from allrice_audit_events e
     where e.organization_id=s.organization_id and e.occurred_at=s.created_at
       and e.workspace_id=s.workspace_id and e.actor_id=s.owner_id and e.resource_id=s.id
       and e.resource_type='chat_session' and e.action='session.account.initialize'
       and e.reason='draft_first_prompt'
+      ${loginSessionId ? sql`and e.metadata->>'loginSessionId'=${loginSessionId}` : sql``}
   )`;
 }
 

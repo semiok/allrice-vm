@@ -1443,9 +1443,9 @@ export function createDEntryAccountWorkbenchHandlers(
           : undefined;
       if (
         selectionRequest?.draft &&
-        (!selectionRequest.operationId ||
-          selectionRequest.selection.threadId ||
-          !selectionRequest.navigation)
+        (!selectionRequest.navigation ||
+          Boolean(selectionRequest.operationId) ===
+            Boolean(selectionRequest.selection.threadId))
       )
         throw denied();
       const requestedNavigation = brandMedia ?? selectionRequest;

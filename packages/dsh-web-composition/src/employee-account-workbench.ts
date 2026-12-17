@@ -1103,7 +1103,9 @@ export function bindEmployeeAccountWorkbench(
           .then((receipt) => {
             if (view.signal.aborted || !receipt) return;
             if (receipt.state === 'withdrawn') {
+              const visible = draft === owner;
               closeDraft(owner);
+              if (visible) startDraft(view.scope.employeeInstanceId);
               return;
             }
             owner.threadId = receipt.threadId;
@@ -1272,9 +1274,7 @@ export function bindEmployeeAccountWorkbench(
         try {
           const { workspaceId, employeeInstanceId } = view.scope;
           const marker =
-            (replaying || input.failure === 'prepare') &&
-            owner.threadId &&
-            port.accountId
+            replaying && owner.threadId && port.accountId
               ? draftReplayCookie(
                   port.accountId,
                   workspaceId,
