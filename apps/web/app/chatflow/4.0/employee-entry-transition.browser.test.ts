@@ -899,7 +899,10 @@ suite('4.1 single-document workbench entry', () => {
         operation === 'prepare'
           ? '/api/v1/d-entry/account/prepare'
           : '/api/v1/employee-instances';
-      const pendingSettled = Promise.withResolvers<void>();
+      let settlePending!: () => void;
+      const pendingSettled = new Promise<void>((resolve) => {
+        settlePending = resolve;
+      });
       let switched = false;
       const oldNavigations: string[] = [];
       await page.addInitScript((target) => {
@@ -964,7 +967,7 @@ suite('4.1 single-document workbench entry', () => {
           await route
             .fulfill({ json: { state: 'ready', instances: [] } })
             .catch(() => {});
-          pendingSettled.resolve();
+          settlePending();
           return;
         }
         if (path.startsWith('/api/'))
@@ -1015,7 +1018,7 @@ suite('4.1 single-document workbench entry', () => {
           })),
         ).toEqual({ aborted: 'yes', rejected: 'yes' });
         release();
-        await pendingSettled.promise;
+        await pendingSettled;
         expect(oldNavigations).toEqual([]);
         expect(errors).toEqual([]);
       } finally {
