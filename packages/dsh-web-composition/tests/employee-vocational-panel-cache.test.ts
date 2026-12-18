@@ -818,6 +818,71 @@ it.each(['fresh', 'in flight'])(
   },
 );
 
+it.each(['withdrawal response', 'earlier cache write'])(
+  'retires the mounted industry projection when %s evicts it at capacity',
+  async (eviction) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const first = { ...openingScope, threadId: 'first-thread' };
+    const second = { ...openingScope, threadId: 'second-thread' };
+    const { hub, controller } = createTestQueryHub(first);
+    const cache = new VocationalPanelCache({ queryHub: hub });
+    const packs = sciencePackPayload(first, [first.employeeInstanceId]).packs;
+    const opened = Promise.withResolvers<void>();
+    const withdrawal = Promise.withResolvers<readonly []>();
+    let stopFirst: (() => void) | undefined;
+    try {
+      const mountedPacks = await cache.loadIndustryPacks(
+        first,
+        signal,
+        async () => packs,
+      );
+      for (let index = 0; index < 47; index++) {
+        await cache.load(
+          { ...first, threadId: 'filler-' + index },
+          'skills',
+          signal,
+          async () => index,
+        );
+      }
+      const confirmation = cache.loadIndustryPacks(second, signal, () => {
+        opened.resolve();
+        return withdrawal.promise;
+      });
+      await opened.promise;
+      const seen: boolean[] = [];
+      stopFirst = cache.subscribeIndustry(first, () => {
+        seen.push(cache.retainsIndustryPacks(first, mountedPacks));
+      });
+      expect(cache.hasFresh(first, 'industry-packs')).toBe(true);
+      expect(cache.retainsIndustryPacks(first, mountedPacks)).toBe(true);
+      const refresh = cache.industryRefreshRevision(first);
+      const secondRefresh = cache.industryRefreshRevision(second);
+      if (eviction === 'earlier cache write') {
+        await cache.load(
+          { ...first, threadId: 'more-skills' },
+          'skills',
+          signal,
+          async () => 'unrelated data',
+        );
+        expect(cache.retainsIndustryPacks(first, mountedPacks)).toBe(false);
+      }
+      withdrawal.resolve([]);
+      await expect(confirmation).resolves.toEqual([]);
+      expect(cache.industryRefreshRevision(first)).toBeGreaterThan(refresh);
+      expect(cache.retainsIndustryPacks(first, mountedPacks)).toBe(false);
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen).not.toContain(true);
+      expect(cache.get(first, 'industry-packs')).toBeUndefined();
+      expect(cache.get(second, 'industry-packs')).toEqual([]);
+      expect(cache.industryRefreshRevision(second)).toBe(secondRefresh);
+    } finally {
+      stopFirst?.();
+      withdrawal.resolve([]);
+      controller.abort();
+    }
+  },
+);
+
 it('purges an industry 404 without triggering another automatic read', async () => {
   const cache = new VocationalPanelCache();
   const revision = cache.industryRevision(openingScope);

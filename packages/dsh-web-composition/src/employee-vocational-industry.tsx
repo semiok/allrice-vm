@@ -464,9 +464,16 @@ export function useVocationalIndustryPacks({
     revision,
     packs: cache.get<readonly MeIndustryPackView[]>(scope, 'industry-packs'),
   }));
-  // Eviction retires the mounted projection in the same render, even when
-  // the replacement request is blocked or fails.
-  const current = view.revision === revision ? view : undefined;
+  // A mounted copy must still match the retained projection. Capacity eviction
+  // can drop its entry before a later read has a chance to compare the two.
+  const retained = useSyncExternalStore(
+    subscribe,
+    () =>
+      !scope.loginSessionId ||
+      !view.packs ||
+      cache.retainsIndustryPacks(scope, view.packs),
+  );
+  const current = retained && view.revision === revision ? view : undefined;
   const rawPacks = current?.packs ?? noIndustryPacks;
   const failed = current?.failed;
   const [saving, setSaving] = useState(false);
@@ -529,6 +536,13 @@ export function useVocationalIndustryPacks({
       ),
     [canManage, rawPacks],
   );
+  const projectionCurrent = useCallback(
+    () =>
+      !scopeSignal.aborted &&
+      cache.industryRevision(scope) === revision &&
+      (!scope.loginSessionId || cache.retainsIndustryPacks(scope, rawPacks)),
+    [cache, rawPacks, revision, scope, scopeSignal],
+  );
 
   const setEmployees = useCallback(
     async (
@@ -538,11 +552,7 @@ export function useVocationalIndustryPacks({
       receipt?: EmployeeBindingReceipt,
     ): Promise<boolean> => {
       const target = rawPacks.find((pack) => pack.packId === packageId);
-      if (
-        !canManage ||
-        !target?.canManage ||
-        cache.industryRevision(scope) !== revision
-      )
+      if (!canManage || !target?.canManage || !projectionCurrent())
         return false;
       setSaving(true);
       try {
@@ -577,7 +587,15 @@ export function useVocationalIndustryPacks({
         if (!scopeSignal.aborted) setSaving(false);
       }
     },
-    [cache, canManage, rawPacks, revision, scope, scopeSignal],
+    [
+      cache,
+      canManage,
+      projectionCurrent,
+      rawPacks,
+      revision,
+      scope,
+      scopeSignal,
+    ],
   );
 
   const retry = useCallback(() => {
@@ -591,6 +609,7 @@ export function useVocationalIndustryPacks({
     failed,
     saving,
     retry,
+    projectionCurrent,
     setEmployees,
   };
 }
@@ -671,6 +690,7 @@ export function EmployeeVocationalIndustry({
   saving,
   onRetry,
   stageDraft,
+  projectionCurrent,
   setEmployees,
 }: {
   packages: readonly VocationalIndustryPackage[];
@@ -682,6 +702,7 @@ export function EmployeeVocationalIndustry({
   saving?: boolean;
   onRetry?(): void;
   stageDraft?(text: string): boolean;
+  projectionCurrent?(): boolean;
   setEmployees?(
     packageId: string,
     employeeIds: readonly string[],
@@ -738,7 +759,13 @@ export function EmployeeVocationalIndustry({
   }
 
   function applyDraft(text: string) {
-    if (draftUnavailable || !selectedPack || !detail) return;
+    if (
+      draftUnavailable ||
+      !selectedPack ||
+      !detail ||
+      projectionCurrent?.() === false
+    )
+      return;
     const prompt = industryDraftPrompt(selectedPack, detail, text);
     if (stageDraft?.(prompt)) {
       setDraftNotice(undefined);

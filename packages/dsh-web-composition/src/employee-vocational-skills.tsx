@@ -1716,6 +1716,7 @@ function VocationalView({
           saving={industry.saving}
           onRetry={industry.retry}
           stageDraft={stageDraft}
+          projectionCurrent={industry.projectionCurrent}
           setEmployees={industry.setEmployees}
         />
       );

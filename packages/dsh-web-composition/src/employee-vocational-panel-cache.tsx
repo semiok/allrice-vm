@@ -470,6 +470,16 @@ export class VocationalPanelCache {
     this.#industryRefresh +
     (this.#industryViews.get(scopeKey(scope))?.revision ?? 0);
 
+  retainsIndustryPacks(
+    scope: VocationalSkillScope,
+    packs: readonly MeIndustryPackView[],
+  ) {
+    return (
+      !this.blocked(scope) &&
+      this.#entries.get(readKey(scope, 'industry-packs'))?.value === packs
+    );
+  }
+
   observeIndustryPacks(
     scope: VocationalSkillScope,
     current: readonly MeIndustryPackView[] | undefined,
@@ -530,13 +540,15 @@ export class VocationalPanelCache {
       request.controller.abort();
       retired.add(request.scope);
     }
-    for (const key of retired) {
-      const view = this.#industryViews.get(key);
-      if (view) view.revision++;
-    }
+    for (const key of retired) this.#retireIndustryView(key);
     if (retired.size) {
       for (const listener of this.#listeners) listener();
     }
+  }
+
+  #retireIndustryView(key: string) {
+    const view = this.#industryViews.get(key);
+    if (view) view.revision++;
   }
 
   #evictEntry(key: string, entry: PanelReadAddress) {
@@ -855,6 +867,7 @@ export class VocationalPanelCache {
         throw new DOMException('Superseded', 'AbortError');
       const projection = options?.project?.(received);
       const value = projection ? projection.value : received;
+      let industryChanged = false;
       if (scope.loginSessionId && options?.store !== false) {
         this.#entries.delete(key);
         this.#entries.set(key, {
@@ -868,6 +881,7 @@ export class VocationalPanelCache {
           value,
           receivedAt: Date.now(),
         });
+        industryChanged = resource === 'industry-packs';
         const queryScope = this.#openQueryScope(scope);
         if (queryScope && !queryScope.signal.aborted) {
           void queryScope.setData(key, value).catch(() => {});
@@ -887,22 +901,27 @@ export class VocationalPanelCache {
           if (oldest) {
             const [oldestKey, oldestEntry] = oldest;
             this.#evictEntry(oldestKey, oldestEntry);
+            if (oldestEntry.resource === 'industry-packs') {
+              this.#retireIndustryView(oldestEntry.scope);
+              industryChanged = true;
+            }
           }
         }
       }
       options?.observe?.(value, request);
+      if (industryChanged) {
+        for (const listener of this.#listeners) listener();
+      }
       return value;
     } catch (error) {
       if (!controller.signal.aborted) {
         if (!request.discard && !panelReadRetryable(error)) {
-          this.#entries.delete(key);
-          const queryScope = this.#queryHub?.peekEmployeeScope(
-            scope.workspaceId,
-            scope.employeeInstanceId,
-            'vocational',
-          );
-          if (queryScope && !queryScope.signal.aborted)
-            void queryScope.evict(key).catch(() => {});
+          const hadIndustry =
+            resource === 'industry-packs' && this.#entries.has(key);
+          this.#evictEntry(key, request);
+          if (hadIndustry) {
+            for (const listener of this.#listeners) listener();
+          }
         }
         this.readFailed(scope, resource, error);
       }
