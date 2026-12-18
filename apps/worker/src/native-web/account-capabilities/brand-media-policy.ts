@@ -27,6 +27,7 @@ export function classifyOfflineBrandHistory(
     readTool: historicalBrandReader,
     dataTools: historicalBrandTools,
     restoreHistory: false,
+    withholdUnknownBrandProof: true,
     protectedInput({ source }) {
       // A suggestion in the catalog is not a loaded source.
       return (

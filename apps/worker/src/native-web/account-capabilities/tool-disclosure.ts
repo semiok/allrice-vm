@@ -350,12 +350,14 @@ export function readAccountToolDisclosure(
   const repeated = new Map<string, boolean>();
   const brandDataCalls = new Map<string, string>();
   const independentCalls = new Set<string>();
-  const safeSummaries = new Map<
-    number,
-    { anchor: number; compactionId: string }
-  >();
-  let compacting:
-    { anchor: number; compactionId: string; projected: boolean } | undefined;
+  type CompactionProjection = {
+    anchor: number;
+    compactionId: string;
+    projected: boolean;
+    memoryProjected: boolean;
+  };
+  const safeSummaries = new Map<number, CompactionProjection>();
+  let compacting: CompactionProjection | undefined;
   let step:
     | {
         anchor: number;
@@ -404,19 +406,25 @@ export function readAccountToolDisclosure(
         brandMediaCompaction,
         currentMaterialHistory,
       } = pluginEvent.data as Record<string, unknown>;
-      const projected =
+      const projectionKinds =
         disclosurePolicy === accountDisclosurePolicy &&
-        Array.isArray(protectedKinds) &&
-        protectedKinds.includes(kind);
-      const humanToolsProjected =
-        disclosurePolicy === accountDisclosurePolicy &&
-        Array.isArray(protectedKinds) &&
-        protectedKinds.includes('human-tools');
-      if (phase === 'compaction' && compacting && anchor === compacting.anchor)
+        Array.isArray(protectedKinds)
+          ? protectedKinds
+          : [];
+      const projected = projectionKinds.includes(kind);
+      const humanToolsProjected = projectionKinds.includes('human-tools');
+      if (
+        phase === 'compaction' &&
+        compacting &&
+        anchor === compacting.anchor
+      ) {
         compacting.projected =
           projected &&
           (kind !== 'brand-media' ||
             brandMediaCompaction === brandMediaCompactionPolicy);
+        compacting.memoryProjected =
+          kind === 'brand-media' && projectionKinds.includes('personal-memory');
+      }
       if (phase === 'assistant' && step && anchor === step.anchor) {
         delete step.materialInputsChecked;
         step.projected = projected;
@@ -438,10 +446,7 @@ export function readAccountToolDisclosure(
         if (
           kind === 'brand-media' &&
           brandMedia?.withholdUnknownBrandProof &&
-          brandMediaGrant &&
-          typeof brandMediaGrant === 'object' &&
-          'grant' in brandMediaGrant &&
-          brandMediaGrant.grant !== null
+          hasHistoricalBrandProof(brandMediaGrant)
         ) {
           step.brandFrame = {
             branded: true,
@@ -451,8 +456,7 @@ export function readAccountToolDisclosure(
             unproven: true,
             memoryDigest,
           };
-        }
-        if (
+        } else if (
           kind === 'brand-media' &&
           disclosurePolicy === accountDisclosurePolicy &&
           brandMediaGrant &&
@@ -483,7 +487,8 @@ export function readAccountToolDisclosure(
               sameSession &&
               brandMediaGrant.grant === null &&
               brandMediaGrant.human === true &&
-              isEmployeeMaterialHistoryCandidate(history);
+              (isEmployeeMaterialHistoryCandidate(history) ||
+                (history.length === 0 && brandMediaGrant.replayed === false));
             const sameGrant = Boolean(
               sameSession &&
               typeof brandMediaGrant.grant === 'string' &&
@@ -579,11 +584,13 @@ export function readAccountToolDisclosure(
           anchor: event.seq,
           compactionId: event.data.compactionId,
           projected: false,
+          memoryProjected: false,
         };
         break;
       case 'compaction/summary':
         if (
-          compacting?.projected &&
+          compacting &&
+          (compacting.projected || compacting.memoryProjected) &&
           event.data.compactionId === compacting.compactionId &&
           event.data.llmStreamCall === true
         )
@@ -660,20 +667,21 @@ export function readAccountToolDisclosure(
             sources?.[1] === undefined
               ? undefined
               : safeSummaries.get(sources[1]);
+          const projection =
+            summary?.anchor === sources?.[0] &&
+            summary?.compactionId === source.compactionId
+              ? summary
+              : undefined;
           if (
-            isNativeCompactionRecord(event) && sources
-              ? !(
-                  summary &&
-                  summary.anchor === sources[0] &&
-                  summary.compactionId === source.compactionId
-                ) &&
-                sources.some(
-                  (seq) =>
-                    restrictedSequences.has(seq) ||
-                    memorySequences.has(seq) ||
-                    fileHistorySequences.has(seq),
-                )
-              : true
+            !isNativeCompactionRecord(event) ||
+            !sources ||
+            (!projection?.projected &&
+              sources.some(
+                (seq) =>
+                  restrictedSequences.has(seq) ||
+                  fileHistorySequences.has(seq) ||
+                  (memorySequences.has(seq) && !projection?.memoryProjected),
+              ))
           )
             hide(id, event.seq);
         } else if (inputKind === 'tool-goal') {
@@ -792,12 +800,17 @@ export function readAccountToolDisclosure(
         calls.clear();
         brandDataCalls.clear();
         independentCalls.clear();
+        const withheldBrandFrame = Boolean(
+          brandMedia?.withholdUnknownBrandProof && frame?.branded,
+        );
         let restricted = false;
         for (const block of content) {
           if (block.type !== 'tool-call' || deniedCalls?.get(id)?.has(block.id))
             continue;
           const privateCall: boolean =
-            derived || restricts(block.name, block.arguments, id);
+            derived ||
+            withheldBrandFrame ||
+            restricts(block.name, block.arguments, id);
           restricted ||= privateCall;
           calls.set(block.id, Boolean(calls.get(block.id) || privateCall));
           repeated.set(block.name, privateCall);
@@ -806,12 +819,9 @@ export function readAccountToolDisclosure(
           if (brandMedia && requiresHumanAccountInput(block.name))
             independentCalls.add(block.id);
         }
-        afterRestrictedCall = derived || (restricted && !projected);
-        if (
-          derived ||
-          restricted ||
-          (brandMedia?.withholdUnknownBrandProof && frame?.branded)
-        ) {
+        afterRestrictedCall =
+          derived || withheldBrandFrame || (restricted && !projected);
+        if (derived || restricted || withheldBrandFrame) {
           restrictedSequences.add(event.seq);
           if (
             authorizedReply &&
@@ -892,6 +902,24 @@ export function readAccountToolDisclosure(
 }
 
 export const brandMediaHistoryLimit: typeof ContractBrandMediaHistoryLimit = 256;
+
+export function hasHistoricalBrandProof(proof: unknown): boolean {
+  if (proof === undefined || proof === null) return false;
+  if (typeof proof !== 'object') return true;
+  if ('grant' in proof && proof.grant !== null) return true;
+  const replayed = 'replayed' in proof && proof.replayed === true;
+  if (!('history' in proof)) return replayed;
+  return (
+    !('grant' in proof) ||
+    !Array.isArray(proof.history) ||
+    proof.history.length > brandMediaHistoryLimit ||
+    (replayed && proof.history.length === 0) ||
+    proof.history.some((pin: unknown) => {
+      const source = readBrandMediaHistoryProof(pin);
+      return !source || !isMaterialLocator(source);
+    })
+  );
+}
 
 /** The staged Guest nominates locators. The Host validates the complete
  * pin, thread and current authority before the projection can use them. */

@@ -79,6 +79,7 @@ import {
 } from '@allrice/contracts';
 import {
   addEmployeeInstanceModule,
+  assertBrandMediaAiTicket,
   assertDEntryAccountHostWriter,
   authenticateSession,
   closeDEntryAuthorityFeeds,
@@ -11767,6 +11768,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       f.hostStore,
       db,
       f.jobId,
+      { brandMediaOffline: true },
     );
     const previousRole = process.env.ALLRICE_SERVICE_ROLE;
     vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
@@ -12333,6 +12335,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ) {
       const prepared = await enqueue(input);
       const { binding, task } = prepared;
+      if (input.operation === 'topics') {
+        const [queued] = await db<{ ticket: unknown }[]>`
+          select input->'brandMediaAi' as ticket
+          from allrice_d_entry_task_queue where id=${task.id}`;
+        const assertQueuedTicket = () =>
+          db.begin((tx) =>
+            assertBrandMediaAiTicket(
+              tx,
+              context,
+              queued?.ticket,
+              signal,
+              binding,
+              task.id,
+            ),
+          );
+        await expect(assertQueuedTicket()).resolves.toMatchObject({ input });
+        brandFixture.published = false;
+        try {
+          await expect(assertQueuedTicket()).rejects.toMatchObject({
+            code: 'authorization_denied',
+          });
+        } finally {
+          brandFixture.published = true;
+        }
+      }
       if (input.operation === 'draft' && input.references?.length === 0)
         expect(prepared.text).not.toContain(enterprise.text);
       else if (input.operation !== 'image')

@@ -15,6 +15,7 @@ import {
   brandMediaHistoryLimit,
   brandMediaHistoryKey,
   fileInputs,
+  hasHistoricalBrandProof,
   isEmployeeMaterialHistoryCandidate,
   projectedBrandRequests,
   readAccountToolDisclosure,
@@ -440,18 +441,7 @@ function hasBrandRecord(event: SessionEvent) {
     !('brandMediaGrant' in record.data)
   )
     return false;
-  const proof = record.data.brandMediaGrant;
-  return Boolean(
-    proof &&
-    typeof proof === 'object' &&
-    (('grant' in proof && proof.grant !== null) ||
-      ('history' in proof &&
-        Array.isArray(proof.history) &&
-        proof.history.some((pin: unknown) => {
-          const parsed = readBrandMediaHistoryProof(pin);
-          return !parsed || !isEmployeeMaterialHistoryCandidate([parsed]);
-        }))),
-  );
+  return hasHistoricalBrandProof(record.data.brandMediaGrant);
 }
 
 /** The model's ordinary history and the native journal have the same IDs.
@@ -545,7 +535,13 @@ export async function projectOfflineAccountHistory(input: {
   }
   const live = new Set<string>();
   if (reader && sessionId && needed.size) {
-    const result = await reader(sessionId, [...needed.values()], signal);
+    let result: unknown;
+    try {
+      result = await reader(sessionId, [...needed.values()], signal);
+    } catch {
+      signal.throwIfAborted();
+      console.warn('[person-vm] native material history unavailable');
+    }
     signal.throwIfAborted();
     if (Array.isArray(result)) {
       for (const value of result) {

@@ -33,7 +33,7 @@ export async function openBrandMediaControlFixture(
   store: DEntryAccountHostStore,
   db: ReturnType<typeof getDatabase>,
   jobId: string,
-  options?: { reusePhysicalReads: true },
+  options?: { reusePhysicalReads?: true; brandMediaOffline?: true },
 ) {
   const lifetime = new AbortController();
   let access: GuestEgressAccess | undefined;
@@ -113,18 +113,20 @@ export async function openBrandMediaControlFixture(
                       secret: z.string().length(64),
                       reverseOrigin: z.literal(access.origin),
                       egressCapability: z.literal(access.capability),
-                      brandMedia: z.object({
-                        readTool: z.object({
-                          name: z.literal('workspace_brand_media_read'),
-                        }),
-                      }),
+                      brandMedia: options?.brandMediaOffline
+                        ? z.undefined().optional()
+                        : z.object({
+                            readTool: z.object({
+                              name: z.literal('workspace_brand_media_read'),
+                            }),
+                          }),
                     }),
                   })
                   .safeParse(entry),
               )
               .find(({ success }) => success);
             if (!account?.success)
-              throw Error('Missing BrandMedia relay in staged profile');
+              throw Error('Missing expected account control configuration');
             secret = account.data.config.secret;
           },
         };

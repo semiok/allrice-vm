@@ -21,6 +21,7 @@ import { emptyMemoryDigest } from './memory-frames.js';
 import { accountDisclosurePolicy, accountHistoryRecord } from './turn-facts.js';
 import {
   brandMediaCompactionPolicy,
+  brandMediaHistoryLimit,
   projectedBrandRequests,
   readAccountToolDisclosure,
 } from './tool-disclosure.js';
@@ -170,7 +171,8 @@ it.each([
       messages: [opening, reply, tool, reminder, independent, current],
     };
     const reader = vi.fn(async () => [pin]);
-    const signal = new AbortController().signal;
+    const controller = new AbortController();
+    const { signal } = controller;
     const project = () =>
       projectOfflineAccountHistory({
         events,
@@ -214,6 +216,31 @@ it.each([
     const revoked = await project();
     expect(revoked.request.messages).toEqual([opening, independent, current]);
     expect(revoked).not.toHaveProperty('history');
+
+    if (receiptKind === 'current') {
+      const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        reader.mockRejectedValueOnce(Error('fixture material reader timeout'));
+        const unavailable = await project();
+        expect(unavailable.request.messages).toEqual([
+          opening,
+          independent,
+          current,
+        ]);
+        expect(unavailable).not.toHaveProperty('history');
+        expect(warning).toHaveBeenCalledOnce();
+
+        const cancelled = Error('fixture request cancelled');
+        reader.mockImplementationOnce(async () => {
+          controller.abort(cancelled);
+          throw Error('fixture in-flight reader rejection');
+        });
+        await expect(project()).rejects.toBe(cancelled);
+        expect(warning).toHaveBeenCalledOnce();
+      } finally {
+        warning.mockRestore();
+      }
+    }
   },
 );
 
@@ -291,7 +318,259 @@ it('records the offline material projection and accepts only proven native compa
       brandMediaCompaction: brandMediaCompactionPolicy,
     },
   };
+  const memoryStamp = {
+    ...stamp,
+    data: { ...stamp.data, protectedKinds: ['personal-memory'] },
+  };
+  expect(
+    (await project(continuation, [...start, memoryStamp, ...tail])).request
+      .messages,
+  ).toEqual([]);
   expect(
     (await project(continuation, [...start, stamp, ...tail])).request.messages,
   ).toEqual([checkpoint]);
+});
+
+function createHistoryJournal() {
+  const events: unknown[] = [];
+  const sessionId = SessionId(randomUUID());
+  const route = { provider: 'fixture', model: 'model' };
+  function append(type: string, data: unknown, options = {}) {
+    const seq = events.length;
+    events.push({ type, seq, data, ...options });
+    return seq;
+  }
+  function reply(
+    turn: number,
+    step: number,
+    text: string,
+    proof?: Record<string, unknown>,
+    callId?: ToolCallId,
+  ) {
+    const anchor = append('step/start', { turn, step });
+    if (proof)
+      append(
+        accountHistoryRecord,
+        {
+          phase: 'assistant',
+          anchor,
+          disclosurePolicy: accountDisclosurePolicy,
+          modelMemoryDigest: emptyMemoryDigest,
+          ...proof,
+        },
+        { ignorable: true },
+      );
+    const message = createAssistantMessage({
+      source: route,
+      content: [
+        { type: 'text', text },
+        ...(callId
+          ? [
+              {
+                type: 'tool-call' as const,
+                name: 'lookup',
+                id: callId,
+                arguments: '{}',
+              },
+            ]
+          : []),
+      ],
+    });
+    const seq = append('assistant/message', { turn, step, message });
+    const result = callId
+      ? createToolResultMessage({
+          callId,
+          content: [{ type: 'text', text: 'A paired historical result.' }],
+          isError: false,
+        })
+      : undefined;
+    const resultSeq = result
+      ? append('tool/result', { turn, step, message: result })
+      : undefined;
+    append('step/end', { turn, step });
+    return { message, seq, result, resultSeq };
+  }
+  function compact(text: string, replaced: number[]) {
+    const compactionId = CompactionId(randomUUID());
+    const anchor = append('compaction/start', { compactionId });
+    append(
+      accountHistoryRecord,
+      {
+        phase: 'compaction',
+        anchor,
+        disclosurePolicy: accountDisclosurePolicy,
+        protectedKinds: ['personal-memory'],
+      },
+      { ignorable: true },
+    );
+    const summary = append('compaction/summary', {
+      compactionId,
+      llmStreamCall: true,
+    });
+    const message = createUserMessage({
+      source: { kind: 'compact-checkpoint', compactionId },
+      content: [{ type: 'text', text }],
+    });
+    const seq = append('user/message', message, {
+      sourceEventSeqs: [anchor, summary, ...replaced],
+      surfaceOp: { op: 'replace' },
+    });
+    append('compaction/end', { compactionId });
+    return { message, seq };
+  }
+  function project(messages: GenerateOptions['messages']) {
+    const request: GenerateOptions = { ...route, sessionId, messages };
+    return projectOfflineAccountHistory({
+      original: request,
+      request,
+      events: events as readonly SessionEvent[],
+      acceptsMemory: true,
+      join: joinContextSections,
+      signal: new AbortController().signal,
+    });
+  }
+  return { sessionId, append, reply, compact, project };
+}
+
+it.each([
+  { label: 'older policy', policy: 0, proof: {} },
+  { label: 'older version', proof: { version: 0 } },
+  { label: 'malformed history', proof: { history: 'invalid' } },
+  {
+    label: 'oversized history',
+    proof: {
+      history: Array.from({ length: brandMediaHistoryLimit + 1 }, () => ({
+        kind: 'topic',
+        id: randomUUID(),
+        revision: 1,
+      })),
+    },
+  },
+  {
+    label: 'unparseable locator with null grant',
+    proof: { grant: null, history: [{}] },
+  },
+  {
+    label: 'Brand source with null grant',
+    proof: {
+      grant: null,
+      history: [{ kind: 'topic', id: randomUUID(), revision: 1 }],
+    },
+  },
+  {
+    label: 'replayed receipt without pins',
+    proof: { grant: null, replayed: true },
+    withPair: true,
+  },
+  {
+    label: 'replayed receipt without a history field',
+    proof: { grant: null, replayed: true },
+    omitHistory: true,
+    withPair: true,
+  },
+  {
+    label: 'empty receipt missing the grant field',
+    proof: {},
+    omitGrant: true,
+    withPair: true,
+  },
+  { label: 'valid historical text-only frame', proof: {} },
+])(
+  'withholds Brand history and dependent frames for $label',
+  async ({ policy, proof, omitGrant, omitHistory, withPair }) => {
+    const { sessionId, append, reply, compact, project } =
+      createHistoryJournal();
+    append('turn/start', { turn: 1 });
+    const branded = reply(
+      1,
+      1,
+      'Retained protected source.',
+      {
+        disclosurePolicy: policy ?? accountDisclosurePolicy,
+        brandMediaGrant: {
+          version: 1,
+          sessionId,
+          ...(!omitGrant && { grant: 'historical-binding' }),
+          human: true,
+          replayed: false,
+          ...(!omitHistory && { history: [] }),
+          ...proof,
+        },
+      },
+      withPair ? ToolCallId('historical-lookup') : undefined,
+    );
+    const reminder = createUserMessage({
+      source: {
+        kind: 'repeat-tool-reminder',
+        form: 'notice',
+        summary: 'lookup × 5',
+      },
+      content: [{ type: 'text', text: 'Dependent historical reminder.' }],
+    });
+    const reminderSeq = append('user/message', reminder);
+    const derivative = reply(1, 2, 'Dependent historical reply.');
+    append('turn/end', { turn: 1 });
+    const checkpoint = compact('Dependent historical summary.', [
+      branded.seq,
+      ...(branded.resultSeq === undefined ? [] : [branded.resultSeq]),
+      reminderSeq,
+      derivative.seq,
+    ]);
+    append('turn/start', { turn: 2 });
+    const independent = reply(2, 1, 'A new reply after source isolation.', {
+      protectedKinds: ['brand-media'],
+      brandMediaGrant: {
+        version: 1,
+        sessionId,
+        grant: null,
+        human: true,
+        replayed: false,
+        history: [],
+      },
+    });
+    const result = await project([
+      branded.message,
+      ...(branded.result ? [branded.result] : []),
+      reminder,
+      derivative.message,
+      checkpoint.message,
+      independent.message,
+    ]);
+    expect(result.request.messages).toEqual([independent.message]);
+  },
+);
+
+it('preserves successive personal memory checkpoints when a later turn cites material', async () => {
+  const { append, reply, compact, project } = createHistoryJournal();
+  append('turn/start', { turn: 1 });
+  const memory = reply(1, 1, 'An earlier personal memory frame.', {
+    modelMemoryDigest: 'sha256:' + 'a'.repeat(64),
+  });
+  append('turn/end', { turn: 1 });
+  const first = compact('Earlier authorized summary.', [memory.seq]);
+  append('turn/start', { turn: 2 });
+  const independent = reply(2, 1, 'A normal reply between compactions.', {});
+  append('turn/end', { turn: 2 });
+  const second = compact('Subsequent authorized summary.', [
+    first.seq,
+    independent.seq,
+  ]);
+  const retained = [first.message, independent.message, second.message];
+  expect((await project(retained)).request.messages).toEqual(retained);
+
+  const material = createUserMessage({
+    source: { kind: 'user' },
+    content: [
+      {
+        type: 'text',
+        text:
+          'https://allricevm.bplabs.xyz/r/' +
+          encodeReferenceShortId(randomUUID()),
+      },
+    ],
+  });
+  append('turn/start', { turn: 3 });
+  append('user/message', material);
+  const continued = [...retained, material];
+  expect((await project(continued)).request.messages).toEqual(continued);
 });

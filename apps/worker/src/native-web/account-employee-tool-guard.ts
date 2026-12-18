@@ -1975,7 +1975,9 @@ export function installAccountEmployeeToolGuard(
                   input.personalMemoryInput,
                 ),
               ),
-              reader: options.readMaterialHistory,
+              reader: visibility.human
+                ? options.readMaterialHistory
+                : undefined,
               join: options.joinContextSections!,
               signal: input.signal,
             })

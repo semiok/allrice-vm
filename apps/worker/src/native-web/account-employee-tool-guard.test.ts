@@ -14,6 +14,7 @@ import {
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  encodeReferenceShortId,
   vocationalManagedToolNames,
   isTeamReturnVocationalToolName,
   type DEntryEmployeeSessionBinding,
@@ -5813,6 +5814,16 @@ const personalMemoryScenarios = {
     'current',
     false,
   ],
+  'team return, current memory, material history': [
+    'team return',
+    'current',
+    false,
+  ],
+  'delegation, current memory, material history': [
+    'delegation',
+    'current',
+    false,
+  ],
   'team return, current memory, then Goal isolation': [
     'team return',
     'current',
@@ -6145,6 +6156,50 @@ it.for(
       const { agent } = handle;
       const retainedBrand =
         scenario === 'team return, current memory, offline Brand history';
+      const materialReply = scenario.endsWith(', material history')
+        ? createAssistantMessage({
+            source: route,
+            content: [
+              { type: 'text', text: 'Reply that uses prior material.' },
+            ],
+          })
+        : undefined;
+      if (materialReply) {
+        const session = agent.session;
+        const turn = 1;
+        const step = 1;
+        const url =
+          'https://allricevm.bplabs.xyz/r/' +
+          encodeReferenceShortId(randomUUID());
+        session.append('turn/start', { turn });
+        session.append(
+          'user/message',
+          createUserMessage({
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: url }],
+          }),
+          { surfaceOp: 'append' },
+        );
+        const started = session.append('step/start', { turn, step });
+        appendPluginRecord(session, accountHistoryRecord, {
+          phase: 'assistant',
+          anchor: started.seq,
+          claims: {},
+          disclosurePolicy: accountDisclosurePolicy,
+          protectedKinds: ['human-tools'],
+          modelMemoryDigest:
+            'sha256:' + createHash('sha256').update('').digest('hex'),
+        });
+        session.append(
+          'assistant/message',
+          { turn, step, stream: [], message: materialReply },
+          {
+            surfaceOp: 'append',
+          },
+        );
+        session.append('step/end', { turn, step });
+        session.append('turn/end', { turn, reason: { kind: 'completed' } });
+      }
       if (retainedBrand) {
         const session = agent.session;
         const turn = 1;
@@ -6331,6 +6386,13 @@ it.for(
       expect(guestSecond?.request.messages).toEqual(
         expect.arrayContaining([assistant, result]),
       );
+      if (materialReply) {
+        expect(
+          prepareAccountModelHistory.mock.calls[firstMemoryRequest + 1]?.[0]
+            .messages,
+        ).toContainEqual(materialReply);
+        expect(guestSecond?.request.messages).not.toContainEqual(materialReply);
+      }
       expect(readMaterialHistory).not.toHaveBeenCalled();
       for (const { body } of upstream.requests) {
         const bytes = JSON.stringify(body);
