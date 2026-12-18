@@ -22443,41 +22443,54 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           expect(browser.join('')).not.toContain(todoMarker);
           expect(browser.join('')).toContain('history-unavailable');
           expect(browser.join('')).toContain('"kind":"abandoned"');
-          const restored: string[] = [];
-          const catalogs: string[] = [];
           const [seat] = await db<{ id: string; role: 'admin' | 'member' }[]>`
             select id,role from allrice_memberships where organization_id=${host.organizationId}
               and user_id=${host.personId} and workspace_id=${f.a.workspaceId} and active`;
           if (!seat)
             throw Error('Missing current workspace seat for catalog check');
-          await db`update allrice_memberships set role='member' where id=${seat.id}`;
+          expect(seat.role).toBe('admin');
           try {
-            await followModelInWorkbench(
-              f,
-              async function* () {},
-              active,
-              restored,
-              {
-                observe,
-                nativeClaim: { baseline: page },
-                catalogReplies: catalogs,
-              },
-            );
+            for (const role of ['admin', 'member'] as const) {
+              await db`update allrice_memberships set role=${role} where id=${seat.id}`;
+              const context = await authenticateSession(f.login.token, {
+                organizationId: host.organizationId,
+                workspaceId: f.a.workspaceId,
+              });
+              if (!context) throw Error('Missing current browser login');
+              expect(context.memberships).toContainEqual(
+                expect.objectContaining({ workspaceId: f.a.workspaceId, role }),
+              );
+              const restored: string[] = [];
+              const catalogs: string[] = [];
+              await followModelInWorkbench(
+                { ...f, context },
+                async function* () {},
+                active,
+                restored,
+                {
+                  observe,
+                  nativeClaim: { baseline: page },
+                  catalogReplies: catalogs,
+                },
+              );
+              expect(catalogs).toHaveLength(1);
+              expect(catalogs[0]).not.toContain(todoMarker);
+              expect(
+                JSON.parse(catalogs[0]!).result.value.items,
+              ).toContainEqual(
+                expect.objectContaining({ sessionId: leadSessionId }),
+              );
+              expect(restored.join('')).not.toContain(todoMarker);
+              expect(restored.join('')).not.toContain(rosterName);
+              expect(restored.join('')).toContain('已派给同事 B 处理。');
+              const snapshot = restored
+                .map((frame) => JSON.parse(frame))
+                .find(({ value }) => value?.type === 'snapshot').value;
+              expect(snapshot.projections.values.todos).toBeNull();
+            }
           } finally {
             await db`update allrice_memberships set role=${seat.role} where id=${seat.id}`;
           }
-          expect(catalogs).toHaveLength(1);
-          expect(catalogs[0]).not.toContain(todoMarker);
-          expect(JSON.parse(catalogs[0]!).result.value.items).toContainEqual(
-            expect.objectContaining({ sessionId: leadSessionId }),
-          );
-          expect(restored.join('')).not.toContain(todoMarker);
-          expect(restored.join('')).not.toContain(rosterName);
-          expect(restored.join('')).toContain('已派给同事 B 处理。');
-          const snapshot = restored
-            .map((frame) => JSON.parse(frame))
-            .find(({ value }) => value?.type === 'snapshot').value;
-          expect(snapshot.projections.values.todos).toBeNull();
 
           // The production model recheck reports the same member loss to the
           // Guest. Let the real lease feed drive the next model projection.
@@ -22976,6 +22989,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await db`update allrice_sessions set expires_at=clock_timestamp()+interval '1 day' where id=${steerLoginId}`;
     const ctx = new Context();
     await ctx.plugin(SessionStore);
+    ctx.provide('tokenMeter', { estimateMessage: () => 1 });
     const history = installModelDisclosureHistory(ctx, z, {
       appendPluginRecord,
       pluginRecordOf,
@@ -22996,6 +23010,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       protectedTurn.liveDisclosureLoginIds,
     );
     const text = 'authorized live steer response';
+    const toolText = 'tool result from steered protected history';
+    const callId = ToolCallId(randomUUID());
+    const name = 'fixture_tool';
     const event = session.append(
       'assistant/message',
       {
@@ -23003,19 +23020,59 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         step: 1,
         message: createAssistantMessage({
           source: { provider: 'fixture', model: 'model' },
-          content: [{ type: 'text', text }],
+          content: [
+            { type: 'text', text },
+            { type: 'tool-call', id: callId, name, arguments: '{}' },
+          ],
         }),
         stream: [],
       },
       { surfaceOp: 'append' },
     );
+    const call = session.append('tool/call', {
+      turn: 1,
+      step: 1,
+      callId,
+      name,
+      arguments: '{}',
+    });
+    const origin = session.append(
+      'tool/result',
+      {
+        turn: 1,
+        step: 1,
+        message: createToolResultMessage({
+          callId,
+          isError: false,
+          content: [
+            { type: 'text', text: toolText + ' returned bytes'.repeat(70) },
+          ],
+        }),
+      },
+      { surfaceOp: 'append', sourceEventSeqs: [call.seq] },
+    );
+    const pruner = new ToolResultPruner(ctx, {
+      thresholdChars: 160,
+      headChars: 64,
+      tailChars: 25,
+    });
+    const { pruned } = pruner.pruneSession(session);
+    expect(pruned).toHaveLength(1);
+    expect(pruned[0]!.originalSeq).toBe(origin.seq);
+    const replacement = session
+      .snapshotEvents()
+      .find((event) => event.seq === pruned[0]!.replacementSeq);
+    if (!replacement) throw Error('Missing the native pruner replacement');
     const observe = (
       frame: unknown,
       signal: AbortSignal,
       cursor: DEntryModelFollowCursor,
     ) => history.read(id, frame, signal, cursor);
     try {
-      for (const assistantStream of [true, undefined] as const) {
+      for (const delivery of ['terminal', 'event', 'pruned'] as const) {
+        const assistantStream = delivery === 'terminal' ? true : undefined;
+        const durable = delivery === 'pruned' ? replacement : event;
+        const content = delivery === 'pruned' ? toolText : text;
         const entered = deferred();
         const release = deferred();
         const frames: string[] = [];
@@ -23023,7 +23080,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           f,
           async function* () {
             if (!assistantStream) {
-              yield { type: 'event', event };
+              yield { type: 'event', event: durable };
               return;
             }
             yield {
@@ -23074,10 +23131,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               if (
                 assistantStream
                   ? value.frame?.type !== 'end'
-                  : value.event?.type !== 'assistant/message'
+                  : value.event?.seq !== durable.seq
               )
                 return;
-              if (!assistantStream) expect(frame).toContain(text);
+              if (!assistantStream) expect(frame).toContain(content);
               expect(
                 disclosure?.proofs[disclosure.frame ?? -1]?.liveLoginIds,
               ).toEqual([f.context.sessionId, steerLoginId]);
@@ -23093,7 +23150,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               throw Error('Steered attempt fell through the Web end gate');
             }),
           ]);
-          if (assistantStream) expect(frames.join('')).toContain(text);
+          if (assistantStream) expect(frames.join('')).toContain(content);
           await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${steerLoginId}`;
           release.resolve();
           await follow;
@@ -23109,24 +23166,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               }),
             );
           else {
-            expect(frames.join('')).not.toContain(text);
+            expect(frames.join('')).not.toContain(content);
             expect(frames.join('')).toContain('history-unavailable');
           }
         } finally {
           release.resolve();
           await Promise.allSettled([follow]);
-          if (assistantStream)
+          if (delivery !== 'pruned')
             await db`update allrice_sessions set revoked_at=null where id=${steerLoginId}`;
         }
       }
+      const completed = session.append('turn/end', {
+        turn: 1,
+        reason: { kind: 'completed' },
+      });
       const replay: string[] = [];
       await followModelInWorkbench(
         f,
         async function* () {
           yield {
             type: 'snapshot',
-            cursor: event.seq,
-            records: [{ type: 'event', event }],
+            cursor: completed.seq,
+            records: [event, replacement].map((event) => ({
+              type: 'event',
+              event,
+            })),
             hasMore: false,
           };
         },
@@ -23135,6 +23199,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         { observe },
       );
       expect(replay.join('')).toContain(text);
+      expect(replay.join('')).toContain(toolText);
     } finally {
       await ctx.fiber.dispose();
       await db`update allrice_sessions set revoked_at=null where id=${steerLoginId}`;

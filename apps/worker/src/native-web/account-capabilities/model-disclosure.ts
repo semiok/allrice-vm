@@ -86,13 +86,17 @@ function historyIndex(
   readPluginRecord: typeof pluginRecordOf,
 ) {
   const bySequence = new Map<number, Evidence>();
-  const liveLoginsBySequence = new Map<number, readonly string[]>();
+  const liveLoginsBySequence = new Map<
+    number,
+    { logins: readonly string[]; turnStart: number | undefined }
+  >();
   const byAttempt = new Map<string, AttemptEvidence>();
   const byStep = new Map<string, Evidence>();
   const calls = new Map<string, Extract<SessionEvent, { type: 'tool/call' }>>();
   const fileReceipts = new Map<string, Zod.infer<typeof returnFileReceipt>>();
   const protectedResults = new Map<number, { id: string; callId: string }>();
   const todos: { seq: number; evidence?: Evidence; written?: true }[] = [];
+  let turnStart: number | undefined;
   let step: Extract<SessionEvent, { type: 'step/start' }> | undefined;
   let compaction: number | undefined;
   let compactionProof: Evidence | undefined;
@@ -112,11 +116,14 @@ function historyIndex(
     logins?: readonly string[],
   ) {
     if (evidence) bySequence.set(seq, evidence);
-    if (evidence?.length && logins) liveLoginsBySequence.set(seq, logins);
+    if (evidence?.length && logins)
+      liveLoginsBySequence.set(seq, { logins, turnStart });
   }
   return {
     bySequence,
-    liveLoginsBySequence,
+    liveLogins(seq: number) {
+      return liveLoginsBySequence.get(seq)?.logins;
+    },
     todoAt(seq: number) {
       const latest = todos.findLast((write) => write.seq <= seq);
       return latest?.written
@@ -262,22 +269,37 @@ function historyIndex(
         case 'tool/result': {
           const { message, meta } = event.data;
           const { surfaceOp, sourceEventSeqs } = event;
-          const replaced =
+          const replacedSeq =
             typeof surfaceOp === 'object' &&
             surfaceOp.op === 'replace' &&
             surfaceOp.startSeq === surfaceOp.endSeq &&
             sourceEventSeqs?.length === 1 &&
             sourceEventSeqs[0] === surfaceOp.startSeq
-              ? protectedResults.get(surfaceOp.startSeq)
+              ? surfaceOp.startSeq
               : undefined;
+          const replaced =
+            replacedSeq === undefined
+              ? undefined
+              : protectedResults.get(replacedSeq);
           if (
+            replacedSeq !== undefined &&
             replaced &&
             replaced.id === message.id &&
             replaced.callId === message.toolCallId &&
             parentProof
           ) {
             protectedResults.set(event.seq, replaced);
-            bySequence.set(event.seq, parentProof);
+            // A tool result rewritten during its original turn is still
+            // in flight. A later turn can prune completed history under
+            // its current business permissions.
+            const prior = liveLoginsBySequence.get(replacedSeq);
+            remember(
+              event.seq,
+              parentProof,
+              turnStart !== undefined && prior?.turnStart === turnStart
+                ? prior.logins
+                : undefined,
+            );
             break;
           }
           const call = calls.get(message.toolCallId);
@@ -324,13 +346,20 @@ function historyIndex(
             remember(
               event.seq,
               proof,
-              currentCall ? liveLoginsBySequence.get(call.seq) : undefined,
+              currentCall
+                ? liveLoginsBySequence.get(call.seq)?.logins
+                : undefined,
             );
           }
           break;
         }
         case 'turn/start':
+          turnStart = event.seq;
           todos.push({ seq: event.seq });
+          break;
+        case 'turn/end':
+          turnStart = undefined;
+          remember(event.seq, parentProof);
           break;
         case 'todo/write':
           remember(event.seq, resultProof, resultLogins);
@@ -593,7 +622,7 @@ export function installModelDisclosureHistory(
       const whole = frame.event
         ? position(
             index.bySequence.get(frame.event.seq),
-            cursorState && index.liveLoginsBySequence.get(frame.event.seq),
+            cursorState && index.liveLogins(frame.event.seq),
           )
         : position(attempt?.evidence, attempt?.liveLoginIds);
       if (
@@ -620,9 +649,7 @@ export function installModelDisclosureHistory(
               frame.seq === undefined
                 ? [{ unconfirmed: true }]
                 : index.todoAt(frame.seq),
-              frame.seq === undefined
-                ? undefined
-                : index.liveLoginsBySequence.get(frame.seq),
+              frame.seq === undefined ? undefined : index.liveLogins(frame.seq),
             )
           : todoCut?.values.todos != null
             ? position(
