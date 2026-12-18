@@ -6,7 +6,10 @@ import {
   createNativeCalendarSqlStore,
   type NativeCalendarSqlOptions,
 } from './native-schedule-calendar-sql.ts';
-import { createNativeRecurringSqlStore } from './native-schedule-recurring-sql.ts';
+import {
+  createNativeRecurringSqlStore,
+  createNativeRecurringV2SqlStore,
+} from './native-schedule-recurring-sql.ts';
 import {
   NativeCalendarControlSchema,
   NativeMonthlyCalendarRevisionSchema,
@@ -19,7 +22,12 @@ import {
   type NativeCalendarWrite,
 } from './native-schedule-calendar-state.ts';
 import { createChatSession } from './workspace/service.ts';
-import { dispatchNextNativeRecurringOccurrence } from './native-schedule-recurring-product.ts';
+import {
+  dispatchNextNativeRecurringOccurrence,
+  createRecurringTask,
+  changeRecurringTask,
+  lockNativeRecurringAdmissions,
+} from './native-schedule-recurring-product.ts';
 import {
   ordinaryMonthlyControl,
   lockOrdinaryMonthlyAdmissions,
@@ -40,6 +48,8 @@ import {
   type NativeOnceTask,
   type NativeOnceWriter,
 } from './native-schedule-once-state.ts';
+import type { NativeRecurringSnapshot } from './native-schedule-recurring-state.ts';
+import { scheduleV2Rehearsal } from '../../../apps/worker/test/native-schedule-v2-rehearsal.fixture.ts';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -908,5 +918,170 @@ suite(
         await f.db`select id from allrice_automation_runs where native_recurring_occurrence_id=${o!.occurrence_id}`,
       ).toHaveLength(0);
     });
+    it('MET-309 03/08 atomically retires an original calendar arm and a fixed task in the same partition', async () => {
+      const { codec } = await scheduleV2Rehearsal(true);
+      const combined = createNativeRecurringV2SqlStore({
+        ...options,
+        decodeTask: codec.decodeControlTask,
+        lockAdmission: lockNativeRecurringAdmissions,
+        calendar: { enabled: true, lockAdmission: options.lockAdmission },
+      });
+      await store.renewWriter(writer);
+      const original = await store.readExactCalendarArm(
+        a.armId,
+        a.requestDigest,
+      );
+      const businessSessionId =
+        ordinaryMonthlyControl(c).dispatch.businessSessionId;
+      expect(original.state).toBe('bound');
+      const tasks = await combined.loadTaskRecords(writer);
+      const calendarTask = codec.decodeControlTask(tasks[native.record.id]);
+      expect(codec.project(calendarTask, false, true)).toMatchObject({
+        target: { kind: 'session', sessionId: c.controlSessionId },
+        record: { id: native.record.id, kind: 'at', scheduledAt: a.nativeAt },
+        status: 'ended',
+        lastDelivery: {
+          messageId: native.lastDelivery?.messageId,
+          targetSessionId: c.controlSessionId,
+        },
+      });
+
+      const fixed = await createRecurringTask(f.context, businessSessionId, {
+        clientRequestId: randomUUID(),
+        name: 'Fixture fixed task',
+        prompt: 'Synthetic',
+        rule: { kind: 'every', seconds: 120 },
+      });
+      const fixedState = async () =>
+        (
+          await f.db<{ snapshot: NativeRecurringSnapshot }[]>`
+        select snapshot from allrice_native_recurring_controls where automation_id=${fixed.id}`
+        )[0]!.snapshot;
+      const { control: fixedControl } = await fixedState();
+      const fixedId = randomUUID();
+      const fixedTask = {
+        ...calendarTask,
+        sessionId: fixedControl.controlSessionId,
+        record: {
+          ...calendarTask.record,
+          id: fixedId,
+          kind: 'every',
+          everySeconds: 120,
+          scheduledAt: future(),
+        },
+        status: 'active',
+        deliveryHistory: {
+          records: [],
+          earlierRecordsUnavailable: false,
+          earlierRecordsPruned: false,
+        },
+      };
+      delete fixedTask.lastDelivery;
+      for (const mutation of [
+        { kind: 'session_initializing' as const },
+        { kind: 'session_ready' as const },
+        { kind: 'put_task' as const, task: fixedTask },
+        {
+          kind: 'confirm_command' as const,
+          commandId: fixedControl.command.id,
+          nativeTaskId: fixedId,
+        },
+      ]) {
+        const m = { ...mutation, controlId: fixedControl.controlId };
+        expect(
+          await combined.commitMutation(writer, {
+            writeId: randomUUID(),
+            digest: nativeOnceDigest(m),
+            mutation: m,
+          }),
+        ).toBe('committed');
+      }
+      await changeRecurringTask(f.context, businessSessionId, fixed.id, {
+        operationId: randomUUID(),
+        expectedRevision: 1,
+        action: 'pause',
+      });
+      const pending = await fixedState();
+      const fixedDelete = {
+        kind: 'delete_task' as const,
+        controlId: fixedControl.controlId,
+        nativeTaskId: fixedId,
+      };
+      const fixedWrite = {
+        commandId: pending.control.command.id,
+        write: {
+          writeId: randomUUID(),
+          digest: nativeOnceDigest(fixedDelete),
+          mutation: fixedDelete,
+        },
+      };
+      const forged = {
+        kind: 'calendar' as const,
+        action: 'retire_task' as const,
+        controlId: c.controlId,
+        periodId: p.periodId,
+        armId: a.armId,
+        nativeTaskId: native.record.id,
+        retirementId: randomUUID(),
+        expectedArmVersion: a.snapshotVersion,
+        taskDigest: nativeOnceDigest(calendarTask),
+      };
+      expect(
+        await combined.commitDeleteBatch(writer, [
+          fixedWrite,
+          { commandId: null, write: { ...write(forged), mutation: forged } },
+        ]),
+      ).toBe('rejected');
+      expect(await fixedState()).toEqual(pending);
+      expect(
+        await store.readExactCalendarArm(a.armId, a.requestDigest),
+      ).toEqual(original);
+
+      await changeRecurringTask(f.context, businessSessionId, c.automationId, {
+        operationId: randomUUID(),
+        expectedRevision: 1,
+        action: 'pause',
+      });
+      const [intent] =
+        await f.db`select retirement_id from allrice_native_calendar_retirement_intents where arm_id=${a.armId}`;
+      expect(intent?.retirement_id).toBeTruthy();
+      const receiptAfterClosure = put(calendarTask);
+      expect(await combined.commitMutation(writer, receiptAfterClosure)).toBe(
+        'committed',
+      );
+      const [audit] = await f.db`select journal->'unprojectedReceipt' as receipt
+        from allrice_native_recurring_journal where write_id=${receiptAfterClosure.writeId}`;
+      expect(audit?.receipt).toMatchObject({
+        reason: 'paused_or_deleted',
+        receipt: { messageId: calendarTask.lastDelivery?.messageId },
+      });
+      const retire = {
+        ...forged,
+        retirementId: intent!.retirement_id as string,
+        expectedArmVersion: a.snapshotVersion + 1,
+      };
+      const batch = [
+        fixedWrite,
+        { commandId: null, write: { ...write(retire), mutation: retire } },
+      ];
+      expect(await combined.commitDeleteBatch(writer, batch)).toBe('committed');
+      expect(await combined.readExactDeleteBatch(writer, batch)).toBe(
+        'committed',
+      );
+      const after = await combined.loadTaskRecords(writer);
+      expect(Object.hasOwn(after, fixedId)).toBe(false);
+      expect(Object.hasOwn(after, native.record.id)).toBe(false);
+      expect(await store.readExactCalendarRetirement(retire.retirementId)).toBe(
+        'committed',
+      );
+      const [tombstone] = await f.db`
+        select arm_id,native_task_id,task_snapshot from allrice_native_calendar_retirements
+        where retirement_id=${retire.retirementId}`;
+      expect(tombstone).toEqual({
+        arm_id: a.armId,
+        native_task_id: native.record.id,
+        task_snapshot: calendarTask,
+      });
+    }, 120_000);
   },
 );

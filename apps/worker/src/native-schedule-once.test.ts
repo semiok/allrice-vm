@@ -20,6 +20,7 @@ import {
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createNativeScheduleOnceController,
+  createNativeScheduleV2Controller,
   NativeScheduleOnceError,
   openPublicNativeScheduleOnceHost,
   type NativeScheduleControl,
@@ -39,9 +40,246 @@ import {
   type NativeScheduleWorkspaceSnapshot,
   type NativeScheduleWorkspaceWrite,
 } from './native-schedule-once.js';
+import {
+  scheduleV2Descriptor,
+  scheduleV2Rehearsal,
+} from '../test/native-schedule-v2-rehearsal.fixture.ts';
 
 const TITLE = 'AllRice once control',
   PROMPT = 'Synthetic schedule control only. Never execute business work.';
+
+it('rejects a V1 Schedule Domain before opening the V2 control Host', async () => {
+  const { codec } = await scheduleV2Rehearsal();
+  const { openNativeScheduleV2ControlHost } = await import(
+    new URL('../dsh/native-schedule-host-factory.mjs', import.meta.url).href
+  );
+  const Context = vi.fn();
+  await expect(
+    openNativeScheduleV2ControlHost(
+      {
+        source: {
+          loadModules: async () => ({
+            schedule: { scheduleDomain },
+            cordis: { Context },
+          }),
+        },
+      },
+      NativeScheduleOnceError,
+      codec,
+    ),
+  ).rejects.toMatchObject({ code: 'binding_invalid' });
+  expect(Context).not.toHaveBeenCalled();
+});
+
+it.each(['committed', 'unknown'] as const)(
+  'MET-309 04/07/08 retains paused/ended through batch ACK %s',
+  async (readback) => {
+    const { codec, domain, schedule } = await scheduleV2Rehearsal();
+    const controls = ['allowed-a', 'allowed-b', 'denied'].map(
+      (nativeTaskId, index) =>
+        row({
+          nativeTaskId,
+          sessionState: 'ready',
+          ...(index < 2
+            ? {
+                command: {
+                  id: randomUUID(),
+                  kind: 'delete',
+                  status: 'pending',
+                } as const,
+              }
+            : {
+                command: {
+                  id: randomUUID(),
+                  kind: 'create',
+                  status: 'confirmed',
+                } as const,
+              }),
+        }),
+    );
+    const f = fixture(controls);
+    for (const c of controls) {
+      const task: ScheduleTask = {
+        sessionId: SessionId(c.controlSessionId),
+        record: {
+          kind: 'at',
+          id: ScheduleId(c.nativeTaskId!),
+          title: TITLE,
+          prompt: PROMPT,
+          scheduledAt: c.at,
+        },
+        status: c.nativeTaskId === 'allowed-a' ? 'inactive' : 'active',
+        ...(c.nativeTaskId === 'allowed-a'
+          ? {
+              lastDelivery: {
+                scheduledAt: c.at,
+                deliveredAt: c.at,
+                messageId: 'original-receipt' as NonNullable<
+                  ScheduleTask['lastDelivery']
+                >['messageId'],
+              },
+            }
+          : {}),
+      };
+      f.records.set(task.record.id, task);
+    }
+    const exact = vi.fn(async () => readback);
+    const endMount = deferred<void>();
+    let mountStarted = false;
+    const commit = vi.fn<
+      Parameters<
+        typeof createNativeScheduleV2Controller
+      >[1]['deletion']['commitDeleteBatch']
+    >(async (_writer, batch) => {
+      expect(batch.map((d) => d.write.mutation.nativeTaskId)).toEqual([
+        'allowed-a',
+        'allowed-b',
+      ]);
+      for (const d of batch) f.records.delete(d.write.mutation.nativeTaskId);
+      throw Error('fixture dropped the batch ACK');
+    });
+    type V2Unit = KvUnit & {
+      deleteRecords(table: string, ids: readonly string[]): Promise<void>;
+    };
+    const controller = createNativeScheduleV2Controller(
+      {
+        enabled: true,
+        ...f,
+        hostFactory: async (ports) => {
+          const host = await f.factory(ports);
+          return {
+            ...host,
+            decodeTask: codec.decodeControlTask,
+            async mountSchedule() {
+              mountStarted = true;
+              const backend = ports.backend;
+              let unit: V2Unit | undefined;
+              let opened:
+                | {
+                    table(name: string): {
+                      deleteMany(keys: string[]): Promise<number>;
+                    };
+                    close(): Promise<void>;
+                  }
+                | undefined;
+              try {
+                await expect(
+                  backend.kv!.open({ ...scheduleV2Descriptor, version: 1 }),
+                ).rejects.toThrow('TASK_INVALID');
+                if (domain) {
+                  const capture = {
+                    kv: {
+                      open: async (descriptor: typeof scheduleV2Descriptor) => {
+                        unit = (await backend.kv!.open(descriptor)) as V2Unit;
+                        return unit;
+                      },
+                    },
+                  };
+                  opened = await new domain.DomainFacility(
+                    { storage: { backend: { get: () => capture } }, emit() {} },
+                    { backend: 'fixture' },
+                  ).open(schedule.scheduleDomain);
+                } else {
+                  unit = (await backend.kv!.open(
+                    scheduleV2Descriptor,
+                  )) as V2Unit;
+                }
+                expect((await unit!.loadAll()).tables.tasks).toMatchObject({
+                  'allowed-a': {
+                    status: 'ended',
+                    lastDelivery: {
+                      messageId: 'original-receipt',
+                      targetSessionId: controls[0]!.controlSessionId,
+                    },
+                  },
+                  'allowed-b': { status: 'paused' },
+                  denied: { status: 'active' },
+                });
+                const remove = (keys: string[]) =>
+                  opened
+                    ? opened.table('tasks').deleteMany(keys)
+                    : unit!.deleteRecords('tasks', keys);
+                await expect(remove(['allowed-a', 'denied'])).rejects.toThrow(
+                  'TASK_INVALID',
+                );
+                expect(commit).not.toHaveBeenCalled();
+                const deleting = remove([
+                  'allowed-a',
+                  'allowed-b',
+                  'allowed-a',
+                  'absent',
+                ]);
+                if (readback === 'unknown') {
+                  const error = await deleting.catch((cause: unknown) => cause);
+                  expect(error).toMatchObject({ code: 'unknown-state' });
+                  await expect(unit!.loadAll()).rejects.toBe(error);
+                  await expect(remove(['denied'])).rejects.toBe(error);
+                  expect(commit).toHaveBeenCalledTimes(1);
+                  expect(exact).toHaveBeenCalledExactlyOnceWith(
+                    ...commit.mock.calls[0]!,
+                  );
+                  return;
+                }
+                await deleting;
+                await unit!.deleteRecords('tasks', ['allowed-a', 'absent']);
+                expect(commit).toHaveBeenCalledTimes(1);
+                expect(exact).toHaveBeenCalledExactlyOnceWith(
+                  ...commit.mock.calls[0]!,
+                );
+                expect(
+                  Object.keys((await unit!.loadAll()).tables.tasks!),
+                ).toEqual(['denied']);
+              } finally {
+                try {
+                  if (opened) await opened.close();
+                  else await unit?.close();
+                  if (unit)
+                    await expect(unit.loadAll()).rejects.toMatchObject({
+                      code: 'closed',
+                    });
+                } finally {
+                  endMount.resolve();
+                }
+              }
+            },
+            async close() {
+              if (mountStarted) await endMount.promise;
+              await host.close();
+            },
+          };
+        },
+      },
+      {
+        codec,
+        async loadTaskSnapshot(writer) {
+          return {
+            records: await f.store.loadTaskRecords(writer),
+            pausedIds: controls.slice(0, 2).map((c) => c.nativeTaskId!),
+          };
+        },
+        deletion: {
+          async readCalendarRetirementBatch() {
+            throw Error('unexpected calendar batch');
+          },
+          commitDeleteBatch: commit,
+          readExactDeleteBatch: exact,
+        },
+      },
+    );
+    try {
+      if (readback === 'unknown') {
+        await expect(controller.tick()).rejects.toMatchObject({
+          code: 'ack_unknown',
+        });
+      } else {
+        await controller.tick();
+        expect(controller.status().state).toBe('active');
+      }
+    } finally {
+      await controller.stop();
+    }
+  },
+);
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => {

@@ -971,12 +971,15 @@ export function createNativeCalendarSqlStore(
     return { period: nextP, arm: aa };
   }
 
-  async function loadTaskRecordsInTransaction(tx: TransactionSql) {
+  async function loadTaskRecordsInTransaction(
+    tx: TransactionSql,
+    pausedIds?: string[],
+  ) {
     requireEnabled();
     const records: Record<string, NativeOnceTask> = Object.create(null);
     const rows = await tx<
-      ArmRow[]
-    >`select a.* from allrice_native_calendar_arms a
+      (ArmRow & { closed: boolean })[]
+    >`select a.*,p.business_decision_id is not null as closed from allrice_native_calendar_arms a
       join allrice_native_calendar_periods p on p.period_id=a.period_id
       where p.partition_id=${partitionId} and a.native_task_id is not null
       and not exists(select 1 from allrice_native_calendar_retirements d
@@ -1009,6 +1012,7 @@ export function createNativeCalendarSqlStore(
       );
       requireCalendar(!Object.hasOwn(records, task.record.id), 'task_conflict');
       records[task.record.id] = task;
+      if (row.closed) pausedIds?.push(task.record.id);
     }
     return records;
   }

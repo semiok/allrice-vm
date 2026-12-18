@@ -41,6 +41,10 @@ import type {
   ScheduleRecord,
   ScheduleCatalogEntry,
 } from '@deepseek-ai/dsh-schedule';
+import {
+  matchesNativeScheduleV2Domain,
+  type NativeScheduleV2Codec,
+} from './native-schedule-v2-storage.ts';
 
 const TITLE = 'AllRice once control';
 const PROMPT = 'Synthetic schedule control only. Never execute business work.';
@@ -149,6 +153,46 @@ export interface NativeScheduleWrite {
   digest: string;
   mutation: NativeScheduleMutation;
 }
+type V2Deletion = {
+  commandId: string | null;
+  write: Omit<NativeScheduleWrite, 'mutation'> & {
+    mutation: Extract<
+      NativeScheduleMutation,
+      { kind: 'delete_task' } | { kind: 'calendar'; action: 'retire_task' }
+    >;
+  };
+};
+type V2CalendarRetirement = Extract<
+  V2Deletion['write']['mutation'],
+  { kind: 'calendar' }
+>;
+interface NativeScheduleV2Boundary {
+  codec: NativeScheduleV2Codec;
+  /** Both facts come from the same primary snapshot under the Writer fence. */
+  loadTaskSnapshot(writer: NativeScheduleWriter): Promise<{
+    records: Record<string, unknown>;
+    pausedIds: readonly string[];
+  }>;
+  deletion: {
+    readCalendarRetirementBatch(
+      writer: NativeScheduleWriter,
+      retirements: readonly V2CalendarRetirement[],
+    ): Promise<
+      ReadonlyMap<
+        string,
+        Pick<V2CalendarRetirement, 'expectedArmVersion' | 'taskDigest'>
+      >
+    >;
+    commitDeleteBatch(
+      writer: NativeScheduleWriter,
+      batch: readonly V2Deletion[],
+    ): Promise<'committed' | 'rejected'>;
+    readExactDeleteBatch(
+      writer: NativeScheduleWriter,
+      batch: readonly V2Deletion[],
+    ): Promise<'committed' | 'absent' | 'unknown'>;
+  };
+}
 /** New DB transaction ports, NOT existing @allrice/database functions.
  * Every mutation validates the DB-time writer fence and immutable scoped mapping.
  * put_task atomically stores the full task, exact receipt, unique revision/target
@@ -248,7 +292,7 @@ export interface NativeScheduleControlHost {
   initializeSession(sessionId: string): Promise<void>;
   resumeSession(sessionId: string): Promise<void>;
   mountSchedule(): Promise<void>;
-  catalog(): Promise<ScheduleCatalogEntry[]>;
+  catalog(): Promise<(ScheduleCatalogEntry & { updatedAt?: string })[]>;
   createOnce(sessionId: string, at: string): Promise<ScheduleRecord>;
   createRecurring?(
     sessionId: string,
@@ -260,6 +304,7 @@ export interface NativeScheduleControlHost {
     id: string,
     expected: ScheduleRecord,
     rule: NativeScheduleRecurringRule,
+    expectedUpdatedAt?: string | null,
   ): Promise<ScheduleRecord | null>;
   deleteOnce(sessionId: string, id: string): Promise<void>;
   /** Stop Schedule and drain it, then SDK.shutdown, root.dispose. Never self-await from KV. */
@@ -800,6 +845,24 @@ export interface NativeScheduleOnceOptions {
 export function createNativeScheduleOnceController(
   options: NativeScheduleOnceOptions,
 ) {
+  return createNativeScheduleController(options);
+}
+
+/** U4 selects this once when assembling its approved V2 Host. The running
+ * rc.2 entry point above boots only the V1 descriptor and mutation path. */
+export function createNativeScheduleV2Controller(
+  options: NativeScheduleOnceOptions & {
+    hostFactory: NativeScheduleHostFactory;
+  },
+  boundary: NativeScheduleV2Boundary,
+) {
+  return createNativeScheduleController(options, boundary);
+}
+
+function createNativeScheduleController(
+  options: NativeScheduleOnceOptions,
+  scheduleV2?: NativeScheduleV2Boundary,
+) {
   const now = options.now ?? (() => performance.now());
   const stats: NativeScheduleControlStats = {
     preStepDenials: 0,
@@ -947,6 +1010,7 @@ export function createNativeScheduleOnceController(
         !isDeepStrictEqual(task, value) ||
         task.record.id !== id ||
         task.record.title !== TITLE ||
+        // r1-exempt(own-text): The control Host supplies this fixed recurring task prompt.
         task.record.prompt !== PROMPT ||
         task.status !== 'active' ||
         c.sessionState !== 'ready' ||
@@ -968,6 +1032,7 @@ export function createNativeScheduleOnceController(
           (receipt, index) =>
             ('prompt' in receipt &&
               receipt.prompt !== undefined &&
+              // r1-exempt(own-text): The receipt retains the fixed control Host prompt.
               receipt.prompt !== PROMPT) ||
             (index > 0 &&
               Date.parse(receipt.scheduledAt) <
@@ -982,6 +1047,7 @@ export function createNativeScheduleOnceController(
       task.record.id !== id ||
       task.record.kind !== 'at' ||
       task.record.title !== TITLE ||
+      // r1-exempt(own-text): The control Host supplies this fixed one-shot task prompt.
       task.record.prompt !== PROMPT ||
       task.record.scheduledAt !== c.at ||
       (task.lastDelivery && task.lastDelivery.scheduledAt !== c.at) ||
@@ -990,6 +1056,7 @@ export function createNativeScheduleOnceController(
           task.deliveryHistory.records.some(
             (receipt) =>
               receipt.scheduledAt !== c.at ||
+              // r1-exempt(own-text): The one-shot receipt echoes the control Host prompt.
               (receipt.prompt !== undefined && receipt.prompt !== PROMPT),
           ))) ||
       (task.lastDelivery
@@ -1008,41 +1075,169 @@ export function createNativeScheduleOnceController(
   }
   function backend(g: Generation): StorageBackend {
     let opened = false,
-      closed = false,
-      unitClosed = false;
+      closed = false;
     const pending = new Set<Promise<unknown>>();
-    function operation<T>(work: () => Promise<T>) {
-      if (closed || unitClosed)
-        return Promise.reject(new NativeScheduleOnceError('closed'));
-      const task = Promise.resolve().then(work);
-      pending.add(task);
-      void task.finally(() => pending.delete(task)).catch(() => undefined);
-      return task;
+    let unknownBatch: Error | undefined;
+    function suppressed(
+      id: string,
+      task: ScheduleTask,
+      c: NativeScheduleAnyControl,
+      loading: boolean,
+    ) {
+      return c.kind === 'calendar'
+        ? g.calendar!.bindingFor(id, task, loading).closed
+        : c.command.kind === 'delete';
+    }
+    async function deleteV2(table: string, keys: readonly string[]) {
+      if (table !== 'tasks') return failure('task_invalid');
+      const { codec, deletion } = scheduleV2!;
+      await fenced(g);
+      const calendar = g.calendar;
+      const controls = new Map(
+        [...g.controls.values()].flatMap((c) =>
+          c.kind !== 'calendar' && c.nativeTaskId && !c.taskDeleted
+            ? [[c.nativeTaskId, c] as const]
+            : [],
+        ),
+      );
+      const accepted: (() => void)[] = [];
+      const plans: {
+        commandId: string | null;
+        mutation: V2Deletion['write']['mutation'];
+      }[] = [];
+      for (const id of new Set(keys)) {
+        let mutation: V2Deletion['write']['mutation'];
+        let commandId: string | null;
+        if (calendar?.hasTask(id)) {
+          const retirement = calendar.retireMutation(id);
+          mutation = retirement.mutation;
+          commandId = null;
+          accepted.push(() => calendar.acceptedRetirement(retirement.binding));
+        } else {
+          const c = controls.get(id);
+          if (!c) continue;
+          if (c.command.kind !== 'delete' || c.command.status !== 'pending')
+            return failure('task_invalid');
+          mutation = {
+            kind: 'delete_task',
+            controlId: c.controlId,
+            nativeTaskId: id,
+          };
+          commandId = c.command.id;
+          accepted.push(() => {
+            const live = g.controls.get(c.controlId);
+            if (live?.kind !== 'calendar' && live?.command.id === c.command.id)
+              update(g, live, { taskDeleted: true });
+          });
+        }
+        plans.push({ commandId, mutation });
+      }
+      if (!plans.length) return;
+      const retirements = plans.flatMap(({ mutation }) =>
+        mutation.kind === 'calendar' ? [mutation] : [],
+      );
+      // Native edits can wait behind receipts. Refresh the selected arms in
+      // one read without replacing the tick's other prepared bindings.
+      const snapshots = retirements.length
+        ? await deletion.readCalendarRetirementBatch(g.writer, retirements)
+        : undefined;
+      const writes = plans.map(({ commandId, mutation: planned }) => {
+        const mutation =
+          planned.kind === 'calendar'
+            ? {
+                ...planned,
+                ...(snapshots?.get(planned.retirementId) ??
+                  failure('binding_invalid')),
+              }
+            : planned;
+        return {
+          commandId,
+          write: { writeId: randomUUID(), digest: digest(mutation), mutation },
+        };
+      });
+      let result: 'committed' | 'rejected';
+      try {
+        result = await deletion.commitDeleteBatch(g.writer, writes);
+      } catch {
+        let exact: 'committed' | 'absent' | 'unknown' = 'unknown';
+        try {
+          exact = await deletion.readExactDeleteBatch(g.writer, writes);
+        } catch {
+          // No new submission when the original write is ambiguous.
+        }
+        if (exact !== 'committed') {
+          unknownBatch = codec.unknownState();
+          quarantine(g, 'ack_unknown');
+          throw unknownBatch;
+        }
+        result = 'committed';
+      }
+      if (result !== 'committed') {
+        quarantine(g, 'write_rejected');
+        return failure('write_rejected');
+      }
+      for (const accept of accepted) accept();
     }
     return {
       kv: {
         async open(descriptor) {
+          if (scheduleV2 && closed) throw scheduleV2.codec.closed();
+          if (unknownBatch) throw unknownBatch;
           if (
             closed ||
             opened ||
-            descriptor.name !== 'schedule' ||
-            descriptor.version !== 1 ||
-            descriptor.hasGlobal ||
-            descriptor.tables.length !== 1 ||
-            descriptor.tables[0] !== 'tasks' ||
-            (descriptor.layout && descriptor.layout !== 'single')
+            (scheduleV2
+              ? !matchesNativeScheduleV2Domain(descriptor)
+              : descriptor.name !== 'schedule' ||
+                descriptor.version !== 1 ||
+                descriptor.hasGlobal ||
+                descriptor.tables.length !== 1 ||
+                descriptor.tables[0] !== 'tasks' ||
+                (descriptor.layout && descriptor.layout !== 'single'))
           )
             failure('task_invalid');
           opened = true;
+          let unitClosed = false;
+          let unitClosing: Promise<void> | undefined;
+          function operation<T>(work: () => Promise<T>) {
+            if (closed || unitClosed)
+              return Promise.reject(
+                scheduleV2?.codec.closed() ??
+                  new NativeScheduleOnceError('closed'),
+              );
+            const task = Promise.resolve().then(() => {
+              if (unknownBatch) throw unknownBatch;
+              return work();
+            });
+            pending.add(task);
+            void task
+              .finally(() => pending.delete(task))
+              .catch(() => undefined);
+            return task;
+          }
           const unit: KvUnit = {
             loadAll: () =>
               operation(async () => {
                 await fenced(g);
-                const rows = await options.store.loadTaskRecords(g.writer);
+                const snapshot =
+                  scheduleV2 && (await scheduleV2.loadTaskSnapshot(g.writer));
+                const rows = snapshot
+                  ? snapshot.records
+                  : await options.store.loadTaskRecords(g.writer);
                 if (Object.keys(rows).length > MAX_CONTROLS)
                   failure('task_invalid');
-                for (const [id, value] of Object.entries(rows))
-                  taskControl(g, id, value, true);
+                const projected: Record<string, unknown> | undefined =
+                  scheduleV2 ? Object.create(null) : undefined;
+                const paused = new Set(snapshot?.pausedIds);
+                for (const [id, value] of Object.entries(rows)) {
+                  const { task, control } = taskControl(g, id, value, true);
+                  if (scheduleV2 && projected)
+                    projected[id] = scheduleV2.codec.project(
+                      task,
+                      paused.has(id),
+                      control.kind === 'calendar',
+                    );
+                }
                 for (const c of g.controls.values())
                   if (
                     c.nativeTaskId !== null &&
@@ -1052,7 +1247,9 @@ export function createNativeScheduleOnceController(
                     failure('task_invalid');
                 await fenced(g);
                 return {
-                  tables: { tasks: structuredClone(rows) },
+                  tables: {
+                    tasks: structuredClone(projected ?? rows),
+                  },
                   global: null,
                 };
               }),
@@ -1060,7 +1257,18 @@ export function createNativeScheduleOnceController(
               operation(async () => {
                 if (table !== 'tasks') failure('task_invalid');
                 try {
-                  const { task, control } = taskControl(g, id, value, false);
+                  const stored = scheduleV2
+                    ? scheduleV2.codec.fromDomainWrite(value)
+                    : value;
+                  const { task, control } = taskControl(g, id, stored, false);
+                  // Pause stops the timer. A receipt already delivered to
+                  // this exact binding still belongs in PG's audit path.
+                  if (
+                    scheduleV2 &&
+                    !task.lastDelivery &&
+                    suppressed(id, task, control, false)
+                  )
+                    failure('task_invalid');
                   if (control.kind === 'calendar') {
                     const calendar = g.calendar;
                     if (!calendar) return failure('binding_invalid');
@@ -1077,7 +1285,25 @@ export function createNativeScheduleOnceController(
                     controlId: control.controlId,
                     task,
                   });
-                  update(g, control, { nativeTaskId: id });
+                  if (!scheduleV2) {
+                    update(g, control, { nativeTaskId: id });
+                  } else if (control.nativeTaskId === null) {
+                    // A delivery for an existing ID changes no control
+                    // binding. Never overwrite a command refreshed while its
+                    // receipt was waiting on SQL. Only first bind merges the
+                    // ID into the current control.
+                    const current = g.controls.get(control.controlId);
+                    if (
+                      !current ||
+                      current.kind === 'calendar' ||
+                      current.taskDeleted ||
+                      (current.nativeTaskId !== null &&
+                        current.nativeTaskId !== id)
+                    )
+                      return failure('binding_invalid');
+                    if (current.nativeTaskId === null)
+                      update(g, current, { nativeTaskId: id });
+                  }
                 } catch (error) {
                   quarantine(
                     g,
@@ -1090,6 +1316,7 @@ export function createNativeScheduleOnceController(
               }),
             deleteRecord: (table, id) =>
               operation(async () => {
+                if (scheduleV2) return deleteV2(table, [id]);
                 if (table === 'tasks' && g.calendar?.hasTask(id)) {
                   const { binding, mutation } = g.calendar.retireMutation(id);
                   await mutate(g, mutation);
@@ -1117,12 +1344,26 @@ export function createNativeScheduleOnceController(
             async setGlobal() {
               failure('task_invalid');
             },
-            async close() {
+            close() {
               unitClosed = true;
-              await Promise.allSettled([...pending]);
+              unitClosing ??= Promise.allSettled([...pending]).then(() => {
+                if (scheduleV2 && !unknownBatch) opened = false;
+              });
+              return unitClosing;
             },
           };
-          return unit;
+          return scheduleV2
+            ? {
+                ...unit,
+                setGlobal() {
+                  return operation(() => failure('task_invalid'));
+                },
+                deleteRecords(table: string, keys: readonly string[]) {
+                  const snapshot = [...keys];
+                  return operation(() => deleteV2(table, snapshot));
+                },
+              }
+            : unit;
         },
       },
       async close() {
@@ -1592,6 +1833,7 @@ export function createNativeScheduleOnceController(
               ? !recurringRecordMatches(saved, c.rule)
               : saved.kind !== 'at' || saved.scheduledAt !== c.at) ||
             saved.title !== TITLE ||
+            // r1-exempt(own-text): Reconciliation verifies the Host's fixed task prompt.
             saved.prompt !== PROMPT
           )
             failure('task_invalid');
@@ -1603,6 +1845,7 @@ export function createNativeScheduleOnceController(
           saved.sessionId !== c.controlSessionId ||
           saved.status !== 'active' ||
           saved.title !== TITLE ||
+          // r1-exempt(own-text): Editing starts from the Host's fixed task prompt.
           saved.prompt !== PROMPT ||
           id === null ||
           c.taskDeleted ||
@@ -1613,22 +1856,27 @@ export function createNativeScheduleOnceController(
           -readonly [
             K in 'sessionId' | 'status' | 'lastDelivery'
           ]?: ScheduleCatalogEntry[K];
+        } & {
+          updatedAt?: string;
         } = { ...saved };
         delete expected.sessionId;
         delete expected.status;
         delete expected.lastDelivery;
+        delete expected.updatedAt;
         await fenced(g, true);
         const changed = await g.host!.updateRecurring(
           c.controlSessionId,
           id,
           expected,
           c.rule,
+          ...(scheduleV2 ? ([saved.updatedAt ?? null] as const) : []),
         );
         // Only the SDK's explicit non-mutating conflict can defer to a fresh tick.
         if (changed === null) continue;
         if (
           changed.id !== id ||
           changed.title !== TITLE ||
+          // r1-exempt(own-text): The edited control task must retain the Host's fixed prompt.
           changed.prompt !== PROMPT ||
           !recurringRecordMatches(changed, c.rule) ||
           g.controls.get(c.controlId)?.nativeTaskId !== id

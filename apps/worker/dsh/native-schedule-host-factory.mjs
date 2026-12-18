@@ -2,6 +2,7 @@
 // No credentials-local, provider, webserver, database or arbitrary module import.
 import { mkdir } from 'node:fs/promises';
 import { isAbsolute, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 // Measured literal dependency roots; the approved loader consumes this same map.
 export const nativeScheduleModuleMap = {
   cordis: { specifier: '@deepseek-ai/cordis', anchor: 'factory' },
@@ -67,10 +68,28 @@ const PROVIDER = 'allrice-schedule-control-denied';
 const MODEL = 'denied';
 const BACKEND = 'allrice-native-once';
 export async function openNativeScheduleControlHost(
-  { source, backend, auxiliaryBackend, stats },
+  input,
   NativeScheduleOnceError,
 ) {
+  return openControlHost(input, NativeScheduleOnceError);
+}
+
+export async function openNativeScheduleV2ControlHost(
+  input,
+  NativeScheduleOnceError,
+  codec,
+) {
+  return openControlHost(input, NativeScheduleOnceError, codec);
+}
+
+async function openControlHost(
+  { source, backend, auxiliaryBackend, stats },
+  NativeScheduleOnceError,
+  v2Codec,
+) {
   const m = await source.loadModules();
+  if (v2Codec && m.schedule.scheduleDomain.version !== 2)
+    throw new NativeScheduleOnceError('binding_invalid');
   const ctx = new m.cordis.Context();
   let server;
   let scheduleFiber;
@@ -163,6 +182,12 @@ export async function openNativeScheduleControlHost(
     if (!server) throw new NativeScheduleOnceError('host_failed');
     return server;
   };
+  const v2 =
+    v2Codec &&
+    createNativeScheduleV2HostOperations(
+      () => ctx.schedule,
+      NativeScheduleOnceError,
+    );
   return {
     boot() {
       bootTask ??= (async () => {
@@ -251,6 +276,7 @@ export async function openNativeScheduleControlHost(
       return bootTask;
     },
     decodeTask(value) {
+      if (v2Codec) return v2Codec.decodeControlTask(value);
       return m.schedule.scheduleDomain.tables.tasks.valueSchema.parse(value);
     },
     async initializeSession(sessionId) {
@@ -283,10 +309,11 @@ export async function openNativeScheduleControlHost(
     },
     async catalog() {
       live();
-      return ctx.schedule.catalog();
+      return v2 ? v2.catalog() : ctx.schedule.catalog();
     },
     async createOnce(sessionId, at) {
       live();
+      if (v2) return v2.create(sessionId, { kind: 'at', at });
       try {
         return await ctx.schedule.create(m.sessions.SessionId(sessionId), {
           title: TITLE,
@@ -304,7 +331,8 @@ export async function openNativeScheduleControlHost(
     },
     async createRecurring(sessionId, rule) {
       live();
-      const timing = recurringTiming(rule);
+      const timing = recurringTiming(rule, NativeScheduleOnceError);
+      if (v2) return v2.create(sessionId, timing);
       return ctx.schedule.create(m.sessions.SessionId(sessionId), {
         title: TITLE,
         prompt: PROMPT,
@@ -315,13 +343,16 @@ export async function openNativeScheduleControlHost(
             : { daily: timing.daily }),
       });
     },
-    async updateRecurring(sessionId, id, expected, rule) {
+    async updateRecurring(sessionId, id, expected, rule, expectedUpdatedAt) {
       live();
+      const timing = recurringTiming(rule, NativeScheduleOnceError);
+      if (v2)
+        return v2.update(sessionId, id, expected, timing, expectedUpdatedAt);
       const result = await ctx.schedule.update({
         sessionId: m.sessions.SessionId(sessionId),
         id: m.schedule.ScheduleId(id),
         expected: globalThis.structuredClone(expected),
-        change: recurringTiming(rule),
+        change: timing,
         title: TITLE,
         prompt: PROMPT,
       });
@@ -331,6 +362,7 @@ export async function openNativeScheduleControlHost(
     },
     async deleteOnce(sessionId, id) {
       live();
+      if (v2) return v2.delete(sessionId, id);
       await ctx.schedule.delete({
         sessionId: m.sessions.SessionId(sessionId),
         id: m.schedule.ScheduleId(id),
@@ -359,58 +391,158 @@ export async function openNativeScheduleControlHost(
       return closing;
     },
   };
-  function recurringTiming(rule) {
+}
+
+/** Control-side RPC translation for the public V2 service. Business catalog
+ * and account inbox RPCs retain their separate authorization boundaries. */
+export function createNativeScheduleV2HostOperations(service, ErrorClass) {
+  const invalid = () => {
+    throw new ErrorClass('task_invalid');
+  };
+  function inspect(entry, sessionId) {
+    const { target, status, involvedSessionIds, updatedAt, lastDelivery } =
+      entry;
     if (
-      rule?.kind === 'every' &&
-      Object.keys(rule).sort().join(',') === 'kind,seconds' &&
-      Number.isSafeInteger(rule.seconds) &&
-      rule.seconds >= 60 &&
-      rule.seconds <= 31_536_000
+      target?.kind !== 'session' ||
+      !target.sessionId ||
+      (sessionId !== undefined && target.sessionId !== sessionId) ||
+      !isDeepStrictEqual(involvedSessionIds, [target.sessionId]) ||
+      !['active', 'paused', 'ended'].includes(status) ||
+      (lastDelivery && lastDelivery.targetSessionId !== target.sessionId)
     )
-      return { kind: 'every', every_seconds: rule.seconds };
-    if (
-      ['daily', 'weekly'].includes(rule?.kind) &&
-      Object.keys(rule).sort().join(',') ===
-        (rule.kind === 'weekly'
-          ? 'kind,time,timezone,weekdays'
-          : 'kind,time,timezone') &&
-      /^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(rule.time) &&
-      typeof rule.timezone === 'string' &&
-      rule.timezone.length <= 64
-    ) {
-      try {
-        new Intl.DateTimeFormat('en', { timeZone: rule.timezone });
-      } catch {
-        throw new NativeScheduleOnceError('binding_invalid');
-      }
-      if (rule.kind === 'weekly') {
-        if (
-          !Array.isArray(rule.weekdays) ||
-          rule.weekdays.length < 1 ||
-          rule.weekdays.length > 7 ||
-          !Array.from(rule.weekdays).every(
-            (day, i, days) =>
-              Number.isInteger(day) &&
-              day >= 1 &&
-              day <= 7 &&
-              (i === 0 || day > days[i - 1]),
-          )
-        )
-          throw new NativeScheduleOnceError('binding_invalid');
+      return invalid();
+    const record = { ...entry };
+    for (const field of [
+      'target',
+      'status',
+      'involvedSessionIds',
+      'createdAt',
+      'updatedAt',
+      'executionActive',
+      'deliveryFloorEndsAt',
+      'lastDelivery',
+    ])
+      delete record[field];
+    const receipt = lastDelivery && {
+      scheduledAt: lastDelivery.scheduledAt,
+      deliveredAt: lastDelivery.deliveredAt,
+      messageId: lastDelivery.messageId,
+    };
+    return {
+      record,
+      // This internal catalog is used to reconcile the retained PG task.
+      // The public V2 domain above still exposes paused and ended distinctly.
+      status: status === 'ended' ? 'inactive' : 'active',
+      sessionId: target.sessionId,
+      updatedAt,
+      receipt,
+    };
+  }
+  return {
+    async catalog() {
+      return (await service().catalog()).map((entry) => {
+        const { record, status, sessionId, updatedAt, receipt } =
+          inspect(entry);
         return {
-          kind: 'weekly',
-          weekly: {
-            time: rule.time,
-            time_zone: rule.timezone,
-            weekdays: [...rule.weekdays],
-          },
+          ...record,
+          status,
+          sessionId,
+          ...(updatedAt === undefined ? {} : { updatedAt }),
+          ...(receipt === undefined ? {} : { lastDelivery: receipt }),
         };
+      });
+    },
+    async create(sessionId, timing) {
+      try {
+        const entry = await service().create({
+          title: TITLE,
+          prompt: PROMPT,
+          target: { kind: 'session', sessionId },
+          timing,
+        });
+        return inspect(entry, sessionId).record;
+      } catch (error) {
+        if (error?.code === 'not_future')
+          throw new ErrorClass('target_not_future');
+        throw error;
       }
+    },
+    async update(sessionId, id, expected, timing, expectedUpdatedAt) {
+      const current = inspect(await service().view({ id }), sessionId);
+      if (!isDeepStrictEqual(current.record, expected)) return null;
+      const result = await service().edit({
+        id,
+        action: 'update',
+        expectedUpdatedAt,
+        patch: { timing, title: TITLE, prompt: PROMPT },
+      });
+      if (result.code === 'schedule_conflict') return null;
+      return inspect(result, sessionId).record;
+    },
+    async delete(sessionId, id) {
+      inspect(await service().view({ id }), sessionId);
+      // A delivery finishing ahead of this edit may advance updatedAt. The
+      // stable native id and PG's exact delete command still authorize it.
+      const result = await service().edit({
+        id,
+        action: 'delete',
+      });
+      if (result.id !== id || result.deleted !== true) return invalid();
+    },
+  };
+}
+
+export function recurringTiming(rule, NativeScheduleOnceError) {
+  if (
+    rule?.kind === 'every' &&
+    Object.keys(rule).sort().join(',') === 'kind,seconds' &&
+    Number.isSafeInteger(rule.seconds) &&
+    rule.seconds >= 60 &&
+    rule.seconds <= 31_536_000
+  )
+    return { kind: 'every', every_seconds: rule.seconds };
+  if (
+    ['daily', 'weekly'].includes(rule?.kind) &&
+    Object.keys(rule).sort().join(',') ===
+      (rule.kind === 'weekly'
+        ? 'kind,time,timezone,weekdays'
+        : 'kind,time,timezone') &&
+    /^(?:[01]\d|2[0-3]):[0-5]\d:[0-5]\d$/.test(rule.time) &&
+    typeof rule.timezone === 'string' &&
+    rule.timezone.length <= 64
+  ) {
+    try {
+      new Intl.DateTimeFormat('en', { timeZone: rule.timezone });
+    } catch {
+      throw new NativeScheduleOnceError('binding_invalid');
+    }
+    if (rule.kind === 'weekly') {
+      if (
+        !Array.isArray(rule.weekdays) ||
+        rule.weekdays.length < 1 ||
+        rule.weekdays.length > 7 ||
+        !Array.from(rule.weekdays).every(
+          (day, i, days) =>
+            Number.isInteger(day) &&
+            day >= 1 &&
+            day <= 7 &&
+            (i === 0 || day > days[i - 1]),
+        )
+      )
+        throw new NativeScheduleOnceError('binding_invalid');
       return {
-        kind: 'daily',
-        daily: { time: rule.time, time_zone: rule.timezone },
+        kind: 'weekly',
+        weekly: {
+          time: rule.time,
+          time_zone: rule.timezone,
+          weekdays: [...rule.weekdays],
+        },
       };
     }
-    throw new NativeScheduleOnceError('binding_invalid');
+    return {
+      kind: 'daily',
+      daily: { time: rule.time, time_zone: rule.timezone },
+    };
   }
+  throw new NativeScheduleOnceError('binding_invalid');
 }

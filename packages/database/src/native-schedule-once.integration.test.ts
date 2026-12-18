@@ -11,7 +11,7 @@ import {
   onTestFinished,
   vi,
 } from 'vitest';
-import type { TransactionSql } from 'postgres';
+import postgres, { type TransactionSql } from 'postgres';
 import * as client from './core/client.ts';
 import * as personaRuntime from './platform-employees/runtime-package.ts';
 import * as personaDigest from './runtime-policy-digest.ts';
@@ -45,7 +45,11 @@ import {
   dispatchNextNativeOnceOccurrence,
   createOnceTaskFromExecutionContext,
 } from './native-schedule-once-product.ts';
-import { createNativeOnceSqlStore } from './native-schedule-once-sql.ts';
+import {
+  createNativeOnceSqlStore,
+  createNativeOnceV2SqlStore,
+  type NativeOnceSqlOptions,
+} from './native-schedule-once-sql.ts';
 import {
   nativeOnceDigest,
   type NativeOnceControl,
@@ -83,6 +87,8 @@ import { acquireConversationRuntime } from './conversation/conversation-runtime.
 import type { NativeSessionLeaseInput } from './conversation/native-session-binding.ts';
 import type { NativeRootOrigin } from './conversation/native-root-origin.ts';
 import { nativeBindingDescriptor } from './native-session-binding.fixture.ts';
+import { scheduleV2Rehearsal } from '../../../apps/worker/test/native-schedule-v2-rehearsal.fixture.ts';
+import { readContentPrincipal } from './content-maintenance.ts';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -95,6 +101,7 @@ suite(
     let f: Awaited<ReturnType<typeof createP27CodexWorkerFixture>>;
     let root: string;
     let store: ReturnType<typeof createNativeOnceSqlStore>;
+    let storeOptions: NativeOnceSqlOptions;
     let writer: NativeOnceWriter;
     let reference: {
       artifactId: string;
@@ -127,7 +134,7 @@ suite(
         reference,
         activation: ready,
       });
-      store = createNativeOnceSqlStore({
+      storeOptions = {
         db: f.db,
         partitionId: 'allrice-once-v1',
         ownerId: randomUUID(),
@@ -137,7 +144,8 @@ suite(
         decodeTask: (v) => structuredClone(v) as NativeOnceTask,
         lockAdmission: lockNativeOnceAdmissions,
         proveClosed: async () => null,
-      });
+      };
+      store = createNativeOnceSqlStore(storeOptions);
       const grant = await store.acquireWriter();
       expect(grant).not.toBeNull();
       writer = grant!.writer;
@@ -1292,7 +1300,7 @@ suite(
         (await createOnceTask(f.context, a.sessionId, a.input)).runId,
       ).not.toBeNull();
     });
-    it('does not enqueue again after the real business COMMIT succeeds but its ACK is lost', async () => {
+    it('MET-309 05/07 keeps one queued job after the original COMMIT ACK is lost and V2 reads its receipt', async () => {
       const a = await task();
       const r = await receipt(a.task.id);
       const before = await counts();
@@ -1336,12 +1344,256 @@ suite(
       });
       expect(exact.tasks[0]?.runId).toBe(binding!.business_binding.runId);
       expect(await store.readExactCommit(writer, r.write)).toBe('committed');
+      const { codec } = await scheduleV2Rehearsal(true);
+      if (r.write.mutation.kind !== 'put_task')
+        throw Error('fixture receipt missing');
+      const persisted = codec.decodeControlTask(r.write.mutation.task);
+      const saved = await store.loadTaskRecords(writer);
+      expect(
+        codec.project(
+          codec.decodeControlTask(saved[persisted.record.id]),
+          false,
+          false,
+        ),
+      ).toMatchObject({
+        status: 'ended',
+        lastDelivery: {
+          messageId: persisted.lastDelivery!.messageId,
+          targetSessionId: r.control.controlSessionId,
+        },
+      });
       expect(await dispatchNextNativeOnceOccurrence(randomUUID())).toBe(false);
       expect(
         (await createOnceTask(f.context, a.sessionId, a.input)).runId,
       ).toBe(binding!.business_binding.runId);
       expect(await counts()).toEqual(committed);
-    });
+    }, 120_000);
+    it('MET-309 01/08 reads V1 tasks through V2 and atomically deletes only exact pending commands', async () => {
+      const { codec } = await scheduleV2Rehearsal(true);
+      const deletion = createNativeOnceV2SqlStore({
+        ...storeOptions,
+        decodeTask: codec.decodeControlTask,
+      });
+      const { pausedIds: priorPauses } =
+        await deletion.loadTaskSnapshot(writer);
+      const inputs: { c: NativeOnceControl; raw: NativeOnceTask }[] = [];
+      for (let i = 0; i < 10; i++) {
+        const session = await chat();
+        const runAt = new Date(Date.now() + 1_800_000).toISOString();
+        const created = await createOnceTask(f.context, session.id, {
+          clientRequestId: randomUUID(),
+          name: 'Bulk V2 fixture',
+          prompt: 'Never use this business content at the storage boundary.',
+          runAt,
+          timezone: 'UTC',
+        });
+        const [row] = await f.db<
+          { snapshot: { control: NativeOnceControl } }[]
+        >`
+          select snapshot from allrice_native_once_controls where automation_id=${created.id}`;
+        const c = row!.snapshot.control;
+        await mutate({ kind: 'session_initializing', controlId: c.controlId });
+        await mutate({ kind: 'session_ready', controlId: c.controlId });
+        const id = randomUUID();
+        const raw: NativeOnceTask = {
+          record: {
+            id,
+            kind: 'at',
+            title: 'AllRice once control',
+            prompt:
+              'Synthetic schedule control only. Never execute business work.',
+            scheduledAt: runAt,
+          },
+          sessionId: c.controlSessionId,
+          status: 'active',
+        };
+        await mutate({ kind: 'put_task', controlId: c.controlId, task: raw });
+        await mutate({
+          kind: 'confirm_command',
+          controlId: c.controlId,
+          commandId: c.command.id,
+          nativeTaskId: id,
+        });
+        if (i < 9) await cancelOnceTask(f.context, session.id, created.id);
+        inputs.push({ c, raw });
+      }
+      const snapshot = async () => f.db<
+        { snapshot: { control: NativeOnceControl; task: unknown } }[]
+      >`
+        select snapshot from allrice_native_once_controls
+          where control_id in ${f.db(inputs.map(({ c }) => c.controlId))} order by control_id`;
+      const before = await snapshot();
+      const { records: saved, pausedIds } =
+        await deletion.loadTaskSnapshot(writer);
+      expect([...pausedIds].sort()).toEqual(
+        [
+          ...priorPauses,
+          ...inputs.slice(0, -1).map(({ raw }) => raw.record.id),
+        ].sort(),
+      );
+      for (const { c, raw } of inputs) {
+        expect(saved[raw.record.id]).toEqual(raw);
+        expect(
+          codec.project(
+            codec.decodeControlTask(saved[raw.record.id]),
+            pausedIds.includes(raw.record.id),
+            false,
+          ),
+        ).toMatchObject({
+          record: raw.record,
+          target: { kind: 'session', sessionId: c.controlSessionId },
+          status: raw === inputs.at(-1)!.raw ? 'active' : 'paused',
+        });
+      }
+      expect(await snapshot()).toEqual(before);
+      const batch = before.map(({ snapshot: { control } }) => {
+        const mutation = {
+          kind: 'delete_task' as const,
+          controlId: control.controlId,
+          nativeTaskId: control.nativeTaskId!,
+        };
+        return {
+          commandId: control.command.id,
+          write: {
+            writeId: randomUUID(),
+            digest: nativeOnceDigest(mutation),
+            mutation,
+          },
+        };
+      });
+      const allowed = batch.filter((d) =>
+        before.some(
+          ({ snapshot: { control } }) =>
+            control.controlId === d.write.mutation.controlId &&
+            control.command.kind === 'delete',
+        ),
+      );
+      expect(allowed).toHaveLength(9);
+      expect(await deletion.commitDeleteBatch(writer, batch)).toBe('rejected');
+      expect(await deletion.readExactDeleteBatch(writer, batch)).toBe('absent');
+      expect(await snapshot()).toEqual(before);
+      // Fail at the actual deferred COMMIT boundary, after all tombstones.
+      const ddl = `create function met309_batch_abort() returns trigger language plpgsql as $$
+        begin
+          if new.write_id='${allowed[1]!.write.writeId}' then raise exception using errcode='P1920', message='fixture lost writer'; end if;
+          return new;
+        end $$;
+        create constraint trigger met309_batch_abort after insert on allrice_native_once_journal
+          deferrable initially deferred for each row execute function met309_batch_abort()`;
+      await f.db.unsafe(ddl);
+      try {
+        expect(await deletion.commitDeleteBatch(writer, allowed)).toBe(
+          'rejected',
+        );
+        expect(await deletion.readExactDeleteBatch(writer, allowed)).toBe(
+          'absent',
+        );
+        expect(await snapshot()).toEqual(before);
+      } finally {
+        await f.db.unsafe(
+          'drop trigger met309_batch_abort on allrice_native_once_journal; drop function met309_batch_abort()',
+        );
+      }
+      const sizes = [allowed.slice(0, 1), allowed.slice(1)];
+      let statements = 0;
+      const counted = postgres(f.databaseUrl, {
+        max: 1,
+        debug: () => {
+          statements++;
+        },
+      });
+      try {
+        await counted`select 1`;
+        const viaOneConnection = createNativeOnceV2SqlStore({
+          ...storeOptions,
+          db: counted,
+          decodeTask: codec.decodeControlTask,
+        });
+        const sqlCounts: number[] = [];
+        for (const sameTransaction of sizes) {
+          statements = 0;
+          if (sameTransaction.length === 1) {
+            expect(
+              await viaOneConnection.commitDeleteBatch(writer, sameTransaction),
+            ).toBe('committed');
+          } else {
+            const original = counted.begin.bind(counted);
+            const lost = Error('lost real batch COMMIT ACK');
+            const intercept = vi
+              .spyOn(counted, 'begin')
+              .mockImplementation((async (...args: unknown[]) => {
+                await Reflect.apply(original, counted, args);
+                throw lost;
+              }) as typeof counted.begin);
+            try {
+              await expect(
+                viaOneConnection.commitDeleteBatch(writer, sameTransaction),
+              ).rejects.toBe(lost);
+            } finally {
+              intercept.mockRestore();
+            }
+          }
+          sqlCounts.push(statements);
+          expect(
+            await viaOneConnection.readExactDeleteBatch(
+              writer,
+              sameTransaction,
+            ),
+          ).toBe('committed');
+        }
+        expect(sqlCounts).toEqual([sqlCounts[0], sqlCounts[0]]);
+        expect(sqlCounts[0]).toBeLessThanOrEqual(10);
+      } finally {
+        await counted.end({ timeout: 5 });
+      }
+      expect(
+        await deletion.readExactDeleteBatch(writer, [
+          allowed[0]!,
+          { ...allowed[1]!, commandId: randomUUID() },
+        ]),
+      ).toBe('unknown');
+      expect(await deletion.readExactDeleteBatch(writer, allowed)).toBe(
+        'unknown',
+      );
+      expect(
+        await deletion.readExactDeleteBatch(writer, sizes[1]!.slice(0, 1)),
+      ).toBe('unknown');
+      expect(
+        await deletion.readExactDeleteBatch(writer, [allowed[0]!, allowed[1]!]),
+      ).toBe('unknown');
+      expect(await deletion.commitDeleteBatch(writer, allowed)).toBe(
+        'rejected',
+      );
+      const after = await snapshot();
+      expect(
+        after.filter(({ snapshot }) => snapshot.control.taskDeleted),
+      ).toHaveLength(9);
+      expect(await deletion.commitDeleteBatch(writer, sizes[1]!)).toBe(
+        'committed',
+      );
+      expect(await snapshot()).toEqual(after);
+      const { c, raw } = inputs.at(-1)!;
+      const instant = new Date().toISOString();
+      const projected = codec.project(
+        codec.decodeControlTask(raw),
+        false,
+        false,
+      );
+      const changed = codec.fromDomainWrite({
+        ...projected,
+        createdAt: instant,
+        updatedAt: instant,
+      });
+      await mutate({ kind: 'put_task', controlId: c.controlId, task: changed });
+      const reloaded = codec.decodeControlTask(
+        (await deletion.loadTaskRecords(writer))[raw.record.id],
+      );
+      expect(codec.project(reloaded, false, false)).toEqual({
+        ...projected,
+        createdAt: instant,
+        updatedAt: instant,
+      });
+    }, 120_000);
     it('serializes pending cancellation against dispatch without a canceled task also gaining a Run', async () => {
       const a = await task();
       await receipt(a.task.id);
@@ -1377,6 +1629,44 @@ suite(
         ).toBe('not_executed');
       } finally {
         await cloud(true);
+      }
+    });
+    it('MET-309 10 blocks dispatch while the source Workspace remains authorized after the target workspace is revoked', async () => {
+      const marker = `PRIVATE-WORKSPACE-${randomUUID()}`;
+      const a = await task(undefined, marker);
+      await receipt(a.task.id);
+      const membership = f.context.memberships[0]!;
+      const sourceWorkspace = randomUUID();
+      const sourceMembership = randomUUID();
+      await f.db.begin(async (tx) => {
+        await tx`insert into allrice_workspaces (id,organization_id,slug,name)
+          values(${sourceWorkspace},${f.organizationId},'schedule-source','Schedule source')`;
+        await tx`insert into allrice_memberships (id,organization_id,workspace_id,user_id,role)
+          values(${sourceMembership},${f.organizationId},${sourceWorkspace},${f.ownerId},'admin')`;
+      });
+      try {
+        await f.db`update allrice_memberships set active=false where id=${membership.id}`;
+        expect(
+          await readContentPrincipal(
+            { ...f.context, workspaceId: sourceWorkspace },
+            f.db,
+          ),
+        ).toBeTruthy();
+        const before = await counts();
+        expect(await dispatchNextNativeOnceOccurrence(randomUUID())).toBe(true);
+        expect(await counts()).toEqual(before);
+        expect(
+          await f.db`select business_binding from allrice_native_once_occurrences where automation_id=${a.task.id}`,
+        ).toEqual([{ business_binding: null }]);
+        await expect(
+          listOnceTasks(f.context, a.sessionId, {
+            clientRequestId: a.input.clientRequestId,
+          }),
+        ).rejects.toMatchObject({
+          code: expect.stringMatching(/denied|not_found/),
+        });
+      } finally {
+        await f.db`update allrice_memberships set active=true where id=${membership.id}`;
       }
     });
     it('rechecks queued work at start and running work at heartbeat through ordinary cancellation', async () => {
