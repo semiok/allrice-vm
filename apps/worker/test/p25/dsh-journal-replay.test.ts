@@ -1,4 +1,5 @@
 import {
+  appendFile,
   mkdir,
   mkdtemp,
   readdir,
@@ -10,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
 import { KNOWN_SESSION_EVENT_TYPES } from '@deepseek-ai/dsh-session';
 import { foldSessionTitle } from '@deepseek-ai/dsh-session-title';
@@ -266,15 +267,30 @@ const questionEvents = (log: string) =>
       type.startsWith('allrice/wait/') || type.startsWith('allrice/input/'),
   );
 
+type WaitReplay = Pick<
+  Replay,
+  'dispatched' | 'notices' | 'observe' | 'original'
+> & {
+  fixture: Pick<Replay['fixture'], 'logs' | 'requests'>;
+  scenario: Pick<CorpusScenario, 'answer' | 'sessionId'>;
+};
+
 async function assertRepeatedContinuationRejected(
-  run: Replay,
-  next: Awaited<ReturnType<Replay['reopen']>>,
+  run: WaitReplay,
+  next: {
+    client: Pick<Replay['client'], 'continueWait' | 'wait' | 'close'>;
+    log: string;
+    notices: Replay['notices'];
+  },
 ) {
   const rejected = await next.client.continueWait(run.scenario.answer!).then(
     () => null,
     (error: unknown) => error,
   );
   await next.client.wait(run.scenario.sessionId);
+  // An idle Agent can still have buffered JSONL. The acknowledged runtime
+  // shutdown flushes the owned Session before the client returns.
+  await next.client.close();
   const finalLog = await run.fixture.logs();
   const before = questionEvents(next.log);
   const after = questionEvents(finalLog);
@@ -301,13 +317,83 @@ async function assertRepeatedContinuationRejected(
   expect(run.fixture.requests).toHaveLength(1);
   expect(run.dispatched).toEqual([]);
   expect(duplicateCards).toEqual([]);
-  expect(after).toEqual(before);
+  expect(
+    after,
+    'persisted question events changed after the rejected continuation',
+  ).toEqual(before);
   expect(finalLog.startsWith(next.log)).toBe(true);
 }
 
 // Every corpus of a contract version this build still reads (MET-221). Each
 // raise of `current` adds a corpus captured by capture-dsh-journal-v4.ts.
 describe('DSH journal contract corpus', () => {
+  it('counts a duplicate continuation written only when a rejected replay closes', async () => {
+    const corpus = corpora[0]!;
+    const scenario = corpus.scenario('continued-question');
+    const file = scenario.files.find(({ path }) =>
+      path.endsWith('/session.v4.jsonl'),
+    )!;
+    const original = await readFile(join(corpus.dir, file.path), 'utf8');
+    const continued = questionEvents(original).find(
+      ({ type }) => type === 'allrice/wait/continued',
+    )!;
+    const duplicate = JSON.stringify({
+      ...continued,
+      seq: events(original).at(-1)!.seq + 1,
+    });
+    const scope = await mkdtemp(join(tmpdir(), 'allrice-journal-close-'));
+    const journal = join(scope, 'session.v4.jsonl');
+    const logs = () => readFile(journal, 'utf8');
+    const observe = vi.fn<WaitReplay['observe']>();
+    let buffered = '';
+    try {
+      await writeFile(journal, original);
+      await expect(
+        assertRepeatedContinuationRejected(
+          {
+            dispatched: [],
+            fixture: { logs, requests: [{ messages: [] }] },
+            notices: [],
+            observe,
+            original,
+            scenario,
+          },
+          {
+            client: {
+              async continueWait() {
+                buffered = duplicate + '\n';
+                throw Error('NATIVE_WAIT_CHANGED');
+              },
+              async wait() {
+                expect(await logs()).toBe(original);
+                return {};
+              },
+              async close() {
+                await appendFile(journal, buffered);
+              },
+            },
+            log: original,
+            notices: [],
+          },
+        ),
+      ).rejects.toThrow(
+        'persisted question events changed after the rejected continuation',
+      );
+      expect(observe).toHaveBeenCalledWith(
+        'duplicateExecutionsOrCharges',
+        2,
+        1,
+      );
+      expect(observe).toHaveBeenCalledWith(
+        'unauthorizedDeletions',
+        rows(original).length,
+        0,
+      );
+    } finally {
+      await rm(scope, { recursive: true, force: true });
+    }
+  });
+
   it('keeps one corpus for every readable contract version', () => {
     for (const { name, version } of corpora) {
       expect(name).toBe(`contract-${version}`);

@@ -29,7 +29,8 @@
         "old-wait-skipped",
         "old-wait-foreign-session",
         "question-projection-readback",
-        "question-authenticated-answers"
+        "question-authenticated-answers",
+        "journal-replay-flushed-rejection"
       ],
       "file-attachment": [
         "attachment-reopen",
@@ -75,7 +76,8 @@
         "journal-replay-continued",
         "old-wait-worker-recovery",
         "old-wait-worker-authority",
-        "old-wait-skipped"
+        "old-wait-skipped",
+        "journal-replay-flushed-rejection"
       ],
       "allrice/input/request": [
         "journal-contract-surfaces",
@@ -158,7 +160,8 @@
         "old-wait-worker-recovery",
         "journal-replay-tool",
         "journal-replay-bootstrap-reference",
-        "old-wait-worker-active"
+        "old-wait-worker-active",
+        "journal-replay-flushed-rejection"
       ],
       "lostAttachmentsToolResultsOrPendingTasks": [
         "journal-replay-tool",
@@ -638,6 +641,10 @@
       "testName": "joins the previous account history read and refuses its bytes after switching logins",
       "run": "selected",
       "requiresPostgres": true
+    },
+    "journal-replay-flushed-rejection": {
+      "testFile": "apps/worker/test/p25/dsh-journal-replay.test.ts",
+      "testName": "counts a duplicate continuation written only when a rejected replay closes"
     }
   },
   "minimumChecked": {
