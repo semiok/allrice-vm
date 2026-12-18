@@ -99,7 +99,7 @@ export function bindEmployeeSessionDisplay(
               flow &&
               createPortal(
                 <ToolFlowStatus as="div" className={css.openNotice}>
-                  暂时无法打开会话。
+                  暂时无法打开会话
                   <Button
                     size="sm"
                     variant="outline"

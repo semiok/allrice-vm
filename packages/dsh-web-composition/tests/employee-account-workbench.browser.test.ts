@@ -332,6 +332,63 @@ const suite =
     ? describe
     : describe.skip;
 
+suite('Account document presentation', () => {
+  it('paints the approved waiting illustration before native hydration in light and dark', async () => {
+    const browser = await chromium.launch({
+      executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+    });
+    try {
+      const page = await browser.newPage({ reducedMotion: 'reduce' });
+      const origin = 'http://account-presentation.test';
+      const entry = '/managed/employee-account-entry.js';
+      const rpc = '/api/v1/d-entry/account/rpc';
+      await page.route(origin + '/**', (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === rpc)
+          return route.fulfill({ json: { ready: true } });
+        if (url.pathname === entry)
+          return route.fulfill({
+            contentType: 'text/javascript',
+            body: `
+              const app = document.getElementById('app');
+              app.innerHTML = '<div data-dsh-boot>Loading plugins</div>';
+              await fetch('${rpc}', { method: 'POST', body: '{"endpoint":"settings/describe"}' });
+              app.innerHTML = '<textarea aria-label="会话输入框"></textarea>';
+            `,
+          });
+        const appearance =
+          url.searchParams.get('appearance') === 'dark' ? 'dark' : 'light';
+        const theme = accountWorkbenchAppearanceMarkup(
+          appearance,
+          'presentation-fixture',
+        );
+        return route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body: `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}${theme.canvas}${accountWorkbenchLoading.styles}</head><body${theme.body}>${theme.beforeApp}<div id="app"></div>${accountWorkbenchLoading.overlay}${accountWorkbenchEntryScript(entry)}</body></html>`,
+        });
+      });
+      const editor = page.getByRole('textbox', { name: '会话输入框' });
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: 844 });
+        for (const theme of ['light', 'dark'] as const) {
+          await expectAccountBootLoading(
+            page,
+            () =>
+              page.goto(origin + '/chatflow/4.0/account?appearance=' + theme, {
+                waitUntil: 'commit',
+              }),
+            editor,
+            theme,
+          );
+          expect(await editor.isEditable()).toBe(true);
+        }
+      }
+    } finally {
+      await browser.close();
+    }
+  }, 30_000);
+});
+
 suite('A6 account workbench with the stock rc.2 AppFrame', () => {
   it(
     'uses one native document and mux, switches real sessions and survives reconnect',
@@ -1243,14 +1300,14 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await page.evaluate(() => window.__a6RevokeEmployee('a'));
           await page
             .getByRole('status')
-            .filter({ hasText: '当前会话不可用。' })
+            .filter({ hasText: '当前会话不可用' })
             .waitFor();
           await editor(a.nativeSessionId).waitFor({ state: 'hidden' });
           await page.evaluate(() => window.__a6Observed!.openMain());
           await page.getByRole('button', { name: '返回原生对话' }).click();
           await page
             .getByRole('status')
-            .filter({ hasText: '当前会话不可用。' })
+            .filter({ hasText: '当前会话不可用' })
             .waitFor();
           await editor(a.nativeSessionId).waitFor({ state: 'hidden' });
           expect(await page.locator('iframe').count()).toBe(0);
@@ -3126,6 +3183,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .items.map(({ sessionId }) => sessionId)
               .sort();
           const originalGuestSessions = await guestSessions();
+          let pendingNativeTitle:
+            | {
+                sessionId: string;
+                received(title: string): void;
+                release: Promise<void>;
+              }
+            | undefined;
+          function holdNativeTitle(sessionId: string, title: unknown) {
+            const pending = pendingNativeTitle;
+            if (
+              pending?.sessionId === sessionId &&
+              typeof title === 'string' &&
+              title.trim() &&
+              title !== dEntryNewSessionTitle
+            ) {
+              pending.received(title);
+              return whileFixtureOpen(pending.release);
+            }
+          }
           const nativeRpcProbe = new AsyncLocalStorage<
             DEntryPageNativeCall[]
           >();
@@ -3136,10 +3212,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ): Promise<DEntryPageNativeResult> => {
               nativeRpcProbe.getStore()?.push(call);
               signal.throwIfAborted();
+              const value = await guestRpc(call.endpoint, call.args);
+              const target = pendingNativeTitle?.sessionId;
+              if (call.endpoint === 'session/list' && target) {
+                const row = value.items.find(
+                  ({ sessionId }: { sessionId: string }) =>
+                    sessionId === target,
+                );
+                await holdNativeTitle(
+                  target,
+                  row?.projections?.values?.title ?? row?.title,
+                );
+                signal.throwIfAborted();
+              }
               return {
                 kind: 'page',
                 endpoint: call.endpoint,
-                value: await guestRpc(call.endpoint, call.args),
+                value,
                 attachments: [],
               };
             },
@@ -3189,6 +3278,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   throw Error('Native fixture stream denied');
                 if (frame.type === 'end') return;
                 if (frame.type === 'item') {
+                  const value = frame.value;
+                  const target = pendingNativeTitle?.sessionId;
+                  if (target && call.endpoint === 'session/control') {
+                    if (value.type === 'projection' && value.key === 'title')
+                      await holdNativeTitle(value.sessionId, value.value);
+                    if (value.type === 'baseline')
+                      await holdNativeTitle(
+                        target,
+                        value.value.projections[target]?.values.title,
+                      );
+                    signal.throwIfAborted();
+                  }
                   if (
                     call.endpoint === '$events' &&
                     frame.value.type === 'ready'
@@ -8649,7 +8750,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         await back.click();
                       }
                       await page
-                        .getByText('当前会话不可用。', { exact: true })
+                        .getByText('当前会话不可用', { exact: true })
                         .waitFor();
                       if (invalidate === 'mismatch-before-commit') {
                         // Change the native root lifetime without starting a
@@ -8805,7 +8906,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         );
                       } else {
                         await page
-                          .getByText('当前会话不可用。', { exact: true })
+                          .getByText('当前会话不可用', { exact: true })
                           .waitFor();
                         expect(await composer(roots[0]!).isVisible()).toBe(
                           false,
@@ -11706,6 +11807,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (await open.isVisible()) await open.click();
           };
           await verifyDraftComposerParity(page, {
+            // The native session belongs to 产品策划, and this fixture leaves
+            // its first draft unopened for the catalog denial below.
+            nativeAccent: employeeColorPalette.amber.value,
+            draftAccent: employeeColorPalette.teal.value,
             async openDraft() {
               await expandComposerSidebar();
               await sidebar
@@ -12518,6 +12623,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               const promptArrived = Promise.withResolvers<Route>();
               const releasePrompt = Promise.withResolvers<void>();
+              const receivedTitle = Promise.withResolvers<string>();
+              const releaseTitle = Promise.withResolvers<void>();
               let nativePrompts = 0;
               const recovered = explicitCreates[0]!;
               const pickerBeforeDefaultSend = await savedEmployeeChoices();
@@ -12613,6 +12720,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(
                   new URL(page.url()).searchParams.get('threadId'),
                 ).not.toBe(recovered.threadId);
+                expect(
+                  await page.evaluate((threadId) => {
+                    const opened = history.state?.allriceOpenedThread;
+                    return (
+                      typeof opened === 'string' &&
+                      JSON.parse(opened)[3] === threadId
+                    );
+                  }, recovered.threadId),
+                ).toBe(false);
                 expect(nativePrompts).toBe(1);
                 const prompt = heldPrompt.request().postDataJSON();
                 const prepared = accountAntCollabStateSchema.parse(
@@ -12635,11 +12751,38 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(
                   await db`select id from allrice_d_entry_task_queue where request_id=${requestId}`,
                 ).toEqual([]);
+                // Let the accepted draft paint its provisional title before
+                // delivering the stock Host's independently generated title.
+                pendingNativeTitle = {
+                  sessionId: recovered.nativeSessionId,
+                  received: receivedTitle.resolve,
+                  release: releaseTitle.promise,
+                };
                 releasePrompt.resolve();
                 await expectDraftTeamMode(recovered.nativeSessionId, true);
                 await waitForThreadAddress(recovered.threadId);
+                await expect
+                  .poll(() =>
+                    page.evaluate(() => history.state?.allriceOpenedThread),
+                  )
+                  .toBe(
+                    JSON.stringify([
+                      login.id,
+                      recovered.workspaceId,
+                      recovered.employeeInstanceId,
+                      recovered.threadId,
+                    ]),
+                  );
                 await recoveredRow
                   .getByText(expectedTitle, { exact: true })
+                  .waitFor();
+                releaseTitle.resolve();
+                const nativeTitle = await waitForAccountFixture(
+                  'authoritative title for the accepted draft',
+                  receivedTitle.promise,
+                );
+                await recoveredRow
+                  .getByText(nativeTitle, { exact: true })
                   .waitFor();
                 expect(await savedEmployeeChoices()).toEqual(
                   pickerBeforeDefaultSend,
@@ -12685,6 +12828,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(explicitCreates).toHaveLength(1);
               } finally {
                 releasePrompt.resolve();
+                releaseTitle.resolve();
+                pendingNativeTitle = undefined;
                 await page.evaluate(() => {
                   Reflect.deleteProperty(document, 'visibilityState');
                   Reflect.deleteProperty(document, 'hidden');
@@ -13490,17 +13635,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             return route.fallback();
           };
-          let refusedModel = false;
+          let refusedPrompt: PlaywrightRequest | undefined;
           const rejectStaleModel = async (route: Route) => {
             const body = route.request().postDataJSON();
             if (
               body.endpoint !== 'session/prompt' ||
               body.promptReceipt ||
               !body.draftModel ||
-              refusedModel
+              refusedPrompt
             )
               return route.fallback();
-            refusedModel = true;
+            refusedPrompt = route.request();
             const { request } = JSON.parse(body.envelope).payload.args;
             const refused = await route.fetch({
               postData: {
@@ -13545,8 +13690,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               { timeout: 15_000 },
             );
             void replayPublication.catch(() => {});
+            const modelRefusal = page.waitForResponse(
+              (reply) => reply.request() === refusedPrompt,
+              { timeout: 15_000 },
+            );
+            void modelRefusal.catch(() => {});
             await replay.click();
             expect((await replayPublication).status()).toBe(200);
+            expect((await modelRefusal).status()).toBe(200);
             await expect.poll(() => replayAttempts.length).toBe(2);
             await expect
               .poll(() => explicitCreates.length)
@@ -13568,16 +13719,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             exact: true,
           });
           await modelRetry.waitFor();
-          const modelCalls = calls.filter(
-            (call) =>
-              call.phase === 'draft-team-disabled' &&
-              [
-                'session/modelCatalog',
-                'session/selectModel',
-                'session/prompt',
-              ].includes(call.method),
-          );
-          expect(refusedModel, JSON.stringify(modelCalls)).toBe(true);
           expect(await offDraft.getByRole('textbox').inputValue()).toBe(
             offText,
           );

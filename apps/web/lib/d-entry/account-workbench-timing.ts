@@ -13,8 +13,8 @@ const accountLongPollNextDelayMs = 250;
 const accountShortReplyBackoffMs = [1_000, 2_000, 3_000] as const;
 
 export const accountPreparingText = [
-  '正在启动工作空间…',
-  '准备好后会自动继续。',
+  '正在启动工作空间',
+  '准备好后会自动继续',
 ] as const;
 
 export type AccountPreparationPollSample = {

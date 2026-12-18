@@ -47,6 +47,9 @@ function bindAccent(ctx: Context) {
   let release: (() => void) | undefined;
   const update = () => {
     const tree = port.getSnapshot()?.tree;
+    const draftEmployee = tree?.draftEmployeeInstanceId
+      ? employeeChoice(tree.workspace, tree.draftEmployeeInstanceId)
+      : undefined;
     const session =
       tree?.sessions.find((item) => item.id === tree.activeId) ??
       tree?.workspace.sessions.find((item) => item.id === tree.activeId);
@@ -54,9 +57,11 @@ function bindAccent(ctx: Context) {
       'data-allrice-outer-sidebar',
     )
       ? tree?.workspace.employees[0]
-      : tree && session
-        ? employeeChoice(tree.workspace, sessionEmployeeKey(session))
-        : undefined;
+      : tree?.draftEmployeeInstanceId
+        ? draftEmployee
+        : tree && session
+          ? employeeChoice(tree.workspace, sessionEmployeeKey(session))
+          : undefined;
     const accent = employee?.currentVersion.manifest.appearance?.accentColor;
     const color = (
       employeeColorPalette[
@@ -139,6 +144,7 @@ export function apply(ctx: Context) {
         locale.register('conversation', pack.id, {
           'hero.headline': '',
           'hero.preview': '',
+          'placeholder.hero': '发消息或创建任务, / 调用指令, @ 文件或对话',
           'error.sessionInUse': pack.sessionInUse,
         }),
         locale.register('model', pack.id, {

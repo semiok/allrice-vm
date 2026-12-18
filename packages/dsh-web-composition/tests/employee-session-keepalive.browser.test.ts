@@ -736,7 +736,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await show(5);
         await page
           .getByRole('status')
-          .filter({ hasText: '当前会话不可用。' })
+          .filter({ hasText: '当前会话不可用' })
           .waitFor();
         expect(await background()).not.toContain(5);
         await show(3);
@@ -750,7 +750,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           .filter({ visible: true });
         await retryOpen.waitFor({ timeout: 9000 });
         const notice = page.getByRole('status').filter({
-          hasText: '暂时无法打开会话。',
+          hasText: '暂时无法打开会话',
         });
         const noticeStyle = await notice.evaluate((element) => {
           const style = getComputedStyle(element);

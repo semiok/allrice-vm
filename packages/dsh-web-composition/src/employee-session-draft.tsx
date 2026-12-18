@@ -4,7 +4,6 @@ import {
   useSyncExternalStore,
   type ComponentProps,
   type ComponentType,
-  type CSSProperties,
   type ReactNode,
 } from 'react';
 import {
@@ -15,6 +14,7 @@ import {
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { DshTextarea } from '../../../apps/web/components/dsh-textarea';
 import type { DraftGuideInput } from './employee-new-session-guide';
+import { conversationWidthPreference } from './employee-account-navigation-panels';
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
 import teamStyles from './employee-ant-collab.module.css';
 import css from './employee-new-session-guide.module.css';
@@ -92,7 +92,6 @@ export class EmployeeSessionDraft {
     readonly scope: VocationalSkillScope,
     readonly name: string,
     readonly signal: AbortSignal,
-    readonly column?: CSSProperties,
   ) {
     signal.addEventListener(
       'abort',
@@ -247,7 +246,7 @@ export function EmployeeSessionDraftView({
       className={`${css.shell} ${css.draftShell}${overlay ? ` ${css.draftOverlay}` : ''}`}
       data-allrice-session-draft=""
       data-allrice-draft-overlay={overlay ? '' : undefined}
-      style={draft.column}
+      style={conversationWidthPreference()}
     >
       {input.busy ? (
         <div className={css.scroll}>
@@ -338,7 +337,7 @@ export function EmployeeSessionDraftView({
             <DshTextarea
               data-composer-input=""
               aria-label="写下第一条消息"
-              placeholder="描述你想要构建的内容, / 调用指令, @ 文件或对话"
+              placeholder="发消息或创建任务, / 调用指令, @ 文件或对话"
               name="draft"
               autoComplete="off"
               rows={1}

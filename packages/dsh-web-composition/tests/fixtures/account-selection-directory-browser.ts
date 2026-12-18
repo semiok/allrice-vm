@@ -11,7 +11,7 @@ export async function buildF0BrowserFixture() {
       contents: `
         import './packages/dsh-web-composition/src/employee-new-session-layout.css';
         import { createAccountWorkbenchBrowser } from './apps/web/lib/d-entry/account-workbench-browser';
-        window.installF0 = (bootstrap, prefix, loginSessionId, attested) => {
+        window.installF0 = (bootstrap, prefix, loginSessionId, attested, routeNativeHistory) => {
           const { workbench, profileTransport, retire } = createAccountWorkbenchBrowser(
             bootstrap, loginSessionId, { root: '', bundles: [] }
           );
@@ -40,7 +40,7 @@ export async function buildF0BrowserFixture() {
               window.WebSocket = NativeSocket;
             }
           };
-          let account = connect();
+          let account;
           let brandMediaConnectionId = crypto.randomUUID();
           const hostGeneration = attested ? crypto.randomUUID() : undefined;
           const frame = (value) => account.dispatchEvent(
@@ -49,7 +49,32 @@ export async function buildF0BrowserFixture() {
           const publish = (directory) => frame({
             type: 'directory', directory, brandMediaConnectionId, hostGeneration
           });
-          publish(bootstrap.directory);
+          if (routeNativeHistory && workbench.restoringOpenedThread) {
+            // Keep the installed client's real journal but run it through the
+            // account socket. The isolated fixture Host takes the native URL.
+            window.WebSocket = class extends NativeSocket {
+              constructor(url, protocols) {
+                if (new URL(url, location.href).pathname !== nativeUrl.pathname) {
+                  super(url, protocols);
+                  return;
+                }
+                const Adapter = window.WebSocket;
+                window.WebSocket = class extends NativeSocket {
+                  constructor() { super(url, protocols); }
+                };
+                try {
+                  account = profileTransport.transport.createWebSocket(nativeUrl.href);
+                  account.addEventListener('open', () => publish(bootstrap.directory), { once: true });
+                  return account;
+                } finally {
+                  window.WebSocket = Adapter;
+                }
+              }
+            };
+          } else {
+            account = connect();
+            publish(bootstrap.directory);
+          }
           window.__f0Document = {
             publish,
             async prompt(body) {
@@ -78,6 +103,7 @@ export async function buildF0BrowserFixture() {
             currentTitle: (id) => workbench.getDirectory()?.workspace.sessions
               .find(({id: threadId}) => threadId === id)?.title,
             hasAuthority: () => !workbench.signal.aborted,
+            restoring: () => workbench.restoringOpenedThread,
             hasConfirmedSelection: (root) =>
               workbench.isHostSelectionCurrent?.(root) === true,
           };

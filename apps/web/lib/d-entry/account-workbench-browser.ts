@@ -77,8 +77,6 @@ import {
   scheduleManagerId,
   getScheduleDirectory,
 } from './schedule-directory';
-import statusCss from './account-workbench-status.module.css';
-import { createAccountWaitOverlay } from './account-workbench-loading';
 import {
   accountPreparingText,
   accountPrepareRequestTimeoutMs,
@@ -994,6 +992,7 @@ export function createAccountWorkbenchBrowser(
     'x-allrice-expected-session-id': loginSessionId,
   };
   let socket: WebSocket | undefined;
+  let stopOpeningHistory: ((root: AccountWorkbenchRoot) => boolean) | undefined;
   let closed: Promise<void> | undefined;
   let muxSeats: ReturnType<typeof createAccountMuxSeats> | undefined;
   const muxListeners = new Set<() => void>();
@@ -1009,6 +1008,16 @@ export function createAccountWorkbenchBrowser(
   let scheduleRead = 0;
   let scheduleWrites = 0;
   let initialRestoration = 'threadId' in bootstrap.initial;
+  const restoringOpenedThread =
+    initialRestoration &&
+    typeof history !== 'undefined' &&
+    typeof performance !== 'undefined' &&
+    performance
+      .getEntriesByType('navigation')
+      .some(
+        (entry) => (entry as PerformanceNavigationTiming).type === 'reload',
+      ) &&
+    history.state?.allriceOpenedThread === openedThreadKey(bootstrap.initial);
   let reconnectCheck: AbortController | undefined;
   let needsRenewal = false;
   let renewal: Promise<void> | undefined;
@@ -1041,6 +1050,7 @@ export function createAccountWorkbenchBrowser(
         requiresConfirmation?: true;
       }
     | undefined;
+  const openedRoots = new WeakSet<AccountWorkbenchRoot>();
   let openingThread: Promise<void> | undefined;
   const localDraftRoots = new WeakSet<AccountWorkbenchRoot>();
   const draftPrompts = new WeakMap<
@@ -1573,7 +1583,10 @@ export function createAccountWorkbenchBrowser(
       const published = directory.publish(snapshot, cursor, renewed);
       if (snapshot.taskStatusFor && snapshot.revision > directoryRevision)
         recoverTaskDirectory(snapshot.revision);
-      if (published) publishSelectedAddress();
+      if (published) {
+        publishSelectedAddress();
+        publishOpenedThread();
+      }
       return published;
     } catch (error) {
       if (directoryRevision === snapshot.revision) directoryRevision = previous;
@@ -1613,6 +1626,80 @@ export function createAccountWorkbenchBrowser(
     }
   }
 
+  function openedThreadKey(target: DEntrySelectionInput) {
+    return JSON.stringify([
+      loginSessionId,
+      target.workspaceId,
+      target.employeeInstanceId,
+      target.threadId,
+    ]);
+  }
+
+  function markSessionOpened(root: AccountWorkbenchRoot) {
+    if (signal.aborted || knownRoot(root.target) !== root) return;
+    openedRoots.add(root);
+    publishOpenedThread(root);
+  }
+
+  function publishOpenedThread(root = hostRoot) {
+    if (
+      signal.aborted ||
+      !root ||
+      !openedRoots.has(root) ||
+      hostRoot !== root ||
+      !isHostSelectionCurrent(root.target) ||
+      awaitingFirstPrompt(root.target.threadId) ||
+      (localDraftRoots.has(root) && !firstPrompt.wasAccepted(root)) ||
+      typeof history === 'undefined' ||
+      typeof location === 'undefined'
+    )
+      return;
+    const url = new URL(location.href);
+    const parsed = accountStartupSelectionSchema.safeParse(
+      Object.fromEntries(url.searchParams),
+    );
+    if (
+      url.pathname !== '/chatflow/4.0/account' ||
+      !parsed.success ||
+      url.searchParams.size !== new Set(url.searchParams.keys()).size ||
+      !sameSelection(parsed.data, root.target)
+    )
+      return;
+    // Only a reload of this previously opened history entry is automatic.
+    // This record describes a navigation origin, never an access grant.
+    try {
+      const key = openedThreadKey(root.target);
+      if (history.state?.allriceOpenedThread === key) return;
+      history.replaceState(
+        { ...history.state, allriceOpenedThread: key },
+        '',
+        url,
+      );
+    } catch {
+      // The successful native open does not depend on browser history storage.
+    }
+  }
+
+  const stopPromptAddress = firstPrompt.subscribe(() => publishOpenedThread());
+  signal.addEventListener('abort', stopPromptAddress, { once: true });
+  if (typeof window !== 'undefined' && window.addEventListener)
+    window.addEventListener(
+      'pagehide',
+      (event) => {
+        // The native document reloads on BFCache restoration. Keep that
+        // traversal distinct from the user's reload of the current entry.
+        if (!event.persisted || !history.state?.allriceOpenedThread) return;
+        try {
+          const state = { ...history.state };
+          delete state.allriceOpenedThread;
+          history.replaceState(state, '');
+        } catch {
+          // Browsers may disable history writes while freezing a document.
+        }
+      },
+      { capture: true, once: true, signal },
+    );
+
   function publishSelectedAddress() {
     if (signal.aborted || !pendingAddress) return;
     const { root, replace, expectedHref } = pendingAddress;
@@ -1629,9 +1716,11 @@ export function createAccountWorkbenchBrowser(
     const selection = { workspaceId, employeeInstanceId, threadId };
     const url = new URL(location.href);
     url.search = new URLSearchParams(selection).toString();
-    if (location.href === url.href) return;
-    if (replace) history.replaceState(history.state, '', url);
-    else history.pushState(history.state, '', url);
+    if (location.href !== url.href) {
+      if (replace) history.replaceState(history.state, '', url);
+      else history.pushState(history.state, '', url);
+    }
+    publishOpenedThread(root);
   }
 
   function cancel(reason?: 'sign-in' | 'denied') {
@@ -1849,28 +1938,20 @@ export function createAccountWorkbenchBrowser(
 
   let retiredShield: HTMLElement | undefined;
   let hideObserver: MutationObserver | undefined;
-  function hideRetiredDocument(
-    [title, description]: readonly [string, string] = [
-      '正在重新连接…',
-      '准备好后会自动继续。',
-    ],
-  ) {
+  function hideRetiredDocument(preparing = false) {
     if (typeof document === 'undefined' || !document.body) return;
-    const status = createAccountWaitOverlay(document, {
-      title,
-      description,
-      reconnect: 'shield',
-      classes: {
-        surface: statusCss.reconnectSurface,
-        card: statusCss.waitCard,
-        indicator: statusCss.waitIndicator,
-        spinner: statusCss.spinner,
-        track: statusCss.track,
-        arc: statusCss.arc,
-        title: statusCss.waitTitle,
-        description: statusCss.waitDescription,
-      },
-    });
+    const scene = preparing ? 'workspace-start' : 'reconnect';
+    const template = document.querySelector?.<HTMLTemplateElement>(
+      `template[data-allrice-wait-template="${scene}"]`,
+    );
+    let status = template?.content.firstElementChild?.cloneNode(true) as
+      HTMLElement | undefined;
+    if (!status) {
+      status = document.createElement('div');
+      status.setAttribute('role', 'status');
+      status.setAttribute('data-allrice-account-reconnect-status', 'shield');
+      status.textContent = preparing ? accountPreparingText[0] : '正在重新连接';
+    }
     retiredShield?.remove();
     retiredShield = status;
     document.body.append(status);
@@ -1958,7 +2039,7 @@ export function createAccountWorkbenchBrowser(
       sameSelection(selection, catalogSelection);
     function fenceDocument(preparing: boolean) {
       recoveringSelection = selection;
-      hideRetiredDocument(preparing ? accountPreparingText : undefined);
+      hideRetiredDocument(preparing);
       hostRoot = undefined;
       businessReads.abort();
       navigationPeer.controller.abort();
@@ -3565,6 +3646,11 @@ export function createAccountWorkbenchBrowser(
     },
     signal,
     initial: bootstrap.initial,
+    restoringOpenedThread,
+    markSessionOpened,
+    stopOpeningHistory(root) {
+      return (restoringOpenedThread && stopOpeningHistory?.(root)) ?? false;
+    },
     loginSessionId,
     firstPrompt,
     bindScheduleAccess(access) {
@@ -5026,6 +5112,45 @@ export function createAccountWorkbenchBrowser(
         }
         const peer = navigationPeer;
         socket = connecting;
+        stopOpeningHistory = (root) => {
+          if (
+            signal.aborted ||
+            socket !== connecting ||
+            connecting.readyState !== WebSocket.OPEN ||
+            peer.controller.signal.aborted ||
+            root !== hostRoot ||
+            !isHostSelectionCurrent(root.target) ||
+            !sameSelection(root.target, bootstrap.initial)
+          )
+            return false;
+          for (const [streamId, follow] of recoverableStreams) {
+            if (
+              follow.root !== root ||
+              !follow.journal ||
+              follow.teamSignal ||
+              follow.opened
+            )
+              continue;
+            connecting.send(JSON.stringify({ type: 'cancel', streamId }));
+            // Terminate the rc.2 consumer as well as the Worker stream. A
+            // late frame on this ID cannot settle the next native retain.
+            connecting.dispatchEvent(
+              new MessageEvent('message', {
+                data: JSON.stringify({
+                  type: 'error',
+                  streamId,
+                  error: {
+                    code: 'gateway/unavailable',
+                    message: 'Session history opening timed out',
+                    details: {},
+                  },
+                }),
+              }),
+            );
+            return true;
+          }
+          return false;
+        };
         muxSeats = seats;
         notifyMuxBudget();
         connecting.addEventListener('message', (event) => {
@@ -5279,6 +5404,7 @@ export function createAccountWorkbenchBrowser(
               recoverableStreams.clear();
               peer.history.clear();
               if (socket === connecting) {
+                stopOpeningHistory = undefined;
                 muxSeats = undefined;
                 clearHistoryCache();
                 notifyMuxBudget();

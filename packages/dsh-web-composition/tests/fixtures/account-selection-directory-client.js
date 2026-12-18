@@ -68,8 +68,11 @@ window.__ModuleLoader__.load({
           renameNative: (id, title) =>
             ctx.sessions.binding(id).session.rename(title),
           nativeTitle: (id) => ctx.sessions.list.getSnapshot().byId[id]?.title,
+          catalogHas: (id) => ctx.sessions.list.getSnapshot().ids.includes(id),
           retainCount: (id) =>
             ctx.sessions.retainInfo(id).getSnapshot().referenceCount,
+          retainedBy: (id) =>
+            ctx.sessions.retainInfo(id).getSnapshot().retainedBy,
           createNativeBlank(workspaceId) {
             return ctx.sessions.create({ workspaceId });
           },

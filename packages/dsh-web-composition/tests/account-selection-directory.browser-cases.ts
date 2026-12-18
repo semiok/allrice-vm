@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { brandMediaRelease } from '@allrice/contracts';
+import { brandMediaRelease, employeeColorPalette } from '@allrice/contracts';
+import { accountWorkbenchLoading } from '../../../apps/web/lib/d-entry/account-workbench-loading';
+import { expectWaitIllustration } from './account-presentation.browser-cases';
 import {
   chromium,
   type Browser,
@@ -20,7 +22,10 @@ import {
   localSessionDraft,
   timeIdleNewSessionClick,
 } from './new-session-guide.browser-cases';
-import { observeBrandInventory } from './fixtures/account-fixture-wait';
+import {
+  observeBrandInventory,
+  waitForAccountFixture,
+} from './fixtures/account-fixture-wait';
 import { startInstalledProfile } from './installed-profile';
 import { buildF0BrowserFixture } from './fixtures/account-selection-directory-browser';
 import { employeeDetailsFixture } from '../../../apps/web/test/employee-details-fixture';
@@ -29,6 +34,7 @@ type NativeRoot = {
   employee: 'a' | 'b' | 'c';
   nativeWorkspaceId: string;
   nativeSessionId: string;
+  referenceNativeSessionId: string;
 };
 type Selection = AccountBootstrap['initial'];
 const controls = '/api/v1/d-entry/account/';
@@ -46,6 +52,7 @@ declare global {
       startFocusCheck(): void;
       currentTitle(threadId: string): string | undefined;
       hasAuthority(): boolean;
+      restoring(): boolean;
       hasConfirmedSelection(root: AccountDirectory['roots'][number]): boolean;
       prompt(body: string): Promise<number>;
     };
@@ -53,6 +60,8 @@ declare global {
       openReadScope(): Promise<void>;
       selection(): { native?: string; thread?: string };
       retainCount(id: string): number;
+      retainedBy(id: string): Record<string, number>;
+      catalogHas(id: string): boolean;
       createNativeBlank(workspaceId: string): Promise<string>;
       failHistoryOnce(id: string): void;
       promptNative(id: string, text: string): Promise<{ ok: boolean }>;
@@ -69,7 +78,14 @@ declare global {
   }
 }
 
-function fixture(roots: readonly NativeRoot[], withFallback: boolean) {
+const draftEmployeeName = { a: '小蓝哥', b: '小明哥', c: '小红妹' };
+const draftEmployeeAccent = { a: 'indigo', b: undefined, c: 'coral' } as const;
+
+function fixture(
+  roots: readonly NativeRoot[],
+  withFallback: boolean,
+  draftAppearance = false,
+) {
   const organizationId = randomUUID();
   const viewerId = randomUUID();
   const workspaceId = randomUUID();
@@ -82,7 +98,12 @@ function fixture(roots: readonly NativeRoot[], withFallback: boolean) {
       isDefault: native.employee === 'a',
       currentVersion: {
         id: randomUUID(),
-        manifest: { name: name[native.employee] },
+        manifest: {
+          name: (draftAppearance ? draftEmployeeName : name)[native.employee],
+          ...(draftAppearance && {
+            appearance: { accentColor: draftEmployeeAccent[native.employee] },
+          }),
+        },
       },
       versions: [],
     };
@@ -212,6 +233,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     let records: NativeRoot[];
     let storage: Awaited<ReturnType<BrowserContext['storageState']>>;
     let bundle: string;
+    let startupHistorySeeded = false;
 
     beforeAll(async () => {
       host = await startInstalledProfile(
@@ -292,18 +314,159 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         }),
       withFallback = false,
       attested = false,
+      options: {
+        coldDraft?: boolean;
+        preferredWidth?: number;
+        draftAppearance?: boolean;
+        startupFailure?: string;
+      } = {},
     ) {
       const page = await browser.newPage({
         storageState: storage,
         viewport: { width: 1440, height: 900 },
         reducedMotion: 'reduce',
       });
-      const scenario = fixture(records, withFallback);
+      const scenario = fixture(
+        options.startupFailure
+          ? records.map((record) =>
+              record.employee === 'a'
+                ? {
+                    ...record,
+                    nativeSessionId: record.referenceNativeSessionId,
+                  }
+                : record,
+            )
+          : records,
+        withFallback,
+        options.draftAppearance,
+      );
+      if (options.coldDraft)
+        scenario.bootstrap.initial = {
+          mode: 'draft',
+          workspaceId: scenario.first.selection.workspaceId,
+          employeeInstanceId: scenario.first.selection.employeeInstanceId,
+        };
       const loginSessionId = randomUUID();
       const deniedThreads = new Set<string>();
+      const historyOpens: string[] = [];
+      const historyCancels = new Set<string>();
+      const historyRequested = Promise.withResolvers<void>();
+      const guideReads: string[] = [];
+      let recovering = false;
+      let historyOpened = false;
+      let deliverLateHistory: (() => void) | undefined;
+      const catalogRequested = Promise.withResolvers<void>();
+      const catalogRelease = Promise.withResolvers<void>();
+      let missingDelivered = false;
+      const recheckRequested = Promise.withResolvers<URL>();
       try {
+        const failure = options.startupFailure;
+        if (failure) {
+          if (failure === 'catalog-late')
+            await page.route('**/api/session/list', async (route) => {
+              if (!recovering) return route.fallback();
+              catalogRequested.resolve();
+              await catalogRelease.promise;
+              await route.fallback().catch(() => {});
+            });
+          await page.routeWebSocket(/\/api\/remote\.mux/, (socket) => {
+            const upstream = socket.connectToServer();
+            const blocked = new Set<string>();
+            socket.onMessage((data) => {
+              const frame = typeof data === 'string' ? JSON.parse(data) : {};
+              const { streamId } = frame;
+              if (
+                recovering &&
+                frame.type === 'cancel' &&
+                blocked.has(streamId)
+              )
+                historyCancels.add(streamId);
+              if (
+                recovering &&
+                frame.type === 'open' &&
+                frame.endpoint === 'session/follow' &&
+                frame.payload.args.request.address.sessionId ===
+                  scenario.first.root.nativeSessionId
+              ) {
+                historyOpens.push(streamId);
+                historyRequested.resolve();
+                if (
+                  failure.startsWith('gateway/') ||
+                  failure === 'session/not-found'
+                ) {
+                  missingDelivered = failure === 'session/not-found';
+                  socket.send(
+                    JSON.stringify({
+                      type: 'error',
+                      streamId,
+                      error: {
+                        code: failure,
+                        message: 'Fixture history failure',
+                        details: {},
+                      },
+                    }),
+                  );
+                  return;
+                }
+                if (
+                  (failure === 'timeout' && historyOpens.length <= 2) ||
+                  (failure === 'timeout-once' && historyOpens.length === 1)
+                )
+                  blocked.add(streamId);
+              }
+              upstream.send(data);
+            });
+            upstream.onMessage((data) => {
+              const frame = typeof data === 'string' ? JSON.parse(data) : {};
+              if (blocked.has(frame.streamId)) {
+                if (frame.type === 'item')
+                  deliverLateHistory ??= () => socket.send(data);
+                return;
+              }
+              if (
+                historyOpens.includes(frame.streamId) &&
+                frame.type === 'item'
+              )
+                historyOpened = true;
+              socket.send(data);
+            });
+          });
+          page.on('request', (request) => {
+            if (!recovering || historyOpened) return;
+            const url = new URL(request.url());
+            if (
+              /\/(industry-packs|team-task-plugin|subagent-plugin)$/.test(
+                url.pathname,
+              ) ||
+              (url.pathname.endsWith('/modules') &&
+                url.searchParams.get('view') === 'vocational')
+            )
+              guideReads.push(url.pathname);
+          });
+        }
+        await page.addInitScript(
+          ({ styles, overlay, preferredWidth }) => {
+            if (preferredWidth !== undefined)
+              localStorage.setItem(
+                'dsh.conversation.contentWidth',
+                String(preferredWidth),
+              );
+            document.addEventListener(
+              'DOMContentLoaded',
+              () => {
+                document.head.insertAdjacentHTML('beforeend', styles);
+                document.body.insertAdjacentHTML('beforeend', overlay);
+              },
+              { once: true },
+            );
+          },
+          {
+            ...accountWorkbenchLoading,
+            preferredWidth: options.preferredWidth,
+          },
+        );
         await page.addInitScript({
-          content: `${bundle}\nwindow.installF0(${JSON.stringify(scenario.bootstrap)}, ${JSON.stringify(accountFramePrefix)}, ${JSON.stringify(loginSessionId)}, ${attested});`,
+          content: `${bundle}\nwindow.installF0(${JSON.stringify(scenario.bootstrap)}, ${JSON.stringify(accountFramePrefix)}, ${JSON.stringify(loginSessionId)}, ${attested}, ${Boolean(failure)});`,
         });
         const calls: Selection[] = [];
         const brandCalls: Selection[] = [];
@@ -465,22 +628,77 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           const instanceId = url.pathname.split('/').at(-2)!;
           return route.fulfill({ json: { modules: [brandEntry(instanceId)] } });
         });
-        await page.route(/\/(team-task|subagent)-plugin\?/, (route) =>
-          route.fulfill({
-            json: { installed: false, revision: 1, enabledEmployeeIds: [] },
-          }),
-        );
+        await page.route(/\/(team-task|subagent)-plugin\?/, (route) => {
+          const enabled =
+            options.draftAppearance &&
+            route.request().url().includes('/team-task-plugin?');
+          return route.fulfill({
+            json: {
+              installed: Boolean(enabled),
+              revision: 1,
+              enabledEmployeeIds: enabled
+                ? scenario.bootstrap.directory.workspace.employees.map(
+                    (employee) => employee.instanceId,
+                  )
+                : [],
+            },
+          });
+        });
         await page.route('**/api/v1/me/industry-packs?*', (route) =>
           route.fulfill({
             json: { organizationId, workspaceId, viewerId, packs: [] },
           }),
         );
         await page.route('**/api/v1/me/native-task-queue?*', readQueue);
+        if (options.startupFailure === 'session/not-found')
+          await page.route(
+            (url) =>
+              url.pathname === '/' &&
+              url.searchParams.get('threadId') ===
+                scenario.first.selection.threadId,
+            (route) => {
+              if (!missingDelivered) return route.fallback();
+              recheckRequested.resolve(new URL(route.request().url()));
+              // A no-content navigation leaves the retired document observable.
+              return route.fulfill({ status: 204 });
+            },
+          );
         await page.goto(host.origin);
-        await page.waitForFunction(
-          (threadId) => window.__f0?.selection().thread === threadId,
-          scenario.first.selection.threadId,
-        );
+        if (options.coldDraft) await localSessionDraft(page).waitFor();
+        else {
+          await page.waitForFunction(
+            (threadId) =>
+              window.__f0 && window.__f0.selection().thread === threadId,
+            scenario.first.selection.threadId,
+          );
+          if (failure) {
+            const { root } = scenario.first;
+            if (!startupHistorySeeded) {
+              const text = '上次已打开的会话';
+              expect(
+                await page.evaluate(
+                  ({ id, text }) => window.__f0.promptNative(id, text),
+                  { id: root.nativeSessionId, text },
+                ),
+              ).toMatchObject({ ok: true });
+              await page.getByText(text, { exact: true }).waitFor();
+              startupHistorySeeded = true;
+            }
+            await page.evaluate(
+              (entry) =>
+                history.replaceState({ allriceOpenedThread: entry }, ''),
+              JSON.stringify([
+                loginSessionId,
+                root.workspaceId,
+                root.employeeInstanceId,
+                root.threadId,
+              ]),
+            );
+            recovering = true;
+            await page.reload({ waitUntil: 'commit' });
+            await page.waitForFunction(() => window.__f0Document?.restoring());
+          }
+        }
         return {
           page,
           ...scenario,
@@ -488,6 +706,14 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           denyThread: (id: string) => deniedThreads.add(id),
           loginSessionId,
           brandCalls,
+          guideReads,
+          historyOpens,
+          historyCancels,
+          lateHistory: () => deliverLateHistory,
+          historyRequested: historyRequested.promise,
+          catalogRequested: catalogRequested.promise,
+          releaseCatalog: () => catalogRelease.resolve(),
+          recheckRequested: recheckRequested.promise,
           interceptSelect(handler: typeof select) {
             select = handler;
           },
@@ -497,6 +723,401 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         throw error;
       }
     }
+
+    it.each([
+      { failure: 'timeout-once', attempts: 2, result: 'open' },
+      { failure: 'timeout', attempts: 2, result: 'retry' },
+      { failure: 'gateway/internal', attempts: 1, result: 'retry' },
+      { failure: 'gateway/unauthorized', attempts: 1, result: 'denied' },
+      { failure: 'gateway/forbidden', attempts: 1, result: 'denied' },
+      { failure: 'session/not-found', attempts: 1, result: 'recheck' },
+    ])(
+      'handles $failure when restoring an admitted startup thread',
+      { timeout: 40_000 },
+      async ({ failure, attempts, result }) => {
+        const {
+          page,
+          calls,
+          first,
+          recheckRequested,
+          interceptSelect,
+          guideReads,
+          historyOpens,
+          historyCancels,
+          lateHistory,
+          historyRequested,
+        } = await open(undefined, result === 'denied', false, {
+          startupFailure: failure,
+        });
+        const editor = page.locator(
+          `[data-conversation-content][data-conversation-session="${first.root.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+        );
+        try {
+          if (failure.startsWith('timeout')) {
+            await waitForAccountFixture(
+              'opening session/follow',
+              historyRequested,
+              12_000,
+            );
+            await page.waitForFunction(
+              (id) => window.__f0?.retainedBy(id).mainView === 1,
+              first.root.nativeSessionId,
+              { timeout: 6_000 },
+            );
+            expect(
+              await page.evaluate(() => window.__f0.selection().thread),
+            ).toBeUndefined();
+            expect(
+              await page.getByText('上次已打开的会话', { exact: true }).count(),
+            ).toBe(0);
+          }
+          if (result === 'open') {
+            await editor.waitFor({ timeout: 10_000 });
+            expect(
+              await page.getByText('暂时无法打开会话', { exact: true }).count(),
+            ).toBe(0);
+            expect(guideReads).toEqual([]);
+            expect(lateHistory()).toBeDefined();
+            lateHistory()!();
+            await expect
+              .poll(() =>
+                page.evaluate(
+                  (id) => window.__f0.retainedBy(id).allriceAccountOpening ?? 0,
+                  first.root.nativeSessionId,
+                ),
+              )
+              .toBe(0);
+            expect(await editor.isEditable()).toBe(true);
+          } else if (result === 'denied') {
+            await page
+              .getByText('当前会话不可用', { exact: true })
+              .waitFor({ timeout: 7_000 });
+            expect(await editor.count()).toBe(0);
+            await expect
+              .poll(() =>
+                page.evaluate(
+                  (id) => window.__f0.retainCount(id),
+                  first.root.nativeSessionId,
+                ),
+              )
+              .toBe(0);
+            expect(
+              await page.evaluate(
+                ({ root, threadId }) => ({
+                  row: window.__f0Document.currentTitle(threadId),
+                  authority: window.__f0Document.hasConfirmedSelection(root),
+                }),
+                { root: first.root, threadId: first.root.threadId },
+              ),
+            ).toEqual({ row: undefined, authority: false });
+            interceptSelect((route) => route.fulfill({ status: 403 }));
+            await page.evaluate(
+              (detail) =>
+                window.dispatchEvent(
+                  new CustomEvent('allrice-account-navigate', { detail }),
+                ),
+              first.selection,
+            );
+            await expect.poll(() => calls).toEqual([first.selection]);
+          } else if (result === 'retry') {
+            await page
+              .getByRole('button', { name: '重试', exact: true })
+              .waitFor({ timeout: 16_000 });
+            expect(await editor.count()).toBe(0);
+          } else {
+            const recheck = await waitForAccountFixture(
+              'exact server recheck after session/not-found',
+              recheckRequested,
+              12_000,
+            );
+            expect(Object.fromEntries(recheck.searchParams)).toEqual(
+              first.selection,
+            );
+            expect(
+              await page.evaluate(() => window.__f0Document.hasAuthority()),
+            ).toBe(false);
+            expect(
+              await page.getByText('上次已打开的会话', { exact: true }).count(),
+            ).toBe(0);
+            expect(
+              await page.evaluate(() => window.__f0.selection().thread),
+            ).toBeUndefined();
+          }
+          expect(historyOpens).toHaveLength(attempts);
+          expect(new Set(historyOpens).size).toBe(attempts);
+          if (failure.startsWith('timeout'))
+            expect([...historyCancels]).toEqual(
+              historyOpens.slice(0, failure === 'timeout' ? 2 : 1),
+            );
+          if (result !== 'denied') expect(calls).toEqual([]);
+          if (failure === 'timeout') {
+            await page
+              .getByRole('button', { name: '重试', exact: true })
+              .click();
+            await editor.waitFor();
+            await page.getByText('上次已打开的会话', { exact: true }).waitFor();
+            expect(historyOpens).toHaveLength(3);
+            expect(new Set(historyOpens).size).toBe(3);
+          }
+        } finally {
+          await page.close();
+        }
+      },
+    );
+
+    it('keeps a newer plugin preflight when the startup catalog arrives late', async () => {
+      const {
+        page,
+        first,
+        next,
+        brandCalls,
+        catalogRequested,
+        releaseCatalog,
+        historyOpens,
+      } = await open(undefined, false, false, {
+        startupFailure: 'catalog-late',
+      });
+      try {
+        await waitForAccountFixture(
+          'initial session catalog call',
+          catalogRequested,
+          12_000,
+        );
+        const startupAddress = page.url();
+        expect(
+          await page.evaluate(
+            (id) => window.__f0.catalogHas(id),
+            first.root.nativeSessionId,
+          ),
+        ).toBe(false);
+        await page
+          .getByRole('button', { name: '查看' + name.b + '详情', exact: true })
+          .click({ timeout: 7_000 });
+        const brand = page
+          .getByRole('dialog', {
+            name: name.b + '员工详情',
+            exact: true,
+          })
+          .getByRole('button', { name: '品牌自媒体', exact: true });
+        await brand.waitFor({ timeout: 7_000 });
+        const inventory = await observeBrandInventory(
+          brand,
+          '/api/v1/employee-instances/' + next.employee.instanceId + '/modules',
+        );
+        const grant = await inventory.hold('opening');
+        try {
+          await brand.click();
+          await waitForAccountFixture(
+            'newer plugin preflight',
+            grant.requested,
+          );
+          releaseCatalog();
+          await page.waitForFunction(
+            (id) => window.__f0.catalogHas(id),
+            first.root.nativeSessionId,
+            { timeout: 7_000 },
+          );
+          expect(
+            await page.evaluate(() => window.__f0.selection().thread),
+          ).toBeUndefined();
+          expect(page.url()).toBe(startupAddress);
+          await grant.release();
+          await expect
+            .poll(() => brandCalls, { timeout: 7_000 })
+            .toEqual([next.selection]);
+          await page.waitForFunction(
+            (thread) => window.__f0.selection().thread === thread,
+            next.root.threadId,
+            { timeout: 7_000 },
+          );
+          expect(historyOpens.length).toBeLessThanOrEqual(1);
+        } finally {
+          await grant.release();
+          await inventory.close();
+        }
+      } finally {
+        releaseCatalog();
+        await page.close();
+      }
+    }, 30_000);
+
+    it.each([undefined, 1400])(
+      'aligns a cold draft with the rc.2 composer through resize and sidebar drag (preferred width %s)',
+      { timeout: 40_000 },
+      async (preferredWidth) => {
+        const { page, first, calls } = await open(undefined, false, false, {
+          coldDraft: true,
+          preferredWidth,
+        });
+        const local = localSessionDraft(page);
+        const draftCard = local.locator('form');
+        const nativeCard = page.locator(
+          `[data-conversation-content][data-conversation-session="${first.root.nativeSessionId}"] [data-composer-card]`,
+        );
+        const placeholder = '发消息或创建任务, / 调用指令, @ 文件或对话';
+        const horizontal = (card: ReturnType<Page['locator']>) =>
+          card.evaluate((node) => {
+            const { left, width, right } = node.getBoundingClientRect();
+            return { left, width, right };
+          });
+        const expectAligned = async (
+          actual: ReturnType<Page['locator']>,
+          expected: Awaited<ReturnType<typeof horizontal>>,
+        ) =>
+          expect
+            .poll(async () => {
+              const { left, width, right } = await horizontal(actual);
+              return Math.max(
+                Math.abs(left - expected.left),
+                Math.abs(width - expected.width),
+                Math.abs(right - expected.right),
+              );
+            })
+            .toBeLessThanOrEqual(1);
+        const setWidth = async (width: number) => {
+          await page.setViewportSize({ width, height: 860 });
+          if (width === 390)
+            await page
+              .getByRole('button', { name: '展开侧边栏', exact: true })
+              .waitFor();
+          else await page.locator('[data-side="sidebar"]').waitFor();
+        };
+        const resizeSidebar = async (delta: number) => {
+          const handle = page.locator('[data-side="sidebar"]');
+          const box = await handle.boundingBox();
+          if (!box) throw Error('Sidebar resize handle is unavailable');
+          const x = box.x + box.width / 2;
+          const y = box.y + box.height / 2;
+          const before = await page
+            .locator('#chat-sidebar')
+            .evaluate((node) => node.getBoundingClientRect().width);
+          await page.mouse.move(x, y);
+          await page.mouse.down();
+          await page.mouse.move(x + delta, y, { steps: 5 });
+          await page.mouse.up();
+          await expect
+            .poll(() =>
+              page
+                .locator('#chat-sidebar')
+                .evaluate((node) => node.getBoundingClientRect().width),
+            )
+            .toBeCloseTo(before + delta, 0);
+        };
+        try {
+          expect(await nativeCard.count()).toBe(0);
+          expect(
+            await local.getByRole('textbox').getAttribute('placeholder'),
+          ).toBe(placeholder);
+          expect(calls).toEqual([]);
+
+          await setWidth(1700);
+          const wide = await horizontal(draftCard);
+          await resizeSidebar(80);
+          const dragged = await horizontal(draftCard);
+          await setWidth(1100);
+          const compact = await horizontal(draftCard);
+          await setWidth(390);
+          const mobile = await horizontal(draftCard);
+
+          await setWidth(1700);
+          const sidebar = page.locator('#chat-sidebar');
+          const row = sidebar.locator(
+            `[data-row-key="session:${first.root.threadId}"]`,
+          );
+          if (!(await row.isVisible()))
+            await sidebar.getByText(name.a, { exact: true }).click();
+          await row.click();
+          await nativeCard.waitFor();
+          await expect
+            .poll(() =>
+              nativeCard
+                .locator('[data-composer-input]')
+                .getAttribute('data-placeholder'),
+            )
+            .toBe(placeholder);
+          await expectAligned(nativeCard, dragged);
+          await resizeSidebar(-80);
+          await expectAligned(nativeCard, wide);
+          await resizeSidebar(80);
+          await setWidth(1100);
+          await expectAligned(nativeCard, compact);
+          await setWidth(390);
+          await expectAligned(nativeCard, mobile);
+
+          // Warm drafts also grow back from the persisted preference, even
+          // when the source conversation was clamped by a narrow column.
+          await setWidth(1100);
+          await sidebar
+            .getByRole('button', {
+              name: '和 ' + name.a + ' 开新会话',
+              exact: true,
+            })
+            .click();
+          await draftCard.waitFor();
+          await setWidth(1700);
+          await expectAligned(draftCard, dragged);
+        } finally {
+          await page.close();
+        }
+      },
+    );
+
+    it('changes Send and Team Task to each draft employee accent without selecting a session', async () => {
+      const { page, calls } = await open(undefined, true, false, {
+        draftAppearance: true,
+      });
+      try {
+        const draft = localSessionDraft(page);
+        const sidebar = page.locator('#chat-sidebar');
+        const editor = draft.getByRole('textbox');
+        const send = draft.getByRole('button', { name: '发送消息' });
+        const toggle = draft.getByRole('switch', {
+          name: '当前会话的团队任务',
+        });
+        const colors = ['blue', 'amber', 'coral', 'blue'] as const;
+        const names = ['小蓝哥', '小明哥', '小红妹', '小蓝哥'];
+        for (const [index, color] of colors.entries()) {
+          await sidebar
+            .getByRole('button', {
+              name: '和 ' + names[index] + ' 开新会话',
+              exact: true,
+            })
+            .click();
+          await editor.fill('草稿主题色');
+          await toggle.waitFor();
+          const expected = await send.evaluate((node, accent) => {
+            const fill = `color-mix(in srgb, ${accent} 54%, black)`;
+            const surface = getComputedStyle(node).getPropertyValue(
+              '--dsw-specific-input-major',
+            );
+            const canvas = document.createElement('canvas');
+            const painter = canvas.getContext('2d')!;
+            function rgb(value: string) {
+              painter.fillStyle = value;
+              painter.fillRect(0, 0, 1, 1);
+              return Array.from(painter.getImageData(0, 0, 1, 1).data);
+            }
+            return {
+              send: rgb(fill),
+              toggle: rgb(`color-mix(in srgb, ${fill} 40%, ${surface})`),
+            };
+          }, employeeColorPalette[color].value);
+          const applied = (control: ReturnType<Page['locator']>) =>
+            control.evaluate((node) => {
+              const canvas = document.createElement('canvas');
+              const painter = canvas.getContext('2d')!;
+              painter.fillStyle = getComputedStyle(node).backgroundColor;
+              painter.fillRect(0, 0, 1, 1);
+              return Array.from(painter.getImageData(0, 0, 1, 1).data);
+            });
+          await expect.poll(() => applied(send)).toEqual(expected.send);
+          await expect.poll(() => applied(toggle)).toEqual(expected.toggle);
+          expect(calls).toEqual([]);
+        }
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
 
     it('retries a scoped task queue read in place without moving or clearing the rc.2 draft', async () => {
       const receipt = Promise.withResolvers<void>();
@@ -920,7 +1541,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(forwarded).toBe(0);
         await row(third.root.threadId).focus();
         releaseC.resolve();
-        await sidebar.getByText('当前会话不可用。', { exact: true }).waitFor();
+        await sidebar.getByText('当前会话不可用', { exact: true }).waitFor();
         await expect
           .poll(() =>
             editor.evaluate((element) => element === document.activeElement),
@@ -1047,7 +1668,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             .filter({ hasText: title.b })
             .click();
           await sidebar
-            .getByText('暂时无法打开会话。', { exact: true })
+            .getByText('暂时无法打开会话', { exact: true })
             .waitFor();
           await expect
             .poll(() => calls.slice(before).map(({ threadId }) => threadId))
@@ -1547,9 +2168,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             if (
               document
                 .getElementById('chat-sidebar')
-                ?.innerText.includes('暂时无法打开会话。')
+                ?.innerText.includes('暂时无法打开会话')
             )
-              found.push('暂时无法打开会话。');
+              found.push('暂时无法打开会话');
           });
           observer.observe(document.body, {
             childList: true,
@@ -1770,8 +2391,21 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         });
         started = await page.evaluate(() => performance.now());
         await page.evaluate(() => window.__f0Document.reconnect(1012));
-        const wait = page.getByRole('heading', { name: '正在启动工作空间…' });
+        const wait = page.getByRole('heading', {
+          name: '正在启动工作空间',
+          exact: true,
+        });
         await wait.waitFor();
+        await expectWaitIllustration(
+          page,
+          page
+            .getByRole('status')
+            .filter({
+              hasText: '准备好后会自动继续',
+            })
+            .locator('[data-entry-scene]'),
+          'workspace-start',
+        );
         for (const [index, gate] of gates.entries()) {
           await expect.poll(() => polls).toBe(index + 1);
           await page.clock.fastForward(8_200);
@@ -1796,7 +2430,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             `[data-conversation-session="${first.root.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
           )
           .waitFor();
-        expect(await page.getByText('暂时无法打开会话。').count()).toBe(0);
+        expect(await page.getByText('暂时无法打开会话').count()).toBe(0);
       } finally {
         gates.forEach((gate) => gate.resolve());
         await page.close();
@@ -1844,7 +2478,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           (snapshot) => window.__f0Document.publish(snapshot),
           { ...accepted, revision: 3, roots: [first.root, next.root] },
         );
-        await page.getByText('暂时无法打开会话。', { exact: true }).waitFor();
+        await page.getByText('暂时无法打开会话', { exact: true }).waitFor();
         expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
           first.root.threadId,
         );
@@ -1987,7 +2621,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await details.waitFor({ state: 'hidden' });
           denyThread(first.root.threadId);
           denyFocus.resolve();
-          await page.getByText('当前会话不可用。', { exact: true }).waitFor();
+          await page.getByText('当前会话不可用', { exact: true }).waitFor();
           await expect
             .poll(() =>
               page.evaluate(
@@ -2196,13 +2830,19 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                 'important' &&
               getComputedStyle(privateMount).display === 'none',
             );
+            const illustrated = Boolean(
+              shield?.querySelector(
+                '[role="status"] [data-entry-scene="reconnect"] svg[data-moving]',
+              ),
+            );
             window.__f0.releaseLate();
-            return { authority, aborted, concealed };
+            return { authority, aborted, concealed, illustrated };
           }, reason);
           expect(immediate).toEqual({
             authority: reason === 'module',
             aborted: 1,
             concealed: reason === 'revoked' || reason === 'sign-in',
+            illustrated: reason === 'revoked' || reason === 'sign-in',
           });
           await content.waitFor({ state: 'detached' });
           await expect
