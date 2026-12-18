@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { TransactionSql } from 'postgres';
+import { createNativeScheduleV2DeleteSql } from './native-schedule-v2-delete-sql.ts';
 import {
   createNativeCalendarSqlStore,
   type NativeCalendarSqlOptions,
@@ -65,6 +66,27 @@ function deny(code: string): never {
 export function createNativeRecurringSqlStore(
   options: NativeRecurringSqlOptions,
 ) {
+  return nativeRecurringSqlStore(options).store;
+}
+
+export function createNativeRecurringV2SqlStore(
+  options: NativeRecurringSqlOptions,
+) {
+  const { store, base, reference, partitionId } =
+    nativeRecurringSqlStore(options);
+  return {
+    ...store,
+    ...createNativeScheduleV2DeleteSql({
+      partitionId,
+      reference,
+      base,
+      decodeTask: options.decodeTask,
+      calendarEnabled: options.calendar?.enabled === true,
+    }),
+  };
+}
+
+function nativeRecurringSqlStore(options: NativeRecurringSqlOptions) {
   if (
     options.partitionId !== 'allrice-recurring-v1' ||
     options.reference.profileId !== 'allrice-recurring-control-v1'
@@ -336,7 +358,7 @@ export function createNativeRecurringSqlStore(
       throw error;
     }
   }
-  return {
+  const store = {
     acquireWriter: base.acquireWriter,
     takeoverRefusal: base.takeoverRefusal,
     renewWriter: base.renewWriter,
@@ -472,4 +494,5 @@ export function createNativeRecurringSqlStore(
       }
     },
   };
+  return { store, base, reference, partitionId };
 }

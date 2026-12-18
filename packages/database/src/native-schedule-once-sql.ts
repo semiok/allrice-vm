@@ -1,5 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { TransactionSql } from 'postgres';
+import { createNativeScheduleV2DeleteSql } from './native-schedule-v2-delete-sql.ts';
 import {
   NativeOnceStateError,
   nativeOnceDigest,
@@ -114,6 +115,23 @@ const occurrence = (r: OccurrenceRow): NativeOnceOccurrence => ({
  * Validation rejection is returned only after BEGIN callback rollback finishes;
  * SQL/COMMIT/network errors propagate and require exact primary readback. */
 export function createNativeOnceSqlStore(options: NativeOnceSqlOptions) {
+  return nativeOnceSqlStore(options).store;
+}
+
+export function createNativeOnceV2SqlStore(options: NativeOnceSqlOptions) {
+  const { store, common, reference, partitionId } = nativeOnceSqlStore(options);
+  return {
+    ...store,
+    ...createNativeScheduleV2DeleteSql({
+      partitionId,
+      reference,
+      base: common,
+      decodeTask: options.decodeTask,
+    }),
+  };
+}
+
+function nativeOnceSqlStore(options: NativeOnceSqlOptions) {
   const reference = structuredClone(options.reference);
   const partitionId = options.partitionId;
   const common = createNativeScheduleControlSqlStore<NativeOnceControl>({
@@ -380,7 +398,7 @@ export function createNativeOnceSqlStore(options: NativeOnceSqlOptions) {
     }
   }
 
-  return {
+  const store = {
     loadWorkspaceUnit: common.loadWorkspaceUnit,
     commitWorkspaceWrite: common.commitWorkspaceWrite,
     acquireWriter: common.acquireWriter,
@@ -459,4 +477,5 @@ export function createNativeOnceSqlStore(options: NativeOnceSqlOptions) {
     },
     releaseClosedWriter: common.releaseClosedWriter,
   };
+  return { store, common, reference, partitionId };
 }

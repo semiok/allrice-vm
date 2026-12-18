@@ -1,4 +1,6 @@
 import { randomUUID } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
 import { mkdtemp, realpath, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -19,6 +21,27 @@ import {
 } from '../src/native-schedule-once-loader.ts';
 import { checkNativeReleaseCandidate } from '../src/harness/dsh-native-release-check.ts';
 import { createNativeOnceWorkerRuntime } from '../src/native-schedule-once-runtime.ts';
+import {
+  createNativeScheduleV2Controller,
+  type NativeScheduleOnceStore,
+  type NativeScheduleWriter,
+} from '../src/native-schedule-once.ts';
+import {
+  createNativeOnceV2SqlStore,
+  type NativeOnceSqlOptions,
+} from '../../../packages/database/src/native-schedule-once-sql.ts';
+import { lockNativeOnceAdmissions } from '../../../packages/database/src/native-schedule-once-product.ts';
+import { nativeOnceDigest } from '../../../packages/database/src/native-schedule-once-state.ts';
+import {
+  claimNextJob,
+  failJob,
+  heartbeatJob,
+  startClaimedJob,
+} from '../../../packages/database/src/execution/queue.ts';
+import {
+  scheduleV2Descriptor,
+  scheduleV2Rehearsal,
+} from './native-schedule-v2-rehearsal.fixture.ts';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -98,7 +121,110 @@ suite(
       runtimes.push(value);
       return value;
     };
-    it('cold resumes the same persisted control then dispatches one ordinary Run from a real native timer', async () => {
+    const activation = {
+      enabled: true,
+      storageReady: true,
+      controlArtifactApproved: true,
+      legacyClockExcluded: true,
+    };
+    async function isolatedV2Reader() {
+      const { codec, domain, schedule } = await scheduleV2Rehearsal();
+      let hostDrained = false;
+      let tasks: Record<string, unknown> = {};
+      let activeWriter: NativeScheduleWriter | undefined;
+      let closeDomain: (() => Promise<void>) | undefined;
+      const options: NativeOnceSqlOptions = {
+        db: fixture.db,
+        partitionId: 'allrice-once-v1',
+        reference: source.reference,
+        ownerId: randomUUID(),
+        readiness: () => activation,
+        lockAdmission: lockNativeOnceAdmissions,
+        decodeTask: codec.decodeControlTask,
+        async proveClosed(w) {
+          return hostDrained
+            ? {
+                kind: 'public_host_backend_drained',
+                proofId: randomUUID(),
+                partitionId: w.partitionId,
+                ownerId: w.ownerId,
+                epoch: w.epoch,
+                tokenDigest: nativeOnceDigest(w.token),
+                evidence: { fixture: 'isolated Schedule Domain and KV closed' },
+              }
+            : null;
+        },
+      };
+      const sql = createNativeOnceV2SqlStore(options);
+      const store: NativeScheduleOnceStore = {
+        ...sql,
+        async acquireWriter() {
+          const grant = await sql.acquireWriter();
+          activeWriter = grant?.writer;
+          return grant;
+        },
+        async commitMutation() {
+          throw Error('read-only V2 rehearsal unexpectedly wrote');
+        },
+        async readExactCommit() {
+          return 'unknown';
+        },
+      };
+      const controller = createNativeScheduleV2Controller(
+        {
+          enabled: true,
+          source,
+          store,
+          async hostFactory({ backend }) {
+            return {
+              async boot() {},
+              async initializeSession() {
+                throw Error('unexpected Session allocation');
+              },
+              async resumeSession() {},
+              decodeTask: codec.decodeControlTask,
+              async createOnce() {
+                throw Error('unexpected creation');
+              },
+              async deleteOnce() {
+                throw Error('unexpected deletion');
+              },
+              async catalog() {
+                throw Error('read-only rehearsal encountered a command');
+              },
+              async mountSchedule() {
+                if (domain) {
+                  const unit = await new domain.DomainFacility(
+                    { storage: { backend: { get: () => backend } } },
+                    { backend: 'isolated-pg' },
+                  ).open(schedule.scheduleDomain);
+                  closeDomain = () => unit.close();
+                  tasks = Object.fromEntries(unit.table('tasks').entries());
+                } else {
+                  const unit = await backend.kv!.open(scheduleV2Descriptor);
+                  closeDomain = () => unit.close();
+                  tasks = (await unit.loadAll()).tables.tasks!;
+                }
+              },
+              async close() {
+                await closeDomain?.();
+                hostDrained = true;
+              },
+            };
+          },
+        },
+        { codec, deletion: sql },
+      );
+      return {
+        controller,
+        sql,
+        tasks: () => tasks,
+        writer: () => activeWriter,
+      };
+    }
+    it('MET-309 04/05/06 retains a real V1 delivery, queued and running credentials across V2 cold open', async ({
+      onTestFinished,
+    }) => {
       const chat = await createChatSession(fixture.context, {
         workspaceId: fixture.workspaceId,
         employeeAssignmentId: fixture.assignmentId,
@@ -129,6 +255,7 @@ suite(
       expect(closed?.closed).toBe(true);
       expect(closed?.close_proof).not.toBeNull();
       const second = runtime();
+      onTestFinished(() => second.stop());
       await second.tick();
       const [resumed] =
         await fixture.db`select control_session_id,native_task_id from allrice_native_once_controls where automation_id=${created.id}`;
@@ -157,7 +284,7 @@ suite(
       ).toBe('queued');
       expect(result.runId).toEqual(expect.any(String));
       const rows =
-        await fixture.db`select o.outbox_state,o.business_binding,er.user_message_id,j.status,m.content->>'text' text
+        await fixture.db`select o.outbox_state,o.business_binding,er.user_message_id,j.id job_id,j.status,m.content->>'text' text
       from allrice_native_once_occurrences o join allrice_automation_runs ar on ar.native_once_occurrence_id=o.occurrence_id
       join allrice_employee_runs er on er.run_id=ar.run_id join allrice_jobs j on j.run_id=er.run_id
       join allrice_messages m on m.id=er.user_message_id where o.automation_id=${created.id}`;
@@ -178,12 +305,58 @@ suite(
         await fixture.db`select id from allrice_jobs where run_id=${result.runId}`,
       ).toHaveLength(1);
       expect(second.status().controller?.stats.adapterCalls).toBe(0);
+      const executionWorker = randomUUID();
+      const queued = await claimNextJob(executionWorker, 30_000);
+      expect(queued?.id).toBe(rows[0]!.job_id);
+      const running = await startClaimedJob(
+        executionWorker,
+        queued!.id,
+        queued!.lease!.token,
+      );
+      expect(running).toBeTruthy();
       await second.stop();
       const [final] =
         await fixture.db`select epoch,closed,close_proof from allrice_native_once_partitions`;
       expect(Number(final!.epoch)).toBe(Number(closed!.epoch) + 1);
       expect(final!.closed).toBe(true);
       expect(final!.close_proof).not.toEqual(closed!.close_proof);
+      const v2 = await isolatedV2Reader();
+      try {
+        await v2.controller.tick();
+        expect(v2.writer()?.epoch).toBe(Number(final!.epoch) + 1);
+        expect(v2.tasks()[before!.native_task_id]).toMatchObject({
+          status: 'ended',
+          target: { kind: 'session', sessionId: before!.control_session_id },
+          lastDelivery: {
+            scheduledAt: input.runAt,
+            targetSessionId: before!.control_session_id,
+          },
+        });
+        expect(
+          await heartbeatJob(
+            executionWorker,
+            queued!.id,
+            queued!.lease!.token,
+            30_000,
+          ),
+        ).toMatchObject({ active: true });
+        const unchanged = await fixture.db`select ar.run_id,j.id
+          from allrice_automation_runs ar join allrice_jobs j on j.run_id=ar.run_id
+          where ar.automation_id=${created.id}`;
+        expect(unchanged).toEqual([{ run_id: result.runId, id: queued!.id }]);
+        await v2.controller.tick();
+        expect(await claimNextJob(randomUUID(), 30_000)).toBeNull();
+      } finally {
+        await v2.controller.stop();
+        await failJob({
+          workerId: executionWorker,
+          jobId: queued!.id,
+          leaseToken: queued!.lease!.token,
+          code: 'FIXTURE_DONE',
+          message: 'Isolated V2 rehearsal',
+          retryable: false,
+        });
+      }
     });
     it('records a real rejected creation and complete catalog absence, then cold restores without creating a replacement', async () => {
       const chat = await createChatSession(fixture.context, {
@@ -232,6 +405,127 @@ suite(
       ).toHaveLength(1);
       expect(second.status().controller?.stats.adapterCalls).toBe(0);
       await second.stop();
+    });
+    it('MET-309 01/09 cold opens an unrun V1 task after a Writer process is killed', async ({
+      signal,
+    }) => {
+      const session = await createChatSession(fixture.context, {
+        workspaceId: fixture.workspaceId,
+        employeeAssignmentId: fixture.assignmentId,
+        title: 'Isolated crash recovery',
+      });
+      const runAt = new Date(Date.now() + 1_800_000).toISOString();
+      const created = await createOnceTask(fixture.context, session.id, {
+        clientRequestId: randomUUID(),
+        name: 'Crash fixture',
+        prompt: 'Synthetic business plan.',
+        runAt,
+        timezone: 'UTC',
+      });
+      const v1 = runtime();
+      await v1.tick();
+      const [before] =
+        await fixture.db`select native_task_id, control_session_id, snapshot, snapshot_version
+        from allrice_native_once_controls where automation_id=${created.id}`;
+      expect(before?.native_task_id).toBeTruthy();
+      await v1.stop();
+
+      // The child takes the real PG lease and has no close handler. Its kernel
+      // exit is observed before a separate recovery port supplies close proof.
+      const child = spawn(
+        process.execPath,
+        [
+          '--input-type=module',
+          '-e',
+          `
+        import { createNativeOnceSqlStore, getDatabase } from '@allrice/database';
+        const store = createNativeOnceSqlStore({
+          db: getDatabase(), partitionId: 'allrice-once-v1', ownerId: process.env.MET309_OWNER,
+          reference: JSON.parse(process.env.MET309_REFERENCE),
+          readiness: () => JSON.parse(process.env.MET309_ACTIVATION),
+          decodeTask: structuredClone, lockAdmission: async () => new Map(),
+          proveClosed: async () => null,
+        });
+        const grant = await store.acquireWriter();
+        if (!grant) process.exit(2);
+        process.send(grant.writer);
+        setInterval(() => {}, 1000);
+      `,
+        ],
+        {
+          cwd: fileURLToPath(new URL('../', import.meta.url)),
+          env: {
+            ...process.env,
+            MET309_OWNER: randomUUID(),
+            MET309_REFERENCE: JSON.stringify(source.reference),
+            MET309_ACTIVATION: JSON.stringify(activation),
+          },
+          stdio: ['ignore', 'ignore', 'ignore', 'ipc'],
+        },
+      );
+      const exited = once(child, 'close');
+      let writer: NativeScheduleWriter;
+      try {
+        const [message] = await Promise.race([
+          once(child, 'message', { signal }),
+          exited.then(() => {
+            throw Error('fixture Writer exited before acquiring');
+          }),
+        ]);
+        writer = message as NativeScheduleWriter;
+      } finally {
+        if (child.exitCode === null && child.signalCode === null)
+          child.kill('SIGKILL');
+        expect(await exited).toEqual([null, 'SIGKILL']);
+      }
+      const v2 = await isolatedV2Reader();
+      try {
+        await fixture.db`update allrice_native_once_partitions set expires_at=clock_timestamp()-interval '1 second'
+          where partition_id=${writer.partitionId} and owner_id=${writer.ownerId} and epoch=${writer.epoch}`;
+        expect(await v2.sql.acquireWriter()).toBeNull();
+        expect(v2.sql.takeoverRefusal()?.code).toBe(
+          'held_expired_without_close_proof',
+        );
+        const rescue = createNativeOnceV2SqlStore({
+          db: fixture.db,
+          partitionId: writer.partitionId,
+          ownerId: randomUUID(),
+          reference: source.reference,
+          readiness: () => activation,
+          decodeTask: (await scheduleV2Rehearsal()).codec.decodeControlTask,
+          lockAdmission: lockNativeOnceAdmissions,
+          async proveClosed(w) {
+            return {
+              kind: 'verified_process_exit',
+              proofId: randomUUID(),
+              partitionId: w.partitionId,
+              ownerId: w.ownerId,
+              epoch: w.epoch,
+              tokenDigest: nativeOnceDigest(w.token),
+              evidence: { fixture: 'isolated child reaped', signal: 'SIGKILL' },
+            };
+          },
+        });
+        await rescue.releaseClosedWriter(writer);
+        await v2.controller.tick();
+        expect(v2.writer()?.epoch).toBe(writer.epoch + 1);
+        expect(await v2.sql.assertWriter(writer)).toBe(false);
+        const [after] =
+          await fixture.db`select native_task_id, control_session_id, snapshot, snapshot_version
+          from allrice_native_once_controls where automation_id=${created.id}`;
+        expect(after).toEqual(before);
+        expect(v2.tasks()[before!.native_task_id]).toMatchObject({
+          record: { id: before!.native_task_id, scheduledAt: runAt },
+          target: { kind: 'session', sessionId: before!.control_session_id },
+          status: 'active',
+        });
+        await expect(fixture.db`update allrice_native_once_partitions set epoch=${writer.epoch}
+          where partition_id=${writer.partitionId}`).rejects.toMatchObject({
+          code: '23514',
+        });
+      } finally {
+        await v2.controller.stop();
+      }
     });
     it('the pre-stop release check reads every control history through the current primary and refuses a missing one', async () => {
       const check = () =>

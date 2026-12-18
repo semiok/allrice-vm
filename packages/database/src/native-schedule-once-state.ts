@@ -300,6 +300,10 @@ export interface NativeOnceWrite {
   mutation: NativeOnceMutation;
 }
 export interface NativeOnceTask {
+  /** Optional native edit timestamps for the V2 boundary. The target and
+   * receipt destinations are derived from the same fixed control Session. */
+  createdAt?: string;
+  updatedAt?: string;
   sessionId: string;
   record: {
     id: string;
