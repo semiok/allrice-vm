@@ -27,6 +27,8 @@ import { legacySessionFixture } from './legacy-session-fixture.js';
 const { current, readsFrom } = NATIVE_JOURNAL_CONTRACT;
 interface Capture {
   allriceCommit: string;
+  allriceTree?: string;
+  uncommitted: string[];
   distributionVersion: string;
   distributionGeneration?: string;
   nativeArtifactId: string;
@@ -228,6 +230,10 @@ describe('DSH journal contract corpus', () => {
         expect(source?.allriceCommit).toMatch(/^[a-f0-9]{40}$/);
         expect(source?.nativeArtifactId).toMatch(/^sha256:[a-f0-9]{64}$/);
         expect(source?.distributionVersion).toMatch(/^\d+\.\d+\.\d+/);
+        if (capture !== undefined) {
+          expect(source?.allriceTree).toMatch(/^[a-f0-9]{40}$/);
+          expect(source?.uncommitted).toEqual([]);
+        }
         if (
           capture !== undefined ||
           source?.distributionGeneration !== undefined

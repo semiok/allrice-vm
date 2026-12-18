@@ -15,25 +15,9 @@
   },
   "additionalCaptures": {
     "MET-309 U3-A": {
-      "allriceCommit": "e04e1771719e9dc5b24513d12bbf3d466fa8ffb6",
-      "uncommitted": [
-        "M apps/worker/dsh/distribution.json",
-        " M apps/worker/src/harness/dsh-native-artifact-v2.test.ts",
-        " M apps/worker/src/harness/dsh-native-artifact.ts",
-        " M apps/worker/src/harness/fixtures/dsh-fake-runtime.mjs",
-        " M apps/worker/test/p25/dsh-journal-replay.test.ts",
-        " M apps/worker/test/p25/journal-corpus.ts",
-        " M package.json",
-        " M packages/contracts/src/dsh-distribution.generated.ts",
-        " M scripts/acceptance/runtime/capture-dsh-journal-v4.ts",
-        " M scripts/dsh-distribution-facts.mjs",
-        " M scripts/dsh-distribution-facts.test.mjs",
-        " M scripts/dsh-page-endpoint-inventory.mjs",
-        " M scripts/generate-dsh-distribution.mjs",
-        " M scripts/verify-dsh-distribution.mjs",
-        "?? scripts/dsh-golden-replay-contract.mjs",
-        "?? scripts/dsh-golden-replay.mjs"
-      ],
+      "allriceCommit": "e91dc891267d701af82c36e7ae1607315b6717cc",
+      "allriceTree": "ee1f17a753561d1687f732150e7615cd01375680",
+      "uncommitted": [],
       "distributionVersion": "0.2.1-rc.2",
       "distributionGeneration": "dsh-0.2.1-rc.2-687f282",
       "sessionFormat": 4,
@@ -175,7 +159,7 @@
       "files": [
         {
           "path": "employee-conversation/--allrice-journal-fixture--/dsh-00000000-0000-4000-8000-000000000012/session.v4.jsonl",
-          "sha256": "23c5f64e8473557682fb814d8a736b84c80ac66ecfee560d7740bed37ad08881"
+          "sha256": "3ac8ffdea7bc8fb47c8deebc58e04a25d9812a2b0feb803c14c1f2ad4a3a1013"
         }
       ],
       "capture": "MET-309 U3-A"
@@ -188,7 +172,7 @@
       "files": [
         {
           "path": "multi-turn-tool/--allrice-journal-fixture--/dsh-00000000-0000-4000-8000-000000000012/session.v4.jsonl",
-          "sha256": "00c4bea6c8fa2cf22170d19edb913b8b83e3a29f2460d8aac8aa4a5472d46df0"
+          "sha256": "3653e39f14617100f847f59a0712cebbe422cecda6851c60914548f9935fae6d"
         }
       ],
       "capture": "MET-309 U3-A"
@@ -207,7 +191,7 @@
       "files": [
         {
           "path": "compacted-conversation/--allrice-journal-fixture--/dsh-00000000-0000-4000-8000-000000000012/session.v4.jsonl",
-          "sha256": "283eab897502c02512884f45d545bab6ef0f67fb43e4d236c5a7f59967bbd3da"
+          "sha256": "fbad06b3a32a3c3b72de6f2bafc5ac8e7e8eb7dbb355ff0df31f859221893f58"
         }
       ],
       "capture": "MET-309 U3-A"
