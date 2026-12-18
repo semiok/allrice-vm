@@ -10,6 +10,7 @@ import {
   MATERIALS_SCIENCE_PACK_ID,
   MATERIALS_SCIENCE_PACK_VERSION,
   makeObjectKey,
+  scienceReviewPackDisabledHeader,
   type ScienceCitationRecheckEntry,
 } from '@allrice/contracts';
 import type {
@@ -48,6 +49,8 @@ import {
   setMeIndustryPackEmployees,
   setOrganizationIndustryPack,
 } from '../../../../packages/database/src/science-pack.ts';
+import { reauthorizeScienceBoard } from '../../../../packages/database/src/science-review-board.ts';
+import { ScienceReviewBoardError } from '../../../../packages/database/src/science-review-board-error.ts';
 import { createEmployeePanelsHandlers } from '../../lib/d-entry/employee-panels-http';
 import { employeePanelsDependencies } from '../../lib/d-entry/employee-panels-context';
 import { createScienceReviewBoardHandlers } from '../../lib/d-entry/science-review-board-http';
@@ -141,6 +144,7 @@ integration(
     let rasterObjectId: string;
     let rasterVersionId: string;
     let rasterReceiptId: string;
+    let figureV1Id: string;
     const rasterSeriesId = randomUUID();
     const figSeries = randomUUID();
     const reportStep = randomUUID();
@@ -610,6 +614,7 @@ integration(
           },
         },
       });
+      figureV1Id = figV1.versionId;
 
       await seedVersion({
         seriesId: figSeries,
@@ -1458,105 +1463,129 @@ integration(
       ]);
     });
 
-    it('sends zero DOI result bytes when the source session is archived before the HTTP handoff', async () => {
-      const bytes = JSON.stringify({ doi: declaredDoi, verdict: 'verified' });
-      const enteredPublication = deferred<void>();
-      const releasePublication = deferred<void>();
-      let pause = false;
-      let publicationFailure: unknown;
-      const publication = {
-        organizationId: memberUser.organizationId,
-        workspaceId: memberUser.workspaceId,
-        personId: memberUser.user.id,
-        loginSessionId: memberUser.context.sessionId!,
-        sources: [],
-        scienceCitation: {
-          employeeInstanceId: empEnabled.id,
-          versionId: rasterVersionId,
-          receiptId: rasterReceiptId,
-        },
-      };
-      const http = createServer((request, response) => {
-        void handleDEntryBrowserHttp(
-          request,
-          response,
-          () => {
-            bindDEntryAccountHttpPublication(publication);
-            response.writeHead(200, { 'content-type': 'application/json' });
-            response.end(bytes);
+    it.each(['item', 'employee', 'pack'] as const)(
+      'sends zero DOI result bytes for %s withdrawal before the HTTP handoff',
+      async (loss) => {
+        const bytes = JSON.stringify({ doi: declaredDoi, verdict: 'verified' });
+        const enteredPublication = deferred<void>();
+        const releasePublication = deferred<void>();
+        let pause = false;
+        let publicationFailure: unknown;
+        const publication = {
+          organizationId: memberUser.organizationId,
+          workspaceId: memberUser.workspaceId,
+          personId: memberUser.user.id,
+          loginSessionId: memberUser.context.sessionId!,
+          sources: [],
+          scienceCitation: {
+            employeeInstanceId: empEnabled.id,
+            versionId: rasterVersionId,
+            receiptId: rasterReceiptId,
           },
-          async (proof, token, signal, enqueue) => {
-            if (pause) {
-              enteredPublication.resolve();
-              await releasePublication.promise;
-            }
-            try {
-              await publishDEntryAccountOutput(
-                proof,
-                token,
-                signal,
-                enqueue,
-                fixture.db,
-              );
-            } catch (cause) {
-              publicationFailure = cause;
-              throw cause;
-            }
-          },
-        );
-      });
-      http.listen(0, '127.0.0.1');
-      await once(http, 'listening');
-      const address = http.address();
-      if (!address || typeof address === 'string')
-        throw new Error('Missing test HTTP port');
-      const recheck = (signal: AbortSignal) =>
-        fetch(
-          `http://127.0.0.1:${address.port}/api/v1/d-entry/employees/${empEnabled.id}/science/bundles/${rasterSeriesId}/recheck`,
-          {
-            method: 'POST',
-            headers: { cookie: 'allrice_session=' + memberUser.session.token },
-            signal,
-          },
-        );
-      let archived = false;
-      const stop = new AbortController();
-      try {
-        const signal = AbortSignal.any([
-          stop.signal,
-          AbortSignal.timeout(7000),
-        ]);
-        const allowed = await recheck(signal);
-        expect(allowed.status, String(publicationFailure)).toBe(200);
-        expect(await allowed.text()).toBe(bytes);
+        };
+        const http = createServer((request, response) => {
+          void handleDEntryBrowserHttp(
+            request,
+            response,
+            () => {
+              bindDEntryAccountHttpPublication(publication);
+              response.writeHead(200, { 'content-type': 'application/json' });
+              response.end(bytes);
+            },
+            async (proof, token, signal, enqueue) => {
+              if (pause) {
+                enteredPublication.resolve();
+                await releasePublication.promise;
+              }
+              try {
+                await publishDEntryAccountOutput(
+                  proof,
+                  token,
+                  signal,
+                  enqueue,
+                  fixture.db,
+                );
+              } catch (cause) {
+                publicationFailure = cause;
+                throw cause;
+              }
+            },
+          );
+        });
+        http.listen(0, '127.0.0.1');
+        await once(http, 'listening');
+        const address = http.address();
+        if (!address || typeof address === 'string')
+          throw new Error('Missing test HTTP port');
+        const recheck = (signal: AbortSignal) =>
+          fetch(
+            `http://127.0.0.1:${address.port}/api/v1/d-entry/employees/${empEnabled.id}/science/bundles/${rasterSeriesId}/recheck`,
+            {
+              method: 'POST',
+              headers: {
+                cookie: 'allrice_session=' + memberUser.session.token,
+              },
+              signal,
+            },
+          );
+        let restore: (() => Promise<unknown>) | undefined;
+        const stop = new AbortController();
+        try {
+          const signal = AbortSignal.any([
+            stop.signal,
+            AbortSignal.timeout(7000),
+          ]);
+          const allowed = await recheck(signal);
+          expect(allowed.status, String(publicationFailure)).toBe(200);
+          expect(await allowed.text()).toBe(bytes);
 
-        pause = true;
-        const pending = recheck(signal);
-        expect(
-          await Promise.race([
-            enteredPublication.promise.then(() => true),
-            pending.then(() => false),
-          ]),
-        ).toBe(true);
-        await fixture.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${threadId}`;
-        archived = true;
-        releasePublication.resolve();
-        const refused = await pending;
-        expect(refused.status).toBe(403);
-        expect(refused.headers.get('x-allrice-panel-access-loss')).toBe('item');
-        expect(publicationFailure).toBeInstanceOf(
-          DEntryAccountPublicationSourceDenied,
-        );
-        expect((await refused.arrayBuffer()).byteLength).toBe(0);
-      } finally {
-        stop.abort();
-        releasePublication.resolve();
-        if (archived)
-          await fixture.db`update allrice_chat_sessions set archived_at=null where id=${threadId}`;
-        http.closeAllConnections();
-        await new Promise<void>((resolve) => http.close(() => resolve()));
-      }
-    });
+          pause = true;
+          const pending = recheck(signal);
+          expect(
+            await Promise.race([
+              enteredPublication.promise.then(() => true),
+              pending.then(() => false),
+            ]),
+          ).toBe(true);
+          if (loss === 'item') {
+            await fixture.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${threadId}`;
+            restore = () =>
+              fixture.db`update allrice_chat_sessions set archived_at=null where id=${threadId}`;
+          } else if (loss === 'employee') {
+            await fixture.db`update allrice_employee_instances set archived_at=clock_timestamp() where id=${empEnabled.id}`;
+            restore = () =>
+              fixture.db`update allrice_employee_instances set archived_at=null where id=${empEnabled.id}`;
+          } else {
+            await fixture.db`update allrice_organization_industry_packs set enabled=false
+            where organization_id=${memberUser.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}`;
+            restore = () =>
+              fixture.db`update allrice_organization_industry_packs set enabled=true
+              where organization_id=${memberUser.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}`;
+          }
+          releasePublication.resolve();
+          const refused = await pending;
+          expect(refused.status).toBe(403);
+          expect(refused.headers.get('x-allrice-panel-access-loss')).toBe(
+            loss === 'item' ? 'item' : 'employee',
+          );
+          expect(refused.headers.get(scienceReviewPackDisabledHeader)).toBe(
+            loss === 'pack' ? '1' : null,
+          );
+          expect(publicationFailure).toBeInstanceOf(
+            loss === 'pack'
+              ? ScienceReviewBoardError
+              : DEntryAccountPublicationSourceDenied,
+          );
+          expect((await refused.arrayBuffer()).byteLength).toBe(0);
+        } finally {
+          stop.abort();
+          releasePublication.resolve();
+          await restore?.();
+          http.closeAllConnections();
+          await new Promise<void>((resolve) => http.close(() => resolve()));
+        }
+      },
+    );
 
     it('annotates a raster-only delivery and restores the last selection while revalidating', async () => {
       const page = await browser.newPage({
@@ -1853,6 +1882,321 @@ integration(
         }
       },
     );
+
+    it('keeps hidden science idle and discards old login and revoked workspace responses', async () => {
+      const packs = await listMeIndustryPacks(
+        memberUser.context,
+        memberUser.workspaceId,
+        {},
+        fixture.db,
+      );
+      const enabled = {
+        ...packs,
+        packs: packs.packs.map((pack) => ({
+          ...pack,
+          employees: pack.employees.map((employee) => ({
+            ...employee,
+            enabled: true,
+          })),
+        })),
+      };
+      const page = await browser.newPage();
+      const oldRead = deferred<string>();
+      const releaseOld = deferred<void>();
+      const oldFinished = deferred<void>();
+      const revokedRead = deferred<void>();
+      const releaseRevoked = deferred<void>();
+      const revokedFinished = deferred<void>();
+      const logins: string[] = [];
+      const bundleReads: string[] = [];
+      page.on('request', (request) => {
+        if (new URL(request.url()).pathname.includes('/science/bundles'))
+          bundleReads.push(request.url());
+      });
+      try {
+        await page.route('**/api/v1/me/industry-packs?*', async (route) => {
+          const login = route.request().headers()[
+            'x-allrice-expected-session-id'
+          ];
+          logins.push(login ?? '');
+          if (logins.length === 1) {
+            oldRead.resolve(login ?? '');
+            await releaseOld.promise;
+            await route.fulfill({ json: enabled }).catch(() => {});
+            oldFinished.resolve();
+          } else if (logins.length === 2) {
+            await route.fulfill({ json: packs });
+          } else {
+            revokedRead.resolve();
+            await releaseRevoked.promise;
+            await route.fulfill({ json: enabled }).catch(() => {});
+            revokedFinished.resolve();
+          }
+        });
+        await page.goto(`${origin}/?pack-authority`);
+        const change = page.getByRole('button', { name: '变更科研能力' });
+        await change.click();
+        expect(logins).toEqual([]);
+        const toggle = page.getByRole('button', { name: '切换侧栏' });
+        await toggle.click();
+        const oldLogin = await oldRead.promise;
+        expect(oldLogin).not.toBe('');
+        await page.getByRole('button', { name: '切换测试登录' }).click();
+        const disabled = page.getByText('当前员工未启用材料科研能力包');
+        await disabled.waitFor();
+        expect(logins).toHaveLength(2);
+        expect(logins[1]).not.toBe(oldLogin);
+        releaseOld.resolve();
+        await oldFinished.promise;
+        expect(await disabled.isVisible()).toBe(true);
+        await change.click();
+        await revokedRead.promise;
+        await page.getByRole('button', { name: '撤销测试工作区' }).click();
+        releaseRevoked.resolve();
+        await revokedFinished.promise;
+        const denied = page.getByRole('alert').getByText(/确认你仍有权访问/);
+        await denied.waitFor();
+        expect(await disabled.count()).toBe(0);
+        await toggle.click();
+        await toggle.click();
+        await denied.waitFor();
+        expect(logins).toHaveLength(3);
+        expect(bundleReads).toEqual([]);
+      } finally {
+        releaseOld.resolve();
+        releaseRevoked.resolve();
+        await page.close();
+      }
+    });
+
+    it('keeps an anchored draft under employee details and drops the pack on board workspace denial', async () => {
+      const packs = await listMeIndustryPacks(
+        memberUser.context,
+        memberUser.workspaceId,
+        {},
+        fixture.db,
+      );
+      const page = await browser.newPage();
+      const reads: string[] = [];
+      const revokedMemberships: string[] = [];
+      const enteredVersionRefresh = deferred<void>();
+      const releaseVersionRefresh = deferred<void>();
+      page.on('request', (request) => {
+        const { pathname } = new URL(request.url());
+        if (
+          pathname.includes('/industry-packs') ||
+          pathname.includes('/science/')
+        )
+          reads.push(pathname);
+      });
+      try {
+        const now = Date.now();
+        await page.clock.setFixedTime(new Date(now));
+        await page.context().addCookies([
+          {
+            name: 'fixture_session',
+            value: memberUser.session.token,
+            url: origin,
+          },
+        ]);
+        await page.route('**/api/v1/me/industry-packs?*', (route) =>
+          route.fulfill({ json: packs }),
+        );
+        await page.goto(`${origin}/?pack-feature`);
+        await page.getByRole('heading', { name: '科研评审板' }).waitFor();
+        await page
+          .getByRole('button', { name: /LiFePO4 倍率充放电曲线 · v2/ })
+          .click();
+        await page.getByRole('button', { name: 'v1', exact: true }).click();
+        const seriesPath = '/science/bundles/' + figSeries;
+        const pinnedVersion = () =>
+          page.waitForResponse((response) => {
+            const url = new URL(response.url());
+            return (
+              url.pathname.endsWith(seriesPath) &&
+              url.searchParams.get('versionId') === figureV1Id
+            );
+          });
+        await page.route(`**${seriesPath}?*`, async (route) => {
+          if (new URL(route.request().url()).searchParams.has('versionId'))
+            return route.continue();
+          enteredVersionRefresh.resolve();
+          await releaseVersionRefresh.promise;
+          const response = await route.fetch();
+          const series = await response.json();
+          // Simulate the old version falling out of the latest-version window.
+          await route.fulfill({
+            response,
+            json: {
+              ...series,
+              versions: series.versions.filter(
+                ({ versionId }: { versionId: string }) =>
+                  versionId !== figureV1Id,
+              ),
+            },
+          });
+        });
+        await page.getByRole('button', { name: '刷新科研评审板' }).click();
+        await enteredVersionRefresh.promise;
+        await page.getByRole('button', { name: '坐标表单' }).click();
+        const form = page.getByRole('region', { name: '新建锚定批注表单' });
+        await form
+          .getByRole('textbox', { name: '修订意见内容' })
+          .fill('暂存对这张原图的批注');
+        const values = () =>
+          form
+            .locator('input')
+            .evaluateAll((inputs) =>
+              inputs.map((input) => (input as HTMLInputElement).value),
+            );
+        const original = await values();
+        expect(original).toContain('暂存对这张原图的批注');
+        const repinnedVersion = pinnedVersion();
+        releaseVersionRefresh.resolve();
+        expect((await repinnedVersion).ok()).toBe(true);
+        expect(await values()).toEqual(original);
+        const mentions = page.getByRole('button', { name: '读取科研提及' });
+        await mentions.click();
+        await page.getByText('科研提及：材料科研', { exact: true }).waitFor();
+
+        const beforeDialog = reads.slice();
+        await page.getByRole('button', { name: '打开测试员工详情' }).click();
+        await page.getByRole('dialog').waitFor();
+        await mentions.click();
+        await page.getByText('科研提及：无', { exact: true }).waitFor();
+        expect(reads).toEqual(beforeDialog);
+        await page.clock.setFixedTime(new Date(now + 21_000));
+        const reread = pinnedVersion();
+        await page.getByRole('button', { name: '关闭测试员工详情' }).click();
+        const resumed = await reread;
+        expect(resumed.ok()).toBe(true);
+        expect(new URL(resumed.url()).searchParams.get('versionId')).toBe(
+          figureV1Id,
+        );
+        expect(await values()).toEqual(original);
+        await mentions.click();
+        await page.getByText('科研提及：材料科研', { exact: true }).waitFor();
+
+        const handlers = createScienceReviewBoardHandlers({
+          memberContext: async () => memberUser.context,
+          async reauthorizeBoard(context, input, signal) {
+            const revoked = await fixture.db<{ id: string }[]>`
+              update allrice_memberships set active=false
+              where organization_id=${memberUser.organizationId}
+                and user_id=${memberUser.user.id}
+                and active
+              returning id`;
+            revokedMemberships.push(...revoked.map(({ id }) => id));
+            return reauthorizeScienceBoard(context, input, signal, fixture.db);
+          },
+        });
+        await page.route('**/science/bundles?*', async (route) => {
+          const request = route.request();
+          const denied = await handlers.listBundles(
+            new Request(request.url(), { headers: request.headers() }),
+            {
+              params: Promise.resolve({
+                panelEmployeeInstanceId: empEnabled.id,
+              }),
+            },
+          );
+          expect(denied.status).toBe(403);
+          expect(denied.headers.get('x-allrice-panel-access-loss')).toBe(
+            'workspace',
+          );
+          await route.fulfill({
+            status: denied.status,
+            headers: Object.fromEntries(denied.headers),
+            body: await denied.text(),
+          });
+        });
+        const beforeRevocation = reads.filter((path) =>
+          path.includes('/industry-packs'),
+        );
+        await page.getByRole('button', { name: '刷新科研评审板' }).click();
+        await page.getByText(/确认你仍有权访问此员工/).waitFor();
+        expect(await form.count()).toBe(0);
+        await mentions.click();
+        await page.getByText('科研提及：无', { exact: true }).waitFor();
+        expect(
+          reads.filter((path) => path.includes('/industry-packs')),
+        ).toEqual(beforeRevocation);
+      } finally {
+        releaseVersionRefresh.resolve();
+        await page.close();
+        if (revokedMemberships.length)
+          await fixture.db`update allrice_memberships set active=true
+            where id in ${fixture.db(revokedMemberships)}`;
+      }
+    });
+
+    it('rechecks a re-enabled pack on reopen without reading while closed', async () => {
+      const packs = await listMeIndustryPacks(
+        memberUser.context,
+        memberUser.workspaceId,
+        {},
+        fixture.db,
+      );
+      const page = await browser.newPage();
+      let rejectBoard = false;
+      let packReads = 0;
+      try {
+        await page.context().addCookies([
+          {
+            name: 'fixture_session',
+            value: memberUser.session.token,
+            url: origin,
+          },
+        ]);
+        await page.route('**/api/v1/me/industry-packs?*', (route) => {
+          packReads++;
+          return route.fulfill({ json: packs });
+        });
+        await page.route('**/science/bundles?*', (route) =>
+          rejectBoard
+            ? route.fulfill({
+                status: 403,
+                headers: {
+                  'x-allrice-panel-access-loss': 'employee',
+                  [scienceReviewPackDisabledHeader]: '1',
+                },
+                json: { error: { message: '材料科研能力包已停止' } },
+              })
+            : route.continue(),
+        );
+        await page.goto(`${origin}/?pack-feature`);
+        const board = page.getByRole('heading', { name: '科研评审板' });
+        const toggle = page.getByRole('button', { name: '切换侧栏' });
+        for (const notifyPage of [true, false]) {
+          await board.waitFor();
+          rejectBoard = true;
+          await page.getByRole('button', { name: '刷新科研评审板' }).click();
+          await page.getByText('当前员工未启用材料科研能力包').waitFor();
+          await toggle.click();
+          await page
+            .getByText('当前员工未启用材料科研能力包')
+            .waitFor({ state: 'hidden' });
+          const before = packReads;
+          rejectBoard = false;
+          if (notifyPage) {
+            await page.evaluate(async () => {
+              window.dispatchEvent(new Event('allrice:industry-pack-changed'));
+              await new Promise<void>((resolve) =>
+                requestAnimationFrame(() =>
+                  requestAnimationFrame(() => resolve()),
+                ),
+              );
+            });
+          }
+          expect(packReads).toBe(before);
+          await toggle.click();
+          await board.waitFor();
+          expect(packReads).toBe(before + 1);
+        }
+      } finally {
+        await page.close();
+      }
+    });
 
     it('keeps the last pack state on refresh and clears it on access loss', async () => {
       const packs = await listMeIndustryPacks(

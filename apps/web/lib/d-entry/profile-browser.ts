@@ -1,6 +1,7 @@
 import { borrowPageMux, type NativePageSocket } from './page-mux-client';
 import {
   DEntryPageBorrowSchema,
+  isDEntryBrowserRead,
   DEntryPageSwitchResultSchema,
   DEntryPageUnarySchema,
   DEntryProfileBootstrapSchema,
@@ -52,24 +53,6 @@ export const dEntryNativeRequestEnvelope = z.strictObject({
   rpcId: z.string(),
   payload: z.strictObject({ args: z.record(z.string(), z.unknown()) }),
 });
-// These published methods are reads even though Typert uses HTTP POST.
-const readOnlyMethods = new Set([
-  'settings/describe',
-  'dynamicCordisRunner/inventory',
-  'session/list',
-  'session/modelCatalog',
-  'session/attachment',
-  'session/page',
-  'session/projections',
-  'commands/list',
-  'skills/list',
-  'agentPresets/list',
-  'permissionPresets/catalog',
-  'schedule/list',
-  'schedule/catalog',
-  'schedule/history',
-  'terminal/list',
-]);
 const settledReply = z.object({
   type: z.literal('server-response'),
   rpcId: z.string(),
@@ -564,7 +547,7 @@ export function nativeProfileDocument(
                 ? ++scheduleRead
                 : undefined;
             writes.assertWritable();
-            const settle = readOnlyMethods.has(request.method)
+            const settle = isDEntryBrowserRead(request.method)
               ? undefined
               : writes.begin();
             let confirmed = false;

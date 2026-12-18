@@ -27,7 +27,12 @@ export function bindEmployeeTeamDisplay(
   ctx: Context,
   port: Pick<
     EmployeeAccountWorkbenchPort,
-    'getDirectory' | 'subscribeDirectory'
+    | 'getDirectory'
+    | 'subscribeDirectory'
+    | 'signal'
+    | 'accountId'
+    | 'loginSessionId'
+    | 'queryReadAuthority'
   >,
   selection: EmployeeAccountSelection,
   read: (
@@ -43,7 +48,6 @@ export function bindEmployeeTeamDisplay(
     ),
   );
   const listeners = new Set<() => void>();
-  const workbench = window.__ALLRICE_ACCOUNT_WORKBENCH__;
   let authority: AbortSignal | undefined;
   let selected: EmployeeAccountActiveRoot | null = null;
   let reading: AbortController | undefined;
@@ -75,9 +79,9 @@ export function bindEmployeeTeamDisplay(
     if (
       !workspace ||
       workspace.workspaceId !== target.workspaceId ||
-      !workbench?.accountId ||
-      !workbench.loginSessionId ||
-      workbench.signal.aborted ||
+      !port.accountId ||
+      !port.loginSessionId ||
+      port.signal.aborted ||
       ctx.layout.panelInfo.getSnapshot().activePanelId !== null
     )
       return;
@@ -85,8 +89,8 @@ export function bindEmployeeTeamDisplay(
     const session = workspace.sessions.find(({ id }) => id === target.threadId);
     if (!employee || !session) return;
     return JSON.stringify([
-      workbench.accountId,
-      workbench.loginSessionId,
+      port.accountId,
+      port.loginSessionId,
       target.organizationId,
       target.personId,
       target.workspaceId,
@@ -107,7 +111,7 @@ export function bindEmployeeTeamDisplay(
     if (owner !== selected || owner.signal.aborted || reading) return;
     window.clearTimeout(retryTimer);
     authority?.removeEventListener('abort', withdraw);
-    authority = workbench?.queryReadAuthority?.() ?? workbench?.signal;
+    authority = port.queryReadAuthority?.() ?? port.signal;
     if (authority?.aborted) {
       withdraw();
       return;

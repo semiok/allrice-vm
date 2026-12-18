@@ -1,4 +1,7 @@
-import { sameDEntryIdentity } from '@allrice/contracts';
+import {
+  sameDEntryIdentity,
+  type DEntryDescribedEndpoint,
+} from '@allrice/contracts';
 import type {
   RemoteAccessBinding,
   RemoteAccessPolicy,
@@ -24,14 +27,14 @@ export const readEndpoints = [
   'session/follow',
   'session/projections',
   'skills/list',
-] as const;
+] as const satisfies readonly DEntryDescribedEndpoint[];
 export const writeEndpoints = [
   'session/prompt',
   'session/updateQueue',
   'session/cancel',
   'session/rename',
   'session/selectModel',
-] as const;
+] as const satisfies readonly DEntryDescribedEndpoint[];
 const readRole: RemoteAccessRole<'session'> = {
   name: 'allrice-current-session-read',
   resource: 'session',

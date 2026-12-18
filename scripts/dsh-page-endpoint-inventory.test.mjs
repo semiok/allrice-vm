@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest';
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DSH_INSTALLED_DISTRIBUTION } from '../packages/contracts/src/dsh-distribution.generated.ts';
@@ -7,6 +7,7 @@ import { sensitivePageCapability } from '../packages/d-entry-principal/src/page-
 import {
   addedSensitivePageEndpoints,
   collectPageEndpoints,
+  checkWorkbenchEndpointMetadata,
 } from './dsh-page-endpoint-inventory.mjs';
 
 const endpoint = (namespace, method, service = namespace) => ({
@@ -46,6 +47,21 @@ it('reads public generated metadata for the pinned release while old store entri
   } finally {
     await rm(store, { recursive: true, force: true });
   }
+});
+
+it('binds workbench codec descriptions to exact package and mode', async () => {
+  const baseline = await readFile(
+    new URL('./dsh-page-endpoints-baseline.tsv', import.meta.url),
+    'utf8',
+  );
+  const rows = baseline.trimEnd().split('\n').slice(1);
+  expect(() => checkWorkbenchEndpointMetadata(rows)).not.toThrow();
+  const changed = rows.map((row) =>
+    row.includes('\tsession/follow\t') ? row.replace(/stream$/u, 'unary') : row,
+  );
+  expect(() => checkWorkbenchEndpointMetadata(changed)).toThrow(
+    'Missing or changed DSH codec for session/follow',
+  );
 });
 
 it('groups new methods by managed DSH capability and leaves the peer snapshot and ordinary verbs available', () => {

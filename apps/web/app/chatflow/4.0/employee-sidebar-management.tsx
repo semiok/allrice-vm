@@ -273,6 +273,7 @@ export function useEmployeeSidebarManagement(
       : archive,
     showArchive,
     dialogOpen: showArchive || !!details || archive.dialogOpen,
+    inspectedEmployeeId: details?.instanceId,
     openArchive: () => setShowArchive(true),
     openDetails: (instanceId: string, returnFocus?: HTMLButtonElement) => {
       if (isCurrentAccount()) setInspection({ scope, instanceId, returnFocus });

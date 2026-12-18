@@ -10,6 +10,7 @@ window.__ModuleLoader__.load({
       'theme',
       'slots',
       'allriceEmployeeAccountSelection',
+      'allriceWorkbenchQueries',
     ],
     apply(ctx) {
       const { target, workbench, events, directoryListeners, roster } =
@@ -125,6 +126,13 @@ window.__ModuleLoader__.load({
         );
       });
       Object.assign(window.__delegationNavigation, {
+        setWorkspaceAccess(allowed) {
+          const { document } = ctx.allriceWorkbenchQueries;
+          const { workspaceId } = workbench.getDirectory().workspace;
+          const scope = { workspaceId };
+          if (allowed) document.clearDenied(scope);
+          else document.denyScope('workspace', scope);
+        },
         attachments() {
           return ctx.slots
             .entries('conversation.input.attachments')

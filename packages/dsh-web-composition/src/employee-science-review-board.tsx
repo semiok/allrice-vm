@@ -63,6 +63,7 @@ import type {
 import { VocationalSkillRequestError } from './employee-vocational-skills-http';
 import { exampleInsertion } from './employee-plugin-example-insertion';
 import {
+  evictIndustryPacksForScope,
   findEnabledSciencePack,
   invalidateIndustryPackCache,
   peekCachedIndustryPacks,
@@ -2532,6 +2533,7 @@ export interface ScienceReviewBoardViewProps {
   navigationRevision?: number;
   deliveryTabId?: string;
   tabLifetime?: AbortSignal;
+  readable?: boolean;
   rasterUrlResolver?: (
     version: ScienceBundleVersionClient,
   ) => string | undefined;
@@ -2568,6 +2570,7 @@ function ScienceReviewBoardContent({
   navigationRevision,
   deliveryTabId,
   tabLifetime,
+  readable = true,
   rasterUrlResolver,
   onInsertDraft,
   onAccessLost,
@@ -2637,9 +2640,14 @@ function ScienceReviewBoardContent({
   const [checkedAnnotationIds, setCheckedAnnotationIds] = useState<
     readonly string[]
   >([]);
-  const [composerDraft, setComposerDraft] = useState<ComposerDraftState | null>(
-    null,
-  );
+  const [editing, setComposerDraft] = useState<
+    (ComposerDraftState & { versionId: string }) | null
+  >(null);
+  const editingVersion = useRef<string | undefined>(undefined);
+  const clearComposerDraft = useCallback(() => {
+    editingVersion.current = undefined;
+    setComposerDraft(null);
+  }, []);
   const [composerBusy, setComposerBusy] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
 
@@ -2703,36 +2711,39 @@ function ScienceReviewBoardContent({
     );
   });
 
-  const handleClientError = useCallback((err: unknown) => {
-    if (revoked.current) return;
-    if (err instanceof DOMException && err.name === 'AbortError') return;
-    if (err instanceof ScienceReviewBoardClientError) {
-      const itemRevoked = err.accessLoss === 'item';
-      const scopeRevoked =
-        !itemRevoked &&
-        (err.status === 401 || err.status === 403 || err.accessLoss !== null);
-      if (scopeRevoked || itemRevoked || err.status === 404) {
-        setLoadingList(false);
-        setListData(null);
-        setBundles([]);
-        setNextCursor(null);
-        setSelectedSeriesId(null);
-        setSeriesData(null);
-        setComposerDraft(null);
+  const handleClientError = useCallback(
+    (err: unknown) => {
+      if (revoked.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (err instanceof ScienceReviewBoardClientError) {
+        const itemRevoked = err.accessLoss === 'item';
+        const scopeRevoked =
+          !itemRevoked &&
+          (err.status === 401 || err.status === 403 || err.accessLoss !== null);
+        if (scopeRevoked || itemRevoked || err.status === 404) {
+          setLoadingList(false);
+          setListData(null);
+          setBundles([]);
+          setNextCursor(null);
+          setSelectedSeriesId(null);
+          setSeriesData(null);
+          clearComposerDraft();
+        }
+        if (scopeRevoked) {
+          revoked.current = true;
+          onAccessLostRef.current?.(
+            err.accessLoss ?? (err.status === 401 ? 'login' : 'unavailable'),
+          );
+        }
+        setBoardError(err.message);
+        return;
       }
-      if (scopeRevoked) {
-        revoked.current = true;
-        onAccessLostRef.current?.(
-          err.accessLoss ?? (err.status === 401 ? 'login' : 'employee'),
-        );
-      }
-      setBoardError(err.message);
-      return;
-    }
-    setBoardError(
-      err instanceof Error ? err.message : '加载科研评审板失败，请稍后重试。',
-    );
-  }, []);
+      setBoardError(
+        err instanceof Error ? err.message : '加载科研评审板失败，请稍后重试。',
+      );
+    },
+    [clearComposerDraft],
+  );
 
   useLayoutEffect(
     () =>
@@ -2743,7 +2754,7 @@ function ScienceReviewBoardContent({
   );
 
   useEffect(() => {
-    if (revoked.current) return;
+    if (!readable || revoked.current) return;
     const controller = new AbortController();
     const requestScope = scopeRef.current;
     setBoardError(null);
@@ -2792,6 +2803,7 @@ function ScienceReviewBoardContent({
     threadId,
     initialSeriesId,
     warm,
+    readable,
     reloadNonce,
     handleClientError,
   ]);
@@ -2800,26 +2812,42 @@ function ScienceReviewBoardContent({
   const requestedVersion =
     selectedSeriesId === initialSeriesId ? initialVersionId : undefined;
   useEffect(() => {
+    if (!readable || revoked.current) return;
     if (!selectedSeriesId) {
       setSeriesData(null);
       return;
     }
     const controller = new AbortController();
     setLoadingSeries(seriesDataRef.current?.seriesId !== selectedSeriesId);
-    const pendingSeries = cache.readSeries(
-      scopeRef.current,
-      selectedSeriesId,
-      controller.signal,
-      {
-        ...(threadId ? { threadId } : {}),
-        versionId: requestedVersion,
-        bypassCache: warm || reloadNonce > 0,
-      },
-    );
-    const authority = cache.getScopeSignal();
-    void pendingSeries
-      .then((res) => {
+    const seriesId = selectedSeriesId;
+    async function loadSeries() {
+      let requested = editingVersion.current ?? requestedVersion;
+      while (!controller.signal.aborted) {
+        const pending = cache.readSeries(
+          scopeRef.current,
+          seriesId,
+          controller.signal,
+          {
+            ...(threadId ? { threadId } : {}),
+            versionId: requested,
+            bypassCache: warm || reloadNonce > 0,
+          },
+        );
+        const authority = cache.getScopeSignal();
+        const res = await pending;
         if (controller.signal.aborted || authority.aborted) return;
+        const editingId = editingVersion.current;
+        if (
+          editingId &&
+          !res.versions.some(({ versionId }) => versionId === editingId)
+        ) {
+          // Editing can start while the refresh is still reading the version
+          // window. Keep the shown snapshot until the edited version is read.
+          if (requested === editingId)
+            throw new Error('暂时无法核对批注所用的图谱版本。');
+          requested = editingId;
+          continue;
+        }
         setSeriesData(res);
         const ascending = [...res.versions].sort(
           (a, b) => a.version - b.version,
@@ -2829,6 +2857,7 @@ function ScienceReviewBoardContent({
         const previous =
           ascending.length >= 2 ? ascending[ascending.length - 2] : null;
         setActiveVersionId((prev) => {
+          if (editingId) return editingId;
           if (prev && ascending.some((v) => v.versionId === prev)) {
             return prev;
           }
@@ -2844,7 +2873,10 @@ function ScienceReviewBoardContent({
           }
           return previous?.versionId ?? null;
         });
-      })
+        return;
+      }
+    }
+    void loadSeries()
       .catch((error) => {
         if (!controller.signal.aborted) handleClientError(error);
       })
@@ -2859,6 +2891,7 @@ function ScienceReviewBoardContent({
     requestedVersion,
     threadId,
     warm,
+    readable,
     reloadNonce,
     handleClientError,
   ]);
@@ -2885,6 +2918,8 @@ function ScienceReviewBoardContent({
       (requestedVersion === activeVersionId ? undefined : latestVersion)
     );
   }, [sortedVersions, activeVersionId, latestVersion, requestedVersion]);
+  const composerDraft =
+    editing?.versionId === activeVersion?.versionId ? editing : null;
 
   const firstPeakId =
     activeVersion?.preview.characterization?.peaks[0]?.id ?? null;
@@ -2946,7 +2981,7 @@ function ScienceReviewBoardContent({
   }
 
   const handleLoadMore = async () => {
-    if (!nextCursor || loadingMore) return;
+    if (!readable || !nextCursor || loadingMore) return;
     const action = beginActionController();
     setLoadingMore(true);
     try {
@@ -2978,13 +3013,18 @@ function ScienceReviewBoardContent({
   };
 
   const refreshBoard = () => {
+    if (!readable) return;
     abortAllActions();
     setLoadingMore(false);
     setReloadNonce((n) => n + 1);
   };
 
   const openComposer = useCallback(
-    (draft: ComposerDraftState, triggerElement?: HTMLElement | null) => {
+    (
+      versionId: string,
+      draft: ComposerDraftState,
+      triggerElement?: HTMLElement | null,
+    ) => {
       const activeEl =
         typeof document !== 'undefined' &&
         document.activeElement instanceof HTMLElement
@@ -2992,7 +3032,8 @@ function ScienceReviewBoardContent({
           : null;
       composerReturnFocusRef.current = triggerElement ?? activeEl;
       setComposerError(null);
-      setComposerDraft(draft);
+      editingVersion.current = versionId;
+      setComposerDraft({ ...draft, versionId });
     },
     [],
   );
@@ -3011,7 +3052,9 @@ function ScienceReviewBoardContent({
         drawTool={canDraw ? drawTool : 'browse'}
         selectedAnnotationId={selectedAnnotationId}
         onSelectAnnotation={setSelectedAnnotationId}
-        onDraftAnchor={(anchor) => openComposer({ anchor, body: '' })}
+        onDraftAnchor={(anchor) =>
+          openComposer(version.versionId, { anchor, body: '' })
+        }
       />
     ) : (
       <p role="status" className={css.emptyBody}>
@@ -3027,6 +3070,7 @@ function ScienceReviewBoardContent({
       ? undefined
       : activeVersion.preview.characterization?.peaks[0];
     openComposer(
+      activeVersion.versionId,
       {
         anchor: firstPeak
           ? {
@@ -3044,7 +3088,7 @@ function ScienceReviewBoardContent({
   };
 
   const closeComposerAndRestoreFocus = useCallback(() => {
-    setComposerDraft(null);
+    clearComposerDraft();
     setComposerError(null);
     const target = composerReturnFocusRef.current ?? formTriggerRef.current;
     composerReturnFocusRef.current = null;
@@ -3053,10 +3097,10 @@ function ScienceReviewBoardContent({
     } else {
       formTriggerRef.current?.focus();
     }
-  }, []);
+  }, [clearComposerDraft]);
 
   const handleSaveAnnotation = async () => {
-    if (!activeVersion || !composerDraft || composerBusy) return;
+    if (!readable || !activeVersion || !composerDraft || composerBusy) return;
     const parsedAnchor = ScienceAnnotationAnchorSchema.safeParse(
       composerDraft.anchor,
     );
@@ -3089,7 +3133,7 @@ function ScienceReviewBoardContent({
         action.controller.signal,
       );
       if (!action.isCurrent()) return;
-      setComposerDraft(null);
+      clearComposerDraft();
       setStatusNotice({
         tone: 'neutral',
         title: '批注已保存',
@@ -3119,6 +3163,7 @@ function ScienceReviewBoardContent({
 
   const handleMarkAddressed = async (annotation: ScienceAnnotationClient) => {
     if (
+      !readable ||
       !activeVersion ||
       !latestVersion ||
       latestVersion.version <= activeVersion.version ||
@@ -3156,6 +3201,7 @@ function ScienceReviewBoardContent({
 
   const handleInsertRevisionDraft = async () => {
     if (
+      !readable ||
       !activeVersion ||
       activeVersion.versionId !== latestVersion?.versionId ||
       checkedAnnotationIds.length === 0 ||
@@ -3235,7 +3281,7 @@ function ScienceReviewBoardContent({
             key={receipt?.id}
             receipt={receipt}
             recheck={
-              activeVersion && seriesData && receipt
+              readable && activeVersion && seriesData && receipt
                 ? (entries, signal) =>
                     cache.recheckCitations(
                       scopeRef.current,
@@ -3272,7 +3318,7 @@ function ScienceReviewBoardContent({
               onClick={() => {
                 setSelectedSeriesId(item.seriesId);
                 setActiveVersionId(item.latestVersionId);
-                setComposerDraft(null);
+                clearComposerDraft();
               }}
             >
               <span className={css.bundleChipText} title={item.title}>
@@ -3313,7 +3359,7 @@ function ScienceReviewBoardContent({
                 aria-pressed={ver.versionId === activeVersion.versionId}
                 onClick={() => {
                   setActiveVersionId(ver.versionId);
-                  setComposerDraft(null);
+                  clearComposerDraft();
                 }}
               >
                 v{ver.version}
@@ -3532,7 +3578,7 @@ function ScienceReviewBoardContent({
                   selectedAnnotationId={selectedAnnotationId}
                   onSelectAnnotation={setSelectedAnnotationId}
                   onDraftAnchor={(anchor) => {
-                    openComposer({ anchor, body: '' });
+                    openComposer(activeVersion.versionId, { anchor, body: '' });
                   }}
                 />
               ) : (
@@ -3550,7 +3596,7 @@ function ScienceReviewBoardContent({
                   selectedAnnotationId={selectedAnnotationId}
                   onSelectAnnotation={setSelectedAnnotationId}
                   onDraftAnchor={(anchor) => {
-                    openComposer({ anchor, body: '' });
+                    openComposer(activeVersion.versionId, { anchor, body: '' });
                   }}
                 />
               )}
@@ -3569,7 +3615,12 @@ function ScienceReviewBoardContent({
                   draft={composerDraft}
                   busy={composerBusy}
                   error={composerError}
-                  onChange={setComposerDraft}
+                  onChange={(draft) =>
+                    setComposerDraft({
+                      ...draft,
+                      versionId: activeVersion.versionId,
+                    })
+                  }
                   onSubmit={() => void handleSaveAnnotation()}
                   onCancel={closeComposerAndRestoreFocus}
                 />
@@ -3594,6 +3645,7 @@ function ScienceReviewBoardContent({
                         );
                         if (!ch || !peak) return;
                         openComposer(
+                          activeVersion.versionId,
                           {
                             anchor: {
                               kind: 'peak',
@@ -3827,13 +3879,26 @@ declare module '@deepseek-ai/cordis' {
 
 export function bindEmployeeScienceReviewBoard(
   ctx: Context,
-  workbench: EmployeeAccountWorkbenchPort,
+  workbench: Pick<
+    EmployeeAccountWorkbenchPort,
+    'signal' | 'loginSessionId' | 'subscribeDirectory'
+  > & {
+    getDirectory?(): Pick<
+      NonNullable<ReturnType<EmployeeAccountWorkbenchPort['getDirectory']>>,
+      'workspace'
+    > | null;
+    queryReadAuthority?(): AbortSignal | undefined;
+    isVisible?(): boolean;
+  },
   selection: EmployeeAccountSelection,
 ) {
   const lifetime = new AbortController();
   const active = AbortSignal.any([workbench.signal, lifetime.signal]);
   const editors = new Map<SessionIdOf, InputDockActions>();
   const packListeners = new Set<() => void>();
+  const visibleReaders = new Set<{ view: EmployeeAccountActiveRoot }>();
+  const isReadingView = (view: EmployeeAccountActiveRoot | null) =>
+    view !== null && [...visibleReaders].some((reader) => reader.view === view);
   let packVersion = 0;
   let readAuthority: AbortSignal | undefined;
   // One request per five-part authorization scope. Changing threads within
@@ -3842,7 +3907,9 @@ export function bindEmployeeScienceReviewBoard(
   let employeeVersion: string | undefined;
   let workspaceWritable: boolean | undefined;
   let packController: AbortController | undefined;
-  let packRead: 'failed' | 'denied' | undefined;
+  let packRead: 'failed' | 'denied' | 'disabled' | undefined;
+  let mayRead = false;
+  let lastTarget: EmployeeAccountActiveRoot['root']['target'] | undefined;
 
   const notifyPackState = () => {
     packVersion += 1;
@@ -3866,6 +3933,13 @@ export function bindEmployeeScienceReviewBoard(
   function syncScope(
     reason: 'scope' | 'directory' | 'pack' | 'open' = 'scope',
   ) {
+    const visible = workbench.isVisible?.() !== false;
+    const visibilityChanged = mayRead !== visible;
+    mayRead = visible;
+    if (!visible) {
+      packController?.abort();
+      packController = undefined;
+    }
     const signal = workbench.queryReadAuthority?.();
     const authorityChanged = signal !== readAuthority;
     if (authorityChanged) {
@@ -3877,8 +3951,9 @@ export function bindEmployeeScienceReviewBoard(
     }
     if (signal?.aborted) return onAuthorityAbort();
     const view = selection.getSnapshot();
-    if (view && panelQueries?.isDenied(view.root.target))
+    if (panelQueries?.isDenied(view?.root.target ?? lastTarget ?? {}))
       return onAuthorityAbort();
+    if (view) lastTarget = view.root.target;
     const pScope =
       view && !view.signal.aborted && !active.aborted
         ? packScopeFromView(view, workbench.loginSessionId)
@@ -3901,7 +3976,13 @@ export function bindEmployeeScienceReviewBoard(
       reason === 'pack' ||
       grantChanged ||
       (reason === 'directory' && !workbench.getDirectory);
-    if (!scopeChanged && !authorityChanged && !refresh && reason !== 'open')
+    if (
+      !scopeChanged &&
+      !authorityChanged &&
+      !visibilityChanged &&
+      !refresh &&
+      reason !== 'open'
+    )
       return;
     if (scopeChanged || authorityChanged || grantChanged) {
       packController?.abort();
@@ -3915,9 +3996,13 @@ export function bindEmployeeScienceReviewBoard(
     if (refresh) {
       packController?.abort();
       packController = undefined;
+      if (packRead !== 'denied') packRead = undefined;
     }
     if (
       !pScope ||
+      !isReadingView(view) ||
+      !visible ||
+      packRead === 'denied' ||
       packController ||
       (!refresh && peekCachedIndustryPacks(pScope))
     ) {
@@ -3958,14 +4043,18 @@ export function bindEmployeeScienceReviewBoard(
     notifyPackState();
   }
 
-  function onAuthorityAbort() {
+  function withdrawPack(state: 'denied' | 'disabled') {
     packController?.abort();
     packController = undefined;
-    if (packRead === 'denied') return;
-    packRead = 'denied';
+    if (packRead === state) return;
+    packRead = state;
     sharedScienceReviewBoardCache.switchScope(null);
     switchIndustryPackScope(null);
     notifyPackState();
+  }
+
+  function onAuthorityAbort() {
+    withdrawPack('denied');
   }
 
   function retryPackRead(
@@ -3974,6 +4063,7 @@ export function bindEmployeeScienceReviewBoard(
   ) {
     if (
       view &&
+      isReadingView(view) &&
       packRead === 'failed' &&
       !readAuthority?.aborted &&
       activeViewForSession(sessionId) === view
@@ -4011,18 +4101,24 @@ export function bindEmployeeScienceReviewBoard(
     const cached =
       fresh ?? (packScope && peekCachedIndustryPacks(packScope, true));
     useEffect(() => {
-      if (
-        active &&
-        view &&
-        !fresh &&
-        !packController &&
-        !packRead &&
-        activeViewForSession(sessionId) === view
-      ) {
-        syncScope('open');
-      }
-    }, [active, sessionId, selected]);
-    if (!view) return { view, status: 'loading' };
+      if (!active || !view || activeViewForSession(sessionId) !== view) return;
+      const reader = { view };
+      visibleReaders.add(reader);
+      queueMicrotask(() => {
+        if (visibleReaders.has(reader) && !packRead) syncScope('open');
+      });
+      return () => {
+        visibleReaders.delete(reader);
+        if (packRead === 'disabled' && visibleReaders.size === 0)
+          packRead = undefined;
+        if (!isReadingView(selection.getSnapshot())) {
+          packController?.abort();
+          packController = undefined;
+        }
+      };
+    }, [active, sessionId, selected, view]);
+    if (!view) return { view, status: denied ? 'failed' : 'loading' };
+    if (packRead === 'disabled') return { view, status: 'disabled' };
     if (!cached)
       return {
         view,
@@ -4049,7 +4145,8 @@ export function bindEmployeeScienceReviewBoard(
       const offSelection = selection.subscribe(() => syncScope());
       const offPanelAccess = panelQueries?.subscribeAccess(() => {
         const view = selection.getSnapshot();
-        if (panelQueries.isDenied(view?.root.target ?? {})) onAuthorityAbort();
+        if (panelQueries.isDenied(view?.root.target ?? lastTarget ?? {}))
+          onAuthorityAbort();
       });
       const offDirectory = workbench.subscribeDirectory(() =>
         syncScope('directory'),
@@ -4085,6 +4182,11 @@ export function bindEmployeeScienceReviewBoard(
       }: PropsRuntime<'sidebar.right.pane.tab'>) {
         const { tab } = useTabInfo();
         const { view, status } = useSessionSciencePack(sessionId, tab.visible);
+        const readable = useSyncExternalStore(
+          workbench.subscribeDirectory,
+          () => workbench.isVisible?.() !== false,
+          () => false,
+        );
         // Retry only on open, never as a reaction to a failed response.
         useEffect(() => {
           if (tab.visible) retryPackRead(sessionId, view);
@@ -4114,6 +4216,7 @@ export function bindEmployeeScienceReviewBoard(
             if (
               !currentView ||
               !view ||
+              workbench.isVisible?.() === false ||
               !sameActiveTarget(currentView.root.target, view.root.target)
             ) {
               return {
@@ -4144,11 +4247,32 @@ export function bindEmployeeScienceReviewBoard(
           [sessionId, view],
         );
 
-        const handleAccessLost = useCallback((reason: string | null) => {
-          if (reason !== null) return onAuthorityAbort();
-          sharedScienceReviewBoardCache.switchScope(null);
-          notifyPackState();
-        }, []);
+        const handleAccessLost = useCallback(
+          (reason: string | null) => {
+            if (
+              !view ||
+              selection.getSnapshot() !== view ||
+              view.signal.aborted
+            )
+              return;
+            if (reason === null) {
+              sharedScienceReviewBoardCache.switchScope(null);
+              notifyPackState();
+              return;
+            }
+            evictIndustryPacksForScope(
+              packScopeFromView(view, workbench.loginSessionId),
+            );
+            if (
+              reason === 'login' ||
+              reason === 'workspace' ||
+              reason === 'employee'
+            )
+              panelQueries?.denyScope(reason, view.root.target);
+            withdrawPack(reason === 'pack' ? 'disabled' : 'denied');
+          },
+          [view],
+        );
 
         if (!tab.visible || parsed?.sessionId !== sessionId) return null;
         if (status === 'failed') {
@@ -4214,6 +4338,7 @@ export function bindEmployeeScienceReviewBoard(
             }
             deliveryTabId={tab.id}
             tabLifetime={tab.signal}
+            readable={readable}
             rasterUrlResolver={resolveRasterUrl}
             onInsertDraft={handleInsertDraft}
             onAccessLost={handleAccessLost}
@@ -4255,6 +4380,7 @@ export function bindEmployeeScienceReviewBoard(
         offPackChanges();
         readAuthority?.removeEventListener('abort', onAuthorityAbort);
         editors.clear();
+        visibleReaders.clear();
         lifetime.abort();
         active.removeEventListener('abort', onAuthorityAbort);
       });

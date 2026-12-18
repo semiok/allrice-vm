@@ -7,6 +7,7 @@ import {
   configuredCloudCommandRuntimeLimits,
   runtimeFeatureEnabled,
   projectDEntryModelHistory,
+  scienceReviewPackDisabledHeader,
 } from '@allrice/contracts';
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
@@ -23,6 +24,7 @@ import {
   DEntryA2WriteFrozenError,
   DEntryAccountBrowserRevoked,
   DEntryAccountPublicationSourceDenied,
+  ScienceReviewBoardError,
   explainDEntryAccountBrowserDenial,
   resolveProjectPreviewAccess,
   readServicePersonVmEmployeePortSlots,
@@ -169,6 +171,7 @@ export function handleDEntryBrowserHttp(
         );
       let status = accountRenewal || citationRecheck ? 503 : 403;
       let panelAccessLoss;
+      let packDisabled = false;
       if (scope && token) {
         if (error instanceof DEntryAccountBrowserRevoked) {
           if (citationRecheck) {
@@ -183,6 +186,14 @@ export function handleDEntryBrowserHttp(
                 ? 410
                 : 403;
           }
+        } else if (
+          citationRecheck &&
+          error instanceof ScienceReviewBoardError &&
+          error.code === 'pack_not_enabled'
+        ) {
+          status = 403;
+          panelAccessLoss = 'employee';
+          packDisabled = true;
         } else if (
           error instanceof DataAccessError &&
           error.code === 'authentication_required'
@@ -212,6 +223,7 @@ export function handleDEntryBrowserHttp(
           ...(panelAccessLoss && {
             'x-allrice-panel-access-loss': panelAccessLoss,
           }),
+          ...(packDisabled && { [scienceReviewPackDisabledHeader]: '1' }),
           ...(citationRecheck && status === 503 && { 'retry-after': '1' }),
         });
         nativeEnd();

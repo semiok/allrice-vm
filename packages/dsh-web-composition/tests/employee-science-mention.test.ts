@@ -101,6 +101,7 @@ function makeView(
   return {
     signal: new AbortController().signal,
     root: {
+      signal: new AbortController().signal,
       target: {
         organizationId: ORG_ID,
         workspaceId: WS_ID,
@@ -156,6 +157,7 @@ function setupMentionFixture(
     },
   };
 
+  const readAuthority = new AbortController().signal;
   const workbench = {
     principal: { organizationId: ORG_ID, personId: USER_ID },
     signal: new AbortController().signal,
@@ -164,7 +166,7 @@ function setupMentionFixture(
       directoryListeners.add(listener);
       return () => directoryListeners.delete(listener);
     },
-    queryReadAuthority: () => new AbortController().signal,
+    queryReadAuthority: () => readAuthority,
   } as unknown as EmployeeAccountWorkbenchPort;
 
   const native = {

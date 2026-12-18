@@ -1,4 +1,7 @@
-import { brandMediaPluginPublished } from '@allrice/contracts';
+import {
+  brandMediaPluginPublished,
+  isDEntryBrowserRead,
+} from '@allrice/contracts';
 import { parseRemoteStreamServerMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import {
   BrandMediaWorkspaceBootstrapResultSchema,
@@ -671,27 +674,6 @@ export function createAccountMuxSeats(
 
 type DedupedStartupEndpoint =
   'schedule/catalog' | 'session/modelCatalog' | 'settings/describe';
-
-// Read-only unary RPC methods published on this transport (matching profile-browser.ts).
-// Any endpoint outside this set is treated as a mutating write and immediately evicts
-// all startup read-only RPC dedupe entries.
-const STARTUP_READ_ONLY_METHODS = new Set<string>([
-  'settings/describe',
-  'dynamicCordisRunner/inventory',
-  'session/list',
-  'session/modelCatalog',
-  'session/attachment',
-  'session/page',
-  'session/projections',
-  'commands/list',
-  'skills/list',
-  'agentPresets/list',
-  'permissionPresets/catalog',
-  'schedule/list',
-  'schedule/catalog',
-  'schedule/history',
-  'terminal/list',
-]);
 
 // Short burst window for startup duplicate read-only RPC pairs (settings/describe,
 // session/modelCatalog, schedule/catalog) fired back-to-back across sibling mounts.
@@ -4498,7 +4480,7 @@ export function createAccountWorkbenchBrowser(
           typeof init.body !== 'string'
         )
           return Promise.resolve(new Response(null, { status: 403 }));
-        const isMutatingRpc = !STARTUP_READ_ONLY_METHODS.has(endpoint.data);
+        const isMutatingRpc = !isDEntryBrowserRead(endpoint.data);
         const finishRpcTiming = timing.onRpcStart(endpoint.data);
         const trackRpc = (
           task: Promise<Response>,

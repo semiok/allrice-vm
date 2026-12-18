@@ -1,26 +1,24 @@
 import { closeUpgradeTransports } from '../worker-shutdown.js';
-import { AsyncLocalStorage, AsyncResource } from 'node:async_hooks';
+import { AsyncResource } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
 import { on } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
-import {
+import type {
   BrandMediaAiRunSchema,
+  DEntryDelegationTeamSchema,
+  accountAttachmentQuerySchema,
+} from '@allrice/contracts';
+import {
   BrandMediaAiTicketSchema,
   BrandMediaWorkspaceBootstrapInputSchema,
-  BrandMediaWorkspaceBootstrapResultSchema,
   DEntryDelegationStatusRequestSchema,
-  DEntryDelegationStatusSchema,
-  DEntryDelegationStatusesSchema,
   DEntryDelegationTeamRequestSchema,
-  DEntryDelegationTeamSchema,
   DEntrySelectionInputSchema,
   DEntrySessionChangeResultSchema,
   DEntryTaskSteerSchema,
-  accountAttachmentBinary,
   accountAttachmentMaxBytes,
-  accountAttachmentQuerySchema,
   accountAttachmentRequestIdHeader,
   accountBootstrapSchema,
   accountBrowserPresenceCheckMs,
@@ -46,7 +44,6 @@ import {
   accountSteerQueuedSchema,
   type DEntryAccountBootstrap,
   type DEntryAccountDirectory,
-  type DEntryAccountHostKey,
   type DEntryModelDisclosure,
   type RequestContext,
   type BrandMediaAiTicket,
@@ -66,15 +63,8 @@ import {
   accountPublicationKindHeader,
   accountPublicationPeerHeader,
   accountPublicationStatusHeader,
-  dEntryDelegationTeamDigest,
-  dEntryAccountPublicationDigest,
   DEntryAccountPublicationSchema,
   authenticateSession,
-  BrandContentError,
-  ArtifactReviewError,
-  EmployeeInstanceError,
-  BrandMediaError,
-  EmployeeModuleError,
   assertDEntryCutoverOpen,
   DataAccessError,
   databaseErrorCode,
@@ -97,7 +87,6 @@ import {
   type DEntryAccountPublicationSource,
   type DEntryAccountPublicationTiming,
   waitForDEntryAccountRead,
-  ReferenceRuntimeError,
 } from '@allrice/database';
 import {
   createLinkedAbortSignal,
@@ -109,7 +98,6 @@ import {
   parseRemoteStreamServerMessage,
 } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import { remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol';
-import { TYPERT_REMOTE as SESSION_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import {
   clientRequestSchema,
   serverResponseSchema,
@@ -123,7 +111,6 @@ import {
   FollowPublicationUnavailable,
   sendDEntryHttpProblem,
 } from './http.js';
-import { accountResponseGuard } from '../native-web/account-response-guard.js';
 import { isAccountPreviewEndpoint } from '../native-web/account-workspace-preview.js';
 import type {
   AccountDelegationStatuses,
@@ -153,20 +140,40 @@ import {
   type AccountAttachmentBody,
 } from '../native-web/attachment-diagnostics.js';
 
+import {
+  parseAttachmentRoute,
+  prepareAttachmentReply,
+} from './account-workbench-routes/attachment.js';
+import {
+  brandMediaBootstrapFailure,
+  prepareBrandMediaAiReply,
+  prepareBrandMediaBootstrap,
+} from './account-workbench-routes/brand-media.js';
+import {
+  publicationCapture,
+  type CapturedPublication,
+  type PublicationOwner,
+} from './account-workbench-routes/publication-capture.js';
+import {
+  prepareAccountRpcReply,
+  sessionListResult,
+} from './account-workbench-routes/rpc.js';
+import { prepareTeamReply } from './account-workbench-routes/team.js';
+
+export {
+  captureDEntryAccountDelegationPublication,
+  captureDEntryAccountPublicationOwner,
+  captureDEntryAccountPublicationSource,
+  captureDEntryModelDisclosure,
+  hasDEntryAccountPublicationCapture,
+  requireDEntryAccountMutablePublication,
+} from './account-workbench-routes/publication-capture.js';
+export {
+  buildDEntryAccountDelegationTeamPublication,
+  type DEntryAccountDelegationTeamPublication,
+} from './account-workbench-routes/team.js';
+
 const prefix = '/internal/d-entry/account/';
-type PublicationOwner = Readonly<{ host: DEntryAccountHostKey; jobId: string }>;
-type CapturedPublication = {
-  owner?: PublicationOwner;
-  selection?: DEntryAccountPublicationSource;
-  sources: DEntryAccountPublicationSource[];
-  mutable?: true;
-  modelDisclosure?: DEntryModelDisclosure;
-  delegation?: NonNullable<DEntryAccountPublication['delegation']>;
-  delegationTeam?: NonNullable<DEntryAccountPublication['delegationTeam']>;
-  delegationBodySources?: DEntryAccountPublicationSource[];
-  teamPeerNativeSessionIds?: ReadonlySet<string>;
-};
-const publicationCapture = new AsyncLocalStorage<CapturedPublication>();
 type FrameClaim = (signal: AbortSignal) => Promise<
   | {
       deadline: number;
@@ -185,130 +192,6 @@ type ClaimTiming = {
   claimTransportMs?: number;
 };
 const navigationPublicationMs = 750;
-
-/** Comes from the carrier that the document verified, never a lookup of
- * whichever generation happens to own the VM when the reply is sent. */
-export function captureDEntryAccountPublicationOwner(
-  owner: PublicationOwner,
-  selection?: DEntryAccountPublicationSource,
-) {
-  const capture = publicationCapture.getStore();
-  if (!capture) return;
-  capture.owner = owner;
-  if (selection) capture.selection = selection;
-  else delete capture.selection;
-}
-
-export function captureDEntryAccountPublicationSource(
-  source: () => DEntryAccountPublicationSource,
-) {
-  publicationCapture.getStore()?.sources.push(source());
-}
-
-export function requireDEntryAccountMutablePublication() {
-  const capture = publicationCapture.getStore();
-  if (capture) capture.mutable = true;
-}
-
-export function captureDEntryModelDisclosure(
-  modelDisclosure: DEntryModelDisclosure,
-) {
-  const capture = publicationCapture.getStore();
-  if (!capture?.owner) throw denied();
-  capture.modelDisclosure = modelDisclosure;
-}
-
-export function hasDEntryAccountPublicationCapture() {
-  return publicationCapture.getStore()?.owner !== undefined;
-}
-
-export type DEntryAccountDelegationTeamPublication = Readonly<{
-  delegation: 'team' | 'team-with-grant';
-  sources: DEntryAccountPublicationSource[];
-  bodySources: DEntryAccountPublicationSource[];
-  delegationTeam?: NonNullable<DEntryAccountPublication['delegationTeam']>;
-  peerNativeSessionIds: ReadonlySet<string>;
-}>;
-
-export function buildDEntryAccountDelegationTeamPublication(
-  selected: DEntryAccountPublicationSource,
-  team: z.infer<typeof DEntryDelegationTeamSchema>,
-  options: { targetThreadId?: string; a2WriteOpen?: true } = {},
-): DEntryAccountDelegationTeamPublication {
-  const { targetThreadId, a2WriteOpen } = options;
-  const delegation: 'team' | 'team-with-grant' =
-    team.lead.threadId === selected.threadId ? 'team-with-grant' : 'team';
-  const selectedSource: DEntryAccountPublicationSource = {
-    employeeInstanceId: selected.employeeInstanceId,
-    threadId: selected.threadId,
-    nativeSessionId: selected.nativeSessionId,
-    ...(selected.nativeWorkspaceId !== undefined && {
-      nativeWorkspaceId: selected.nativeWorkspaceId,
-    }),
-    ...(a2WriteOpen && { a2WriteOpen: true as const }),
-  };
-  const toMemberSource = ({
-    workspaceId,
-    employeeInstanceId,
-    threadId,
-    nativeSessionId,
-  }: typeof team.lead): DEntryAccountPublicationSource => ({
-    delegationWorkspaceId: workspaceId,
-    employeeInstanceId,
-    threadId,
-    nativeSessionId,
-    ...(a2WriteOpen && { a2WriteOpen: true as const }),
-  });
-  const sources: DEntryAccountPublicationSource[] = [selectedSource];
-  if (team.lead.threadId !== selected.threadId)
-    sources.push(toMemberSource(team.lead));
-  const members = team.tasks.filter(
-    ({ threadId }) =>
-      threadId !== selected.threadId &&
-      threadId !== team.lead.threadId &&
-      (targetThreadId === undefined || threadId === targetThreadId),
-  );
-  if (
-    targetThreadId !== undefined &&
-    targetThreadId !== team.lead.threadId &&
-    !members.length
-  )
-    throw denied();
-  const delegationTeam = members.length
-    ? {
-        firstTaskId: (targetThreadId ? members[0] : team.tasks[0])!.id,
-        leadNativeSessionId: team.lead.nativeSessionId,
-        digest: dEntryDelegationTeamDigest(members),
-        ...(targetThreadId && { targetThreadId }),
-      }
-    : undefined;
-  const peerNativeSessionIds = new Set(
-    [team.lead, ...members]
-      .filter(({ threadId }) => threadId !== selected.threadId)
-      .map(({ nativeSessionId }) => nativeSessionId),
-  );
-  return {
-    delegation,
-    sources,
-    bodySources: targetThreadId ? [] : members.map(toMemberSource),
-    ...(delegationTeam && { delegationTeam }),
-    peerNativeSessionIds,
-  };
-}
-
-export function captureDEntryAccountDelegationPublication(
-  publication: DEntryAccountDelegationTeamPublication,
-) {
-  const capture = publicationCapture.getStore();
-  if (!capture) return;
-  capture.sources = [...publication.sources];
-  capture.delegation = publication.delegation;
-  capture.delegationTeam = publication.delegationTeam;
-  capture.delegationBodySources = publication.bodySources.length
-    ? [...publication.bodySources]
-    : undefined;
-  capture.teamPeerNativeSessionIds = publication.peerNativeSessionIds;
-}
 
 function browserPublication(
   context: RequestContext,
@@ -350,42 +233,6 @@ function browserPublication(
       }),
     sources,
   });
-}
-
-const sessionListResult =
-  SESSION_REMOTE.methods['session/list'].result.create();
-
-async function readSessionCatalog(
-  rpcId: string,
-  capture: CapturedPublication,
-  invoke: (recheck?: true) => Promise<Response>,
-) {
-  let proof = { ...capture, sources: [...capture.sources] };
-  let reply = await publicationCapture.run(proof, () => invoke());
-  let bytes: Buffer | undefined;
-  if (
-    reply.ok &&
-    reply.headers.get('content-type') === 'application/json' &&
-    !accountResponseGuard.has(reply)
-  ) {
-    bytes = Buffer.from(await reply.arrayBuffer());
-    const frame = serverResponseSchema.parse(
-      JSON.parse(bytes.toString('utf8')),
-    );
-    if (
-      frame.rpcId === rpcId &&
-      !frame.result.ok &&
-      frame.result.error.code === 'gateway/internal'
-    ) {
-      // Acquire a new catalog receipt using current authority. The failed
-      // read's sources cannot authorize publication of the new snapshot.
-      proof = { ...capture, sources: [...capture.sources] };
-      reply = await publicationCapture.run(proof, () => invoke(true));
-      bytes = undefined;
-    }
-  }
-  Object.assign(capture, proof);
-  return { reply, bytes };
 }
 
 async function writeObservedSessionList(
@@ -814,52 +661,6 @@ function writeJson(response: ServerResponse, body: string, status: number) {
     'cache-control': 'private, no-store',
   });
   response.end(body);
-}
-
-function brandMediaFailure(
-  cause: unknown,
-  requestId: string,
-  bootstrap = false,
-) {
-  const archived =
-    bootstrap &&
-    cause instanceof EmployeeInstanceError &&
-    cause.code === 'instance_archived';
-  if (
-    !archived &&
-    !(cause instanceof BrandMediaError || cause instanceof EmployeeModuleError)
-  )
-    throw cause;
-  const revoked =
-    cause instanceof EmployeeModuleError && cause.code === 'module_unavailable';
-  const status = revoked ? 403 : 409;
-  let code = revoked ? 'AUTHORIZATION_DENIED' : 'CONFLICT';
-  if (archived) code = 'EMPLOYEE_INSTANCE_ARCHIVED';
-  else if (bootstrap && !revoked && cause instanceof EmployeeModuleError)
-    code = 'VERSION_CONFLICT';
-  const messages: Record<string, string> = {
-    generation_busy: '该选题或稿件还有一项生成未结清。',
-    image_channel_unavailable:
-      '当前员工没有可用的受管配图渠道。请确认平台已启用配图，并使用已授权的 Codex 渠道。',
-    source_too_long: '稿件或参考资料超出单次生成的字数上限，请拆分后重试。',
-    source_text_unavailable:
-      '参考资料的正文暂不可读，请使用含可提取文字的文档或上传纯文本。',
-    source_unavailable: '原稿或参考资料已不可用，请重新选择。',
-    source_changed: '原稿或参考资料已更新，请核对最新版本。',
-    module_unavailable: '当前员工的品牌自媒体授权已撤回。',
-    instance_archived: 'AI 员工已归档，请恢复后继续。',
-  };
-  return {
-    status,
-    value: {
-      error: {
-        code,
-        message: messages[cause.code] ?? '选题或稿件已有更新，请刷新后重试。',
-        requestId,
-        retryable: false,
-      },
-    },
-  };
 }
 
 async function readBody(
@@ -1572,20 +1373,15 @@ export function createDEntryAccountWorkbenchHandlers(
       )
         throw new DataAccessError('authentication_required');
       if (attachmentRequestId) {
-        if (request.headers['content-type'] !== accountAttachmentBinary)
-          throw denied();
-        const url = new URL(pathname, 'http://worker.invalid');
-        if (url.pathname !== prefix + 'attachment') throw denied();
-        const params = Object.fromEntries(url.searchParams);
-        if (url.searchParams.size !== Object.keys(params).length)
-          throw denied();
         const {
           organizationId: organization,
           accountId,
           ...fields
-        } = accountAttachmentQuerySchema
-          .extend({ organizationId: UuidSchema, accountId: UuidSchema })
-          .parse(params);
+        } = parseAttachmentRoute(
+          pathname,
+          prefix + 'attachment',
+          request.headers['content-type'],
+        );
         const owner = dependencies.owner();
         if (!owner) throw unavailable();
         using budget = createLinkedAbortSignal([signal], {
@@ -1613,7 +1409,8 @@ export function createDEntryAccountWorkbenchHandlers(
         const login = await current(active, { recordActivity: true });
         active.addEventListener('abort', cancelBody, { once: true });
         try {
-          const receipt = await document.uploadAttachment(
+          const result = await prepareAttachmentReply(
+            document.uploadAttachment.bind(document),
             { ...login, requestId: attachmentRequestId },
             fields,
             async function* (intake) {
@@ -1624,7 +1421,9 @@ export function createDEntryAccountWorkbenchHandlers(
           );
           await current(active);
           logAccountAttachment(attachmentRequestId, 'worker-http', 200);
-          await publishJson(login, accountId, active, receipt);
+          await publishJson(login, accountId, active, result.body, {
+            assertLive: result.assertCurrent,
+          });
         } finally {
           active.removeEventListener('abort', cancelBody);
         }
@@ -1659,23 +1458,14 @@ export function createDEntryAccountWorkbenchHandlers(
           ticket.identity.workspaceId,
           signal,
         );
-        try {
-          // The accepted button action owns admission even if its observer closes.
-          using budget = createLinkedAbortSignal([service], {
-            timeoutMs: 60_000,
-          });
-          const run = await owner.startBrandMediaAi(
-            login,
-            ticket,
-            budget.signal,
-          );
-          if (!response.destroyed)
-            json(response, BrandMediaAiRunSchema.parse(run));
-        } catch (cause) {
-          const problem = brandMediaFailure(cause, login.requestId);
-          if (!response.destroyed)
-            json(response, problem.value, problem.status);
-        }
+        const result = await prepareBrandMediaAiReply(
+          owner.startBrandMediaAi.bind(owner),
+          login,
+          ticket,
+          service,
+        );
+        if (!response.destroyed)
+          json(response, result.body, result.authority.status);
         return true;
       }
       if (operation === 'first-entry') {
@@ -2008,94 +1798,31 @@ export function createDEntryAccountWorkbenchHandlers(
         });
         if (!input.cursor) document.didPublishDirectory?.(result);
       } else if (delegation) {
-        const input = delegation;
-        if (input.workspaceId !== document.scope.workspaceId) throw denied();
-        const selected = capture.selection;
         const publishes = requestedPublication || Boolean(capture.owner);
+        if (publishes && !capture.owner) throw denied();
         const assertLive = () => {
           active.throwIfAborted();
           if (dependencies.owner() !== owner) throw unavailable();
         };
-        if (
-          publishes &&
-          (!capture.owner || !selected?.threadId || !selected.nativeSessionId)
-        )
-          throw denied();
-        if ('id' in input || input.statusIds) {
-          if (!document.delegationStatus) throw unavailable();
-          if (!('id' in input) && selected?.threadId !== input.threadId)
-            throw denied();
-          const result = await document.delegationStatus(
-            login,
-            'id' in input
-              ? selected?.threadId
-                ? { threadId: selected.threadId, statusIds: [input.id] }
-                : input.id
-              : { threadId: input.threadId, statusIds: input.statusIds! },
-            active,
-          );
-          const view =
-            'id' in input
-              ? result.statuses.find((status) => status.id === input.id)
-              : DEntryDelegationStatusesSchema.parse({
-                  statuses: result.statuses,
-                  ...(result.retryableIds && {
-                    retryableIds: result.retryableIds,
-                  }),
-                });
-          if (!view) throw denied();
-          capture.delegation = 'status';
-          const sources: DEntryAccountPublicationSource[] = result.roots.map(
-            ({ workspaceId, ...root }) => ({
-              ...root,
-              delegationWorkspaceId: workspaceId,
-            }),
-          );
-          if (
-            selected &&
-            !sources.some((source) => source.threadId === selected.threadId)
-          )
-            sources.push(selected);
-          await publishJson(
-            login,
-            accountId,
-            active,
-            'id' in input ? DEntryDelegationStatusSchema.parse(view) : view,
-            { sources, assertLive },
-          );
-        } else {
-          if (!document.delegationTeam) throw unavailable();
-          if (publishes) {
-            if (selected?.threadId !== input.threadId) throw denied();
-            const team = DEntryDelegationTeamSchema.parse(
-              await document.delegationTeam(login, input.threadId, active),
-            );
-            const publication = buildDEntryAccountDelegationTeamPublication(
-              selected,
-              team,
-            );
-            capture.delegation = publication.delegation;
-            capture.delegationTeam = publication.delegationTeam;
-            await publishJson(login, accountId, active, team, {
-              sources: publication.sources,
-              bodySources: publication.bodySources,
-              assertLive,
-            });
-            return true;
-          }
-          const publish = (
-            team: z.infer<typeof DEntryDelegationTeamSchema>,
-            assertLive: () => void,
-          ) => {
-            active.throwIfAborted();
-            json(
-              response,
-              DEntryDelegationTeamSchema.parse(team),
-              200,
-              assertLive,
-            );
-          };
-          await document.delegationTeam(login, input.threadId, active, publish);
+        const result = await prepareTeamReply(
+          document,
+          delegation,
+          login,
+          active,
+          capture.selection,
+          publishes,
+          assertLive,
+          (observed) =>
+            json(response, observed.body, 200, observed.assertCurrent),
+        );
+        if (result) {
+          capture.delegation = result.authority.delegation;
+          if (result.authority.delegation !== 'status')
+            capture.delegationTeam = result.authority.delegationTeam;
+          await publishJson(login, accountId, active, result.body, {
+            ...result.authority,
+            assertLive: result.assertCurrent,
+          });
         }
       } else if (brandMedia) {
         if (!document.brandMediaBootstrap) throw unavailable();
@@ -2107,32 +1834,16 @@ export function createDEntryAccountWorkbenchHandlers(
         }
         assertEligible();
         try {
-          await document.brandMediaBootstrap(
+          await prepareBrandMediaBootstrap(
+            document,
             login,
             { selection, calendar },
-            navigation.signal,
-            (result, assertLive) => {
+            navigation,
+            assertEligible,
+            () => {
               if (response.destroyed) throw accountWorkbenchClientDisconnected;
-              navigation.assert();
-              const view =
-                BrandMediaWorkspaceBootstrapResultSchema.parse(result);
-              const { identity, root } = view;
-              if (
-                identity.personId !== document.personId ||
-                identity.organizationId !== document.scope.organizationId ||
-                identity.workspaceId !== document.scope.workspaceId ||
-                identity.employeeInstanceId !== selection.employeeInstanceId ||
-                (selection.threadId &&
-                  identity.threadId !== selection.threadId) ||
-                root.vmId !== document.vmId ||
-                root.organizationId !== identity.organizationId ||
-                root.workspaceId !== identity.workspaceId ||
-                root.personId !== identity.personId ||
-                root.employeeInstanceId !== identity.employeeInstanceId ||
-                root.threadId !== identity.threadId
-              )
-                throw denied();
-              const body = JSON.stringify(view);
+            },
+            (reply) => {
               const injectedRelay =
                 !requestedPublication && intent && !intent.proof;
               if (!injectedRelay) {
@@ -2141,39 +1852,24 @@ export function createDEntryAccountWorkbenchHandlers(
                   login,
                   accountId,
                   portalExpiresAt,
-                  [
-                    {
-                      employeeInstanceId: root.employeeInstanceId,
-                      employeeRevision: identity.employeeRevision,
-                      employeeVersionId: identity.employeeVersionId,
-                      threadId: root.threadId,
-                      nativeSessionId: root.nativeSessionId,
-                      nativeWorkspaceId: root.nativeWorkspaceId,
-                    },
-                  ],
+                  reply.authority.sources,
                   capture.owner,
                   accountKind,
                 );
                 const proof: DEntryAccountPublication = {
                   ...scope,
                   navigation: intent.proof,
-                  brandMedia: {
-                    root,
-                    calendar,
-                    authenticatedAt: login.authenticatedAt,
-                    digest: dEntryAccountPublicationDigest(body),
-                  },
+                  brandMedia: reply.authority.brandMedia,
                 };
                 response.setHeader(
                   accountPublicationHeader,
                   Buffer.from(JSON.stringify(proof)).toString('base64url'),
                 );
               }
-              assertEligible();
-              assertLive();
+              reply.assertCurrent();
               if (injectedRelay)
                 response.setHeader(accountInjectedRelayHeader, '1');
-              writeJson(response, body, 200);
+              writeJson(response, reply.body, 200);
             },
           );
         } catch (cause) {
@@ -2187,25 +1883,7 @@ export function createDEntryAccountWorkbenchHandlers(
               throw error;
             });
           }
-          let error = cause;
-          if (
-            error instanceof BrandContentError &&
-            error.code === 'authority_denied'
-          )
-            throw denied();
-          if (
-            error instanceof ReferenceRuntimeError ||
-            error instanceof ArtifactReviewError
-          )
-            error = new BrandMediaError('source_unavailable');
-          if (
-            error instanceof BrandContentError &&
-            (error.code === 'source_unavailable' ||
-              error.code === 'source_changed' ||
-              error.code === 'source_reference_invalid')
-          )
-            error = new BrandMediaError(error.code);
-          const problem = brandMediaFailure(error, login.requestId, true);
+          const problem = brandMediaBootstrapFailure(cause, login.requestId);
           if (requestedPublication || capture.owner) {
             if (!intent?.proof) throw denied();
             const source = capture.sources.find(
@@ -2490,39 +2168,24 @@ export function createDEntryAccountWorkbenchHandlers(
       } else if (rpc && rpcMessage) {
         // The Team control records its own phases while it owns the request.
         if (teamRead) teamRead.phase = undefined;
-        const { reply, bytes: catalogBytes } =
-          rpc.endpoint === 'session/list'
-            ? await readSessionCatalog(
-                rpcMessage.rpcId,
-                capture,
-                async (recheck) => {
-                  const checked = recheck
-                    ? await awaitAccountAuthorityRead(active, (reading) =>
-                        current(reading),
-                      )
-                    : login;
-                  return document.rpc(checked, rpc, active);
-                },
-              )
-            : {
-                reply:
-                  promptReceiptDeadline === undefined
-                    ? await document.rpc(login, rpc, active)
-                    : await document.rpc(
-                        login,
-                        rpc,
-                        active,
-                        promptReceiptDeadline,
-                      ),
-                bytes: undefined,
-              };
+        const prepared = await prepareAccountRpcReply(
+          document,
+          rpc,
+          rpcMessage.rpcId,
+          login,
+          active,
+          capture,
+          current,
+          promptReceiptDeadline,
+        );
+        const { reply, bytes: catalogBytes } = prepared.body;
         measure('receipt', reply.status);
         if (teamRead) teamRead.phase = 'delivery';
-        const guard = accountResponseGuard.get(reply);
+        const { guard, skill: skillGuard } = prepared.authority;
         let writing = false;
         const release = () => {
           response.off('close', release);
-          if (accountResponseGuard.delete(reply)) guard?.release();
+          prepared.dispose();
         };
         try {
           // Complete the admitted response before writing bytes. Neither a
@@ -2538,14 +2201,10 @@ export function createDEntryAccountWorkbenchHandlers(
           const checked = await awaitAccountAuthorityRead(active, (reading) =>
             current(reading),
           );
-          const skillGuard =
-            rpc.endpoint === 'skills/list' && guard && 'skillFence' in guard
-              ? guard
-              : undefined;
           const write = (body: Buffer | string = bytes) => {
             active.throwIfAborted();
             if (response.destroyed) return;
-            skillGuard?.assertCurrent();
+            prepared.assertCurrent();
             if (guard) response.once('close', release);
             response
               .writeHead(reply.status, {

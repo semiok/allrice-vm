@@ -16,6 +16,10 @@ import {
   DEntryTaskSteerRequestSchema,
 } from './d-entry-task-queue.ts';
 import { z } from 'zod';
+import {
+  dEntryDraftCatalogEndpoint,
+  dEntryTeamAccessEndpoint,
+} from './d-entry-endpoint-metadata.ts';
 
 export const dEntryNewSessionTitle = '新建对话';
 
@@ -214,7 +218,7 @@ const inlineImagePrompt = z
   })
   .passthrough();
 
-export const accountTeamAccessEndpoint = 'allrice-delegation/access';
+export const accountTeamAccessEndpoint = dEntryTeamAccessEndpoint;
 export const accountTeamAccessSchema = z.strictObject({
   epoch: z.uuid().nullable(),
 });
@@ -223,7 +227,7 @@ export type AccountTeamAccess = z.infer<typeof accountTeamAccessSchema>;
 export const accountModelSelectionRevisionHeader =
   'x-allrice-model-selection-revision';
 
-export const accountDraftModelCatalogEndpoint = 'allrice-draft/model-catalog';
+export const accountDraftModelCatalogEndpoint = dEntryDraftCatalogEndpoint;
 export const accountDraftModelCatalogInput = z.strictObject({
   workspaceId: UuidSchema,
   employeeInstanceId: UuidSchema,

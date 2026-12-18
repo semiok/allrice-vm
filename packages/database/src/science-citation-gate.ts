@@ -499,7 +499,7 @@ export async function isOrganizationMaterialsSciencePackEnabled(
  * enabled for the organization and not opted out for the employee instance.
  * Takes zero locks when `lockForWrite` is false (default).
  */
-export async function readEmployeeMaterialsSciencePackState(
+export async function readEmployeeMaterialsSciencePackAuthority(
   scope: {
     organizationId: string;
     workspaceId: string;
@@ -509,7 +509,14 @@ export async function readEmployeeMaterialsSciencePackState(
   sql: Sql = getDatabase(),
   lockForWrite: boolean | 'nowait' = false,
   signal?: AbortSignal,
-): Promise<EmployeeMaterialsSciencePackState> {
+): Promise<
+  | Extract<EmployeeMaterialsSciencePackState, { enabled: true }>
+  | {
+      enabled: false;
+      reason:
+        'pack_not_enabled' | 'employee_unavailable' | 'authority_unavailable';
+    }
+> {
   signal?.throwIfAborted();
   const organizationId = UuidSchema.parse(scope.organizationId).toLowerCase();
   const workspaceId = UuidSchema.parse(scope.workspaceId).toLowerCase();
@@ -560,28 +567,32 @@ export async function readEmployeeMaterialsSciencePackState(
     // so even the first opt-out cannot bypass a missing binding row.
     const lock =
       lockForWrite === 'nowait' ? sql`for share nowait` : sql`for share`;
-    const [pack] = await runAbortable(sql<
+    const [authority] = await runAbortable(sql<
       {
-        pack_version: string;
-        release_digest: string;
-        memory_tier_mib: number;
-        revision: number;
+        pack: Omit<Row, 'revoked_at'> | null;
+        read_committed: boolean;
       }[]
     >`
-      select pack_version, release_digest, memory_tier_mib, revision
-      from allrice_organization_industry_packs
-      where organization_id = ${organizationId}
-        and pack_id = ${MATERIALS_SCIENCE_PACK_ID}
-        and enabled = true
-        and current_setting('transaction_isolation') = 'read committed'
-      ${lock}`);
-    if (!pack) return { enabled: false };
+      select current_setting('transaction_isolation') = 'read committed' as read_committed,
+        (select row_to_json(pinned) from (
+          select pack_version, release_digest, memory_tier_mib, revision
+          from allrice_organization_industry_packs
+          where organization_id = ${organizationId}
+            and pack_id = ${MATERIALS_SCIENCE_PACK_ID}
+            and enabled = true
+            and current_setting('transaction_isolation') = 'read committed'
+          ${lock}
+        ) pinned) as pack`);
+    if (!authority?.read_committed)
+      return { enabled: false, reason: 'authority_unavailable' };
+    const { pack } = authority;
+    if (!pack) return { enabled: false, reason: 'pack_not_enabled' };
     const [employee] = await runAbortable(sql<{ id: string }[]>`
       select id from allrice_employee_instances
       where id=${employeeInstanceId} and organization_id=${organizationId}
         and workspace_id=${workspaceId} and owner_id=${ownerId} and archived_at is null
       ${lock}`);
-    if (!employee) return { enabled: false };
+    if (!employee) return { enabled: false, reason: 'employee_unavailable' };
     const [binding] = await runAbortable(sql<{ revoked_at: Date | null }[]>`
       select revoked_at
       from allrice_employee_module_bindings
@@ -613,7 +624,8 @@ export async function readEmployeeMaterialsSciencePackState(
     row = joined;
   }
 
-  if (!row || row.revoked_at !== null) return { enabled: false };
+  if (!row || row.revoked_at !== null)
+    return { enabled: false, reason: 'pack_not_enabled' };
   return {
     enabled: true,
     packId: MATERIALS_SCIENCE_PACK_ID,
@@ -622,6 +634,13 @@ export async function readEmployeeMaterialsSciencePackState(
     memoryTierMiB: row.memory_tier_mib,
     revision: row.revision,
   };
+}
+
+export async function readEmployeeMaterialsSciencePackState(
+  ...args: Parameters<typeof readEmployeeMaterialsSciencePackAuthority>
+): Promise<EmployeeMaterialsSciencePackState> {
+  const authority = await readEmployeeMaterialsSciencePackAuthority(...args);
+  return authority.enabled ? authority : { enabled: false };
 }
 
 export interface RecordScienceDeliveryReceiptInput {

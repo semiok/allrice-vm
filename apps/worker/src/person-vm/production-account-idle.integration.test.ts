@@ -1054,22 +1054,14 @@ suite('production account idle ownership', () => {
         };
         try {
           retainedBrandFixture.enabled = true;
-          const catalogEntered = deferred();
-          const releaseAiCatalog = deferred();
           const brand = vi
             .spyOn(accountBrandMediaGrants, 'readGuestBrandMediaGrant')
-            .mockImplementationOnce(async () => {
-              await catalogEntered.promise;
-              return { grant: null, aiRoot: true };
-            });
+            .mockResolvedValueOnce({ grant: null, aiRoot: true });
           const unnecessaryCatalog = vi
             .spyOn(accountSessions, 'prepareAccountGuestVocationalRead')
-            .mockImplementationOnce(async (_adapter, active) => {
-              catalogEntered.resolve();
-              await releaseAiCatalog.promise;
-              active.throwIfAborted();
-              throw Error('BrandMedia AI has no vocational tools');
-            });
+            .mockRejectedValueOnce(
+              Error('BrandMedia AI has no vocational tools'),
+            );
           try {
             await expect(
               guestRead('read-turn-prep', AbortSignal.timeout(3_000)),
@@ -1078,14 +1070,27 @@ suite('production account idle ownership', () => {
               brandMediaGrant: { aiRoot: true },
             });
             expect(brand).toHaveBeenCalledOnce();
-            const optionalRead = unnecessaryCatalog.mock.calls[0]?.[1];
-            expect(optionalRead?.aborted).toBe(true);
-            expect(typeof optionalRead?.reason).toBe('symbol');
+            expect(unnecessaryCatalog).not.toHaveBeenCalled();
           } finally {
-            releaseAiCatalog.resolve();
             unnecessaryCatalog.mockRestore();
             brand.mockRestore();
           }
+
+          // Parallel preparation requires a current, admitted ordinary prompt.
+          const prompt = randomUUID();
+          await db.begin(async (tx) => {
+            await tx`insert into allrice_d_entry_task_quotas (person_id) values (${host.personId})
+              on conflict (person_id) do nothing`;
+            await tx`insert into allrice_d_entry_task_queue
+              (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+                thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state,
+                claim_id,claim_instance_id,claim_epoch,claim_generation,
+                native_attempt_id,native_operation,native_instance_id,native_epoch,native_generation)
+              values (${prompt},1,1,${host.personId},${host.organizationId},${workspaceId},${employeeInstanceId},
+                ${thread.id},${host.vmId},${root.nativeSessionId},'prompt',${prompt},${login.id},'{}','dispatching',
+                ${randomUUID()},${host.instanceId},${host.leaseEpoch},${host.generation},
+                ${randomUUID()},'dispatch',${host.instanceId},${host.leaseEpoch},${host.generation})`;
+          });
           const releaseBrand = deferred();
           const slowBrand = vi
             .spyOn(accountBrandMediaGrants, 'readGuestBrandMediaGrant')
@@ -1120,6 +1125,11 @@ suite('production account idle ownership', () => {
               sessionBinding: { binding: root, vocational: ['skill.author'] },
               brandMediaGrant: { grant: null },
             });
+            expect(slowBrand).toHaveBeenCalledExactlyOnceWith(
+              expect.any(Function),
+              expect.objectContaining(root),
+              { ordinaryRoot: true },
+            );
             expect(vocation).toHaveBeenCalledOnce();
           } finally {
             releaseBrand.resolve();
@@ -1127,6 +1137,7 @@ suite('production account idle ownership', () => {
             readyCatalog.mockRestore();
             vocation.mockRestore();
             slowBrand.mockRestore();
+            await db`delete from allrice_d_entry_task_queue where id=${prompt}`;
           }
           const catalog = deferred();
           const catalogRead = vi

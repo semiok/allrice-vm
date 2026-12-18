@@ -120,6 +120,7 @@ function ScienceVocationalAndMentionView() {
     const buildActiveView = (): EmployeeAccountActiveRoot => ({
       signal: viewController.signal,
       root: {
+        signal: viewController.signal,
         target: {
           organizationId: bootstrap.organizationId,
           workspaceId: bootstrap.workspaceId,

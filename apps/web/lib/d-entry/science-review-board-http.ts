@@ -2,6 +2,7 @@ import {
   ScienceManifestTypeSchema,
   ScienceCitationRecheckInputSchema,
   ScienceCitationRecheckResultSchema,
+  scienceReviewPackDisabledHeader,
   UuidSchema,
   type RequestContext,
   type StoragePort,
@@ -10,6 +11,7 @@ import {
   AddScienceBundleAnnotationInputSchema,
   CreateScienceRevisionDraftInputSchema,
   DataAccessError,
+  EmployeeWorkspaceAccessLost,
   IdentityError,
   ListScienceBundlesQuerySchema,
   MarkScienceAnnotationAddressedInputSchema,
@@ -203,14 +205,20 @@ function extractTransientPgSqlState(error: unknown): string | undefined {
 /**
  * Error mapper enforcing D4.8 & playbook §3.5:
  *   1. Auth/access/domain errors ALWAYS take priority over wrapped PG SQLSTATE.
- *   2. `pack_not_enabled` returns 403 + `x-allrice-panel-access-loss: employee` so
- *      the Review Board immediately clears client caches on pack revocation (S1).
+ *   2. Pack withdrawal retains its 403 and carries a science-only access marker.
  *   3. Member routes map PG concurrency errors (40P01/55P03/40001/23505) to
  *      503 + Retry-After: 1 (never 409) so contention cannot falsely kick users out.
  */
 export function mapScienceReviewBoardError(error: unknown): Response {
-  if (error instanceof EmployeePanelAccessLost) {
-    const status = error.code === 'not_found' ? 404 : 403;
+  if (
+    error instanceof EmployeePanelAccessLost ||
+    error instanceof EmployeeWorkspaceAccessLost
+  ) {
+    const access =
+      error instanceof EmployeeWorkspaceAccessLost
+        ? new EmployeePanelAccessLost('workspace')
+        : error;
+    const status = access.code === 'not_found' ? 404 : 403;
     const response = apiProblem({
       status,
       code: status === 404 ? 'RESOURCE_NOT_FOUND' : 'AUTHORIZATION_DENIED',
@@ -220,7 +228,7 @@ export function mapScienceReviewBoardError(error: unknown): Response {
           : '当前登录身份或工作区范围已变化，请刷新页面。',
       retryable: false,
     });
-    return applyHeaders(withEmployeePanelAccessLoss(response, error));
+    return applyHeaders(withEmployeePanelAccessLoss(response, access));
   }
 
   if (error instanceof IdentityError) {
@@ -275,6 +283,7 @@ export function mapScienceReviewBoardError(error: unknown): Response {
         message: '当前公司或员工未启用材料科研行业包，科研评审板已停用。',
         retryable: false,
       });
+      response.headers.set(scienceReviewPackDisabledHeader, '1');
       return applyHeaders(
         withEmployeePanelAccessLoss(
           response,

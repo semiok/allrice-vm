@@ -258,3 +258,5 @@ export {
   isDEntryModelProjectionKey,
   type DEntryModelProjectionKey,
 } from './d-entry-model-disclosure-wire.ts';
+
+export * from './d-entry-endpoint-metadata.ts';

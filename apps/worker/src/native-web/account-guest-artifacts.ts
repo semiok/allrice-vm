@@ -2,6 +2,36 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import type { PersonVmMemoryGuestPlan } from '@allrice/person-vm';
+
+/** The owner entry has the same relative imports in source and in the
+ * managed build. Both profiles stage the closure next to owner.mjs. */
+export const nativeOwnerModules = [
+  'allrice-native-delivery-capture.mjs',
+  'allrice-native-run-journal.mjs',
+  'allrice-native-schedule-snapshot.mjs',
+  'native-compaction.mjs',
+  'native-input-origin.mjs',
+  'native-model-request.mjs',
+  'native-object-identity.mjs',
+  'native-prompt-observer.mjs',
+  'native-science-proxy.mjs',
+  'native-tool-proof.mjs',
+] as const;
+
+export function readNativeOwnerModules(
+  directory: string,
+  built: boolean,
+): Promise<PersonVmMemoryGuestPlan['files']> {
+  const root = new URL(built ? '../../dist/' : '../../dsh/', import.meta.url);
+  return Promise.all(
+    nativeOwnerModules.map(async (name) => ({
+      path: directory + '/' + name,
+      contents: await readFile(new URL(name, root), 'utf8'),
+      mode: 0o600,
+    })),
+  );
+}
+
 export const stageAArtifactRoot = '/run/allrice-stage-a';
 
 /** The VM bootstrap needs only the Linux layout modules. Each account Host

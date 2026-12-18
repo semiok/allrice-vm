@@ -560,6 +560,7 @@ function scheduleModelMessage(
 suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   let isolated: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
   let fixtureProofs: ReturnType<typeof createPostgresShortReadPool> | undefined;
+  let turnReadStatements: string[] | undefined;
   const selections: { organizationId: string; personId: string }[] = [];
 
   beforeAll(async () => {
@@ -573,7 +574,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     // The account observer and admission share the retained proof reader in
     // production. Keep those reads separate from the fixture's writer pool.
     const proofs = (fixtureProofs = createPostgresShortReadPool(
-      isolated.db.options,
+      {
+        ...isolated.db.options,
+        debug(_connection, statement) {
+          turnReadStatements?.push(statement);
+        },
+      },
       {
         max: 4,
         retain: true,
@@ -19019,14 +19025,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await db`update allrice_d_entry_task_queue set input=input || ${db.json({
       [dEntryAdmittedTeamIntentKey]: legacyEvidence,
     })} where id=${leadPrompt.id}`;
-    const prep = () =>
+    const prep = (brandMedia = false) =>
       readAccountTurnContext(
         { host, stop: new AbortController() },
         f.a,
         {
           command: 'read-turn-prep',
           generation: host.generation,
-          args: { id: f.a.nativeSessionId, brandMedia: false, model: false },
+          args: { id: f.a.nativeSessionId, brandMedia, model: false },
         },
         randomUUID(),
         active,
@@ -19039,7 +19045,36 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           });
         },
       );
-    await expect(prep()).resolves.toMatchObject({ teamIntent: legacyEvidence });
+    const samples = [];
+    try {
+      for (const legacyGuestRequestsBrand of [true, false]) {
+        const statements: string[] = [];
+        turnReadStatements = statements;
+        const started = performance.now();
+        await expect(prep(legacyGuestRequestsBrand)).resolves.toMatchObject({
+          teamIntent: legacyEvidence,
+          brandMediaGrant: null,
+          sessionBinding: { vocational: [] },
+        });
+        expect(statements.length).toBeGreaterThan(0);
+        expect(
+          statements.filter((sql) =>
+            /brand_media|brand.media|employee_module_bindings/u.test(sql),
+          ),
+        ).toEqual([]);
+        samples.push({ statements, elapsedMs: performance.now() - started });
+      }
+      expect(samples[0]?.statements).toEqual(samples[1]?.statements);
+      console.info(
+        'Turn preparation with the BrandMedia plugin unpublished',
+        samples.map(({ statements, elapsedMs }) => ({
+          queries: statements.length,
+          elapsedMs,
+        })),
+      );
+    } finally {
+      turnReadStatements = undefined;
+    }
     const dispatchLegacy = teamListHttp(f);
     const reverse = createServer((request, response) => {
       void (async () => {

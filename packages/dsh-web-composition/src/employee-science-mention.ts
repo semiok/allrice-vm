@@ -13,6 +13,7 @@ import {
   type ScienceMentionItemKind,
 } from '@allrice/contracts';
 import { z } from 'zod';
+import { sameAccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench-directory';
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
@@ -326,7 +327,13 @@ function findEnabledPackForEmployee(
 
 export function bindEmployeeScienceMention(
   ctx: Context,
-  workbench: EmployeeAccountWorkbenchPort,
+  workbench: Pick<
+    EmployeeAccountWorkbenchPort,
+    'signal' | 'loginSessionId' | 'subscribeDirectory'
+  > & {
+    queryReadAuthority?(): AbortSignal | undefined;
+    isVisible?(): boolean;
+  },
   selection: EmployeeAccountSelection,
 ) {
   const documentId = crypto.randomUUID();
@@ -341,7 +348,9 @@ export function bindEmployeeScienceMention(
     const view = selection.getSnapshot();
     if (
       !view ||
+      workbench.isVisible?.() === false ||
       view.signal.aborted ||
+      view.root.signal.aborted ||
       active.aborted ||
       view.root.target.nativeSessionId !== sessionId
     )
@@ -374,24 +383,6 @@ export function bindEmployeeScienceMention(
     }
     packKey = key;
     switchIndustryPackScope(key);
-    if (key) warmActiveView(view);
-  }
-
-  function warmActiveView(view: EmployeeAccountActiveRoot | null) {
-    if (
-      !view ||
-      view.signal.aborted ||
-      active.aborted ||
-      readAuthority?.aborted
-    )
-      return;
-    const scope = scopeFromView(view, workbench.loginSessionId);
-    const attempt = AbortSignal.any([
-      active,
-      view.signal,
-      ...(readAuthority ? [readAuthority] : []),
-    ]);
-    void readScopedIndustryPacks(scope, attempt).catch(() => {});
   }
 
   async function resolveAuthorizedPack(
@@ -399,6 +390,8 @@ export function bindEmployeeScienceMention(
     signal: AbortSignal,
     bypassCache = false,
   ): Promise<MeIndustryPackView | undefined> {
+    const authority = workbench.queryReadAuthority?.();
+    if (authority?.aborted || workbench.isVisible?.() === false) return;
     const scope = scopeFromView(view, workbench.loginSessionId);
     if (!bypassCache) {
       const cached = peekCachedIndustryPacks(scope);
@@ -408,13 +401,28 @@ export function bindEmployeeScienceMention(
           scope.employeeInstanceId,
         );
     }
-    const attempt = AbortSignal.any([active, view.signal, signal]);
+    const attempt = AbortSignal.any([
+      active,
+      view.signal,
+      signal,
+      view.root.signal,
+      ...(authority ? [authority] : []),
+    ]);
     try {
       const response = await readScopedIndustryPacks(scope, attempt, {
         bypassCache,
         ...(bypassCache && { authorizationAttempt: signal }),
       });
-      if (attempt.aborted) return undefined;
+      const current = activeViewForSession(view.root.target.nativeSessionId);
+      if (
+        attempt.aborted ||
+        !current ||
+        current.signal !== view.signal ||
+        current.root.signal !== view.root.signal ||
+        workbench.queryReadAuthority?.() !== authority ||
+        !sameAccountWorkbenchRoot(current.root.target, view.root.target)
+      )
+        return undefined;
       return findEnabledPackForEmployee(
         response.packs,
         scope.employeeInstanceId,
@@ -569,7 +577,6 @@ export function bindEmployeeScienceMention(
     const offDirectory = workbench.subscribeDirectory(syncAuthority);
     const offPackChanges = subscribeIndustryPackChanges(() => {
       invalidateIndustryPackCache();
-      warmActiveView(selection.getSnapshot());
     }, active);
 
     syncAuthority();
@@ -581,9 +588,6 @@ export function bindEmployeeScienceMention(
         // Strictly ordered after 企业资料 (0) and before sessionReference (1) / deliverable (2).
         order: 0.5,
         showGroupTitle: false,
-        warm({ sessionId }) {
-          warmActiveView(activeViewForSession(sessionId));
-        },
         header({ sessionId }, { query, quoted = false }) {
           if (!isScienceMentionPath(query)) return undefined;
           const view = activeViewForSession(sessionId);

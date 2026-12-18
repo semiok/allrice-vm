@@ -28,7 +28,9 @@ const protocolValues: Record<string, readonly string[]> = {
   'allrice-bootstrap-coverage.mjs': ['assistant', 'assistant:'],
   'allrice-native-display.mjs': ['assistant'],
   // Exact Host RPC purpose alongside compaction and session-title.
-  'allrice-native-web-owner.mjs': ['assistant'],
+  'native-compaction.mjs': ['assistant'],
+  'native-input-origin.mjs': ['assistant'],
+  'native-model-request.mjs': ['assistant'],
   'allrice-native-run-journal.mjs': ['assistant'],
 };
 // These memory provenance rules refer to the model's own output, not delegated

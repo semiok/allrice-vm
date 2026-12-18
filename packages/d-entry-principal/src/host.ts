@@ -43,6 +43,7 @@ import {
 import { z } from 'zod';
 import { TYPERT, TYPERT_REMOTE } from '#principal-artifacts';
 import {
+  dEntryScopedUnaryEndpoints,
   DEntryModelDisclosureSchema,
   UuidSchema,
   dEntryMemberCancelRecord,
@@ -2150,16 +2151,7 @@ class PrincipalService extends TypertRemoteService {
       };
     }
     if (raw.kind === 'page') return this.invokePage(scope, raw, signal);
-    const key = z
-      .enum([
-        'session/list',
-        'session/attachment',
-        'session/page',
-        'session/projections',
-        'skills/list',
-        ...writeEndpoints,
-      ])
-      .parse(raw.endpoint);
+    const key = z.enum(dEntryScopedUnaryEndpoints).parse(raw.endpoint);
     const args = object.parse(
       Native.methods[key].input({ strict: true }).create().parse(raw.args),
     );

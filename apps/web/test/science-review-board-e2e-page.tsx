@@ -29,6 +29,8 @@ import {
   createScienceReviewBoardCache,
   type RevisionDraftClientResponse,
 } from '../../../packages/dsh-web-composition/src/employee-science-review-board-client';
+import { scienceFeature } from '../../../packages/dsh-web-composition/src/workbench-features/contributions';
+import { createWorkbenchFeatureHost } from '../../../packages/dsh-web-composition/src/workbench-features/scope';
 
 type HarnessBootstrap = {
   organizationId: string;
@@ -217,19 +219,32 @@ function ScienceReviewBoardE2EApp() {
 // Only the DSH slot host and tab visibility are simulated here.
 function bindPackPane(
   actions: false | 'pending' | 'formal' | 'ordinary' = false,
+  authorityScenario?: {
+    loginSessionId: string;
+    visible: boolean;
+    replace(): void;
+    own(dispose: () => void): void;
+  },
+  useWorkbenchFeature = false,
 ) {
   const bootstrap = readBootstrap();
   const sessionId = 'science-pane';
   const directoryListeners = new Set<() => void>();
-  const { signal } = new AbortController();
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
+  const loginSessionId =
+    authorityScenario?.loginSessionId ?? bootstrap.loginSessionId;
+  const disposers: Array<() => void> = [];
   const view = {
     signal,
     root: {
+      signal,
       target: {
         organizationId: bootstrap.organizationId,
         workspaceId: bootstrap.workspaceId,
         personId: bootstrap.viewerId,
-        employeeInstanceId: bootstrap.employees[actions ? 0 : 1]!.id,
+        employeeInstanceId:
+          bootstrap.employees[actions || useWorkbenchFeature ? 0 : 1]!.id,
         threadId: bootstrap.threadId,
         nativeSessionId: sessionId,
       },
@@ -237,16 +252,27 @@ function bindPackPane(
   };
   let Pane!: ComponentType<Record<string, unknown>>;
   let openResource: (id: string) => void = () => {};
+  let readMention:
+    | ((
+        session: { sessionId: string },
+        request: { query: string; signal: AbortSignal },
+      ) => Promise<{ name: string }[]>)
+    | undefined;
   const documentQueries = createWorkbenchQueryDocument(
     {
-      documentGeneration: bootstrap.loginSessionId,
+      documentGeneration: loginSessionId,
       organizationId: bootstrap.organizationId,
       personId: bootstrap.viewerId,
     },
     signal,
   );
+  const queryHub = {
+    document: documentQueries,
+    openWorkspaceScope: (workspaceId: string, moduleId: string) =>
+      documentQueries.openWorkspaceScope({ workspaceId, moduleId }, signal),
+  };
   const services = new Map<string, unknown>([
-    ['allriceWorkbenchQueries', { document: documentQueries }],
+    ['allriceWorkbenchQueries', queryHub],
   ]);
   const native = {
     get: (key: string) => services.get(key),
@@ -260,6 +286,18 @@ function bindPackPane(
       openResource: (id: string) => openResource(id),
     },
     sessions: { binding: () => undefined },
+    inputTriggers: {
+      registerSource(source: { candidates: NonNullable<typeof readMention> }) {
+        readMention = source.candidates;
+        return () => {};
+      },
+    },
+    layout: {
+      panelInfo: {
+        getSnapshot: () => ({ activePanelId: null }),
+        subscribe: () => () => {},
+      },
+    },
     remote: {
       session: {
         page: async () => ({
@@ -299,7 +337,11 @@ function bindPackPane(
       },
     },
     inject: (_: string[], fn: (ctx: unknown) => void) => fn(native),
-    effect: (fn: () => void) => fn(),
+    effect: (fn: () => void | (() => void)) => {
+      const dispose = fn();
+      if (authorityScenario && typeof dispose === 'function')
+        disposers.push(dispose);
+    },
     sidebarRightTabs: { register: () => () => {} },
     slots: {
       inject: (_: string, fn: () => void) => fn(),
@@ -309,18 +351,52 @@ function bindPackPane(
       },
     },
   };
-  bindEmployeeScienceReviewBoard(
-    native as never,
-    {
+  const port = {
+    signal,
+    loginSessionId,
+    accountId: loginSessionId,
+    principal: {
+      organizationId: bootstrap.organizationId,
+      personId: bootstrap.viewerId,
+    },
+    subscribeDirectory(listener: () => void) {
+      directoryListeners.add(listener);
+      return () => directoryListeners.delete(listener);
+    },
+  };
+  const selection = { getSnapshot: () => view, subscribe: () => () => {} };
+  let featureHost: ReturnType<typeof createWorkbenchFeatureHost> | undefined;
+  if (useWorkbenchFeature) {
+    const workspace = {
+      organizationId: bootstrap.organizationId,
+      workspaceId: bootstrap.workspaceId,
+      viewerId: bootstrap.viewerId,
+      writable: true,
+      employees: bootstrap.employees.map(({ id, name }) => ({
+        id,
+        currentVersion: { id, manifest: { name } },
+      })),
+    };
+    featureHost = createWorkbenchFeatureHost({
+      native: native as never,
+      port: { ...port, getDirectory: () => ({ workspace }) } as never,
       signal,
-      loginSessionId: bootstrap.loginSessionId,
-      subscribeDirectory: (listener: () => void) => {
-        directoryListeners.add(listener);
-        return () => directoryListeners.delete(listener);
-      },
-    } as never,
-    { getSnapshot: () => view, subscribe: () => () => {} } as never,
-  );
+      selection: selection as never,
+      queryDocument: documentQueries,
+      draft: () => undefined,
+    });
+    featureHost.mount(scienceFeature, {
+      queryHub: queryHub as never,
+      loginSessionId,
+    });
+  } else {
+    bindEmployeeScienceReviewBoard(native as never, port, selection as never);
+  }
+  authorityScenario?.own(() => {
+    lifetime.abort();
+    for (const dispose of disposers.reverse()) dispose();
+    documentQueries.dispose();
+  });
   if (actions) {
     const state = {
       scopeKey: 'browser-test',
@@ -433,10 +509,70 @@ function bindPackPane(
     };
   }
   return function PackPane() {
-    const [visible, setVisible] = useState(true);
+    const host = featureHost;
+    const [visible, setVisible] = useState(authorityScenario?.visible ?? true);
+    const [inspected, setInspected] = useState<(() => void) | null>(null);
+    const [candidateNames, setCandidateNames] = useState<string[]>();
     return (
       <>
         <Button onClick={() => setVisible(!visible)}>切换侧栏</Button>
+        {host && (
+          <>
+            <Button
+              onClick={() => {
+                const close = host.inspectEmployee(view.root.target);
+                setInspected(() => close);
+              }}
+            >
+              打开测试员工详情
+            </Button>
+            {inspected && (
+              <dialog open>
+                <Button
+                  onClick={() => {
+                    inspected();
+                    setInspected(null);
+                  }}
+                >
+                  关闭测试员工详情
+                </Button>
+              </dialog>
+            )}
+            <Button
+              onClick={async () => {
+                const candidates = await readMention?.(
+                  { sessionId },
+                  { query: '', signal },
+                );
+                setCandidateNames(candidates?.map(({ name }) => name) ?? []);
+              }}
+            >
+              读取科研提及
+            </Button>
+            {candidateNames && (
+              <output>科研提及：{candidateNames.join('、') || '无'}</output>
+            )}
+          </>
+        )}
+        {authorityScenario && (
+          <>
+            <Button onClick={authorityScenario.replace}>切换测试登录</Button>
+            <Button
+              onClick={() =>
+                documentQueries.denyScope('workspace', view.root.target)
+              }
+            >
+              撤销测试工作区
+            </Button>
+            <Button
+              onClick={() =>
+                window.dispatchEvent(new Event('allrice:industry-pack-changed'))
+              }
+            >
+              变更科研能力
+            </Button>
+          </>
+        )}
         <Pane
           sessionId={sessionId}
           useTabInfo={() => ({
@@ -452,17 +588,36 @@ function bindPackPane(
 }
 
 const mount = document.getElementById('root');
-if (mount) {
+if (mount && location.search === '?pack-authority') {
+  const screen = createRoot(mount);
+  const originalLogin = readBootstrap().loginSessionId;
+  let dispose: (() => void) | undefined;
+  function render(loginSessionId: string, visible: boolean) {
+    dispose?.();
+    const Pane = bindPackPane(false, {
+      loginSessionId,
+      visible,
+      replace: () => render(crypto.randomUUID(), true),
+      own(close) {
+        dispose = close;
+      },
+    });
+    screen.render(<Pane />);
+  }
+  render(originalLogin, false);
+} else if (mount) {
   const App =
     location.search === '?pack-slot'
       ? bindPackPane()
-      : location.search === '?pack-actions'
-        ? bindPackPane('pending')
-        : location.search === '?formal-actions'
-          ? bindPackPane('formal')
-          : location.search === '?ordinary-actions'
-            ? bindPackPane('ordinary')
-            : ScienceReviewBoardE2EApp;
+      : location.search === '?pack-feature'
+        ? bindPackPane(false, undefined, true)
+        : location.search === '?pack-actions'
+          ? bindPackPane('pending')
+          : location.search === '?formal-actions'
+            ? bindPackPane('formal')
+            : location.search === '?ordinary-actions'
+              ? bindPackPane('ordinary')
+              : ScienceReviewBoardE2EApp;
   createRoot(mount).render(
     <StrictMode>
       <App />

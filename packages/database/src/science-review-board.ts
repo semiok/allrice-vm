@@ -53,6 +53,7 @@ import {
 } from './d-entry-release-policy.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { DataAccessError } from './data.ts';
+import { EmployeeWorkspaceAccessLost } from './employees/employee-instances.ts';
 import { CreateScienceRevisionDraftInputSchema } from './native-delivery-lineage.ts';
 import {
   ScienceCitationSummarySchema,
@@ -1078,8 +1079,7 @@ function readBoardAuthorityQuery(
 
 function assertReadBoardAuthority(row: ReadAuthorityRow | undefined) {
   if (!row) throw new DataAccessError('authentication_required');
-  if (!row.workspace_authorized)
-    throw new DataAccessError('authorization_denied');
+  if (!row.workspace_authorized) throw new EmployeeWorkspaceAccessLost();
   if (!row.instance_id) throw new DataAccessError('not_found');
   if (!row.org_pack_enabled || row.employee_opted_out)
     throw new ScienceReviewBoardError('pack_not_enabled');

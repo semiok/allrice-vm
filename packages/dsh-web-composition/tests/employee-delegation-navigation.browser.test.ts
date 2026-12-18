@@ -54,6 +54,7 @@ type Trace = {
   replacedSidebarSession(): boolean;
   refreshDirectory(): void;
   refreshNativeCatalog(): Promise<void>;
+  setWorkspaceAccess(allowed: boolean): void;
   setTeamGrant(enabled: boolean): void;
   failNextTeamAccess(): void;
   holdTeamGrant(nativeSessionId: string): void;
@@ -887,6 +888,7 @@ async function assertDelegationCard(
   link: Locator,
   reads: TeamReads,
   directory: AccountBootstrap['directory'],
+  statusReads: () => number,
 ) {
   const mainUrl = page.url();
   const draft = '核对任务回执后继续这条草稿。';
@@ -1067,6 +1069,21 @@ async function assertDelegationCard(
   expect(await summary.getAttribute('aria-expanded')).toBe('false');
   await tab.getByRole('button', { name: '关闭', exact: true }).click();
   await pane.waitFor({ state: 'hidden' });
+
+  await summary.press('Enter');
+  await heading.waitFor();
+  const readsAtWithdrawal = statusReads();
+  await page.evaluate(() =>
+    window.__delegationNavigation.setWorkspaceAccess(false),
+  );
+  await receipt.getByText('已失去委派访问权限', { exact: true }).waitFor();
+  expect(await heading.count()).toBe(0);
+  expect(await link.count()).toBe(0);
+  expect(statusReads()).toBe(readsAtWithdrawal);
+  await page.evaluate(() =>
+    window.__delegationNavigation.setWorkspaceAccess(true),
+  );
+  await link.waitFor();
 
   reads.removeColleague = true;
   await link.click();
@@ -3124,6 +3141,7 @@ suite(
                       link,
                       reads,
                       fixture.bootstrap.directory,
+                      () => delegationRequests,
                     );
                   } else {
                     const main = page.url();

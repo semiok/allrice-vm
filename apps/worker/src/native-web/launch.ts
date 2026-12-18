@@ -40,7 +40,10 @@ import {
   nativeSearchToolPatches,
 } from './search-tools.js';
 import { nativeEmployeePersonaPatches } from './employee-instructions.js';
-import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
+import {
+  readNativeOwnerModules,
+  readStageAAccountGuestFiles,
+} from './account-guest-artifacts.js';
 import { productionNativeMemoryToolDefinitions } from '../person-vm/production-native-memory.js';
 
 /** Trusted host configuration for an ALREADY published loopback endpoint. No
@@ -273,33 +276,6 @@ export async function prepareNativeWebLaunch(
     ),
     'utf8',
   );
-  const journalSource = await readFile(
-    new URL(
-      modelAdapter
-        ? '../../dist/allrice-native-run-journal.mjs'
-        : '../../dsh/allrice-native-run-journal.mjs',
-      import.meta.url,
-    ),
-    'utf8',
-  );
-  const deliverySource = await readFile(
-    new URL(
-      modelAdapter
-        ? '../../dist/allrice-native-delivery-capture.mjs'
-        : '../../dsh/allrice-native-delivery-capture.mjs',
-      import.meta.url,
-    ),
-    'utf8',
-  );
-  const scheduleSnapshotSource = await readFile(
-    new URL(
-      modelAdapter
-        ? '../../dist/allrice-native-schedule-snapshot.mjs'
-        : '../../dsh/allrice-native-schedule-snapshot.mjs',
-      import.meta.url,
-    ),
-    'utf8',
-  );
   const modelOwner = `${directory}/owner-with-model.mjs`;
   const accountModelDefault = `${directory}/account-model-default.mjs`;
   const searchPlugin = `${directory}/allrice-managed-web-search.mjs`;
@@ -408,21 +384,7 @@ export async function prepareNativeWebLaunch(
             },
           ]
         : []),
-      {
-        path: `${directory}/allrice-native-delivery-capture.mjs`,
-        contents: deliverySource,
-        mode: 0o600,
-      },
-      {
-        path: `${directory}/allrice-native-run-journal.mjs`,
-        contents: journalSource,
-        mode: 0o600,
-      },
-      {
-        path: `${directory}/allrice-native-schedule-snapshot.mjs`,
-        contents: scheduleSnapshotSource,
-        mode: 0o600,
-      },
+      ...(await readNativeOwnerModules(directory, Boolean(modelAdapter))),
       ...(modelAdapter
         ? [
             {
