@@ -888,7 +888,7 @@ suite(
       }
     }, 60_000);
 
-    it('MET-309 03 audits the first RC receipt after calendar closure and retires the original V1 arm', async () => {
+    it('MET-309 03 audits the first RC receipt after calendar closure and rotates a live successor in one tick', async () => {
       vi.stubEnv('ALLRICE_NATIVE_RECURRING_ENABLED', '1');
       vi.stubEnv('ALLRICE_NATIVE_CALENDAR_ENABLED', '1');
       const calendarRoot = join(stateRoot, 'calendar');
@@ -1064,6 +1064,72 @@ suite(
             task_snapshot: finalTask,
           },
         ]);
+
+        await changeRecurringTask(fixture.context, session.id, calendar.id, {
+          operationId: randomUUID(),
+          expectedRevision: 2,
+          action: 'resume',
+        });
+        await next.controller.tick();
+        // Let the operation settle from the proven native creation before
+        // editing the active monthly task again.
+        await next.controller.tick();
+        const openArm = async () => {
+          const rows = await fixture.db<
+            {
+              arm_id: string;
+              native_task_id: string;
+              task_snapshot: NativeOnceTask;
+            }[]
+          >`select a.arm_id,a.native_task_id,a.task_snapshot
+            from allrice_native_calendar_periods p join allrice_native_calendar_arms a on a.arm_id=p.current_arm_id
+            where p.automation_id=${calendar.id} and p.business_decision_id is null`;
+          expect(rows).toHaveLength(1);
+          return rows[0]!;
+        };
+        const prior = await openArm();
+        expect(prior.task_snapshot).toMatchObject({
+          sessionId: original.sessionId,
+          status: 'active',
+        });
+        const updatedAt = new Date(
+          Math.floor((Date.now() + 3_600_000) / 1000) * 1000,
+        );
+        await changeRecurringTask(fixture.context, session.id, calendar.id, {
+          operationId: randomUUID(),
+          expectedRevision: 3,
+          action: 'update',
+          name: 'Updated monthly binding',
+          prompt: 'Synthetic fixture',
+          rule: {
+            kind: 'monthly',
+            monthDay: updatedAt.getUTCDate(),
+            time: updatedAt.toISOString().slice(11, 19),
+            timezone: 'UTC',
+          },
+        });
+        // This tick sees both the closed incumbent with its retirement intent
+        // and the successor it materializes. Both share the existing Session.
+        await next.controller.tick();
+        expect(next.controller.status()).toMatchObject({ state: 'active' });
+        const successor = await openArm();
+        expect(successor.arm_id).not.toBe(prior.arm_id);
+        expect(successor.native_task_id).not.toBe(prior.native_task_id);
+        expect(successor.task_snapshot).toMatchObject({
+          sessionId: original.sessionId,
+          status: 'active',
+          record: { scheduledAt: updatedAt.toISOString() },
+        });
+        expect(Object.keys(await next.tasks())).toEqual([
+          successor.native_task_id,
+        ]);
+        expect(
+          await fixture.db`select native_task_id from allrice_native_calendar_retirements where arm_id=${prior.arm_id}`,
+        ).toEqual([{ native_task_id: prior.native_task_id }]);
+        expect(
+          await fixture.db`select write_id from allrice_native_recurring_journal where mutation->>'armId'=${successor.arm_id} and mutation->>'action'='put_task'`,
+        ).toHaveLength(1);
+        expect(next.deliveries).toEqual([]);
       } finally {
         await next.controller.stop();
       }

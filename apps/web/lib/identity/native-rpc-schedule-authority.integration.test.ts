@@ -1,5 +1,20 @@
 import { randomUUID } from 'node:crypto';
-import { createSession, readPersonAutomationRoster } from '@allrice/database';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
+import type { DEntrySelectionInput, RequestContext } from '@allrice/contracts';
+import {
+  authenticateSession,
+  createChatSession,
+  createSession,
+  ensureDEntryNativeRoot,
+  getDEntryNativeRootPin,
+  readPersonAutomationRoster,
+  requireCurrentWorkspaceWriteAuthority,
+  requireDEntryNativeIdentity,
+  resolveDEntryIdentity,
+  updateDEntryReleasePolicy,
+} from '@allrice/database';
 import {
   afterAll,
   afterEach,
@@ -9,8 +24,14 @@ import {
   it,
   vi,
 } from 'vitest';
+import { nativeEntryFixture } from '../../../worker/src/d-entry/native-entry.fixture.ts';
+import { createDEntryPageRpc } from '../../../worker/src/d-entry/principal-page-rpc.ts';
+import { createDEntryScheduleReader } from '../../../worker/src/d-entry/schedules.ts';
 import * as client from '../../../../packages/database/src/core/client.ts';
+import { createEmployeeAdministrationFixture } from '../../../../packages/database/src/employee-administration.fixture.ts';
 import { ensureGeneralEmployeeInstance } from '../../../../packages/database/src/employees/employee-instances.ts';
+import { authorizeFixturePlatformAdministrator } from '../../../../packages/database/src/platform-authority.fixture.ts';
+import { buildEmployeeRuntimePackage } from '../../../../packages/database/src/platform-employees/runtime-package.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { POST } from '../../app/api/v1/d-entry/native-rpc/route';
@@ -31,17 +52,54 @@ const suite =
 suite('browser Schedule publication with real workspace authority', () => {
   let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
   let f: Awaited<ReturnType<typeof createRunAuthorityFixture>>;
-  let browserSessionId: string;
+  let sourceContext: RequestContext;
+  let selection: DEntrySelectionInput;
+  let targetThread: string;
+  let server: ReturnType<typeof createServer> | undefined;
+  let pageRpc: ReturnType<typeof createDEntryPageRpc> | undefined;
+  const stop = new AbortController();
+  const scopeId = randomUUID();
   const targetWorkspace = randomUUID();
   const targetMembership = randomUUID();
   const targetEmployee = randomUUID();
+  const nativeTarget = 'fixture-target-root';
+  const marker = `schedule-private-${randomUUID()}`;
+  const record = {
+    id: 'scoped-schedule',
+    title: 'Private target workspace schedule',
+    prompt: marker,
+    kind: 'every',
+    everySeconds: 60,
+    scheduledAt: '2090-01-01T00:00:00.000Z',
+  };
 
   beforeAll(async () => {
     vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', '0');
-    vi.stubEnv('ALLRICE_WORKER_INTERNAL_URL', 'http://127.0.0.1:39139');
+    vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', '');
+    vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', `sha256:${'a'.repeat(64)}`);
+    vi.stubEnv('ALLRICE_DSH_NEW_ROOT_ARTIFACT_ID', `sha256:${'a'.repeat(64)}`);
     fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
-    f = await createRunAuthorityFixture(fixture.db, { configure: false });
+    const employeeFixture = await createEmployeeAdministrationFixture(
+      fixture.db,
+    );
+    const runtimePackage = buildEmployeeRuntimePackage({
+      revision: 1,
+      definition: {
+        ...employeeFixture.definition,
+        capabilities: {
+          ...employeeFixture.definition.capabilities,
+          nativeSkillIds: [],
+        },
+      },
+      skills: [],
+    });
+    f = await createRunAuthorityFixture(fixture.db, {
+      configure: false,
+      runtimePackage,
+      toolNames: runtimePackage.runtimeManifest.toolNames,
+      allowedTools: runtimePackage.runtimeManifest.toolNames,
+    });
     await ensureGeneralEmployeeInstance(f.db, f.assignment);
     const employee = randomUUID(),
       version = randomUUID();
@@ -61,20 +119,212 @@ suite('browser Schedule publication with real workspace authority', () => {
         values(${targetEmployee},${f.org},${targetWorkspace},${employee},${version},${f.user},false)`;
       await ensureGeneralEmployeeInstance(tx, targetEmployee);
     });
-    const browserSession = await createSession(f.user);
-    login.token = browserSession.token;
-    browserSessionId = browserSession.id;
+    login.token = (await createSession(f.user)).token;
+    const context = await authenticateSession(login.token, {
+      organizationId: f.org,
+      workspaceId: f.workspace,
+    });
+    if (!context) throw Error('missing source login');
+    sourceContext = context;
+    await authorizeFixturePlatformAdministrator(f.db, f.user);
+    await updateDEntryReleasePolicy(context, {
+      revision: 'schedule-publication-fixture',
+      defaultGeneration: '3.x',
+      selections: [{ organizationId: f.org, personId: f.user }],
+    });
+    async function createThread(
+      context: RequestContext,
+      employeeInstanceId: string,
+      title: string,
+    ) {
+      const workspaceId = context.workspaceId!;
+      const thread = await createChatSession(
+        context,
+        { workspaceId, employeeInstanceId, title },
+        { executionGeneration: '4.0' },
+      );
+      return { workspaceId, employeeInstanceId, threadId: thread.id };
+    }
+    selection = await createThread(
+      context,
+      f.assignment,
+      'Source schedule page',
+    );
+    const targetContext = { ...context, workspaceId: targetWorkspace };
+    const targetSelection = await createThread(
+      targetContext,
+      targetEmployee,
+      'Private schedule target thread',
+    );
+    targetThread = targetSelection.threadId;
+    const identity = await requireDEntryNativeIdentity(context, selection);
+    const source = nativeEntryFixture({ context, identity });
+    const host = {
+      binding: source.binding,
+      bindingRef: source.owner.bindingRef,
+      rosterDigest: source.owner.receipt.rosterDigest,
+    };
+    for (const [scope, selected, nativeSessionId] of [
+      [context, selection, 'fixture-source-root'],
+      [targetContext, targetSelection, nativeTarget],
+    ] as const) {
+      await ensureDEntryNativeRoot(
+        scope,
+        selected,
+        await requireDEntryNativeIdentity(scope, selected),
+        {
+          operationId: randomUUID(),
+          host,
+          signal: stop.signal,
+          create: async () => ({ nativeSessionId, host }),
+        },
+      );
+    }
+    const root = await getDEntryNativeRootPin(context, selection);
+    const assertSource = () =>
+      requireCurrentWorkspaceWriteAuthority(context, f.workspace);
+    const targetEndpoint = {
+      ...source.owner.endpoint,
+      workspaceId: targetWorkspace,
+      employeeInstanceId: targetEmployee,
+      employeeVersionId: version,
+      employeeRevision: 1,
+    };
+    const readSchedule = createDEntryScheduleReader(
+      {
+        identity: (scope, selected) =>
+          resolveDEntryIdentity(scope, selected, 'execute'),
+        owners: {
+          async resolve(_scope, selected) {
+            if (selected.employeeInstanceId === f.assignment)
+              return {
+                ...source.owner,
+                assertCurrent: assertSource,
+                runSchedule: async () => ({ ok: true, value: [] }),
+              };
+            expect(selected.employeeInstanceId).toBe(targetEmployee);
+            return {
+              ...source.owner,
+              endpoint: targetEndpoint,
+              receipt: { ...source.owner.receipt, endpoints: [targetEndpoint] },
+              assertCurrent: (scope) =>
+                requireCurrentWorkspaceWriteAuthority(scope, targetWorkspace),
+              async runSchedule(method, args) {
+                if (method === 'schedule/catalog')
+                  return {
+                    ok: true,
+                    value: [
+                      { ...record, sessionId: nativeTarget, status: 'active' },
+                    ],
+                  };
+                expect(args).toMatchObject({
+                  request: { id: record.id, sessionId: nativeTarget },
+                });
+                if (method === 'schedule/update') {
+                  expect(args).toMatchObject({ request: { expected: record } });
+                  return {
+                    ok: true,
+                    value: { id: record.id, updated: true, record },
+                  };
+                }
+                if (method === 'schedule/history')
+                  return {
+                    ok: true,
+                    value: {
+                      id: record.id,
+                      records: [
+                        {
+                          prompt: marker,
+                          scheduledAt: record.scheduledAt,
+                          deliveredAt: record.scheduledAt,
+                          messageId: 'fixture-receipt',
+                        },
+                      ],
+                      earlierRecordsUnavailable: false,
+                      earlierRecordsPruned: false,
+                      retention: { days: 30, records: 100 },
+                    },
+                  };
+                expect(method).toBe('schedule/delete');
+                return { ok: true, value: { id: record.id, deleted: true } };
+              },
+            };
+          },
+        },
+      },
+      {
+        context,
+        identity,
+        binding: source.binding,
+        assertCurrent: assertSource,
+      },
+    );
+    pageRpc = createDEntryPageRpc(
+      {
+        async borrow(_token, input, scope, signal, run, rejected) {
+          expect(scope).toBe(scopeId);
+          expect(input.selection).toEqual(selection);
+          try {
+            type Page = Parameters<typeof run>[0];
+            const page = {
+              root,
+              assertCurrent: assertSource,
+              schedule: readSchedule,
+              runThreadWrite: (invoke) => invoke(),
+            } satisfies Pick<
+              Page,
+              'root' | 'assertCurrent' | 'schedule' | 'runThreadWrite'
+            >;
+            await run(page as unknown as Page, signal);
+          } catch (error) {
+            if (!rejected) throw error;
+            await rejected(error, signal);
+          }
+        },
+      } as Parameters<typeof createDEntryPageRpc>[0],
+      (token) =>
+        authenticateSession(token, {
+          organizationId: f.org,
+          workspaceId: f.workspace,
+        }),
+      stop.signal,
+    );
+    server = createServer((request, response) => {
+      void pageRpc!
+        .handle(request, response)
+        .catch((error) => response.destroy(error));
+    });
+    const listening = once(server, 'listening');
+    server.listen(0, '127.0.0.1');
+    await listening;
+    vi.stubEnv(
+      'ALLRICE_WORKER_INTERNAL_URL',
+      `http://127.0.0.1:${(server.address() as AddressInfo).port}`,
+    );
   }, 120_000);
   afterEach(async () => {
     vi.unstubAllGlobals();
+    if (fixture) vi.mocked(client.getDatabase).mockReturnValue(fixture.db);
     if (f)
       await f.db`update allrice_memberships set active=true where id=${targetMembership}`;
   });
   afterAll(async () => {
     login.token = '';
-    vi.restoreAllMocks();
-    vi.unstubAllEnvs();
-    await fixture?.close();
+    stop.abort();
+    try {
+      await pageRpc?.close();
+    } finally {
+      try {
+        if (server?.listening)
+          await new Promise<void>((resolve, reject) =>
+            server!.close((error) => (error ? reject(error) : resolve())),
+          );
+      } finally {
+        vi.restoreAllMocks();
+        vi.unstubAllEnvs();
+        await fixture?.close();
+      }
+    }
   });
 
   it.each(['catalog', 'history', 'update', 'delete'])(
@@ -82,72 +332,113 @@ suite('browser Schedule publication with real workspace authority', () => {
     async (method) => {
       const origin = 'https://allrice.test';
       const rpcId = randomUUID();
-      const marker = `schedule-private-${randomUUID()}`;
-      const id = `allrice-schedule:${targetEmployee}:task`;
-      const sessionId = `allrice-schedule:${targetEmployee}:session`;
-      const protectedReply = {
-        type: 'server-response',
-        rpcId,
-        result: { ok: true, value: [{ id, sessionId, prompt: marker }] },
-        ...(method === 'catalog' && {
-          scheduleDirectory: {
-            employees: [{ id: targetEmployee, workspaceId: targetWorkspace }],
-            tasks: [{ id, sessionId, employeeId: targetEmployee }],
+      const id = `allrice-schedule:${targetEmployee}:${record.id}`;
+      const sessionId = `allrice-schedule:${targetEmployee}:${nativeTarget}`;
+      const args =
+        method === 'catalog'
+          ? {}
+          : {
+              request: {
+                id,
+                sessionId,
+                ...(method === 'history' && { limit: 10 }),
+                ...(method === 'update' && {
+                  expected: { ...record, id },
+                  title: 'Authorized update',
+                }),
+              },
+            };
+      const revoke = async () =>
+        f.db`update allrice_memberships set active=false where id=${targetMembership}`;
+      let revokeAtQuery = false;
+      const sent: string[] = [];
+      const checkPublication = vi.fn(async () => {
+        if (!revokeAtQuery) return;
+        // Demonstrate the old roster snapshot still contains the grant after
+        // revocation, immediately before the actual publication statement.
+        await f.db.begin(
+          'isolation level repeatable read read only',
+          async (stale) => {
+            const membership = () =>
+              stale`select active from allrice_memberships where id=${targetMembership}`;
+            expect(await membership()).toEqual([{ active: true }]);
+            await revoke();
+            expect(await membership()).toEqual([{ active: true }]);
           },
-        }),
-      };
-      const bytes = new TextEncoder().encode(JSON.stringify(protectedReply));
-      let revokeDuringRelay = false;
-      const upstream = vi.fn(async (url: URL) => {
+        );
+      });
+      const publicationSql = new Proxy(f.db, {
+        apply(sql, self, args) {
+          const query = Reflect.apply(sql, self, args);
+          if (
+            !Array.isArray(args[0]) ||
+            !args[0][0]?.includes('as authorized_targets')
+          )
+            return query;
+          return checkPublication().then(() => query);
+        },
+        get(sql, property, receiver) {
+          if (property === 'begin')
+            throw Error('Publication authority opened a read transaction');
+          return Reflect.get(sql, property, receiver);
+        },
+      });
+      const fetchWorker = globalThis.fetch;
+      const upstream = vi.fn(async (url: URL, init: RequestInit) => {
         expect(url.pathname + url.search).toBe(
           '/internal/d-entry/native-rpc?carrier=page',
         );
-        return new Response(
-          new ReadableStream<Uint8Array>(
-            {
-              async pull(controller) {
-                // The Worker has returned its successful response. Commit the
-                // revocation while Web receives its body and before it can send.
-                if (revokeDuringRelay)
-                  await f.db`update allrice_memberships set active=false where id=${targetMembership}`;
-                controller.enqueue(bytes);
-                controller.close();
-              },
-            },
-            { highWaterMark: 0 },
-          ),
-          { status: 200, headers: { 'content-type': 'application/json' } },
-        );
+        const response = await fetchWorker(url, init);
+        expect(response.status).toBe(200);
+        const body = await response.text();
+        expect(JSON.parse(body)).toMatchObject({
+          type: 'server-response',
+          rpcId,
+          result: { ok: true },
+        });
+        expect(body).toContain(id);
+        if (method !== 'delete') expect(body).toContain(marker);
+        if (method === 'catalog')
+          expect(JSON.parse(body).scheduleDirectory.tasks).toEqual([
+            expect.objectContaining({
+              id,
+              employeeId: targetEmployee,
+              threadId: targetThread,
+            }),
+          ]);
+        sent.push(body);
+        vi.mocked(client.getDatabase).mockReturnValue(publicationSql);
+        return new Response(body, { status: 200, headers: response.headers });
       });
       vi.stubGlobal('fetch', upstream);
-      const read = () =>
-        POST(
-          new Request(`${origin}/api/v1/d-entry/native-rpc?carrier=page`, {
-            method: 'POST',
-            headers: {
-              origin,
-              'x-allrice-organization-id': f.org,
-              'x-allrice-workspace-id': f.workspace,
-            },
-            body: JSON.stringify({
-              selection: {
-                workspaceId: f.workspace,
-                employeeInstanceId: f.assignment,
+      const read = async () => {
+        try {
+          return await POST(
+            new Request(`${origin}/api/v1/d-entry/native-rpc?carrier=page`, {
+              method: 'POST',
+              headers: {
+                origin,
+                'x-allrice-organization-id': f.org,
+                'x-allrice-workspace-id': f.workspace,
               },
-              scopeId: randomUUID(),
-              rpcId,
-              endpoint: `schedule/${method}`,
-              payload: {
-                args:
-                  method === 'catalog' ? {} : { request: { id, sessionId } },
-              },
+              body: JSON.stringify({
+                selection,
+                scopeId,
+                rpcId,
+                endpoint: `schedule/${method}`,
+                payload: { args },
+              }),
             }),
-          }),
-        );
+          );
+        } finally {
+          vi.mocked(client.getDatabase).mockReturnValue(f.db);
+        }
+      };
       const positive = await read();
       expect(positive.status).toBe(200);
-      expect(await positive.json()).toEqual(protectedReply);
-      revokeDuringRelay = true;
+      expect(await positive.text()).toBe(sent[0]);
+      expect(checkPublication).toHaveBeenCalledTimes(1);
+      revokeAtQuery = true;
       const revoked = await read();
       expect(revoked.status).toBe(403);
       expect(revoked.headers.get('cache-control')).toBe('private, no-store');
@@ -155,14 +446,16 @@ suite('browser Schedule publication with real workspace authority', () => {
       for (const value of [
         marker,
         targetEmployee,
+        targetThread,
         'scheduleDirectory',
         'server-response',
       ])
         expect(body).not.toContain(value);
       expect(upstream).toHaveBeenCalledTimes(2);
+      expect(checkPublication).toHaveBeenCalledTimes(2);
       const current = await readPersonAutomationRoster(
-        { ...f.context, sessionId: browserSessionId },
-        new AbortController().signal,
+        sourceContext,
+        stop.signal,
       );
       expect(current.map((employee) => employee.id)).toContain(f.assignment);
       expect(current.map((employee) => employee.id)).not.toContain(

@@ -5,7 +5,11 @@ import {
   decodeDEntryRegisteredThread,
   dEntryRegisteredThreadHeader,
 } from '@allrice/contracts';
-import { DataAccessError, readPersonAutomationRoster } from '@allrice/database';
+import {
+  DataAccessError,
+  activeAssignmentPredicate,
+  getDatabase,
+} from '@allrice/database';
 import { z } from 'zod';
 import { apiProblem } from '../../../../../lib/api-error-response';
 import {
@@ -86,18 +90,37 @@ async function authorizeSchedulePublication(
       throw new DataAccessError('authorization_denied');
     if (employee !== local) required.set(employee, undefined);
   }
-  const current = new Map(
-    (await readPersonAutomationRoster(input.context, input.signal)).map(
-      (employee) => [employee.id, employee.workspaceId],
-    ),
-  );
-  for (const [employee, workspace] of required) {
-    if (
-      !current.has(employee) ||
-      (workspace && current.get(employee) !== workspace)
-    )
-      throw new DataAccessError('authorization_denied');
-  }
+  const { actor, organizationId, sessionId } = input.context;
+  if (actor.type !== 'user' || !sessionId)
+    throw new DataAccessError('authentication_required');
+  input.signal.throwIfAborted();
+  const sql = getDatabase();
+  // One statement is the publication authority for these exact targets.
+  // An earlier roster snapshot must not authorize this response.
+  const [current] = await sql<{ authorized_targets: number }[]>`
+    select count(*)::int as authorized_targets
+    from unnest(${sql.array([...required.keys()])}::uuid[],
+      ${sql.array([...required.values()].map((workspace) => workspace ?? null))}::uuid[])
+      as target(instance_id, workspace_id)
+    join allrice_employee_instances i on i.id=target.instance_id
+      and (target.workspace_id is null or i.workspace_id=target.workspace_id)
+    join allrice_employee_assignments a on a.id=i.assignment_id and a.user_id=i.owner_id
+      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
+    join allrice_employees e on e.id=a.employee_id
+      and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
+    join allrice_workspaces w on w.id=i.workspace_id
+      and w.organization_id=i.organization_id and w.archived_at is null
+    join allrice_organizations o on o.id=i.organization_id and o.archived_at is null
+    join allrice_users u on u.id=i.owner_id and u.status='active'
+    join allrice_sessions s on s.id=${sessionId} and s.user_id=u.id
+      and s.revoked_at is null and s.expires_at>clock_timestamp()
+    where i.organization_id=${organizationId} and i.owner_id=${actor.id}
+      and i.archived_at is null and ${activeAssignmentPredicate(sql)}
+      and exists (select 1 from allrice_memberships m
+        where m.organization_id=o.id and m.user_id=u.id and m.active
+          and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=w.id))`;
+  if (current?.authorized_targets !== required.size)
+    throw new DataAccessError('authorization_denied');
   input.signal.throwIfAborted();
   return bytes;
 }

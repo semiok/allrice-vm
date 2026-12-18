@@ -1076,11 +1076,6 @@ function createNativeScheduleController(
       const { codec, deletion } = scheduleV2!;
       await fenced(g);
       const calendar = g.calendar;
-      // The native edit may have waited behind a delivery that advanced the
-      // arm after the controller selected it for retirement. Re-read the
-      // committed arm and its retirement intent before capturing the batch.
-      if (calendar && keys.some((id) => calendar.hasTask(id)))
-        await calendar.reload();
       const controls = new Map(
         [...g.controls.values()].flatMap((c) =>
           c.kind !== 'calendar' && c.nativeTaskId && !c.taskDeleted
@@ -1095,7 +1090,25 @@ function createNativeScheduleController(
         let commandId: string | null;
         if (calendar?.hasTask(id)) {
           const retirement = calendar.retireMutation(id);
-          mutation = retirement.mutation;
+          // A queued native delete can follow a receipt that advanced this
+          // arm. Read that exact arm without replacing the calendar tick's
+          // other prepared bindings. The bulk transaction still owns CAS.
+          const exact = await options.store.calendar!.readExactCalendarArm(
+            retirement.binding.arm.armId,
+            retirement.binding.arm.requestDigest,
+          );
+          if (
+            exact.state !== 'bound' ||
+            exact.arm.nativeTaskId !== id ||
+            exact.period.controlId !== retirement.mutation.controlId ||
+            exact.period.periodId !== retirement.mutation.periodId
+          )
+            return failure('binding_invalid');
+          mutation = {
+            ...retirement.mutation,
+            expectedArmVersion: exact.arm.snapshotVersion,
+            taskDigest: digest(exact.fullTask),
+          };
           commandId = null;
           accepted.push(() => calendar.acceptedRetirement(retirement.binding));
         } else {
