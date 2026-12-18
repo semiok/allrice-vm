@@ -737,7 +737,15 @@ export function principalBuildVersion(source, installedVersion) {
     .flatMap((statement) => [...statement.declarationList.declarations])
     .filter(({ name }) => ts.isIdentifier(name) && name.text === 'dshVersion');
   if (declarations.length !== 1 || !declarations[0].initializer) return;
-  const initializer = declarations[0].initializer;
+  return installedArtifactVersion(
+    file,
+    declarations[0].initializer,
+    installedVersion,
+  );
+}
+
+function installedArtifactVersion(file, initializer, installedVersion) {
+  if (!initializer) return;
   if (ts.isStringLiteral(initializer)) return initializer.text;
   if (
     ts.isPropertyAccessExpression(initializer) &&
@@ -766,6 +774,53 @@ export function principalBuildVersion(source, installedVersion) {
     })
   )
     return installedVersion;
+}
+
+export function personVmArtifactVersions(source, installedVersion) {
+  const file = ts.createSourceFile(
+    'readonly-artifact.ts',
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+  );
+  return [
+    ['createReadonlyDshDiskVerifier', 'source'],
+    ['verifyReadonlyDshDirectory', 'descriptor'],
+  ].map(([name, artifact]) => {
+    const matches = file.statements.filter(
+      (node) =>
+        ts.isFunctionDeclaration(node) && node.name?.text === name && node.body,
+    );
+    if (matches.length !== 1) return;
+    const declaration = matches[0];
+    const checks = [];
+    function visit(node) {
+      if (
+        ts.isBinaryExpression(node) &&
+        node.operatorToken.kind ===
+          ts.SyntaxKind.ExclamationEqualsEqualsToken &&
+        ts.isPropertyAccessExpression(node.left) &&
+        ts.isIdentifier(node.left.expression) &&
+        node.left.expression.text === artifact &&
+        node.left.name.text === 'dshVersion'
+      )
+        checks.push(node.right);
+      ts.forEachChild(node, visit);
+    }
+    visit(declaration.body);
+    if (checks.length !== 1) return;
+    const check = checks[0];
+    if (!ts.isIdentifier(check))
+      return installedArtifactVersion(file, check, installedVersion);
+    const parameter = declaration.parameters.find(
+      (p) => ts.isIdentifier(p.name) && p.name.text === check.text,
+    );
+    return installedArtifactVersion(
+      file,
+      parameter?.initializer,
+      installedVersion,
+    );
+  });
 }
 
 async function currentFacts(root) {
@@ -867,9 +922,7 @@ async function currentFacts(root) {
       sha256: guestImage.artifactSha256,
     },
     'person-vm': {
-      versions: [
-        ...vm.matchAll(/(?:source|descriptor)\.dshVersion !== '([^']+)'/g),
-      ].map((m) => m[1]),
+      versions: personVmArtifactVersions(vm, version),
       nodeVersions: [
         ...vm.matchAll(/(?:source|descriptor)\.nodeVersion !== '([^']+)'/g),
       ].map((m) => m[1]),

@@ -508,7 +508,7 @@ function assignStoppedRoster(
 export function assertWebEndpointInspection(
   value: unknown,
   expectedName: string,
-  expected: PersonVmWebEndpointReceipt,
+  expected: Pick<PersonVmWebEndpointReceipt, 'slots' | 'endpoints'>,
   running: boolean,
 ) {
   const result = value as {
@@ -577,4 +577,22 @@ export function assertWebEndpointInspection(
   }
   compare(result.config);
   if (running) compare(result.active_config);
+}
+
+/** Compare the selected offline catalog row with the production Web receipt. */
+export async function assertStoppedResignWebEndpoints(
+  directory: string,
+  scope: Pick<PersonVmBinding, 'vmId' | 'personId' | 'organizationId'>,
+  name: string,
+  config: unknown,
+) {
+  const manifest = await read(directory, scope);
+  if (!manifest || (manifest.version === 2 && manifest.upgrade === 'pending'))
+    invalid();
+  assertWebEndpointInspection(
+    { name, status: 'Stopped', config },
+    name,
+    manifest,
+    false,
+  );
 }

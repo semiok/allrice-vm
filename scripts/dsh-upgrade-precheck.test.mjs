@@ -12,7 +12,11 @@ import {
 import { dirname, join, resolve } from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { parse, parseDocument, stringify } from 'yaml';
-import { principalBuildVersion, runPrecheck } from './dsh-upgrade-precheck.mjs';
+import {
+  personVmArtifactVersions,
+  principalBuildVersion,
+  runPrecheck,
+} from './dsh-upgrade-precheck.mjs';
 
 const root = resolve(import.meta.dirname, '..');
 vi.setConfig({ testTimeout: 30_000 });
@@ -272,6 +276,43 @@ it('requires the canonical contracts binding for a dynamic Principal version', (
   expect(
     principalBuildVersion(`/* ${binding} */` + declaration, rc3),
   ).toBeUndefined();
+});
+
+it('requires both Person VM checks to bind their default to the installed distribution', () => {
+  const source = `
+    import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
+    export function createReadonlyDshDiskVerifier(version = DSH_INSTALLED_DISTRIBUTION.version) {
+      return function verify(source) { if (source.dshVersion !== version) throw Error(); };
+    }
+    export async function verifyReadonlyDshDirectory(descriptor, version = DSH_INSTALLED_DISTRIBUTION.version) {
+      if (descriptor.dshVersion !== version) throw Error();
+    }
+  `;
+  expect(personVmArtifactVersions(source, rc3)).toEqual([rc3, rc3]);
+  expect(
+    personVmArtifactVersions(
+      source.replace('@allrice/contracts', './local.js'),
+      rc3,
+    ),
+  ).toEqual([undefined, undefined]);
+  expect(
+    personVmArtifactVersions(
+      source.replace(
+        'descriptor.dshVersion !== version',
+        'descriptor.dshVersion !== unrelated',
+      ),
+      rc3,
+    ),
+  ).toEqual([rc3, undefined]);
+  expect(
+    personVmArtifactVersions(
+      source.replace(
+        'source.dshVersion !== version',
+        "source.dshVersion !== '0.2.1-rc.2'",
+      ),
+      rc3,
+    ),
+  ).toEqual(['0.2.1-rc.2', rc3]);
 });
 
 it('reports the pinned current installation with four deterministic JSON files', async () => {

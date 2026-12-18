@@ -1,8 +1,20 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { open } from 'node:fs/promises';
+import { open, realpath } from 'node:fs/promises';
+import { join } from 'node:path';
+import {
+  MAX_PERSON_VM_EMPLOYEE_PORT_SLOTS,
+  readPlatformPersonVmConfiguration,
+} from '@allrice/contracts';
+import {
+  MAX_SERVICE_BUILD_MANIFEST_BYTES,
+  ServiceBuildManifestSchema,
+  verifyServiceBuildIdentity,
+} from '@allrice/database';
+import { z } from 'zod';
 import { verifyReadonlyCommandMemoryDirectory } from '@allrice/person-vm';
 import {
+  parseProductionHostConfiguration,
   readProductionHostConfiguration,
   type ProductionHostConfiguration,
 } from './production-config.js';
@@ -90,4 +102,134 @@ export async function readVerifiedProductionPersonVmInputs(
     signal,
   );
   return loaded;
+}
+
+/** Read only the previous release bound to the stopped deployment receipt. */
+export async function readPreviousResignHost(
+  release: { root: string; sourceSha: string },
+  generation: string,
+  signal: AbortSignal,
+) {
+  const root = await realpath(release.root);
+  if (root !== release.root) throw Error('DSH_NATIVE_RESIGN_PREVIOUS_HOST');
+  const invalid = () => Error('DSH_NATIVE_RESIGN_PREVIOUS_HOST');
+  const build = await verifyServiceBuildIdentity({
+    entrypoint: join(root, 'apps/worker/dist/index.js'),
+    service: 'worker',
+    mode: 'production',
+    claimedSha: release.sourceSha,
+  });
+  if (!build) throw invalid();
+
+  const read = async (relative: string, limit: number, privateFile = false) => {
+    signal.throwIfAborted();
+    const path = join(root, relative);
+    if ((await realpath(path)) !== path) throw invalid();
+    const file = await open(
+      path,
+      constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+    );
+    try {
+      const stat = await file.stat();
+      if (
+        !stat.isFile() ||
+        stat.size > limit ||
+        (privateFile &&
+          ((stat.mode & 0o7777) !== 0o600 ||
+            stat.nlink !== 1 ||
+            stat.uid !== process.getuid?.()))
+      )
+        throw invalid();
+      const bytes = await file.readFile({ signal });
+      if (bytes.length !== stat.size) throw invalid();
+      return bytes;
+    } finally {
+      await file.close();
+    }
+  };
+  const checksum = (bytes: Buffer | string) =>
+    'sha256:' + createHash('sha256').update(bytes).digest('hex');
+  const { manifestDigest, ...manifest } = ServiceBuildManifestSchema.parse(
+    JSON.parse(
+      (
+        await read(
+          '.local/dev-build-identity.json',
+          MAX_SERVICE_BUILD_MANIFEST_BYTES,
+        )
+      ).toString('utf8'),
+    ),
+  );
+  if (
+    checksum(JSON.stringify(manifest)) !== manifestDigest ||
+    manifestDigest !== build.manifestDigest
+  )
+    throw invalid();
+
+  const sealedInput = async (
+    relative: string,
+    scope: 'worker' | 'graph',
+    privateFile = false,
+  ) => {
+    const expected = manifest.files.find(
+      (entry) => entry.path === relative && entry.scope === scope,
+    );
+    if (!expected || expected.bytes > 1024 * 1024) throw invalid();
+    const bytes = await read(relative, expected.bytes, privateFile);
+    if (
+      bytes.length !== expected.bytes ||
+      checksum(bytes) !== expected.checksum
+    )
+      throw invalid();
+    return bytes.toString('utf8');
+  };
+  const { installedGeneration, generations } = z
+    .object({
+      installedGeneration: z.string(),
+      generations: z.array(
+        z.object({ generation: z.string(), version: z.string().min(1) }),
+      ),
+    })
+    .parse(
+      JSON.parse(
+        await sealedInput('apps/worker/dsh/distribution.json', 'graph'),
+      ),
+    );
+  const installed = generations.filter(
+    (entry) => entry.generation === generation,
+  );
+  if (installedGeneration !== generation || installed.length !== 1)
+    throw invalid();
+  const { employeePortSlots, ...configuration } = z
+    .record(z.string(), z.unknown())
+    .parse(
+      JSON.parse(
+        await sealedInput('.local/person-vm-host.json', 'worker', true),
+      ),
+    );
+  const contract =
+    /^export const NATIVE_JOURNAL_CONTRACT = \{ current: ([1-9][0-9]{0,8}), readsFrom: ([1-9][0-9]{0,8}) \};$/m.exec(
+      await sealedInput(
+        'packages/contracts/dist/native-journal-contract.js',
+        'graph',
+      ),
+    );
+  if (!contract) throw invalid();
+  const slots = z
+    .int()
+    .min(1)
+    .max(MAX_PERSON_VM_EMPLOYEE_PORT_SLOTS)
+    .safeParse(employeePortSlots);
+  return {
+    configuration: parseProductionHostConfiguration(
+      configuration,
+      slots.success
+        ? slots.data
+        : readPlatformPersonVmConfiguration().employeePortSlots,
+    ).configuration,
+    dshVersion: installed[0]!.version,
+    journalContract: {
+      current: Number(contract[1]),
+      readsFrom: Number(contract[2]),
+    },
+  };
 }

@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  DSH_INSTALLED_DISTRIBUTION,
   PERSON_VM_INDUSTRY_ARTIFACT_ID_PATTERN,
   PERSON_VM_INDUSTRY_VOLUME_MOUNT_ROOTS,
   PersonVmLaunchMemoryMiBSchema,
@@ -967,7 +968,9 @@ function diskIdentity(stat: BigIntStats) {
 
 /** Recheck the sealed file's identity at each use. Hash its bytes once per
  * immutable file identity, so retained starts avoid reading the whole disk. */
-export function createReadonlyDshDiskVerifier() {
+export function createReadonlyDshDiskVerifier(
+  dshVersion: string = DSH_INSTALLED_DISTRIBUTION.version,
+) {
   const verifyDisk = createReadonlyDiskHashCache();
   return async function verify(
     disk: ReadonlyDshRuntimeDisk,
@@ -994,7 +997,7 @@ export function createReadonlyDshDiskVerifier() {
         receipt.platform !== 'linux/arm64' ||
         image !== BASE ||
         source.baseImage !== image ||
-        source.dshVersion !== '0.2.1-rc.2' ||
+        source.dshVersion !== dshVersion ||
         source.nodeVersion !== '22.23.2' ||
         source.artifactSha256 !== directory.artifactSha256 ||
         source.manifestSha256 !== directory.manifestSha256 ||
@@ -1174,6 +1177,7 @@ export async function verifyReadonlyDshDirectory(
   input: ReadonlyDshDirectory,
   image: string,
   signal: AbortSignal,
+  dshVersion: string = DSH_INSTALLED_DISTRIBUTION.version,
 ) {
   try {
     const c = checkedReadonlyDshDirectory(input);
@@ -1198,7 +1202,7 @@ export async function verifyReadonlyDshDirectory(
       descriptor.artifactSha256 !== c.artifactSha256 ||
       descriptor.manifestSha256 !== c.manifestSha256 ||
       descriptor.treeSha256 !== c.treeSha256 ||
-      descriptor.dshVersion !== '0.2.1-rc.2' ||
+      descriptor.dshVersion !== dshVersion ||
       descriptor.nodeVersion !== '22.23.2' ||
       !digest(descriptor.publisherSha256) ||
       !digest(descriptor.gateSha256)
@@ -1245,7 +1249,7 @@ export async function selectedReadonlyRuntimeDisk(
   }
 }
 
-const READONLY_ARTIFACT_REFERENCE = 'allrice-readonly-dsh.json';
+export const READONLY_ARTIFACT_REFERENCE = 'allrice-readonly-dsh.json';
 
 function readonlyArtifactFields(
   directory: ReadonlyDshDirectory | undefined,
@@ -1340,6 +1344,7 @@ function assertReadonlyArtifactReferenceMatches(
  * start without provisioning, repairing, or starting a VM. */
 export function createRetainedGuestArtifactVerifier(config: {
   image: string;
+  dshVersion?: string;
   directory: ReadonlyDshDirectory;
   disk?: ReadonlyDshRuntimeDisk;
   controls?: ReadonlyCommandMemoryDirectory;
@@ -1353,22 +1358,23 @@ export function createRetainedGuestArtifactVerifier(config: {
   const disk = config.disk && checkedReadonlyDshRuntimeDisk(config.disk);
   const controls =
     config.controls && checkedReadonlyCommandMemoryDirectory(config.controls);
-  const verifyDisk = createReadonlyDshDiskVerifier();
+  const verifyDisk = createReadonlyDshDiskVerifier(config.dshVersion);
   const resolveVolumes =
     config.launch &&
     createReadonlyVolumeResolver(
       config.launch.artifactRoot,
       config.launch.probeSha256,
     );
-  return async (
+  type Work = { reference: SavedWorkDisk; legacyDevice?: string };
+  async function resolve(
     raw: unknown,
     binding: ReadonlyVmScope,
     signal: AbortSignal,
-    work?: { reference: SavedWorkDisk; legacyDevice?: string },
-  ) => {
+    work?: Work,
+  ) {
     const saved = object(raw);
     const retainedDisk = Object.hasOwn(saved, 'runtimeDiskSha256')
-      ? disk
+      ? (disk ?? invalid())
       : undefined;
     const launch =
       work &&
@@ -1382,19 +1388,99 @@ export function createRetainedGuestArtifactVerifier(config: {
     if (controls) await verifyReadonlyCommandMemoryDirectory(controls, signal);
     const verified = retainedDisk
       ? await verifyDisk(retainedDisk, directory, config.image, signal)
-      : await verifyReadonlyDshDirectory(directory, config.image, signal);
-    const expected = expectedReadonlyArtifactReference(
+      : await verifyReadonlyDshDirectory(
+          directory,
+          config.image,
+          signal,
+          config.dshVersion,
+        );
+    return {
+      saved,
+      verified,
+      expected: expectedReadonlyArtifactReference(
+        binding,
+        directory,
+        verified.descriptorSha256,
+        controls,
+        retainedDisk,
+        launch,
+        work?.reference,
+      ),
+    };
+  }
+  async function verify(
+    raw: unknown,
+    binding: ReadonlyVmScope,
+    signal: AbortSignal,
+    work?: Work,
+  ) {
+    const { saved, expected, verified } = await resolve(
+      raw,
       binding,
-      directory,
-      verified.descriptorSha256,
-      controls,
-      retainedDisk,
-      launch,
-      work?.reference,
+      signal,
+      work,
     );
     assertReadonlyArtifactReferenceMatches(saved, expected, work?.legacyDevice);
     return verified;
-  };
+  }
+  return Object.assign(verify, {
+    /** A stopped release can derive a replacement from sealed Host inputs.
+     * Keep the original transport, launch identity and exact saved work disk. */
+    async prepareReplacement(
+      raw: unknown,
+      binding: ReadonlyVmScope,
+      signal: AbortSignal,
+      work?: Work,
+    ) {
+      const { saved, expected } = await resolve(raw, binding, signal, work);
+      // Validate every configured candidate transport before writing a seal.
+      // A retained VM still uses the transport recorded in its original seal.
+      if (Object.hasOwn(saved, 'runtimeDiskSha256')) {
+        await verifyReadonlyDshDirectory(
+          directory,
+          config.image,
+          signal,
+          config.dshVersion,
+        );
+      } else if (disk) {
+        await verifyDisk(disk, directory, config.image, signal);
+      }
+      if (
+        saved.vmId !== binding.vmId ||
+        saved.personId !== binding.personId ||
+        (work
+          ? saved.organizationId !== binding.organizationId
+          : saved.organizationId !== undefined || saved.launch !== undefined)
+      )
+        invalid();
+      if (!work) return expected;
+      const old = object(saved.launch);
+      const next = expected.launch ?? invalid();
+      const oldWork = old.workDisk;
+      const backing = work.reference.accountImage;
+      if (
+        !isDeepStrictEqual(oldWork, work.reference) &&
+        (work.legacyDevice === undefined ||
+          !isDeepStrictEqual(oldWork, {
+            ...work.reference,
+            accountImage: { device: work.legacyDevice, inode: backing.inode },
+          }))
+      )
+        invalid();
+      if (
+        old.imageRef !== next.imageRef ||
+        old.imageDigest !== next.imageDigest ||
+        old.platform !== next.platform ||
+        old.memoryMiB !== next.memoryMiB ||
+        saved.version !== expected.version
+      )
+        invalid();
+      return {
+        ...expected,
+        launch: { ...next, workDisk: oldWork as SavedWorkDisk },
+      };
+    },
+  });
 }
 
 /** An unconfigured provider may still shut down an owned sandbox. It cannot
@@ -1614,6 +1700,38 @@ export function readonlyArtifactMounts(
   return mounts;
 }
 
+/** Derive persisted mount metadata from a checked VM reference. The command
+ * controls path comes from verified Host inputs. The reference stores its digest. */
+export function retainedReadonlyMounts(raw: unknown, controlsHost?: string) {
+  const ref = object(raw);
+  const directory = checkedReadonlyDshDirectory(
+    ref as unknown as ReadonlyDshDirectory,
+  );
+  const controls =
+    ref.commandMemorySha256 === undefined
+      ? undefined
+      : checkedReadonlyCommandMemoryDirectory({
+          hostDirectory: controlsHost ?? invalid(),
+          guestDirectory:
+            '/opt/allrice/command-memory/' + ref.commandMemorySha256,
+          sha256: ref.commandMemorySha256 as string,
+        });
+  const disk =
+    ref.runtimeDiskSha256 === undefined
+      ? undefined
+      : checkedReadonlyDshRuntimeDisk({
+          diskPath: ref.runtimeDiskPath as string,
+          diskSha256: ref.runtimeDiskSha256 as string,
+          candidatePath: ref.runtimeCandidatePath as string,
+          candidateSha256: ref.runtimeCandidateSha256 as string,
+          provision: 'disk',
+        });
+  const launch = ref.launch as SealedLaunch | undefined;
+  return readonlyArtifactMounts(directory, controls, disk, launch).map(
+    serializedReadonlyMount,
+  );
+}
+
 /** A missing seal cannot turn a retained native mount into a default mount. */
 export function assertNoUnsealedNativeMounts(value: unknown) {
   const snapshot = object(value);
@@ -1623,6 +1741,24 @@ export function assertNoUnsealedNativeMounts(value: unknown) {
     if (mounts !== undefined && (!Array.isArray(mounts) || mounts.length !== 0))
       invalid();
   }
+}
+
+export function serializedReadonlyMount({
+  type,
+  host,
+  guest,
+  options,
+}: ExpectedMount) {
+  const common = { type, host, guest, options };
+  return type === 'DiskImage'
+    ? { ...common, format: 'Raw', fstype: 'ext4' }
+    : {
+        ...common,
+        stat_virtualization: 'strict',
+        host_permissions: 'private',
+        follow_root_symlinks: false,
+        quota_mib: null,
+      };
 }
 
 /** Exact v0.7.16 public VolumeMount serialization for both sealed transports. */
@@ -1665,25 +1801,9 @@ export function assertReadonlyArtifactInspection(
     if (!Array.isArray(v.mounts) || v.mounts.length !== expected.length)
       invalid();
     const mounts = v.mounts.map(object);
-    for (const { type, host, guest, options } of expected) {
-      const mount = mounts.find((candidate) => candidate.guest === guest);
-      const common = {
-        type,
-        host,
-        guest,
-        options,
-      };
-      const sealed =
-        type === 'DiskImage'
-          ? { ...common, format: 'Raw', fstype: 'ext4' }
-          : {
-              ...common,
-              stat_virtualization: 'strict',
-              host_permissions: 'private',
-              follow_root_symlinks: false,
-              quota_mib: null,
-            };
-      if (!isDeepStrictEqual(mount, sealed)) invalid();
+    for (const entry of expected) {
+      const mount = mounts.find((candidate) => candidate.guest === entry.guest);
+      if (!isDeepStrictEqual(mount, serializedReadonlyMount(entry))) invalid();
     }
   }
   config(inspection.config);

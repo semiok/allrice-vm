@@ -4,6 +4,7 @@
 # migration-compatibility.js is imported by the real node.
 #   python3 -m unittest discover -s scripts/m1 -p 'test_*.py'
 import gzip
+import hashlib
 import json
 import os
 import plistlib
@@ -1098,6 +1099,318 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
         self.assertIn('changed-native-contents', p.stderr)
         with open(trace) as f:
             self.assertEqual(f.read().splitlines(), ['pre-stop', 'lock', 'stop', 'stopped'])
+
+    def test_managed_vm_switch_keeps_recovery_through_start_and_smoke(self):
+        config = os.path.join(self.home, 'allrice40-dev/config/person-vm-host.json')
+        write(config, '{}', 0o600)
+        stubs, smoke = self.successful_deploy_stubs()
+        stubs += r"""
+            precheck() {
+                echo "${5:-pre-stop}" >> "$TRACE"
+                if [ "${5:-}" = resign-source ]; then echo dsh-0.2.1-rc.2-687f282; fi
+                if [ "${5:-}" = resign-plan ]; then
+                    [ "$6" = dsh-0.2.1-rc.2-687f282 ] && [ "$7" = "$(release_of)" ] &&
+                    [ "$8" = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ] || return 99
+                fi
+            }
+            take_lock() { echo lock >> "$TRACE"; }
+            stop_both() { echo "stop:$1" >> "$TRACE"; RELEASE_STOP_ATTEMPTED=1; }
+            pre_migrate_snapshot() { echo snapshot >> "$TRACE"; }
+            run_managed_resign() {
+                [ -f "$INFLIGHT/person-vm-resign.json" ] || return 99
+                [ ! -f "$WORKER_PLIST" ] || return 98
+                echo "resign:$1" >> "$TRACE"
+                if [ "$1" = rollback ]; then echo restored; fi
+            }
+            start_both_on() {
+                echo "start:${1:0:8}" >> "$TRACE"
+                [ "$CASE" != startup ] || [ "${1:0:8}" = aaaaaaaa ]
+            }
+            deploy_smoke() {
+                [ -f "$INFLIGHT/person-vm-resign.json" ] || return 99
+                echo smoke >> "$TRACE"
+                [ "$CASE" != smoke ] || return 5
+            }
+            release_lock() { echo unlock >> "$TRACE"; }
+            deploy --resign-retained-person-vms
+        """
+        trace = os.path.join(self.tmp, 'resign.trace')
+        initial = ['resign-source', 'resign-plan', 'lock', 'stop:release',
+                   'snapshot', 'resign:apply', 'start:bbbbbbbb']
+        for failure in ('none', 'startup', 'smoke'):
+            with self.subTest(failure=failure):
+                self.seed_legacy_plists()
+                write(trace, '')
+                result = self.run_dd(stubs, FILES + ARCHIVED, CONTRACT='row:1',
+                                     CANDIDATE=self.release(sha='b' * 40), SMOKE=smoke,
+                                     ART='sha256:' + 'b' * 64, TRACE=trace, CASE=failure)
+                expected = initial[:]
+                if failure != 'startup':
+                    expected.append('smoke')
+                if failure != 'none':
+                    expected.extend(['stop:resign-restore', 'resign:rollback', 'stopped', 'start:aaaaaaaa'])
+                self.assertEqual(result.returncode, {'none': 0, 'startup': 1, 'smoke': 5}[failure],
+                                 result.stdout + result.stderr)
+                with open(trace) as f:
+                    self.assertEqual(f.read().splitlines(), expected + (['unlock', 'unlock'] if failure == 'none' else ['unlock']))
+                self.assertFalse(os.path.exists(os.path.join(self.home, 'allrice40-dev/qa/deploy-inflight')))
+                self.remove_deploy_build()
+
+    def managed_vm_cli_fixture(self):
+        candidate = self.release()
+        cli = 'scripts/dev-release/verify-native-retention.mjs'
+        shutil.copyfile(os.path.join(HERE, '..', 'dev-release', 'verify-native-retention.mjs'),
+                        os.path.join(candidate, cli))
+        write(os.path.join(candidate, '.gitignore'), '.local/\n')
+        write(os.path.join(candidate, 'apps/worker/package.json'), '{"type":"module"}')
+        artifact = 'sha256:' + 'b' * 64
+        write(os.path.join(candidate, 'apps/worker/dist/harness/dsh-native-artifact.js'), """
+export async function installDshNativeArtifact({ expectedId }) {
+  return { artifactId: expectedId, generation: 'candidate-gen' };
+}
+export function checkedDshNativeLaunch() {}
+""")
+        write(os.path.join(candidate, 'apps/worker/dist/harness/dsh/runtime-pool.js'),
+              'export function configuredDshNativeLaunch() {}\n')
+        write(os.path.join(candidate, 'packages/database/dist/index.js'),
+              'export async function closeDatabase() {}\n')
+        write(os.path.join(candidate, 'apps/worker/dist/harness/dsh-native-release-check.js'), """
+import assert from 'node:assert/strict';
+import { appendFileSync, existsSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+const trace = (line) => appendFileSync(process.env.TEST_CLI_LOG, line + '\\n');
+const checkpoint = join(homedir(), 'allrice40-dev/qa/deploy-inflight/person-vm-resign-writing');
+export async function planPersonVmReleaseResign(primary, options) {
+  assert.equal(options.previous.root, process.env.PREVIOUS);
+  assert.equal(options.previous.sourceSha, 'a'.repeat(40));
+  assert.equal(options.previousGeneration, 'original-gen');
+  trace('plan');
+  return {};
+}
+export async function applyPersonVmReleaseResign(primary, options) {
+  assert(!existsSync(checkpoint));
+  await options.onPrepared();
+  assert.equal(readFileSync(checkpoint, 'utf8'), options.operationId + '\\n');
+  trace('apply:writing-authorized');
+  return {};
+}
+export async function rollbackPersonVmReleaseResign(options) {
+  trace('rollback:' + options.rollbackReadOnly);
+  if (options.rollbackReadOnly) return [];
+  return [{
+    vmId: '00000000-0000-4000-8000-000000000001',
+    referenceDigest: 'sha256:' + 'f'.repeat(64),
+    sourceImage: { inode: '42', device: '5', size: '13', modifiedNs: '99', changedNs: '100' },
+  }];
+}
+""")
+        for args in (
+            ('git', 'init', '-q'),
+            ('git', 'add', '--all'),
+            ('git', '-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
+             '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture release'),
+        ):
+            subprocess.run(args, cwd=candidate, check=True, capture_output=True)
+        sha = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=candidate, text=True).strip()
+        self.seed_identity(candidate, sha)
+        write(os.path.join(self.initial_release, cli), """
+import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { appendFileSync, readFileSync } from 'node:fs';
+const path = process.env.ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST;
+const bytes = readFileSync(path);
+assert.equal(process.env.ALLRICE_NATIVE_RETENTION_PHASE, 'stopped');
+assert.equal('sha256:' + createHash('sha256').update(bytes).digest('hex'),
+  process.env.ALLRICE_DSH_D_ENTRY_RETENTION_SHA256);
+assert.match(path, /\\.resign-rollback-/);
+const vm = JSON.parse(bytes).vms[0];
+assert.equal(vm.sourceImage.modifiedNs, '99');
+assert.equal(vm.referenceDigest, 'sha256:' + 'f'.repeat(64));
+appendFileSync(process.env.TEST_CLI_LOG, 'old-stopped:restored-capture\\n');
+""")
+        preload = os.path.join(self.tmp, 'launchd-boundary.cjs')
+        # The production process still calls execFileSync and uses the actual
+        # kernel lock. Only launchd is modeled so no shared jobs are consulted.
+        write(preload, """
+const cp = require('node:child_process');
+const { syncBuiltinESMExports } = require('node:module');
+const assert = require('node:assert/strict');
+const run = cp.execFileSync;
+cp.execFileSync = function (file, args, options) {
+  if (file !== '/bin/launchctl') return run(file, args, options);
+  assert.equal(args[0], 'print');
+  assert.match(args[1], /^gui\\/\\d+\\/ai\\.bplabs\\.allrice40-dev-(worker|web)$/);
+  if (process.env.TEST_JOB_PRESENT === 'yes') return Buffer.from('running');
+  throw Object.assign(new Error('isolated launchd job absent'), { status: 113 });
+};
+syncBuiltinESMExports();
+if (process.platform !== 'darwin')
+  Object.defineProperty(process, 'platform', { value: 'darwin' });
+""")
+        manifest = os.path.join(self.tmp, 'approved-capture.json')
+        original = json.dumps({'schemaVersion': 1, 'vms': [{
+            'vmId': '00000000-0000-4000-8000-000000000001',
+            'referenceDigest': 'sha256:' + 'f' * 64,
+            'sourceImage': {'device': '5', 'inode': '42', 'size': '13', 'modifiedNs': '10', 'changedNs': '11'},
+        }]})
+        write(manifest, original, 0o600)
+        write(os.path.join(self.home, 'allrice40-dev/.env'),
+              'ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST=' + shlex.quote(manifest) + '\n'
+              'ALLRICE_DSH_D_ENTRY_RETENTION_SHA256=sha256:' + hashlib.sha256(original.encode()).hexdigest() + '\n',
+              0o600)
+        return dict(CANDIDATE=candidate, SHA=sha, PREVIOUS=self.initial_release, ART=artifact,
+                    NODE_OPTIONS='--require=' + preload, TEST_CLI_LOG=os.path.join(self.tmp, 'real-cli.trace'))
+
+    def test_managed_vm_real_cli_lock_and_capture_handoff(self):
+        env = self.managed_vm_cli_fixture()
+        result = self.run_dd(r"""
+            mkdir -p "$STATE"
+            BLOG="$STATE/real-cli.log"
+            job_state() { echo gone; }
+            start_both_on() { echo "original-start:${1:0:8}"; }
+            precheck "$CANDIDATE" "$SHA" "$ART" "$BLOG" resign-plan original-gen "$PREVIOUS" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+            take_lock
+            inflight_begin aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+            park_plists
+            record_managed_resign "$CANDIDATE" "$SHA" "$ART" original-gen "$PREVIOUS" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+            inflight_phase resigning
+            sync_resign_recovery_state
+            if run_managed_resign apply 9>&-; then exit 89; fi
+            if (exec 9>>"$LOCK"; run_managed_resign apply); then exit 90; fi
+            if TEST_JOB_PRESENT=yes run_managed_resign apply; then exit 91; fi
+            [ ! -e "$INFLIGHT/person-vm-resign-writing" ]
+            run_managed_resign apply
+            [ -s "$INFLIGHT/person-vm-resign-writing" ]
+            restore
+            [ -s "$INFLIGHT/person-vm-resign-restored" ]
+        """, FILES + ARCHIVED, CONTRACT='row:1', **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('original-start:aaaaaaaa', result.stdout)
+        with open(env['TEST_CLI_LOG']) as f:
+            self.assertEqual(f.read().splitlines(), [
+                'plan', 'apply:writing-authorized', 'rollback:false', 'old-stopped:restored-capture',
+            ])
+        self.assertFalse(any(p.startswith('.resign-rollback-') for p in os.listdir(self.tmp)))
+
+    def test_managed_vm_unwritten_restore_skips_only_the_stale_capture_gate(self):
+        env = self.managed_vm_cli_fixture()
+        result = self.run_dd(r"""
+            mkdir -p "$STATE"
+            BLOG="$STATE/real-cli.log"
+            job_state() { echo gone; }
+            start_both_on() { echo "original-start:${1:0:8}"; }
+            take_lock
+            inflight_begin aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+            park_plists
+            record_managed_resign "$CANDIDATE" "$SHA" "$ART" original-gen "$PREVIOUS" aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+            inflight_phase switching
+            sync_resign_recovery_state
+            read -r kind digest path <<<"$(run_managed_resign rollback yes)"
+            [ "$kind" = restored ] && [ -f "$path" ]
+            rm -- "$path"
+            inflight_phase resigning
+            restore
+            [ ! -e "$INFLIGHT/person-vm-resign-writing" ]
+            [ -s "$INFLIGHT/person-vm-resign-restored" ]
+        """, FILES + ARCHIVED, CONTRACT='row:1', **env)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('original-start:aaaaaaaa', result.stdout)
+        with open(env['TEST_CLI_LOG']) as f:
+            self.assertEqual(f.read().splitlines(), ['rollback:false', 'rollback:true'])
+
+    def managed_vm_fixture_state(self):
+        self.saved_release(self.initial_release)
+        path = os.path.join(self.home, 'allrice40-dev/qa/deploy-inflight')
+        write(os.path.join(path, 'state'), 'resigning\n' + 'a' * 40 + '\n')
+        operation = 'be70f746-1562-4ca0-b5e6-a7b2fd41470a'
+        write(os.path.join(path, 'person-vm-resign.json'),
+              json.dumps({'operationId': operation, 'previousRoot': self.initial_release,
+                          'previousSha': 'a' * 40}), 0o600)
+        return path, operation
+
+    def test_managed_vm_failed_candidate_web_stays_closed_when_its_worker_refuses_drain(self):
+        write(os.path.join(self.initial_release, '.local/person-vm-host.json'), '{}', 0o600)
+        manifest = os.path.join(self.initial_release, '.local/dev-build-identity.json')
+        with open(manifest) as f:
+            identity = json.load(f)
+        identity['files'] = [{'path': '.local/person-vm-host.json', 'scope': 'worker'}]
+        write(manifest, json.dumps(identity))
+        plist = self.read_plist(self.live_plist('worker'))
+        plist['KeepAlive'] = {'SuccessfulExit': False}
+        with open(self.live_plist('worker'), 'wb') as f:
+            plistlib.dump(plist, f)
+        result = self.run_dd(r"""
+            mkdir -p "$INFLIGHT"
+            job_state() { echo 'running 73001'; }
+            worker_boot() { echo '661e00de-c0fc-45e6-a1db-bfd158aedad8'; }
+            worker_vm_recovery() { return 1; }
+            verify_no_committed_vm_wakes() { :; }
+            DRAIN_TOKEN=fixture
+            stop_job() { echo "stop:$1"; }
+            read_drain_receipt() { echo drain-refused >&2; return 1; }
+            resume_restored_web() { echo CANDIDATE_WEB_REOPENED; }
+            stop_both resign-restore
+        """, FILES, CONTRACT='row:1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('drain missing or refused', result.stdout)
+        self.assertIn('stop:ai.bplabs.allrice40-dev-web', result.stdout)
+        self.assertNotIn('CANDIDATE_WEB_REOPENED', result.stdout)
+        self.assertFalse(os.path.exists(self.live_plist('web')))
+        self.assertTrue(os.path.exists(self.live_plist('worker')))
+
+    def test_managed_vm_recovery_resumes_original_web_after_worker_was_restored(self):
+        state, operation = self.managed_vm_fixture_state()
+        checkpoint = os.path.join(state, 'person-vm-resign-restored')
+        write(checkpoint, operation + ' ' + 'a' * 40 + '\n', 0o600)
+        result = self.run_dd(r"""
+            take_lock() { :; }
+            job_state() {
+                if [ "$1" = "$WORKER_LABEL" ]; then echo 'running 73001'; else echo gone; fi
+            }
+            worker_vm_recovery() { echo '661e00de-c0fc-45e6-a1db-bfd158aedad8 host-ready'; }
+            stop_both() { echo UNEXPECTED_STOP; return 1; }
+            run_managed_resign() { echo UNEXPECTED_ROLLBACK; return 1; }
+            start_job() { echo "start:$1"; }
+            wait_ready() { echo "ready:$4"; }
+            recover
+        """, FILES + ARCHIVED, CONTRACT='row:1')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('start:ai.bplabs.allrice40-dev-web', result.stdout)
+        self.assertIn('ready:web', result.stdout)
+        self.assertNotIn('UNEXPECTED_', result.stdout)
+        self.assertFalse(os.path.exists(state))
+
+    def test_managed_vm_recovery_checks_old_journal_contract_before_reversing_seals(self):
+        self.managed_vm_fixture_state()
+        os.unlink(os.path.join(self.initial_release, 'packages/database/dist/native-journal-contract-store.js'))
+        result = self.run_dd(r"""
+            take_lock() { :; }
+            stop_both() { echo stopped; }
+            run_managed_resign() { echo UNEXPECTED_ROLLBACK; return 1; }
+            start_both_on() { echo UNEXPECTED_START; }
+            recover
+        """, FILES + ARCHIVED, CONTRACT='row:70')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('stopped', result.stdout)
+        self.assertIn('not starting', result.stdout)
+        self.assertNotIn('UNEXPECTED_', result.stdout)
+        self.assert_parked()
+
+    def test_managed_vm_recovery_keeps_services_parked_when_rollback_is_unconfirmed(self):
+        state, _ = self.managed_vm_fixture_state()
+        result = self.run_dd(r"""
+            take_lock() { :; }
+            stop_both() { :; }
+            run_managed_resign() { echo interrupted; return 1; }
+            start_both_on() { echo UNEXPECTED_START; }
+            recover
+        """, FILES + ARCHIVED, CONTRACT='row:1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('interrupted', result.stdout)
+        self.assertNotIn('UNEXPECTED_START', result.stdout)
+        self.assert_parked()
+        self.assertTrue(os.path.exists(os.path.join(state, 'person-vm-resign.json')))
 
     def test_deploy_seals_optional_person_vm_host_configuration(self):
         stubs, smoke = self.successful_deploy_stubs()

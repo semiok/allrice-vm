@@ -89,6 +89,12 @@ export type PersonVmAttachedMountExpected =
       image: PersonVmDiskIdentity;
       acrossTier: true;
     }>;
+type ReleaseMountOperation<T> = (
+  mount: string,
+  image: PersonVmDiskIdentity,
+  receipt: VerifiedDiskImage,
+) => Promise<T>;
+
 export interface PersonVmDiskPort {
   /** Host-only non-destructive reconciliation of this vmId's two storage locations. */
   inspect(vmId: string, signal: AbortSignal): Promise<PersonVmDiskInspection>;
@@ -813,25 +819,67 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
   /** Inspect the original offline image without changing its formal mount or
    * upgrading any disk record. The release lock and drained VM fence are held
    * by the caller. Never detach someone else's mount. */
-  async withReleaseReadOnlyMount<T>(
+  withReleaseReadOnlyMount<T>(
     disk: PersonDisk,
     signal: AbortSignal,
-    inspect: (
-      mount: string,
-      image: PersonVmDiskIdentity,
-      receipt: VerifiedDiskImage,
-    ) => Promise<T>,
+    inspect: ReleaseMountOperation<T>,
+  ) {
+    return this.withReleaseMount(disk, signal, inspect);
+  }
+
+  /** Only the stopped release owner may use this mount point. The operation
+   * ID lets that same owner recover an attachment after a lost process. */
+  withResignMount<T>(
+    disk: PersonDisk,
+    operationId: string,
+    writable: boolean,
+    signal: AbortSignal,
+    inspect: ReleaseMountOperation<T>,
+  ) {
+    const mount = join(
+      this.options.root,
+      `.resign-${checkedId(operationId)}-${checkedId(disk.vmId)}`,
+    );
+    return this.withReleaseMount(disk, signal, inspect, { mount, writable });
+  }
+
+  private async withReleaseMount<T>(
+    disk: PersonDisk,
+    signal: AbortSignal,
+    inspect: ReleaseMountOperation<T>,
+    managed?: { mount: string; writable: boolean },
   ) {
     const observed = await this.inspectExisting(disk.vmId, signal);
-    if (
-      observed.state !== 'ready' ||
-      observed.disk.tier !== disk.tier ||
-      (await this.mountState(disk, signal)).state !== 'absent'
-    )
+    if (observed.state !== 'ready' || observed.disk.tier !== disk.tier)
       throw new PersonVmError('CLEANUP_INCOMPLETE');
-    const mount = await realpath(
-      await mkdtemp(join(tmpdir(), 'allrice-release-disk-')),
-    );
+    let mount: string;
+    if (managed) {
+      mount = managed.mount;
+      const state = await this.mountState(disk, signal, undefined, mount);
+      if (state.state === 'attached') {
+        // Only the exact image at this transaction's private point belongs
+        // to us. A formal mount or another transaction remains untouched.
+        await this.command(['detach', mount], signal);
+      } else if (state.state !== 'absent') {
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+      }
+      await this.verifyOffline(disk, signal);
+      const existing = await privatePersonVmDirectory(mount);
+      if (!existing) await mkdir(mount, { mode: 0o700 });
+      if (
+        (await privatePersonVmDirectory(mount)) !== mount ||
+        (await readdir(mount)).length ||
+        (await lstat(mount, { bigint: true })).dev.toString() !==
+          observed.image.device
+      )
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+    } else {
+      if ((await this.mountState(disk, signal)).state !== 'absent')
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+      mount = await realpath(
+        await mkdtemp(join(tmpdir(), 'allrice-release-disk-')),
+      );
+    }
     const detach = async () => {
       const cleanup = AbortSignal.timeout(20_000);
       const mounted = await this.mountState(disk, cleanup, undefined, mount);
@@ -860,7 +908,7 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
           [
             'attach',
             this.image(disk),
-            '-readonly',
+            ...(managed?.writable ? [] : ['-readonly']),
             '-stdinpass',
             '-nobrowse',
             '-mountpoint',
