@@ -157,7 +157,11 @@
             "Switch",
             "MarkdownText",
             "MarkdownDelegateProvider",
-            "DisclosureRow"
+            "DisclosureRow",
+            "StateDot",
+            "IconChecklistOutlineRegular",
+            "IconChevronDownOutlineRegular",
+            "IconChevronUpOutlineRegular"
           ],
           "resolvedDependencies": [
             {

@@ -38,6 +38,7 @@ const checksum = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const copy = (value) => JSON.parse(JSON.stringify(value));
 const composition = 'packages/dsh-web-composition';
 const webBundle = '@deepseek-ai/dsh-web-app';
+const officialBundles = '@deepseek-ai/dsh-official-bundles';
 const candidateDisables = {
   'ui-cua': '@deepseek-ai/dsh-cua',
   'cua-runtime': '@deepseek-ai/dsh-cua/runtime-group',
@@ -168,6 +169,11 @@ beforeAll(async () => {
   packages[0].dependencies = { '@deepseek-ai/dsh-cua': rc3 };
   packages[1].dsh.bundle.patch.push('./cua.patch.yml');
   packages.push({ name: '@deepseek-ai/dsh-cua', version: rc3 });
+  packages.push({
+    name: officialBundles,
+    version: rc3,
+    main: './lib/index.js',
+  });
   const deniedRows = Object.entries(candidateDisables).map(([id, pkg]) => ({
     id,
     name: pkg,
@@ -276,6 +282,15 @@ it('reports the pinned current installation with four deterministic JSON files',
       Boolean,
     ),
   ).toBe(true);
+  const composed = baseline['plugin-profile-diff'].installedComposition;
+  for (const id of ['ui-cordis', 'office-to-pdf']) {
+    expect(composed['web-client'].plugins[id].state).toBe('enabled');
+    expect(composed.guest.plugins[id].state).toBe('disabled');
+  }
+  for (const id of ['agent-team', 'ui-agent-team']) {
+    expect(composed['web-client'].plugins).not.toHaveProperty(id);
+    expect(composed.guest.plugins[id].state).toBe('enabled');
+  }
   const require = createRequire(join(root, composition, 'package.json'));
   const overlay = 'cordis.upgrade-deny.patch.yml';
   expect(require('./package.json').files).toContain(overlay);
@@ -294,6 +309,10 @@ it('accepts a snapshot only when its actual merged patch disables candidate defa
     sha256: checksum(patch),
     runtimeSha256: checksum(patch),
   });
+  expect(
+    closed['distribution-diff'].packages.changed['@deepseek-ai/dsh-base']
+      .after[0].dependencies,
+  ).toEqual({ '@deepseek-ai/dsh-cua': rc3 });
 });
 
 it('requires explicit candidate disables even when a platform resolves the runtime row to disabled', async () => {
@@ -373,14 +392,11 @@ it('blocks enabled aliases, conditional cloud audio, remote pairing, and direct 
       'sessionFeedback/record',
       'messageFeedback/put',
       'pluginManager/installBundle',
-      '/export',
-      '/plan',
-      '/compact',
-      '/goal',
-      'goals/delete',
       'pluginManager/listPlugins',
       'goals/create',
       'goals/get',
+      'speech/transcribe',
+      'speech/configure',
     );
     candidate.profiles['ordinary-employee'].capabilities.tools.push({
       name: 'cua_run_code',
@@ -400,6 +416,44 @@ it('blocks enabled aliases, conditional cloud audio, remote pairing, and direct 
   expect(blockedCalls).toContain('goals/create');
   expect(blockedCalls).not.toContain('goals/get');
   expect(blockedCalls).not.toContain('pluginManager/listPlugins');
+  expect(reports['plugin-profile-diff'].findings).toEqual(
+    expect.arrayContaining([
+      ...['export', 'plan', 'compact', 'goal'].map((id) =>
+        expect.objectContaining({
+          code: 'legacy-capability-reopened',
+          source: 'candidate',
+          profile: 'guest',
+          kind: 'commands',
+          id,
+        }),
+      ),
+      ...['guest', 'web-client'].map((profile) =>
+        expect.objectContaining({
+          code: 'legacy-capability-reopened',
+          source: 'candidate',
+          profile,
+          kind: 'rpc',
+          id: 'goals/create',
+        }),
+      ),
+      expect.objectContaining({
+        code: 'legacy-capability-reopened',
+        source: 'candidate',
+        profile: 'worker',
+        kind: 'rpc',
+        id: 'goals/delete',
+      }),
+      ...['speech/transcribe', 'speech/configure'].map((id) =>
+        expect.objectContaining({
+          code: 'unauthorized-capability',
+          source: 'candidate',
+          profile: 'web-client',
+          surface: 'cloud-audio',
+          id,
+        }),
+      ),
+    ]),
+  );
   expect(reports['plugin-profile-diff'].findings).toEqual(
     expect.arrayContaining([
       expect.objectContaining({
@@ -604,9 +658,32 @@ async function writeCandidateDirectory(dir, candidate) {
     await mkdir(dirname(file), { recursive: true });
     await writeFile(file, bytes);
   }
+  const officialDir = directories.get(officialBundles);
+  await mkdir(join(officialDir, 'lib'), { recursive: true });
+  await writeFile(
+    join(officialDir, 'lib/index.js'),
+    `throw Error("Candidate template code was executed");
+const PROFILE_TEMPLATES = { web: { bundles: ${JSON.stringify(candidate.webTemplateBundles)} } };`,
+  );
   await writeFile(join(dir, 'cordis.patch.yml'), candidate.cordisPatch);
   await writeJson(join(dir, 'precheck-snapshot.json'), candidate);
 }
+
+it('blocks a directory missing applied Cordis files even when the receipt contains copies', async () => {
+  const dir = fixture('missing-candidate-files');
+  const candidate = copy(snapshot);
+  await writeCandidateDirectory(dir, candidate);
+  await rm(join(dir, 'cordis.patch.yml'));
+  await rm(join(dir, 'dsh-web-app/cua.patch.yml'));
+  const reports = await runPrecheck({ candidate: dir });
+  expect(reports['distribution-diff'].findings).toContainEqual({
+    code: 'candidate-bundle-layer-missing',
+    path: webBundle + '/cua.patch.yml',
+  });
+  expect(reports['plugin-profile-diff'].findings).toContainEqual({
+    code: 'missing-candidate-cordis-patch',
+  });
+});
 
 it('accepts removed rc.4 legacy ids and reconciles disk composition with isolated profiles', async () => {
   const candidate = copy(snapshot);
@@ -883,6 +960,52 @@ it('blocks sensitive outbound receipts on both sides of a matching self-reported
         profile: 'guest',
         id: 'collector',
         surface,
+      })),
+    ),
+  );
+});
+
+it('blocks changes to telemetry activation even when both Linux receipts report no egress', async () => {
+  const reports = await useSnapshot((candidate) => {
+    const key = webBundle + '/cua.patch.yml';
+    candidate.bundlePatches[key] += `
+- id: desktop-product-telemetry
+  disabled: !!js "process.platform !== 'darwin'"
+- id: product-analytics
+  inject: [desktopReady]
+`;
+    candidate.bundlePatchSha256 = bundleDigests(candidate.bundlePatches);
+  }, 'changed-telemetry-conditions.json');
+  const report = reports['outbound-surface-diff'];
+  for (const id of ['desktop-product-telemetry', 'product-analytics']) {
+    const key = 'web-client:' + id;
+    const { before, after } = report.configured.changed[key];
+    expect(before.state).toBe('conditional');
+    expect(after.state).toBe('conditional');
+    expect(after.conditionSha256).not.toBe(before.conditionSha256);
+    expect(report.findings).toContainEqual(
+      expect.objectContaining({
+        code: 'changed-sensitive-outbound-config',
+        id: key,
+      }),
+    );
+  }
+});
+
+it('rejects model observations that conflict with the paired isolated plugin state', async () => {
+  const reports = await useSnapshot((candidate) => {
+    for (const profiles of [candidate.reference.profiles, candidate.profiles])
+      profiles.worker.plugins.find(({ id }) => id === 'llm-deepseek').state =
+        'disabled';
+  }, 'contradictory-model-observations.json');
+  expect(reports['outbound-surface-diff'].findings).toEqual(
+    expect.arrayContaining(
+      ['reference', 'candidate'].map((source) => ({
+        code: 'outbound-profile-state-mismatch',
+        source,
+        profile: 'worker',
+        id: 'llm-deepseek',
+        surface: 'model-requests',
       })),
     ),
   );
