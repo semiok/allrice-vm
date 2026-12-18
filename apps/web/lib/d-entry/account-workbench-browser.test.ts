@@ -6211,6 +6211,10 @@ it.each([
       expect(account.workbench.restoringOpenedThread).toBe(sample.eligible);
       const root = account.workbench.getDirectory()!.roots[0]!;
       account.workbench.markSessionOpened!(root);
+      if (sample.sameLogin) {
+        expect(history.replaceState).not.toHaveBeenCalled();
+        return;
+      }
       expect(history.replaceState).toHaveBeenCalledExactlyOnceWith(
         {
           allriceOpenedThread: JSON.stringify([

@@ -22,7 +22,10 @@ import {
   localSessionDraft,
   timeIdleNewSessionClick,
 } from './new-session-guide.browser-cases';
-import { observeBrandInventory } from './fixtures/account-fixture-wait';
+import {
+  observeBrandInventory,
+  waitForAccountFixture,
+} from './fixtures/account-fixture-wait';
 import { startInstalledProfile } from './installed-profile';
 import { buildF0BrowserFixture } from './fixtures/account-selection-directory-browser';
 import { employeeDetailsFixture } from '../../../apps/web/test/employee-details-fixture';
@@ -31,6 +34,7 @@ type NativeRoot = {
   employee: 'a' | 'b' | 'c';
   nativeWorkspaceId: string;
   nativeSessionId: string;
+  referenceNativeSessionId: string;
 };
 type Selection = AccountBootstrap['initial'];
 const controls = '/api/v1/d-entry/account/';
@@ -48,6 +52,7 @@ declare global {
       startFocusCheck(): void;
       currentTitle(threadId: string): string | undefined;
       hasAuthority(): boolean;
+      restoring(): boolean;
       hasConfirmedSelection(root: AccountDirectory['roots'][number]): boolean;
       prompt(body: string): Promise<number>;
     };
@@ -55,6 +60,8 @@ declare global {
       openReadScope(): Promise<void>;
       selection(): { native?: string; thread?: string };
       retainCount(id: string): number;
+      retainedBy(id: string): Record<string, number>;
+      catalogHas(id: string): boolean;
       createNativeBlank(workspaceId: string): Promise<string>;
       failHistoryOnce(id: string): void;
       promptNative(id: string, text: string): Promise<{ ok: boolean }>;
@@ -65,7 +72,6 @@ declare global {
       withdrawModule(): void;
       theme(theme: 'light' | 'dark'): void;
     };
-    __f0Startup?: { id: string; failure: string; attempts: string[] };
     __f0ClickAt: number;
     __f0FeedbackAt?: number;
     __recordF0Retirement(retired: boolean): Promise<void>;
@@ -227,6 +233,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     let records: NativeRoot[];
     let storage: Awaited<ReturnType<BrowserContext['storageState']>>;
     let bundle: string;
+    let startupHistorySeeded = false;
 
     beforeAll(async () => {
       host = await startInstalledProfile(
@@ -319,7 +326,20 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         viewport: { width: 1440, height: 900 },
         reducedMotion: 'reduce',
       });
-      const scenario = fixture(records, withFallback, options.draftAppearance);
+      const scenario = fixture(
+        options.startupFailure
+          ? records.map((record) =>
+              record.employee === 'a'
+                ? {
+                    ...record,
+                    nativeSessionId: record.referenceNativeSessionId,
+                  }
+                : record,
+            )
+          : records,
+        withFallback,
+        options.draftAppearance,
+      );
       if (options.coldDraft)
         scenario.bootstrap.initial = {
           mode: 'draft',
@@ -328,8 +348,101 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         };
       const loginSessionId = randomUUID();
       const deniedThreads = new Set<string>();
+      const historyOpens: string[] = [];
+      const historyCancels = new Set<string>();
+      const guideReads: string[] = [];
+      let recovering = false;
+      let historyOpened = false;
+      let deliverLateHistory: (() => void) | undefined;
+      const catalogRelease = Promise.withResolvers<void>();
+      let catalogHeld = false;
+      let missingDelivered = false;
       let recheck: URL | undefined;
       try {
+        const failure = options.startupFailure;
+        if (failure) {
+          if (failure === 'catalog-late')
+            await page.route('**/api/session/list', async (route) => {
+              if (!recovering) return route.fallback();
+              const response = await route.fetch();
+              catalogHeld = true;
+              await catalogRelease.promise;
+              await route.fulfill({ response }).catch(() => {});
+            });
+          await page.routeWebSocket(/\/api\/remote\.mux/, (socket) => {
+            const upstream = socket.connectToServer();
+            const blocked = new Set<string>();
+            socket.onMessage((data) => {
+              const frame = typeof data === 'string' ? JSON.parse(data) : {};
+              const { streamId } = frame;
+              if (
+                recovering &&
+                frame.type === 'cancel' &&
+                blocked.has(streamId)
+              )
+                historyCancels.add(streamId);
+              if (
+                recovering &&
+                frame.type === 'open' &&
+                frame.endpoint === 'session/follow' &&
+                frame.payload.args.request.address.sessionId ===
+                  scenario.first.root.nativeSessionId
+              ) {
+                historyOpens.push(streamId);
+                if (
+                  failure.startsWith('gateway/') ||
+                  failure === 'session/not-found'
+                ) {
+                  missingDelivered = failure === 'session/not-found';
+                  socket.send(
+                    JSON.stringify({
+                      type: 'error',
+                      streamId,
+                      error: {
+                        code: failure,
+                        message: 'Fixture history failure',
+                        details: {},
+                      },
+                    }),
+                  );
+                  return;
+                }
+                if (
+                  (failure === 'timeout' && historyOpens.length <= 2) ||
+                  (failure === 'timeout-once' && historyOpens.length === 1)
+                )
+                  blocked.add(streamId);
+              }
+              upstream.send(data);
+            });
+            upstream.onMessage((data) => {
+              const frame = typeof data === 'string' ? JSON.parse(data) : {};
+              if (blocked.has(frame.streamId)) {
+                if (frame.type === 'item')
+                  deliverLateHistory ??= () => socket.send(data);
+                return;
+              }
+              if (
+                historyOpens.includes(frame.streamId) &&
+                frame.type === 'item'
+              )
+                historyOpened = true;
+              socket.send(data);
+            });
+          });
+          page.on('request', (request) => {
+            if (!recovering || historyOpened) return;
+            const url = new URL(request.url());
+            if (
+              /\/(industry-packs|team-task-plugin|subagent-plugin)$/.test(
+                url.pathname,
+              ) ||
+              (url.pathname.endsWith('/modules') &&
+                url.searchParams.get('view') === 'vocational')
+            )
+              guideReads.push(url.pathname);
+          });
+        }
         await page.addInitScript(
           ({ styles, overlay, preferredWidth }) => {
             if (preferredWidth !== undefined)
@@ -352,7 +465,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           },
         );
         await page.addInitScript({
-          content: `${bundle}\nwindow.installF0(${JSON.stringify(scenario.bootstrap)}, ${JSON.stringify(accountFramePrefix)}, ${JSON.stringify(loginSessionId)}, ${attested}, ${JSON.stringify(options.startupFailure)});`,
+          content: `${bundle}\nwindow.installF0(${JSON.stringify(scenario.bootstrap)}, ${JSON.stringify(accountFramePrefix)}, ${JSON.stringify(loginSessionId)}, ${attested}, ${Boolean(failure)});`,
         });
         const calls: Selection[] = [];
         const brandCalls: Selection[] = [];
@@ -543,6 +656,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               url.searchParams.get('threadId') ===
                 scenario.first.selection.threadId,
             (route) => {
+              if (!missingDelivered) return route.fallback();
               recheck = new URL(route.request().url());
               // A no-content navigation leaves the retired document observable.
               return route.fulfill({ status: 204 });
@@ -550,13 +664,40 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           );
         await page.goto(host.origin);
         if (options.coldDraft) await localSessionDraft(page).waitFor();
-        else
+        else {
           await page.waitForFunction(
             (threadId) =>
-              window.__f0 &&
-              (!threadId || window.__f0.selection().thread === threadId),
-            options.startupFailure ? null : scenario.first.selection.threadId,
+              window.__f0 && window.__f0.selection().thread === threadId,
+            scenario.first.selection.threadId,
           );
+          if (failure) {
+            const { root } = scenario.first;
+            if (!startupHistorySeeded) {
+              const text = '上次已打开的会话';
+              expect(
+                await page.evaluate(
+                  ({ id, text }) => window.__f0.promptNative(id, text),
+                  { id: root.nativeSessionId, text },
+                ),
+              ).toMatchObject({ ok: true });
+              await page.getByText(text, { exact: true }).waitFor();
+              startupHistorySeeded = true;
+            }
+            await page.evaluate(
+              (entry) =>
+                history.replaceState({ allriceOpenedThread: entry }, ''),
+              JSON.stringify([
+                loginSessionId,
+                root.workspaceId,
+                root.employeeInstanceId,
+                root.threadId,
+              ]),
+            );
+            recovering = true;
+            await page.reload({ waitUntil: 'commit' });
+            await page.waitForFunction(() => window.__f0Document?.restoring());
+          }
+        }
         return {
           page,
           ...scenario,
@@ -564,6 +705,12 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           denyThread: (id: string) => deniedThreads.add(id),
           loginSessionId,
           brandCalls,
+          guideReads,
+          historyOpens,
+          historyCancels,
+          lateHistory: () => deliverLateHistory,
+          catalogHeld: () => catalogHeld,
+          releaseCatalog: () => catalogRelease.resolve(),
           recheck: () => recheck,
           interceptSelect(handler: typeof select) {
             select = handler;
@@ -583,34 +730,94 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       { failure: 'session/not-found', attempts: 1, result: 'recheck' },
     ])(
       'handles $failure when restoring an admitted startup thread',
-      { timeout: 20_000 },
+      { timeout: 40_000 },
       async ({ failure, attempts, result }) => {
-        const { page, calls, first, recheck } = await open(
-          undefined,
-          false,
-          false,
-          {
-            startupFailure: failure,
-          },
-        );
+        const {
+          page,
+          calls,
+          first,
+          recheck,
+          interceptSelect,
+          guideReads,
+          historyOpens,
+          historyCancels,
+          lateHistory,
+        } = await open(undefined, result === 'denied', false, {
+          startupFailure: failure,
+        });
         const editor = page.locator(
           `[data-conversation-content][data-conversation-session="${first.root.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
         );
         try {
+          if (failure.startsWith('timeout')) {
+            await expect.poll(() => historyOpens.length).toBeGreaterThan(0);
+            await expect
+              .poll(() =>
+                page.evaluate(
+                  (id) => window.__f0.retainedBy(id).mainView ?? 0,
+                  first.root.nativeSessionId,
+                ),
+              )
+              .toBe(1);
+            expect(
+              await page.evaluate(() => window.__f0.selection().thread),
+            ).toBeUndefined();
+            expect(
+              await page.getByText('上次已打开的会话', { exact: true }).count(),
+            ).toBe(0);
+          }
           if (result === 'open') {
-            await editor.waitFor({ timeout: 7_000 });
+            await editor.waitFor({ timeout: 10_000 });
             expect(
               await page.getByText('暂时无法打开会话', { exact: true }).count(),
             ).toBe(0);
+            expect(guideReads).toEqual([]);
+            expect(lateHistory()).toBeDefined();
+            lateHistory()!();
+            await expect
+              .poll(() =>
+                page.evaluate(
+                  (id) => window.__f0.retainedBy(id).allriceAccountOpening ?? 0,
+                  first.root.nativeSessionId,
+                ),
+              )
+              .toBe(0);
+            expect(await editor.isEditable()).toBe(true);
           } else if (result === 'denied') {
             await page
               .getByText('当前会话不可用', { exact: true })
               .waitFor({ timeout: 7_000 });
             expect(await editor.count()).toBe(0);
+            await expect
+              .poll(() =>
+                page.evaluate(
+                  (id) => window.__f0.retainCount(id),
+                  first.root.nativeSessionId,
+                ),
+              )
+              .toBe(0);
+            expect(
+              await page.evaluate(
+                ({ root, threadId }) => ({
+                  row: window.__f0Document.currentTitle(threadId),
+                  authority: window.__f0Document.hasConfirmedSelection(root),
+                }),
+                { root: first.root, threadId: first.root.threadId },
+              ),
+            ).toEqual({ row: undefined, authority: false });
+            interceptSelect((route) => route.fulfill({ status: 403 }));
+            await page.evaluate(
+              (detail) =>
+                window.dispatchEvent(
+                  new CustomEvent('allrice-account-navigate', { detail }),
+                ),
+              first.selection,
+            );
+            await expect.poll(() => calls).toEqual([first.selection]);
           } else if (result === 'retry') {
             await page
               .getByRole('button', { name: '重试', exact: true })
-              .waitFor({ timeout: 7_000 });
+              .waitFor({ timeout: 16_000 });
             expect(await editor.count()).toBe(0);
           } else {
             await expect
@@ -622,19 +829,104 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             expect(
               await page.evaluate(() => window.__f0Document.hasAuthority()),
             ).toBe(false);
-            expect(await editor.count()).toBe(0);
+            expect(
+              await page.getByText('上次已打开的会话', { exact: true }).count(),
+            ).toBe(0);
+            expect(
+              await page.evaluate(() => window.__f0.selection().thread),
+            ).toBeUndefined();
           }
-          expect(
-            await page.evaluate(() => window.__f0Startup?.attempts),
-          ).toEqual(
-            Array.from({ length: attempts }, () => first.root.nativeSessionId),
-          );
-          expect(calls).toEqual([]);
+          expect(historyOpens).toHaveLength(attempts);
+          expect(new Set(historyOpens).size).toBe(attempts);
+          if (failure.startsWith('timeout'))
+            expect([...historyCancels]).toEqual(
+              historyOpens.slice(0, failure === 'timeout' ? 2 : 1),
+            );
+          if (result !== 'denied') expect(calls).toEqual([]);
+          if (failure === 'timeout') {
+            await page
+              .getByRole('button', { name: '重试', exact: true })
+              .click();
+            await editor.waitFor();
+            await page.getByText('上次已打开的会话', { exact: true }).waitFor();
+            expect(historyOpens).toHaveLength(3);
+            expect(new Set(historyOpens).size).toBe(3);
+          }
         } finally {
           await page.close();
         }
       },
     );
+
+    it('keeps a newer plugin preflight when the startup catalog arrives late', async () => {
+      const {
+        page,
+        first,
+        next,
+        brandCalls,
+        catalogHeld,
+        releaseCatalog,
+        historyOpens,
+      } = await open(undefined, false, false, {
+        startupFailure: 'catalog-late',
+      });
+      try {
+        await expect.poll(catalogHeld).toBe(true);
+        const startupAddress = page.url();
+        expect(
+          await page.evaluate(
+            (id) => window.__f0.catalogHas(id),
+            first.root.nativeSessionId,
+          ),
+        ).toBe(false);
+        await page
+          .getByRole('button', { name: '查看' + name.b + '详情', exact: true })
+          .click({ timeout: 7_000 });
+        const brand = page
+          .getByRole('dialog', {
+            name: name.b + '员工详情',
+            exact: true,
+          })
+          .getByRole('button', { name: '品牌自媒体', exact: true });
+        await brand.waitFor({ timeout: 7_000 });
+        const inventory = await observeBrandInventory(
+          brand,
+          '/api/v1/employee-instances/' + next.employee.instanceId + '/modules',
+        );
+        const grant = await inventory.hold('opening');
+        try {
+          await brand.click();
+          await waitForAccountFixture(
+            'newer plugin preflight',
+            grant.requested,
+          );
+          releaseCatalog();
+          await page.waitForFunction(
+            (id) => window.__f0.catalogHas(id),
+            first.root.nativeSessionId,
+            { timeout: 7_000 },
+          );
+          expect(
+            await page.evaluate(() => window.__f0.selection().thread),
+          ).toBeUndefined();
+          expect(page.url()).toBe(startupAddress);
+          await grant.release();
+          await expect.poll(() => brandCalls).toEqual([next.selection]);
+          await page.waitForFunction(
+            (thread) => window.__f0.selection().thread === thread,
+            next.root.threadId,
+            { timeout: 7_000 },
+          );
+          expect(historyOpens.length).toBeLessThanOrEqual(1);
+        } finally {
+          await grant.release();
+          await inventory.close();
+        }
+      } finally {
+        releaseCatalog();
+        await page.close();
+      }
+    }, 30_000);
 
     it.each([undefined, 1400])(
       'aligns a cold draft with the rc.2 composer through resize and sidebar drag (preferred width %s)',

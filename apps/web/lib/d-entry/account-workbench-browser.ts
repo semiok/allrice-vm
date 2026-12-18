@@ -992,6 +992,7 @@ export function createAccountWorkbenchBrowser(
     'x-allrice-expected-session-id': loginSessionId,
   };
   let socket: WebSocket | undefined;
+  let stopOpeningHistory: ((root: AccountWorkbenchRoot) => boolean) | undefined;
   let closed: Promise<void> | undefined;
   let muxSeats: ReturnType<typeof createAccountMuxSeats> | undefined;
   const muxListeners = new Set<() => void>();
@@ -1047,9 +1048,9 @@ export function createAccountWorkbenchBrowser(
         replace: boolean;
         expectedHref?: string;
         requiresConfirmation?: true;
-        opened?: true;
       }
     | undefined;
+  const openedRoots = new WeakSet<AccountWorkbenchRoot>();
   let openingThread: Promise<void> | undefined;
   const localDraftRoots = new WeakSet<AccountWorkbenchRoot>();
   const draftPrompts = new WeakMap<
@@ -1582,7 +1583,10 @@ export function createAccountWorkbenchBrowser(
       const published = directory.publish(snapshot, cursor, renewed);
       if (snapshot.taskStatusFor && snapshot.revision > directoryRevision)
         recoverTaskDirectory(snapshot.revision);
-      if (published) publishSelectedAddress();
+      if (published) {
+        publishSelectedAddress();
+        publishOpenedThread();
+      }
       return published;
     } catch (error) {
       if (directoryRevision === snapshot.revision) directoryRevision = previous;
@@ -1632,18 +1636,20 @@ export function createAccountWorkbenchBrowser(
   }
 
   function markSessionOpened(root: AccountWorkbenchRoot) {
+    if (signal.aborted || knownRoot(root.target) !== root) return;
+    openedRoots.add(root);
+    publishOpenedThread(root);
+  }
+
+  function publishOpenedThread(root = hostRoot) {
     if (
       signal.aborted ||
-      knownRoot(root.target) !== root ||
-      awaitingFirstPrompt(root.target.threadId)
-    )
-      return;
-    if (pendingAddress?.root === root) {
-      pendingAddress.opened = true;
-      return;
-    }
-    if (
+      !root ||
+      !openedRoots.has(root) ||
       hostRoot !== root ||
+      !isHostSelectionCurrent(root.target) ||
+      awaitingFirstPrompt(root.target.threadId) ||
+      (localDraftRoots.has(root) && !firstPrompt.wasAccepted(root)) ||
       typeof history === 'undefined' ||
       typeof location === 'undefined'
     )
@@ -1662,8 +1668,10 @@ export function createAccountWorkbenchBrowser(
     // Only a reload of this previously opened history entry is automatic.
     // This record describes a navigation origin, never an access grant.
     try {
+      const key = openedThreadKey(root.target);
+      if (history.state?.allriceOpenedThread === key) return;
       history.replaceState(
-        { ...history.state, allriceOpenedThread: openedThreadKey(root.target) },
+        { ...history.state, allriceOpenedThread: key },
         '',
         url,
       );
@@ -1672,9 +1680,29 @@ export function createAccountWorkbenchBrowser(
     }
   }
 
+  const stopPromptAddress = firstPrompt.subscribe(() => publishOpenedThread());
+  signal.addEventListener('abort', stopPromptAddress, { once: true });
+  if (typeof window !== 'undefined' && window.addEventListener)
+    window.addEventListener(
+      'pagehide',
+      (event) => {
+        // The native document reloads on BFCache restoration. Keep that
+        // traversal distinct from the user's reload of the current entry.
+        if (!event.persisted || !history.state?.allriceOpenedThread) return;
+        try {
+          const state = { ...history.state };
+          delete state.allriceOpenedThread;
+          history.replaceState(state, '');
+        } catch {
+          // Browsers may disable history writes while freezing a document.
+        }
+      },
+      { capture: true, once: true, signal },
+    );
+
   function publishSelectedAddress() {
     if (signal.aborted || !pendingAddress) return;
-    const { root, replace, expectedHref, opened } = pendingAddress;
+    const { root, replace, expectedHref } = pendingAddress;
     if (!sameSelection(root.target, catalogSelection) || hostRoot !== root)
       return;
     if (
@@ -1692,7 +1720,7 @@ export function createAccountWorkbenchBrowser(
       if (replace) history.replaceState(history.state, '', url);
       else history.pushState(history.state, '', url);
     }
-    if (opened) markSessionOpened(root);
+    publishOpenedThread(root);
   }
 
   function cancel(reason?: 'sign-in' | 'denied') {
@@ -3620,6 +3648,9 @@ export function createAccountWorkbenchBrowser(
     initial: bootstrap.initial,
     restoringOpenedThread,
     markSessionOpened,
+    stopOpeningHistory(root) {
+      return (restoringOpenedThread && stopOpeningHistory?.(root)) ?? false;
+    },
     loginSessionId,
     firstPrompt,
     bindScheduleAccess(access) {
@@ -5081,6 +5112,45 @@ export function createAccountWorkbenchBrowser(
         }
         const peer = navigationPeer;
         socket = connecting;
+        stopOpeningHistory = (root) => {
+          if (
+            signal.aborted ||
+            socket !== connecting ||
+            connecting.readyState !== WebSocket.OPEN ||
+            peer.controller.signal.aborted ||
+            root !== hostRoot ||
+            !isHostSelectionCurrent(root.target) ||
+            !sameSelection(root.target, bootstrap.initial)
+          )
+            return false;
+          for (const [streamId, follow] of recoverableStreams) {
+            if (
+              follow.root !== root ||
+              !follow.journal ||
+              follow.teamSignal ||
+              follow.opened
+            )
+              continue;
+            connecting.send(JSON.stringify({ type: 'cancel', streamId }));
+            // Terminate the rc.2 consumer as well as the Worker stream. A
+            // late frame on this ID cannot settle the next native retain.
+            connecting.dispatchEvent(
+              new MessageEvent('message', {
+                data: JSON.stringify({
+                  type: 'error',
+                  streamId,
+                  error: {
+                    code: 'gateway/unavailable',
+                    message: 'Session history opening timed out',
+                    details: {},
+                  },
+                }),
+              }),
+            );
+            return true;
+          }
+          return false;
+        };
         muxSeats = seats;
         notifyMuxBudget();
         connecting.addEventListener('message', (event) => {
@@ -5334,6 +5404,7 @@ export function createAccountWorkbenchBrowser(
               recoverableStreams.clear();
               peer.history.clear();
               if (socket === connecting) {
+                stopOpeningHistory = undefined;
                 muxSeats = undefined;
                 clearHistoryCache();
                 notifyMuxBudget();

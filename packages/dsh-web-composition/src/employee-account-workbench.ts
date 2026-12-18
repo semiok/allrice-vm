@@ -275,6 +275,7 @@ export interface EmployeeAccountWorkbenchPort {
   readonly initial: AccountStartupSelection;
   readonly restoringOpenedThread?: boolean;
   markSessionOpened?(root: AccountWorkbenchRoot): void;
+  stopOpeningHistory?(root: AccountWorkbenchRoot): boolean;
   readonly sessionMuxBudget?: EmployeeSessionMuxBudget;
   readonly loginSessionId?: string;
   readonly firstPrompt?: AccountFirstPromptTracker;
@@ -527,6 +528,7 @@ export function bindEmployeeAccountWorkbench(
         | {
             controller: AbortController;
             signal: AbortSignal;
+            startupRestore?: true;
             preview?: DEntrySelectionInput;
             creating?: DEntrySelectionInput;
             creatingThreadId?: string;
@@ -2438,6 +2440,7 @@ export function bindEmployeeAccountWorkbench(
           !awaitingFirstPrompt()
             ? openingInitial
             : undefined;
+        if (startupRoot && pluginPreflight) return;
         const preparingNew = create || options.created === true || !!localDraft;
         const order = ++selectionOrder;
         const replacedPreview = request?.preview && !request.signal.aborted;
@@ -2495,6 +2498,7 @@ export function bindEmployeeAccountWorkbench(
         request = {
           controller: current,
           signal,
+          ...(startupRoot && { startupRestore: true }),
           draft: options.draft ?? '',
           localDraft,
           measure: beginAccountViewTiming(
@@ -2633,16 +2637,22 @@ export function bindEmployeeAccountWorkbench(
           if (scope.aborted) return;
           for (let attempt = 0; ; attempt++) {
             const deadline = new AbortController();
-            const timeout = setTimeout(
-              () =>
-                deadline.abort(
-                  new DOMException(
-                    'Session preparation timed out',
-                    'TimeoutError',
-                  ),
-                ),
-              6000,
+            const expired = new DOMException(
+              'Session preparation timed out',
+              'TimeoutError',
             );
+            let closing: ReturnType<typeof setTimeout> | undefined;
+            let stopped = false;
+            const timeout = setTimeout(() => {
+              // A stock mainView can own the same rc.2 openPromise. End its
+              // pending history stream before asking the controller to reopen.
+              stopped =
+                currentStartup(root) &&
+                port.stopOpeningHistory?.(root) === true;
+              if (stopped)
+                closing = setTimeout(() => deadline.abort(expired), 250);
+              else deadline.abort(expired);
+            }, 6000);
             const preparing = AbortSignal.any([scope, deadline.signal]);
             let reference: SessionReference | undefined;
             const release = () => {
@@ -2660,7 +2670,7 @@ export function bindEmployeeAccountWorkbench(
               scope.addEventListener('abort', release, { once: true });
               scope.throwIfAborted();
               // Guide readiness is independent of native history.
-              if (attempt === 0)
+              if (attempt === 0 && preparingNew)
                 void guideCatalog?.prepare(root, scope)?.catch(() => {});
               const binding = await reference.ready;
               preparing.throwIfAborted();
@@ -2684,17 +2694,27 @@ export function bindEmployeeAccountWorkbench(
               reason = error;
             } finally {
               clearTimeout(timeout);
+              clearTimeout(closing);
               if (!opening.opened || scope.aborted) {
                 scope.removeEventListener('abort', release);
                 release();
               }
             }
             if (scope.aborted) return;
+            const stillOpening =
+              native.sessions.binding(id)?.session.getSnapshot().openState ===
+              'loading';
             if (
               attempt === 0 &&
-              reason instanceof DOMException &&
-              reason.name === 'TimeoutError' &&
-              currentStartup(root)
+              currentStartup(root) &&
+              !stillOpening &&
+              ((stopped &&
+                reason &&
+                typeof reason === 'object' &&
+                'code' in reason &&
+                reason.code === 'gateway/unavailable') ||
+                (reason instanceof DOMException &&
+                  reason.name === 'TimeoutError'))
             )
               continue;
             if (
@@ -2899,7 +2919,7 @@ export function bindEmployeeAccountWorkbench(
             port.retireBlankCreation?.(root);
           if (denied && root) {
             keepalive.withdraw(root);
-            if (activeRoot() === root) {
+            if (activeRoot() === root || root === startupRoot) {
               dispatched = false;
               current.abort();
               withdrawCurrent(false, false, root);
@@ -3217,6 +3237,7 @@ export function bindEmployeeAccountWorkbench(
         brandMedia?: { calendar: BrandMediaCalendar },
       ) {
         signal.throwIfAborted();
+        if (request?.startupRestore) request.controller.abort();
         suspendDraft();
         const brandAuthority = brandMedia && port.brandMediaReadAuthority?.();
         const restoreAddress =

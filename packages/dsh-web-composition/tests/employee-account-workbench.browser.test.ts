@@ -12674,6 +12674,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(
                   new URL(page.url()).searchParams.get('threadId'),
                 ).not.toBe(recovered.threadId);
+                expect(
+                  await page.evaluate((threadId) => {
+                    const opened = history.state?.allriceOpenedThread;
+                    return (
+                      typeof opened === 'string' &&
+                      JSON.parse(opened)[3] === threadId
+                    );
+                  }, recovered.threadId),
+                ).toBe(false);
                 expect(nativePrompts).toBe(1);
                 const prompt = heldPrompt.request().postDataJSON();
                 const prepared = accountAntCollabStateSchema.parse(
@@ -12699,6 +12708,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 releasePrompt.resolve();
                 await expectDraftTeamMode(recovered.nativeSessionId, true);
                 await waitForThreadAddress(recovered.threadId);
+                await expect
+                  .poll(() =>
+                    page.evaluate(() => history.state?.allriceOpenedThread),
+                  )
+                  .toBe(
+                    JSON.stringify([
+                      login.id,
+                      recovered.workspaceId,
+                      recovered.employeeInstanceId,
+                      recovered.threadId,
+                    ]),
+                  );
                 await recoveredRow
                   .getByText(expectedTitle, { exact: true })
                   .waitFor();
