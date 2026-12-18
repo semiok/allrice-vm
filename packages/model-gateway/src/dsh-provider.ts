@@ -31,7 +31,6 @@ import {
 } from './contract.ts';
 
 type TeamHistory = {
-  delegationOffered?: true;
   teamHistorySubjects?: readonly string[];
   teamHistoryReturns?: readonly {
     runId: string;
@@ -41,6 +40,7 @@ type TeamHistory = {
 };
 
 type TeamModelProof = TeamHistory & {
+  delegationOffered?: true;
   grantEpoch?: string;
   subagentGrantEpoch?: string;
   revoked?: AbortSignal;
@@ -104,6 +104,7 @@ type ManagedGuestModelCall = {
         model: string;
         sessionId: NonNullable<GenerateOptions['sessionId']>;
         teamGrantEpoch?: string;
+        teamDelegationOffered?: true;
         subagentGrantEpoch?: string;
         brandMediaGrant?: string;
         brandMediaHistory?: readonly BrandMediaHistoryProof[];

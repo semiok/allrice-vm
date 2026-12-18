@@ -633,6 +633,7 @@ export function registerVocationalCatalogTests() {
           let canManage = true;
           let retiredTeamRequests = 0;
           let subagentInstalled = false;
+          let subagentReadable = true;
           let subagentRevision = 1;
           let subagentEmployees = [peer];
           let holdSubagentRead: (() => Promise<void>) | undefined;
@@ -655,9 +656,8 @@ export function registerVocationalCatalogTests() {
           const bulkPeerReady = Promise.withResolvers<void>();
           let loseBrandReplyFor: string | undefined;
           let heldBrandWrite: Promise<void> | undefined;
-          let holdSubagentWrite = false;
-          const subagentWriteStarted = Promise.withResolvers<void>();
-          const releaseSubagentWrite = Promise.withResolvers<void>();
+          let subagentWriteGate:
+            { started(): void; release: Promise<void> } | undefined;
           let subagentWrites = 0;
           let lostBrand:
             | {
@@ -976,9 +976,9 @@ export function registerVocationalCatalogTests() {
                   revision: subagentRevision,
                   employeeChanges: [{ employeeId: peer, enabled: false }],
                 });
-                if (holdSubagentWrite) {
-                  subagentWriteStarted.resolve();
-                  await releaseSubagentWrite.promise;
+                if (subagentWriteGate) {
+                  subagentWriteGate.started();
+                  await subagentWriteGate.release;
                 }
                 subagentRevision++;
                 subagentWrites++;
@@ -993,6 +993,10 @@ export function registerVocationalCatalogTests() {
                 subagentStatusReads++;
                 await heldPluginStatus;
                 await holdSubagentRead?.();
+                if (!subagentReadable) {
+                  await route.fulfill({ status: 403, json: {} });
+                  return;
+                }
               }
               await route.fulfill({ json });
             } else if (
@@ -2256,6 +2260,138 @@ export function registerVocationalCatalogTests() {
           await configure.waitFor({ state: 'hidden' });
           expect(retiredTeamRequests).toBe(0);
 
+          const childInstalled = child.getByRole('button', {
+            name: '已安装',
+            exact: true,
+          });
+          const anchorSwitch = childManage.getByRole('switch', {
+            name: '小 A',
+            exact: true,
+          });
+          const invalidateSubagent = () => updateGuide(subagentChanged);
+          await detail('子智能体').click();
+          await childManage
+            .getByRole('button', { name: '卸载', exact: true })
+            .click();
+          const childRemoval = dialog('卸载子智能体？');
+          const confirmRemove = childRemoval.getByRole('button', {
+            name: '确认卸载',
+            exact: true,
+          });
+          expect(await confirmRemove.isEnabled()).toBe(true);
+          subagentRevision++;
+          subagentEmployees = [peer, target.employeeInstanceId];
+          await invalidateSubagent();
+          await childRemoval
+            .getByText('员工授权已变化，请返回详情核对后再卸载。')
+            .waitFor();
+          expect(await confirmRemove.isDisabled()).toBe(true);
+          expect(subagentWrites).toBe(0);
+          await childRemoval
+            .getByRole('button', { name: '取消', exact: true })
+            .click();
+          await expect
+            .poll(() => anchorSwitch.getAttribute('aria-checked'))
+            .toBe('true');
+          subagentRevision++;
+          subagentEmployees = [peer];
+          await invalidateSubagent();
+          await expect
+            .poll(() => anchorSwitch.getAttribute('aria-checked'))
+            .toBe('false');
+          await childManage
+            .getByRole('button', { name: '关闭', exact: true })
+            .click();
+          await childManage.waitFor({ state: 'hidden' });
+
+          const panelDenied = shelf.getByText(
+            '当前账号或员工的面板权限已变化。',
+            {
+              exact: true,
+            },
+          );
+          const panelRetry = shelf.getByRole('button', {
+            name: '重试',
+            exact: true,
+          });
+          await childInstalled.click();
+          await childManage.waitFor();
+          subagentReadable = false;
+          await invalidateSubagent();
+          await childManage.waitFor({ state: 'hidden' });
+          await panelDenied.waitFor();
+          expect(subagentWrites).toBe(0);
+          expect(await shelf.getByRole('article').count()).toBe(0);
+          expect(await panelRetry.count()).toBe(0);
+          subagentReadable = true;
+          await renewPanelAuthority();
+          await select(/^应用插件 /);
+          await childInstalled.waitFor();
+
+          const lateSubagentNotices: unknown[] = [];
+          await page.exposeFunction(
+            'observeLateSubagentSave',
+            (detail: unknown) => {
+              lateSubagentNotices.push(detail);
+            },
+          );
+          await page.evaluate((topic) => {
+            const channel = new BroadcastChannel(topic);
+            channel.addEventListener(
+              'message',
+              (event) => {
+                void (
+                  window as typeof window & {
+                    observeLateSubagentSave(detail: unknown): Promise<void>;
+                  }
+                ).observeLateSubagentSave(event.data);
+                channel.close();
+              },
+              { once: true },
+            );
+            window.addEventListener('pagehide', () => channel.close(), {
+              once: true,
+            });
+          }, subagentChanged);
+          await childInstalled.click();
+          await childManage
+            .getByRole('switch', { name: '产品策划', exact: true })
+            .click();
+          const lateSaveStarted = Promise.withResolvers<void>();
+          const lateSaveReply = Promise.withResolvers<void>();
+          subagentWriteGate = {
+            started: lateSaveStarted.resolve,
+            release: lateSaveReply.promise,
+          };
+          try {
+            await childManage
+              .getByRole('button', { name: '保存', exact: true })
+              .click();
+            await awaitBrowserGate(
+              lateSaveStarted.promise,
+              'the pending Subagent mutation',
+            );
+            subagentReadable = false;
+            await invalidateSubagent();
+            await childManage.waitFor({ state: 'hidden' });
+            await panelDenied.waitFor();
+          } finally {
+            subagentWriteGate = undefined;
+            lateSaveReply.resolve();
+          }
+          await expect
+            .poll(() => lateSubagentNotices)
+            .toEqual([{ workspaceId: target.workspaceId, employees: [peer] }]);
+          expect(subagentWrites).toBe(1);
+          expect(await childInstalled.count()).toBe(0);
+          expect(await panelRetry.count()).toBe(0);
+          subagentRevision++;
+          subagentEmployees = [peer];
+          subagentReadable = true;
+          await renewPanelAuthority();
+          await select(/^应用插件 /);
+          await childInstalled.waitFor();
+
           // Preserve a legacy enabled resource-bearing import so bulk disable
           // proves it can revoke an unavailable capability.
           const legacy = library[0]!;
@@ -2603,7 +2739,13 @@ export function registerVocationalCatalogTests() {
           await resumeBatch.waitFor();
           await select(/^员工启停 /);
           await expect.poll(() => brandReconcile.isEnabled()).toBe(true);
-          holdSubagentWrite = true;
+          const writesBeforeResuming = subagentWrites;
+          const subagentWriteStarted = Promise.withResolvers<void>();
+          const releaseSubagentWrite = Promise.withResolvers<void>();
+          subagentWriteGate = {
+            started: subagentWriteStarted.resolve,
+            release: releaseSubagentWrite.promise,
+          };
           try {
             await resumeBatch.click();
             await awaitBrowserGate(
@@ -2623,18 +2765,20 @@ export function registerVocationalCatalogTests() {
             await openCatalog(page);
             await resumeBatch.waitFor();
             expect(await resumeBatch.isDisabled()).toBe(true);
-            expect(subagentWrites).toBe(0);
+            expect(subagentWrites).toBe(writesBeforeResuming);
           } finally {
-            holdSubagentWrite = false;
+            subagentWriteGate = undefined;
             releaseSubagentWrite.resolve();
           }
           await expect.poll(() => lostBrandReplays).toBe(2);
-          await expect.poll(() => subagentWrites).toBe(1);
+          await expect
+            .poll(() => subagentWrites)
+            .toBe(writesBeforeResuming + 1);
           await expect.poll(() => subagentEmployees).toEqual([]);
           await expect.poll(() => resumeBatch.isEnabled()).toBe(true);
           await resumeBatch.click();
           await resumeBatch.waitFor({ state: 'hidden' });
-          expect(subagentWrites).toBe(1);
+          expect(subagentWrites).toBe(writesBeforeResuming + 1);
           await select(/^员工启停 /);
           await expect
             .poll(() => peerBrand.getAttribute('aria-checked'))

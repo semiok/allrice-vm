@@ -53,6 +53,17 @@ export class DEntryDelegationIssuerRevoked extends DataAccessError {
   }
 }
 
+// Both member gates select the issuing queue row as q. Hold the matching Run
+// through the handoff so a concurrent stop either wins first or waits for it.
+export function dEntryDelegationIssuerRunCancelled(tx: Sql | TransactionSql) {
+  return tx`coalesce((
+    select r.state='canceled' from allrice_runs r
+    where r.id=q.id and r.organization_id=q.organization_id
+      and r.workspace_id=q.workspace_id and r.owner_id=q.person_id
+    for share of r nowait
+  ), false)`;
+}
+
 /** The accepted member keeps the lead's original intent and needs the same
  * live grant when it resumes, writes to the provider, or discloses a result. */
 export async function assertDEntryMemberDelegationGrant(
@@ -74,6 +85,7 @@ export async function assertDEntryMemberDelegationGrant(
     throw new DEntryDelegationIssuerRevoked();
   };
   if (!proof.success || !issuer.success || !loginSessionId) return deny();
+  const builtIn = proof.data.kind === 'built-in';
   const { personId, organizationId, vmId } = recipient;
   const { nativeSessionId, runId } = issuer.data;
   const [lead] = await tx<
@@ -81,13 +93,15 @@ export async function assertDEntryMemberDelegationGrant(
       input: Record<string, unknown>;
       requestId: string;
       state: DEntryTaskQueueState;
+      runCancelled: boolean;
       workspaceId: string;
       employeeInstanceId: string;
       employeeId: string;
     }[]
   >`
     select q.input,q.request_id as "requestId",q.state,q.workspace_id as "workspaceId",
-      q.employee_instance_id as "employeeInstanceId",a.employee_id as "employeeId"
+      q.employee_instance_id as "employeeInstanceId",a.employee_id as "employeeId",
+      ${builtIn ? dEntryDelegationIssuerRunCancelled(tx) : tx`false`} as "runCancelled"
     from allrice_d_entry_task_queue q
     join allrice_d_entry_employee_sessions s on s.vm_id=q.vm_id
       and s.native_session_id=q.native_session_id and s.thread_id=q.thread_id
@@ -111,7 +125,8 @@ export async function assertDEntryMemberDelegationGrant(
       and q.person_id=${personId} and q.organization_id=${organizationId} and q.vm_id=${vmId}
       and q.native_session_id=${nativeSessionId} and q.login_session_id=${loginSessionId}
     for share of q,s,thread,i,a,e nowait`;
-  if (!lead) return deny();
+  if (!lead || (builtIn && (lead.state === 'cancelled' || lead.runCancelled)))
+    return deny();
   const { workspaceId, employeeInstanceId } = lead;
   const deployments = await tx<{ active: boolean }[]>`
     select d.active from allrice_platform_employee_tenant_assignments d
@@ -154,7 +169,6 @@ export async function assertDEntryMemberDelegationGrant(
     );
     if (
       !origin ||
-      lead.state === 'cancelled' ||
       !readBuiltInDelegationEvidence(lead.input, origin.binding, {
         id: runId,
         requestId: lead.requestId,

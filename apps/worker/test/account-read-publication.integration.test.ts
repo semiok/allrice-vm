@@ -165,7 +165,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     }, 30_000);
 
-    async function setup(nativeGoalEnabled = false) {
+    async function setup(nativeGoalEnabled = false, withColleague = false) {
       const { db } = isolated;
       const fixture = await createRunAuthorityFixture(db, { configure: false });
       const {
@@ -192,6 +192,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         requestId: randomUUID(),
         profile: { name: 'Read publication fixture' },
       });
+      if (withColleague)
+        await createEmployeeInstance(context, {
+          expectedOwnerId: personId,
+          workspaceId,
+          requestId: randomUUID(),
+          profile: { name: 'Authorized publication colleague' },
+        });
       const thread = await createChatSession(
         context,
         {
@@ -1177,7 +1184,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     it.each(['release-before-timeout', '55P03', '40001'] as const)(
       'publishes one current result per path after %s',
       async (mode) => {
-        const f = await setup();
+        const f = await setup(false, true);
         const readDb = database.createDedicatedDatabase(
           {
             options: {
@@ -1779,7 +1786,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     }
 
     it('publishes exact Team and Subagent grants through real HTTP and the one-use production policy', async () => {
-      const f = await setup();
+      const f = await setup(false, true);
       const reverse = await openAccountEgress(f);
       try {
         for (const [command, epoch] of [

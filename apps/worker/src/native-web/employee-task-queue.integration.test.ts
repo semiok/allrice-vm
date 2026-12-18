@@ -55,6 +55,7 @@ import type {
   ExecutionContext,
 } from '@allrice/contracts';
 import {
+  accountTeamAccessEndpoint,
   BrandMediaAiTicketSchema,
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
   DSH_INSTALLED_DISTRIBUTION,
@@ -321,7 +322,7 @@ import {
   type DEntryAccountDocument,
 } from '../d-entry/account-workbench-http.js';
 import { startAccountBrandMedia } from '../d-entry/account-brand-media-start.js';
-import { runAccountTeamTaskControl } from '../../test/account-team-task-control.fixture.js';
+import { readAccountTeamAccess } from './account-host/document.js';
 import {
   lockAccountSchedule,
   lockAccountSchedules,
@@ -413,7 +414,10 @@ import {
 } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { createDEntryPrincipalControl } from '../d-entry/principal-control.js';
 import type { AccountHostInput, Entry } from './account-host/state.js';
-import { createAccountHostTaskRuntime } from './account-host/tasks.js';
+import {
+  createAccountHostTaskRuntime,
+  readAccountMemberDelegationGrant,
+} from './account-host/tasks.js';
 import {
   createAccountHostSupervisor,
   type DEntryAccountHostProcessPort,
@@ -1461,14 +1465,25 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'unconfirmed',
     'takeover-before-arm',
     'takeover-with-effects',
+    'takeover-after-lead-stop',
   ] as const;
   it.for(memberRemovalCases)(
     'retires only proved unclaimed member input after Lead revocation (%s)',
     verifyMemberRevocation,
   );
+  it('cancels a queued built-in member after the Lead has stopped', (test) =>
+    verifyMemberRevocation('cancelled-lead', test));
+  it.for(['stopped-lead-dispatch', 'failed-lead-dispatch'] as const)(
+    'checks the Lead Run outcome before the native member offer (%s)',
+    verifyMemberRevocation,
+  );
 
   async function verifyMemberRevocation(
-    removal: (typeof memberRemovalCases)[number],
+    removal:
+      | (typeof memberRemovalCases)[number]
+      | 'cancelled-lead'
+      | 'stopped-lead-dispatch'
+      | 'failed-lead-dispatch',
     test: TestContext,
   ) {
     const f = await setup({
@@ -1529,11 +1544,88 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
       active,
     );
+    async function settleLead(runState: 'succeeded' | 'failed' | 'canceled') {
+      await db`update allrice_runs set state=${runState} where id=${lead.id}`;
+      // An aborted human Run closes A4 as failed and keeps its native receipt.
+      const terminal = runState === 'succeeded' ? 'succeeded' : 'failed';
+      expect(
+        await queue.terminal(
+          host,
+          leadArmed,
+          terminal,
+          leadAccepted.receiptId,
+          leadAccepted,
+        ),
+      ).toBe(true);
+      expect(
+        await db`select q.state, q.native_attempt_id, q.native_message_id,
+          q.native_receipt_id, r.state as run_state from allrice_d_entry_task_queue q
+          join allrice_runs r on r.id=q.id where q.id=${lead.id}`,
+      ).toEqual([
+        {
+          state: terminal,
+          run_state: runState,
+          native_attempt_id: leadArmed.attempt!.attemptId,
+          native_message_id: leadAccepted.messageId,
+          native_receipt_id: leadAccepted.receiptId,
+        },
+      ]);
+    }
+    if (removal === 'cancelled-lead') {
+      await settleLead('canceled');
+      const board = await readDEntryDelegationTeam(
+        f.context,
+        host,
+        f.a.threadId,
+        active,
+      );
+      expect(board.tasks).toContainEqual(
+        expect.objectContaining({
+          id: member.id,
+          state: 'queued',
+          canCancel: true,
+        }),
+      );
+      await expect(
+        queue.cancel(f.context, member.id, f.a.threadId),
+      ).resolves.toBe('cancelled');
+      await expect(f.state(member.id)).resolves.toBe('cancelled');
+      await expect(f.state(lead.id)).resolves.toBe('failed');
+      await expect(queue.reserve(host)).resolves.toBeNull();
+      await expect(readDEntryTeamReturns(db, host, lead.id)).resolves.toEqual(
+        [],
+      );
+      return;
+    }
     const memberArmed = (await queue.arm(
       host,
       (await queue.reserve(host))!,
       'dispatch',
     ))!;
+    if (
+      removal === 'stopped-lead-dispatch' ||
+      removal === 'failed-lead-dispatch'
+    ) {
+      const verifyOffer = () =>
+        db.begin((tx) =>
+          readAccountMemberDelegationGrant(tx, host, memberArmed, active, true),
+        );
+      await expect(verifyOffer()).resolves.toMatchObject({ binding: f.a });
+      if (removal === 'stopped-lead-dispatch') {
+        await db.begin(async (tx) => {
+          await tx`select id from allrice_runs where id=${lead.id} for update`;
+          await expect(verifyOffer()).rejects.toMatchObject({ code: '55P03' });
+        });
+        await settleLead('canceled');
+        await expect(verifyOffer()).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+      } else {
+        await settleLead('failed');
+        await expect(verifyOffer()).resolves.toMatchObject({ binding: f.a });
+      }
+      return;
+    }
     const inbox = await openNativeMemberInbox(f.b.nativeSessionId, test);
     const receipt = await inbox.offer(memberArmed, '复核单据');
     const target = {
@@ -1543,16 +1635,25 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       cursor: receipt.cursor,
     };
     expect(await queue.accepted(host, memberArmed, receipt)).toBe(true);
-    await db`update allrice_runs set state='succeeded' where id=${lead.id}`;
-    expect(
-      await queue.terminal(
-        host,
-        leadArmed,
-        'succeeded',
-        leadAccepted.receiptId,
-        leadAccepted,
-      ),
-    ).toBe(true);
+    if (removal === 'takeover-after-lead-stop') {
+      const readModelAdmission = () =>
+        queue.readModelAdmission(
+          host,
+          f.b,
+          'delegation',
+          receipt.messageId,
+          receipt.cursor,
+        );
+      await expect(readModelAdmission()).resolves.toMatchObject({
+        id: member.id,
+      });
+      await settleLead('canceled');
+      await expect(readModelAdmission()).rejects.toBeInstanceOf(
+        DEntryDelegationIssuerRevoked,
+      );
+    } else {
+      await settleLead('succeeded');
+    }
 
     let later = await f.takeover(true);
     const [prior] = await f.hostStore.readRecoveryCandidates(later);
@@ -1604,11 +1705,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
 
     if (
       removal === 'takeover-before-arm' ||
-      removal === 'takeover-with-effects'
+      removal === 'takeover-with-effects' ||
+      removal === 'takeover-after-lead-stop'
     ) {
       const unknown = removal === 'takeover-with-effects';
       const middle = later;
-      await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${f.a.threadId}`;
+      if (removal !== 'takeover-after-lead-stop')
+        await db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${f.a.threadId}`;
       if (unknown)
         await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
           values (${member.id},${host.organizationId},${f.b.workspaceId},${host.personId},'running','{}')`;
@@ -1671,6 +1774,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(await queue.readHostActivity(later)).toMatchObject(
         unknown ? { active: 1, uncertain: 1 } : { active: 0, uncertain: 0 },
       );
+      if (removal === 'takeover-after-lead-stop') {
+        await expect(queue.reserve(later)).resolves.toBeNull();
+        await expect(
+          readDEntryTeamReturns(db, later, lead.id),
+        ).resolves.toEqual([]);
+      }
       return;
     }
     const armed = (await queue.arm(
@@ -8180,25 +8289,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const { context, a, initial: host } = f;
     const { db } = isolated;
     await openModelGate(t);
-    const employee = await requireEmployeePanelsAccess(
-      context,
-      { workspaceId: a.workspaceId, employeeInstanceId: a.employeeInstanceId },
-      db,
-    );
-    const installed = await changeTeamTaskPlugin(
-      context,
-      employee,
-      {
-        operation: 'install',
-        revision: 0,
-        employeeIds: [a.employeeInstanceId],
-      },
-      signal,
-      db,
-    );
     const accountId = randomUUID();
-    const endpoint = 'allrice-ant-collab/read';
-    const native = vi.fn(async () => ({ enabled: false, revision: 2 }));
+    const endpoint = accountTeamAccessEndpoint;
+    const expected = await db.begin((tx) => readDEntryTeamAccess(tx, a));
+    expect(expected).toMatchObject({
+      available: true,
+      epoch: expect.any(String),
+    });
+    const readAccess = vi.fn(readAccountTeamAccess);
     const document: DEntryAccountDocument = {
       scope: {
         accountId,
@@ -8224,15 +8322,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
       async rpc(login, request, active) {
         expect(request.endpoint).toBe(endpoint);
-        const value = await runAccountTeamTaskControl({
+        const value = await readAccess(
           host,
-          context: login,
-          rootSessionId: a.nativeSessionId,
-          state: undefined,
-          signal: active,
-          assertCurrent: async () => {},
-          invoke: native,
-        });
+          f.jobId,
+          login,
+          a.nativeSessionId,
+          active,
+        );
         return Response.json(value);
       },
     };
@@ -8309,32 +8405,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           result,
         }),
       ).toBe(200);
-      expect(result).toMatchObject({
-        enabled: false,
-        revision: 2,
-        grantEpoch: expect.any(String),
-      });
-      expect(native).toHaveBeenCalledOnce();
+      expect(result).toEqual({ epoch: expected.epoch });
+      expect(readAccess).toHaveBeenCalledOnce();
 
       finishModel.resolve();
       await model;
-      native.mockImplementationOnce(async () => {
-        await changeTeamTaskPlugin(
-          context,
-          employee,
-          { operation: 'uninstall', revision: installed.revision },
-          signal,
-          db,
-        );
-        return { enabled: true, revision: 3 };
-      });
+      await db`update allrice_employee_instances set archived_at=clock_timestamp() where id=${f.b.employeeInstanceId}`;
       const revoked = await read();
-      const revokedBody: unknown = await revoked.json();
-      expect(revoked.status).toBe(404);
-      expect(revokedBody).toMatchObject({
-        error: { code: 'RESOURCE_NOT_FOUND' },
-      });
-      expect(native).toHaveBeenCalledTimes(2);
+      expect(revoked.status).toBe(200);
+      await expect(revoked.json()).resolves.toEqual({ epoch: null });
+      expect(readAccess).toHaveBeenCalledTimes(2);
     } finally {
       finishModel.resolve();
       await Promise.allSettled([model]);

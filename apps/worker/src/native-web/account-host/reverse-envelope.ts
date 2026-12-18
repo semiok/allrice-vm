@@ -358,7 +358,8 @@ export function createAccountHostReverseService(
                 !accountVmShortReadPoolBusy(error) &&
                 accountAuthorityTemporarilyUnavailable(error),
             );
-          return authorize();
+          // Keep the caller's cancellation linked until the SQL read joins.
+          return await authorize();
         };
         const assertAttached = async (active: AbortSignal) => {
           active.throwIfAborted();

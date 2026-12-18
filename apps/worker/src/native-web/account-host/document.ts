@@ -11,6 +11,7 @@ import {
   getDatabase,
   readDEntryEmployeeSessionOrigin,
   withDEntryAccountReadPublication,
+  withDEntryBusinessAuthority,
   type DEntryAccountPublicationSource,
 } from '@allrice/database';
 import { createDEntryEmployeeSessionGate } from '@allrice/d-entry-principal/policy';
@@ -43,6 +44,41 @@ import {
   type AccountHostUploads,
   type Entry,
 } from './state.js';
+
+export function readAccountTeamAccess(
+  host: DEntryAccountHostKey,
+  jobId: string,
+  context: RequestContext,
+  nativeSessionId: string,
+  signal: AbortSignal,
+) {
+  return withDEntryBusinessAuthority(
+    {
+      host,
+      address: { ...host, nativeSessionId },
+      source: { kind: 'human', context },
+    },
+    signal,
+    async ({ origin }, tx, active) => {
+      if (origin.session.parentNativeSessionId !== null) throw denied();
+      await assertDEntryA2WriteOpen(tx, origin.session);
+      const { epoch } = await readDEntryTeamAccess(tx, origin.session);
+      active.throwIfAborted();
+      return { epoch };
+    },
+    (query) =>
+      withDEntryAccountReadPublication(
+        getDatabase(),
+        signal,
+        async (tx, read) => {
+          await assertDEntryAccountHostReader(tx, host, jobId, read.signal);
+          const result = await query(tx);
+          read.check();
+          return result;
+        },
+      ),
+  );
+}
 
 export function createAccountHostDocument(
   input: AccountHostInput,
@@ -339,17 +375,12 @@ export function createAccountHostDocument(
         signal: AbortSignal,
       ) {
         await assertCurrent(context, signal);
-        return withAccountSessionAuthority(
-          entry,
+        return readAccountTeamAccess(
+          entry.host,
+          args.jobId,
           context,
           rootSessionId,
           signal,
-          async ({ origin }, tx) => {
-            if (origin.session.parentNativeSessionId !== null) throw denied();
-            await assertDEntryA2WriteOpen(tx, origin.session);
-            const { epoch } = await readDEntryTeamAccess(tx, origin.session);
-            return { epoch };
-          },
         );
       },
       async listWorkspaceDirectory(

@@ -1494,10 +1494,9 @@ export function createIntakeMethods(
             {
               employee_instance_id: string;
               input: Record<string, unknown>;
-              state: string;
             }[]
           >`
-            select q.employee_instance_id,q.input,q.state from allrice_d_entry_task_queue q
+            select q.employee_instance_id,q.input from allrice_d_entry_task_queue q
             where q.id=${origin.data.runId} and q.thread_id=${leadThread}
               and q.workspace_id=${leadWorkspace} and q.vm_id=${row.vm_id}
               and q.native_session_id=${origin.data.nativeSessionId}
@@ -1533,8 +1532,7 @@ export function createIntakeMethods(
               return deny();
             if (
               authorization.data.kind === 'built-in' &&
-              (lead.state === 'cancelled' ||
-                !lead.input[dEntryBuiltInDelegationKey])
+              !lead.input[dEntryBuiltInDelegationKey]
             )
               return deny();
           } else if (

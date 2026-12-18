@@ -179,6 +179,27 @@ import { createFileArchive } from '@allrice/file-archives';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
 
+async function placeDraftCaret(editor: Locator, offset: number) {
+  await editor.focus();
+  await editor.evaluate(async (element, offset) => {
+    const text = document
+      .createTreeWalker(element, NodeFilter.SHOW_TEXT)
+      .nextNode();
+    const selection = window.getSelection();
+    if (!text || !selection) throw Error('Missing draft selection');
+    selection.setBaseAndExtent(text, offset, text, offset);
+    await new Promise<void>((resolve) =>
+      requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+    );
+    if (
+      selection.anchorNode !== text ||
+      selection.anchorOffset !== offset ||
+      !selection.isCollapsed
+    )
+      throw Error('Draft caret did not settle');
+  }, offset);
+}
+
 // Substitute only Next's request-local Cookie transport. The Web routes use
 // the real authentication adapter, opaque session token and PostgreSQL rows.
 const browserCookie = vi.hoisted(() => ({
@@ -1708,10 +1729,6 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
             githubPreviewRequests++;
             await githubPreviewReply.promise;
             await route.fulfill({ status: 422, json: {} });
-          } else if (url.pathname.endsWith('/team-task-plugin')) {
-            await route.fulfill({
-              json: { revision: 0, installed: false, enabledEmployeeIds: [] },
-            });
           } else if (url.pathname.endsWith('/subagent-plugin')) {
             await route.fulfill({
               json: {
@@ -5639,25 +5656,94 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 includeHidden: true,
               })
               .waitFor();
+            async function installSubagent() {
+              await subagentDetails
+                .getByRole('button', { name: '安装', exact: true })
+                .click();
+              const install = page.getByRole('dialog', {
+                name: '安装子智能体',
+                exact: true,
+              });
+              await employeeSwitch(install).click();
+              await install
+                .getByRole('switch', { name: '数据分析', exact: true })
+                .click();
+              await install
+                .getByRole('button', { name: '确认安装', exact: true })
+                .click();
+              await expect
+                .poll(() =>
+                  subagentDetails
+                    .getByRole('switch', { checked: true })
+                    .count(),
+                )
+                .toBe(2);
+            }
+            await installSubagent();
             await subagentDetails
+              .getByRole('button', { name: '卸载', exact: true })
+              .click();
+            await page.evaluate((topic) => {
+              const original = window.fetch;
+              const channel = new BroadcastChannel(topic);
+              channel.onmessage = () => {
+                document.body.dataset.subagentUninstallNotified = 'true';
+                channel.close();
+              };
+              let lost = false;
+              window.fetch = async (input, init) => {
+                if (!String(input).includes('/subagent-plugin?'))
+                  return original(input, init);
+                if (init?.method === 'POST') {
+                  const reply = await original(input, init);
+                  if (
+                    reply.ok &&
+                    JSON.parse(String(init.body)).operation === 'uninstall'
+                  ) {
+                    lost = true;
+                    throw Error('Fixture lost the uninstall reply');
+                  }
+                  return reply;
+                }
+                if (lost) {
+                  window.fetch = original;
+                  document.body.dataset.subagentReconciliationFailed = 'true';
+                  throw Error('Fixture lost the reconciliation reply');
+                }
+                return original(input, init);
+              };
+              window.addEventListener('pagehide', () => channel.close(), {
+                once: true,
+              });
+            }, `allrice.subagent-plugin:${organizationId}:${viewerId}`);
+            await removal
+              .getByRole('button', { name: '确认卸载', exact: true })
+              .click();
+            await page
+              .locator('body[data-subagent-reconciliation-failed="true"]')
+              .waitFor();
+            await removal
+              .getByRole('alert')
+              .getByText('暂时无法确认操作结果，请重新读取。')
+              .waitFor();
+            const uninstallNotified = page.locator(
+              'body[data-subagent-uninstall-notified="true"]',
+            );
+            expect(await uninstallNotified.count()).toBe(0);
+            await closeSubagentDialog(removal);
+            await vocational
+              .getByRole('tab', { name: /^行业能力(?: \d+)?$/u })
+              .click();
+            await subagent.waitFor({ state: 'hidden' });
+            await pluginTab.click();
+            await subagent
               .getByRole('button', { name: '安装', exact: true })
+              .waitFor();
+            await uninstallNotified.waitFor();
+            await subagent
+              .getByRole('button', { name: '查看子智能体详情', exact: true })
               .click();
-            const install = page.getByRole('dialog', {
-              name: '安装子智能体',
-              exact: true,
-            });
-            await employeeSwitch(install).click();
-            await install
-              .getByRole('switch', { name: '数据分析', exact: true })
-              .click();
-            await install
-              .getByRole('button', { name: '确认安装', exact: true })
-              .click();
-            await expect
-              .poll(() =>
-                subagentDetails.getByRole('switch', { checked: true }).count(),
-              )
-              .toBe(2);
+            await installSubagent();
             await closeSubagentDialog(subagentDetails);
             await teamCard
               .getByRole('button', { name: '查看团队任务详情', exact: true })
@@ -5676,16 +5762,48 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '返回聊天', exact: true })
               .click();
 
-            await openTeamGuide();
-            expect(await teamGuide.getByRole('switch').count()).toBe(0);
-            await teamGuide
-              .getByRole('button', { name: '填入示例到对话', exact: true })
-              .click();
-            await teamGuide.waitFor({ state: 'hidden' });
-            expect(await editor(roots[0]!).innerText()).toContain(
-              '先看看有哪些同事',
-            );
-            await clearGuideDraft(editor(roots[0]!));
+            const draft = editor(roots[0]!);
+            await draft.fill('前后');
+            await placeDraftCaret(draft, 1);
+            const otherEditor = page.getByRole('textbox', {
+              name: '其他编辑区',
+              includeHidden: true,
+            });
+            await page.evaluate(() => {
+              const element = document.createElement('div');
+              element.contentEditable = 'true';
+              element.setAttribute('role', 'textbox');
+              element.setAttribute('aria-label', '其他编辑区');
+              element.textContent = '另一处编辑内容';
+              document.body.append(element);
+            });
+            try {
+              await placeDraftCaret(otherEditor, 1);
+              await openTeamGuide();
+              expect(await teamGuide.getByRole('switch').count()).toBe(0);
+              const sends = calls.filter(
+                ({ method }) => method === 'session/prompt',
+              ).length;
+              await teamGuide
+                .getByRole('button', { name: '填入示例到对话', exact: true })
+                .click();
+              await teamGuide.waitFor({ state: 'hidden' });
+              await expect
+                .poll(() => draft.innerText())
+                .toMatch(/^前\s*先看看有哪些同事[\s\S]*后$/u);
+              expect(await otherEditor.innerText()).toBe('另一处编辑内容');
+              await expect
+                .poll(() =>
+                  draft.evaluate((el) => el === document.activeElement),
+                )
+                .toBe(true);
+              expect(
+                calls.filter(({ method }) => method === 'session/prompt'),
+              ).toHaveLength(sends);
+            } finally {
+              await otherEditor.evaluate((element) => element.remove());
+            }
+            await clearGuideDraft(draft);
             expect(await composerTeam.count()).toBe(0);
             expect(retiredTeamRequests).toEqual([]);
           }
@@ -9500,41 +9618,110 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           const beforeNew = await guestSessions();
           expect(beforeNew).toEqual(originalGuestSessions);
-          await clickSidebarSession(/产品策划.*个工作/, threadId);
-          await editor(roots[0]!).waitFor();
-          await guide.locator('[data-guide-pages="2"]').waitFor();
-          expect(await composerTeam.count()).toBe(0);
-          // With origin storage disabled, keep A represented by a real
-          // in-memory native draft during the cross-employee write test.
           const firstEmployeeDraft = '切换员工时保留的未发送输入';
-          await editor(roots[0]!).fill(firstEmployeeDraft);
-          const oldReadStarted = Promise.withResolvers<void>();
+          const oldTeamReply = Promise.withResolvers<PlaywrightRequest>();
+          void oldTeamReply.promise.catch(() => {});
           const releaseOldRead = Promise.withResolvers<void>();
-          const accountRpcUrl = origin + '/api/v1/d-entry/account/rpc';
+          const oldReadReleased = Promise.withResolvers<void>();
+          let holdingOldRead = false;
           const holdOldTeamRead = async (route: Route) => {
-            if (route.request().method() !== 'POST') return route.fallback();
-            const { endpoint, envelope } = route.request().postDataJSON();
+            const request = route.request();
+            if (holdingOldRead || request.method() !== 'POST')
+              return route.fallback();
+            const { endpoint, envelope } = request.postDataJSON();
             if (
               endpoint !== 'allrice-delegation/access' ||
               JSON.parse(envelope).payload.args.sessionId !==
                 roots[0]!.nativeSessionId
             )
               return route.fallback();
-            oldReadStarted.resolve();
-            await releaseOldRead.promise;
-            await route.fallback().catch(() => {});
+            holdingOldRead = true;
+            try {
+              const response = await route.fetch();
+              expect(response.status()).toBe(200);
+              expect(await response.json()).toMatchObject({
+                result: { ok: true, value: { epoch: expect.any(String) } },
+              });
+              oldTeamReply.resolve(request);
+              await releaseOldRead.promise;
+              await route.fulfill({ response }).catch(() => {});
+            } catch (error) {
+              oldTeamReply.reject(error);
+              await route.abort().catch(() => {});
+            } finally {
+              oldReadReleased.resolve();
+            }
           };
-          await page.route(accountRpcUrl, holdOldTeamRead);
+          await page.route(teamRpcUrl, holdOldTeamRead);
+          let teamReadFields: { endpoint: string; envelope: string };
           try {
-            await page.evaluate(() => window.dispatchEvent(new Event('focus')));
-            await oldReadStarted.promise;
+            await clickSidebarSession(/产品策划.*个工作/, threadId);
+            await editor(roots[0]!).waitFor();
+            await guide.locator('[data-guide-pages="2"]').waitFor();
+            expect(await composerTeam.count()).toBe(0);
+            // Keep a real in-memory draft while the exact root read is held.
+            await editor(roots[0]!).fill(firstEmployeeDraft);
+            const oldRequest = await waitForAccountFixture(
+              'the first Team access reply for the selected employee',
+              whileFixtureOpen(oldTeamReply.promise),
+            );
+            teamReadFields = oldRequest.postDataJSON();
+            const stale = page.waitForEvent('requestfailed', {
+              predicate: (request) => request === oldRequest,
+              timeout: 7_000,
+            });
+            void stale.catch(() => {});
             await page.evaluate(() => history.back());
             await editor(roots[1]!).waitFor();
-            expect(await composerTeam.count()).toBe(0);
+            releaseOldRead.resolve();
+            await oldReadReleased.promise;
+            expect((await stale).failure()?.errorText).toBe('net::ERR_ABORTED');
           } finally {
             releaseOldRead.resolve();
-            await page.unroute(accountRpcUrl, holdOldTeamRead);
+            await page.unroute(teamRpcUrl, holdOldTeamRead);
           }
+          await sessionRow(threadId).click();
+          await editor(roots[0]!).waitFor();
+          expect(await editor(roots[0]!).innerText()).toBe(firstEmployeeDraft);
+          const currentTeam = await page.evaluate(async (sessionId) => {
+            const workbench = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+            const root = workbench
+              ?.getDirectory()
+              ?.roots.find(
+                ({ target }) => target.nativeSessionId === sessionId,
+              );
+            if (!workbench?.readTeamAccess || !root)
+              throw Error('Missing the current Team access owner');
+            const access = await workbench.readTeamAccess(
+              root.target,
+              AbortSignal.timeout(7_000),
+            );
+            return { access, accountId: workbench.accountId };
+          }, roots[0]!.nativeSessionId);
+          expect(currentTeam.access).toEqual({ epoch: expect.any(String) });
+          const staleTeamReceipt = {
+            phase: 'stale-team-root',
+            method: 'allrice-delegation/access',
+            status: 404,
+            details: { sessionId: roots[1]!.nativeSessionId },
+          };
+          phase = staleTeamReceipt.phase;
+          const retiredMessage = JSON.parse(teamReadFields.envelope);
+          const retired = await page.request.post(teamRpcUrl, {
+            data: {
+              ...teamReadFields,
+              accountId: currentTeam.accountId,
+              envelope: JSON.stringify({
+                ...retiredMessage,
+                rpcId: randomUUID(),
+                payload: { args: { sessionId: roots[1]!.nativeSessionId } },
+              }),
+            },
+          });
+          expect(retired.status()).toBe(staleTeamReceipt.status);
+          phase = 'storage-denied';
+          await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+          await editor(pendingB).waitFor();
 
           // Seed an authorized empty session independently of automation. It
           // exercises a slow saved-root open and the genuine native Hero.
@@ -10072,7 +10259,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ),
             ),
             JSON.stringify({ calls, consoleErrors }),
-          ).toEqual([]);
+          ).toEqual([staleTeamReceipt]);
           expect(
             guestStatuses.some(
               ({ method }) => method === 'sessionReferenceResolver/candidates',
@@ -12114,13 +12301,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page.waitForURL(deniedLocation, { timeout: 15_000 });
           await createdEditor.waitFor({ state: 'hidden' });
           expect(
-            calls.filter(({ phase }) => phase !== 'team-retired-read'),
-          ).not.toContainEqual(
-            expect.objectContaining({
-              method: 'allrice-delegation/access',
-              status: 404,
-            }),
-          );
+            calls.filter(
+              ({ method, status }) =>
+                method === 'allrice-delegation/access' && status === 404,
+            ),
+          ).toEqual([staleTeamReceipt]);
           expect(errors).toEqual([]);
         } finally {
           bodyExited = true;

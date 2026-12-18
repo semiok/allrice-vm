@@ -1403,6 +1403,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         const readVm = vmStore.read.bind(vmStore);
         let requests = 0;
         for (const scenario of ['grant', 'revoked', 'session'] as const) {
+          let archivedColleagues: { id: string }[] = [];
           const leaseOwner = randomUUID();
           const releaseLease = () => db`update person_virtual_machines
             set lease_owner=null, lease_expires_at=null where person_id=${host.personId}
@@ -1425,8 +1426,14 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             // The request has its ingress proof. Delivery must see this
             // revocation or wait for the newly committed physical lease.
             if (scenario === 'revoked') {
-              await db`delete from allrice_settings where scope_type='user'
-                and scope_id=${host.personId} and key=${setting}`;
+              archivedColleagues = await db<{ id: string }[]>`
+                update allrice_employee_instances set archived_at=clock_timestamp()
+                where owner_id=${host.personId} and organization_id=${host.organizationId}
+                  and id<>${f.a.address.employeeInstanceId} and archived_at is null
+                returning id`;
+              expect(archivedColleagues).toContainEqual({
+                id: f.b.employee.id,
+              });
             } else {
               await db`update person_virtual_machines set lease_owner=${leaseOwner},
                 lease_expires_at=clock_timestamp() + interval '10 seconds'
@@ -1486,6 +1493,9 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
             afterReverseIngress = undefined;
             observe.mockRestore();
             await releaseLease();
+            if (archivedColleagues.length)
+              await db`update allrice_employee_instances set archived_at=null
+                where id in ${db(archivedColleagues.map(({ id }) => id))}`;
           }
         }
         const readGrant = (
@@ -1539,7 +1549,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         try {
           const resumed = await readGrant(f.a.address.nativeSessionId);
           expect(resumed.status).toBe(200);
-          await expect(resumed.json()).resolves.toEqual({ epoch: null });
+          await expect(resumed.json()).resolves.toEqual({ epoch });
           expect(sawIdleStopDuringPublication).toBe(true);
         } finally {
           afterReverseIngress = undefined;

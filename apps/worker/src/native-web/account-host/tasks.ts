@@ -20,6 +20,7 @@ import {
   DEntryTeamReturnAuthorizationSchema,
   BrandMediaAiTicketSchema,
   sameDEntryAccountVm,
+  type DEntryAccountHostKey,
   type DEntryEmployeeSessionBinding,
   type DEntryTaskSteer,
   type RequestContext,
@@ -39,6 +40,7 @@ import {
   brandMediaAiScope,
   readBrandMediaAiReceipt,
   dEntryBusinessRootDigest,
+  dEntryDelegationIssuerRunCancelled,
   dEntryTeamReturnRequestId,
   getDatabase,
   hasUnsettledDEntryRootEffects,
@@ -125,7 +127,10 @@ import {
   lockAccountTeamDelegationSender,
   resolveAccountTeamReturn,
 } from './delegation.js';
-import { currentOrigin } from './sessions.js';
+import {
+  currentOrigin,
+  readCurrentAccountGuestSessionOrigin,
+} from './sessions.js';
 import {
   pushAccountTurnPreparation,
   trackAccountTurnClaim,
@@ -424,6 +429,97 @@ type InboxOfferTiming = {
   outcome?: 'ok' | 'absent' | 'error';
 };
 
+export async function readAccountMemberDelegationGrant(
+  tx: EmployeeInboxTransaction,
+  host: DEntryAccountHostKey,
+  task: DEntryTaskClaim,
+  signal: AbortSignal,
+  pin = false,
+) {
+  const origin = DEntryDelegationOriginSchema.parse(task.input.delegation);
+  const authorization = DEntryTeamReturnAuthorizationSchema.safeParse(
+    task.input.teamReturnAuthorization,
+  );
+  const issuer = await readCurrentAccountGuestSessionOrigin(
+    host,
+    origin.nativeSessionId,
+    signal,
+    { transaction: tx },
+  );
+  if (!issuer || issuer.binding.parentNativeSessionId !== null) throw denied();
+  const binding = issuer.binding;
+  if (
+    binding.workspaceId !== task.workspaceId &&
+    !(
+      await readContentPrincipal(
+        {
+          actor: { type: 'user', id: task.personId },
+          sessionId: task.loginSessionId!,
+          organizationId: task.organizationId,
+          workspaceId: binding.workspaceId,
+        },
+        tx,
+        pin,
+      )
+    )?.writable
+  )
+    throw denied();
+  if (pin) {
+    if (!authorization.success) throw denied();
+    await lockAccountTeamDelegationSender(
+      tx,
+      host,
+      binding,
+      authorization.data,
+    );
+    const builtIn = authorization.data.kind === 'built-in';
+    const [lead] = await tx<
+      {
+        id: string;
+        requestId: string;
+        loginSessionId: string;
+        state: string;
+        runCancelled: boolean;
+        input: Record<string, unknown>;
+      }[]
+    >`
+      select q.id,q.request_id as "requestId",q.login_session_id as "loginSessionId",q.state,q.input,
+        ${builtIn ? dEntryDelegationIssuerRunCancelled(tx) : tx`false`} as "runCancelled"
+      from allrice_d_entry_task_queue q
+      where id=${origin.runId} and source='prompt' and person_id=${task.personId}
+        and organization_id=${task.organizationId} and vm_id=${task.vmId}
+        and native_session_id=${origin.nativeSessionId} and thread_id=${binding.threadId}
+        and employee_instance_id=${binding.employeeInstanceId}
+        and workspace_id=${binding.workspaceId} and login_session_id=${task.loginSessionId}
+      for share of q nowait`;
+    if (!lead) throw denied();
+    if (
+      builtIn &&
+      (lead.state === 'cancelled' ||
+        lead.runCancelled ||
+        !readBuiltInDelegationEvidence(lead.input, binding, lead))
+    )
+      throw denied();
+    const intent = readDEntryAdmittedTeamIntent(
+      lead.input,
+      origin.nativeSessionId,
+    );
+    if (
+      intent &&
+      (!intent.enabled ||
+        intent.grantEpoch !== authorization.data.grantEpoch ||
+        intent.preferenceRevision !== authorization.data.preferenceRevision)
+    )
+      throw denied();
+  } else if (
+    authorization.success &&
+    !(await matchesDEntryTeamAuthorization(tx, binding, authorization.data))
+  ) {
+    throw denied();
+  }
+  return { binding, authorization: authorization.data };
+}
+
 export function createAccountHostTaskRuntime(
   input: AccountHostInput,
   entries: ReadonlyMap<string, Entry>,
@@ -526,92 +622,6 @@ export function createAccountHostTaskRuntime(
       await assertAttached(signal);
       return fact;
     };
-    async function currentDelegationGrant(
-      tx: EmployeeInboxTransaction,
-      task: DEntryTaskClaim,
-      signal: AbortSignal,
-      pin = false,
-    ) {
-      const origin = DEntryDelegationOriginSchema.parse(task.input.delegation);
-      const authorization = DEntryTeamReturnAuthorizationSchema.safeParse(
-        task.input.teamReturnAuthorization,
-      );
-      const issuer = await currentOrigin(
-        entry,
-        origin.nativeSessionId,
-        signal,
-        { transaction: tx },
-      );
-      if (!issuer || issuer.binding.parentNativeSessionId !== null)
-        throw denied();
-      const binding = issuer.binding;
-      if (
-        binding.workspaceId !== task.workspaceId &&
-        !(
-          await readContentPrincipal(
-            {
-              actor: { type: 'user', id: task.personId },
-              sessionId: task.loginSessionId!,
-              organizationId: task.organizationId,
-              workspaceId: binding.workspaceId,
-            },
-            tx,
-            pin,
-          )
-        )?.writable
-      )
-        throw denied();
-      if (pin) {
-        if (!authorization.success) throw denied();
-        await lockAccountTeamDelegationSender(
-          tx,
-          entry.host,
-          binding,
-          authorization.data,
-        );
-        const [lead] = await tx<
-          {
-            id: string;
-            requestId: string;
-            loginSessionId: string;
-            state: string;
-            input: Record<string, unknown>;
-          }[]
-        >`
-          select id, request_id as "requestId", login_session_id as "loginSessionId",state,input from allrice_d_entry_task_queue
-          where id=${origin.runId} and source='prompt' and person_id=${task.personId}
-            and organization_id=${task.organizationId} and vm_id=${task.vmId}
-            and native_session_id=${origin.nativeSessionId} and thread_id=${binding.threadId}
-            and employee_instance_id=${binding.employeeInstanceId}
-            and workspace_id=${binding.workspaceId} and login_session_id=${task.loginSessionId}
-          for share nowait`;
-        if (!lead) throw denied();
-        if (
-          authorization.data.kind === 'built-in' &&
-          (lead.state === 'cancelled' ||
-            !readBuiltInDelegationEvidence(lead.input, binding, lead))
-        )
-          throw denied();
-        const intent = readDEntryAdmittedTeamIntent(
-          lead.input,
-          origin.nativeSessionId,
-        );
-        if (
-          intent &&
-          (!intent.enabled ||
-            intent.grantEpoch !== authorization.data.grantEpoch ||
-            intent.preferenceRevision !== authorization.data.preferenceRevision)
-        )
-          throw denied();
-      } else if (
-        authorization.success &&
-        !(await matchesDEntryTeamAuthorization(tx, binding, authorization.data))
-      ) {
-        throw denied();
-      }
-      return { binding, authorization: authorization.data };
-    }
-
     async function assertObservationCurrent(
       task: DEntryTaskClaim,
       signal: AbortSignal,
@@ -636,7 +646,12 @@ export function createAccountHostTaskRuntime(
           )
             throw denied();
           if (task.source === 'delegation')
-            await currentDelegationGrant(tx, task, active);
+            await readAccountMemberDelegationGrant(
+              tx,
+              entry.host,
+              task,
+              active,
+            );
         },
         getDatabase(),
       );
@@ -1391,7 +1406,13 @@ export function createAccountHostTaskRuntime(
                     task.input.teamReturnToLead !== true &&
                     task.input.teamReturnAuthorization)
                 )
-                  await currentDelegationGrant(tx, task, active, true);
+                  await readAccountMemberDelegationGrant(
+                    tx,
+                    entry.host,
+                    task,
+                    active,
+                    true,
+                  );
                 if (task.input.brandMediaAi)
                   await assertBrandMediaAiTicket(
                     tx,
