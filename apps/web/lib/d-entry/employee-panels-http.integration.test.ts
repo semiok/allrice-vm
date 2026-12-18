@@ -1076,6 +1076,27 @@ suite(
           expect(deniedCatalog).not.toHaveProperty('library');
           expect(deniedCatalog).not.toHaveProperty('official');
         }
+        const setRole = (role: 'admin' | 'viewer') =>
+          f.db`update allrice_memberships set role=${role}
+            where organization_id=${owner.context.organizationId}
+              and user_id=${owner.context.actor.id} and active`;
+        try {
+          const downgraded = await readDuringConcurrentChange(
+            path,
+            readVocationalSkills,
+            1,
+            () => setRole('viewer'),
+          );
+          expect(downgraded.status).toBe(200);
+          expect(await downgraded.json()).toMatchObject({
+            employee: {
+              instanceId: panelEmployeeInstanceId,
+              canInstall: false,
+            },
+          });
+        } finally {
+          await setRole('admin');
+        }
         const skill = OfficialSkillViewSchema.array()
           .parse(catalog.official)
           .find(({ state }) => state === 'uninstalled');

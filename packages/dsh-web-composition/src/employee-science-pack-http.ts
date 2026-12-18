@@ -24,6 +24,25 @@ export type SciencePackClientScope = Readonly<{
   loginSessionId?: string;
 }>;
 
+type IndustryPackReadObserver = (
+  scope: SciencePackClientScope,
+  packs: readonly MeIndustryPackView[] | undefined,
+) => void;
+
+const industryPackReadObservers = new Set<IndustryPackReadObserver>();
+
+export function observeIndustryPackReads(observer: IndustryPackReadObserver) {
+  industryPackReadObservers.add(observer);
+  return () => industryPackReadObservers.delete(observer);
+}
+
+function publishIndustryPackRead(
+  scope: SciencePackClientScope,
+  packs?: readonly MeIndustryPackView[],
+) {
+  for (const observer of industryPackReadObservers) observer(scope, packs);
+}
+
 export type SciencePackScopeKey =
   `${string}:${string}:${string}:${string}:${string}`;
 
@@ -266,6 +285,7 @@ export async function readIndustryPackCatalog(
   scope: SciencePackClientScope,
   signal: AbortSignal,
   assertCurrent = () => signal.throwIfAborted(),
+  publish = true,
 ): Promise<MeIndustryPacksResponse> {
   assertCurrent();
   const query = new URLSearchParams({ workspaceId: scope.workspaceId });
@@ -281,6 +301,7 @@ export async function readIndustryPackCatalog(
     response.headers.get('x-allrice-panel-access-loss') !== null
   ) {
     recordScopeAccessLoss(scope, response);
+    if (publish) publishIndustryPackRead(scope);
     throw vocationalRequestError(response);
   }
   if (!response.ok) throw vocationalRequestError(response);
@@ -296,6 +317,7 @@ export async function readIndustryPackCatalog(
     });
     throw new VocationalSkillRequestError(403, 'workspace');
   }
+  if (publish) publishIndustryPackRead(scope, parsed.packs);
   return parsed;
 }
 
@@ -306,7 +328,11 @@ export async function readIndustryPackCatalog(
 export async function readScopedIndustryPacks(
   scope: SciencePackClientScope,
   signal: AbortSignal,
-  options?: { bypassCache?: boolean; authorizationAttempt?: AbortSignal },
+  options?: {
+    bypassCache?: boolean;
+    authorizationAttempt?: AbortSignal;
+    publish?: false;
+  },
 ): Promise<MeIndustryPacksResponse> {
   signal.throwIfAborted();
   const key = sciencePackScopeKey(scope);
@@ -350,6 +376,7 @@ export async function readScopedIndustryPacks(
           scope,
           controller.signal,
           assertCurrent,
+          options?.publish !== false,
         ).catch((error: unknown) => {
           if (
             currentScope === key &&
@@ -455,6 +482,7 @@ export async function updateMeIndustryPackEmployees(
   ) {
     recordScopeAccessLoss(scope, response);
     switchIndustryPackScope(null);
+    publishIndustryPackRead(scope);
     throw vocationalRequestError(response);
   }
   if (!response.ok) throw vocationalRequestError(response);

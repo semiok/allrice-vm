@@ -725,6 +725,7 @@ export function registerVocationalCatalogTests() {
           ] satisfies MeIndustryPacksResponse['packs'];
           let industryPacks: MeIndustryPacksResponse['packs'] = [];
           let pendingIndustry: Promise<void> | undefined;
+          let failIndustryRead = false;
           let emptyIndustryReads = 0;
           let publishedIndustryReads = 0;
           await page.route('**/api/v1/me/industry-packs?*', async (route) => {
@@ -739,6 +740,8 @@ export function registerVocationalCatalogTests() {
             if (!industryPacks.length) emptyIndustryReads++;
             else publishedIndustryReads++;
             await pendingIndustry;
+            if (failIndustryRead)
+              return route.fulfill({ status: 503, json: {} });
             return route.fulfill({
               json: {
                 organizationId: target.organizationId,
@@ -3036,7 +3039,13 @@ export function registerVocationalCatalogTests() {
               });
             },
           );
-          industryPacks = installedIndustry;
+          // The industry backend may still have a writable projection after
+          // the skill panel has already established the newer read-only role.
+          const olderWritablePacks = installedIndustry.map((pack) => ({
+            ...pack,
+            canManage: true,
+          }));
+          industryPacks = olderWritablePacks;
 
           await stale();
           const industryReply = page.waitForResponse(
@@ -3108,8 +3117,39 @@ export function registerVocationalCatalogTests() {
           expect(await packToggle.getAttribute('aria-expanded')).toBe('false');
           await capture(page, shelf, out, 'materials-overview', { columns: 3 });
           await packToggle.click();
+          expect(
+            await packPicker.getByRole('switch').first().isDisabled(),
+          ).toBe(true);
           await capture(page, shelf, out, 'materials-employee-picker');
           await packToggle.click();
+
+          const changedIndustry = Promise.withResolvers<void>();
+          pendingIndustry = changedIndustry.promise;
+          failIndustryRead = true;
+          try {
+            await page.evaluate(() =>
+              window.dispatchEvent(new Event('allrice:industry-pack-changed')),
+            );
+            await shelf
+              .getByRole('status', { name: '正在读取行业解决方案' })
+              .waitFor();
+            expect(await shelf.getByRole('article').count()).toBe(0);
+            changedIndustry.resolve();
+            await shelf
+              .getByText('暂时无法读取行业解决方案。', { exact: true })
+              .waitFor();
+            expect(await shelf.getByRole('article').count()).toBe(0);
+          } finally {
+            pendingIndustry = undefined;
+            failIndustryRead = false;
+            changedIndustry.resolve();
+          }
+          industryPacks = installedIndustry;
+          await shelf
+            .getByRole('button', { name: '重试', exact: true })
+            .click();
+          await groupFilters.waitFor();
+
           const quality = catalog.qualityRules[0]!.name;
           await detail(quality).click();
           const rule = dialog(quality);

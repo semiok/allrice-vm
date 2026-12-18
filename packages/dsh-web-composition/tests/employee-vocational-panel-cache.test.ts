@@ -12,6 +12,7 @@ import {
   bindSciencePackQueryHub,
   industryPackChangedEvent,
   invalidateIndustryPackCache,
+  observeIndustryPackReads,
   peekCachedIndustryPacks,
   readScopedIndustryPacks,
   switchIndustryPackScope,
@@ -22,7 +23,10 @@ import {
   panelReadRetryable,
   vocationalPluginVariant,
 } from '../src/employee-vocational-panel-cache';
-import { VocationalSkillRequestError } from '../src/employee-vocational-skills-http';
+import {
+  readVocationalCatalog,
+  VocationalSkillRequestError,
+} from '../src/employee-vocational-skills-http';
 
 const scope = {
   organizationId: 'organization',
@@ -607,6 +611,141 @@ function sciencePackPayload(
     ],
   };
 }
+
+it('retires skill and industry projections when a different employee is denied', async () => {
+  const s = { ...openingScope };
+  const colleague = '00000000-0000-4000-8000-000000000102';
+  const { hub, controller, document } = createTestQueryHub(s);
+  const cache = new VocationalPanelCache({ queryHub: hub });
+  const response = await openingCatalog(true).json();
+  const membership = {
+    id: '00000000-0000-4000-8000-000000000103',
+    instanceId: colleague,
+    workspaceId: '00000000-0000-4000-8000-000000000104',
+    enabled: true,
+    epoch: 1,
+    label: 'Colleague',
+  };
+  s.workspaceId = membership.workspaceId;
+  const catalogFetch = () =>
+    Response.json({
+      ...response,
+      official: [
+        {
+          id: '00000000-0000-4000-8000-000000000105',
+          name: 'scope-test',
+          title: 'Scope test',
+          shortDescription: 'An enabled skill',
+          details: {
+            whatItDoes: 'Test content',
+            howToUse: ['One', 'Two', 'Three'],
+            exampleTasks: ['One', 'Two', 'Three'],
+          },
+          tier: 'builtin',
+          version: '1.0.0',
+          category: 'Test',
+          tags: ['Scope'],
+          state: 'builtin',
+          revision: 0,
+          enabledEmployeeIds: [s.employeeInstanceId, colleague],
+        },
+      ],
+    });
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => catalogFetch()),
+  );
+  const packs = sciencePackPayload(s, [s.employeeInstanceId, colleague]).packs;
+  try {
+    const catalog = await cache.loadCatalog(s, signal);
+    expect(catalog.official[0]?.enabledEmployeeIds).toContain(colleague);
+    await cache.loadIndustryPacks(s, signal, async () => packs);
+    const alternateThread = { ...s, threadId: 'pending-thread' };
+    const opened = Promise.withResolvers<void>();
+    const old =
+      Promise.withResolvers<
+        Awaited<ReturnType<typeof readVocationalCatalog>>
+      >();
+    const pending = cache.loadCatalog(alternateThread, signal, () => {
+      opened.resolve();
+      return old.promise;
+    });
+    await opened.promise;
+    const discarded = expect(pending).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    document.denyScope('employee', {
+      workspaceId: s.workspaceId,
+      employeeInstanceId: colleague,
+    });
+    expect(cache.blocked(s)).toBe(false);
+    expect(cache.get(s, 'skills')).toBeUndefined();
+    expect(cache.get(s, 'industry-packs')).toBeUndefined();
+    old.resolve(catalog);
+    await discarded;
+    expect(cache.get(alternateThread, 'skills')).toBeUndefined();
+    expect(
+      (await cache.loadCatalog(s, signal)).official[0]?.enabledEmployeeIds,
+    ).toEqual([s.employeeInstanceId]);
+    expect(
+      (
+        await cache.loadIndustryPacks(s, signal, async () => packs)
+      )[0]?.employees.map(({ instanceId }) => instanceId),
+    ).toEqual([s.employeeInstanceId]);
+  } finally {
+    controller.abort();
+  }
+});
+
+it.each([403, 404, 200])(
+  'retires a retained vocational industry view after a separate read confirms absence (%s)',
+  async (status) => {
+    const s = {
+      ...openingScope,
+      organizationId: '00000000-0000-4000-8000-000000000201',
+      workspaceId: '00000000-0000-4000-8000-000000000202',
+      personId: '00000000-0000-4000-8000-000000000203',
+    };
+    const cache = new VocationalPanelCache({ freshMs: 300_000 });
+    const payload = sciencePackPayload(s, [s.employeeInstanceId]);
+    const stop = observeIndustryPackReads((context, packs) =>
+      cache.observeIndustryPacks(context, packs),
+    );
+    try {
+      await cache.loadIndustryPacks(s, signal, async () => payload.packs);
+      const revision = cache.industryRevision();
+      expect(cache.hasFresh(s, 'industry-packs')).toBe(true);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => Response.json({ ...payload, packs: [] }, { status })),
+      );
+      const observed = readScopedIndustryPacks(s, signal, {
+        bypassCache: true,
+      });
+      if (status === 200)
+        await expect(observed).resolves.toHaveProperty('packs', []);
+      else await expect(observed).rejects.toMatchObject({ status });
+      expect(cache.get(s, 'industry-packs')).toBeUndefined();
+      expect(cache.industryRevision()).toBeGreaterThan(revision);
+    } finally {
+      stop();
+    }
+  },
+);
+
+it('purges an industry 404 without triggering another automatic read', async () => {
+  const cache = new VocationalPanelCache();
+  const revision = cache.industryRevision();
+  const refresh = cache.industryRefreshRevision();
+  await expect(
+    cache.loadIndustryPacks(openingScope, signal, async () => {
+      throw new VocationalSkillRequestError(404);
+    }),
+  ).rejects.toMatchObject({ status: 404 });
+  expect(cache.industryRevision()).toBeGreaterThan(revision);
+  expect(cache.industryRefreshRevision()).toBe(refresh);
+  expect(cache.get(openingScope, 'industry-packs')).toBeUndefined();
+});
 
 it('shares 5-minute freshMs reuse with live readOnly invalidation and cross-module 403 eviction across VocationalPanelCache and science-pack HTTP (CARBON-REVIEW Mandatory Test #2)', async () => {
   const orgId = '00000000-0000-4000-8000-000000000101';

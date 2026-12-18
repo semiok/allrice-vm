@@ -22,12 +22,12 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import {
   invalidateIndustryPackCache,
   readScopedIndustryPacks,
-  subscribeIndustryPackChanges,
   updateMeIndustryPackEmployees,
 } from './employee-science-pack-http';
 import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
@@ -431,79 +431,101 @@ function mapPackToVocationalPackage(
   };
 }
 
+const noIndustryPacks: readonly MeIndustryPackView[] = [];
+
 export function useVocationalIndustryPacks({
   scope,
   scopeSignal,
   cache,
   refresh,
+  canManage,
 }: {
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
   cache: VocationalPanelCache;
   refresh: number;
+  canManage: boolean;
 }) {
-  const [rawPacks, setRawPacks] = useState<readonly MeIndustryPackView[]>(
-    () =>
-      cache.get<readonly MeIndustryPackView[]>(scope, 'industry-packs') ?? [],
+  const revision = useSyncExternalStore(
+    cache.subscribe,
+    cache.industryRevision,
   );
-  const [loaded, setLoaded] = useState(
-    () => cache.get(scope, 'industry-packs') !== undefined,
+  const refreshRevision = useSyncExternalStore(
+    cache.subscribe,
+    cache.industryRefreshRevision,
   );
-  const [failed, setFailed] = useState<'retry' | 'error'>();
+  const [view, setView] = useState<{
+    revision: number;
+    packs?: readonly MeIndustryPackView[];
+    failed?: 'retry' | 'error';
+  }>(() => ({
+    revision,
+    packs: cache.get<readonly MeIndustryPackView[]>(scope, 'industry-packs'),
+  }));
+  // Eviction retires the mounted projection in the same render, even when
+  // the replacement request is blocked or fails.
+  const current = view.revision === revision ? view : undefined;
+  const rawPacks = current?.packs ?? noIndustryPacks;
+  const failed = current?.failed;
   const [saving, setSaving] = useState(false);
-  const [reloadTick, setReloadTick] = useState(0);
-
-  useEffect(
-    () =>
-      subscribeIndustryPackChanges(
-        () => setReloadTick((value) => value + 1),
-        scopeSignal,
-      ),
-    [scopeSignal],
-  );
 
   useEffect(() => {
     const read = new AbortController();
     const signal = AbortSignal.any([read.signal, scopeSignal]);
-    setFailed(undefined);
+    const revision = cache.industryRevision();
+    const superseded = () =>
+      signal.aborted ||
+      cache.industryRefreshRevision() !== refreshRevision ||
+      cache.blocked(scope);
+    setView((previous) =>
+      previous.revision === revision && previous.failed
+        ? { ...previous, failed: undefined }
+        : previous,
+    );
     void cache
-      .load(scope, 'industry-packs', signal, async (active) => {
-        // VocationalPanelCache owns panel caching/invalidation; always bypass
-        // the separate 30s mention-scoped cache here so cache.reset() or
-        // cache.invalidate() always reads fresh server state.
+      .loadIndustryPacks(scope, signal, async (active) => {
+        // The panel owns this cache. A read must bypass the separate mention
+        // cache, and must not publish an observation back to its own producer.
         const response = await readScopedIndustryPacks(scope, active, {
           bypassCache: true,
+          publish: false,
         });
         return response.packs;
       })
       .then(
-        (next) => {
-          if (signal.aborted) return;
-          setRawPacks(next);
-          setLoaded(true);
-          setFailed(undefined);
+        (packs) => {
+          if (!superseded() && cache.industryRevision() === revision)
+            setView({ revision, packs });
         },
         (error) => {
-          if (signal.aborted || cache.blocked(scope)) return;
-          if (error instanceof DOMException && error.name === 'AbortError') {
-            setLoaded(true);
-            setFailed('retry');
-            return;
-          }
-          if (!panelReadRetryable(error)) {
-            setRawPacks([]);
-            invalidateIndustryPackCache();
-          }
-          setLoaded(true);
-          setFailed(panelReadRetryable(error) ? 'retry' : 'error');
+          if (superseded()) return;
+          const retryable =
+            panelReadRetryable(error) ||
+            (error instanceof DOMException && error.name === 'AbortError');
+          if (!retryable) invalidateIndustryPackCache();
+          const failedRevision = cache.industryRevision();
+          setView((previous) => ({
+            revision: failedRevision,
+            packs:
+              retryable && previous.revision === failedRevision
+                ? previous.packs
+                : undefined,
+            failed: retryable ? 'retry' : 'error',
+          }));
         },
       );
     return () => read.abort();
-  }, [cache, scope, scopeSignal, refresh, reloadTick]);
+  }, [cache, scope, scopeSignal, refresh, refreshRevision]);
 
   const packages = useMemo(
-    () => rawPacks.map(mapPackToVocationalPackage),
-    [rawPacks],
+    () =>
+      rawPacks.map((pack) =>
+        mapPackToVocationalPackage({
+          ...pack,
+          canManage: canManage && pack.canManage,
+        }),
+      ),
+    [canManage, rawPacks],
   );
 
   const setEmployees = useCallback(
@@ -514,10 +536,15 @@ export function useVocationalIndustryPacks({
       receipt?: EmployeeBindingReceipt,
     ): Promise<boolean> => {
       const target = rawPacks.find((pack) => pack.packId === packageId);
-      if (!target || !employeeIds.length) return false;
+      if (
+        !canManage ||
+        !target?.canManage ||
+        cache.industryRevision() !== revision
+      )
+        return false;
       setSaving(true);
       try {
-        const result = await updateMeIndustryPackEmployees(
+        await updateMeIndustryPackEmployees(
           scope,
           target.packId,
           {
@@ -528,19 +555,7 @@ export function useVocationalIndustryPacks({
           scopeSignal,
         );
         if (scopeSignal.aborted) return false;
-        setRawPacks((previous) =>
-          previous.map((pack) =>
-            pack.packId === result.packId
-              ? {
-                  ...pack,
-                  revision: result.revision,
-                  employees: result.employees,
-                }
-              : pack,
-          ),
-        );
         for (const id of employeeIds) receipt?.(id);
-        cache.invalidate('industry-packs');
         return true;
       } catch (error) {
         if (!scopeSignal.aborted) {
@@ -549,12 +564,10 @@ export function useVocationalIndustryPacks({
           if (accessLoss !== undefined || status === 401 || status === 410) {
             cache.readFailed(scope, 'industry-packs', error);
           } else if (status === 409 || status === 403 || status === 404) {
-            // Company disabled the pack (409 PACK_NOT_ENABLED), revision changed (409),
-            // or targeted employee changed: refresh industry packs cleanly without
-            // locking unrelated Vocational Center tabs.
+            // A refusal makes the previous package or employee projection stale.
             invalidateIndustryPackCache();
-            cache.invalidate('industry-packs');
-            setReloadTick((value) => value + 1);
+            if (cache.industryRevision() === revision)
+              cache.invalidate('industry-packs');
           }
         }
         return false;
@@ -562,18 +575,17 @@ export function useVocationalIndustryPacks({
         if (!scopeSignal.aborted) setSaving(false);
       }
     },
-    [cache, rawPacks, scope, scopeSignal],
+    [cache, canManage, rawPacks, revision, scope, scopeSignal],
   );
 
   const retry = useCallback(() => {
     invalidateIndustryPackCache();
     cache.invalidate('industry-packs');
-    setReloadTick((value) => value + 1);
   }, [cache]);
 
   return {
     packages,
-    loading: !loaded && !failed,
+    loading: current?.packs === undefined && !failed,
     failed,
     saving,
     retry,

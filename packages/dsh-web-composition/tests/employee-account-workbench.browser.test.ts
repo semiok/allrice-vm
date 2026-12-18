@@ -9700,12 +9700,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const skillsTab = catalog.getByRole('tab', {
                 name: /^通用技能(?: \d+)?$/u,
               });
+              const openingRequests: string[] = [];
+              const recordOpening = (request: PlaywrightRequest) => {
+                if (
+                  new URL(request.url()).pathname.endsWith('/vocational-skills')
+                )
+                  openingRequests.push(request.method());
+              };
+              page.on('request', recordOpening);
               try {
                 await navigation.click();
                 await catalog
                   .getByRole('status', { name: '正在读取职业技能' })
                   .waitFor();
                 expect(await catalog.locator('article').count()).toBe(0);
+                await expect.poll(() => openingRequests).toEqual(['GET']);
+                expect(
+                  await catalog
+                    .getByRole('tablist', { name: '通用技能筛选' })
+                    .count(),
+                ).toBe(0);
                 expect(
                   await catalog.getByRole('tab', { name: /^工作流程/ }).count(),
                 ).toBe(0);
@@ -9720,6 +9734,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     .count(),
                 ).toBe(0);
               } finally {
+                page.off('request', recordOpening);
                 holdVocationalCatalog = undefined;
                 catalogRead.resolve();
               }

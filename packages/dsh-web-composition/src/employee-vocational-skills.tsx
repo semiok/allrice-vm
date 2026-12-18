@@ -54,7 +54,6 @@ import type {
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
 import {
-  readVocationalCatalog,
   vocationalSkillHeaders,
   vocationalWriteSchema,
   VocationalSkillRequestError,
@@ -78,7 +77,10 @@ import {
   teamTaskPluginClient,
 } from './employee-team-task-plugin-http';
 import { employeePluginDirectoryChanged } from './employee-plugin-carrier-http';
-import { subscribeIndustryPackChanges } from './employee-science-pack-http';
+import {
+  observeIndustryPackReads,
+  subscribeIndustryPackChanges,
+} from './employee-science-pack-http';
 import { bindEmployeeAuthoredSkillCard } from './employee-authored-skill-card';
 import { EmployeeVocationalAvatar } from './employee-vocational-avatar';
 import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
@@ -259,6 +261,9 @@ export function bindEmployeeVocationalSkills(
   const stopTrackingIndustry = subscribeIndustryPackChanges(
     () => cache.invalidate('industry-packs'),
     workbench.signal,
+  );
+  const stopObservingIndustry = observeIndustryPackReads((scope, packs) =>
+    cache.observeIndustryPacks(scope, packs),
   );
   window.addEventListener(employeePluginDirectoryChanged, clearBrandMedia);
   workbench.signal.addEventListener('abort', clearPrivateReads, { once: true });
@@ -523,9 +528,7 @@ export function bindEmployeeVocationalSkills(
     ]);
     const cached = cache.get<VocationalCatalog>(scope, 'skills');
     void cache
-      .load(scope, 'skills', lifetime, (signal) =>
-        readVocationalCatalog(scope, signal),
-      )
+      .loadCatalog(scope, lifetime)
       .then(async (catalog) => {
         if (selection.getSnapshot() !== target || lifetime.aborted) return;
         const roster = employeeRoster(
@@ -595,6 +598,7 @@ export function bindEmployeeVocationalSkills(
     options?.onNavigateReady?.();
     stopTrackingDirectory();
     stopTrackingIndustry();
+    stopObservingIndustry();
     stopWatchingCatalogue?.();
     window.removeEventListener(employeePluginDirectoryChanged, clearBrandMedia);
     workbench.signal.removeEventListener('abort', clearPrivateReads);
@@ -820,7 +824,7 @@ function VocationalView({
   scopeSignal,
   cache,
   recovery,
-  employees,
+  employees: scopeEmployees,
   selectedEmployeeByWorkspace,
   writes,
   pendingPluginChanges,
@@ -855,6 +859,10 @@ function VocationalView({
     prompt: string,
   ) => Promise<BringSkillResult>;
 }) {
+  const employees = useMemo(
+    () => scopeEmployees.filter(({ id }) => cache.canReadEmployee(scope, id)),
+    [cache, scope, scopeEmployees],
+  );
   const abort = useRef<AbortController | null>(null);
   const [section, setSection] = useState<Section>(
     initialPackId ? 'solutions' : 'skills',
@@ -1054,6 +1062,7 @@ function VocationalView({
     scopeSignal,
     cache,
     refresh: industryRead,
+    canManage: canManagePlugins,
   });
   const industryPackages = industry.packages;
   const plugins = independentVocationalEntries(
@@ -1075,42 +1084,42 @@ function VocationalView({
     const signal = AbortSignal.any([read.signal, scopeSignal]);
     setReadBusy(true);
     setLoadFailed(undefined);
-    void cache
-      .load(scope, 'skills', signal, (active) =>
-        readVocationalCatalog(scope, active),
-      )
-      .then(
-        (next) => {
-          if (signal.aborted) return;
-          if (
-            lastWritable.current !== undefined &&
-            lastWritable.current !== next.canManageModules
-          ) {
-            cache.invalidate('brand-media', ...managedPluginReads);
-            setPluginSelection(undefined);
-          }
-          lastWritable.current = next.canManageModules;
-          setCatalog(next);
-          setCatalogVerified(true);
-          setReadBusy(false);
-        },
-        (error) => {
-          if (
-            signal.aborted ||
-            cache.blocked(scope) ||
-            (error instanceof DOMException && error.name === 'AbortError')
-          )
-            return;
-          if (!panelReadRetryable(error)) setCatalog(undefined);
-          setCatalogVerified(false);
-          setSelection(undefined);
-          setUninstallRevision(undefined);
-          setSkillEditing(undefined);
-          setSkillExample(undefined);
-          setLoadFailed(panelReadRetryable(error) ? 'retry' : 'error');
-          setReadBusy(false);
-        },
-      );
+    void cache.loadCatalog(scope, signal).then(
+      (next) => {
+        if (signal.aborted) return;
+        if (
+          lastWritable.current !== undefined &&
+          lastWritable.current !== next.canManageModules
+        ) {
+          cache.invalidate(
+            'brand-media',
+            ...managedPluginReads,
+            'industry-packs',
+          );
+          setPluginSelection(undefined);
+        }
+        lastWritable.current = next.canManageModules;
+        setCatalog(next);
+        setCatalogVerified(true);
+        setReadBusy(false);
+      },
+      (error) => {
+        if (
+          signal.aborted ||
+          cache.blocked(scope) ||
+          (error instanceof DOMException && error.name === 'AbortError')
+        )
+          return;
+        if (!panelReadRetryable(error)) setCatalog(undefined);
+        setCatalogVerified(false);
+        setSelection(undefined);
+        setUninstallRevision(undefined);
+        setSkillEditing(undefined);
+        setSkillExample(undefined);
+        setLoadFailed(panelReadRetryable(error) ? 'retry' : 'error');
+        setReadBusy(false);
+      },
+    );
     return () => read.abort();
   }, [cache, scope, scopeSignal, skillRevision, catalogRead]);
 
@@ -2306,6 +2315,13 @@ function VocationalView({
       onSkillChanged={refresh}
       onSkillWriteStarted={invalidateSkills}
       onSkillWriteAuthorityLost={() => {
+        lastWritable.current = false;
+        cache.invalidate(
+          'brand-media',
+          ...managedPluginReads,
+          'industry-packs',
+        );
+        setPluginSelection(undefined);
         setCatalog(
           (current) =>
             current && {

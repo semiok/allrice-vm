@@ -1,3 +1,4 @@
+import type { MeIndustryPackView } from '@allrice/contracts';
 import type { EmployeeWorkbenchQueryHub } from './employee-account-workbench';
 import {
   readVocationalCatalog,
@@ -93,6 +94,7 @@ function readKey(
 type PanelReadAddress = {
   scope: string;
   employee: string;
+  workspace: string;
   workspaceId: string;
   employeeInstanceId: string;
   resource: VocationalPanelRead;
@@ -104,6 +106,7 @@ type PanelRead = PanelReadAddress & {
   controller: AbortController;
   result: Promise<unknown>;
   discard: boolean;
+  crossEmployee: boolean;
 };
 
 function waitForRead<T>(result: Promise<T>, signal: AbortSignal) {
@@ -139,6 +142,7 @@ export class VocationalPanelCache {
   #unqualifiedPluginRosters = new Set<string>();
   #revision = 0;
   #skillRevision = 0;
+  #industryRefresh = 0;
   #loginLost = false;
   #resetEpoch = 0;
   #resourceEpochs = new Map<VocationalPanelRead, number>();
@@ -189,7 +193,10 @@ export class VocationalPanelCache {
             }
           }
           for (const request of this.#requests) {
-            if (this.#documentDenied(request)) {
+            if (
+              this.#documentDenied(request) ||
+              (accessChanged && request.crossEmployee)
+            ) {
               request.discard = true;
               request.controller.abort();
               purged = true;
@@ -376,6 +383,110 @@ export class VocationalPanelCache {
     );
   }
 
+  loadCatalog(
+    scope: VocationalSkillScope,
+    signal: AbortSignal,
+    read = readVocationalCatalog,
+  ) {
+    const canRead = (id: string) => this.canReadEmployee(scope, id);
+    return this.load(scope, 'skills', signal, (active) => read(scope, active), {
+      project: (catalog) => {
+        const library = catalog.library.map((item) => ({
+          ...item,
+          bindings: item.bindings.filter(({ instanceId }) =>
+            canRead(instanceId),
+          ),
+        }));
+        const official = catalog.official.map((skill) => ({
+          ...skill,
+          enabledEmployeeIds: skill.enabledEmployeeIds.filter(canRead),
+        }));
+        const roster = new Set([
+          ...library.flatMap(({ bindings }) =>
+            bindings.map(({ instanceId }) => instanceId),
+          ),
+          ...official.flatMap(({ enabledEmployeeIds }) => enabledEmployeeIds),
+        ]);
+        return {
+          value: { ...catalog, library, official },
+          roster: [...roster],
+        };
+      },
+    });
+  }
+
+  loadIndustryPacks(
+    scope: VocationalSkillScope,
+    signal: AbortSignal,
+    read: (active: AbortSignal) => Promise<readonly MeIndustryPackView[]>,
+  ) {
+    return this.load(scope, 'industry-packs', signal, read, {
+      project: (packs) => {
+        const value = packs.map((pack) => ({
+          ...pack,
+          employees: pack.employees.filter(({ instanceId }) =>
+            this.canReadEmployee(scope, instanceId),
+          ),
+        }));
+        return {
+          value,
+          roster: [
+            ...new Set(
+              value.flatMap(({ employees }) =>
+                employees.map(({ instanceId }) => instanceId),
+              ),
+            ),
+          ],
+        };
+      },
+    });
+  }
+
+  industryRevision = () =>
+    this.#resetEpoch + (this.#resourceEpochs.get('industry-packs') ?? 0);
+
+  industryRefreshRevision = () => this.#industryRefresh;
+
+  observeIndustryPacks(
+    scope: VocationalSkillScope,
+    current: readonly MeIndustryPackView[] | undefined,
+  ) {
+    const key = workspaceKey(scope);
+    const matches = (entry: PanelReadAddress) =>
+      entry.resource === 'industry-packs' && entry.workspace === key;
+    const pending = [...this.#requests].some(
+      (request) => !request.controller.signal.aborted && matches(request),
+    );
+    const next = new Map(current?.map((pack) => [pack.packId, pack]));
+    const superseded = [...this.#entries.values()].some((entry) => {
+      if (!matches(entry)) return false;
+      if (!current) return true;
+      const previous = entry.value as readonly MeIndustryPackView[];
+      return previous.some((pack) => {
+        const update = next.get(pack.packId);
+        if (
+          !update ||
+          update.revision !== pack.revision ||
+          (pack.canManage && !update.canManage)
+        )
+          return true;
+        const employees = new Map(
+          update.employees.map((item) => [item.instanceId, item]),
+        );
+        return pack.employees.some((item) => {
+          const current = employees.get(item.instanceId);
+          return (
+            !current ||
+            current.enabled !== item.enabled ||
+            current.bindingRevision !== item.bindingRevision ||
+            current.revokedAt !== item.revokedAt
+          );
+        });
+      });
+    });
+    if (pending || superseded) this.invalidate('industry-packs');
+  }
+
   async verifyOpening(scope: VocationalSkillScope, lifetime: AbortSignal) {
     if (
       !scope.loginSessionId ||
@@ -390,8 +501,8 @@ export class VocationalPanelCache {
     const hadReads = this.hasReads(scope);
     // A GET started by this opening carries the same expected login and
     // viewer, and the handler rechecks current authority before delivery.
-    await this.load(scope, 'skills', lifetime, async (active) => {
-      const current = await readVocationalCatalog(scope, active);
+    await this.loadCatalog(scope, lifetime, async (opening, active) => {
+      const current = await readVocationalCatalog(opening, active);
       active.throwIfAborted();
       if (
         cached
@@ -434,6 +545,13 @@ export class VocationalPanelCache {
   }
 
   invalidate(...resources: VocationalPanelRead[]) {
+    this.#invalidate(resources, true);
+  }
+
+  #invalidate(
+    resources: readonly VocationalPanelRead[],
+    refreshIndustry: boolean,
+  ) {
     if (!resources.length) {
       this.#resetEpoch += 1;
     } else {
@@ -483,6 +601,10 @@ export class VocationalPanelCache {
         }
       }
     }
+    if (resources.includes('industry-packs')) {
+      if (refreshIndustry) this.#industryRefresh++;
+      for (const listener of this.#listeners) listener();
+    }
   }
 
   invalidateAuthority() {
@@ -500,15 +622,22 @@ export class VocationalPanelCache {
     for (const listener of this.#listeners) listener();
   }
 
+  canReadEmployee(scope: VocationalSkillScope, employeeInstanceId: string) {
+    return !this.blocked(
+      employeeInstanceId === scope.employeeInstanceId
+        ? scope
+        : { ...scope, employeeInstanceId, threadId: undefined },
+    );
+  }
+
   canReadPluginEmployee(
     scope: VocationalSkillScope,
     employeeInstanceId: string,
   ) {
-    if (employeeInstanceId === scope.employeeInstanceId)
-      return !this.blocked(scope);
     return (
-      !this.#unqualifiedPluginRosters.has(workspaceKey(scope)) &&
-      !this.blocked({ ...scope, employeeInstanceId, threadId: undefined })
+      (employeeInstanceId === scope.employeeInstanceId ||
+        !this.#unqualifiedPluginRosters.has(workspaceKey(scope))) &&
+      this.canReadEmployee(scope, employeeInstanceId)
     );
   }
 
@@ -575,7 +704,11 @@ export class VocationalPanelCache {
       });
       this.#revision++;
       for (const listener of this.#listeners) listener();
-    } else this.invalidate(resource);
+    } else {
+      // A denied resource retires its projections without reissuing the denied
+      // request. A later opening, explicit retry, or real change can read again.
+      this.#invalidate([resource], false);
+    }
   }
 
   async load<T>(
@@ -588,6 +721,7 @@ export class VocationalPanelCache {
       variant?: string;
       store?: false;
       roster?: readonly string[];
+      project?: (value: T) => { value: T; roster: readonly string[] };
     },
   ): Promise<T> {
     signal.throwIfAborted();
@@ -610,13 +744,15 @@ export class VocationalPanelCache {
       scope: scopeKey(scope),
       resource,
       employee: employeeKey(scope),
+      workspace: workspaceKey(scope),
       workspaceId: scope.workspaceId,
       employeeInstanceId: scope.employeeInstanceId,
       roster: options?.roster,
       controller: new AbortController(),
       discard: false,
+      crossEmployee: options?.project !== undefined,
       result: Promise.resolve().then(() =>
-        this.#read(scope, request, read, options?.store !== false),
+        this.#read(scope, request, read, options),
       ),
     };
     this.#requests.add(request);
@@ -637,7 +773,10 @@ export class VocationalPanelCache {
     scope: VocationalSkillScope,
     request: PanelRead,
     read: (signal: AbortSignal) => Promise<T>,
-    store: boolean,
+    options?: {
+      store?: false;
+      project?: (value: T) => { value: T; roster: readonly string[] };
+    },
   ) {
     const { key, resource, employee, controller } = request;
     const capturedResetEpoch = this.#resetEpoch;
@@ -648,7 +787,7 @@ export class VocationalPanelCache {
     ]);
     try {
       deadline.throwIfAborted();
-      const value = await waitForRead(read(deadline), deadline);
+      const received = await waitForRead(read(deadline), deadline);
       deadline.throwIfAborted();
       // Monotonic writeEpoch guard: drop responses superseded by an intervening
       // write, invalidation, or access-loss eviction (P0-2).
@@ -659,14 +798,17 @@ export class VocationalPanelCache {
         this.blocked(scope)
       )
         throw new DOMException('Superseded', 'AbortError');
-      if (scope.loginSessionId && store) {
+      const projection = options?.project?.(received);
+      const value = projection ? projection.value : received;
+      if (scope.loginSessionId && options?.store !== false) {
         this.#entries.delete(key);
         this.#entries.set(key, {
           scope: request.scope,
           employee,
+          workspace: request.workspace,
           workspaceId: scope.workspaceId,
           employeeInstanceId: scope.employeeInstanceId,
-          roster: request.roster,
+          roster: projection?.roster ?? request.roster,
           resource,
           value,
           receivedAt: Date.now(),
