@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
+import type * as Contracts from '@allrice/contracts';
+import type * as Database from '@allrice/database';
 import { withDatabaseShortRead } from '@allrice/database';
 import { expect, it, vi } from 'vitest';
 import { deferred } from '../../d-entry/native-entry.fixture.js';
@@ -13,11 +14,11 @@ import {
 import { readAccountTurnContext } from './turn-context.js';
 
 vi.mock('@allrice/contracts', async (original) => ({
-  ...(await original<typeof import('@allrice/contracts')>()),
+  ...(await original<typeof Contracts>()),
   brandMediaPluginPublished: true,
 }));
 vi.mock('@allrice/database', async (original) => ({
-  ...(await original<typeof import('@allrice/database')>()),
+  ...(await original<typeof Database>()),
   getDatabase: vi.fn(),
   withDatabaseShortRead: vi.fn(),
 }));
@@ -39,7 +40,7 @@ it('prepares vocational tools for a proved ordinary prompt while BrandMedia is u
     generation: randomUUID(),
     leaseEpoch: 1,
   };
-  const binding: DEntryEmployeeSessionBinding = {
+  const binding: Contracts.DEntryEmployeeSessionBinding = {
     organizationId: host.organizationId,
     personId: host.personId,
     vmId: host.vmId,
