@@ -219,6 +219,9 @@ tags:
   manual:ALLRICE_RUN_APFS_DISK_POOL:
     reason: Real macOS hdiutil requires an APFS host with room for temporary encrypted images. Uses synthetic public cache bytes and never starts a VM.
     command: ALLRICE_RUN_APFS_DISK_POOL=1 pnpm exec vitest run {file} --maxWorkers=1
+  manual:ALLRICE_MET309_EXT4_TOOLS:
+    reason: macOS retained-disk fixtures require local e2fsprogs with debugfs/debugfs and misc/mke2fs. The encrypted-storage fixture also requires APFS.
+    command: test -n "$ALLRICE_MET309_EXT4_TOOLS" && pnpm exec vitest run {file} --maxWorkers=1
   manual:ALLRICE_NATIVE_WEB_TEST_CLI:
     reason: Complete compatible-OS public DSH 0.2.1-rc.2 package artifact with pinned CLI hash; starts its actual Web profile in a synthetic HOME. No dummy protocol server, credentials, model or shared Dev.
     command: >-

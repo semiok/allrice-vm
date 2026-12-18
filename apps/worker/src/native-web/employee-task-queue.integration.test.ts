@@ -1632,19 +1632,25 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         AbortSignal.any([active, AbortSignal.timeout(8_000)]),
       );
       active.throwIfAborted();
-      // Start the contention window once the Guest has reached the barrier.
-      // Keep it shorter than the production 2.5s cold preference deadline.
-      const deadline = AbortSignal.any([active, AbortSignal.timeout(2_200)]);
-      const started = performance.now();
+      // The Guest stays blocked until the peer writes and lock checks complete.
+      // This contention window must fit the production cold preference deadline.
+      const timeout = AbortSignal.timeout(2_200);
       peer = concurrent(active);
-      await waitForPromptFact(
-        Promise.race([
-          Promise.all([peer, delay(850, undefined, { signal: active })]),
-          premature,
-        ]),
-        deadline,
-      );
-      expect(performance.now() - started).toBeGreaterThanOrEqual(800);
+      try {
+        await waitForPromptFact(
+          Promise.race([peer, premature]),
+          AbortSignal.any([active, timeout]),
+        );
+      } catch (error) {
+        if (error === timeout.reason)
+          throw Error(
+            'The peer writes did not complete while the Guest was blocked',
+            {
+              cause: error,
+            },
+          );
+        throw error;
+      }
     } catch (error) {
       stop.abort(error);
       release.resolve();

@@ -570,8 +570,8 @@ export function createAccountHostReverseService(
             },
           }),
           dispatch(response, active) {
-            const dispatch = () =>
-              dispatchCapability(
+            const dispatch = () => {
+              return dispatchCapability(
                 {
                   entry,
                   job,
@@ -592,6 +592,7 @@ export function createAccountHostReverseService(
                 response,
                 active,
               );
+            };
             return body.command === 'register-child' &&
               origin &&
               entry.runtimeArtifact

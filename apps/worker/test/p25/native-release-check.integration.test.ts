@@ -3,7 +3,6 @@
  * Owned PostgreSQL schemas before and after 0218; no Dev services are used. */
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
 import {
   chmod,
   lstat,
@@ -120,9 +119,12 @@ const debugfs = localTools
 const mke2fs = localTools
   ? join(localTools, 'misc/mke2fs')
   : '/usr/sbin/mke2fs';
+const macos = process.platform === 'darwin';
+const macosToolsTag = 'manual:ALLRICE_MET309_EXT4_TOOLS';
 
-it.skipIf(!existsSync(debugfs) || !existsSync(mke2fs))(
+it.skipIf(macos && !localTools)(
   'matches the real ext4 journals to the preserved export and detects stale or substituted contents',
+  { tags: macos ? [macosToolsTag] : [] },
   async () => {
     const root = await realpath(
       await mkdtemp(join(tmpdir(), 'allrice-proof-ext4-')),
@@ -175,10 +177,9 @@ it.skipIf(!existsSync(debugfs) || !existsSync(mke2fs))(
   },
 );
 
-it.skipIf(
-  process.platform !== 'darwin' || !existsSync(debugfs) || !existsSync(mke2fs),
-)(
+it.skipIf(!macos || !localTools)(
   'reads legacy and account ext4 journals from the actual encrypted APFS backing after detach',
+  { tags: ['platform:macos', macosToolsTag], timeout: 120_000 },
   async () => {
     const root = await realpath(
       await mkdtemp(join(tmpdir(), 'allrice-retained-physical-')),
@@ -377,7 +378,6 @@ it.skipIf(
       if (socketRoot) await rm(socketRoot, { recursive: true, force: true });
     }
   },
-  120_000,
 );
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -607,6 +607,14 @@ async function verifyCandidateAccountStartup(
 suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
   'release candidate pre-stop check (checkpoint %s)',
   (throughMigration) => {
+    function itWithLatestSchema(
+      name: string,
+      run: () => Promise<void>,
+      timeout?: number,
+    ) {
+      if (throughMigration === undefined) it(name, run, timeout);
+    }
+
     let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
     let runtimeRoot: string;
     let stateRoot: string;
@@ -676,7 +684,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
       });
     });
 
-    it.skipIf(throughMigration !== undefined)(
+    itWithLatestSchema(
       'validates an optional sealed Host even with an empty D-entry inventory',
       async () => {
         await withCandidateBuild(
@@ -713,7 +721,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
       },
     );
 
-    it.skipIf(throughMigration !== undefined)(
+    itWithLatestSchema(
       'verifies the account template and mount probe before any D-entry session exists',
       () => verifyCandidateAccountStartup(fixture.db, []),
     );
@@ -735,7 +743,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
       ).rejects.toThrow('DSH_NATIVE_ARTIFACT_GENERATION');
     });
 
-    it.skipIf(throughMigration !== undefined)(
+    itWithLatestSchema(
       'checks the live schema before the nullable birth column is applied',
       async () => {
         const migration = await readFile(
@@ -831,7 +839,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
       expect((await check()).contexts.incompatibleChats).toBe(0);
     });
 
-    it.skipIf(throughMigration !== undefined)(
+    itWithLatestSchema(
       'binds an unpinned legacy editor through the production source under the Worker birth gate',
       async () => {
         const editorFixture = await createRuntimeFixtureDatabase({
@@ -967,7 +975,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
       30_000,
     );
 
-    it.skipIf(throughMigration !== undefined)(
+    itWithLatestSchema(
       'validates exact 0262 root and child journals from VM storage, with fenced historical births',
       async () => {
         const { db } = fixture;
