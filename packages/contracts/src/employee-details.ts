@@ -6,6 +6,7 @@ import {
   EmployeeIdentitySchema,
   EmployeeInstanceProfileSchema,
   EmployeeVersionSourceSchema,
+  UpdateEmployeeInstanceInputSchema,
 } from './employees.ts';
 
 /** One authorized, current instance read. No model credentials, skills or draft
@@ -61,3 +62,10 @@ export type EmployeeDetails = z.infer<typeof EmployeeDetailsSchema>;
 export type EmployeeDetailsProfile = z.infer<
   typeof EmployeeDetailsProfileSchema
 >;
+
+/** Publishing an assignment can change its current source independently of
+ * the owner's profile revision. The detail editor compares both on write. */
+export const EditEmployeeDetailsProfileInputSchema =
+  UpdateEmployeeInstanceInputSchema.options[0].extend({
+    expectedSource: EmployeeVersionSourceSchema,
+  });

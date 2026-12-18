@@ -5,6 +5,7 @@ import type postgres from 'postgres';
 import {
   CreateEmployeeInstanceInputSchema,
   CreatePersonalEmployeeInstanceInputSchema,
+  EditEmployeeDetailsProfileInputSchema,
   UpdateEmployeeInstanceInputSchema,
   EmployeeInstanceSchema,
   EmployeeInstanceSnapshotSchema,
@@ -75,6 +76,9 @@ import {
 
 type Sql = ReturnType<typeof getDatabase> | postgres.TransactionSql;
 type Tx = postgres.TransactionSql;
+const profileUpdateSchema = UpdateEmployeeInstanceInputSchema.or(
+  EditEmployeeDetailsProfileInputSchema,
+);
 type Identity = Pick<
   RequestContext,
   'actor' | 'organizationId' | 'workspaceId'
@@ -1387,7 +1391,7 @@ export async function updateEmployeeInstance(
   input: unknown,
 ) {
   const id = UuidSchema.parse(idInput),
-    value = UpdateEmployeeInstanceInputSchema.parse(input),
+    value = profileUpdateSchema.parse(input),
     scope = { ...context, workspaceId: value.workspaceId };
   return getDatabase().begin((tx) =>
     writeInstanceProfile(
@@ -1438,7 +1442,11 @@ async function writeInstanceProfile(
   tx: Tx,
   scope: Identity & Pick<RequestContext, 'requestId'>,
   id: string,
-  value: { requestId: string; expectedRevision: number } & postgres.JSONValue,
+  value: {
+    requestId: string;
+    expectedRevision: number;
+    expectedSource?: EmployeeInstance['source'];
+  } & postgres.JSONValue,
   profileFor: (
     current: EmployeeInstanceProfile,
     before: EmployeeInstance,
@@ -1447,7 +1455,12 @@ async function writeInstanceProfile(
 ) {
   await authority(scope, tx, true);
   const before = await getEmployeeInstance(scope, id, tx);
-  await assignment(scope, before.assignmentId, tx, true);
+  const currentAssignment = await assignment(
+    scope,
+    before.assignmentId,
+    tx,
+    true,
+  );
   const [row] = await tx<
     { revision: number; profile: unknown; archived_at: Date | null }[]
   >`select revision,profile,archived_at from allrice_employee_instances where id=${id} for update`;
@@ -1462,7 +1475,14 @@ async function writeInstanceProfile(
     if (!prior.matches) throw new EmployeeInstanceError('instance_conflict');
     return EmployeeInstanceSchema.parse(prior.response);
   }
-  if (row?.revision !== value.expectedRevision)
+  const expectedSource = value.expectedSource;
+  if (
+    row.revision !== value.expectedRevision ||
+    (expectedSource &&
+      (currentAssignment.employee_version_id !==
+        expectedSource.employeeVersionId ||
+        !isDeepStrictEqual(before.source, expectedSource)))
+  )
     throw new EmployeeInstanceError('instance_conflict');
   const revision = row.revision + 1;
   const profile = EmployeeInstanceProfileSchema.parse(
@@ -1472,6 +1492,8 @@ async function writeInstanceProfile(
       values(${id},${revision},${tx.json(profile)},${value.requestId},${tx.json(value)})`;
   await tx`update allrice_employee_instances set revision=${revision},profile=${tx.json(profile)},updated_at=clock_timestamp() where id=${id}`;
   const result = await getEmployeeInstance(scope, id, tx);
+  if (expectedSource && !isDeepStrictEqual(result.source, expectedSource))
+    throw new EmployeeInstanceError('instance_conflict');
   await tx`update allrice_employee_instance_revisions set response=${tx.json(result)} where instance_id=${id} and revision=${revision}`;
   await auditInstance(tx, scope, id, 'update');
   return result;

@@ -13789,6 +13789,104 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               await db`select id from allrice_chat_sessions where employee_instance_id=${zero.id}`,
             ).toEqual([]);
+
+            const detailButton = coldPage.getByRole('button', {
+              name: '查看数据分析详情',
+              exact: true,
+            });
+            const employeeDetail = coldPage.getByRole('dialog', {
+              name: '数据分析员工详情',
+              exact: true,
+            });
+            const edit = employeeDetail.getByRole('button', {
+              name: '编辑员工',
+              exact: true,
+            });
+            const close = { name: '关闭', exact: true };
+            await detailButton.click();
+            await edit.waitFor();
+            await employeeDetail
+              .getByText('正在读取应用插件…')
+              .waitFor({ state: 'hidden' });
+            await employeeDetail.getByRole('button', close).click();
+            await employeeDetail.waitFor({ state: 'hidden' });
+
+            const target = pendingB.employeeInstanceId;
+            const brandPath = `/api/v1/employee-instances/${target}/modules`;
+            const teamPath = `/api/v1/d-entry/panels/${target}/team-task-plugin`;
+            const readsDirectory = (url: URL) =>
+              url.pathname === teamPath ||
+              (url.pathname === brandPath && !url.searchParams.has('view'));
+            const sawBrand =
+              Promise.withResolvers<ReturnType<Route['request']>>();
+            const sawTeam = Promise.withResolvers<void>();
+            const releaseBrand = Promise.withResolvers<void>();
+            const denyTeam = Promise.withResolvers<void>();
+            const holdDirectory = async (route: Route) => {
+              if (new URL(route.request().url()).pathname === teamPath) {
+                sawTeam.resolve();
+                await denyTeam.promise;
+                await route
+                  .fulfill({
+                    status: 403,
+                    headers: {
+                      'x-allrice-panel-access-loss': 'employee',
+                    },
+                    json: {},
+                  })
+                  .catch(() => {});
+              } else {
+                sawBrand.resolve(route.request());
+                await releaseBrand.promise;
+                await route.fallback().catch(() => {});
+              }
+            };
+            await coldPage.route(readsDirectory, holdDirectory);
+            try {
+              await detailButton.click();
+              await edit.waitFor();
+              const loadingBrand = await waitForAccountFixture(
+                'sibling directory refresh',
+                sawBrand.promise,
+              );
+              await waitForAccountFixture(
+                'team directory access check',
+                sawTeam.promise,
+              );
+              const cancelled = coldPage.waitForEvent('requestfailed', {
+                predicate: (request) => request === loadingBrand,
+              });
+              void cancelled.catch(() => {});
+              denyTeam.resolve();
+              const denied = coldPage.getByRole('dialog', {
+                name: 'AI 员工详情',
+                exact: true,
+              });
+              const deniedNotice = denied.getByText(
+                '无法读取这位 AI 员工的当前详情，请重新打开或联系管理员核对配发。',
+              );
+              await deniedNotice.waitFor();
+              releaseBrand.resolve();
+              await waitForAccountFixture(
+                'revoked sibling directory cancellation',
+                cancelled,
+              );
+              expect(await edit.count()).toBe(0);
+              await denied.getByRole('button', close).click();
+              await denied.waitFor({ state: 'hidden' });
+              await detailButton.click();
+              await deniedNotice.waitFor();
+              expect(await employeeDetail.count()).toBe(0);
+              expect(
+                await denied
+                  .getByRole('button', { name: '编辑员工', exact: true })
+                  .count(),
+              ).toBe(0);
+            } finally {
+              denyTeam.resolve();
+              releaseBrand.resolve();
+              await coldPage.unroute(readsDirectory, holdDirectory);
+            }
           } finally {
             releaseColdTeam.resolve();
             await coldPage.close();

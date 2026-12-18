@@ -5,10 +5,10 @@ import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import {
+  EditEmployeeDetailsProfileInputSchema,
   EmployeeDetailsSchema,
   EmployeeInstanceProfileSchema,
   EmployeeInstanceSchema,
-  UpdateEmployeeInstanceInputSchema,
   employeeColorPalette,
   type EmployeeInstance,
 } from '@allrice/contracts';
@@ -184,7 +184,7 @@ suite('U1 Rice full persona from the real employee entry', () => {
       receiptOverride: null as Partial<EmployeeInstance> | null,
       writes: [] as Array<{
         instanceId: string;
-        body: ReturnType<typeof UpdateEmployeeInstanceInputSchema.parse>;
+        body: ReturnType<typeof EditEmployeeDetailsProfileInputSchema.parse>;
       }>,
       rawReads: [] as string[],
       instanceReads: [] as string[],
@@ -288,12 +288,10 @@ suite('U1 Rice full persona from the real employee entry', () => {
           return;
         }
         if (request.method() === 'PATCH') {
-          const body = UpdateEmployeeInstanceInputSchema.parse(
+          const body = EditEmployeeDetailsProfileInputSchema.parse(
             request.postDataJSON(),
           );
           state.writes.push({ instanceId: target!, body });
-          if (!('profile' in body))
-            return route.fulfill(json({ error: 'reset_not_allowed' }, 400));
           if (state.writeGate) await state.writeGate;
           if (state.saveStatus !== 200)
             return route.fulfill(
@@ -420,8 +418,8 @@ suite('U1 Rice full persona from the real employee entry', () => {
           .waitFor();
         expect(f.state.writes).toHaveLength(1);
         const write = f.state.writes[0]!;
-        if (!('profile' in write.body)) throw Error('Expected profile write');
         expect(write.instanceId).toBe(before.id);
+        expect(write.body.expectedSource).toEqual(before.source);
         expect(write.body.profile).not.toHaveProperty('mission');
         expect(write.body.profile).not.toHaveProperty('workStyle');
         expect(write.body.profile).not.toHaveProperty('appearance');
@@ -486,7 +484,6 @@ suite('U1 Rice full persona from the real employee entry', () => {
         .waitFor();
       expect(f.state.writes).toHaveLength(1);
       const write = f.state.writes[0]!;
-      if (!('profile' in write.body)) throw Error('Expected profile patch');
       expect(write.body.profile).toEqual({
         mission: originalMission,
         expressionStyle: 'structured',
@@ -569,8 +566,6 @@ suite('U1 Rice full persona from the real employee entry', () => {
           expect(f.state.writes).toHaveLength(2);
           for (const [writeIndex, color] of ['violet', 'teal'].entries()) {
             const write = f.state.writes[writeIndex]!;
-            if (!('profile' in write.body))
-              throw Error('Expected profile write');
             expect(write.instanceId).toBe(before.id);
             expect(write.body.expectedRevision).toBe(
               before.revision + writeIndex,

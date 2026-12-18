@@ -489,7 +489,7 @@ async function requestOnce<T>(
       ${tx.json({ instanceId: scope.instanceId, module: brandMediaRelease, inputDigest: digest, requestId })})`;
   return { result, replayed: false };
 }
-function readEmployeeModuleSnapshot<T>(
+async function readEmployeeModuleSnapshot<T>(
   context: BrandContentIdentity,
   raw: unknown,
   db: Db,
@@ -497,7 +497,7 @@ function readEmployeeModuleSnapshot<T>(
 ) {
   const input = EmployeeModuleScopeSchema.parse(raw);
   const identity = { ...context, workspaceId: input.workspaceId };
-  return employeeAccessTransaction(
+  const { result, validBefore } = await employeeAccessTransaction(
     db,
     (tx) =>
       withContentPrincipalReadSnapshot(tx, identity, async () => {
@@ -512,14 +512,19 @@ function readEmployeeModuleSnapshot<T>(
         const result = await read(tx, scope);
         // The snapshot shares principal facts but the login can expire as time
         // advances. Check the deadline against the clock at the end of the read.
-        const [login] = await tx`select id from allrice_sessions
+        const [login] = await tx<
+          { expires_at: Date }[]
+        >`select expires_at from allrice_sessions
         where id=${context.sessionId!} and user_id=${scope.ownerId} and revoked_at is null
           and expires_at>clock_timestamp()`;
         if (!login) throw new DataAccessError('authentication_required');
-        return result;
+        return { result, validBefore: login.expires_at.getTime() };
       }),
     { mode: 'isolation level repeatable read read only' },
   );
+  if (Date.now() >= validBefore)
+    throw new DataAccessError('authentication_required');
+  return result;
 }
 
 export function assertEmployeeInstanceModuleReadAccess(

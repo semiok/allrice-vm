@@ -544,8 +544,15 @@ export function bindEmployeeDetailPlugins(
         return await readPlugin(scope, plugin, signal);
       } catch (cause) {
         if (!signal.aborted && cause instanceof VocationalSkillRequestError) {
-          if (cause.status === 401 || cause.panelAccessLoss === 'login') {
+          const loss = cause.panelAccessLoss;
+          const queryDocument = ctx.get('allriceWorkbenchQueries')?.document;
+          if (cause.status === 401 || loss === 'login') {
             directoryScope.denyLogin();
+          } else if (
+            queryDocument &&
+            (loss === 'workspace' || loss === 'employee')
+          ) {
+            queryDocument.denyScope(loss, scope);
           } else if ([403, 404].includes(cause.status)) {
             // Retire the data and the write epoch for both related directory
             // reads. A slower sibling response must not fill the denied domain.
@@ -753,7 +760,7 @@ export function bindEmployeeDetailPlugins(
             const enabled = await readCurrent(pending);
             pending.throwIfAborted();
             if (enabled) return;
-            if (!attempt.handedOff && !directoryScope.signal.aborted)
+            if (!directoryScope.signal.aborted)
               await directoryScope.setData(
                 directoryResource,
                 false,

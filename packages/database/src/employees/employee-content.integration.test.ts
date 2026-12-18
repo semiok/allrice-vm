@@ -122,6 +122,8 @@ import {
 } from './employee-runtime-content.ts';
 const employeeDetailsEndpoint =
   '../../../../apps/web/app/api/v1/employee-instances/[id]/content/route.ts';
+const employeeInstanceEndpoint =
+  '../../../../apps/web/app/api/v1/employee-instances/[id]/route.ts';
 const employeeModulesEndpoint =
   '../../../../apps/web/app/api/v1/employee-instances/[id]/modules/route.ts';
 const browser = vi.hoisted(() => ({ context: null as RequestContext | null }));
@@ -5343,6 +5345,47 @@ suite(
       }
     });
 
+    it('drops the module directory if the login expires as its final transaction finishes', async () => {
+      const s = await setup();
+      const { GET } = (await import(employeeModulesEndpoint)) as {
+        GET(
+          request: Request,
+          args: { params: Promise<{ id: string }> },
+        ): Promise<Response>;
+      };
+      const [login] = await f.db<{ expires_at: Date }[]>`
+        select expires_at from allrice_sessions where id=${s.a.sessionId!}`;
+      const clock = vi.spyOn(Date, 'now');
+      let snapshots = 0;
+      const database = new Proxy(f.db, {
+        get(db, key) {
+          if (key !== 'begin') return Reflect.get(db, key);
+          return async (...args: Parameters<typeof db.begin>) => {
+            const result = await Reflect.apply(db.begin, db, args);
+            if (++snapshots === 2)
+              clock.mockReturnValue(login!.expires_at.getTime());
+            return result;
+          };
+        },
+      });
+      browser.context = s.a;
+      vi.mocked(client.getDatabase).mockReturnValue(database);
+      try {
+        const response = await GET(
+          new Request(
+            `http://localhost/api/v1/employee-instances/${s.instance.id}/modules`,
+          ),
+          { params: Promise.resolve({ id: s.instance.id }) },
+        );
+        expect(snapshots).toBe(2);
+        expect(response.status).toBe(401);
+        expect(await response.json()).not.toHaveProperty('applicationModules');
+      } finally {
+        clock.mockRestore();
+        vi.mocked(client.getDatabase).mockReturnValue(f.db);
+      }
+    });
+
     it.each([
       'login expires',
       'membership is withdrawn',
@@ -5521,6 +5564,99 @@ suite(
       ).toBe(false);
       await f.db`update allrice_employee_assignments set active=false where id=${s.assigned.id}`;
       await expect(getEmployeeDetails(s.a, s.instance.id)).rejects.toThrow();
+    });
+
+    it('rejects a detail editor pinned to an older source before writing and keeps prior receipts replayable', async () => {
+      const source = await createEmployeeAdministrationFixture(f.db);
+      await source.preview();
+      expect((await source.publish()).valid).toBe(true);
+      const s = await setup(source);
+      const { PATCH } = (await import(employeeInstanceEndpoint)) as {
+        PATCH(
+          request: Request,
+          args: { params: Promise<{ id: string }> },
+        ): Promise<Response>;
+      };
+      browser.context = s.a;
+      const patch = (body: object) =>
+        PATCH(
+          new Request(
+            `http://localhost/api/v1/employee-instances/${s.instance.id}`,
+            {
+              method: 'PATCH',
+              headers: {
+                origin: 'http://localhost',
+                'x-allrice-expected-session-id': s.a.sessionId!,
+              },
+              body: JSON.stringify(body),
+            },
+          ),
+          { params: Promise.resolve({ id: s.instance.id }) },
+        );
+      const original = {
+        workspaceId: s.a.workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: s.instance.revision,
+        expectedSource: s.instance.source,
+        profile: { name: 'Before publication' },
+      };
+      const saved = await patch(original);
+      expect(saved.status).toBe(200);
+      const receipt: unknown = await saved.json();
+      const opened = (await getEmployeeDetails(s.a, s.instance.id)).profile;
+      const stale = {
+        ...original,
+        requestId: randomUUID(),
+        expectedRevision: opened.revision,
+        expectedSource: opened.source,
+        profile: { name: 'After publication' },
+      };
+
+      const draft = await savePlatformEmployeeDraft(source.employeeId, {
+        definition: {
+          ...source.definition,
+          description: 'Editor concurrency V2',
+        },
+        expectedRevisionId: source.revisionId,
+      });
+      await source.preview();
+      expect(
+        (
+          await publishPlatformEmployee(source.employeeId, {
+            scope: 'assigned',
+            expectedRevisionId: draft!.currentDraft!.id,
+          })
+        ).valid,
+      ).toBe(true);
+      const current = (await getEmployeeDetails(s.a, s.instance.id)).profile;
+      expect(current.revision).toBe(opened.revision);
+      expect(current.source).not.toEqual(opened.source);
+
+      const conflict = await patch(stale);
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toMatchObject({
+        error: { code: 'VERSION_CONFLICT' },
+      });
+      expect((await getEmployeeDetails(s.a, s.instance.id)).profile).toEqual(
+        current,
+      );
+      expect(
+        await f.db`select revision from allrice_employee_instance_revisions
+        where instance_id=${s.instance.id} and request_id=${stale.requestId}`,
+      ).toEqual([]);
+
+      const replay = await patch(original);
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toEqual(receipt);
+      const updated = await patch({ ...stale, expectedSource: current.source });
+      expect(updated.status).toBe(200);
+      expect(await updated.json()).toMatchObject({
+        instance: {
+          revision: current.revision + 1,
+          profile: stale.profile,
+          source: current.source,
+        },
+      });
     });
 
     it('retires raw HTTP/text mutations, preserves original receipts and allows authorized removal of old pins', async () => {
