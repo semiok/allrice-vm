@@ -30,6 +30,7 @@ import {
   EmployeeDetailsSchema,
   WorkflowDefinitionSchema,
 } from '@allrice/contracts';
+import type * as Contracts from '@allrice/contracts';
 import type {
   EmployeeContentMutation,
   EmployeeContentReference,
@@ -127,6 +128,18 @@ const employeeInstanceEndpoint =
 const employeeModulesEndpoint =
   '../../../../apps/web/app/api/v1/employee-instances/[id]/modules/route.ts';
 const browser = vi.hoisted(() => ({ context: null as RequestContext | null }));
+const retainedBrandFixture = vi.hoisted(() => ({ enabled: false }));
+vi.mock('@allrice/contracts', async (original) => {
+  const contracts = await original<typeof Contracts>();
+  return {
+    ...contracts,
+    get brandMediaPluginPublished() {
+      return (
+        retainedBrandFixture.enabled || contracts.brandMediaPluginPublished
+      );
+    },
+  };
+});
 function contentGate<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
   const promise = new Promise<T>((done) => {
@@ -5279,70 +5292,79 @@ suite(
       expect(Math.max(...counts)).toBeLessThanOrEqual(28);
     });
 
-    it('reads only current module admission before policy and projects the binding once afterwards', async () => {
-      const s = await setup();
-      const { GET } = (await import(employeeModulesEndpoint)) as {
-        GET(
-          request: Request,
-          args: { params: Promise<{ id: string }> },
-        ): Promise<Response>;
-      };
-      browser.context = s.a;
-      const trace = await traceMemory(f.db);
-      try {
-        const response = await trace.measure(
-          'employee-modules',
-          1,
-          () =>
-            GET(
-              new Request(
-                `http://localhost/api/v1/employee-instances/${s.instance.id}/modules`,
+    it.each([false, true])(
+      'reads current module admission around application policy (retained Brand fixture: %s)',
+      async (retainedBrand) => {
+        const s = await setup();
+        const { GET } = (await import(employeeModulesEndpoint)) as {
+          GET(
+            request: Request,
+            args: { params: Promise<{ id: string }> },
+          ): Promise<Response>;
+        };
+        browser.context = s.a;
+        const trace = await traceMemory(f.db);
+        retainedBrandFixture.enabled = retainedBrand;
+        try {
+          const response = await trace.measure(
+            'employee-modules',
+            1,
+            () =>
+              GET(
+                new Request(
+                  `http://localhost/api/v1/employee-instances/${s.instance.id}/modules`,
+                ),
+                { params: Promise.resolve({ id: s.instance.id }) },
               ),
-              { params: Promise.resolve({ id: s.instance.id }) },
-            ),
-          2,
-        );
-        expect(response.status).toBe(200);
-        expect(await response.json()).toMatchObject({
-          modules: [{ binding: null, available: true, enabled: false }],
-          applicationModules: { policy: 'all-enabled' },
-        });
-        const queries = trace.queries();
-        const starts = queries.flatMap((query, index) =>
-          query.startsWith('begin') ? [index] : [],
-        );
-        expect(starts).toHaveLength(2);
-        const admission = queries.slice(starts[0], starts[1]);
-        const current = queries.slice(starts[1]);
-        for (const snapshot of [admission, current]) {
-          expect(snapshot[0]).toMatch(
-            /^begin isolation level repeatable read read only/,
+            2,
           );
+          expect(response.status).toBe(200);
+          expect(await response.json()).toMatchObject({
+            modules: retainedBrand
+              ? [{ binding: null, available: true, enabled: false }]
+              : [],
+            applicationModules: { policy: 'all-enabled' },
+          });
+          const queries = trace.queries();
+          const starts = queries.flatMap((query, index) =>
+            query.startsWith('begin') ? [index] : [],
+          );
+          expect(starts).toHaveLength(2);
+          const admission = queries.slice(starts[0], starts[1]);
+          const current = queries.slice(starts[1]);
+          for (const snapshot of [admission, current]) {
+            expect(snapshot[0]).toMatch(
+              /^begin isolation level repeatable read read only/,
+            );
+            expect(
+              snapshot.filter((query) =>
+                query.includes('as maintenance_level'),
+              ),
+            ).toHaveLength(1);
+            expect(
+              snapshot.some(
+                (query) =>
+                  query.includes('i.*') ||
+                  query.includes('allrice_employee_version_sources'),
+              ),
+            ).toBe(false);
+          }
           expect(
-            snapshot.filter((query) => query.includes('as maintenance_level')),
-          ).toHaveLength(1);
-          expect(
-            snapshot.some(
-              (query) =>
-                query.includes('i.*') ||
-                query.includes('allrice_employee_version_sources'),
+            admission.some((query) =>
+              query.includes('allrice_employee_module_bindings'),
             ),
           ).toBe(false);
+          expect(
+            current.filter((query) =>
+              query.includes('allrice_employee_module_bindings'),
+            ),
+          ).toHaveLength(retainedBrand ? 1 : 0);
+        } finally {
+          retainedBrandFixture.enabled = false;
+          await trace.close();
         }
-        expect(
-          admission.some((query) =>
-            query.includes('allrice_employee_module_bindings'),
-          ),
-        ).toBe(false);
-        expect(
-          current.filter((query) =>
-            query.includes('allrice_employee_module_bindings'),
-          ),
-        ).toHaveLength(1);
-      } finally {
-        await trace.close();
-      }
-    });
+      },
+    );
 
     it('drops the module directory if the login expires as its final transaction finishes', async () => {
       const s = await setup();
