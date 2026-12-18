@@ -1,6 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { distributionFacts } from './dsh-distribution-facts.mjs';
+import {
+  distributionFacts,
+  renderDistributionFacts,
+  upstreamProvenance,
+} from './dsh-distribution-facts.mjs';
 
 const source = JSON.parse(
   readFileSync(
@@ -12,8 +16,37 @@ const source = JSON.parse(
 describe('authoritative DSH distribution facts', () => {
   it('reads the reviewed installed generation', () => {
     const facts = distributionFacts(source);
-    expect(facts.installed.version).toBe('0.2.1-rc.2');
-    expect(facts.candidate.version).toBe('0.2.1-rc.2');
+    expect(facts.installed.generation).toBe(source.installedGeneration);
+    expect(facts.candidate?.generation ?? null).toBe(
+      source.upgradeCandidateGeneration,
+    );
+    expect(upstreamProvenance(source)).toEqual(
+      JSON.parse(
+        readFileSync(
+          new URL('../apps/worker/dsh/upstream.json', import.meta.url),
+        ),
+      ),
+    );
+  });
+
+  it('keeps installed provenance stable while selecting a distinct candidate', () => {
+    const next = globalThis.structuredClone(source);
+    const version = '8.7.6';
+    const commit = 'c'.repeat(40);
+    const generation = `dsh-${version}-${commit.slice(0, 7)}`;
+    next.generations.push({
+      ...distributionFacts(source).installed,
+      generation,
+      version,
+      commit,
+    });
+    next.upgradeCandidateGeneration = generation;
+    expect(upstreamProvenance(next)).toEqual(upstreamProvenance(source));
+    expect(distributionFacts(next).candidate).toMatchObject({
+      generation,
+      version,
+    });
+    expect(renderDistributionFacts(next)).toContain(`"version": "${version}"`);
   });
 
   it('cannot silently install an evaluation-only composition', () => {

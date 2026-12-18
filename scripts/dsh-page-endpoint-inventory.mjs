@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { sensitivePageUpgradeCapability } from '../packages/d-entry-principal/src/page-capability-policy.ts';
+import { distributionFacts } from './dsh-distribution-facts.mjs';
 
 const upstreamRegistryPrefix = '@deepseek-ai+';
 const upstreamPackagePrefix = '@deepseek-ai/';
@@ -98,8 +99,10 @@ if (
   import.meta.url === pathToFileURL(process.argv[1]).href
 ) {
   const root = resolve(import.meta.dirname, '..');
-  const manifest = JSON.parse(
-    await readFile(join(root, 'apps/worker/dsh/upstream.json'), 'utf8'),
+  const { installed } = distributionFacts(
+    JSON.parse(
+      await readFile(join(root, 'apps/worker/dsh/distribution.json'), 'utf8'),
+    ),
   );
   const [mode, ...args] = process.argv.slice(2);
   if (!['snapshot', 'check'].includes(mode) || args.length > 1)
@@ -107,9 +110,11 @@ if (
       'Usage: dsh-page-endpoint-inventory.mjs snapshot|check [virtual-store]',
     );
   const virtualStore = resolve(args[0] ?? join(root, 'node_modules/.pnpm'));
-  const rows = await collectPageEndpoints(virtualStore, manifest.version);
+  const rows = await collectPageEndpoints(virtualStore, installed.version);
   if (mode === 'snapshot') {
-    console.log(`# ${manifest.version} ${manifest.commit}\n${rows.join('\n')}`);
+    console.log(
+      `# ${installed.version} ${installed.commit}\n${rows.join('\n')}`,
+    );
   } else {
     const baseline = await readFile(
       join(import.meta.dirname, 'dsh-page-endpoints-baseline.tsv'),

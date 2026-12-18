@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { expect, it } from 'vitest';
 import { parse } from 'yaml';
+import { DSH_INSTALLED_DISTRIBUTION } from '../packages/contracts/src/dsh-distribution.generated.ts';
 import {
   verifyDshControlledPatch,
   verifyStockDshLayout,
@@ -11,7 +12,8 @@ import {
 const repository = resolve(import.meta.dirname, '..');
 const directory = 'patches/dsh-custom';
 const layout = '@deepseek-ai/dsh-client-ui-layout';
-const target = layout + '@0.2.1-rc.2';
+const { version } = DSH_INSTALLED_DISTRIBUTION;
+const target = `${layout}@${version}`;
 
 async function withFixture(check) {
   const root = await mkdtemp(join(tmpdir(), 'allrice-dsh-patch-'));
@@ -39,9 +41,9 @@ it('admits the stock layout and rejects an unexpected controlled patch file', as
     const ledger = await verifyDshControlledPatch(input);
     expect(ledger.target).toBe(target);
     expect(ledger.patches).toEqual([]);
-    await verifyStockDshLayout(repository, '0.2.1-rc.2');
+    await verifyStockDshLayout(repository, version);
     await expect(
-      verifyStockDshLayout(repository, '0.2.1-rc.3'),
+      verifyStockDshLayout(repository, '0.0.0-replay-fixture'),
     ).rejects.toThrow('review stock layout bytes');
     await writeFile(join(input.root, directory, 'layout.patch'), 'unexpected');
     await expect(verifyDshControlledPatch(input)).rejects.toThrow(
@@ -63,7 +65,7 @@ it('rejects DSH patch declarations and stale patched graph references', async ()
     );
     delete input.lock.snapshots[target + '(patch_hash=obsolete)'];
     const web = Object.keys(input.lock.snapshots).find((key) =>
-      key.startsWith('@deepseek-ai/dsh-web-app@0.2.1-rc.2'),
+      key.startsWith(`@deepseek-ai/dsh-web-app@${version}`),
     );
     const dependencies = input.lock.snapshots[web].dependencies;
     dependencies[layout] += '(patch_hash=obsolete)';

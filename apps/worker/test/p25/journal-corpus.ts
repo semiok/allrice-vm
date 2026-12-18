@@ -42,6 +42,10 @@ export interface CorpusScenario {
   };
   proof?: object;
   toolResult?: string;
+  toolResults?: string[];
+  title?: string;
+  history?: string[];
+  summary?: string;
   reply?: string;
   coverage?: BootstrapCoverageQuery;
 }

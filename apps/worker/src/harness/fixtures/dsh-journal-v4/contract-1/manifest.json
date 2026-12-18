@@ -4,11 +4,48 @@
     "uncommitted": ["?? .KEEP"],
     "distributionVersion": "0.2.1-rc.2",
     "sessionFormat": 4,
-    "contract": { "current": 1, "readsFrom": 1 },
+    "contract": {
+      "current": 1,
+      "readsFrom": 1
+    },
     "nativeArtifactId": "sha256:e8c0d23b0214082e3269f39e3246c30d0c293a0f75847d54ea205a27e9ce20d8",
     "platform": "darwin-arm64 node v22.23.2",
     "model": "synthetic loopback HTTP; no provider credentials",
     "normalizedCwd": "/allrice/journal-fixture"
+  },
+  "additionalCaptures": {
+    "MET-309 U3-A": {
+      "allriceCommit": "e04e1771719e9dc5b24513d12bbf3d466fa8ffb6",
+      "uncommitted": [
+        "M apps/worker/dsh/distribution.json",
+        " M apps/worker/src/harness/dsh-native-artifact-v2.test.ts",
+        " M apps/worker/src/harness/dsh-native-artifact.ts",
+        " M apps/worker/src/harness/fixtures/dsh-fake-runtime.mjs",
+        " M apps/worker/test/p25/dsh-journal-replay.test.ts",
+        " M apps/worker/test/p25/journal-corpus.ts",
+        " M package.json",
+        " M packages/contracts/src/dsh-distribution.generated.ts",
+        " M scripts/acceptance/runtime/capture-dsh-journal-v4.ts",
+        " M scripts/dsh-distribution-facts.mjs",
+        " M scripts/dsh-distribution-facts.test.mjs",
+        " M scripts/dsh-page-endpoint-inventory.mjs",
+        " M scripts/generate-dsh-distribution.mjs",
+        " M scripts/verify-dsh-distribution.mjs",
+        "?? scripts/dsh-golden-replay-contract.mjs",
+        "?? scripts/dsh-golden-replay.mjs"
+      ],
+      "distributionVersion": "0.2.1-rc.2",
+      "distributionGeneration": "dsh-0.2.1-rc.2-687f282",
+      "sessionFormat": 4,
+      "contract": {
+        "current": 1,
+        "readsFrom": 1
+      },
+      "nativeArtifactId": "sha256:5b35548bdab8f9c8fc1c4807ea7cafe4e8579b8f265da1af4e00cf6646b266c1",
+      "platform": "darwin-arm64 node v22.23.2",
+      "model": "synthetic loopback HTTP; no provider credentials",
+      "normalizedCwd": "/allrice/journal-fixture"
+    }
   },
   "scenarios": [
     {
@@ -125,6 +162,55 @@
           "sha256": "3b017726f6dc8a69816dcf70502ec76669d2e25c89b0a6abe30a7e8a12a2f0cd"
         }
       ]
+    },
+    {
+      "id": "employee-conversation",
+      "sessionId": "dsh-00000000-0000-4000-8000-000000000012",
+      "nativeTools": [],
+      "title": "Record launch ticket AR-309.",
+      "history": [
+        "Record launch ticket AR-309.",
+        "The launch decision is recorded under AR-309."
+      ],
+      "files": [
+        {
+          "path": "employee-conversation/--allrice-journal-fixture--/dsh-00000000-0000-4000-8000-000000000012/session.v4.jsonl",
+          "sha256": "23c5f64e8473557682fb814d8a736b84c80ac66ecfee560d7740bed37ad08881"
+        }
+      ],
+      "capture": "MET-309 U3-A"
+    },
+    {
+      "id": "multi-turn-tool",
+      "sessionId": "dsh-00000000-0000-4000-8000-000000000012",
+      "nativeTools": ["workspace.session.search"],
+      "toolResults": ["AR-309 owner verified", "AR-309 deadline verified"],
+      "files": [
+        {
+          "path": "multi-turn-tool/--allrice-journal-fixture--/dsh-00000000-0000-4000-8000-000000000012/session.v4.jsonl",
+          "sha256": "00c4bea6c8fa2cf22170d19edb913b8b83e3a29f2460d8aac8aa4a5472d46df0"
+        }
+      ],
+      "capture": "MET-309 U3-A"
+    },
+    {
+      "id": "compacted-conversation",
+      "sessionId": "dsh-00000000-0000-4000-8000-000000000012",
+      "nativeTools": ["workspace.session.search"],
+      "summary": "Ticket AR-309 retains the launch owner and deadline.",
+      "history": [
+        "Record launch ticket AR-309.",
+        "The launch decision is recorded under AR-309.",
+        "AR-309 owner verified",
+        "AR-309 deadline verified"
+      ],
+      "files": [
+        {
+          "path": "compacted-conversation/--allrice-journal-fixture--/dsh-00000000-0000-4000-8000-000000000012/session.v4.jsonl",
+          "sha256": "283eab897502c02512884f45d545bab6ef0f67fb43e4d236c5a7f59967bbd3da"
+        }
+      ],
+      "capture": "MET-309 U3-A"
     }
   ]
 }

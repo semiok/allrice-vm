@@ -7,9 +7,11 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
+import type { SessionEvent } from '@deepseek-ai/dsh-session';
+import { foldSessionTitle } from '@deepseek-ai/dsh-session-title';
 
 import { NATIVE_JOURNAL_CONTRACT } from '../../../../packages/contracts/src/native-journal-contract.ts';
 import { latestTaskMessage } from '../p24/fixture.js';
@@ -40,6 +42,30 @@ const corpora = await Promise.all(
     }),
 );
 type Corpus = (typeof corpora)[number];
+type JournalEvent =
+  | SessionEvent
+  | {
+      type: `allrice/${string}`;
+      seq: number;
+      data: Record<string, unknown>;
+    };
+const { pendingNativeWait } = (await import(
+  resolve(import.meta.dirname, '../../dsh/allrice-dsh-waits.mjs')
+)) as {
+  pendingNativeWait(agent: {
+    session: { snapshotEvents(): JournalEvent[] };
+  }): unknown;
+};
+const rows = (log: string) => log.split('\n').filter(Boolean);
+const events = (log: string) =>
+  rows(log)
+    .slice(1)
+    .map((line): JournalEvent => JSON.parse(line));
+
+function retainedRows(original: string, current: string) {
+  const retained = new Set(rows(current));
+  return rows(original).filter((row) => !retained.has(row)).length;
+}
 
 /** Install one frozen journal into a fresh root and recover it with the
  * installed runtime and the tools it was recorded with. */
@@ -62,6 +88,8 @@ async function replay(corpus: Corpus, id: string, text: string) {
   };
   try {
     await installSessions(corpus.dir, scenario, fixture.root);
+    const original = await fixture.logs();
+    expect(original.length).toBeGreaterThan(0);
     const { client, notices } = await open();
     // One completed model turn; returns what the model was sent.
     const settle = async (action: Promise<unknown>) => {
@@ -84,7 +112,16 @@ async function replay(corpus: Corpus, id: string, text: string) {
       expect(log).toContain(text);
       return { ...next, log };
     };
-    return { client, fixture, scenario, settle, reopen, dispatched };
+    return {
+      client,
+      fixture,
+      scenario,
+      settle,
+      reopen,
+      dispatched,
+      original,
+      notices,
+    };
   } catch (error) {
     await fixture.close();
     throw error;
@@ -149,12 +186,167 @@ describe('DSH journal contract corpus', () => {
         }
       }, 30_000);
 
+      it('reopens employee history and its title and completes the next turn', async ({
+        task,
+      }) => {
+        const run = await replay(
+          corpus,
+          'employee-conversation',
+          'Continued AR-309.',
+        );
+        try {
+          const { sent } = await run.settle(
+            run.client.prompt(run.scenario.sessionId, 'Next decision?'),
+          );
+          for (const message of run.scenario.history!)
+            expect(sent).toContain(message);
+          expect(sent).toContain('Next decision?');
+          const { log } = await run.reopen();
+          Object.assign(task.meta, {
+            dshGoldenReplay: {
+              unauthorizedDeletions: retainedRows(run.original, log),
+              duplicateExecutionsOrCharges: run.dispatched.length,
+            },
+          });
+          expect(log.startsWith(run.original)).toBe(true);
+          expect(
+            foldSessionTitle(
+              events(log).filter((event) => event.type === 'session/title'),
+            )?.title,
+          ).toBe(run.scenario.title);
+          expect(run.dispatched).toEqual([]);
+        } finally {
+          await run.fixture.close();
+        }
+      }, 30_000);
+
+      it('replays ordered tool pairs across turns without re-executing any call', async ({
+        task,
+      }) => {
+        const run = await replay(
+          corpus,
+          'multi-turn-tool',
+          'Both results retained.',
+        );
+        try {
+          await run.settle(
+            run.client.prompt(run.scenario.sessionId, 'Review both results.'),
+          );
+          const { log } = await run.reopen();
+          const recorded = events(log);
+          const calls = recorded.filter((event) => event.type === 'tool/call');
+          const results = recorded.filter(
+            (event) => event.type === 'tool/result',
+          );
+          const expected = run.scenario.toolResults!;
+          const messages = run.fixture.requests[0]!.messages.filter(
+            ({ role }) => role === 'tool',
+          );
+          const lost = expected.filter(
+            (text) =>
+              !messages.some((message) =>
+                JSON.stringify(message.content).includes(text),
+              ),
+          );
+          Object.assign(task.meta, {
+            dshGoldenReplay: {
+              unauthorizedDeletions: retainedRows(run.original, log),
+              duplicateExecutionsOrCharges: run.dispatched.length,
+              lostAttachmentsToolResultsOrPendingTasks: lost.length,
+            },
+          });
+          expect(log.startsWith(run.original)).toBe(true);
+          expect(calls.map(({ data }) => data.turn)).toEqual([2, 3]);
+          expect(new Set(calls.map(({ data }) => data.callId)).size).toBe(2);
+          expect(
+            results.map(({ data }) => [data.turn, data.message.toolCallId]),
+          ).toEqual(calls.map(({ data }) => [data.turn, data.callId]));
+          expect(messages).toEqual(
+            calls.map(({ data }, index) =>
+              expect.objectContaining({
+                tool_call_id: data.callId,
+                content: expect.stringContaining(expected[index]!),
+              }),
+            ),
+          );
+          expect(run.dispatched).toEqual([]);
+        } finally {
+          await run.fixture.close();
+        }
+      }, 30_000);
+
+      it('continues from a compacted summary and preserves the original sequence', async ({
+        task,
+      }) => {
+        const run = await replay(
+          corpus,
+          'compacted-conversation',
+          'Follow-up after compaction.',
+        );
+        try {
+          const { sent } = await run.settle(
+            run.client.prompt(run.scenario.sessionId, 'What is the deadline?'),
+          );
+          const { log } = await run.reopen();
+          const recorded = events(log);
+          const summaries = recorded.filter(
+            (event) => event.type === 'compaction/summary',
+          );
+          Object.assign(task.meta, {
+            dshGoldenReplay: {
+              unauthorizedDeletions: retainedRows(run.original, log),
+              duplicateExecutionsOrCharges: run.dispatched.length,
+            },
+          });
+          expect(log.startsWith(run.original)).toBe(true);
+          expect(summaries).toHaveLength(1);
+          expect(JSON.stringify(summaries[0]!.data.summary)).toContain(
+            run.scenario.summary,
+          );
+          expect(summaries[0]!.data.shadowedSeqs.length).toBeGreaterThan(2);
+          for (const seq of summaries[0]!.data.shadowedSeqs)
+            expect(
+              recorded.some(
+                (event) => event.seq === seq && event.seq < summaries[0]!.seq,
+              ),
+            ).toBe(true);
+          for (const message of run.scenario.history!) {
+            expect(log).toContain(message);
+            expect(sent).not.toContain(message);
+          }
+          expect(sent).toContain(run.scenario.summary);
+          expect(sent).toContain('What is the deadline?');
+          expect(run.dispatched).toEqual([]);
+        } finally {
+          await run.fixture.close();
+        }
+      }, 30_000);
+
       it.each(['parked-question', 'answered-question'])(
         'answers %s with the recorded proof once, then continues it',
         async (id) => {
           const run = await replay(corpus, id, 'Replay continued.');
           try {
             const answer = run.scenario.answer!;
+            const historical = events(run.original);
+            expect(
+              pendingNativeWait({
+                session: { snapshotEvents: () => historical },
+              }),
+            ).toMatchObject({
+              sessionId: answer.sessionId,
+              turnId: answer.turnId,
+              questionId: answer.questionId,
+              questions: [
+                { id: 'choice', question: 'Continue the journal task?' },
+              ],
+            });
+            await expect(
+              run.client.answerWait({
+                ...answer,
+                turnId: `${answer.sessionId}:turn:99`,
+              }),
+            ).rejects.toThrow('NATIVE_WAIT_CHANGED');
             const recorded = corpus.scenario('answered-question').proof;
             // A parked wait is answered now: its sequence depends on what
             // this build appends on open, the rest of the proof does not.
@@ -173,6 +365,30 @@ describe('DSH journal contract corpus', () => {
             );
             expect(last).toContain(JSON.stringify(answers));
             const next = await run.reopen();
+            const replayed = events(next.log);
+            const protocol = replayed.filter(
+              (event) =>
+                event.type.startsWith('allrice/wait/') ||
+                event.type.startsWith('allrice/input/'),
+            );
+            const duplicateCards = [run.notices, next.notices]
+              .flat()
+              .filter((notice) => notice.method === 'session.user-question');
+            expect(next.log.startsWith(run.original)).toBe(true);
+            expect(protocol.map(({ type }) => type)).toEqual([
+              'allrice/wait/checkpoint',
+              'allrice/input/request',
+              'allrice/input/answered',
+              'allrice/wait/continued',
+            ]);
+            for (const event of protocol.slice(1))
+              expect(event.data).toMatchObject({ inputId: answer.inputId });
+            expect(
+              pendingNativeWait({
+                session: { snapshotEvents: () => replayed },
+              }),
+            ).toBeNull();
+            expect(duplicateCards).toEqual([]);
             await expect(next.client.continueWait(answer)).rejects.toThrow(
               'NATIVE_WAIT_CHANGED',
             );
@@ -195,6 +411,17 @@ describe('DSH journal contract corpus', () => {
           );
           expect(sent).toContain(run.scenario.reply);
           const next = await run.reopen();
+          expect(next.log.startsWith(run.original)).toBe(true);
+          expect(
+            events(next.log).filter(
+              ({ type }) => type === 'allrice/wait/continued',
+            ),
+          ).toHaveLength(1);
+          expect(
+            [run.notices, next.notices]
+              .flat()
+              .filter(({ method }) => method === 'session.user-question'),
+          ).toEqual([]);
           await expect(
             next.client.continueWait(run.scenario.answer!),
           ).rejects.toThrow('NATIVE_WAIT_CHANGED');

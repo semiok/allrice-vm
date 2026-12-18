@@ -20,6 +20,7 @@ import {
   verifyTerminalPackage,
 } from './rice-bridge-terminal-runtime.mjs';
 import { verifyTerminalRuntime } from './rice-bridge-terminal-loader.mjs';
+import { DSH_INSTALLED_DISTRIBUTION } from '../packages/contracts/src/dsh-distribution.generated.ts';
 
 test('fixed terminal loader rejects tampered, injected, writable and symlinked sidecars', async () => {
   const root = await realpath(
@@ -31,8 +32,11 @@ test('fixed terminal loader rejects tampered, injected, writable and symlinked s
     await writeFile(entry, source, { mode: 0o644 });
     const packages = [
       ['@deepseek-ai/cordis', '4.0.5'],
-      ['@deepseek-ai/dsh-api-terminal-controller', '0.2.1-rc.2'],
-      ['@deepseek-ai/dsh-subprocess-local', '0.2.1-rc.2'],
+      [
+        '@deepseek-ai/dsh-api-terminal-controller',
+        DSH_INSTALLED_DISTRIBUTION.version,
+      ],
+      ['@deepseek-ai/dsh-subprocess-local', DSH_INSTALLED_DISTRIBUTION.version],
       ['node-pty', '1.2.0-beta.15'],
       ['koffi', '3.1.1'],
       ['@koromix/koffi-darwin-x64', '3.1.1'],

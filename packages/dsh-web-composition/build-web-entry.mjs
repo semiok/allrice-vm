@@ -19,6 +19,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { promisify } from 'node:util';
 import { build } from 'esbuild';
+import { DSH_INSTALLED_DISTRIBUTION } from '../contracts/src/dsh-distribution.generated.ts';
 import { collectProfileArtifacts } from './collect-profile-artifacts.mjs';
 
 const execute = promisify(execFile);
@@ -82,7 +83,7 @@ async function publicNativeFiles() {
   const metadata = JSON.parse(
     await readFile(web.resolve(name + '/package.json'), 'utf8'),
   );
-  if (metadata.version !== '0.2.1-rc.2')
+  if (metadata.version !== DSH_INSTALLED_DISTRIBUTION.version)
     throw new Error('Native frontend release differs from the pinned profile');
   const root = dirname(web.resolve(name + '/dist/index.html'));
   const files = [];

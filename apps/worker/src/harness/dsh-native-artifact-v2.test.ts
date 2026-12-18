@@ -14,6 +14,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import {
   measureDshNativeArtifact,
   verifyDshNativeArtifact,
@@ -51,8 +52,7 @@ afterEach(async () => {
     owned.splice(0).map((path) => rm(path, { recursive: true, force: true })),
   );
 });
-const version = '0.2.1-rc.2';
-const generation = 'dsh-0.2.1-rc.2-687f282';
+const { version, generation } = DSH_INSTALLED_DISTRIBUTION;
 const digest = (value: string) =>
   'sha256:' + createHash('sha256').update(value).digest('hex');
 const v2 = (
@@ -124,17 +124,10 @@ async function fixture() {
     await mkdtemp(join(tmpdir(), 'allrice-native-v2-')),
   );
   owned.push(root);
-  const selected = {
-    generation,
-    version,
-    commit: '687f282e8625c6b8d11ff58211a90524be2e4317',
-    profile: 'allrice-restricted.cordis.yml',
-    frozenProfileAllowed: true,
-  };
   await put(root, 'apps/worker/dsh/distribution.json', {
     schemaVersion: 2,
     installedGeneration: generation,
-    generations: [selected],
+    generations: [DSH_INSTALLED_DISTRIBUTION],
   });
   for (const name of ['upstream', 'compatibility', 'patch-ledger'])
     await put(root, `apps/worker/dsh/${name}.json`, { provenanceOnly: name });
@@ -558,7 +551,7 @@ describe('native artifact v2: closed runtime boundary', () => {
     expect(result.content.installation?.distribution).toEqual({
       generation,
       version,
-      commit: '687f282e8625c6b8d11ff58211a90524be2e4317',
+      commit: DSH_INSTALLED_DISTRIBUTION.commit,
     });
     expect(
       await verifyDshNativeArtifact({
@@ -721,7 +714,9 @@ describe('native artifact v2: closed runtime boundary', () => {
     const before = await v2(root);
     const path = 'apps/worker/dsh/distribution.json';
     const catalog = JSON.parse(await readFile(join(root, path), 'utf8'));
-    catalog.generations[0].commit = '687f282e8625c6b8d11ff58211a90524be2e4318';
+    const commit = DSH_INSTALLED_DISTRIBUTION.commit;
+    catalog.generations[0].commit =
+      commit.slice(0, -1) + (commit.endsWith('0') ? '1' : '0');
     await put(root, path, catalog);
     expect((await v2(root)).artifactId).not.toBe(before.artifactId);
     catalog.generations[0].frozenProfileAllowed = false;

@@ -1,10 +1,13 @@
 import {
   collectPrivateDshImports,
   distributionFacts,
+  upstreamProvenance,
 } from './dsh-distribution-facts.mjs';
+import { readReplayContract } from './dsh-golden-replay-contract.mjs';
 import { verifyStockDshLayout } from './verify-dsh-controlled-patches.mjs';
 import { readFile, realpath, stat } from 'node:fs/promises';
 import { isAbsolute, posix, resolve, sep } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 import { parse } from 'yaml';
 import {
   readImporterManifests,
@@ -60,18 +63,9 @@ const [
 const { installed, candidate } = distributionFacts(distribution);
 
 assert(
-  installed.version === upstream.version,
-  'installed version must match upstream manifest',
+  isDeepStrictEqual(upstream, upstreamProvenance(distribution)),
+  'upstream provenance must be generated from the installed distribution',
 );
-assert(
-  installed.commit === upstream.commit,
-  'installed commit must match upstream manifest',
-);
-assert(
-  installed.sourceArchiveSha256 === upstream.sourceArchiveSha256,
-  'installed archive checksum must match upstream manifest',
-);
-assert(upstream.license === 'MIT', 'approved DSH distribution must be MIT');
 assert(
   distribution.promotionPolicy?.automaticProductionPromotion === false,
   'DSH must never promote automatically to production',
@@ -149,8 +143,7 @@ assert(
   'invalid DSH compatibility manifest',
 );
 assert(
-  compatibility.runtimeProfile ===
-    'apps/worker/dsh/allrice-restricted.cordis.yml',
+  compatibility.runtimeProfile === `apps/worker/dsh/${installed.profile}`,
   'compatibility manifest must point at the governed runtime profile',
 );
 assert(
@@ -214,18 +207,11 @@ const requiredReplayScenarios = [
   'journal-replay-control-recurring-update',
   'journal-replay-control-recurring-delete',
 ];
-const replayById = new Map(
-  (compatibility.goldenReplay ?? []).map((scenario) => [scenario.id, scenario]),
+const replay = await readReplayContract(
+  root,
+  compatibility,
+  requiredReplayScenarios,
 );
-for (const scenarioId of requiredReplayScenarios) {
-  const scenario = replayById.get(scenarioId);
-  assert(scenario, `Golden Replay is missing ${scenarioId}`);
-  const source = await readFile(resolve(root, scenario.testFile), 'utf8');
-  assert(
-    source.includes(scenario.testName),
-    `Golden Replay ${scenarioId} points at a missing test`,
-  );
-}
 
 for (const pluginId of compatibility.configurationTree ?? []) {
   assert(
@@ -298,7 +284,9 @@ console.log(
     rollback: null,
     wireProtocol: compatibility.wireProtocol,
     sessionFormat: compatibility.sessionFormat,
-    goldenReplayScenarios: requiredReplayScenarios,
+    goldenReplayScenarios: replay.checks.map(({ id }) => id),
+    goldenReplaySamples: Object.keys(replay.samples),
+    goldenReplayPrivateEvents: Object.keys(replay.privateEvents),
     goldenReplayExecution: 'not-run-by-this-command',
   }),
 );

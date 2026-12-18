@@ -3,12 +3,13 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { parse } from 'yaml';
+import { DSH_INSTALLED_DISTRIBUTION } from '../packages/contracts/src/dsh-distribution.generated.ts';
 import {
   readImporterManifests,
   verifyDshSingleGeneration,
 } from './verify-dsh-single-generation.mjs';
 
-const version = '0.2.1-rc.2';
+const { version } = DSH_INSTALLED_DISTRIBUTION;
 const registry = () => ({ resolution: { integrity: 'sha512-fixture' } });
 const folders = [];
 afterEach(async () => {
@@ -82,20 +83,17 @@ async function fixture() {
 describe('DSH single generation', () => {
   it('accepts the checked-in workspace', async () => {
     const root = resolve(import.meta.dirname, '..');
-    const upstream = JSON.parse(
-      await readFile(join(root, 'apps/worker/dsh/upstream.json'), 'utf8'),
-    );
     const lock = parse(await readFile(join(root, 'pnpm-lock.yaml'), 'utf8'));
     const result = await verifyDshSingleGeneration({
       root,
-      version: upstream.version,
+      version,
       workspace: parse(
         await readFile(join(root, 'pnpm-workspace.yaml'), 'utf8'),
       ),
       lock,
       manifests: await readImporterManifests(root, lock),
     });
-    expect(result.dshVersion).toBe(upstream.version);
+    expect(result.dshVersion).toBe(version);
     expect(result.dshPackages).toBeGreaterThan(50);
   });
 
@@ -176,7 +174,7 @@ describe('DSH single generation', () => {
         (f.lock.importers['apps/worker'].dependencies[
           '@deepseek-ai/dsh-session'
         ].specifier = `^${version}`),
-      'apps/worker declares @deepseek-ai/dsh-session@^0.2.1-rc.2',
+      `apps/worker declares @deepseek-ai/dsh-session@^${version}`,
     ],
     [
       'an importer resolved to a local link',
@@ -200,7 +198,7 @@ describe('DSH single generation', () => {
       (f) =>
         (f.manifests['apps/worker'].dependencies['@deepseek-ai/dsh-session'] =
           `^${version}`),
-      'apps/worker/package.json dependencies @deepseek-ai/dsh-session@^0.2.1-rc.2',
+      `apps/worker/package.json dependencies @deepseek-ai/dsh-session@^${version}`,
     ],
     [
       'a manifest alias to a DSH package',
@@ -373,7 +371,7 @@ describe('DSH single generation', () => {
   it('rejects a leftover DSH patch file', async () => {
     const f = await fixture();
     await writeFile(
-      join(f.root, 'patches/@deepseek-ai__dsh-session@0.2.1-rc.2.patch'),
+      join(f.root, `patches/@deepseek-ai__dsh-session@${version}.patch`),
       'diff\n',
     );
     await expect(verifyDshSingleGeneration(f)).rejects.toThrow(
