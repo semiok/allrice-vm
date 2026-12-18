@@ -147,6 +147,10 @@ it('reattaches a verified blank native birth instead of creating a second Sessio
   expect(create).not.toHaveBeenCalled();
 });
 
+function delegatedRoot(operationId: string) {
+  return { operationId, lockSender: async () => () => {} };
+}
+
 function gate() {
   let resolve!: () => void;
   const promise = new Promise<void>((done) => {
@@ -591,7 +595,7 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
           delegated,
           signal,
           undefined,
-          operationId,
+          delegatedRoot(operationId),
         );
       n.preset.mockRejectedValueOnce(
         Error('interrupted before Guest dispatch'),
@@ -637,7 +641,7 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
           unopened,
           signal,
           undefined,
-          unopened.threadId,
+          delegatedRoot(unopened.threadId),
         );
       await expect(openUnopened()).rejects.toThrow(
         'native request lost before create',
@@ -663,7 +667,7 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
           revised,
           signal,
           undefined,
-          revised.threadId,
+          delegatedRoot(revised.threadId),
         );
       await expect(openRevised()).rejects.toThrow(
         'PRINCIPAL_EMPLOYEE_SESSION_DENIED',
@@ -1191,7 +1195,7 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         delegatedThread,
         signal,
         undefined,
-        delegatedThread.threadId,
+        delegatedRoot(delegatedThread.threadId),
       );
       expect(v1Delegated.nativeSessionId).toBe(delegatedThread.threadId);
       const v2VmId = randomUUID();
@@ -1277,7 +1281,7 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
           v2Target,
           signal,
           undefined,
-          v2Target.threadId,
+          delegatedRoot(v2Target.threadId),
         );
       await expect(open(v2Authority)).rejects.toThrow(
         'v2 delegated create ACK lost after Guest persisted',

@@ -54,6 +54,14 @@ export type EmployeeInboxTransaction = Parameters<
   Parameters<typeof withDEntryEmployeeSessionAuthority>[4]
 >[0];
 
+type DelegatedRootAuthority = Readonly<{
+  operationId: string;
+  lockSender(
+    tx: EmployeeInboxTransaction,
+    signal: AbortSignal,
+  ): Promise<() => void>;
+}>;
+
 type InboxGuest = {
   jobId: string;
   readHost: DEntryAccountHostStore['read'];
@@ -177,9 +185,10 @@ export function createEmployeeSessionAuthority(
       target: DEntryEmployeeSessionTarget,
       signal: AbortSignal,
       reuseNativeSessionId?: string,
-      delegatedOperationId?: string,
+      delegation?: DelegatedRootAuthority,
       mode?: 'workbench',
     ) {
+      const delegatedOperationId = delegation?.operationId;
       if (
         target.cwd !== '/work/employees/' + target.employeeInstanceId ||
         (delegatedOperationId && delegatedOperationId !== target.threadId)
@@ -191,8 +200,8 @@ export function createEmployeeSessionAuthority(
         artifactId: runtime.artifactId,
       };
       const delegated =
-        delegatedOperationId && birthArtifact
-          ? { operationId: delegatedOperationId, birth: birthArtifact }
+        delegation && birthArtifact
+          ? { ...delegation, birth: birthArtifact }
           : undefined;
       const plan = await withAuthority(
         context,
@@ -333,9 +342,14 @@ export function createEmployeeSessionAuthority(
               host,
               target,
               signal,
-              async (tx, current) => {
+              async (tx, current, active) => {
                 assertRevision(currentPreset, current);
                 if (delegated) {
+                  const assertSenderCurrent = await delegated.lockSender(
+                    tx,
+                    active,
+                  );
+                  active.throwIfAborted();
                   const claim = await claimDEntryDelegatedEmployeeSessionRoot(
                     tx,
                     target,
@@ -345,6 +359,8 @@ export function createEmployeeSessionAuthority(
                   );
                   if (claim?.snapshot.agentPreset !== snapshot.agentPreset)
                     return deny();
+                  assertSenderCurrent();
+                  active.throwIfAborted();
                 }
               },
             );

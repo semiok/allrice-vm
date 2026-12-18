@@ -41,9 +41,7 @@ import {
   withDatabaseShortRead,
   type DEntryTeamReturn,
   type DEntryDelegationReadRoot,
-  type withDEntryBusinessAuthority,
 } from '@allrice/database';
-import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 import { z } from 'zod';
 import { DEntryDelegationReturnTextLimit } from '../account-delegation-wire.js';
@@ -56,18 +54,35 @@ import {
 import {
   createEmployeeSessionAuthority,
   type EmployeeInboxTransaction,
+  type EmployeeSessionNativePort,
 } from '../employee-session-authority.js';
 import type { AccountHostInbox } from './inbox.js';
 import { denied, unavailable, type Entry } from './state.js';
 import { noteAccountTeamRosterVerified } from './team-lease.js';
 import { accountDelegationBatchLimit } from './wire.js';
 
-export async function lockAccountTeamDelegationSender(
+export function lockAccountTeamDelegationSender(
   tx: EmployeeInboxTransaction,
   host: DEntryAccountHostKey,
   binding: DEntryEmployeeSessionBinding,
   grantEpoch: string,
   verifiedPreferenceVersion?: number,
+) {
+  return lockTeamDelegationGrant(
+    tx,
+    binding,
+    grantEpoch,
+    verifiedPreferenceVersion,
+    () => assertDEntryAccountHostWriter(tx, host, true),
+  );
+}
+
+async function lockTeamDelegationGrant(
+  tx: EmployeeInboxTransaction,
+  binding: DEntryEmployeeSessionBinding,
+  grantEpoch: string,
+  verifiedPreferenceVersion?: number,
+  lockHost?: () => Promise<unknown>,
 ) {
   // Hold the sender fence in the transaction that writes or sends the task.
   // A lost database connection rolls back both the fence and the write.
@@ -81,7 +96,7 @@ export async function lockAccountTeamDelegationSender(
       readTeamTaskEmployeeVersion(binding) !== verifiedPreferenceVersion)
   )
     throw denied();
-  await assertDEntryAccountHostWriter(tx, host, true);
+  if (lockHost) await lockHost();
   const sender = await readCurrentPersonVmWakeEmployee(
     tx,
     binding,
@@ -93,6 +108,12 @@ export async function lockAccountTeamDelegationSender(
   if ((await readTeamTaskPluginGrant(tx, binding, true)) !== grantEpoch)
     throw denied();
 }
+
+type DelegationGrantAuthority = (
+  tx: EmployeeInboxTransaction,
+  binding: DEntryEmployeeSessionBinding,
+  pinnedHost?: { signal: AbortSignal },
+) => Promise<() => void>;
 
 export function withAccountTeamDelegationAuthority<T>(
   input: {
@@ -110,25 +131,27 @@ export function withAccountTeamDelegationAuthority<T>(
     issuer: Awaited<ReturnType<typeof requireDEntryDelegationIssuer>> & {
       proof: z.infer<typeof DEntryDelegationOriginSchema>;
     },
-    requireGrant: (
-      tx: Parameters<Parameters<typeof withDEntryBusinessAuthority>[2]>[1],
-      binding: DEntryEmployeeSessionBinding,
-    ) => Promise<() => void>,
+    requireGrant: DelegationGrantAuthority,
   ) => Promise<T>,
 ) {
   const { host, id, callId, messageId, grantEpoch, preferenceRevision } = input;
   const requireGrant = async (
-    tx: Parameters<Parameters<typeof withDEntryBusinessAuthority>[2]>[1],
+    tx: EmployeeInboxTransaction,
     binding: DEntryEmployeeSessionBinding,
     issuerLoginId: string,
-    verifiedPreferenceVersion?: number,
+    verifiedPreferenceVersion: number | undefined,
+    pinnedHost?: { signal: AbortSignal },
   ) => {
-    await lockAccountTeamDelegationSender(
+    const active = pinnedHost?.signal ?? signal;
+    active.throwIfAborted();
+    await lockTeamDelegationGrant(
       tx,
-      host,
       binding,
       grantEpoch,
       verifiedPreferenceVersion,
+      pinnedHost
+        ? undefined
+        : () => assertDEntryAccountHostWriter(tx, host, true),
     );
     const history = input.history;
     if (
@@ -143,14 +166,14 @@ export function withAccountTeamDelegationAuthority<T>(
       binding,
       grantEpoch,
       { subjects: history?.teamSubjects, returns: history?.teamReturns },
-      signal,
+      active,
       {
         transactionLoginId: issuerLoginId,
         currentLoginSessionId: issuerLoginId,
       },
     );
     assertCurrent();
-    signal.throwIfAborted();
+    active.throwIfAborted();
     return assertCurrent;
   };
   return getDatabase()
@@ -180,13 +203,21 @@ export function withAccountTeamDelegationAuthority<T>(
       const current = await requireDEntryDelegationIssuer(tx, host, proof);
       const issuerLoginId = current.context.sessionId;
       if (!issuerLoginId) throw denied();
-      await requireGrant(tx, current.binding, issuerLoginId);
+      await requireGrant(tx, current.binding, issuerLoginId, undefined, {
+        signal,
+      });
       return { ...current, proof, issuerLoginId, intent };
     })
     .then(async (issuer) => {
       if (issuer.intent)
-        return issue(issuer, (tx, binding) =>
-          requireGrant(tx, binding, issuer.issuerLoginId),
+        return issue(issuer, (tx, binding, pinnedHost) =>
+          requireGrant(
+            tx,
+            binding,
+            issuer.issuerLoginId,
+            undefined,
+            pinnedHost,
+          ),
         );
       if (!readPreference) throw denied();
       // Legacy authority adapter for callers that already issued the original
@@ -209,12 +240,13 @@ export function withAccountTeamDelegationAuthority<T>(
         verifiedPreferenceVersion
       )
         throw new TeamTaskPluginConflict();
-      return issue(issuer, (tx, binding) =>
+      return issue(issuer, (tx, binding, pinnedHost) =>
         requireGrant(
           tx,
           binding,
           issuer.issuerLoginId,
           verifiedPreferenceVersion,
+          pinnedHost,
         ),
       );
     });
@@ -820,7 +852,7 @@ export function runAccountTeamDelegation(
         identity: DEntryIdentity,
         signal: AbortSignal,
       ): Promise<string>;
-      sessions: DEntryEmployeeSessionNativePort;
+      sessions: EmployeeSessionNativePort;
       opening: Set<string>;
     };
     enqueue: ReturnType<typeof createAccountTaskRuntime>['enqueueDelegation'];
@@ -899,6 +931,19 @@ export function runAccountTeamDelegation(
         target.employeeInstanceId,
         request.instructions,
       );
+      // Both callers have pinned the VM and Host before touching the sender's
+      // running Queue row. Pin the original grant in the transaction that writes.
+      const lockSender = async (
+        tx: EmployeeInboxTransaction,
+        active: AbortSignal,
+      ) => {
+        const current = await requireDEntryDelegationIssuer(
+          tx,
+          host,
+          issuer.proof,
+        );
+        return requireGrant(tx, current.binding, { signal: active });
+      };
       const selection = await openDEntryAccountThread(
         context,
         {
@@ -910,12 +955,7 @@ export function runAccountTeamDelegation(
         async (tx) => {
           // Acquire Host before Queue so thread open follows canonical VM -> Host -> Queue order.
           await assertDEntryAccountHostWriter(tx, host, true);
-          const current = await requireDEntryDelegationIssuer(
-            tx,
-            host,
-            issuer.proof,
-          );
-          await requireGrant(tx, current.binding);
+          await lockSender(tx, signal);
         },
       );
       const identity = await requireDEntryNativeIdentity(context, selection);
@@ -944,7 +984,7 @@ export function runAccountTeamDelegation(
           },
           signal,
           undefined,
-          operationId,
+          { operationId, lockSender },
         )
         .finally(() => receiver.opening.delete(operationId));
       const task = await ports.enqueue(

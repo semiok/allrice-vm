@@ -52,6 +52,7 @@ import type {
 import {
   BrandMediaAiTicketSchema,
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
+  DSH_INSTALLED_DISTRIBUTION,
   brandMediaAiTool,
   brandMediaRelease,
   DEntryGoalMutationSchema,
@@ -414,6 +415,7 @@ import { readAccountUpgradeBatch } from '../person-vm/host-lifecycle/account-upg
 import {
   createEmployeeSessionAuthority,
   type EmployeeInboxTransaction,
+  type EmployeeSessionNativePort,
   NativePromptReprepare,
 } from './employee-session-authority.js';
 import {
@@ -16834,6 +16836,184 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
   });
 
+  it.for(['revoked', 'regranted'] as const)(
+    'blocks a delegated root if the sender grant is %s during recipient preset preparation',
+    { timeout: 30_000 },
+    async (testCase, test) => {
+      const f = await setup({
+        productionFence: true,
+        crossWorkspaceColleague: true,
+      });
+      await openModelGate(test);
+      const { db } = isolated;
+      const host = f.initial;
+      const active = test.signal;
+      const sender = await requireEmployeePanelsAccess(
+        f.context,
+        {
+          workspaceId: f.a.workspaceId,
+          employeeInstanceId: f.a.employeeInstanceId,
+        },
+        db,
+      );
+      const installed = await changeTeamTaskPlugin(
+        f.context,
+        sender,
+        {
+          operation: 'install',
+          revision: 0,
+          employeeIds: [f.a.employeeInstanceId],
+        },
+        active,
+        db,
+      );
+      const grantEpoch = await db.begin((tx) =>
+        readTeamTaskPluginGrant(tx, f.a),
+      );
+      if (!grantEpoch) throw Error('Missing sender Team grant');
+
+      const lead = await f.prompt(f.a);
+      const scheduled = (await f.queue.reserve(host))!;
+      const armed = (await f.queue.arm(host, scheduled, 'dispatch'))!;
+      const receipt = acceptance(armed);
+      expect(await f.queue.accepted(host, armed, receipt)).toBe(true);
+      await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+        values (${lead.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+      await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+        values (${lead.id},${db.json({
+          employee: { session: f.a, rootNativeSessionId: f.a.nativeSessionId },
+          source: { kind: 'human', loginSessionId: f.context.sessionId },
+        })})`;
+      await db`update allrice_d_entry_task_queue set input=input || ${db.json({
+        [dEntryAdmittedTeamIntentKey]: {
+          rootSessionId: f.a.nativeSessionId,
+          enabled: true,
+          preferenceRevision: 1,
+          grantEpoch,
+        },
+      })} where id=${lead.id}`;
+
+      const instructions =
+        'Verify the delegated root sender at the Claim commit';
+      const { operationId, requestId } = dEntryDelegationDeliveryIds(
+        lead.id,
+        f.b.employeeInstanceId,
+        instructions,
+      );
+      const preparing = deferred();
+      const resume = deferred();
+      const create = vi.fn(f.sessionNative.create);
+      const enqueue = vi.fn(async () => ({
+        id: randomUUID(),
+        state: 'queued' as const,
+      }));
+      const opening = new Set<string>();
+      const pending = runAccountTeamDelegation(
+        {
+          host,
+          id: f.a.nativeSessionId,
+          callId: randomUUID(),
+          messageId: receipt.messageId,
+          grantEpoch,
+          preferenceRevision: 1,
+          request: {
+            operation: 'delegate',
+            employeeInstanceId: f.b.employeeInstanceId,
+            instructions,
+          },
+        },
+        active,
+        {
+          receiver: {
+            enrollEmployee: async () => f.b.nativeWorkspaceId,
+            sessions: {
+              ...f.sessionNative,
+              runtimeArtifact: {
+                runtimeGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+                artifactId: 'sha256:' + 'a'.repeat(64),
+              },
+              async ensurePreset() {
+                preparing.resolve();
+                await resume.promise;
+              },
+              create,
+            },
+            opening,
+          },
+          enqueue,
+        },
+      );
+      try {
+        await Promise.race([
+          preparing.promise,
+          pending.then(() => {
+            throw Error('Delegation finished before preset preparation');
+          }),
+        ]);
+        expect(
+          await db`select id from allrice_chat_sessions
+          where id=${operationId} and workspace_id=${f.b.workspaceId}
+            and employee_instance_id=${f.b.employeeInstanceId}`,
+        ).toEqual([{ id: operationId }]);
+        const revoked = await changeTeamTaskPlugin(
+          f.context,
+          sender,
+          {
+            operation: 'configure',
+            revision: installed.revision,
+            employeeChanges: [
+              { employeeId: f.a.employeeInstanceId, enabled: false },
+            ],
+          },
+          active,
+          db,
+        );
+        if (testCase === 'regranted') {
+          await changeTeamTaskPlugin(
+            f.context,
+            sender,
+            {
+              operation: 'configure',
+              revision: revoked.revision,
+              employeeChanges: [
+                { employeeId: f.a.employeeInstanceId, enabled: true },
+              ],
+            },
+            active,
+            db,
+          );
+        }
+        const currentGrant = await db.begin((tx) =>
+          readTeamTaskPluginGrant(tx, f.a),
+        );
+        if (testCase === 'revoked') expect(currentGrant).toBeNull();
+        else expect(currentGrant).toBeTypeOf('string');
+        expect(currentGrant).not.toBe(grantEpoch);
+        resume.resolve();
+        await expect(pending).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+        expect(create).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+        expect(opening.size).toBe(0);
+        expect(
+          await db`select
+          exists (select 1 from allrice_d_entry_employee_root_claims where thread_id=${operationId}) as claimed,
+          exists (select 1 from allrice_d_entry_employee_sessions where thread_id=${operationId}) as pinned,
+          exists (select 1 from allrice_audit_events where resource_id=${operationId}
+            and action='d_entry_root.dispatch') as authorized,
+          exists (select 1 from allrice_d_entry_task_queue where request_id=${requestId}
+            and person_id=${host.personId}) as queued`,
+        ).toEqual([
+          { claimed: false, pinned: false, authorized: false, queued: false },
+        ]);
+      } finally {
+        resume.resolve();
+        await pending.catch(() => {});
+      }
+    },
+  );
+
   it('keeps PG zero-lock during Guest RPCs across interactive Team, Team-Return, recovery, Team toggle, and delegation (PG-B01, PG-B04, PR-2)', async (test) => {
     const f = await setup({ thirdEmployee: 'Queue C' });
     await openModelGate(test);
@@ -17302,8 +17482,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       string,
       Awaited<ReturnType<DEntryEmployeeSessionNativePort['inspect']>>
     >();
-    const receiverSessions: DEntryEmployeeSessionNativePort = {
+    const receiverSessions: EmployeeSessionNativePort = {
       ...f.sessionNative,
+      runtimeArtifact: {
+        runtimeGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+        artifactId: 'sha256:' + 'a'.repeat(64),
+      },
       async create({ workspaceId, agentPreset, sessionId }) {
         const id = sessionId ?? randomUUID();
         delegatedSessions.set(id, {
