@@ -1,4 +1,5 @@
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   mkdir,
   mkdtemp,
@@ -52,6 +53,63 @@ beforeAll(async () => {
   const profileInventory = baseline['plugin-profile-diff'].profiles.before;
   const contract = baseline['runtime-contract-diff'];
   const outbound = baseline['outbound-surface-diff'];
+  const accountProfiles = ['ordinary-employee', 'guest', 'person-vm'];
+  const modelProfiles = [
+    'worker',
+    'ordinary-employee',
+    'technical-employee',
+    'allrice-restricted',
+  ];
+  const nonWeb = ['worker', 'technical-employee', 'allrice-restricted'];
+  const profiles = Object.fromEntries(
+    Object.entries(profileInventory).map(([key, profile]) => [
+      key,
+      {
+        evidence: 'isolated-runtime',
+        contextSha256: sha,
+        ...(accountProfiles.includes(key) && { accountGoalEnabled: false }),
+        plugins: Object.values(profile.plugins),
+        emptyCapabilities: ['shortcuts', 'mcpProviders', 'internalRequests'],
+        capabilities: {
+          tools: [{ name: 'ask_user', schemaSha256: sha }],
+          promptSha256: [sha],
+          commands: ['file', 'model'],
+          shortcuts: [],
+          rpc: nonWeb.includes(key)
+            ? ['session/status']
+            : ['session/list', 'commands/list'],
+          mcpProviders: [],
+          internalRequests: [],
+        },
+      },
+    ]),
+  );
+  const observed = {
+    coverage: Object.fromEntries(
+      Object.keys(profileInventory).map((key) => [
+        key,
+        Object.fromEntries(
+          outbound.coverageRequired.map((surface) => [
+            surface,
+            surface === 'model-requests' && modelProfiles.includes(key)
+              ? 'observed'
+              : 'none',
+          ]),
+        ),
+      ]),
+    ),
+    observations: modelProfiles.map((profile) => ({
+      profile,
+      id: 'llm-deepseek',
+      surface: 'model-requests',
+      purpose: 'authorized-model-turn',
+      state: 'enabled',
+      fields: ['messages'],
+      destinations: ['env:DEEPSEEK_BASE_URL'],
+      conditions: ['authorizedTurn'],
+    })),
+  };
+  const { installed } = baseline['distribution-diff'];
   snapshot = {
     schemaVersion: 1,
     version: rc3,
@@ -60,35 +118,27 @@ beforeAll(async () => {
         name: '@deepseek-ai/dsh-base',
         version: rc3,
         dependencies: { '@deepseek-ai/dsh-cua': rc3 },
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
+      },
+      {
+        name: '@deepseek-ai/dsh-web-app',
+        version: rc3,
+        dsh: { bundle: { patch: './cordis.patch.yml' } },
       },
       { name: '@deepseek-ai/dsh-cua', version: rc3 },
     ],
-    profiles: Object.fromEntries(
-      Object.entries(profileInventory).map(([key, profile]) => [
-        key,
-        {
-          evidence: 'isolated-runtime',
-          plugins: Object.values(profile.plugins),
-          capabilities: {
-            tools: [],
-            promptSha256: [],
-            commands: [],
-            shortcuts: [],
-            rpc: [],
-            mcpProviders: [],
-            internalRequests: [],
-          },
-        },
-      ]),
-    ),
-    outbound: {
-      coverage: Object.fromEntries(
-        Object.keys(profileInventory).map((key) => [
-          key,
-          outbound.coverageRequired,
-        ]),
-      ),
-      observations: [],
+    bundlePatchSha256: {
+      '@deepseek-ai/dsh-base/cordis.patch.yml': sha,
+      '@deepseek-ai/dsh-web-app/cordis.patch.yml': sha,
+    },
+    profiles,
+    outbound: observed,
+    reference: {
+      schemaVersion: 1,
+      version: installed.version,
+      distributionCommit: installed.commit,
+      profiles: JSON.parse(JSON.stringify(profiles)),
+      outbound: JSON.parse(JSON.stringify(observed)),
     },
     runtime: {
       endpoints: contract.endpoints.before,
@@ -211,12 +261,27 @@ it('blocks enabled aliases, conditional cloud audio, remote pairing, and direct 
     candidate.profiles['web-client'].capabilities.rpc.push(
       'cua/list',
       'sessionLog/upload',
+      'sessionFeedback/record',
+      'messageFeedback/put',
+      'pluginManager/installBundle',
+      'pluginManager/listPlugins',
     );
     candidate.profiles['ordinary-employee'].capabilities.tools.push({
       name: 'cua_run_code',
       schemaSha256: sha,
     });
   }, 'open.json');
+  const blockedCalls = reports['plugin-profile-diff'].findings
+    .filter(({ code }) => code === 'legacy-capability-reopened')
+    .map(({ id }) => id);
+  expect(blockedCalls).toEqual(
+    expect.arrayContaining([
+      'sessionFeedback/record',
+      'messageFeedback/put',
+      'pluginManager/installBundle',
+    ]),
+  );
+  expect(blockedCalls).not.toContain('pluginManager/listPlugins');
   expect(reports['plugin-profile-diff'].findings).toEqual(
     expect.arrayContaining([
       expect.objectContaining({
@@ -281,6 +346,12 @@ it('uses native bundle order and group disabling on manifest directories without
     `- insert:
     - id: ui-plugin-manager
       name: '@deepseek-ai/dsh-client-ui-plugin-manager'
+    - id: preset-desktop
+      name: '@deepseek-ai/dsh-agent-preset'
+      config:
+        plugins:
+          - id: shadow-cua
+            name: '@deepseek-ai/dsh-computer-use'
     - id: shadow-audio
       name: '@deepseek-ai/dsh-text-to-speech-deepseek'
       disabled: !!js "false"
@@ -331,6 +402,10 @@ it('uses native bundle order and group disabling on manifest directories without
         id: 'shadow-audio',
       }),
       expect.objectContaining({
+        code: 'unauthorized-plugin',
+        id: 'shadow-cua',
+      }),
+      expect.objectContaining({
         code: 'missing-effective-profile-evidence',
         profile: 'guest',
       }),
@@ -340,10 +415,16 @@ it('uses native bundle order and group disabling on manifest directories without
 
 it('rejects mixed DSH versions, unowned private interfaces, inconsistent assets and artifact pins', async () => {
   const reports = await useSnapshot((candidate) => {
-    candidate.packages[1].version = '0.2.1-rc.2';
+    candidate.packages[2].version = '0.2.1-rc.2';
+    candidate.packages[1].engines = { node: '>=24' };
+    candidate.packages[1].peerDependencies = {
+      '@deepseek-ai/dsh-agent': '0.2.1-rc.2',
+    };
     candidate.runtime.assets[Object.keys(candidate.runtime.assets)[0]].sha256 =
       'f'.repeat(64);
     candidate.runtime.artifacts.guest.nodeVersion = '22.23.4';
+    candidate.runtime.compatibility.sessionFormat = `other-format@${rc3}`;
+    candidate.runtime.ledger.pop();
     candidate.runtime.privateInterfaces.push({
       upstreamInterface: '@deepseek-ai/dsh-subagent/internal',
       adapter: 'apps/worker/dsh/adapter.mjs',
@@ -354,9 +435,16 @@ it('rejects mixed DSH versions, unowned private interfaces, inconsistent assets 
       '@deepseek-ai/dsh-web-app\tcomputer/use\tcomputer\tunary',
     );
   }, 'mixed.json');
-  expect(reports['distribution-diff'].findings).toEqual([
-    { code: 'candidate-single-generation-required' },
-  ]);
+  expect(reports['distribution-diff'].findings).toEqual(
+    expect.arrayContaining([
+      { code: 'candidate-single-generation-required' },
+      expect.objectContaining({ code: 'candidate-node-incompatible' }),
+      expect.objectContaining({
+        code: 'candidate-dependency-generation-mismatch',
+      }),
+      expect.objectContaining({ code: 'candidate-dependency-missing' }),
+    ]),
+  );
   const runtime = reports['runtime-contract-diff'];
   expect(runtime.findings).toEqual(
     expect.arrayContaining([
@@ -366,6 +454,8 @@ it('rejects mixed DSH versions, unowned private interfaces, inconsistent assets 
         artifact: 'guest',
       }),
       expect.objectContaining({ code: 'unowned-private-subpath' }),
+      expect.objectContaining({ code: 'runtime-compatibility-mismatch' }),
+      expect.objectContaining({ code: 'unverified-patch-ledger-retirement' }),
     ]),
   );
   expect(Object.keys(runtime.endpoints.added)).toHaveLength(1);
@@ -377,6 +467,7 @@ it('blocks newly observed telemetry destinations and emits no credentials, query
       id: 'new-collector',
       profile: 'guest',
       surface: 'telemetry',
+      purpose: 'product-diagnostics',
       state: 'enabled',
       fields: ['deviceId', 'fileName'],
       conditions: ['onStart'],
@@ -384,13 +475,29 @@ it('blocks newly observed telemetry destinations and emits no credentials, query
         'https://example-user:example-password@telemetry.example/private-tenant?token=example-token',
       ],
     });
+    candidate.outbound.coverage.guest.telemetry = 'observed';
+    const model = candidate.outbound.observations.find(
+      (item) => item.profile === 'worker',
+    );
+    model.fields.push('rawAttachment');
+    model.conditions.push('onStart');
     delete candidate.outbound.coverage.worker;
   }, 'outbound.json');
   const report = reports['outbound-surface-diff'];
   expect(report.status).toBe('blocked');
   expect(report.findings).toEqual(
     expect.arrayContaining([
-      { code: 'missing-outbound-evidence', profile: 'worker' },
+      {
+        code: 'missing-outbound-evidence',
+        profile: 'worker',
+        source: 'candidate',
+      },
+      {
+        code: 'unapproved-outbound-surface',
+        profile: 'worker',
+        id: 'llm-deepseek',
+        surface: 'model-requests',
+      },
       {
         code: 'unapproved-outbound-surface',
         profile: 'guest',
@@ -408,4 +515,111 @@ it('blocks newly observed telemetry destinations and emits no credentials, query
     'example-token',
   ])
     expect(json).not.toContain(secret);
+});
+
+it('compares the same account Goal launch context and rejects missing effective capability evidence', async () => {
+  const same = await useSnapshot((candidate) => {
+    for (const profile of [
+      candidate.profiles.guest,
+      candidate.reference.profiles.guest,
+    ]) {
+      profile.accountGoalEnabled = true;
+      for (const plugin of profile.plugins)
+        if (['command-goal', 'goal-round-driver'].includes(plugin.id))
+          plugin.state = 'enabled';
+      profile.capabilities.commands.push('goal');
+    }
+  }, 'account-goal.json');
+  expect(same['plugin-profile-diff'].findings).toEqual([]);
+
+  const broken = await useSnapshot((candidate) => {
+    candidate.profiles.guest.accountGoalEnabled = true;
+    candidate.profiles.guest.plugins.find(
+      ({ id }) => id === 'command-goal',
+    ).state = 'enabled';
+    candidate.profiles.guest.capabilities.tools = [];
+    candidate.profiles.guest.emptyCapabilities.push('tools');
+    delete candidate.profiles['upstream-default'].capabilities;
+    delete candidate.profiles['upstream-default'].emptyCapabilities;
+    delete candidate.reference.profiles.worker;
+  }, 'bad-capabilities.json');
+  expect(broken['plugin-profile-diff'].findings).toEqual(
+    expect.arrayContaining([
+      { code: 'profile-launch-context-mismatch', profile: 'guest' },
+      { code: 'missing-effective-profile-evidence', profile: 'guest' },
+      {
+        code: 'missing-effective-profile-evidence',
+        profile: 'upstream-default',
+      },
+      { code: 'missing-reference-profile-evidence', profile: 'worker' },
+      expect.objectContaining({
+        code: 'legacy-plugin-reopened',
+        id: 'command-goal',
+      }),
+    ]),
+  );
+});
+
+it('keeps disk and isolated asset digests independently and accounts for added private assets', async () => {
+  const dir = fixture('asset-evidence');
+  const pkg = join(dir, 'document-preview');
+  await mkdir(join(pkg, 'lib'), { recursive: true });
+  const name = '@deepseek-ai/dsh-client-ui-sidebar-documentpreview';
+  await writeJson(join(pkg, 'package.json'), { name, version: rc3 });
+  const bytes = 'package fixture';
+  const wanted = createHash('sha256').update(bytes).digest('hex');
+  await writeFile(join(pkg, 'lib/client.pdf.js'), bytes);
+  const copy = JSON.parse(JSON.stringify(snapshot));
+  const key = name + '/lib/client.pdf.js';
+  Object.assign(copy.runtime.assets[key], {
+    expectedSha256: wanted,
+    sha256: sha,
+  });
+  copy.runtime.assets[name + '/lib/client.extra.js'] = {
+    package: name,
+    path: 'lib/client.extra.js',
+    sha256: sha,
+    expectedSha256: sha,
+    exports: [],
+  };
+  await writeJson(join(dir, 'precheck-snapshot.json'), copy);
+  const { 'runtime-contract-diff': report } = await runPrecheck({
+    candidate: dir,
+  });
+  expect(report.privateAssets.after[key]).toMatchObject({
+    diskSha256: wanted,
+    sha256: sha,
+  });
+  expect(report.findings).toEqual(
+    expect.arrayContaining([
+      { code: 'private-asset-mismatch', asset: key },
+      { code: 'new-private-asset', asset: name + '/lib/client.extra.js' },
+    ]),
+  );
+});
+
+it('does not emit dependency credentials or accept file paths as observation labels', async () => {
+  const reports = await useSnapshot((candidate) => {
+    candidate.packages[1].dependencies = {
+      example:
+        'git+https://sample-user:sample-password@repo.example/secret-path?token=secret-token',
+    };
+  }, 'package-secrets.json');
+  const result = JSON.stringify(reports);
+  expect(result).toContain('redacted-sha256:');
+  for (const secret of [
+    'sample-user',
+    'sample-password',
+    'secret-path',
+    'secret-token',
+  ])
+    expect(result).not.toContain(secret);
+  await expect(
+    useSnapshot((candidate) => {
+      candidate.outbound.observations[0].conditions.push(
+        '/Users/example/private-file.pdf',
+      );
+    }, 'path-in-outbound.json'),
+  ).rejects.toThrow('Invalid candidate snapshot outbound metadata');
+  expect(cli('--candidate', '').status).toBe(2);
 });
