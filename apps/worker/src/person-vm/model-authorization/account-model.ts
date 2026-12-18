@@ -43,6 +43,7 @@ import {
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   readDEntryLoginDispatchDeadline,
+  readDEntryLoginDispatchDeadlines,
   readDEntryReturnFileProofs,
   RuntimePolicyError,
   readPersonVmWakeRoster,
@@ -1167,6 +1168,7 @@ export function createProductionAccountModel(
       signal: AbortSignal,
       tx?: BusinessTransaction,
       allowSucceededTerminal = false,
+      pinSteerLogins = false,
     ) {
       if (
         allowSucceededTerminal &&
@@ -1229,6 +1231,20 @@ export function createProductionAccountModel(
       )
         return denied();
       const recheckedSteerLogins = verifyAdmittedSteers(current);
+      if (pinSteerLogins) {
+        if (!tx || !context.sessionId) return denied();
+        const loginIds = [
+          ...new Set([context.sessionId, ...recheckedSteerLogins]),
+        ];
+        const deadlines = await readDEntryLoginDispatchDeadlines(
+          tx,
+          identity.personId,
+          loginIds,
+        );
+        if (deadlines.size !== loginIds.length) return denied();
+        signal.throwIfAborted();
+        return Math.min(...deadlines.values());
+      }
       if (recheckedSteerLogins.length > 0) {
         if (tx) await assertSteerLoginSessionsActive(tx, recheckedSteerLogins);
         else
@@ -1254,6 +1270,7 @@ export function createProductionAccountModel(
       signal: AbortSignal,
       tx?: BusinessTransaction,
       readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
+      pinnedLoginDeadline?: number,
     ) {
       let assertSourcesCurrent: (() => void) | undefined;
       if (brandMediaAi) {
@@ -1358,7 +1375,7 @@ export function createProductionAccountModel(
         await withDatabaseShortRead(signal, readGrants, getDatabase());
       const assertHistoryCurrent =
         tx && (wanted.teamHistorySubjects || wanted.teamHistoryReturns)
-          ? await assertTeamHistory(signal, tx)
+          ? await assertTeamHistory(signal, tx, pinnedLoginDeadline)
           : undefined;
       if (teamReturnTask && tx) {
         const pinned = firstWrite.getStore();
@@ -1489,8 +1506,14 @@ export function createProductionAccountModel(
                 // A follow-up that consumed Team history has the same source
                 // disclosure obligation as the original Team return.
                 let assertCurrent: (() => void) | undefined;
+                let deadline: number | undefined;
                 if (protectTeamHistory && !teamReturnTask)
-                  await lockTaskAdmission(active, tx, allowSucceeded);
+                  deadline = await lockTaskAdmission(
+                    active,
+                    tx,
+                    allowSucceeded,
+                    true,
+                  );
                 if (teamReturnTask || teamMemberTask || protectTeamHistory) {
                   if (
                     !(await readPersonVmWakeRoster(
@@ -1515,6 +1538,7 @@ export function createProductionAccountModel(
                       tx,
                       undefined,
                       'delivery',
+                      deadline,
                     );
                   else await lockTaskAdmission(active, tx, allowSucceeded);
                 }
@@ -1531,10 +1555,7 @@ export function createProductionAccountModel(
               and ${allowSucceeded ? tx`state in ('running', 'succeeded')` : tx`state='running'`} for share`;
                 if (!running) return denied();
                 active.throwIfAborted();
-                const deadline = await readDEntryLoginDispatchDeadline(
-                  tx,
-                  context,
-                );
+                deadline ??= await readDEntryLoginDispatchDeadline(tx, context);
                 await assertSkillContext(active, tx);
                 await assertReturnFileContext(tx);
                 active.throwIfAborted();
@@ -1624,6 +1645,7 @@ export function createProductionAccountModel(
     async function assertTeamHistory(
       signal: AbortSignal,
       tx: BusinessTransaction,
+      pinnedLoginDeadline?: number,
     ) {
       const epoch = wanted.teamGrantEpoch;
       if (!epoch) return denied();
@@ -1641,6 +1663,10 @@ export function createProductionAccountModel(
           {
             deny: denied,
             currentLoginSessionId: acceptedTask.loginSessionId ?? undefined,
+            pinnedLoginDeadline:
+              acceptedTask.loginSessionId === context.sessionId
+                ? pinnedLoginDeadline
+                : undefined,
             exclude: (kind, id) =>
               excludeTeamHistory?.(
                 teamEmployee.nativeSessionId,
@@ -1705,6 +1731,7 @@ export function createProductionAccountModel(
       signal: AbortSignal,
       tx: BusinessTransaction,
       allowSucceededTerminal = false,
+      pinSteerLogins = false,
     ) {
       // Keep the exact admitted task and Guest pinned on this transaction.
       // The original model recipient may already be released by tool time.
@@ -1712,13 +1739,13 @@ export function createProductionAccountModel(
       const active = activeLink.signal;
       active.throwIfAborted();
       await assertDEntryAccountHostWriter(tx, key, true);
-      await assertTask(active, tx, allowSucceededTerminal);
+      return assertTask(active, tx, allowSucceededTerminal, pinSteerLogins);
     }
-    function lockVocationalAdmission(
+    async function lockVocationalAdmission(
       signal: AbortSignal,
       tx: BusinessTransaction,
     ) {
-      return lockTaskAdmission(signal, tx, false);
+      await lockTaskAdmission(signal, tx, false);
     }
     async function assertReturnFileContext(
       tx: BusinessTransaction,
@@ -1763,6 +1790,7 @@ export function createProductionAccountModel(
       tx: BusinessTransaction,
       readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
       phase: 'first-write' | 'delivery' = 'first-write',
+      pinnedLoginDeadline?: number,
     ) {
       const pinned = wanted.managed ? firstWrite.getStore() : undefined;
       if (wanted.managed && (!pinned || pinned.attempt !== attempt))
@@ -1772,6 +1800,7 @@ export function createProductionAccountModel(
         signal,
         tx,
         readLockedPrincipal,
+        pinnedLoginDeadline,
       );
       if (teamReturnTask && !wanted.teamGrantEpoch)
         await assertFirstWriteRecipient(signal, tx);

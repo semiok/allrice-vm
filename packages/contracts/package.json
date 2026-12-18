@@ -16,6 +16,10 @@
       "types": "./dist/d-entry-delegation-tool.d.ts",
       "default": "./dist/d-entry-delegation-tool.js"
     },
+    "./d-entry-model-disclosure-wire": {
+      "types": "./dist/d-entry-model-disclosure-wire.d.ts",
+      "default": "./dist/d-entry-model-disclosure-wire.js"
+    },
     "./team-task-plugin": {
       "types": "./dist/team-task-plugin.d.ts",
       "default": "./dist/team-task-plugin.js"

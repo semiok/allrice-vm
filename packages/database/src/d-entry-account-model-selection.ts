@@ -407,6 +407,28 @@ export async function readDEntryLoginDispatchDeadline(
   return deadline;
 }
 
+export async function readDEntryLoginDispatchDeadlines(
+  tx: TransactionSql,
+  personId: string,
+  loginIds: readonly string[],
+) {
+  if (!loginIds.length) return new Map<string, number>();
+  const start = performance.now();
+  const logins = await tx<{ id: string; remainingMs: number }[]>`
+    select id,floor(extract(epoch from (expires_at - clock_timestamp())) * 1000)::float8 as "remainingMs"
+    from allrice_sessions
+    where id=any(${[...new Set(loginIds)]}::uuid[]) and user_id=${personId} and revoked_at is null
+    order by id for share`;
+  const now = performance.now();
+  return new Map(
+    logins.flatMap(({ id, remainingMs }) =>
+      Number.isFinite(remainingMs) && start + remainingMs > now
+        ? [[id, start + remainingMs] as const]
+        : [],
+    ),
+  );
+}
+
 /** Pin first-write grants. A scheduled call brings its own execution fence
  * in place of browser authority, and still pins its selected Codex grant. */
 export async function withDEntryAccountFirstModelDispatch(

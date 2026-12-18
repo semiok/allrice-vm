@@ -382,9 +382,23 @@ export async function lockDEntryTeamEmployees(
       name: string;
     }[]
   >`
+    with wanted as materialized (
+      select i.id,i.workspace_id
+      from unnest(${uniqueIds}::uuid[]) as requested(id)
+      join allrice_employee_instances i on i.id=requested.id
+      where i.organization_id=${host.organizationId}
+        and i.owner_id=${host.personId} and i.archived_at is null
+    ), writable as materialized (
+      select m.workspace_id
+      from allrice_memberships m
+      where m.organization_id=${host.organizationId} and m.user_id=${host.personId}
+        and m.active and m.role in ('admin','member')
+        and (m.workspace_id is null or m.workspace_id in (select workspace_id from wanted))
+      order by m.id for share of m nowait
+    )
     select i.workspace_id,i.id as instance_id,coalesce(i.profile->>'name',v.name) as name
-    from unnest(${uniqueIds}::uuid[]) with ordinality as wanted(id, ord)
-    join allrice_employee_instances i on i.id=wanted.id
+    from wanted
+    join allrice_employee_instances i on i.id=wanted.id and i.workspace_id=wanted.workspace_id
       and i.organization_id=${host.organizationId}
       and i.owner_id=${host.personId}
       and i.archived_at is null
@@ -400,19 +414,13 @@ export async function lockDEntryTeamEmployees(
     join allrice_organizations o on o.id=i.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
     join allrice_workspaces ws on ws.id=i.workspace_id and ws.organization_id=o.id
       and ws.archived_at is null
-    join lateral (
-      select m.id from allrice_memberships m
-      where m.organization_id=o.id and m.user_id=u.id
-        and m.active and m.role in ('admin','member')
-        and (m.workspace_id is null or m.workspace_id=ws.id)
-      order by m.id limit 1 for share of m nowait
-    ) membership on true
-    where not exists (
+    where exists (select from writable m where m.workspace_id is null or m.workspace_id=ws.id)
+    and not exists (
       select 1 from allrice_platform_employee_tenant_assignments d
       where d.organization_id=o.id and d.workspace_id=ws.id
         and d.tenant_employee_id=e.id and not d.active
     )
-    order by wanted.ord
+    order by i.id
     for share of i,a,u,o,ws,e nowait`;
   signal.throwIfAborted();
   if (!rows.length || (!allowPartial && rows.length !== uniqueIds.length))

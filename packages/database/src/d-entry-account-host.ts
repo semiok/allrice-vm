@@ -353,9 +353,17 @@ export async function assertDEntryAccountHostWriter(
   key: DEntryAccountHostKey,
   requireCutover = false,
   noWait = false,
+  expectedJobId?: string,
 ) {
   if (requireCutover) await assertDEntryCutoverAdmission(tx, 'account');
-  return lockAccountHostAuthority(tx, key, noWait);
+  return lockAccountHostAuthority(
+    tx,
+    key,
+    noWait,
+    undefined,
+    undefined,
+    expectedJobId,
+  );
 }
 
 /** Pins the exact live Guest inside the bounded read publication below. */
@@ -553,6 +561,7 @@ async function lockAccountHostAuthority(
   noWait: boolean,
   readJobId?: string,
   signal?: AbortSignal,
+  expectedWriteJobId?: string,
 ) {
   let busy: DEntryAccountHostLeaseBusy | undefined;
   try {
@@ -562,6 +571,7 @@ async function lockAccountHostAuthority(
     busy = error;
   }
   signal?.throwIfAborted();
+  const jobId = readJobId ?? expectedWriteJobId;
   const [row] = await tx<
     { phase: HostPhase }[]
   >`select phase from allrice_d_entry_account_hosts
@@ -571,7 +581,7 @@ async function lockAccountHostAuthority(
       and (phase='running' or (${readJobId !== undefined} and phase='starting')
         or (phase='stopping' and (${Boolean(busy)}
           or (${readJobId !== undefined} and stop_reason='idle'))))
-      and ${readJobId === undefined ? tx`job_id is not null` : tx`job_id=${readJobId}`}
+      and ${jobId === undefined ? tx`job_id is not null` : tx`job_id=${jobId}`}
       for share ${noWait ? tx`nowait` : tx``}`;
   if (!row) denied();
   if (busy || row.phase === 'stopping')

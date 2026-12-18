@@ -2,9 +2,11 @@ import { createCloudProjectPreviewTransport } from './server/cloud-project-previ
 import { portalEntries } from './server/portal-hosts.mjs';
 import {
   accountAttachmentRequestIdHeader,
+  accountPreviewMaxBytes,
   cloudArchitectureTranslationProblem,
   configuredCloudCommandRuntimeLimits,
   runtimeFeatureEnabled,
+  projectDEntryModelHistory,
 } from '@allrice/contracts';
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
@@ -126,6 +128,8 @@ export function handleDEntryBrowserHttp(
     let handedOff = false;
     let ending = false;
     let pending = Promise.resolve();
+    const historyChunks = [];
+    let historyBytes = 0;
 
     function writeNative(write) {
       issuing = true;
@@ -249,13 +253,13 @@ export function handleDEntryBrowserHttp(
             : undefined;
           let ready = false;
           try {
-            await publish(scope, token, stop.signal, () => {
+            await publish(scope, token, stop.signal, (modelVisibility) => {
               stop.signal.throwIfAborted();
               navigation?.assert();
               if (response.destroyed || response.writableEnded)
                 throw Error('D_ENTRY_PUBLICATION_CLOSED');
               try {
-                ready = writeNative(write);
+                ready = writeNative(() => write(modelVisibility));
                 handedOff = true;
               } finally {
                 navigation?.release();
@@ -287,8 +291,33 @@ export function handleDEntryBrowserHttp(
     response.flushHeaders = () => {
       if (issuing || !protectedReply()) nativeFlush();
     };
+    function appendHistoryBytes(chunk, encoding) {
+      const bytes =
+        typeof chunk === 'string'
+          ? Buffer.from(
+              chunk,
+              typeof encoding === 'string' ? encoding : undefined,
+            )
+          : Buffer.from(chunk);
+      historyBytes += bytes.length;
+      if (historyBytes > accountPreviewMaxBytes + 2 * 1024 * 1024)
+        throw Error('D_ENTRY_ACCOUNT_RPC_BODY_TOO_LARGE');
+      historyChunks.push(bytes);
+    }
     response.write = (chunk, ...args) => {
       if (!protectedReply()) return nativeWrite(chunk, ...args);
+      const scope = current();
+      if (scope?.modelDisclosure) {
+        try {
+          appendHistoryBytes(chunk, args[0]);
+          const callback = args.find((arg) => typeof arg === 'function');
+          if (callback) globalThis.queueMicrotask(callback);
+          return true;
+        } catch (error) {
+          fail(error, scope);
+          return false;
+        }
+      }
       const bytes = typeof chunk === 'string' ? chunk : Buffer.from(chunk);
       queue(() => nativeWrite(bytes, ...args), true);
       return false;
@@ -297,6 +326,41 @@ export function handleDEntryBrowserHttp(
       if (!protectedReply()) return nativeEnd(chunk, ...args);
       if (ending) return response;
       ending = true;
+      const scope = current();
+      if (scope?.modelDisclosure) {
+        try {
+          if (chunk != null && typeof chunk !== 'function')
+            appendHistoryBytes(chunk, args[0]);
+          const frame = JSON.parse(Buffer.concat(historyChunks, historyBytes));
+          historyChunks.length = 0;
+          if (
+            frame?.type !== 'server-response' ||
+            frame.result?.ok !== true ||
+            frame.result.value === undefined
+          )
+            throw Error('D_ENTRY_PUBLICATION_SCOPE');
+          const callback = [chunk, ...args].find(
+            (arg) => typeof arg === 'function',
+          );
+          queue((modelVisibility) => {
+            if (!modelVisibility) throw Error('D_ENTRY_PUBLICATION_SCOPE');
+            const value = projectDEntryModelHistory(
+              frame.result.value,
+              scope.modelDisclosure,
+              modelVisibility,
+            );
+            const body = JSON.stringify({
+              ...frame,
+              result: { ...frame.result, value },
+            });
+            response.setHeader('content-length', Buffer.byteLength(body));
+            nativeEnd(body, callback);
+          }, false);
+        } catch (error) {
+          fail(error, scope);
+        }
+        return response;
+      }
       if (
         chunk === undefined ||
         chunk === null ||

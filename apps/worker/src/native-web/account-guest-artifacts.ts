@@ -56,6 +56,7 @@ export async function readStageAAccountGuestFiles(
     'account-brand-media.js',
     'account-capabilities/brand-media-wire.js',
     'account-capabilities/guest-control.js',
+    'account-capabilities/model-disclosure.js',
     'account-capabilities/native-proof.js',
     'account-capabilities/registry.js',
     'account-capabilities/skill-history.js',
@@ -104,6 +105,14 @@ export async function readStageAAccountGuestFiles(
             path: directory + '/account-delegation-wire.js',
             contents: await readFile(
               require.resolve('@allrice/contracts/d-entry-delegation-tool'),
+              'utf8',
+            ),
+            mode: 0o600,
+          },
+          {
+            path: directory + '/account-capabilities/model-disclosure-wire.js',
+            contents: await readFile(
+              require.resolve('@allrice/contracts/d-entry-model-disclosure-wire'),
               'utf8',
             ),
             mode: 0o600,

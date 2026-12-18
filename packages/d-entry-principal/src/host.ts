@@ -47,6 +47,7 @@ import {
   dEntryMemberCancelRecord,
   type DEntryIdentity,
   type DEntryMemberCancelRecord,
+  type DEntryModelDisclosure,
 } from '@allrice/contracts';
 import {
   issueSchema,
@@ -1052,10 +1053,22 @@ class Scope implements Projection {
         this.archivedFollow(follow.chain)
       )
         throw followDenied();
+      const history = await this.host.readModelDisclosure(
+        [...follow.chain.keys()][0]!,
+        offer.value,
+        active,
+      );
+      active.throwIfAborted();
+      if (
+        !this.active ||
+        publication.offer !== offer ||
+        this.archivedFollow(follow.chain)
+      )
+        throw followDenied();
       const deadline = this.host.holdFollowPublication(follow.chain.keys());
       publication.offer = undefined;
       offer.resolve();
-      return { deadline, value: offer.value };
+      return { deadline, value: offer.value, history };
     } catch (error) {
       failed = true;
       throw error;
@@ -1382,6 +1395,23 @@ class PrincipalService extends TypertRemoteService {
   holdFollowPublication(ids: SessionId | Iterable<SessionId>) {
     if (!this.publicationPins) throw followDenied();
     return this.publicationPins.hold(ids);
+  }
+  async readModelDisclosure(
+    id: SessionId,
+    value: JsonValue,
+    signal: AbortSignal,
+  ): Promise<JsonValue | undefined> {
+    const guest = this.hostContext.get('allriceAccountGuestReady') as
+      | {
+          readModelDisclosure?(
+            id: SessionId,
+            value: JsonValue,
+            signal: AbortSignal,
+          ): Promise<DEntryModelDisclosure | undefined>;
+        }
+      | undefined;
+    const history = await guest?.readModelDisclosure?.(id, value, signal);
+    return history && z.json().parse(JSON.parse(JSON.stringify(history)));
   }
   withArchiveAuthority<T>(
     id: SessionId,
@@ -2076,7 +2106,7 @@ class PrincipalService extends TypertRemoteService {
         .strictObject({ followId: UuidSchema, frameId: UuidSchema })
         .parse(raw.args);
       const receivedAt = performance.now();
-      const { deadline, value } = await scope.claimFollowPublication(
+      const { deadline, value, history } = await scope.claimFollowPublication(
         followId,
         frameId,
         signal,
@@ -2092,6 +2122,7 @@ class PrincipalService extends TypertRemoteService {
           observedMs: Math.floor(issuedAt - receivedAt),
           validForMs,
           value,
+          ...(history && { history }),
         },
         attachments: [],
       };
@@ -2389,10 +2420,29 @@ class PrincipalService extends TypertRemoteService {
                   typeof args.agentId === 'string' &&
                   args.agentId === scope.issue.root?.nativeSessionId,
               );
+        const encoded = encodePageNativeResult(descriptor, visible);
+        let modelDisclosure: JsonValue | undefined;
+        if (endpoint === 'session/page' && encoded.value !== undefined) {
+          const {
+            request: { address },
+          } = Native.methods[endpoint]
+            .input({ strict: true })
+            .create()
+            .parse(args);
+          modelDisclosure = await this.readModelDisclosure(
+            address.kind === 'session'
+              ? address.sessionId
+              : address.childSessionId,
+            encoded.value,
+            active,
+          );
+          active.throwIfAborted();
+        }
         return {
           kind: 'page',
           endpoint,
-          ...encodePageNativeResult(descriptor, visible),
+          ...encoded,
+          ...(modelDisclosure && { modelDisclosure }),
           ...(skillObservation && { skillObservation }),
         };
       }, active);

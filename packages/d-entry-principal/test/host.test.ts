@@ -460,6 +460,38 @@ it('holds an ordinary native follow frame across a queued archive writer', async
 
   const followId = randomUUID();
   const scopeId = fixture.selected.scopeId;
+  const disclosure = {
+    sourceNativeSessionId: root,
+    proofs: [
+      { teamGrantEpoch: randomUUID(), teamHistorySubjects: [randomUUID()] },
+    ],
+    records: [[1, 0]],
+  };
+  const readModelDisclosure = vi.fn(async () => disclosure);
+  fixture.host.provide('allriceAccountGuestReady', { readModelDisclosure });
+  expect(
+    await TYPERT_REMOTE.methods['allricePrincipal/invokeScoped'].invoke(
+      fixture.node.remote,
+      {
+        call: {
+          kind: 'page',
+          scopeId,
+          endpoint: 'session/page',
+          args: {
+            request: {
+              address: { kind: 'session', sessionId: root },
+              throughSeq: 1,
+            },
+          },
+        },
+      },
+    ),
+  ).toMatchObject({ ok: true, value: { modelDisclosure: disclosure } });
+  expect(readModelDisclosure).toHaveBeenCalledWith(
+    root,
+    expect.objectContaining({ records: expect.any(Array) }),
+    expect.any(AbortSignal),
+  );
   const handle = TYPERT_REMOTE.methods['allricePrincipal/streamScoped'].invoke(
     fixture.node.remote,
     {
@@ -507,7 +539,11 @@ it('holds an ordinary native follow frame across a queued archive writer', async
     ok: true,
     value: {
       kind: 'page',
-      value: { validForMs: expect.any(Number), value: { type: 'snapshot' } },
+      value: {
+        validForMs: expect.any(Number),
+        value: { type: 'snapshot' },
+        history: disclosure,
+      },
     },
   });
   const writer = fixture.host.workspaceRegistry.archiveSession(root, {

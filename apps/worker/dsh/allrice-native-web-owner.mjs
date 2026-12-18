@@ -4737,6 +4737,12 @@ export function applyNativeWebOwner(
               }
               const { reference } = await response.json();
               active.throwIfAborted();
+              account?.recordModelDisclosure?.(
+                selection.sessionId,
+                selection,
+                purpose ?? 'assistant',
+                opening?.id,
+              );
               return { reference, recipient: owned.recipient, release };
             } catch (error) {
               await release();

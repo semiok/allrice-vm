@@ -804,6 +804,8 @@ export async function resolveAccountTeamReturn(
   };
 }
 
+type TeamRosterReply = { colleagues: { id: string; name: string }[] };
+
 export function runAccountTeamDelegation(
   input: Parameters<typeof withAccountTeamDelegationAuthority>[0] & {
     request: z.infer<typeof DEntryDelegationToolInputSchema>;
@@ -822,6 +824,8 @@ export function runAccountTeamDelegation(
     };
     enqueue: ReturnType<typeof createAccountTaskRuntime>['enqueueDelegation'];
     rosterVerified?(subjects: readonly string[]): void;
+    publishRoster?(reply: TeamRosterReply): void;
+    jobId?: string;
   },
 ) {
   const { host, request } = input;
@@ -836,7 +840,13 @@ export function runAccountTeamDelegation(
           await tx`set local lock_timeout = '500ms'`;
           await tx`set local statement_timeout = '1500ms'`;
           // Acquire Host before Queue so list follows canonical VM -> Host -> Queue order.
-          await assertDEntryAccountHostWriter(tx, host, true);
+          await assertDEntryAccountHostWriter(
+            tx,
+            host,
+            true,
+            false,
+            ports.jobId,
+          );
           const current = await requireDEntryDelegationIssuer(
             tx,
             host,
@@ -857,13 +867,15 @@ export function runAccountTeamDelegation(
           );
           const colleagues = candidates.flatMap(({ id, workspaceId }) => {
             const employee = employees.get(id);
-            return employee?.workspaceId === workspaceId && employee.name
+            return employee?.workspaceId === workspaceId
               ? [{ id, name: employee.name }]
               : [];
           });
           signal.throwIfAborted();
           ports.rosterVerified?.(colleagues.map(({ id }) => id));
-          return { colleagues };
+          const reply = { colleagues };
+          ports.publishRoster?.(reply);
+          return reply;
         });
       }
       const receiver = ports.receiver;
@@ -983,9 +995,10 @@ export function createAccountHostDelegate(
     request: z.infer<typeof DEntryDelegationToolInputSchema>,
     signal: AbortSignal,
     history?: AccountTeamToolHistory,
+    publishRoster?: (reply: TeamRosterReply) => void,
   ) {
-    const { host, guest, owner } = entry;
-    if (entries.get(host.personId) !== entry || !guest || !owner)
+    const { host, guest, owner, job } = entry;
+    if (entries.get(host.personId) !== entry || !guest || !owner || !job)
       throw unavailable();
     const enrollEmployee = guest.enrollEmployee;
     return runAccountTeamDelegation(
@@ -1001,8 +1014,18 @@ export function createAccountHostDelegate(
       },
       signal,
       {
+        jobId: job.jobId,
         rosterVerified: (subjects) =>
           noteAccountTeamRosterVerified(entry, id, grantEpoch, subjects),
+        publishRoster: publishRoster
+          ? (reply) => {
+              signal.throwIfAborted();
+              entry.stop.signal.throwIfAborted();
+              if (entries.get(host.personId) !== entry || entry.job !== job)
+                throw denied();
+              publishRoster(reply);
+            }
+          : undefined,
         receiver: enrollEmployee && {
           enrollEmployee: (context, identity, signal) =>
             enrollEmployee.call(guest, context, identity, signal),

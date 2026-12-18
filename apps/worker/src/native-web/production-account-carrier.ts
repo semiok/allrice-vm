@@ -13,6 +13,7 @@ import {
   ACCOUNT_OPENAI_SOL_HIGH,
   PLATFORM_WORK_MODEL_LABELS,
   DEntryGoalMutationSchema,
+  DEntryModelDisclosureSchema,
   accountAntCollabEndpointSchema,
   accountAntCollabRootProofSchema,
   accountAntCollabStateSchema,
@@ -91,6 +92,7 @@ import {
   captureDEntryAccountDelegationPublication,
   captureDEntryAccountPublicationOwner,
   captureDEntryAccountPublicationSource,
+  captureDEntryModelDisclosure,
   hasDEntryAccountPublicationCapture,
   type DEntryAccountDelegationTeamPublication,
   type DEntryAccountDocument,
@@ -3678,6 +3680,17 @@ export function createProductionAccountCarrier(
                   );
                   if (checked)
                     await recheckInvocation(context, checked, active);
+                  if (result.modelDisclosure !== undefined) {
+                    if (
+                      method !== 'session/page' ||
+                      !checked ||
+                      result.attachments.length
+                    )
+                      throw denied();
+                    captureDEntryModelDisclosure(
+                      DEntryModelDisclosureSchema.parse(result.modelDisclosure),
+                    );
+                  }
                   if (catalogTarget)
                     await authorize(
                       context,
@@ -5538,6 +5551,8 @@ export function createProductionAccountCarrier(
                                     .positive()
                                     .max(accountPublicationPinMaxMs),
                                   value: z.json(),
+                                  history:
+                                    DEntryModelDisclosureSchema.optional(),
                                 })
                                 .parse(receipt.value);
                               value = issued.value;
@@ -5550,6 +5565,9 @@ export function createProductionAccountCarrier(
                                   issued.validForMs,
                                 observedMs: issued.observedMs,
                                 validForMs: issued.validForMs,
+                                ...(issued.history && {
+                                  modelDisclosure: issued.history,
+                                }),
                                 frame: JSON.stringify({
                                   type: 'item',
                                   streamId,

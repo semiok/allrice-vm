@@ -22,12 +22,14 @@ import {
   accountPortalDeadlineHeader,
   DEntryMountSchema,
   DEntryIdentityResultSchema,
+  DEntryModelDisclosureSchema,
   DEntryPageMuxQuerySchema,
   dEntryDirectoryProtocol,
   dEntryDirectoryProtocolHeader,
   dEntryPageReconnectHeader,
   dEntryPageReconnectProtocol,
   DEntryNativeOwnerRequestSchema,
+  projectDEntryModelHistory,
   UuidSchema,
 } from '@allrice/contracts';
 import {
@@ -1116,12 +1118,13 @@ export function createDEntryNativeGateway({
                 }
                 const delivered =
                   deliveredFrame ?? JSON.parse(message.toString());
-                const proof = DEntryAccountPublicationSchema.parse(
+                let proof = DEntryAccountPublicationSchema.parse(
                   delivered.proof,
                 );
                 if (
                   delivered.peer !== publicationPeer ||
                   proof.owner?.accountId !== accountSelectors.accountId ||
+                  proof.modelDisclosure !== undefined ||
                   proof.organizationId !== accountSelectors.organizationId ||
                   proof.workspaceId !== accountSelectors.workspaceId ||
                   proof.accountKind !== accountKind ||
@@ -1197,7 +1200,15 @@ export function createDEntryNativeGateway({
                 let deadline = Infinity;
                 let pinnedStreamId;
                 let activity;
+                let modelDisclosure;
                 if (delivered.pin !== undefined) {
+                  if (delivered.pin.modelDisclosure !== undefined) {
+                    if (batchFrames || values.length !== 1)
+                      throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                    modelDisclosure = DEntryModelDisclosureSchema.parse(
+                      delivered.pin.modelDisclosure,
+                    );
+                  }
                   frameLog.phase = 'pin-receipt';
                   const id = UuidSchema.parse(delivered.pin.id);
                   const claim = followClaims.get(id);
@@ -1288,7 +1299,12 @@ export function createDEntryNativeGateway({
                 }
                 let sent;
                 frameLog.phase = 'publication';
-                const enqueue = () => {
+                const item = modelDisclosure
+                  ? parseRemoteStreamServerMessage(values[0])
+                  : undefined;
+                if (item && item.type !== 'item')
+                  throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                const enqueue = (modelVisibility) => {
                   publicationSignal.throwIfAborted();
                   if (
                     peer.readyState !== WebSocket.OPEN ||
@@ -1313,7 +1329,16 @@ export function createDEntryNativeGateway({
                     void sent.catch(() => {});
                     return;
                   }
-                  sent = Promise.all(values.map(send));
+                  if (item && modelDisclosure) {
+                    if (!modelVisibility)
+                      throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                    const value = projectDEntryModelHistory(
+                      item.value,
+                      modelDisclosure,
+                      modelVisibility,
+                    );
+                    sent = send(JSON.stringify({ ...item, value }));
+                  } else sent = Promise.all(values.map(send));
                   void sent.catch(() => {});
                 };
                 try {
@@ -1327,6 +1352,7 @@ export function createDEntryNativeGateway({
                       publicationSignal,
                       expiry,
                     ]);
+                    if (modelDisclosure) proof = { ...proof, modelDisclosure };
                     await publish(proof, token, pinned, enqueue).catch(
                       (error) => {
                         if (

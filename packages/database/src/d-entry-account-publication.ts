@@ -5,6 +5,7 @@ import {
   BrandMediaWorkspaceBootstrapInputSchema,
   BrandMediaWorkspaceBootstrapResultSchema,
   DEntryAccountWorkbenchRootSchema,
+  DEntryModelDisclosureSchema,
   hasDEntryPersonRelease,
   selectDEntryGeneration,
   type DEntryAccountDirectory,
@@ -49,6 +50,7 @@ import { hashOpaqueToken } from './identity.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
 import { readEmployeeMaterialsSciencePackState } from './science-citation-gate.ts';
 import { readTeamTaskPluginGrant } from './team-task-plugin.ts';
+import { lockDEntryModelDisclosure } from './d-entry-team-history.ts';
 
 export const accountPublicationHeader = 'x-allrice-account-publication';
 export const accountInjectedRelayHeader = 'x-allrice-injected-account-relay';
@@ -112,6 +114,7 @@ export const DEntryAccountPublicationSchema = z.strictObject({
     })
     .optional(),
   sources: z.array(sourceSchema),
+  modelDisclosure: DEntryModelDisclosureSchema.optional(),
   delegation: z.enum(['status', 'team', 'team-with-grant']).optional(),
   delegationTeam: z
     .strictObject({
@@ -972,7 +975,7 @@ export async function publishDEntryAccountOutput(
   input: DEntryAccountHttpPublication,
   token: string,
   signal: AbortSignal,
-  enqueue: () => void,
+  enqueue: (modelVisibility?: readonly boolean[]) => void,
   sql = getDatabase(),
   budget?: DEntryAccountReadBudget,
   streamTerminal?: true,
@@ -1341,7 +1344,43 @@ export async function publishDEntryAccountOutput(
         ))
       )
         throw new DEntryAccountPublicationSourceDenied();
-      return { publishBefore: login.publishBefore, issue };
+      let checkModelDisclosure: (() => boolean[]) | undefined;
+      if (scope.modelDisclosure) {
+        const { sourceNativeSessionId } = scope.modelDisclosure;
+        const source = targets.find(
+          ({ nativeSessionId, directSubagentIds }) =>
+            nativeSessionId === sourceNativeSessionId ||
+            directSubagentIds?.includes(sourceNativeSessionId),
+        );
+        if (!owner || !source?.threadId || !source.nativeSessionId)
+          throw new DEntryAccountPublicationSourceDenied();
+        checkModelDisclosure = await lockDEntryModelDisclosure(
+          tx,
+          {
+            organizationId,
+            personId,
+            vmId: owner.vmId,
+            instanceId: owner.instanceId,
+            leaseEpoch: owner.leaseEpoch,
+            generation: owner.generation,
+          },
+          scope.loginSessionId,
+          {
+            employeeInstanceId: source.employeeInstanceId,
+            workspaceId: source.delegationWorkspaceId ?? workspaceId,
+            threadId: source.threadId,
+            nativeSessionId: source.nativeSessionId,
+          },
+          scope.modelDisclosure,
+          active,
+          login.publishBefore,
+        );
+      }
+      return {
+        publishBefore: login.publishBefore,
+        issue,
+        ...(checkModelDisclosure && { checkModelDisclosure }),
+      };
     } catch (error) {
       if (isDenial(error)) confirmedDenial = error;
       throw error;
@@ -1351,6 +1390,7 @@ export async function publishDEntryAccountOutput(
   function write({
     publishBefore,
     issue,
+    checkModelDisclosure,
   }: Awaited<ReturnType<typeof authorize>>) {
     signal.throwIfAborted();
     if (confirmedDenial) throw confirmedDenial;
@@ -1361,7 +1401,7 @@ export async function publishDEntryAccountOutput(
       throw Error('D_ENTRY_ACCOUNT_LOGIN_WINDOW_UNCERTAIN');
     if (issue) throw issue;
     if (portalExpired()) throw new DataAccessError('authentication_required');
-    enqueue();
+    enqueue(checkModelDisclosure?.());
   }
 
   try {
@@ -1457,7 +1497,7 @@ export async function publishDEntryAccountSocketOutput(
   input: DEntryAccountPublication,
   token: string,
   signal: AbortSignal,
-  enqueue: () => void,
+  enqueue: (modelVisibility?: readonly boolean[]) => void,
   streamTerminal?: true,
   options?: {
     timing?: DEntryAccountPublicationTiming;
@@ -1474,9 +1514,9 @@ export async function publishDEntryAccountSocketOutput(
         input,
         token,
         budget.signal,
-        () => {
+        (modelVisibility) => {
           sent = true;
-          enqueue();
+          enqueue(modelVisibility);
         },
         undefined,
         budget,

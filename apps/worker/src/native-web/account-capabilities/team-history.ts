@@ -228,7 +228,9 @@ function readClaims(value: unknown): AccountHistoryClaims | undefined {
   };
 }
 
-function historyRecord(event: SessionEvent): AccountHistoryRecord | undefined {
+export function readAccountHistoryRecord(
+  event: SessionEvent,
+): AccountHistoryRecord | undefined {
   const {
     type,
     ignorable,
@@ -442,7 +444,7 @@ function journal(
   function accept(event: SessionEvent) {
     if (event.seq < cursor) return;
     cursor = event.seq + 1;
-    const record = historyRecord(event);
+    const record = readAccountHistoryRecord(event);
     if (record) {
       if (record.phase === 'assistant' && record.anchor === stepAnchor) {
         stepProof = record.claims;
