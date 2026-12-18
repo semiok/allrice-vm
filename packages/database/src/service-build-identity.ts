@@ -665,10 +665,11 @@ async function readSealedPersonVmHostFile(
   }
 }
 
-/** Only the matching release verifier gets the storage and Guest inputs for
- * its sealed Worker build. The rest of the Host configuration stays private. */
-export async function readSealedPersonVmReleaseStorage(
+/** Parse the sealed candidate with the matching release CLI's production
+ * Host parser. Only that CLI can access these private inputs. */
+export async function readSealedPersonVmReleaseStorage<T>(
   release: { root: string; sourceSha: string; sourceTree: string },
+  parse: (value: unknown) => T,
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
@@ -696,93 +697,7 @@ export async function readSealedPersonVmReleaseStorage(
     entrypoint,
   );
   if (!sealed) throw Error('DEV_BUILD_IDENTITY_INVALID');
-  return z
-    .object({
-      disk: z.object({
-        root: z.string(),
-        keyRoot: z.string(),
-        capacityGiB: z.int().positive(),
-      }),
-      memory: z
-        .object({
-          policy: z.object({ physicalBytes: z.unknown().optional() }),
-        })
-        .optional(),
-      lifecycle: z.object({
-        hostVmBudgetMiB: z
-          .int()
-          .min(4096 + 512)
-          .optional(),
-      }),
-      native: z.object({
-        binary: z.string(),
-        libkrunfw: z.string(),
-        agentd: z.string(),
-        artifactChecksums: z.object({
-          binary: checksum,
-          libkrunfw: checksum,
-          agentd: checksum,
-        }),
-        rootDiskGiB: z.int().positive(),
-        socketRoot: z.string(),
-        image: z.string(),
-        publicImageCache: z
-          .object({
-            directory: z.string(),
-            manifestSha256: z.string(),
-          })
-          .optional(),
-        accountLaunch: z
-          .object({
-            artifactRoot: z.string(),
-            probeSha256: z.string(),
-            workTemplate: z.object({
-              path: z.string(),
-              sha256: z.string(),
-            }),
-            imageProof: z
-              .object({
-                manifestJson: z
-                  .string()
-                  .min(1)
-                  .max(2 * 1024 ** 2),
-                configJson: z
-                  .string()
-                  .min(1)
-                  .max(2 * 1024 ** 2),
-              })
-              .optional(),
-            industryVm: z.unknown().optional(),
-          })
-          .optional(),
-        readonlyDshDirectory: z.object({
-          descriptorPath: z.string(),
-          hostDirectory: z.string(),
-          guestDirectory: z.string(),
-          artifactSha256: z.string(),
-          manifestSha256: z.string(),
-          sealedManifestSha256: z.string(),
-          treeSha256: z.string(),
-        }),
-        readonlyDshRuntimeDisk: z
-          .object({
-            diskPath: z.string(),
-            diskSha256: z.string(),
-            candidatePath: z.string(),
-            candidateSha256: z.string(),
-            provision: z.enum(['disk', 'directory']),
-          })
-          .optional(),
-        readonlyCommandMemoryDirectory: z
-          .object({
-            hostDirectory: z.string(),
-            guestDirectory: z.string(),
-            sha256: z.string(),
-          })
-          .optional(),
-      }),
-    })
-    .parse(sealed.configuration);
+  return parse(sealed.configuration);
 }
 
 /** The verified Worker entrypoint is the only consumer of private Host fields. */

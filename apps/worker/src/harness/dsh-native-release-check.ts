@@ -13,7 +13,7 @@ import {
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { dirname, join, relative } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import type * as NativeCordis from '@deepseek-ai/cordis';
@@ -50,10 +50,7 @@ import {
   readRetainedMicrosandboxConfiguration,
   readPersonVmWorkDiskFile,
 } from '@allrice/person-vm';
-import {
-  parseSealedAccountLaunch,
-  productionPlatformMemoryMiB,
-} from '../person-vm/production-config.js';
+import { parseProductionHostConfiguration } from '../person-vm/production-config.js';
 import { verifyProductionPersonVmExecutables } from '../person-vm/production-artifacts.js';
 import {
   assertProductionLaunchMemoryBudget,
@@ -228,7 +225,11 @@ function checkNativeReceipts(
           : 'recovery';
     const checkpoint = fact.kind === 'queue' ? fact.checkpointSource : null;
     const checkpointScope =
-      checkpoint?.operation === 'dispatch' ? checkpoint.attemptId : undefined;
+      fact.kind === 'queue' &&
+      !fact.legacyDelegation &&
+      checkpoint?.operation === 'dispatch'
+        ? checkpoint.attemptId
+        : undefined;
     if (
       fact.kind === 'queue' &&
       fact.operation === 'resume' &&
@@ -277,8 +278,11 @@ function checkNativeReceipts(
       (fact.kind === 'fence' ? first > fact.cursor : first !== fact.cursor) ||
       (fact.kind === 'steer' &&
         (!acceptance ||
-          !fact.targetMessageId ||
-          !isAdmittedSteer(acceptance.message, fact, fact.targetMessageId) ||
+          acceptance.occurrences.some(
+            ({ message }) =>
+              !fact.targetMessageId ||
+              !isAdmittedSteer(message, fact, fact.targetMessageId),
+          ) ||
           !hasMatchingSteerAdmission(fact)))
     )
       throw Error(
@@ -1128,23 +1132,24 @@ async function readCandidateVm(artifactId: string, release: ReleaseSource) {
   const approved = currentDshNativeControlArtifact();
   if (approved.artifactId !== artifactId || approved.root !== release.root)
     throw Error('vm_candidate_artifact');
-  const { disk, native, memory, lifecycle } =
-    await readSealedPersonVmReleaseStorage(release).catch(() => {
-      throw Error('vm_candidate_build_identity');
+  const { disk, native, memory, lifecycle, egress } =
+    await readSealedPersonVmReleaseStorage(
+      release,
+      parseProductionHostConfiguration,
+    ).catch((error: unknown) => {
+      throw Error(
+        error instanceof z.ZodError
+          ? 'vm_candidate_host_configuration'
+          : 'vm_candidate_build_identity',
+      );
     });
-  if (
-    ![disk.root, disk.keyRoot].every(
-      (path) => isAbsolute(path) && resolve(path) === path,
-    )
-  )
-    throw Error('vm_candidate_disk_root');
+  if (!egress || (disk.preprovision?.enabled && process.platform !== 'darwin'))
+    throw Error('vm_candidate_host_configuration');
   await access(releaseExt4Reader, constants.X_OK).catch(() => {
     throw Error('vm_work_disk_reader_unavailable');
   });
-  const accountLaunch = parseSealedAccountLaunch(native.accountLaunch);
-  const platformMemory = productionPlatformMemoryMiB(
-    memory?.policy.physicalBytes,
-  );
+  const { accountLaunch } = native;
+  const platformMemory = memory.policy.physicalBytes / 1024 ** 2;
   const profiles = createProductionLaunchProfiles(
     native.image,
     platformMemory,

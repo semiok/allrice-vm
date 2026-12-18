@@ -1245,8 +1245,9 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           const wrongSteerRequest = randomUUID();
           const ambiguousSteerRequest = randomUUID();
           const steerMessage = (
-            steerTargetMessageId: string,
+            steerTargetMessageId: string | undefined,
             requestId: string,
+            interruptedSteer?: string,
           ) =>
             createUserMessage({
               content: [{ type: 'text', text: 'An admitted steer.' }],
@@ -1256,7 +1257,8 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
                 principal: {
                   kind: 'allrice-d-entry',
                   scopeId: attemptId,
-                  steerTargetMessageId,
+                  ...(steerTargetMessageId && { steerTargetMessageId }),
+                  ...(interruptedSteer && { interruptedSteer }),
                   identity: messageIdentity,
                 },
               } as Parameters<typeof createUserMessage>[0]['source'],
@@ -1340,6 +1342,27 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           const delegationScope = randomUUID();
           const delegationRequest = 'a'.repeat(64);
           const delegationInput = newInput(delegationRequest, delegationScope);
+          const changedSteers = ['changed', 'missing'].map((change, index) => {
+            const requestId = randomUUID();
+            const original = steerMessage(message.id, requestId);
+            return {
+              original,
+              requestId,
+              cursor: delegationCursor + 3 + index * 2,
+              consumed: {
+                ...steerMessage(
+                  change === 'changed' ? randomUUID() : undefined,
+                  requestId,
+                ),
+                id: original.id,
+              },
+            };
+          });
+          const ambiguousDelegationRequest = 'b'.repeat(64);
+          const ambiguousDelegations = [0, 1].map(() =>
+            newInput(ambiguousDelegationRequest, randomUUID()),
+          );
+          const ambiguousDelegationCursor = delegationCursor + 7;
           const steering = new Context();
           try {
             await steering.plugin(persistence, { root: readerRoot }).await();
@@ -1434,7 +1457,61 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
                 },
                 time: Date.now(),
               },
+              {
+                type: 'agent/inbox/spliced',
+                seq: SessionSeq(delegationCursor + 1),
+                time: Date.now(),
+                data: {
+                  target: 'next-turn',
+                  start: 0,
+                  inserted: [delegationInput],
+                },
+              },
+              {
+                type: 'agent/inbox/spliced',
+                seq: SessionSeq(delegationCursor + 2),
+                time: Date.now(),
+                data: {
+                  target: 'next-step',
+                  start: 0,
+                  inserted: [
+                    {
+                      ...steerMessage(message.id, steerRequest, steer),
+                      id: rightTarget.id,
+                    },
+                  ],
+                },
+              },
             ]);
+            for (const { original, consumed, cursor } of changedSteers) {
+              await writer.append([
+                {
+                  type: 'agent/inbox/spliced',
+                  seq: SessionSeq(cursor),
+                  time: Date.now(),
+                  data: { target: 'next-step', start: 0, inserted: [original] },
+                },
+                {
+                  type: 'user/message',
+                  seq: SessionSeq(cursor + 1),
+                  time: Date.now(),
+                  surfaceOp: 'append',
+                  data: consumed,
+                },
+              ]);
+            }
+            await writer.append(
+              ambiguousDelegations.map((input, index) => ({
+                type: 'agent/inbox/spliced' as const,
+                seq: SessionSeq(ambiguousDelegationCursor + index),
+                time: Date.now(),
+                data: {
+                  target: 'next-turn' as const,
+                  start: 0,
+                  inserted: [input],
+                },
+              })),
+            );
             await writer.flush();
           } finally {
             await steering.fiber.dispose();
@@ -1484,6 +1561,16 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
             'native_history_steer_receipt',
           );
+          for (const { requestId, original, cursor } of changedSteers) {
+            await admitSteer(requestId);
+            await db`update allrice_d_entry_task_queue set request_id=${requestId},input=${steeredInto(cursor, original.id)},
+              native_cursor=${cursor},native_message_id=${original.id} where id=${steer}`;
+            await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+              'native_history_steer_receipt',
+            );
+          }
+          await db`update allrice_d_entry_task_queue set request_id=${steerRequest},input=${steeredInto(4, rightTarget.id)},
+            native_cursor=4,native_message_id=${rightTarget.id} where id=${steer}`;
           await db`update allrice_d_entry_task_queue set input='{}' where id=${ordinary}`;
           await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
             'native_history_steer_receipt',
@@ -1554,6 +1641,53 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
             2,
           );
+          const adoptedHost = randomUUID();
+          const terminalHost = randomUUID();
+          await db`update allrice_d_entry_account_execution_fences
+            set stage='effect-unknown',message_id=null,cursor=null,recovery='needs-reconciliation',
+              recovery_generation=${adoptedHost},superseded_by=${adoptedHost}
+            where execution_id=${ordinary} and generation=${hostGeneration}`;
+          await db`insert into allrice_d_entry_account_execution_fences
+            (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor,
+              recovery,recovery_cursor,recovery_generation,superseded_by)
+            values (${f.user},${f.org},${ordinary},${adoptedHost},${vmId},${root.nativeSessionId},'accepted',
+              ${delegationInput.id},${delegationCursor},'resume-native',${delegationCursor + 1},${terminalHost},${terminalHost}),
+              (${f.user},${f.org},${ordinary},${terminalHost},${vmId},${root.nativeSessionId},'finished',
+              ${delegationInput.id},${delegationCursor + 2},null,null,null,null)`;
+          expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
+            2,
+          );
+          const wrongHost = randomUUID();
+          await db`update allrice_d_entry_account_execution_fences set superseded_by=null
+            where execution_id=${ordinary} and generation=${hostGeneration}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_receipt',
+          );
+          await db`update allrice_d_entry_account_execution_fences set superseded_by=${adoptedHost}
+            where execution_id=${ordinary} and generation=${hostGeneration}`;
+          await db`update allrice_d_entry_account_execution_fences set recovery_generation=${wrongHost},superseded_by=${wrongHost}
+            where execution_id=${ordinary} and generation=${adoptedHost}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_receipt',
+          );
+          await db`update allrice_d_entry_account_execution_fences set recovery_generation=${terminalHost},superseded_by=${terminalHost}
+            where execution_id=${ordinary} and generation=${adoptedHost}`;
+          await db`update allrice_d_entry_account_execution_fences set message_id=${rightTarget.id}
+            where execution_id=${ordinary} and generation=${terminalHost}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_receipt',
+          );
+          await db`update allrice_d_entry_account_execution_fences set message_id=${delegationInput.id},cursor=${delegationCursor}
+            where execution_id=${ordinary} and generation=${terminalHost}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_receipt',
+          );
+          await db`delete from allrice_d_entry_account_execution_fences
+            where execution_id=${ordinary} and generation in (${adoptedHost},${terminalHost})`;
+          await db`update allrice_d_entry_account_execution_fences
+            set stage='finished',message_id=${delegationInput.id},cursor=${delegationCursor},
+              recovery=null,recovery_generation=null,superseded_by=null
+            where execution_id=${ordinary} and generation=${hostGeneration}`;
           await db`update allrice_d_entry_task_queue set native_attempt_id=${randomUUID()} where id=${ordinary}`;
           await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
             'native_history_receipt',
@@ -1575,9 +1709,59 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
               cursor: 0,
             },
           };
+          const legacyCheckpoint = {
+            ...checkpoint,
+            evidenceId: delegationInput.id,
+            source: {
+              ...checkpoint.source,
+              attemptId: randomUUID(),
+              receiptId: delegationInput.id,
+              messageId: delegationInput.id,
+              cursor: delegationCursor,
+            },
+          };
+          await setFence(delegationInput.id, delegationCursor);
           await db`update allrice_d_entry_account_execution_fences set stage='dispatching'
             where execution_id=${ordinary}`;
-          await db`update allrice_d_entry_task_queue set state='uncertain',native_attempt_id=${resumeAttempt},
+          await db`update allrice_d_entry_task_queue set state='uncertain',source='delegation',
+            request_id=${delegationRequest},native_attempt_id=${resumeAttempt},
+            claim_id=${resumeAttempt},claim_instance_id=${instanceId},claim_epoch=1,claim_generation=${hostGeneration},
+            native_operation='resume',native_receipt_id=null,native_message_id=null,native_cursor=null,
+            checkpoint=${db.json(legacyCheckpoint)} where id=${ordinary}`;
+          expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
+            2,
+          );
+          await db`update allrice_d_entry_task_queue set checkpoint=${db.json({
+            ...legacyCheckpoint,
+            source: {
+              ...legacyCheckpoint.source,
+              cursor: delegationCursor + 1,
+            },
+          })} where id=${ordinary}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_resume_receipt',
+          );
+          const ambiguousAcceptance = ambiguousDelegations[0]!;
+          await setFence(ambiguousAcceptance.id, ambiguousDelegationCursor);
+          await db`update allrice_d_entry_task_queue set request_id=${ambiguousDelegationRequest},checkpoint=${db.json(
+            {
+              ...legacyCheckpoint,
+              evidenceId: ambiguousAcceptance.id,
+              source: {
+                ...legacyCheckpoint.source,
+                messageId: ambiguousAcceptance.id,
+                receiptId: ambiguousAcceptance.id,
+                cursor: ambiguousDelegationCursor,
+              },
+            },
+          )} where id=${ordinary}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_receipt',
+          );
+          await setFence(message.id, 0);
+          await db`update allrice_d_entry_account_execution_fences set stage='dispatching'
+            where execution_id=${ordinary}`;
+          await db`update allrice_d_entry_task_queue set state='uncertain',source='prompt',request_id=${promptRequest},native_attempt_id=${resumeAttempt},
             claim_id=${resumeAttempt},claim_instance_id=${instanceId},claim_epoch=1,claim_generation=${hostGeneration},
             native_operation='resume',native_receipt_id=null,native_message_id=null,native_cursor=null,
             checkpoint=${db.json(checkpoint)} where id=${ordinary}`;
@@ -1710,7 +1894,9 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             await writer.append([
               {
                 type: 'turn/start',
-                seq: SessionSeq(delegationCursor + 1),
+                seq: SessionSeq(
+                  ambiguousDelegationCursor + ambiguousDelegations.length,
+                ),
                 time: Date.now(),
                 data: { turn: 2 },
               },

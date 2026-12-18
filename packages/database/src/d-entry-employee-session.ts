@@ -310,24 +310,32 @@ export async function claimDEntryDelegatedEmployeeSessionRoot(
     birth,
   );
   if (!claim.fresh) {
-    await requireDelegatedGuest(tx, target, metadata);
+    await requireDelegatedGuest(tx, target, metadata, true);
+    // Once a second caller can write, the first caller alone cannot
+    // certify that nothing reached the Guest.
+    await recordDelegatedRootFact(tx, target, metadata, 'recover');
     return claim;
   }
-  await tx`insert into allrice_audit_events
-    (id,organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,metadata)
-    values (${delegatedBirthAuditId(target, operationId)},${target.organizationId},${target.workspaceId},${target.personId},
-      'd_entry_root.dispatch','chat_session',${target.threadId},'recorded','verified_guest_create',${tx.json(metadata)})`;
+  await recordDelegatedRootFact(tx, target, metadata, 'dispatch');
   return claim;
 }
+
+const delegatedRootReasons = {
+  dispatch: 'verified_guest_create',
+  recover: 'fixed_guest_create_recovery',
+  unsent: 'before_guest_write',
+} as const;
+type DelegatedRootFact = keyof typeof delegatedRootReasons;
 
 function delegatedBirthAuditId(
   target: DEntryEmployeeSessionTarget,
   operationId: string,
+  action: string,
 ) {
   // The immutable claim is unique per thread and VM. Address the fact by PK
   // so retries under the Host writer never scan the tenant's audit history.
   const digest = nativeRootDigest([
-    'd_entry_root.dispatch',
+    action,
     target.threadId,
     target.vmId,
     operationId,
@@ -352,19 +360,76 @@ function delegatedBirthMetadata(
   };
 }
 
+async function readDelegatedRootFact(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  metadata: ReturnType<typeof delegatedBirthMetadata>,
+  fact: DelegatedRootFact,
+  lock = false,
+) {
+  const action = 'd_entry_root.' + fact;
+  const [record] = await tx`select 1 from allrice_audit_events
+      where id=${delegatedBirthAuditId(target, metadata.operationId, action)}
+        and organization_id=${target.organizationId} and workspace_id=${target.workspaceId}
+        and actor_id=${target.personId} and resource_type='chat_session'
+        and resource_id=${target.threadId} and action=${action}
+        and reason=${delegatedRootReasons[fact]} and decision='recorded' and metadata=${tx.json(metadata)}
+      ${lock ? tx`for no key update` : tx``}`;
+  return Boolean(record);
+}
+
+async function recordDelegatedRootFact(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  metadata: ReturnType<typeof delegatedBirthMetadata>,
+  fact: DelegatedRootFact,
+) {
+  const action = 'd_entry_root.' + fact;
+  const [inserted] = await tx`insert into allrice_audit_events
+    (id,organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,metadata)
+    values (${delegatedBirthAuditId(target, metadata.operationId, action)},${target.organizationId},${target.workspaceId},${target.personId},
+      ${action},'chat_session',${target.threadId},'recorded',${delegatedRootReasons[fact]},${tx.json(metadata)})
+    on conflict (id) do nothing returning id`;
+  if (!inserted && !(await readDelegatedRootFact(tx, target, metadata, fact)))
+    return deny();
+}
+
 async function requireDelegatedGuest(
   tx: TransactionSql,
   target: DEntryEmployeeSessionTarget,
   metadata: ReturnType<typeof delegatedBirthMetadata>,
+  lock = false,
 ) {
-  const [dispatch] = await tx`select 1 from allrice_audit_events
-      where id=${delegatedBirthAuditId(target, metadata.operationId)}
-        and organization_id=${target.organizationId} and workspace_id=${target.workspaceId}
-        and actor_id=${target.personId} and resource_type='chat_session'
-        and resource_id=${target.threadId} and action='d_entry_root.dispatch'
-        and reason='verified_guest_create' and decision='recorded' and metadata=${tx.json(metadata)}
-      limit 1`;
-  if (!dispatch) throw Error('DSH_NATIVE_D_ENTRY_BIRTH_EVIDENCE_MISSING');
+  if (!(await readDelegatedRootFact(tx, target, metadata, 'dispatch', lock)))
+    throw Error('DSH_NATIVE_D_ENTRY_BIRTH_EVIDENCE_MISSING');
+}
+
+/** The first committed creator calls this only when write authorization
+ * failed before the transport handoff. Keep the claim and original audit.
+ * Recovery admission serializes on that audit row before it can send. */
+export async function recordUnsentDEntryDelegatedEmployeeSessionRoot(
+  target: DEntryEmployeeSessionTarget,
+  operationId: string,
+  snapshot: DEntryEmployeePresetSnapshot,
+  birth: DEntryNativeBirthArtifact,
+) {
+  if (operationId !== target.threadId) return deny();
+  const metadata = delegatedBirthMetadata(target, operationId, snapshot, birth);
+  await getDatabase().begin(async (tx) => {
+    await tx`set local lock_timeout='500ms'`;
+    await tx`set local statement_timeout='1500ms'`;
+    if (!(await readDelegatedRootFact(tx, target, metadata, 'dispatch', true)))
+      return deny();
+    if (await readDelegatedRootFact(tx, target, metadata, 'recover')) return;
+    const [claim] =
+      await tx`select 1 from allrice_d_entry_employee_root_claims c
+      where c.thread_id=${target.threadId} and c.vm_id=${target.vmId}
+        and c.operation_id=${operationId} and c.native_workspace_id=${target.nativeWorkspaceId}
+        and c.preset_id=${snapshot.agentPreset}
+        and not exists (select 1 from allrice_d_entry_employee_sessions s
+          where s.thread_id=c.thread_id and s.vm_id=c.vm_id and s.parent_native_session_id is null)`;
+    if (claim) await recordDelegatedRootFact(tx, target, metadata, 'unsent');
+  });
 }
 
 /** Read the fixed preset of a previous attempt before native preparation.

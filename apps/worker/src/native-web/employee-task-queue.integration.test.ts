@@ -92,6 +92,8 @@ import {
   DEntryDraftPromptConflict,
   createDEntryCutoverGateStore,
   findExistingDEntryAccountThread,
+  inspectDEntryNativeSessions,
+  inspectUnconfirmedDEntryRoots,
   listChatSessions,
   listDEntryNativeRunCandidates,
   lockDEntryAccountModelSelection,
@@ -10269,6 +10271,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(await queue.reserve(replacement)).toBeNull();
     }
     if (recovery === 'terminal') {
+      const inventory = await db.begin((tx) =>
+        inspectDEntryNativeSessions(tx, true, true),
+      );
+      expect(
+        inventory.find(
+          ({ nativeSessionId }) => nativeSessionId === b.nativeSessionId,
+        )?.receipts,
+      ).toContainEqual(
+        expect.objectContaining({
+          kind: 'queue',
+          taskId: later.id,
+          id: originalReceipt.messageId,
+          cursor: originalReceipt.cursor,
+          fenceMatched: true,
+        }),
+      );
       const authorized = deferred();
       const disconnected = deferred();
       const finish = deferred();
@@ -17040,6 +17058,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           exists (select 1 from allrice_d_entry_employee_sessions where thread_id=${operationId}) as pinned,
           exists (select 1 from allrice_audit_events where resource_id=${operationId}
             and action='d_entry_root.dispatch') as authorized,
+          exists (select 1 from allrice_audit_events where resource_id=${operationId}
+            and action='d_entry_root.unsent') as unsent,
           exists (select 1 from allrice_d_entry_task_queue where request_id=${requestId}
             and person_id=${host.personId}) as queued`,
         ).toEqual([
@@ -17047,9 +17067,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             claimed: beforeNativeWrite,
             pinned: false,
             authorized: beforeNativeWrite,
+            unsent: beforeNativeWrite,
             queued: false,
           },
         ]);
+        const unresolved = await db.begin((tx) =>
+          inspectUnconfirmedDEntryRoots(tx, true, false),
+        );
+        expect(unresolved).not.toContainEqual(
+          expect.objectContaining({ thread_id: operationId }),
+        );
       } finally {
         resume.resolve();
         await pending.catch(() => {});

@@ -507,6 +507,35 @@ export async function inspectDEntryNativeSessions(
   // that same message and cursor both before and after the ACK.
   const queueMessage = tx`coalesce(q.native_message_id,q.checkpoint#>>'{source,messageId}')`;
   const queueCursor = tx`coalesce(to_jsonb(q.native_cursor),q.checkpoint#>'{source,cursor}')`;
+  // A recovered acceptance can be recorded by a successor Host while the
+  // ticket still names the original dispatch. Follow only the committed
+  // handoffs of this exact execution, account and native root.
+  const queueFence = tx`left join lateral (
+    with recursive lineage as (
+      select f.generation,f.message_id,f.cursor,f.recovery,f.recovery_cursor,
+        f.recovery_generation,f.superseded_by,array[f.generation] as visited
+      from allrice_d_entry_account_execution_fences f
+      where f.person_id=q.person_id and f.execution_id=q.id
+        and f.generation=q.native_generation and f.organization_id=q.organization_id
+        and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id
+      union all
+      select f.generation,f.message_id,f.cursor,f.recovery,f.recovery_cursor,
+        f.recovery_generation,f.superseded_by,p.visited || f.generation
+      from lineage p join allrice_d_entry_account_execution_fences f
+        on f.person_id=q.person_id and f.execution_id=q.id and f.generation=p.superseded_by
+        and f.organization_id=q.organization_id and f.vm_id=q.vm_id
+        and f.native_session_id=q.native_session_id
+      where p.recovery_generation=f.generation and not (f.generation=any(p.visited))
+        and (p.message_id=f.message_id or (p.message_id is null and (
+          f.message_id is null or (q.source='delegation' and p.recovery='needs-reconciliation'))))
+        and (greatest(p.cursor,p.recovery_cursor) is null or f.cursor>=greatest(p.cursor,p.recovery_cursor))
+        and (p.recovery_cursor is null or p.recovery_cursor>=p.cursor)
+    )
+    select coalesce(bool_or(message_id=${queueMessage} and to_jsonb(cursor)>=${queueCursor}
+      and superseded_by is null and (q.claim_generation is null or generation=q.claim_generation)),false) as matched,
+      coalesce(bool_or(message_id is not null),false) as has_message
+    from lineage
+  ) fence on true`;
   const accepted = [
     ...(hasExecutionFences
       ? [
@@ -528,12 +557,7 @@ export async function inspectDEntryNativeSessions(
           'source',q.source,'requestId',q.request_id,
           'operation',q.native_operation,'attemptId',q.native_attempt_id,
           'legacyDelegation',q.source='delegation' and not (q.input ? 'nativeDispatchScopeId'),
-          'fenceMatched',${
-            hasExecutionFences
-              ? tx`coalesce(original.message_id=${queueMessage}
-                and to_jsonb(original.cursor)>=${queueCursor},false)`
-              : tx`false`
-          },
+          'fenceMatched',${hasExecutionFences ? tx`fence.matched` : tx`false`},
           'checkpointSource',case when q.native_operation='resume' then q.checkpoint->'source' end,
           'scopeId',case when q.input ? 'steeredInto'
             or (q.source='prompt' and q.native_operation='dispatch') then q.native_attempt_id::text
@@ -542,15 +566,7 @@ export async function inspectDEntryNativeSessions(
           'admittedSteers',target.input->'admittedSteers',
           'targetMessageId',coalesce(target.native_message_id,target.checkpoint#>>'{source,messageId}')) as fact
       from allrice_d_entry_task_queue q
-      ${
-        hasExecutionFences
-          ? tx`left join allrice_d_entry_account_execution_fences original
-        on original.execution_id=q.id
-        and original.generation=q.native_generation and original.person_id=q.person_id
-        and original.organization_id=q.organization_id and original.vm_id=q.vm_id
-        and original.native_session_id=q.native_session_id`
-          : tx``
-      }
+      ${hasExecutionFences ? queueFence : tx``}
       left join allrice_d_entry_task_queue target
         on target.id=case when pg_input_is_valid(q.input#>>'{steeredInto,taskId}','uuid')
           then (q.input#>>'{steeredInto,taskId}')::uuid end
@@ -561,7 +577,7 @@ export async function inspectDEntryNativeSessions(
         and target.native_session_id=q.native_session_id
       where q.source<>'goal' and (q.native_message_id is not null
         or (q.native_operation='resume' and (q.checkpoint is not null
-          ${hasExecutionFences ? tx`or original.message_id is not null` : tx``})))
+          ${hasExecutionFences ? tx`or fence.has_message` : tx``})))
       union all
       select q.vm_id,q.native_session_id,
         jsonb_build_object('kind','goal','executionId',q.id,'round',r.value,'owner',${queueOwner}) as fact
@@ -823,6 +839,19 @@ export async function inspectUnconfirmedDEntryRoots(
     join allrice_chat_sessions t on t.id=c.thread_id
     where not exists (select 1 from allrice_d_entry_employee_sessions n
       where n.thread_id=c.thread_id and n.vm_id=c.vm_id and n.parent_native_session_id is null)
+      and not exists (select 1 from allrice_audit_events a
+        where c.operation_id=c.thread_id
+          and a.resource_id=c.thread_id and a.resource_type='chat_session'
+          and a.organization_id=t.organization_id and a.workspace_id=t.workspace_id and a.actor_id=t.owner_id
+          and a.action='d_entry_root.unsent' and a.reason='before_guest_write' and a.decision='recorded'
+          and a.metadata @> jsonb_build_object('vmId',c.vm_id,'operationId',c.operation_id,
+            'nativeSessionId',c.operation_id,'nativeWorkspaceId',c.native_workspace_id,
+            'employeeInstanceId',t.employee_instance_id,'agentPreset',c.preset_id)
+          and not exists (select 1 from allrice_audit_events r
+            where r.resource_id=a.resource_id and r.resource_type=a.resource_type
+              and r.organization_id=a.organization_id and r.workspace_id=a.workspace_id and r.actor_id=a.actor_id
+              and r.action='d_entry_root.recover' and r.reason='fixed_guest_create_recovery'
+              and r.decision='recorded' and r.metadata=a.metadata))
       and not exists (select 1 from person_vm_audit a
         where a.vm_id=c.vm_id and a.organization_id=t.organization_id and a.person_id=t.owner_id
           and a.action='delete-disk' and a.result='succeeded'

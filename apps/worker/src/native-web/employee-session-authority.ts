@@ -24,6 +24,7 @@ import {
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   readLockedPersonVmEmployeeInstructions,
+  recordUnsentDEntryDelegatedEmployeeSessionRoot,
   releaseUnsentDEntryEmployeeSessionRoot,
   withDEntryEmployeeSessionAuthority,
   type DEntryAccountHostStore,
@@ -324,6 +325,9 @@ export function createEmployeeSessionAuthority(
       if (delegated && !createAuthorized) return deny();
       const { snapshot, operationId, currentPreset } = plan;
       let dispatched = false;
+      let freshDelegatedClaim = false;
+      let writeAttempted = false;
+      let sendAuthorizationFailed = false;
       let birth: DEntryNativeBirthArtifact | undefined;
       const create = runtime
         ? createDEntryEmployeeSessionGate({
@@ -331,24 +335,30 @@ export function createEmployeeSessionAuthority(
             async create(args) {
               const reply =
                 delegated && createAuthorized
-                  ? await createAuthorized(args, signal, (write) =>
-                      withAuthority(
-                        context,
-                        host,
-                        target,
-                        signal,
-                        async (tx, current, active) => {
-                          assertRevision(currentPreset, current);
-                          const assertSenderCurrent =
-                            await delegated.lockSender(tx, active);
-                          assertSenderCurrent();
-                          active.throwIfAborted();
-                          // The connected transport hands off bytes here. The
-                          // native reply is joined after this transaction ends.
-                          write();
-                        },
-                      ),
-                    )
+                  ? await createAuthorized(args, signal, async (write) => {
+                      try {
+                        await withAuthority(
+                          context,
+                          host,
+                          target,
+                          signal,
+                          async (tx, current, active) => {
+                            assertRevision(currentPreset, current);
+                            const assertSenderCurrent =
+                              await delegated.lockSender(tx, active);
+                            assertSenderCurrent();
+                            active.throwIfAborted();
+                            // The connected transport hands off bytes here. The
+                            // native reply is joined after this transaction ends.
+                            writeAttempted = true;
+                            write();
+                          },
+                        );
+                      } catch (error) {
+                        sendAuthorizationFailed = true;
+                        throw error;
+                      }
+                    })
                   : await native.create(args);
               if (
                 ('freshBirth' in reply && reply.freshBirth === true) ||
@@ -365,31 +375,31 @@ export function createEmployeeSessionAuthority(
           snapshot,
           signal,
           async () => {
-            await withAuthority(
+            freshDelegatedClaim = await withAuthority(
               context,
               host,
               target,
               signal,
               async (tx, current, active) => {
                 assertRevision(currentPreset, current);
-                if (delegated) {
-                  const assertSenderCurrent = await delegated.lockSender(
-                    tx,
-                    active,
-                  );
-                  active.throwIfAborted();
-                  const claim = await claimDEntryDelegatedEmployeeSessionRoot(
-                    tx,
-                    target,
-                    snapshot,
-                    delegated.operationId,
-                    delegated.birth,
-                  );
-                  if (claim?.snapshot.agentPreset !== snapshot.agentPreset)
-                    return deny();
-                  assertSenderCurrent();
-                  active.throwIfAborted();
-                }
+                if (!delegated) return false;
+                const assertSenderCurrent = await delegated.lockSender(
+                  tx,
+                  active,
+                );
+                active.throwIfAborted();
+                const claim = await claimDEntryDelegatedEmployeeSessionRoot(
+                  tx,
+                  target,
+                  snapshot,
+                  delegated.operationId,
+                  delegated.birth,
+                );
+                if (claim?.snapshot.agentPreset !== snapshot.agentPreset)
+                  return deny();
+                assertSenderCurrent();
+                active.throwIfAborted();
+                return claim.fresh;
               },
             );
           },
@@ -400,8 +410,19 @@ export function createEmployeeSessionAuthority(
           mode === 'workbench' ? true : undefined,
         )
         .catch(async (error: unknown) => {
-          // A committed fixed claim survives so the original Guest can retry.
-          if (!dispatched && !delegatedOperationId) {
+          if (
+            delegated &&
+            freshDelegatedClaim &&
+            sendAuthorizationFailed &&
+            !writeAttempted
+          ) {
+            await recordUnsentDEntryDelegatedEmployeeSessionRoot(
+              target,
+              operationId,
+              snapshot,
+              delegated.birth,
+            );
+          } else if (!dispatched && !delegatedOperationId) {
             await releaseUnsentDEntryEmployeeSessionRoot(target, operationId);
           }
           throw error;

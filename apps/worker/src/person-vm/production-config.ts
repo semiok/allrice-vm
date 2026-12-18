@@ -36,7 +36,7 @@ function platformSetting(field: 'memoryMiB' | 'idleMs', value: unknown) {
   return fallback;
 }
 
-export function productionPlatformMemoryMiB(physicalBytes: unknown) {
+function productionPlatformMemoryMiB(physicalBytes: unknown) {
   return platformSetting(
     'memoryMiB',
     typeof physicalBytes === 'number'
@@ -382,8 +382,8 @@ const configuration = z
 
 export type ProductionHostConfiguration = z.infer<typeof configuration>;
 export type SealedIndustryVmPolicy = z.infer<typeof industryVm>;
-export function parseSealedAccountLaunch(value: unknown) {
-  return configuration.shape.native.shape.accountLaunch.parse(value);
+export function parseProductionHostConfiguration(value: unknown) {
+  return configuration.parse(value);
 }
 export class ProductionHostConfigurationUnavailable extends Error {
   constructor() {
@@ -406,7 +406,7 @@ export async function readProductionHostConfiguration(signal: AbortSignal) {
   try {
     const sealed = await readSealedPersonVmHostConfiguration(build, signal);
     if (!sealed) unavailable();
-    const value = configuration.parse(sealed.configuration);
+    const value = parseProductionHostConfiguration(sealed.configuration);
     const defaults = readPlatformPersonVmConfiguration();
     signal.throwIfAborted();
     const memoryMiB = value.memory.policy.physicalBytes / bytesPerMiB;

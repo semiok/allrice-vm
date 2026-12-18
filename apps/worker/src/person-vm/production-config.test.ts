@@ -43,7 +43,7 @@ vi.mock('@allrice/database', async () => ({
 }));
 import {
   ProductionHostConfigurationUnavailable,
-  parseSealedAccountLaunch,
+  parseProductionHostConfiguration,
   readProductionHostConfiguration,
 } from './production-config.ts';
 
@@ -386,6 +386,10 @@ describe('private production Host configuration', () => {
       { ...enabled, platform: 'linux' },
     ]) {
       await seal(withBudget(bad));
+      const sealedValue = JSON.parse(
+        await fs.readFile(join(root, '.local/person-vm-host.json'), 'utf8'),
+      ) as unknown;
+      expect(() => parseProductionHostConfiguration(sealedValue)).toThrow();
       await expect(
         readProductionHostConfiguration(signal()),
       ).rejects.toBeInstanceOf(ProductionHostConfigurationUnavailable);
@@ -1090,17 +1094,26 @@ describe('private production Host configuration', () => {
       validIndustryVm,
     );
     expect(
-      parseSealedAccountLaunch({
-        ...baseAccountLaunch,
-        industryVm: validIndustryVm,
-      }),
+      parseProductionHostConfiguration({
+        ...valid,
+        native: {
+          ...valid.native,
+          accountLaunch: { ...baseAccountLaunch, industryVm: validIndustryVm },
+        },
+      }).native.accountLaunch,
     ).toEqual(parsed.configuration.native.accountLaunch);
     expect(() =>
-      parseSealedAccountLaunch({
-        ...baseAccountLaunch,
-        workTemplate: {
-          ...baseAccountLaunch.workTemplate,
-          path: join(root, 'other/empty-work.ext4'),
+      parseProductionHostConfiguration({
+        ...valid,
+        native: {
+          ...valid.native,
+          accountLaunch: {
+            ...baseAccountLaunch,
+            workTemplate: {
+              ...baseAccountLaunch.workTemplate,
+              path: join(root, 'other/empty-work.ext4'),
+            },
+          },
         },
       }),
     ).toThrow();

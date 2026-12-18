@@ -10,6 +10,7 @@ import {
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
+  inspectUnconfirmedDEntryRoots,
   openDEntryAccountThread,
   observeDEntryChildBirth,
   readDEntryEmployeeSessionOrigin,
@@ -1077,6 +1078,77 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         return target;
       };
 
+      for (const competingRecovery of [false, true]) {
+        const target = await makeThread('Unsent fixed root');
+        const firstPrepared = gate();
+        const rejectFirst = gate();
+        const retryPrepared = gate();
+        const allowRetry = gate();
+        const creation = n.port.createAuthorized!;
+        const first = createEmployeeSessionAuthority({
+          ...n.port,
+          async createAuthorized(args, active, authorizeSend) {
+            firstPrepared.resolve();
+            await rejectFirst.promise;
+            return creation.call(this, args, active, authorizeSend);
+          },
+        });
+        const retry = createEmployeeSessionAuthority({
+          ...n.port,
+          async createAuthorized(args, active, authorizeSend) {
+            retryPrepared.resolve();
+            await allowRetry.promise;
+            return creation.call(this, args, active, authorizeSend);
+          },
+        });
+        const open = (
+          authority: typeof first,
+          proof = delegatedRoot(target.threadId),
+        ) => authority.open(context, host, target, signal, undefined, proof);
+        let revoked = false;
+        const firstAttempt = open(first, {
+          operationId: target.threadId,
+          lockSender: async () => () => {
+            if (revoked) throw Error('fixture sender revoked');
+          },
+        });
+        let recovery: ReturnType<typeof open> | undefined;
+        const unresolved = async () =>
+          (
+            await db.begin((tx) =>
+              inspectUnconfirmedDEntryRoots(tx, true, false),
+            )
+          ).some(({ thread_id }) => thread_id === target.threadId);
+        const createsBefore = n.create.mock.calls.length;
+        try {
+          await Promise.race([firstPrepared.promise, firstAttempt]);
+          if (competingRecovery) {
+            recovery = open(retry);
+            await Promise.race([retryPrepared.promise, recovery]);
+          }
+          revoked = true;
+          rejectFirst.resolve();
+          await expect(firstAttempt).rejects.toThrow('fixture sender revoked');
+          expect(n.create.mock.calls.length).toBe(createsBefore);
+          expect(await unresolved()).toBe(competingRecovery);
+          if (!recovery) {
+            recovery = open(retry);
+            await Promise.race([retryPrepared.promise, recovery]);
+            expect(await unresolved()).toBe(true);
+          }
+          allowRetry.resolve();
+          await expect(recovery).resolves.toMatchObject({
+            nativeSessionId: target.threadId,
+          });
+          expect(n.create.mock.calls.length).toBe(createsBefore + 1);
+          expect(await unresolved()).toBe(false);
+        } finally {
+          rejectFirst.resolve();
+          allowRetry.resolve();
+          await Promise.allSettled([firstAttempt, recovery]);
+        }
+      }
+
       // Case 1 (P1-1): Two SEPARATE authority instances (as in openWorkbenchRoot) race BEFORE
       // the first Guest create dispatch! Gate request 1 in ensurePreset before native.create runs,
       // launch request 2 concurrently on authority2 -> request 2 is immediately rejected by PG's
@@ -1297,6 +1369,14 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         'v2 delegated create ACK lost after Guest persisted',
       );
       expect(v2Creates).toBe(1);
+      expect(
+        await db.begin((tx) => inspectUnconfirmedDEntryRoots(tx, true, false)),
+      ).toContainEqual(
+        expect.objectContaining({
+          thread_id: v2Target.threadId,
+          vm_id: v2VmId,
+        }),
+      );
       vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
       const v2Recovered = await (async () => {
         try {

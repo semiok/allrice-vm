@@ -131,7 +131,7 @@ it('seals the release CLI against its own candidate Worker and private VM storag
     'apps/worker/dist/harness/dsh-native-release-check.js': `
       import { readSealedPersonVmReleaseStorage } from ${JSON.stringify(identityModule.href)};
       export async function checkNativeReleaseCandidate(primary, options) {
-        const checked = await readSealedPersonVmReleaseStorage(options.release);
+        const checked = await readSealedPersonVmReleaseStorage(options.release, ({ disk, lifecycle, native }) => ({ disk, lifecycle, native }));
         return { checked, stopped: options.phase === 'stopped' };
       }
     `,
