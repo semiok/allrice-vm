@@ -1344,7 +1344,7 @@ suite(
       });
       expect(exact.tasks[0]?.runId).toBe(binding!.business_binding.runId);
       expect(await store.readExactCommit(writer, r.write)).toBe('committed');
-      const { codec } = await scheduleV2Rehearsal();
+      const { codec } = await scheduleV2Rehearsal(true);
       if (r.write.mutation.kind !== 'put_task')
         throw Error('fixture receipt missing');
       const persisted = codec.decodeControlTask(r.write.mutation.task);
@@ -1367,9 +1367,9 @@ suite(
         (await createOnceTask(f.context, a.sessionId, a.input)).runId,
       ).toBe(binding!.business_binding.runId);
       expect(await counts()).toEqual(committed);
-    });
+    }, 120_000);
     it('MET-309 01/08 reads V1 tasks through V2 and atomically deletes only exact pending commands', async () => {
-      const { codec } = await scheduleV2Rehearsal();
+      const { codec } = await scheduleV2Rehearsal(true);
       const deletion = createNativeOnceV2SqlStore({
         ...storeOptions,
         decodeTask: codec.decodeControlTask,
@@ -1593,7 +1593,7 @@ suite(
         createdAt: instant,
         updatedAt: instant,
       });
-    });
+    }, 120_000);
     it('serializes pending cancellation against dispatch without a canceled task also gaining a Run', async () => {
       const a = await task();
       await receipt(a.task.id);

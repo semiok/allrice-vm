@@ -162,6 +162,10 @@ type V2Deletion = {
     >;
   };
 };
+type V2CalendarRetirement = Extract<
+  V2Deletion['write']['mutation'],
+  { kind: 'calendar' }
+>;
 interface NativeScheduleV2Boundary {
   codec: NativeScheduleV2Codec;
   /** Both facts come from the same primary snapshot under the Writer fence. */
@@ -170,6 +174,15 @@ interface NativeScheduleV2Boundary {
     pausedIds: readonly string[];
   }>;
   deletion: {
+    readCalendarRetirementBatch(
+      writer: NativeScheduleWriter,
+      retirements: readonly V2CalendarRetirement[],
+    ): Promise<
+      ReadonlyMap<
+        string,
+        Pick<V2CalendarRetirement, 'expectedArmVersion' | 'taskDigest'>
+      >
+    >;
     commitDeleteBatch(
       writer: NativeScheduleWriter,
       batch: readonly V2Deletion[],
@@ -997,6 +1010,7 @@ function createNativeScheduleController(
         !isDeepStrictEqual(task, value) ||
         task.record.id !== id ||
         task.record.title !== TITLE ||
+        // r1-exempt(own-text): The control Host supplies this fixed recurring task prompt.
         task.record.prompt !== PROMPT ||
         task.status !== 'active' ||
         c.sessionState !== 'ready' ||
@@ -1018,6 +1032,7 @@ function createNativeScheduleController(
           (receipt, index) =>
             ('prompt' in receipt &&
               receipt.prompt !== undefined &&
+              // r1-exempt(own-text): The receipt retains the fixed control Host prompt.
               receipt.prompt !== PROMPT) ||
             (index > 0 &&
               Date.parse(receipt.scheduledAt) <
@@ -1032,6 +1047,7 @@ function createNativeScheduleController(
       task.record.id !== id ||
       task.record.kind !== 'at' ||
       task.record.title !== TITLE ||
+      // r1-exempt(own-text): The control Host supplies this fixed one-shot task prompt.
       task.record.prompt !== PROMPT ||
       task.record.scheduledAt !== c.at ||
       (task.lastDelivery && task.lastDelivery.scheduledAt !== c.at) ||
@@ -1040,6 +1056,7 @@ function createNativeScheduleController(
           task.deliveryHistory.records.some(
             (receipt) =>
               receipt.scheduledAt !== c.at ||
+              // r1-exempt(own-text): The one-shot receipt echoes the control Host prompt.
               (receipt.prompt !== undefined && receipt.prompt !== PROMPT),
           ))) ||
       (task.lastDelivery
@@ -1084,31 +1101,16 @@ function createNativeScheduleController(
         ),
       );
       const accepted: (() => void)[] = [];
-      const writes: V2Deletion[] = [];
+      const plans: {
+        commandId: string | null;
+        mutation: V2Deletion['write']['mutation'];
+      }[] = [];
       for (const id of new Set(keys)) {
         let mutation: V2Deletion['write']['mutation'];
         let commandId: string | null;
         if (calendar?.hasTask(id)) {
           const retirement = calendar.retireMutation(id);
-          // A queued native delete can follow a receipt that advanced this
-          // arm. Read that exact arm without replacing the calendar tick's
-          // other prepared bindings. The bulk transaction still owns CAS.
-          const exact = await options.store.calendar!.readExactCalendarArm(
-            retirement.binding.arm.armId,
-            retirement.binding.arm.requestDigest,
-          );
-          if (
-            exact.state !== 'bound' ||
-            exact.arm.nativeTaskId !== id ||
-            exact.period.controlId !== retirement.mutation.controlId ||
-            exact.period.periodId !== retirement.mutation.periodId
-          )
-            return failure('binding_invalid');
-          mutation = {
-            ...retirement.mutation,
-            expectedArmVersion: exact.arm.snapshotVersion,
-            taskDigest: digest(exact.fullTask),
-          };
+          mutation = retirement.mutation;
           commandId = null;
           accepted.push(() => calendar.acceptedRetirement(retirement.binding));
         } else {
@@ -1128,12 +1130,31 @@ function createNativeScheduleController(
               update(g, live, { taskDeleted: true });
           });
         }
-        writes.push({
+        plans.push({ commandId, mutation });
+      }
+      if (!plans.length) return;
+      const retirements = plans.flatMap(({ mutation }) =>
+        mutation.kind === 'calendar' ? [mutation] : [],
+      );
+      // Native edits can wait behind receipts. Refresh the selected arms in
+      // one read without replacing the tick's other prepared bindings.
+      const snapshots = retirements.length
+        ? await deletion.readCalendarRetirementBatch(g.writer, retirements)
+        : undefined;
+      const writes = plans.map(({ commandId, mutation: planned }) => {
+        const mutation =
+          planned.kind === 'calendar'
+            ? {
+                ...planned,
+                ...(snapshots?.get(planned.retirementId) ??
+                  failure('binding_invalid')),
+              }
+            : planned;
+        return {
           commandId,
           write: { writeId: randomUUID(), digest: digest(mutation), mutation },
-        });
-      }
-      if (!writes.length) return;
+        };
+      });
       let result: 'committed' | 'rejected';
       try {
         result = await deletion.commitDeleteBatch(g.writer, writes);
@@ -1151,7 +1172,10 @@ function createNativeScheduleController(
         }
         result = 'committed';
       }
-      if (result !== 'committed') return failure('write_rejected');
+      if (result !== 'committed') {
+        quarantine(g, 'write_rejected');
+        return failure('write_rejected');
+      }
       for (const accept of accepted) accept();
     }
     return {
@@ -1809,6 +1833,7 @@ function createNativeScheduleController(
               ? !recurringRecordMatches(saved, c.rule)
               : saved.kind !== 'at' || saved.scheduledAt !== c.at) ||
             saved.title !== TITLE ||
+            // r1-exempt(own-text): Reconciliation verifies the Host's fixed task prompt.
             saved.prompt !== PROMPT
           )
             failure('task_invalid');
@@ -1820,6 +1845,7 @@ function createNativeScheduleController(
           saved.sessionId !== c.controlSessionId ||
           saved.status !== 'active' ||
           saved.title !== TITLE ||
+          // r1-exempt(own-text): Editing starts from the Host's fixed task prompt.
           saved.prompt !== PROMPT ||
           id === null ||
           c.taskDeleted ||
@@ -1850,6 +1876,7 @@ function createNativeScheduleController(
         if (
           changed.id !== id ||
           changed.title !== TITLE ||
+          // r1-exempt(own-text): The edited control task must retain the Host's fixed prompt.
           changed.prompt !== PROMPT ||
           !recurringRecordMatches(changed, c.rule) ||
           g.controls.get(c.controlId)?.nativeTaskId !== id

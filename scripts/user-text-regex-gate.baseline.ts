@@ -381,29 +381,6 @@ export const baseline: readonly BaselineEntry[] = [
     ],
   },
   {
-    file: 'apps/worker/src/native-schedule-once.ts',
-    owner: 'createNativeScheduleOnceController.commands',
-    kind: 'own-text',
-    use: '认出系统自己写入的定时控制占位任务（固定英文说明），不当业务任务执行',
-    sites: [
-      String.raw`=== "Synthetic schedule control only. Never execute business work."`,
-      String.raw`=== "Synthetic schedule control only. Never execute business work."`,
-      String.raw`=== "Synthetic schedule control only. Never execute business work."`,
-    ],
-  },
-  {
-    file: 'apps/worker/src/native-schedule-once.ts',
-    owner: 'createNativeScheduleOnceController.taskControl',
-    kind: 'own-text',
-    use: '认出系统自己写入的定时控制占位任务（固定英文说明），不当业务任务执行',
-    sites: [
-      String.raw`=== "Synthetic schedule control only. Never execute business work."`,
-      String.raw`=== "Synthetic schedule control only. Never execute business work."`,
-      String.raw`=== "Synthetic schedule control only. Never execute business work."`,
-      String.raw`=== "Synthetic schedule control only. Never execute business work."`,
-    ],
-  },
-  {
     file: 'apps/worker/src/reference-processing.ts',
     owner: 'processNextReference',
     kind: 'own-text',

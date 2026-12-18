@@ -48,6 +48,29 @@ import {
 const TITLE = 'AllRice once control',
   PROMPT = 'Synthetic schedule control only. Never execute business work.';
 
+it('rejects a V1 Schedule Domain before opening the V2 control Host', async () => {
+  const { codec } = await scheduleV2Rehearsal();
+  const { openNativeScheduleV2ControlHost } = await import(
+    new URL('../dsh/native-schedule-host-factory.mjs', import.meta.url).href
+  );
+  const Context = vi.fn();
+  await expect(
+    openNativeScheduleV2ControlHost(
+      {
+        source: {
+          loadModules: async () => ({
+            schedule: { scheduleDomain },
+            cordis: { Context },
+          }),
+        },
+      },
+      NativeScheduleOnceError,
+      codec,
+    ),
+  ).rejects.toMatchObject({ code: 'binding_invalid' });
+  expect(Context).not.toHaveBeenCalled();
+});
+
 it.each(['committed', 'unknown'] as const)(
   'MET-309 04/07/08 retains paused/ended through batch ACK %s',
   async (readback) => {
@@ -234,7 +257,13 @@ it.each(['committed', 'unknown'] as const)(
             pausedIds: controls.slice(0, 2).map((c) => c.nativeTaskId!),
           };
         },
-        deletion: { commitDeleteBatch: commit, readExactDeleteBatch: exact },
+        deletion: {
+          async readCalendarRetirementBatch() {
+            throw Error('unexpected calendar batch');
+          },
+          commitDeleteBatch: commit,
+          readExactDeleteBatch: exact,
+        },
       },
     );
     try {

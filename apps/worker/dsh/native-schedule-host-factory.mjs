@@ -492,7 +492,7 @@ export function createNativeScheduleV2HostOperations(service, ErrorClass) {
   };
 }
 
-function recurringTiming(rule, NativeScheduleOnceError) {
+export function recurringTiming(rule, NativeScheduleOnceError) {
   if (
     rule?.kind === 'every' &&
     Object.keys(rule).sort().join(',') === 'kind,seconds' &&

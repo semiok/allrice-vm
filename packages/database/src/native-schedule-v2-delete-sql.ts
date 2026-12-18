@@ -36,9 +36,13 @@ import {
   type createNativeScheduleControlSqlStore,
 } from './native-schedule-control-sql.ts';
 
+type CalendarRetirement = Extract<
+  NativeCalendarMutation,
+  { action: 'retire_task' }
+>;
 type DeleteMutation =
   | { kind: 'delete_task'; controlId: string; nativeTaskId: string }
-  | Extract<NativeCalendarMutation, { action: 'retire_task' }>;
+  | CalendarRetirement;
 
 export type NativeScheduleV2Deletion = {
   commandId: string | null; // null only for an immutable calendar retirement intent
@@ -168,6 +172,28 @@ export function createNativeScheduleV2DeleteSql(options: {
     epoch: writer.epoch,
     tokenDigest: nativeOnceDigest(writer.token),
   });
+
+  function calendarRows(tx: TransactionSql, retirementIds: string[]) {
+    return tx<
+      {
+        retirement_id: string;
+        record_digest: string;
+        period: unknown;
+        arm: unknown;
+      }[]
+    >`
+      select i.retirement_id, i.record_digest,
+        allrice_native_calendar_period_json(p) as period,
+        allrice_native_calendar_arm_json(a) as arm
+      from allrice_native_calendar_retirement_intents i
+      join allrice_native_calendar_arms a using (arm_id)
+      join allrice_native_calendar_periods p on p.period_id=a.period_id
+        and p.business_decision_id=i.decision_id
+      where p.partition_id=${partitionId} and i.retirement_id in ${tx(retirementIds)}
+        and a.native_task_id=i.native_task_id
+        and not exists (select 1 from allrice_native_calendar_retirements d
+          where d.retirement_id=i.retirement_id)`;
+  }
 
   async function exact(
     tx: TransactionSql,
@@ -312,6 +338,49 @@ export function createNativeScheduleV2DeleteSql(options: {
   }
 
   return {
+    /** A read-only snapshot of the selected, authorized retirement intents.
+     * Commit still verifies the active Writer, task and exact arm versions. */
+    async readCalendarRetirementBatch(
+      writer: NativeOnceWriter,
+      requested: readonly CalendarRetirement[],
+    ) {
+      if (
+        once ||
+        !options.calendarEnabled ||
+        writer.partitionId !== partitionId ||
+        requested.length === 0 ||
+        requested.length > 10_000
+      )
+        invalid();
+      const requests = new Map(requested.map((m) => [m.retirementId, m]));
+      if (requests.size !== requested.length) invalid();
+      return base.bounded(async (tx) => {
+        const rows = await calendarRows(tx, [...requests.keys()]);
+        if (rows.length !== requests.size) invalid();
+        return new Map(
+          rows.map((row) => {
+            const m = requests.get(row.retirement_id) ?? invalid();
+            const period = NativeCalendarPeriodSchema.parse(row.period);
+            const arm = NativeCalendarArmSchema.parse(row.arm);
+            if (
+              period.controlId !== m.controlId ||
+              period.periodId !== m.periodId ||
+              arm.armId !== m.armId ||
+              arm.nativeTaskId !== m.nativeTaskId ||
+              arm.taskSnapshot === null
+            )
+              invalid();
+            return [
+              row.retirement_id,
+              {
+                expectedArmVersion: arm.snapshotVersion,
+                taskDigest: nativeOnceDigest(arm.taskSnapshot),
+              },
+            ] as const;
+          }),
+        );
+      }, true);
+    },
     async readExactDeleteBatch(
       given: NativeOnceWriter,
       input: readonly NativeScheduleV2Deletion[],
@@ -369,29 +438,11 @@ export function createNativeScheduleV2DeleteSql(options: {
           );
           // Closed periods and retirement intents are immutable. Arm version
           // and task digest are checked here and again by the deferred PG fence.
-          const calendarRows = calendarIds.length
-            ? await tx<
-                {
-                  retirement_id: string;
-                  record_digest: string;
-                  period: unknown;
-                  arm: unknown;
-                }[]
-              >`
-            select i.retirement_id, i.record_digest,
-              allrice_native_calendar_period_json(p) as period,
-              allrice_native_calendar_arm_json(a) as arm
-            from allrice_native_calendar_retirement_intents i
-            join allrice_native_calendar_arms a using (arm_id)
-            join allrice_native_calendar_periods p on p.period_id=a.period_id
-              and p.business_decision_id=i.decision_id
-            where p.partition_id=${partitionId} and i.retirement_id in ${tx(calendarIds)}
-              and a.native_task_id=i.native_task_id
-              and not exists (select 1 from allrice_native_calendar_retirements d
-                where d.retirement_id=i.retirement_id)`
+          const candidates = calendarIds.length
+            ? await calendarRows(tx, calendarIds)
             : [];
           const byRetirement = new Map(
-            calendarRows.map((r) => [r.retirement_id, r]),
+            candidates.map((r) => [r.retirement_id, r]),
           );
           const common = {
             writer,
