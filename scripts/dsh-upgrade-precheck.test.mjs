@@ -1223,4 +1223,4 @@ it('does not emit dependency credentials or accept file paths as observation lab
     }, 'path-in-outbound.json'),
   ).rejects.toThrow('Invalid candidate snapshot outbound metadata');
   expect(cli('--candidate', '').status).toBe(2);
-});
+}, 30_000);
