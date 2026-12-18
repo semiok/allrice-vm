@@ -1732,6 +1732,98 @@ suite('U1 employee archive lifecycle', () => {
     }
   });
 
+  it.each([200, 404])(
+    'settles the second dispatched restore after a different dialog has reported denial (%i)',
+    async (status) => {
+      const f = await fixture({ sessionArchived: true });
+      const first = gate();
+      const second = gate();
+      const stale = gate();
+      try {
+        await f.page.evaluate(() => {
+          const app = document.createElement('div');
+          app.id = 'app';
+          const outcomes: unknown[] = [];
+          Object.defineProperty(
+            app,
+            Symbol.for('allrice:d-entry:reconnect-fence'),
+            {
+              value: {
+                begin: () => (outcome: unknown) => {
+                  outcomes.push(outcome);
+                  app.dataset.settled = JSON.stringify(outcomes);
+                },
+              },
+            },
+          );
+          document.body.append(app);
+        });
+        f.state.sessionWriteReply = async () => {
+          if (f.state.sessionWrites.length === 1) {
+            await first.promise;
+            return json({}, 403);
+          }
+          await second.promise;
+          return status === 200 ? undefined : json({}, status);
+        };
+        const previous = await f.openArchive();
+        await f.restoreSession(previous);
+        await expect.poll(() => f.state.sessionWrites.length).toBe(1);
+        await previous
+          .getByRole('button', { name: '关闭归档', exact: true })
+          .click();
+        await previous.waitFor({ state: 'hidden' });
+        const dialog = await f.openArchive();
+        await f.restoreSession(dialog);
+        await expect.poll(() => f.state.sessionWrites.length).toBe(2);
+        const alert = dialog.getByRole('alert');
+        first.release();
+        await alert
+          .filter({ hasText: '没有权限，如需使用请联系管理员' })
+          .waitFor();
+        await expect
+          .poll(() => f.page.locator('#app').getAttribute('data-settled'))
+          .toBe('[true]');
+        expect(await dialog.getByRole('tree').count()).toBe(0);
+        if (status === 404) {
+          f.state.sessionReply = async () => {
+            await stale.promise;
+            return undefined;
+          };
+          await dialog
+            .getByRole('button', { name: '重新加载会话列表' })
+            .click();
+          await expect.poll(() => f.state.sessionReads.length).toBe(3);
+          const aborted = f.page.waitForEvent('requestfailed', {
+            predicate: (request) =>
+              new URL(request.url()).pathname === '/api/v1/sessions',
+            timeout: 4000,
+          });
+          second.release();
+          const [request] = await Promise.all([
+            aborted,
+            alert.filter({ hasText: '内容不存在或已删除' }).waitFor(),
+          ]);
+          expect(request.failure()?.errorText).toContain('ERR_ABORTED');
+          stale.release();
+        } else {
+          second.release();
+        }
+        await expect
+          .poll(() => f.page.locator('#app').getAttribute('data-settled'))
+          .toBe('[true,true]');
+        expect(await dialog.getByRole('tree').count()).toBe(0);
+        expect(await alert.count()).toBe(1);
+        expect(f.state.sessionReads).toHaveLength(status === 404 ? 3 : 2);
+      } finally {
+        first.release();
+        second.release();
+        stale.release();
+        await f.close();
+      }
+    },
+  );
+
   it('does not reuse rows or pending reads when the viewer signs in again in the same workspace', async () => {
     const f = await fixture({ loginScope: true, sessionArchived: true });
     const oldRead = gate();

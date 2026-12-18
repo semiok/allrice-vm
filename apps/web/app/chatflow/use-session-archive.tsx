@@ -618,12 +618,16 @@ export function useSessionArchive({
     if (archived)
       setArchiving((old) => new Map(old).set(sessionId, documentScope));
     setError('');
+    const sameContext = () =>
+      !lifetime?.aborted && currentDocument.current === documentScope;
     const current = () =>
-      !lifetime?.aborted &&
-      currentScope.current === scope &&
-      currentDocument.current === documentScope &&
-      accessEpoch.current === epoch &&
-      pending.current.get(sessionId) === operation;
+      sameContext() && pending.current.get(sessionId) === operation;
+    // Revocation fences presentation, not the receipt of a dispatched write.
+    // A later denial still has to invalidate reads started after an earlier one.
+    const canPublishAfterWrite = () =>
+      sameContext() && accessEpoch.current === epoch;
+    const canPublish = () =>
+      canPublishAfterWrite() && pending.current.get(sessionId) === operation;
     const matches = (session?: Session): session is Session =>
       session?.id === sessionId &&
       Boolean(session.archivedAt) === archived &&
@@ -650,13 +654,13 @@ export function useSessionArchive({
             }),
           }));
         if (!current()) return;
-        acceptSessionChangeReply?.(response);
         confirmed = response.status >= 400 && response.status < 500;
         if (includeArchivedEmployeeHistory && rejectAccess(response.status))
           return;
+        acceptSessionChangeReply?.(response);
         if (response.status === 409) {
           const body = await response.json();
-          if (!current()) return;
+          if (!canPublish()) return;
           if (body.error?.code === 'SESSION_ACTIVE') {
             setRequest({
               sessionId,
@@ -687,9 +691,9 @@ export function useSessionArchive({
           signal: lifetime,
         });
         if (!current()) return;
-        acceptSessionChangeReply?.(receipt);
         if (includeArchivedEmployeeHistory && rejectAccess(receipt.status))
           return;
+        acceptSessionChangeReply?.(receipt);
         const { history } = await readJson<{ history?: { session?: Session } }>(
           receipt,
           {
@@ -701,7 +705,8 @@ export function useSessionArchive({
         session = history.session;
       }
       confirmed = true;
-      if (handedOff || !current() || applyReceipt?.(session) === false) return;
+      if (handedOff || !canPublish() || applyReceipt?.(session) === false)
+        return;
       if (activeRead.current === readKey) invalidateReads();
       setPage((old) =>
         old?.key === readKey
@@ -730,19 +735,16 @@ export function useSessionArchive({
         });
       if (entry) {
         void Promise.resolve()
-          .then(() => !applyReceipt && onUpdated(session))
+          .then(
+            () => canPublishAfterWrite() && !applyReceipt && onUpdated(session),
+          )
           .then(() => {
-            if (
-              !lifetime?.aborted &&
-              currentDocument.current === documentScope &&
-              accessEpoch.current === epoch
-            )
-              void load();
+            if (canPublishAfterWrite()) void load();
           })
           .catch(() => {});
       } else {
         await onUpdated(session);
-        if (current()) await load();
+        if (canPublish()) await load();
       }
     } finally {
       settle?.(confirmed);
@@ -763,9 +765,14 @@ export function useSessionArchive({
     employeeId?: string,
     displayTitle?: string,
   ) => {
+    const epoch = accessEpoch.current;
     void mutate(id, archived, false, employeeId, displayTitle).catch(
       (cause) => {
-        if (!lifetime?.aborted && currentScope.current === scope)
+        if (
+          !lifetime?.aborted &&
+          currentDocument.current === documentScope &&
+          accessEpoch.current === epoch
+        )
           setError(cause instanceof Error ? cause.message : '归档操作失败');
       },
     );
@@ -781,8 +788,8 @@ export function useSessionArchive({
     const current = () =>
       !lifetime?.aborted &&
       currentDocument.current === documentScope &&
-      accessEpoch.current === epoch &&
       pending.current.get(id) === operation;
+    const canPublish = () => current() && accessEpoch.current === epoch;
     setEditing(id);
     setError('');
     let settle: ReturnType<typeof beginEmployeePageWrite>;
@@ -798,10 +805,10 @@ export function useSessionArchive({
         body: JSON.stringify(update),
       });
       if (!current()) return false;
-      acceptSessionChangeReply?.(response);
       confirmed = response.status >= 400 && response.status < 500;
       if (includeArchivedEmployeeHistory && rejectAccess(response.status))
         return false;
+      acceptSessionChangeReply?.(response);
       const result = await readJson<{ session: Session }>(response, {
         onAuthenticationRequired,
       });
@@ -811,14 +818,14 @@ export function useSessionArchive({
         (update.pinned === undefined ||
           Boolean(result.session.pinnedAt) === update.pinned);
       if (!confirmed) throw new Error('工作记录响应无效，请重试');
-      if (!current()) return false;
+      if (!canPublish()) return false;
       if (activeRead.current === readKey) invalidateReads();
       const change =
         update.title === undefined ? undefined : { title: update.title };
       if (applyReceipt) {
         if (!applyReceipt(result.session, change)) return true;
       } else await onUpdated(result.session, change);
-      if (!current()) return false;
+      if (!canPublish()) return false;
       setPage((old) =>
         old?.key === readKey
           ? {
@@ -832,7 +839,7 @@ export function useSessionArchive({
       await load();
       return true;
     } catch (cause) {
-      if (current())
+      if (canPublish())
         setError(
           cause instanceof Error
             ? cause.message
