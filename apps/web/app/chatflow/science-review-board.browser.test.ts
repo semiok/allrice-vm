@@ -1979,6 +1979,8 @@ integration(
       const page = await browser.newPage();
       const reads: string[] = [];
       const revokedMemberships: string[] = [];
+      const enteredVersionRefresh = deferred<void>();
+      const releaseVersionRefresh = deferred<void>();
       page.on('request', (request) => {
         const { pathname } = new URL(request.url());
         if (
@@ -2006,6 +2008,36 @@ integration(
           .getByRole('button', { name: /LiFePO4 倍率充放电曲线 · v2/ })
           .click();
         await page.getByRole('button', { name: 'v1', exact: true }).click();
+        const seriesPath = '/science/bundles/' + figSeries;
+        const pinnedVersion = () =>
+          page.waitForResponse((response) => {
+            const url = new URL(response.url());
+            return (
+              url.pathname.endsWith(seriesPath) &&
+              url.searchParams.get('versionId') === figureV1Id
+            );
+          });
+        await page.route(`**${seriesPath}?*`, async (route) => {
+          if (new URL(route.request().url()).searchParams.has('versionId'))
+            return route.continue();
+          enteredVersionRefresh.resolve();
+          await releaseVersionRefresh.promise;
+          const response = await route.fetch();
+          const series = await response.json();
+          // Simulate the old version falling out of the latest-version window.
+          await route.fulfill({
+            response,
+            json: {
+              ...series,
+              versions: series.versions.filter(
+                ({ versionId }: { versionId: string }) =>
+                  versionId !== figureV1Id,
+              ),
+            },
+          });
+        });
+        await page.getByRole('button', { name: '刷新科研评审板' }).click();
+        await enteredVersionRefresh.promise;
         await page.getByRole('button', { name: '坐标表单' }).click();
         const form = page.getByRole('region', { name: '新建锚定批注表单' });
         await form
@@ -2019,6 +2051,10 @@ integration(
             );
         const original = await values();
         expect(original).toContain('暂存对这张原图的批注');
+        const repinnedVersion = pinnedVersion();
+        releaseVersionRefresh.resolve();
+        expect((await repinnedVersion).ok()).toBe(true);
+        expect(await values()).toEqual(original);
         const mentions = page.getByRole('button', { name: '读取科研提及' });
         await mentions.click();
         await page.getByText('科研提及：材料科研', { exact: true }).waitFor();
@@ -2030,11 +2066,7 @@ integration(
         await page.getByText('科研提及：无', { exact: true }).waitFor();
         expect(reads).toEqual(beforeDialog);
         await page.clock.setFixedTime(new Date(now + 21_000));
-        const reread = page.waitForResponse((response) =>
-          new URL(response.url()).pathname.endsWith(
-            '/science/bundles/' + figSeries,
-          ),
-        );
+        const reread = pinnedVersion();
         await page.getByRole('button', { name: '关闭测试员工详情' }).click();
         const resumed = await reread;
         expect(resumed.ok()).toBe(true);
@@ -2090,6 +2122,7 @@ integration(
           reads.filter((path) => path.includes('/industry-packs')),
         ).toEqual(beforeRevocation);
       } finally {
+        releaseVersionRefresh.resolve();
         await page.close();
         if (revokedMemberships.length)
           await fixture.db`update allrice_memberships set active=true

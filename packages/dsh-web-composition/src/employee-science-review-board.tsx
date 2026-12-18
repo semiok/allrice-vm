@@ -2644,7 +2644,10 @@ function ScienceReviewBoardContent({
     (ComposerDraftState & { versionId: string }) | null
   >(null);
   const editingVersion = useRef<string | undefined>(undefined);
-  editingVersion.current = editing?.versionId;
+  const clearComposerDraft = useCallback(() => {
+    editingVersion.current = undefined;
+    setComposerDraft(null);
+  }, []);
   const [composerBusy, setComposerBusy] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
 
@@ -2708,36 +2711,39 @@ function ScienceReviewBoardContent({
     );
   });
 
-  const handleClientError = useCallback((err: unknown) => {
-    if (revoked.current) return;
-    if (err instanceof DOMException && err.name === 'AbortError') return;
-    if (err instanceof ScienceReviewBoardClientError) {
-      const itemRevoked = err.accessLoss === 'item';
-      const scopeRevoked =
-        !itemRevoked &&
-        (err.status === 401 || err.status === 403 || err.accessLoss !== null);
-      if (scopeRevoked || itemRevoked || err.status === 404) {
-        setLoadingList(false);
-        setListData(null);
-        setBundles([]);
-        setNextCursor(null);
-        setSelectedSeriesId(null);
-        setSeriesData(null);
-        setComposerDraft(null);
+  const handleClientError = useCallback(
+    (err: unknown) => {
+      if (revoked.current) return;
+      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (err instanceof ScienceReviewBoardClientError) {
+        const itemRevoked = err.accessLoss === 'item';
+        const scopeRevoked =
+          !itemRevoked &&
+          (err.status === 401 || err.status === 403 || err.accessLoss !== null);
+        if (scopeRevoked || itemRevoked || err.status === 404) {
+          setLoadingList(false);
+          setListData(null);
+          setBundles([]);
+          setNextCursor(null);
+          setSelectedSeriesId(null);
+          setSeriesData(null);
+          clearComposerDraft();
+        }
+        if (scopeRevoked) {
+          revoked.current = true;
+          onAccessLostRef.current?.(
+            err.accessLoss ?? (err.status === 401 ? 'login' : 'unavailable'),
+          );
+        }
+        setBoardError(err.message);
+        return;
       }
-      if (scopeRevoked) {
-        revoked.current = true;
-        onAccessLostRef.current?.(
-          err.accessLoss ?? (err.status === 401 ? 'login' : 'unavailable'),
-        );
-      }
-      setBoardError(err.message);
-      return;
-    }
-    setBoardError(
-      err instanceof Error ? err.message : '加载科研评审板失败，请稍后重试。',
-    );
-  }, []);
+      setBoardError(
+        err instanceof Error ? err.message : '加载科研评审板失败，请稍后重试。',
+      );
+    },
+    [clearComposerDraft],
+  );
 
   useLayoutEffect(
     () =>
@@ -2813,20 +2819,35 @@ function ScienceReviewBoardContent({
     }
     const controller = new AbortController();
     setLoadingSeries(seriesDataRef.current?.seriesId !== selectedSeriesId);
-    const pendingSeries = cache.readSeries(
-      scopeRef.current,
-      selectedSeriesId,
-      controller.signal,
-      {
-        ...(threadId ? { threadId } : {}),
-        versionId: editingVersion.current ?? requestedVersion,
-        bypassCache: warm || reloadNonce > 0,
-      },
-    );
-    const authority = cache.getScopeSignal();
-    void pendingSeries
-      .then((res) => {
+    const seriesId = selectedSeriesId;
+    async function loadSeries() {
+      let requested = editingVersion.current ?? requestedVersion;
+      while (!controller.signal.aborted) {
+        const pending = cache.readSeries(
+          scopeRef.current,
+          seriesId,
+          controller.signal,
+          {
+            ...(threadId ? { threadId } : {}),
+            versionId: requested,
+            bypassCache: warm || reloadNonce > 0,
+          },
+        );
+        const authority = cache.getScopeSignal();
+        const res = await pending;
         if (controller.signal.aborted || authority.aborted) return;
+        const editingId = editingVersion.current;
+        if (
+          editingId &&
+          !res.versions.some(({ versionId }) => versionId === editingId)
+        ) {
+          // Editing can start while the refresh is still reading the version
+          // window. Keep the shown snapshot until the edited version is read.
+          if (requested === editingId)
+            throw new Error('暂时无法核对批注所用的图谱版本。');
+          requested = editingId;
+          continue;
+        }
         setSeriesData(res);
         const ascending = [...res.versions].sort(
           (a, b) => a.version - b.version,
@@ -2836,6 +2857,7 @@ function ScienceReviewBoardContent({
         const previous =
           ascending.length >= 2 ? ascending[ascending.length - 2] : null;
         setActiveVersionId((prev) => {
+          if (editingId) return editingId;
           if (prev && ascending.some((v) => v.versionId === prev)) {
             return prev;
           }
@@ -2851,7 +2873,10 @@ function ScienceReviewBoardContent({
           }
           return previous?.versionId ?? null;
         });
-      })
+        return;
+      }
+    }
+    void loadSeries()
       .catch((error) => {
         if (!controller.signal.aborted) handleClientError(error);
       })
@@ -3006,6 +3031,7 @@ function ScienceReviewBoardContent({
           : null;
       composerReturnFocusRef.current = triggerElement ?? activeEl;
       setComposerError(null);
+      editingVersion.current = versionId;
       setComposerDraft({ ...draft, versionId });
     },
     [],
@@ -3061,7 +3087,7 @@ function ScienceReviewBoardContent({
   };
 
   const closeComposerAndRestoreFocus = useCallback(() => {
-    setComposerDraft(null);
+    clearComposerDraft();
     setComposerError(null);
     const target = composerReturnFocusRef.current ?? formTriggerRef.current;
     composerReturnFocusRef.current = null;
@@ -3070,7 +3096,7 @@ function ScienceReviewBoardContent({
     } else {
       formTriggerRef.current?.focus();
     }
-  }, []);
+  }, [clearComposerDraft]);
 
   const handleSaveAnnotation = async () => {
     if (!readable || !activeVersion || !composerDraft || composerBusy) return;
@@ -3106,7 +3132,7 @@ function ScienceReviewBoardContent({
         action.controller.signal,
       );
       if (!action.isCurrent()) return;
-      setComposerDraft(null);
+      clearComposerDraft();
       setStatusNotice({
         tone: 'neutral',
         title: '批注已保存',
@@ -3289,7 +3315,7 @@ function ScienceReviewBoardContent({
               onClick={() => {
                 setSelectedSeriesId(item.seriesId);
                 setActiveVersionId(item.latestVersionId);
-                setComposerDraft(null);
+                clearComposerDraft();
               }}
             >
               <span className={css.bundleChipText} title={item.title}>
@@ -3330,7 +3356,7 @@ function ScienceReviewBoardContent({
                 aria-pressed={ver.versionId === activeVersion.versionId}
                 onClick={() => {
                   setActiveVersionId(ver.versionId);
-                  setComposerDraft(null);
+                  clearComposerDraft();
                 }}
               >
                 v{ver.version}
