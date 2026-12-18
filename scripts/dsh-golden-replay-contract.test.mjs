@@ -88,6 +88,49 @@ it('preserves measurements from a missing registration and blocks that report', 
   ]);
 });
 
+it('requires each case to observe its minimum even when another case supplies enough observations', () => {
+  const checked = {
+    ...contract,
+    minimumChecked: { [metric]: { sources: { [check.id]: [2, 2] } } },
+  };
+  const parked = proof('parked-question');
+  const answered = proof('answered-question');
+  answered.meta.dshGoldenReplay[metric].checked = 3;
+  const partial = evaluateReplay(root, checked, evidence(parked, answered));
+  expect(partial.complete).toBe(false);
+  expect(partial.zeroLoss[metric]).toBeNull();
+  expect(partial.insufficientObservations).toEqual([
+    { metric, test: parked.fullName, checked: 1, minimum: 2 },
+  ]);
+
+  // A confirmed duplicate on the last probe must survive incomplete evidence.
+  answered.meta.dshGoldenReplay[metric].count = 1;
+  expect(
+    evaluateReplay(root, checked, evidence(parked, answered)).zeroLoss[metric],
+  ).toBe(1);
+
+  parked.meta.dshGoldenReplay[metric].checked = 2;
+  answered.meta.dshGoldenReplay[metric].count = 0;
+  const newerParked = proof('parked-question', 'passed', 0, 'contract-2');
+  const newerAnswered = proof('answered-question', 'passed', 0, 'contract-2');
+  const scoped = {
+    ...checked,
+    checks: [
+      { ...check, suites: [parked.ancestorTitles, newerParked.ancestorTitles] },
+    ],
+    minimumChecked: {
+      [metric]: { ...checked.minimumChecked[metric], corpus: 'contract-1' },
+    },
+  };
+  expect(
+    evaluateReplay(
+      root,
+      scoped,
+      evidence(parked, answered, newerParked, newerAnswered),
+    ).complete,
+  ).toBe(true);
+});
+
 it('requires both corpus instances and rejects a same-title test in another suite', () => {
   const suites = ['contract-1', 'contract-2'].map(
     (corpus) => proof('parked-question', 'passed', 0, corpus).ancestorTitles,

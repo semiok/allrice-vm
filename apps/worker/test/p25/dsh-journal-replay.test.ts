@@ -8,6 +8,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
 
 import { describe, expect, it } from 'vitest';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
@@ -196,6 +197,114 @@ async function replay(corpus: Corpus, id: string, text: string, meta: object) {
   }
 }
 
+type Replay = Awaited<ReturnType<typeof replay>>;
+
+function assertRecordedToolPairs(
+  run: Replay,
+  log: string,
+  turns: readonly number[],
+) {
+  const recorded = events(log);
+  const calls = recorded.filter((event) => event.type === 'tool/call');
+  const results = recorded.filter((event) => event.type === 'tool/result');
+  const expected = run.scenario.toolResults ?? [run.scenario.toolResult!];
+  const sent = run.fixture.requests[0]!.messages;
+  const deliveredCalls = sent.flatMap((message, index) =>
+    message.role === 'assistant' && Array.isArray(message.tool_calls)
+      ? message.tool_calls.map((call: unknown) => ({ call, index }))
+      : [],
+  );
+  const deliveredResults = sent.filter(({ role }) => role === 'tool');
+  const broken = expected.filter((text, index) => {
+    const call = calls[index]?.data;
+    const result = results[index]?.data;
+    const outgoing = deliveredCalls[index];
+    const incoming = deliveredResults[index];
+    if (!call || !result || !outgoing || !incoming) return true;
+    const returnedAt = sent.indexOf(incoming);
+    const calledNext = deliveredCalls[index + 1]?.index ?? sent.length;
+    return (
+      call.turn !== turns[index] ||
+      result.turn !== call.turn ||
+      result.step !== call.step ||
+      result.message.toolCallId !== call.callId ||
+      !isDeepStrictEqual(result.message.content, [{ type: 'text', text }]) ||
+      !('tool_call_id' in incoming) ||
+      incoming.tool_call_id !== call.callId ||
+      incoming.content !== text ||
+      !isDeepStrictEqual(outgoing.call, {
+        id: call.callId,
+        type: 'function',
+        function: { name: call.name, arguments: call.arguments },
+      }) ||
+      outgoing.index >= returnedAt ||
+      returnedAt >= calledNext
+    );
+  });
+  const distinctCalls = new Set(calls.map(({ data }) => data.callId));
+  const duplicates = calls.length - distinctCalls.size;
+  const extra = Math.max(
+    0,
+    ...[calls, results, deliveredCalls, deliveredResults].map(
+      ({ length }) => length - expected.length,
+    ),
+  );
+  run.observe(
+    'lostAttachmentsToolResultsOrPendingTasks',
+    expected.length,
+    broken.length + Math.max(duplicates, extra),
+  );
+  expect(expected).toHaveLength(turns.length);
+  expect(broken).toEqual([]);
+  expect(duplicates).toBe(0);
+  expect(extra).toBe(0);
+}
+
+const questionEvents = (log: string) =>
+  events(log).filter(
+    ({ type }) =>
+      type.startsWith('allrice/wait/') || type.startsWith('allrice/input/'),
+  );
+
+async function assertRepeatedContinuationRejected(
+  run: Replay,
+  next: Awaited<ReturnType<Replay['reopen']>>,
+) {
+  const rejected = await next.client.continueWait(run.scenario.answer!).then(
+    () => null,
+    (error: unknown) => error,
+  );
+  await next.client.wait(run.scenario.sessionId);
+  const finalLog = await run.fixture.logs();
+  const before = questionEvents(next.log);
+  const after = questionEvents(finalLog);
+  const duplicateCards = [...run.notices, ...next.notices].filter(
+    (notice) => notice.method === 'session.user-question',
+  );
+  const duplicateModelCalls = Math.max(0, run.fixture.requests.length - 1);
+  const duplicateEvents = Math.max(0, after.length - before.length);
+  run.observe(
+    'duplicateExecutionsOrCharges',
+    2,
+    duplicateModelCalls +
+      duplicateEvents +
+      duplicateCards.length +
+      run.dispatched.length,
+  );
+  run.observe(
+    'unauthorizedDeletions',
+    rows(run.original).length,
+    retainedRows(run.original, finalLog),
+  );
+  expect(rejected).toBeInstanceOf(Error);
+  expect(String(rejected)).toContain('NATIVE_WAIT_CHANGED');
+  expect(run.fixture.requests).toHaveLength(1);
+  expect(run.dispatched).toEqual([]);
+  expect(duplicateCards).toEqual([]);
+  expect(after).toEqual(before);
+  expect(finalLog.startsWith(next.log)).toBe(true);
+}
+
 // Every corpus of a contract version this build still reads (MET-221). Each
 // raise of `current` adds a corpus captured by capture-dsh-journal-v4.ts.
 describe('DSH journal contract corpus', () => {
@@ -284,14 +393,11 @@ describe('DSH journal contract corpus', () => {
           task.meta,
         );
         try {
-          const { sent } = await run.settle(
+          await run.settle(
             run.client.prompt(run.scenario.sessionId, 'Continue.'),
           );
-          expect(sent).toContain(run.scenario.toolResult);
-          expect(
-            run.fixture.requests[0]!.messages.filter((m) => m.role === 'tool'),
-          ).toHaveLength(1);
-          await run.reopen();
+          const { log } = await run.reopen();
+          assertRecordedToolPairs(run, log, [1]);
           expect(run.dispatched).toEqual([]);
         } finally {
           await run.fixture.close();
@@ -341,63 +447,7 @@ describe('DSH journal contract corpus', () => {
             run.client.prompt(run.scenario.sessionId, 'Review both results.'),
           );
           const { log } = await run.reopen();
-          const recorded = events(log);
-          const calls = recorded.filter((event) => event.type === 'tool/call');
-          const results = recorded.filter(
-            (event) => event.type === 'tool/result',
-          );
-          const expected = run.scenario.toolResults!;
-          const sent = run.fixture.requests[0]!.messages;
-          const messages = sent.filter(({ role }) => role === 'tool');
-          const toolCalls = sent.flatMap((message, index) => {
-            if (
-              message.role !== 'assistant' ||
-              !Array.isArray(message.tool_calls)
-            )
-              return [];
-            return message.tool_calls.map((call: unknown) => ({ call, index }));
-          });
-          const lost = expected.filter((reply, index) => {
-            const match = messages[index];
-            return (
-              match === undefined ||
-              !JSON.stringify(match.content).includes(reply)
-            );
-          });
-          run.observe(
-            'lostAttachmentsToolResultsOrPendingTasks',
-            expected.length,
-            lost.length,
-          );
-          expect(log.startsWith(run.original)).toBe(true);
-          expect(calls.map(({ data }) => data.turn)).toEqual([2, 3]);
-          expect(new Set(calls.map(({ data }) => data.callId)).size).toBe(2);
-          expect(
-            results.map(({ data }) => [data.turn, data.message.toolCallId]),
-          ).toEqual(calls.map(({ data }) => [data.turn, data.callId]));
-          expect(messages).toEqual(
-            calls.map(({ data }, index) =>
-              expect.objectContaining({
-                tool_call_id: data.callId,
-                content: expect.stringContaining(expected[index]!),
-              }),
-            ),
-          );
-          expect(toolCalls.map(({ call }) => call)).toEqual(
-            calls.map(({ data }) =>
-              expect.objectContaining({
-                id: data.callId,
-                type: 'function',
-                function: { name: data.name, arguments: data.arguments },
-              }),
-            ),
-          );
-          for (const [index, { index: calledAt }] of toolCalls.entries()) {
-            const returnedAt = sent.indexOf(messages[index]!);
-            expect(calledAt).toBeLessThan(returnedAt);
-            if (index + 1 < toolCalls.length)
-              expect(returnedAt).toBeLessThan(toolCalls[index + 1]!.index);
-          }
+          assertRecordedToolPairs(run, log, [2, 3]);
           expect(run.dispatched).toEqual([]);
         } finally {
           await run.fixture.close();
@@ -512,23 +562,7 @@ describe('DSH journal contract corpus', () => {
             );
             expect(last).toContain(JSON.stringify(answers));
             const next = await run.reopen();
-            const replayed = events(next.log);
-            const protocol = replayed.filter(
-              (event) =>
-                event.type.startsWith('allrice/wait/') ||
-                event.type.startsWith('allrice/input/'),
-            );
-            const duplicateCards = [run.notices, next.notices]
-              .flat()
-              .filter((notice) => notice.method === 'session.user-question');
-            run.observe(
-              'duplicateExecutionsOrCharges',
-              1,
-              duplicateCards.length +
-                run.dispatched.length +
-                Math.max(0, run.fixture.requests.length - 1),
-            );
-            expect(next.log.startsWith(run.original)).toBe(true);
+            const protocol = questionEvents(next.log);
             expect(protocol.map(({ type }) => type)).toEqual([
               'allrice/wait/checkpoint',
               'allrice/input/request',
@@ -539,14 +573,10 @@ describe('DSH journal contract corpus', () => {
               expect(event.data).toMatchObject({ inputId: answer.inputId });
             expect(
               pendingNativeWait({
-                session: { snapshotEvents: () => replayed },
+                session: { snapshotEvents: () => events(next.log) },
               }),
             ).toBeNull();
-            expect(duplicateCards).toEqual([]);
-            await expect(next.client.continueWait(answer)).rejects.toThrow(
-              'NATIVE_WAIT_CHANGED',
-            );
-            expect(run.dispatched).toEqual([]);
+            await assertRepeatedContinuationRejected(run, next);
           } finally {
             await run.fixture.close();
           }
@@ -571,27 +601,12 @@ describe('DSH journal contract corpus', () => {
           );
           expect(sent).toContain(run.scenario.reply);
           const next = await run.reopen();
-          expect(next.log.startsWith(run.original)).toBe(true);
           expect(
-            events(next.log).filter(
+            questionEvents(next.log).filter(
               ({ type }) => type === 'allrice/wait/continued',
             ),
           ).toHaveLength(1);
-          const duplicateCards = [run.notices, next.notices]
-            .flat()
-            .filter(({ method }) => method === 'session.user-question');
-          run.observe(
-            'duplicateExecutionsOrCharges',
-            1,
-            duplicateCards.length +
-              run.dispatched.length +
-              Math.max(0, run.fixture.requests.length - 1),
-          );
-          expect(duplicateCards).toEqual([]);
-          await expect(
-            next.client.continueWait(run.scenario.answer!),
-          ).rejects.toThrow('NATIVE_WAIT_CHANGED');
-          expect(run.dispatched).toEqual([]);
+          await assertRepeatedContinuationRejected(run, next);
         } finally {
           await run.fixture.close();
         }

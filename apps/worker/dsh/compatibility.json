@@ -662,6 +662,7 @@
         "old-wait-worker-active"
       ],
       "lostAttachmentsToolResultsOrPendingTasks": [
+        "journal-replay-tool",
         "attachment-reopen",
         "attachment-original-and-reference",
         "attachment-preview",
@@ -745,6 +746,7 @@
         "old-wait-worker-active"
       ],
       "lostAttachmentsToolResultsOrPendingTasks": [
+        "journal-replay-tool",
         "multi-turn-tool-reopen",
         "attachment-reopen",
         "journal-replay-control-once"

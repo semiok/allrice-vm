@@ -154,7 +154,22 @@ export async function readReplayContract(root, compatibility, legacyIds = []) {
       refs.every((id) => contract.zeroLossChecks[key].includes(id)),
       `unbound observations for ${key}`,
     );
-  return { ...contract, checks: [...checks.values()] };
+  for (const [metric, { corpus, sources }] of Object.entries(
+    minimum.minimumChecked,
+  ))
+    for (const [id, counts] of Object.entries(sources))
+      assert.ok(
+        contract.observations[metric]?.includes(id) &&
+          (!corpus || (corpora.includes(corpus) && checks.get(id).corpus)) &&
+          counts.length === names(checks.get(id)).length &&
+          counts.every((count) => Number.isSafeInteger(count) && count > 0),
+        `invalid replay observation minimum for ${metric} in ${id}`,
+      );
+  return {
+    ...contract,
+    checks: [...checks.values()],
+    minimumChecked: minimum.minimumChecked,
+  };
 }
 
 const resultPath = (root, file) => relative(root, file).split(sep).join('/');
@@ -218,6 +233,7 @@ export function evaluateReplay(root, contract, reports) {
     );
 
   const collected = suites.flatMap((suite) => suite.assertionResults);
+  const insufficientObservations = [];
   const unexpectedObservations = collected.flatMap((test) =>
     Object.keys(test.meta?.dshGoldenReplay ?? {})
       .filter((metric) => !Object.hasOwn(contract.zeroLossChecks, metric))
@@ -227,7 +243,24 @@ export function evaluateReplay(root, contract, reports) {
     Object.entries(contract.zeroLossChecks).map(([metric, refs]) => {
       const evidence = refs.map((id) => byId.get(id));
       const sources = contract.observations[metric].map((id) => byId.get(id));
-      const required = new Set(sources.flatMap((result) => result.tests));
+      const required = new Map();
+      const minimum = contract.minimumChecked?.[metric];
+      for (const { id, cases, tests } of sources) {
+        const minimumByCase = minimum?.sources[id];
+        const minimumByTitle = new Map(
+          cases.map(({ name }, index) => [name, minimumByCase?.[index] ?? 1]),
+        );
+        for (const test of tests)
+          required.set(
+            test,
+            !minimum?.corpus ||
+              test.ancestorTitles?.includes(
+                `${minimum.corpus} under the installed runtime`,
+              )
+              ? minimumByTitle.get(test.title)
+              : 1,
+          );
+      }
       let count = 0;
       let checked = 0;
       let complete =
@@ -250,9 +283,19 @@ export function evaluateReplay(root, contract, reports) {
         if (
           Number.isSafeInteger(measurement?.checked) &&
           measurement.checked > 0
-        )
+        ) {
           checked += measurement.checked;
-        else complete = false;
+          const minimum = required.get(test);
+          if (minimum !== undefined && measurement.checked < minimum) {
+            complete = false;
+            insufficientObservations.push({
+              metric,
+              test: test.fullName,
+              checked: measurement.checked,
+              minimum,
+            });
+          }
+        } else complete = false;
       }
       return [
         metric,
@@ -278,6 +321,7 @@ export function evaluateReplay(root, contract, reports) {
     ),
     zeroLossEvidence: counters,
     unexpectedObservations,
+    insufficientObservations,
     checks: results.map(({ id, file, status, cases }) => ({
       id,
       file,

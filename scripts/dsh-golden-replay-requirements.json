@@ -161,6 +161,7 @@
         "old-wait-worker-active"
       ],
       "lostAttachmentsToolResultsOrPendingTasks": [
+        "journal-replay-tool",
         "attachment-reopen",
         "attachment-original-and-reference",
         "attachment-preview",
@@ -244,6 +245,7 @@
         "old-wait-worker-active"
       ],
       "lostAttachmentsToolResultsOrPendingTasks": [
+        "journal-replay-tool",
         "multi-turn-tool-reopen",
         "attachment-reopen",
         "journal-replay-control-once"
@@ -636,6 +638,54 @@
       "testName": "joins the previous account history read and refuses its bytes after switching logins",
       "run": "selected",
       "requiresPostgres": true
+    }
+  },
+  "minimumChecked": {
+    "unauthorizedDeletions": {
+      "corpus": "contract-1",
+      "sources": {
+        "journal-replay-tool": [19],
+        "employee-reopen": [14],
+        "multi-turn-tool-reopen": [44],
+        "compaction-reopen": [49],
+        "journal-replay-question": [17, 20],
+        "journal-replay-continued": [31],
+        "journal-replay-bootstrap-reference": [15]
+      }
+    },
+    "unrecognizedObjects": {
+      "corpus": "contract-1",
+      "sources": {
+        "journal-replay-tool": [18],
+        "employee-reopen": [13],
+        "multi-turn-tool-reopen": [43],
+        "compaction-reopen": [48],
+        "journal-replay-question": [16, 19],
+        "journal-replay-continued": [30],
+        "journal-replay-bootstrap-reference": [14]
+      }
+    },
+    "crossPrincipalMisbindings": {
+      "sources": {
+        "history-account-switch-during-read": [2]
+      }
+    },
+    "duplicateExecutionsOrCharges": {
+      "sources": {
+        "journal-replay-question": [2, 2],
+        "journal-replay-continued": [2]
+      }
+    },
+    "lostAttachmentsToolResultsOrPendingTasks": {
+      "sources": {
+        "multi-turn-tool-reopen": [2],
+        "attachment-reopen": [2]
+      }
+    },
+    "protectedDeliveriesAfterRevocation": {
+      "sources": {
+        "brand-provenance-and-transfer": [4, 4, 4, 4, 4]
+      }
     }
   }
 }
