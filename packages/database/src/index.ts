@@ -36,6 +36,7 @@ export * from './d-entry-account-model-selection.ts';
 export * from './d-entry-task-queue.ts';
 export * from './d-entry-business-authority.ts';
 export * from './d-entry-delegation.ts';
+export * from './d-entry-team-history.ts';
 export * from './d-entry-team-returns.ts';
 export { lockNativeMemoryCodexDispatch } from './employee-memory-runtime.ts';
 export {

@@ -43,10 +43,14 @@ import {
 import { z } from 'zod';
 import { TYPERT, TYPERT_REMOTE } from '#principal-artifacts';
 import {
+  DEntryModelDisclosureSchema,
   UuidSchema,
   dEntryMemberCancelRecord,
+  isDEntryModelProjectionKey,
   type DEntryIdentity,
   type DEntryMemberCancelRecord,
+  type DEntryModelDisclosure,
+  type DEntryModelFollowCursor,
 } from '@allrice/contracts';
 import {
   issueSchema,
@@ -480,7 +484,11 @@ type FollowOffer = {
   claimed: Promise<void>;
   resolve(): void;
 };
-type PublishedFollow = { root: SessionId; offer?: FollowOffer };
+type PublishedFollow = {
+  root: SessionId;
+  offer?: FollowOffer;
+  disclosureCursor: DEntryModelFollowCursor;
+};
 const accountFollowCatalogMaxAgeMs = 950;
 type FollowCatalogSample = {
   items: readonly SessionSummary[];
@@ -1052,10 +1060,25 @@ class Scope implements Projection {
         this.archivedFollow(follow.chain)
       )
         throw followDenied();
+      const disclosureCursor = { ...publication.disclosureCursor };
+      const history = await this.host.readModelDisclosure(
+        [...follow.chain.keys()][0]!,
+        offer.value,
+        active,
+        disclosureCursor,
+      );
+      active.throwIfAborted();
+      if (
+        !this.active ||
+        publication.offer !== offer ||
+        this.archivedFollow(follow.chain)
+      )
+        throw followDenied();
       const deadline = this.host.holdFollowPublication(follow.chain.keys());
+      publication.disclosureCursor = disclosureCursor;
       publication.offer = undefined;
       offer.resolve();
-      return { deadline, value: offer.value };
+      return { deadline, value: offer.value, history };
     } catch (error) {
       failed = true;
       throw error;
@@ -1113,7 +1136,7 @@ class Scope implements Projection {
         )
           throw followDenied();
         const publication: PublishedFollow | undefined = publish
-          ? { root: item.sessionId }
+          ? { root: item.sessionId, disclosureCursor: {} }
           : undefined;
         const follow = {
           chain,
@@ -1382,6 +1405,35 @@ class PrincipalService extends TypertRemoteService {
   holdFollowPublication(ids: SessionId | Iterable<SessionId>) {
     if (!this.publicationPins) throw followDenied();
     return this.publicationPins.hold(ids);
+  }
+  private modelDisclosureGuest() {
+    return this.hostContext.get('allriceAccountGuestReady') as
+      | {
+          readModelDisclosure?(
+            id: SessionId,
+            value: JsonValue,
+            signal: AbortSignal,
+            cursor?: DEntryModelFollowCursor,
+          ): Promise<DEntryModelDisclosure | undefined>;
+        }
+      | undefined;
+  }
+  hasModelDisclosureReader() {
+    return this.modelDisclosureGuest()?.readModelDisclosure !== undefined;
+  }
+  async readModelDisclosure(
+    id: SessionId,
+    value: JsonValue,
+    signal: AbortSignal,
+    cursor?: DEntryModelFollowCursor,
+  ): Promise<JsonValue | undefined> {
+    const history = await this.modelDisclosureGuest()?.readModelDisclosure?.(
+      id,
+      value,
+      signal,
+      cursor,
+    );
+    return history && z.json().parse(JSON.parse(JSON.stringify(history)));
   }
   withArchiveAuthority<T>(
     id: SessionId,
@@ -2076,7 +2128,7 @@ class PrincipalService extends TypertRemoteService {
         .strictObject({ followId: UuidSchema, frameId: UuidSchema })
         .parse(raw.args);
       const receivedAt = performance.now();
-      const { deadline, value } = await scope.claimFollowPublication(
+      const { deadline, value, history } = await scope.claimFollowPublication(
         followId,
         frameId,
         signal,
@@ -2092,6 +2144,7 @@ class PrincipalService extends TypertRemoteService {
           observedMs: Math.floor(issuedAt - receivedAt),
           validForMs,
           value,
+          ...(history && { history }),
         },
         attachments: [],
       };
@@ -2389,10 +2442,43 @@ class PrincipalService extends TypertRemoteService {
                   typeof args.agentId === 'string' &&
                   args.agentId === scope.issue.root?.nativeSessionId,
               );
+        const encoded = encodePageNativeResult(descriptor, visible);
+        let modelDisclosure: JsonValue | undefined;
+        if (endpoint === 'session/page' && encoded.value !== undefined) {
+          const {
+            request: { address },
+          } = Native.methods[endpoint]
+            .input({ strict: true })
+            .create()
+            .parse(args);
+          modelDisclosure = await this.readModelDisclosure(
+            address.kind === 'session'
+              ? address.sessionId
+              : address.childSessionId,
+            encoded.value,
+            active,
+          );
+          active.throwIfAborted();
+        }
+        if (endpoint === 'session/projections' && encoded.value != null) {
+          const {
+            request: { sessionId },
+          } = Native.methods[endpoint]
+            .input({ strict: true })
+            .create()
+            .parse(args);
+          modelDisclosure = await this.readModelDisclosure(
+            sessionId,
+            encoded.value,
+            active,
+          );
+          active.throwIfAborted();
+        }
         return {
           kind: 'page',
           endpoint,
-          ...encodePageNativeResult(descriptor, visible),
+          ...encoded,
+          ...(modelDisclosure && { modelDisclosure }),
           ...(skillObservation && { skillObservation }),
         };
       }, active);
@@ -2787,10 +2873,129 @@ class PrincipalService extends TypertRemoteService {
             throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
           const item = pageDownlink(pageMethod.endpoint, value);
           const publication = followWatch?.offer(item);
+          const control =
+            pageMethod.endpoint === 'session/control'
+              ? object.parse(item)
+              : undefined;
+          if (control?.type === 'baseline' && this.hasModelDisclosureReader()) {
+            const blocks = z
+              .record(
+                z.string(),
+                z.object({
+                  asOfSeq: z.int().min(-1),
+                  values: z.record(z.string(), z.json()),
+                }),
+              )
+              .parse(object.parse(control.value).projections);
+            const projections: Record<string, JsonValue> = Object.create(null);
+            const protectedUpdates: DEntryPageNativeItem[] = [];
+            for (const [id, block] of Object.entries(blocks)) {
+              const modelDisclosure = await this.readModelDisclosure(
+                id as SessionId,
+                { ...block, type: 'snapshot', cursor: block.asOfSeq },
+                active,
+              );
+              active.throwIfAborted();
+              if (!modelDisclosure) {
+                projections[id] = block;
+                continue;
+              }
+              const disclosure =
+                DEntryModelDisclosureSchema.parse(modelDisclosure);
+              if (
+                disclosure.sourceNativeSessionId !== id ||
+                !disclosure.projections?.length ||
+                disclosure.records ||
+                disclosure.frame !== undefined ||
+                disclosure.assistantStream !== undefined
+              )
+                throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
+              const values = { ...block.values };
+              const byKey = new Map<
+                string,
+                NonNullable<DEntryModelDisclosure['projections']>
+              >();
+              for (const entry of disclosure.projections) {
+                const key = entry[0][0];
+                if (
+                  !isDEntryModelProjectionKey(key) ||
+                  !Object.hasOwn(values, key)
+                )
+                  throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
+                const positions = byKey.get(key);
+                if (positions) positions.push(entry);
+                else byKey.set(key, [entry]);
+              }
+              for (const [key, positions] of byKey) {
+                const value = values[key]!;
+                delete values[key];
+                if (block.asOfSeq < 0) continue;
+                const indexes = new Map<number, number>();
+                const proofs: DEntryModelDisclosure['proofs'] = [];
+                const paths = positions.map(([path, origin]) => {
+                  let index = indexes.get(origin);
+                  if (index === undefined) {
+                    index = proofs.push(disclosure.proofs[origin]!) - 1;
+                    indexes.set(origin, index);
+                  }
+                  return [path, index];
+                });
+                // Native control accepts one opening snapshot. Replay each
+                // withheld key through the ordinary single-root write gate
+                // at the unchanged snapshot watermark before live updates.
+                protectedUpdates.push({
+                  type: 'page-item',
+                  scopeId: scope.issue.scopeId,
+                  value: {
+                    type: 'projection',
+                    sessionId: id,
+                    seq: block.asOfSeq,
+                    key,
+                    value,
+                  },
+                  modelDisclosure: z.json().parse({
+                    sourceNativeSessionId: id,
+                    proofs,
+                    projections: paths,
+                  }),
+                });
+              }
+              projections[id] = { ...block, values };
+            }
+            yield {
+              type: 'page-item',
+              scopeId: scope.issue.scopeId,
+              value: { type: 'baseline', value: { projections } },
+              checkedModelBaseline: true,
+            };
+            yield* protectedUpdates;
+            continue;
+          }
+          const modelDisclosure =
+            control?.type === 'projection' &&
+            isDEntryModelProjectionKey(control.key) &&
+            typeof control.sessionId === 'string'
+              ? await this.readModelDisclosure(
+                  control.sessionId as SessionId,
+                  item,
+                  active,
+                )
+              : pageMethod.endpoint === 'job/list' &&
+                  this.hasModelDisclosureReader()
+                ? await this.readModelDisclosure(
+                    z
+                      .object({ sessionId: z.string() })
+                      .parse(pageMethod.args.request).sessionId as SessionId,
+                    item,
+                    active,
+                  )
+                : undefined;
+          active.throwIfAborted();
           yield {
             type: 'page-item',
             scopeId: scope.issue.scopeId,
             value: publication?.value ?? item,
+            ...(modelDisclosure && { modelDisclosure }),
           };
           if (publication?.claimed) {
             try {

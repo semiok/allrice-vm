@@ -1,4 +1,5 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { DEntryModelDisclosureProof } from '@allrice/contracts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import type {
@@ -96,6 +97,7 @@ export type AccountHistoryRecord =
       anchor: number;
       messageId: string;
       claims: AccountHistoryClaims;
+      modelDisclosure?: DEntryModelDisclosureProof | null;
     };
 
 declare module '@deepseek-ai/dsh-session/types' {
@@ -108,6 +110,10 @@ export type AppendAccountHistory = (
   session: Session,
   record: AccountHistoryRecord,
 ) => void;
+export type ReadRelayModelDisclosure = (
+  sender: Session,
+  outputStart?: number,
+) => DEntryModelDisclosureProof | undefined;
 
 export function combineAccountHistory(
   a: AccountHistorySource,
@@ -189,6 +195,11 @@ export function accountTeamResultMeta(
   };
 }
 
+export function accountTeamResultSource(meta: ToolResult['meta']) {
+  const source = isRecord(meta) ? meta[teamMetaKey] : undefined;
+  return { source, claims: readClaims(source) };
+}
+
 function readClaims(value: unknown): AccountHistoryClaims | undefined {
   if (!value || typeof value !== 'object') return;
   const fields = value as Record<string, unknown>;
@@ -228,7 +239,9 @@ function readClaims(value: unknown): AccountHistoryClaims | undefined {
   };
 }
 
-function historyRecord(event: SessionEvent): AccountHistoryRecord | undefined {
+export function readAccountHistoryRecord(
+  event: SessionEvent,
+): AccountHistoryRecord | undefined {
   const {
     type,
     ignorable,
@@ -241,13 +254,28 @@ function historyRecord(event: SessionEvent): AccountHistoryRecord | undefined {
     typeof data !== 'object'
   )
     return;
-  const { phase, anchor, messageId, claims, teamTools, subagentTools } =
-    data as Record<string, unknown>;
+  const {
+    phase,
+    anchor,
+    messageId,
+    claims,
+    teamTools,
+    subagentTools,
+    modelDisclosure,
+  } = data as Record<string, unknown>;
   const parsed = readClaims(claims);
   if (typeof anchor !== 'number' || !Number.isSafeInteger(anchor) || !parsed)
     return;
   if (phase === 'relay' && typeof messageId === 'string')
-    return { phase, anchor, messageId, claims: parsed };
+    return {
+      phase,
+      anchor,
+      messageId,
+      claims: parsed,
+      ...(modelDisclosure !== undefined && {
+        modelDisclosure: modelDisclosure as DEntryModelDisclosureProof | null,
+      }),
+    };
   if (
     (phase !== 'assistant' && phase !== 'compaction') ||
     (teamTools !== undefined &&
@@ -267,7 +295,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function hasStreamedText(stream: readonly AssistantStreamRecord[]) {
+export function hasStreamedText(stream: readonly AssistantStreamRecord[]) {
   return stream.some(
     (event) =>
       (event.type === 'text-chunks' && event.texts.some(Boolean)) ||
@@ -286,7 +314,7 @@ function isOfferedTools(value: unknown): value is OfferedTools {
   );
 }
 
-function isTimedAskUserQuestionSchema(tool: unknown) {
+export function isTimedAskUserQuestionSchema(tool: unknown) {
   return (
     isRecord(tool) &&
     tool.name === 'ask_user_question' &&
@@ -302,7 +330,7 @@ function optionalString(value: unknown) {
 
 // The published rc.2 question fold accepts only a non-empty batch with
 // typed question and option fields. It ignores unrelated argument keys.
-function hasQuestionBatch(value: unknown) {
+export function hasQuestionBatch(value: unknown) {
   if (!isRecord(value) || !Array.isArray(value.questions)) return false;
   return (
     value.questions.length > 0 &&
@@ -326,7 +354,7 @@ function hasQuestionBatch(value: unknown) {
   );
 }
 
-function hasLoggedQuestionBatch(argumentsText: string) {
+export function hasLoggedQuestionBatch(argumentsText: string) {
   try {
     return hasQuestionBatch(JSON.parse(argumentsText));
   } catch {
@@ -334,10 +362,35 @@ function hasLoggedQuestionBatch(argumentsText: string) {
   }
 }
 
-function pendingQuestion(content: readonly ContentBlock[]) {
+export function pendingQuestion(content: readonly ContentBlock[]) {
   const block = content.find(({ type }) => type === 'text');
   try {
     return block?.type === 'text' && JSON.parse(block.text)?.pending === true;
+  } catch {
+    return false;
+  }
+}
+
+export function hasQuestionAnswers(content: readonly ContentBlock[]) {
+  const block = content.find(({ type }) => type === 'text');
+  try {
+    if (block?.type !== 'text') return false;
+    const batch: unknown = JSON.parse(block.text);
+    return (
+      isRecord(batch) &&
+      Array.isArray(batch.answers) &&
+      batch.answers.every(
+        (answer: unknown) =>
+          isRecord(answer) &&
+          Object.keys(answer).every(
+            (key) => key === 'id' || key === 'selected' || key === 'custom',
+          ) &&
+          typeof answer.id === 'string' &&
+          Array.isArray(answer.selected) &&
+          answer.selected.every((id) => typeof id === 'string') &&
+          optionalString(answer.custom),
+      )
+    );
   } catch {
     return false;
   }
@@ -442,7 +495,7 @@ function journal(
   function accept(event: SessionEvent) {
     if (event.seq < cursor) return;
     cursor = event.seq + 1;
-    const record = historyRecord(event);
+    const record = readAccountHistoryRecord(event);
     if (record) {
       if (record.phase === 'assistant' && record.anchor === stepAnchor) {
         stepProof = record.claims;
@@ -851,6 +904,7 @@ export function observeAccountTeamHistory(
       }
     | undefined,
   readReturnNotices?: ReadTeamReturnNotices,
+  readRelayModelDisclosure?: ReadRelayModelDisclosure,
 ) {
   const sessions = new WeakMap<Session, AccountTeamHistory>();
   const primed = new WeakSet<Session>();
@@ -906,13 +960,21 @@ export function observeAccountTeamHistory(
           liveIndex(origin.sender.session).assistantSource(origin.outputStart),
         );
         const anchor = liveIndex(agent.session).relayAnchor(message.id);
-        if (claims && anchor !== undefined)
+        if (claims && anchor !== undefined) {
+          const modelDisclosure = readRelayModelDisclosure?.(
+            origin.sender.session,
+            origin.outputStart,
+          );
           append(agent.session, {
             phase: 'relay',
             anchor,
             messageId: message.id,
             claims,
+            ...(readRelayModelDisclosure && {
+              modelDisclosure: modelDisclosure ?? null,
+            }),
           });
+        }
       },
       { global: true },
     );

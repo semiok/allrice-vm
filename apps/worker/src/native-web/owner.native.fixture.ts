@@ -529,7 +529,7 @@ export async function setupNativeWebFixture(
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import { mkdir } from 'node:fs/promises';
        import { join } from 'node:path';
-       import { appendPluginRecord } from ${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-session')).href)};
+       import { appendPluginRecord, pluginRecordOf } from ${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-session')).href)};
        import {accountEmployeePresetTools,createAccountShellExecutor,createAccountSubagentAuthority,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(accountModuleUrl('account-employee-tool-guard.js'))};
        import { accountHistoryRecord } from ${JSON.stringify(accountModuleUrl('account-capabilities/team-history.js'))};
        import { skillHistoryRecord } from ${JSON.stringify(accountModuleUrl('account-capabilities/skill-history.js'))};
@@ -610,13 +610,18 @@ export async function setupNativeWebFixture(
            });
            const lifetime = new AbortController();
            ctx.on('dispose', () => lifetime.abort());
-           let brandMedia, brandOrigin, joinContextSections, antCollab, delegationOrigin, subagents, readToolTurn;
+           let brandMedia, brandOrigin, joinContextSections, antCollab, delegationOrigin, subagents, readToolTurn, subagentDisclosure;
            const enrolled = new Map();
            if (${isolated.accountVocationalControl === true}) {
              const { createScope } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-scope')).href)});
              const { z } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod')).href)});
              ({ joinContextSections } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-system-prompt')).href)}));
              if (${isolated.accountSubagentControl === true}) {
+               if (config.modelSelection) {
+                 // Match the account Guest's relay and dispatch writers on scoped model calls.
+                 const { installModelDisclosureHistory } = await import(${JSON.stringify(accountModuleUrl('account-capabilities/model-disclosure.js'))});
+                 subagentDisclosure = installModelDisclosureHistory(ctx, z, { appendPluginRecord, pluginRecordOf });
+               }
                subagents = createAccountSubagentAuthority(ctx, (id, signal, forExecution, returnProjection) =>
                  readAccountGuestSubagentGrant(config, id, signal, z, forExecution, returnProjection));
                const native = (binding) => {
@@ -864,8 +869,9 @@ export async function setupNativeWebFixture(
              brandMedia, joinContextSections, antCollab, subagents,
              readToolTurn: id => readToolTurn?.(id) ?? 'other',
              appendSkillHistory: (session, record) => appendPluginRecord(session, skillHistoryRecord, record),
-             ...(${isolated.accountBrandMedia === 'production-control'} && {
+             ...((subagentDisclosure || ${isolated.accountBrandMedia === 'production-control'}) && {
                appendAccountHistory: (session, record) => appendPluginRecord(session, accountHistoryRecord, record),
+               readRelayModelDisclosure: subagentDisclosure?.relay,
              }),
              webSearchEnabled: config.webSearchEnabled,
              ...(vocational && { vocational: vocational.registration }),
@@ -902,6 +908,10 @@ export async function setupNativeWebFixture(
              }),
              ...(antCollab && { pinTeamWritePreference: antCollab.pinWritePreference }),
              ...(subagents && { subagentChildEpoch: subagents.childEpoch }),
+             ...(subagentDisclosure && {
+               recordModelDisclosure: subagentDisclosure.record,
+               readModelDisclosure: subagentDisclosure.read,
+             }),
              ...(subagents && config.modelSelection && {
                async readModel(id, signal) {
                  const response = await fetch(new URL('/v1/account-control', config.reverseOrigin), {

@@ -47,6 +47,7 @@ import {
   type DEntryAccountBootstrap,
   type DEntryAccountDirectory,
   type DEntryAccountHostKey,
+  type DEntryModelDisclosure,
   type RequestContext,
   type BrandMediaAiTicket,
   type BrandMediaWorkspaceBootstrapInput,
@@ -159,6 +160,7 @@ type CapturedPublication = {
   selection?: DEntryAccountPublicationSource;
   sources: DEntryAccountPublicationSource[];
   mutable?: true;
+  modelDisclosure?: DEntryModelDisclosure;
   delegation?: NonNullable<DEntryAccountPublication['delegation']>;
   delegationTeam?: NonNullable<DEntryAccountPublication['delegationTeam']>;
   delegationBodySources?: DEntryAccountPublicationSource[];
@@ -171,6 +173,7 @@ type FrameClaim = (signal: AbortSignal) => Promise<
       observedMs: number;
       validForMs: number;
       frame: string | readonly string[];
+      modelDisclosure?: DEntryModelDisclosure;
     }
   | undefined
 >;
@@ -205,6 +208,14 @@ export function captureDEntryAccountPublicationSource(
 export function requireDEntryAccountMutablePublication() {
   const capture = publicationCapture.getStore();
   if (capture) capture.mutable = true;
+}
+
+export function captureDEntryModelDisclosure(
+  modelDisclosure: DEntryModelDisclosure,
+) {
+  const capture = publicationCapture.getStore();
+  if (!capture?.owner) throw denied();
+  capture.modelDisclosure = modelDisclosure;
 }
 
 export function hasDEntryAccountPublicationCapture() {
@@ -688,6 +699,7 @@ export interface DEntryAccountDocument {
       publish?: (write: () => void) => Promise<void>,
       sources?: DEntryAccountPublicationSource[],
       streamId?: string,
+      modelDisclosure?: DEntryModelDisclosure,
     ): Promise<void>;
     sendBatch?(
       frames: readonly string[],
@@ -1307,13 +1319,18 @@ export function createDEntryAccountWorkbenchHandlers(
         proof: DEntryAccountPublication,
         delivery: AbortSignal,
         write:
-          (() => void) | { catalog(proof: DEntryAccountPublication): void },
+          | (() => void)
+          | {
+              kind: 'catalog' | 'history';
+              write(proof: DEntryAccountPublication): void;
+            },
         bodySources?: DEntryAccountPublicationSource[],
       ) {
+        const workerProof = { ...proof, modelDisclosure: undefined };
         await publishAccountOutput(
           bodySources
-            ? { ...proof, sources: [...proof.sources, ...bodySources] }
-            : proof,
+            ? { ...workerProof, sources: [...proof.sources, ...bodySources] }
+            : workerProof,
           token,
           delivery,
           () => {
@@ -1322,8 +1339,8 @@ export function createDEntryAccountWorkbenchHandlers(
             // The exact sources of a native catalog can exceed HTTP header
             // limits. Web consumes the proof before forwarding the native frame.
             if (typeof write !== 'function') {
-              response.setHeader(accountPublicationHeader, 'catalog');
-              write.catalog(proof);
+              response.setHeader(accountPublicationHeader, write.kind);
+              write.write(proof);
             } else {
               response.setHeader(
                 accountPublicationHeader,
@@ -1373,7 +1390,11 @@ export function createDEntryAccountWorkbenchHandlers(
         accountId: string | undefined,
         delivery: AbortSignal,
         write:
-          (() => void) | { catalog(proof: DEntryAccountPublication): void },
+          | (() => void)
+          | {
+              kind: 'catalog' | 'history';
+              write(proof: DEntryAccountPublication): void;
+            },
         sources: DEntryAccountPublicationSource[] | undefined = undefined,
         bodySources?: DEntryAccountPublicationSource[],
         navigationProof?: DEntryAccountPublication['navigation'],
@@ -1397,6 +1418,9 @@ export function createDEntryAccountWorkbenchHandlers(
             accountKind,
           ),
           ...(navigationProof && { navigation: navigationProof }),
+          ...(capture.modelDisclosure && {
+            modelDisclosure: capture.modelDisclosure,
+          }),
           ...(capture.delegation && { delegation: capture.delegation }),
           ...(capture.delegationTeam && {
             delegationTeam: capture.delegationTeam,
@@ -2574,10 +2598,35 @@ export function createDEntryAccountWorkbenchHandlers(
             // final send while guard.release holds any local capacity.
             // Both catalogs may prove hundreds of roots. Keep the proof in
             // the bounded response body and preserve the native frame intact.
-            const catalogWriter = (frame: unknown) => ({
-              catalog: (publication: DEntryAccountPublication) =>
+            const publicationWriter = (
+              kind: 'catalog' | 'history',
+              frame: unknown,
+            ) => ({
+              kind,
+              write: (publication: DEntryAccountPublication) =>
                 write(JSON.stringify({ publication, frame })),
             });
+            if (capture.modelDisclosure) {
+              if (
+                (rpc.endpoint !== 'session/page' &&
+                  rpc.endpoint !== 'session/projections') ||
+                contentType !== 'application/json' ||
+                !reply.ok
+              )
+                throw denied();
+              await publishBody(
+                checked,
+                accountId,
+                active,
+                publicationWriter(
+                  'history',
+                  serverResponseSchema.parse(
+                    JSON.parse(bytes.toString('utf8')),
+                  ),
+                ),
+              );
+              return true;
+            }
             if (
               rpc.endpoint === 'schedule/catalog' &&
               catalogReceipt &&
@@ -2588,7 +2637,10 @@ export function createDEntryAccountWorkbenchHandlers(
                 checked,
                 accountId,
                 active,
-                catalogWriter(JSON.parse(bytes.toString('utf8'))),
+                publicationWriter(
+                  'catalog',
+                  JSON.parse(bytes.toString('utf8')),
+                ),
               );
               return true;
             }
@@ -2641,7 +2693,7 @@ export function createDEntryAccountWorkbenchHandlers(
                   accountId,
                   active,
                   catalogReceipt
-                    ? catalogWriter(catalog)
+                    ? publicationWriter('catalog', catalog)
                     : () => write(JSON.stringify(catalog)),
                   listSources,
                   teamDelegation ? capture.delegationBodySources : undefined,
@@ -3217,6 +3269,7 @@ export function createDEntryAccountWorkbenchHandlers(
           activity?: true;
           directory?: true;
           followTerminal?: true;
+          modelDisclosure?: DEntryModelDisclosure;
         },
       ) {
         const proof: DEntryAccountPublication = {
@@ -3231,6 +3284,9 @@ export function createDEntryAccountWorkbenchHandlers(
           ...(delegation?.delegation && { delegation: delegation.delegation }),
           ...(delegation?.delegationTeam && {
             delegationTeam: delegation.delegationTeam,
+          }),
+          ...(options?.modelDisclosure && {
+            modelDisclosure: options.modelDisclosure,
           }),
         };
         let sent: Promise<void> | undefined;
@@ -3365,6 +3421,9 @@ export function createDEntryAccountWorkbenchHandlers(
               id: pin.id,
               observedMs: pin.observedMs,
               remainingMs: pin.validForMs,
+              ...(pin.modelDisclosure && {
+                modelDisclosure: pin.modelDisclosure,
+              }),
               streamId,
               ...(options?.activity && { activity: true }),
             });
@@ -3398,7 +3457,7 @@ export function createDEntryAccountWorkbenchHandlers(
           ) =>
             publishDEntryAccountSocketOutput(
               publishAccountOutput,
-              publication,
+              { ...publication, modelDisclosure: undefined },
               claimToken,
               signal,
               write,
@@ -3767,6 +3826,7 @@ export function createDEntryAccountWorkbenchHandlers(
             publish,
             sources,
             streamId,
+            modelDisclosure,
           ) {
             using deliveryLink = caller
               ? createLinkedAbortSignal([active, caller])
@@ -3774,9 +3834,17 @@ export function createDEntryAccountWorkbenchHandlers(
             const delivery = deliveryLink?.signal ?? active;
             if (publicationPeer) {
               if (!sources || publish || assertObserved) throw denied();
-              await publishFrame(frame, delivery, sources, streamId);
+              await publishFrame(
+                frame,
+                delivery,
+                sources,
+                streamId,
+                undefined,
+                modelDisclosure ? { modelDisclosure } : undefined,
+              );
               return;
             }
+            if (modelDisclosure) throw denied();
             if (!assertObserved)
               await currentOrClose(delivery, { observe: true });
             if (frame.startsWith(accountFramePrefix)) throw denied();

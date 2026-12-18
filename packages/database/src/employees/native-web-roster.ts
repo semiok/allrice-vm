@@ -5,6 +5,7 @@ import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
 import { PersonVmError } from '@allrice/person-vm';
 import {
+  activeAssignmentPredicate,
   ensureGeneralEmployeeInstances,
   listEmployeeInstances,
   lockEmployeeInstanceAdmissionIdentity,
@@ -73,12 +74,20 @@ function rosterWorkspaces(
   tx: Tx,
   { personId, organizationId }: RosterOwner,
   whenEnabled = false,
+  sessionId?: string,
 ) {
   return tx<{ id: string }[]>`
       select w.id from allrice_workspaces w
       join allrice_organizations o on o.id=w.organization_id and o.archived_at is null
       join allrice_users u on u.id=${personId} and (u.status='active' or (${whenEnabled} and u.status='disabled'))
       where w.organization_id=${organizationId} and w.archived_at is null
+        ${
+          sessionId
+            ? tx`and exists(select 1 from allrice_sessions s
+          where s.id=${sessionId} and s.user_id=u.id and s.revoked_at is null
+            and s.expires_at>clock_timestamp())`
+            : tx``
+        }
         and exists(select 1 from allrice_memberships m
           where m.organization_id=w.organization_id and m.user_id=u.id and m.active
             and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=w.id))
@@ -91,43 +100,39 @@ export async function readPersonAutomationRoster(
   context: RequestContext,
   signal: AbortSignal,
   sql = getDatabase(),
-) {
+): Promise<{ id: string; name: string; workspaceId: string }[]> {
   if (context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
   const owner = {
     personId: context.actor.id,
     organizationId: context.organizationId,
   };
+  signal.throwIfAborted();
   return sql.begin('isolation level repeatable read read only', async (tx) => {
-    const workspaces = await rosterWorkspaces(tx, owner);
+    const workspaces = await rosterWorkspaces(
+      tx,
+      owner,
+      false,
+      context.sessionId,
+    );
     if (!workspaces.length) throw new DataAccessError('authorization_denied');
-    const result: { id: string; name: string; workspaceId: string }[] = [];
-    for (const workspace of workspaces) {
-      signal.throwIfAborted();
-      const workspaceId = workspace.id;
-      const instances = await listEmployeeInstances(
-        { ...context, workspaceId },
-        workspaceId,
-        tx,
-      );
-      if (!instances.length) continue;
-      const names = await tx<{ id: string; name: string }[]>`
-        select a.id, v.name from allrice_employee_assignments a
-        join allrice_employee_versions v on v.id=a.employee_version_id
-          and v.employee_id=a.employee_id and v.organization_id=a.organization_id
-          and v.workspace_id=a.workspace_id
-        where a.organization_id=${owner.organizationId} and a.workspace_id=${workspaceId}
-          and a.user_id=${owner.personId} and a.active
-          and a.id=any(${tx.array([...new Set(instances.map((entry) => entry.assignmentId))])}::uuid[])`;
-      const byAssignment = new Map(names.map(({ id, name }) => [id, name]));
-      for (const instance of instances) {
-        const name =
-          instance.profile.name ?? byAssignment.get(instance.assignmentId);
-        if (name) result.push({ id: instance.id, name, workspaceId });
-      }
-    }
     signal.throwIfAborted();
-    return result;
+    const rows = await tx<{ id: string; name: string; workspaceId: string }[]>`
+      select i.id,coalesce(i.profile->>'name',v.name) as name,i.workspace_id as "workspaceId"
+      from allrice_employee_instances i
+      join allrice_employee_assignments a on a.id=i.assignment_id and a.user_id=i.owner_id
+        and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
+      join allrice_employees e on e.id=a.employee_id and e.organization_id=a.organization_id
+        and e.workspace_id=a.workspace_id
+      join allrice_employee_versions v on v.id=a.employee_version_id and v.employee_id=e.id
+        and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id
+      where i.organization_id=${owner.organizationId} and i.owner_id=${owner.personId}
+        and i.workspace_id=any(${workspaces.map(({ id }) => id)}::uuid[])
+        and i.archived_at is null and ${activeAssignmentPredicate(tx)}
+        and coalesce(i.profile->>'name',v.name)<>''
+      order by i.workspace_id,i.kind desc,i.created_at,i.id`;
+    signal.throwIfAborted();
+    return rows;
   });
 }
 

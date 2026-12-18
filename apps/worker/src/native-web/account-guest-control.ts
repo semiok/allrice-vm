@@ -1,3 +1,4 @@
+import { installModelDisclosureHistory } from './account-capabilities/model-disclosure.js';
 import { isTeamReturnVocationalToolName } from './account-delegation-wire.js';
 import type { z as Zod } from 'zod';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -765,7 +766,7 @@ export async function apply(ctx: Context, config: Configuration) {
         return session && !session.revoked.aborted ? session : null;
       },
     });
-  const { appendPluginRecord } = (await import(
+  const { appendPluginRecord, pluginRecordOf } = (await import(
     pathToFileURL(nativeRequire.resolve('@deepseek-ai/dsh-session')).href
   )) as typeof NativeSession;
   const subagentAuthority = createAccountSubagentAuthority(
@@ -1068,6 +1069,10 @@ export async function apply(ctx: Context, config: Configuration) {
     await ant.close();
     await preferences.close();
   });
+  const modelDisclosure = installModelDisclosureHistory(ctx, z, {
+    appendPluginRecord,
+    pluginRecordOf,
+  });
   const vocational = createAccountVocationalTools(
     ctx,
     config.cliPath,
@@ -1156,6 +1161,7 @@ export async function apply(ctx: Context, config: Configuration) {
     },
     appendAccountHistory: (session, record) =>
       appendPluginRecord(session, accountHistoryRecord, record),
+    readRelayModelDisclosure: modelDisclosure.relay,
     appendSkillHistory: (session, record) =>
       appendPluginRecord(session, skillHistoryRecord, record),
     readTeamReturnNotices(root) {
@@ -2657,6 +2663,8 @@ export async function apply(ctx: Context, config: Configuration) {
     },
   });
   ctx.provide('allriceAccountGuestReady', {
+    recordModelDisclosure: modelDisclosure.record,
+    readModelDisclosure: modelDisclosure.read,
     admitMemoryTools,
     admitScienceProxyTool,
     prepareTeamModelRequest,

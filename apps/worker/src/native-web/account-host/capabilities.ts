@@ -1258,6 +1258,14 @@ export function createAccountHostCapabilityHandler(
         request,
         history,
       } = body.args;
+      const publish = (receipt: unknown, assertCurrent?: () => void) => {
+        active.throwIfAborted();
+        if (response.destroyed || response.writableEnded) throw denied();
+        const bytes = JSON.stringify(receipt);
+        assertCurrent?.();
+        response.writeHead(200, { 'content-type': 'application/json' });
+        response.end(bytes);
+      };
       try {
         const receipt = await delegate(
           entry,
@@ -1269,10 +1277,10 @@ export function createAccountHostCapabilityHandler(
           request,
           active,
           history,
+          request.operation === 'list' ? publish : undefined,
         );
-        if (request.operation === 'list') await verify(active);
-        response.writeHead(200, { 'content-type': 'application/json' });
-        response.end(JSON.stringify(receipt));
+        // Team list queues its reply synchronously under the roster locks.
+        if (request.operation !== 'list') publish(receipt);
       } catch (error) {
         console.warn('[person-vm] delegation control refused', {
           stage: request.operation === 'list' ? 'roster' : 'admission',
@@ -1287,6 +1295,7 @@ export function createAccountHostCapabilityHandler(
                     ? 'ABORTED'
                     : 'DEPENDENCY_UNAVAILABLE',
         });
+        if (response.headersSent) return;
         if (error instanceof TeamTaskPluginConflict) throw denied();
         throw error;
       }

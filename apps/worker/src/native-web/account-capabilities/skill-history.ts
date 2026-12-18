@@ -4,6 +4,7 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
 import { createHash } from 'node:crypto';
 import { accountEmployeeToolUnavailable } from './native-proof.js';
+import { readAccountHistoryRecord } from './team-history.js';
 import {
   isNativeCompactionRecord,
   isNativeTurnAdvisory,
@@ -32,6 +33,7 @@ export function isPrincipalSkill(skill: {
 }
 export { skillHistoryRecord };
 const unknownSource = 'unknown';
+const unconfirmedRelaySource = 'unconfirmed-relay';
 const managedInstructions =
   /^<skill_content name="([a-z0-9]+(?:-[a-z0-9]+)*)">\n<skill_resources>\nResources for this skill: AllRice instruction-only Skill\n/u;
 const revisionPattern = /^sha256:[a-f0-9]{64}$/u;
@@ -48,6 +50,7 @@ type Dispatch = {
   phase: Phase;
   anchor: number;
   sources: string[];
+  relayInputsChecked?: true;
   admitted?: AdmittedLineage;
 };
 type AdmittedLineage = {
@@ -55,7 +58,11 @@ type AdmittedLineage = {
   ids: readonly string[];
   ordinary: readonly string[];
 };
-type Lineage = { sources: readonly string[]; admitted?: AdmittedLineage };
+type Lineage = {
+  sources: readonly string[];
+  admitted?: AdmittedLineage;
+  relayInputsChecked?: true;
+};
 type Load = {
   version: 1;
   phase: 'load';
@@ -102,6 +109,13 @@ export function skillHistorySource(
 }
 
 export const returnFileHistoryPrefix = 'return-file:';
+
+function requiresCurrentFileAuthority(source: string) {
+  return (
+    source === unconfirmedRelaySource ||
+    source.startsWith(returnFileHistoryPrefix)
+  );
+}
 
 const readManagedName = (message: Pick<Message, 'content'>) => {
   const block = message.content[0];
@@ -334,6 +348,7 @@ const skillHistorySnapshots = new WeakMap<
   readonly SessionEvent[],
   {
     sessionId: Session['id'] | undefined;
+    childStartAt: number | undefined;
     history: ReturnType<typeof indexSkillHistory>;
   }
 >();
@@ -341,20 +356,27 @@ const skillHistorySnapshots = new WeakMap<
 export function readSkillHistory(
   events: readonly SessionEvent[],
   sessionId?: Session['id'],
+  childStartAt?: number,
 ) {
   const cached = skillHistorySnapshots.get(events);
-  if (cached && cached.sessionId === sessionId) return cached.history;
-  const history = indexSkillHistory(events, sessionId);
+  if (
+    cached &&
+    cached.sessionId === sessionId &&
+    cached.childStartAt === childStartAt
+  )
+    return cached.history;
+  const history = indexSkillHistory(events, sessionId, childStartAt);
   // Native full snapshots are deeply immutable and change identity on append,
   // including compaction and prune events. Mutable inspection copies are read anew.
   if (Object.isFrozen(events))
-    skillHistorySnapshots.set(events, { sessionId, history });
+    skillHistorySnapshots.set(events, { sessionId, childStartAt, history });
   return history;
 }
 
 function indexSkillHistory(
   events: readonly SessionEvent[],
   sessionId?: Session['id'],
+  childStartAt?: number,
 ) {
   const byMessage = new Map<string, Lineage>();
   const byCall = new Map<string, Lineage>();
@@ -393,6 +415,10 @@ function indexSkillHistory(
   const questions = new Map<string, readonly string[]>();
   const summaries = new Map<number, { id: string; lineage: Lineage }>();
   const inherited = new Set<string>();
+  const consumedRelaySources = new Set<string>();
+  const inboxAnchors = new Map<string, number>();
+  const relaySources = new Map<string, readonly string[]>();
+  let initialChildMessage: string | undefined;
   let assistant:
     { anchor: number; turn: number; lineage?: Lineage } | undefined;
   let lastAssistantSources: readonly string[] | undefined;
@@ -409,8 +435,42 @@ function indexSkillHistory(
     for (const source of sources) inherited.add(source);
   }
   const fallback = () => [...inherited];
+  function dispatchLineage(lineage: Lineage | undefined): Lineage {
+    if (!lineage) return { sources: fallback() };
+    if (lineage.relayInputsChecked || !consumedRelaySources.size)
+      return lineage;
+    // Old Skill receipts pin the Skill projection. They don't establish
+    // whether the same provider call also consumed a relay.
+    return {
+      ...lineage,
+      sources: mergeSources([lineage.sources, [...consumedRelaySources]]),
+    };
+  }
 
   for (const event of events) {
+    const relay = readAccountHistoryRecord(event);
+    if (
+      relay?.phase === 'relay' &&
+      inboxAnchors.get(relay.messageId) === relay.anchor
+    ) {
+      const proof = relay.modelDisclosure;
+      const ids = proof?.returnFileProofIds;
+      relaySources.set(
+        relay.messageId,
+        proof === null
+          ? noSources
+          : !proof ||
+              typeof proof !== 'object' ||
+              Array.isArray(proof) ||
+              proof.unconfirmed !== undefined ||
+              (ids !== undefined &&
+                (!Array.isArray(ids) ||
+                  ids.some((id) => typeof id !== 'string')))
+            ? [unconfirmedRelaySource]
+            : (ids ?? []).map((id) => returnFileHistoryPrefix + id),
+      );
+      continue;
+    }
     const recordEvent = event as {
       type: string;
       ignorable?: boolean;
@@ -470,7 +530,13 @@ function indexSkillHistory(
           )
             ? proof
             : undefined;
-        target.lineage = { sources: record.sources, admitted };
+        target.lineage = {
+          sources: record.sources,
+          admitted,
+          ...(record.relayInputsChecked === true && {
+            relayInputsChecked: true,
+          }),
+        };
       }
       continue;
     }
@@ -512,14 +578,14 @@ function indexSkillHistory(
         )
           summaries.set(event.seq, {
             id: compaction.id,
-            lineage: compaction.lineage ?? { sources: fallback() },
+            lineage: dispatchLineage(compaction.lineage),
           });
         break;
       case 'compaction/end':
         compaction = undefined;
         break;
       case 'assistant/message': {
-        const lineage = assistant?.lineage ?? { sources: fallback() };
+        const lineage = dispatchLineage(assistant?.lineage);
         const { sources, admitted } = lineage;
         lastAssistantSources = sources;
         attach(event.data.message.id, sources, admitted);
@@ -754,9 +820,41 @@ function indexSkillHistory(
         attach(message.id, lineage.sources, lineage.admitted);
         break;
       }
+      case 'agent/inbox/spliced':
+        for (const message of event.data.inserted) {
+          inboxAnchors.set(message.id, event.seq);
+          relaySources.delete(message.id);
+        }
+        break;
       case 'user/message': {
         const message = event.data;
         const source = message.source;
+        const childPrompt =
+          childStartAt !== undefined &&
+          event.seq >= childStartAt &&
+          source.kind === 'user' &&
+          !('rpcId' in source) &&
+          initialChildMessage === undefined;
+        if (childPrompt) initialChildMessage = message.id;
+        const explicitRelay =
+          source.kind === 'agent-message' || source.kind === 'subagent-settled';
+        if (childPrompt || relaySources.has(message.id) || explicitRelay) {
+          const sources = relaySources.get(message.id) ?? [
+            unconfirmedRelaySource,
+          ];
+          for (const source of sources) consumedRelaySources.add(source);
+          // Relay receipts attest to file provenance. Keep the existing Skill
+          // checks when an explicit native relay is replayed in a later turn.
+          const skillSources = explicitRelay
+            ? fallback().filter(
+                (source) => !requiresCurrentFileAuthority(source),
+              )
+            : noSources;
+          attach(message.id, mergeSources([sources, skillSources]));
+          inboxAnchors.delete(message.id);
+          relaySources.delete(message.id);
+          break;
+        }
         switch (source.kind) {
           case 'skill-catalog': {
             const catalog = catalogOf(message);
@@ -888,13 +986,28 @@ export function projectSkillHistory(
   function admissionsFor(message: Message): AdmittedLineage | undefined {
     if (!message.id || !admission?.ids.size) return;
     if (message.role === 'user' && admission.messages.has(message))
-      return { turn: admission.turn, ids: [message.id], ordinary: noSources };
+      return {
+        turn: admission.turn,
+        ids: [message.id],
+        ordinary: sourcesFor(message).filter(requiresCurrentFileAuthority),
+      };
     const inherited = history.byMessage.get(message.id)?.admitted;
     if (
       inherited?.turn === admission.turn &&
       inherited.ids.every((id) => admission.ids.has(id))
-    )
-      return inherited;
+    ) {
+      // Old dispatches may have counted a relayed file as a native input.
+      // Occurrence authority cannot stand in for current file permissions.
+      const independentlyChecked = sourcesFor(message).filter(
+        requiresCurrentFileAuthority,
+      );
+      return independentlyChecked.length
+        ? {
+            ...inherited,
+            ordinary: [...inherited.ordinary, ...independentlyChecked],
+          }
+        : inherited;
+    }
   }
   const correctionFor = (message: Message) =>
     message.role === 'tool' && message.id
@@ -1139,6 +1252,7 @@ export function projectSkillHistory(
       phase,
       anchor: boundary.anchor,
       sources: [...new Set([...sources, ...admittedInputSources])],
+      relayInputsChecked: true,
       // A subsequent native step can use its own tool results while the same
       // inputs are still admitted. A separate Skill-authorized source must
       // always go through its own current fence.
@@ -1164,6 +1278,9 @@ export function needsLiveSkillProof(
   history: ReturnType<typeof readSkillHistory>,
 ) {
   return request.messages.some((message) =>
-    messageSources(message, history).some((source) => source !== unknownSource),
+    messageSources(message, history).some(
+      (source) =>
+        source !== unknownSource && !requiresCurrentFileAuthority(source),
+    ),
   );
 }

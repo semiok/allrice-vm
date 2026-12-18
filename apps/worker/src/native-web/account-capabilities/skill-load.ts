@@ -336,11 +336,19 @@ export function installSkillLoadGuard(
       if (!id) return { request };
       const agent = ctx.get('agents')?.get(id);
       const session = agent?.session;
-      const events =
-        session?.snapshotEvents() ??
-        (await ctx.get('sessionController')?.inspect(id, signal))?.events;
+      const inspected = session
+        ? undefined
+        : await ctx.get('sessionController')?.inspect(id, signal);
+      const events = session?.snapshotEvents() ?? inspected?.events;
       if (!events) throw Error('Native skill history is unavailable');
-      const history = readSkillHistory(events, id);
+      const origin = (session?.header ?? inspected?.meta)?.origin;
+      const history = readSkillHistory(
+        events,
+        id,
+        origin === 'subagent'
+          ? (session?.inheritedEventCount ?? inspected?.inheritedEventCount)
+          : undefined,
+      );
       const allowed = new Set<string>();
       const principal = ctx.get('allricePrincipal')?.skills;
       const needsProof =

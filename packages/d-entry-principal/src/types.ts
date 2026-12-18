@@ -158,6 +158,7 @@ export type DEntryPageNativeResult = Readonly<{
   kind: 'page';
   endpoint: string;
   value?: JsonValue;
+  modelDisclosure?: JsonValue;
   skillObservation?: PrincipalSkillObservation;
   attachments: readonly Readonly<{
     path: readonly (string | number)[];
@@ -197,6 +198,8 @@ export type DEntryPageNativeItem = Readonly<{
   type: 'page-item';
   scopeId: string;
   value: JsonValue;
+  modelDisclosure?: JsonValue;
+  checkedModelBaseline?: true;
 }>;
 export type DEntryPageNativeError = Readonly<{
   type: 'page-error';

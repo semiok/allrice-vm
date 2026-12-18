@@ -98,6 +98,7 @@ import {
   accountTeamToolHistory,
   combineAccountHistory,
   observeAccountTeamHistory,
+  type ReadRelayModelDisclosure,
   accountHistoryCheckpoint,
   type ActiveAccountTeamReturn,
   type AccountHistoryClaims,
@@ -1389,6 +1390,7 @@ export function installAccountEmployeeToolGuard(
     readReturnToolLease?: ReadAccountToolLease;
     waitForReturnToolLease?(agent: Agent, signal: AbortSignal): Promise<void>;
     appendAccountHistory?: AppendAccountHistory;
+    readRelayModelDisclosure?: ReadRelayModelDisclosure;
     appendSkillHistory?: AppendSkillHistory;
     readTeamReturnNotices?: ReadTeamReturnNotices;
     teamReturnHistory?(agent: Agent): ActiveAccountTeamReturn | undefined;
@@ -1954,6 +1956,7 @@ export function installAccountEmployeeToolGuard(
         );
       },
       options.readTeamReturnNotices,
+      options.readRelayModelDisclosure,
     );
   if (readToolLease) {
     const ant = options.antCollab;
@@ -4272,6 +4275,7 @@ export async function installAccountEmployeeTools(
     readReturnToolLease?: ReadAccountToolLease;
     waitForReturnToolLease?(agent: Agent, signal: AbortSignal): Promise<void>;
     appendAccountHistory?: AppendAccountHistory;
+    readRelayModelDisclosure?: ReadRelayModelDisclosure;
     readTeamReturnNotices?: ReadTeamReturnNotices;
     teamReturnHistory?(agent: Agent): ActiveAccountTeamReturn | undefined;
     subagents?: SubagentAuthority;
@@ -4326,6 +4330,7 @@ export async function installAccountEmployeeTools(
     readReturnToolLease: input.readReturnToolLease,
     waitForReturnToolLease: input.waitForReturnToolLease,
     appendAccountHistory: input.appendAccountHistory,
+    readRelayModelDisclosure: input.readRelayModelDisclosure,
     appendSkillHistory: input.appendSkillHistory,
     readTeamReturnNotices: input.readTeamReturnNotices,
     teamReturnHistory: input.teamReturnHistory,

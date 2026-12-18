@@ -16,6 +16,7 @@ import {
   readCurrentPersonVmWakeEmployee,
   readDEntryActiveDelegationSessions,
   readDEntryEmployeeSessionOrigin,
+  readDEntryEmployeeSessionRoot,
   vocationalToolFeatureEnabled,
   withDatabaseShortRead,
 } from '@allrice/database';
@@ -196,10 +197,28 @@ export async function readAccountGuestSession(
       peer ? [peer.employeeInstanceId] : [],
     );
     const binding = session;
+    let fileRoot = session;
+    if (
+      request.returnFileProofIds?.length &&
+      session.parentNativeSessionId !== null
+    ) {
+      const root = (await readDEntryEmployeeSessionRoot(tx, session))?.binding;
+      if (
+        !root ||
+        root.parentNativeSessionId !== null ||
+        root.threadId !== session.threadId ||
+        root.employeeInstanceId !== session.employeeInstanceId ||
+        root.workspaceId !== session.workspaceId ||
+        root.nativeWorkspaceId !== session.nativeWorkspaceId ||
+        root.preset.agentPreset !== session.preset.agentPreset
+      )
+        throw denied();
+      fileRoot = root;
+    }
     const returnFiles = request.returnFileProofIds && {
       returnFileProofIds: await readDEntryReturnFileProofs(
         tx,
-        session,
+        fileRoot,
         request.returnFileProofIds,
       ),
     };

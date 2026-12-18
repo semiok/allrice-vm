@@ -27,6 +27,7 @@ import {
   dEntryTeamReturnContext,
   getDatabase,
   getEmployeeInstance,
+  lockDEntryTeamEmployees,
   openDEntryAccountThread,
   readContentPrincipal,
   readCurrentPersonVmWakeEmployee,
@@ -49,7 +50,6 @@ import { DEntryDelegationReturnTextLimit } from '../account-delegation-wire.js';
 import type { createAccountTaskRuntime } from '../account-task-runtime.js';
 import {
   lockAccountTeamHistory,
-  lockCurrentTeamEmployees,
   teamReturnInstruction,
   teamReturnPreferenceMatches,
 } from '../account-team-return-authority.js';
@@ -113,7 +113,7 @@ export function withAccountTeamDelegationAuthority<T>(
     requireGrant: (
       tx: Parameters<Parameters<typeof withDEntryBusinessAuthority>[2]>[1],
       binding: DEntryEmployeeSessionBinding,
-    ) => Promise<void>,
+    ) => Promise<() => void>,
   ) => Promise<T>,
 ) {
   const { host, id, callId, messageId, grantEpoch, preferenceRevision } = input;
@@ -151,6 +151,7 @@ export function withAccountTeamDelegationAuthority<T>(
     );
     assertCurrent();
     signal.throwIfAborted();
+    return assertCurrent;
   };
   return getDatabase()
     .begin(async (tx) => {
@@ -804,6 +805,8 @@ export async function resolveAccountTeamReturn(
   };
 }
 
+type TeamRosterReply = { colleagues: { id: string; name: string }[] };
+
 export function runAccountTeamDelegation(
   input: Parameters<typeof withAccountTeamDelegationAuthority>[0] & {
     request: z.infer<typeof DEntryDelegationToolInputSchema>;
@@ -822,6 +825,8 @@ export function runAccountTeamDelegation(
     };
     enqueue: ReturnType<typeof createAccountTaskRuntime>['enqueueDelegation'];
     rosterVerified?(subjects: readonly string[]): void;
+    publishRoster?(reply: TeamRosterReply, assertCurrent: () => void): void;
+    jobId?: string;
   },
 ) {
   const { host, request } = input;
@@ -836,46 +841,43 @@ export function runAccountTeamDelegation(
           await tx`set local lock_timeout = '500ms'`;
           await tx`set local statement_timeout = '1500ms'`;
           // Acquire Host before Queue so list follows canonical VM -> Host -> Queue order.
-          await assertDEntryAccountHostWriter(tx, host, true);
+          await assertDEntryAccountHostWriter(
+            tx,
+            host,
+            true,
+            false,
+            ports.jobId,
+          );
           const current = await requireDEntryDelegationIssuer(
             tx,
             host,
             issuer.proof,
           );
-          await requireGrant(tx, current.binding);
-          const workspaces = new Set<string>();
-          for (const workspaceId of new Set(
-            roster.map(({ workspaceId }) => workspaceId),
-          )) {
-            if (
-              (
-                await readContentPrincipal(
-                  { ...current.context, workspaceId },
-                  tx,
-                  true,
-                )
-              )?.writable
-            )
-              workspaces.add(workspaceId);
-          }
+          const assertCurrent = await requireGrant(tx, current.binding);
+          // Issuer validation pins the account and login. The batch
+          // locks each colleague's writable seat and projects the live name.
           const candidates = roster.filter(
-            ({ id, workspaceId }) =>
-              id !== current.binding.employeeInstanceId &&
-              workspaces.has(workspaceId),
+            ({ id }) => id !== current.binding.employeeInstanceId,
           );
-          const lockedEmployees = await lockCurrentTeamEmployees(
+          const employees = await lockDEntryTeamEmployees(
             tx,
             host,
             candidates.map(({ id }) => id),
             signal,
             true,
           );
-          const colleagues = candidates.flatMap(({ id, name, workspaceId }) =>
-            lockedEmployees.get(id) === workspaceId ? [{ id, name }] : [],
-          );
+          const colleagues = candidates.flatMap(({ id, workspaceId }) => {
+            const employee = employees.get(id);
+            return employee?.workspaceId === workspaceId
+              ? [{ id, name: employee.name }]
+              : [];
+          });
           signal.throwIfAborted();
+          assertCurrent();
+          const reply = { colleagues };
+          ports.publishRoster?.(reply, assertCurrent);
           ports.rosterVerified?.(colleagues.map(({ id }) => id));
-          return { colleagues };
+          return reply;
         });
       }
       const receiver = ports.receiver;
@@ -995,9 +997,10 @@ export function createAccountHostDelegate(
     request: z.infer<typeof DEntryDelegationToolInputSchema>,
     signal: AbortSignal,
     history?: AccountTeamToolHistory,
+    publishRoster?: (reply: TeamRosterReply, assertCurrent: () => void) => void,
   ) {
-    const { host, guest, owner } = entry;
-    if (entries.get(host.personId) !== entry || !guest || !owner)
+    const { host, guest, owner, job } = entry;
+    if (entries.get(host.personId) !== entry || !guest || !owner || !job)
       throw unavailable();
     const enrollEmployee = guest.enrollEmployee;
     return runAccountTeamDelegation(
@@ -1013,8 +1016,18 @@ export function createAccountHostDelegate(
       },
       signal,
       {
+        jobId: job.jobId,
         rosterVerified: (subjects) =>
           noteAccountTeamRosterVerified(entry, id, grantEpoch, subjects),
+        publishRoster: publishRoster
+          ? (reply, assertCurrent) => {
+              signal.throwIfAborted();
+              entry.stop.signal.throwIfAborted();
+              if (entries.get(host.personId) !== entry || entry.job !== job)
+                throw denied();
+              publishRoster(reply, assertCurrent);
+            }
+          : undefined,
         receiver: enrollEmployee && {
           enrollEmployee: (context, identity, signal) =>
             enrollEmployee.call(guest, context, identity, signal),

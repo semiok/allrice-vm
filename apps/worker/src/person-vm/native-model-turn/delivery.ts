@@ -148,7 +148,9 @@ export function createTurnDelivery(dependencies: {
         allowSucceededTerminal = false,
       ) => {
         const teamDelivery =
-          account.withTeamReturnDelivery ?? account.withDelegationDelivery;
+          account.withTeamReturnDelivery ??
+          account.withDelegationDelivery ??
+          account.withTeamHistoryDelivery;
         if (teamDelivery) {
           return teamDelivery(
             active,
@@ -170,7 +172,9 @@ export function createTurnDelivery(dependencies: {
         Boolean(entry.dispatched);
       return {
         signal: entry.delivery,
-        ...((account.withSkillDelivery || account.withDelegationDelivery) && {
+        ...((account.withSkillDelivery ||
+          account.withDelegationDelivery ||
+          account.withTeamHistoryDelivery) && {
           coalescePayload: true as const,
         }),
         canDispatch() {

@@ -4132,6 +4132,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             operation: string,
             input: object,
             session: string,
+            signal?: AbortSignal,
           ) {
             return fetch(
               'http://' +
@@ -4150,6 +4151,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     }),
                 },
                 body: JSON.stringify({ organizationId, ...input }),
+                signal,
               },
             );
           }
@@ -4182,6 +4184,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               return;
             }
             const requestPhase = phase;
+            const disconnected = new AbortController();
+            response.once('close', () => disconnected.abort());
             const send = (
               body: string | Buffer,
               type: string,
@@ -4397,8 +4401,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   operation === 'select'
                     ? accountDraftSelection(fields, request.headers.cookie)
                     : fields;
-                const result = await workerPost(operation, forwarded, session);
+                const rpcSignal =
+                  operation === 'rpc' ? disconnected.signal : undefined;
+                const result = await workerPost(
+                  operation,
+                  forwarded,
+                  session,
+                  rpcSignal,
+                );
                 const bytes = Buffer.from(await result.arrayBuffer());
+                // The real Web route forwards request.signal and checks it
+                // while buffering the reply. Record only replies sent to Chromium.
+                rpcSignal?.throwIfAborted();
                 const contentType =
                   result.headers.get('content-type') ??
                   'application/octet-stream';
@@ -4436,6 +4450,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               return send('{}', 'application/json', 403);
             };
             const serving = serve().catch((error: Error) => {
+              if (disconnected.signal.aborted && error.name === 'AbortError')
+                return;
               exchanges.push(error.message);
               if (response.destroyed) return;
               if (!response.headersSent) send('', 'text/plain', 500);
@@ -12622,13 +12638,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 releasePrompt.resolve();
                 await expectDraftTeamMode(recovered.nativeSessionId, true);
                 await waitForThreadAddress(recovered.threadId);
-                await expect
-                  .poll(async () =>
-                    (await recoveredRow.count())
-                      ? (await recoveredRow.innerText()).split('\n')[0]
-                      : '',
-                  )
-                  .toBe(expectedTitle);
+                await recoveredRow
+                  .getByText(expectedTitle, { exact: true })
+                  .waitFor();
                 expect(await savedEmployeeChoices()).toEqual(
                   pickerBeforeDefaultSend,
                 );

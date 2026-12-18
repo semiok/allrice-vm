@@ -216,6 +216,287 @@ it.each([
   },
 );
 
+function mixedModelHistory() {
+  const records = [
+    'ordinary history',
+    'authorized Team history',
+    'withdrawn Team derivative',
+  ].map((text, seq) => ({
+    type: 'event',
+    event: { seq, time: 5, type: 'assistant/message', data: { text } },
+  }));
+  return {
+    records,
+    disclosure: {
+      sourceNativeSessionId: 'fixture-session',
+      proofs: [0, 1].map(() => ({
+        teamGrantEpoch: randomUUID(),
+        teamHistorySubjects: [randomUUID()],
+      })),
+      records: [
+        [1, 0],
+        [2, 1],
+      ],
+    },
+  };
+}
+
+it('filters the buffered native HTTP history at the last synchronous write', async () => {
+  const f = await fixture();
+  const { records, disclosure } = mixedModelHistory();
+  const { organizationId, workspaceId, personId } = f.worker.identity;
+  const entered = deferred();
+  const release = deferred();
+  const frame = {
+    type: 'server-response',
+    rpcId: 'history',
+    result: { ok: true, value: { records, hasMore: true } },
+  };
+  const body = JSON.stringify(frame);
+  f.server.on('request', (request, response) => {
+    void handleDEntryBrowserHttp(
+      request,
+      response,
+      () => {
+        bindDEntryAccountHttpPublication({
+          organizationId,
+          workspaceId,
+          personId,
+          loginSessionId: randomUUID(),
+          sources: [],
+          modelDisclosure: disclosure,
+        });
+        response.writeHead(200, {
+          'content-type': 'application/json',
+          'content-length': Buffer.byteLength(body),
+        });
+        response.write(body.slice(0, 80));
+        response.end(body.slice(80));
+      },
+      async (scope, _token, _active, write) => {
+        expect(scope.modelDisclosure).toEqual(disclosure);
+        entered.resolve();
+        await release.promise;
+        write([true, false]);
+      },
+    );
+  });
+  const pending = globalThis.fetch(f.origin + '/api/v1/d-entry/account/rpc', {
+    method: 'POST',
+    headers: { cookie: 'allrice_session=original_browser_session_token' },
+  });
+  await entered.promise;
+  release.resolve();
+  const reply = await pending;
+  const restored = await reply.text();
+  expect(reply.headers.get('content-length')).toBe(
+    String(Buffer.byteLength(restored)),
+  );
+  expect(restored).not.toContain('withdrawn Team derivative');
+  expect(JSON.parse(restored).result.value).toEqual({
+    hasMore: true,
+    records: [
+      records[0],
+      records[1],
+      expect.objectContaining({
+        event: expect.objectContaining({ seq: 2, ignorable: true, data: null }),
+      }),
+    ],
+  });
+});
+
+it('filters a claimed follow snapshot using the final browser WebSocket verdict', async () => {
+  const f = await fixture();
+  const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });
+  await once(worker, 'listening');
+  cleanups.push(async () => {
+    for (const socket of worker.clients) socket.terminate();
+    await new Promise((resolve) => worker.close(resolve));
+  });
+  vi.stubEnv(
+    'ALLRICE_WORKER_INTERNAL_URL',
+    'http://127.0.0.1:' + worker.address().port,
+  );
+  f.probe.mockResolvedValueOnce(new Response(null, { status: 204 }));
+  const { organizationId, workspaceId, personId, employeeInstanceId } =
+    f.worker.identity;
+  const accountId = randomUUID();
+  const connected = once(worker, 'connection');
+  const browser = new WebSocket(
+    f.origin.replace('http:', 'ws:') +
+      '/api/v1/d-entry/account-mux?' +
+      new URLSearchParams({ accountId, organizationId, workspaceId }),
+    {
+      headers: {
+        origin: f.origin,
+        cookie: 'allrice_session=original_browser_session_token',
+      },
+    },
+  );
+  cleanups.push(() => browser.terminate());
+  const opened = once(browser, 'open');
+  const [peer, request] = await connected;
+  await opened;
+  const id = randomUUID();
+  const streamId = 'history';
+  const publicationPeer = request.headers[accountPublicationPeerHeader];
+  const claimed = new Promise((resolve) => {
+    const onPing = (data) => {
+      if (String(data) !== accountPublicationClaimPrefix + id) return;
+      peer.off('ping', onPing);
+      resolve();
+    };
+    peer.on('ping', onPing);
+  });
+  peer.send(
+    JSON.stringify({
+      type: 'follow-publication-offer',
+      peer: publicationPeer,
+      id,
+      streamId,
+    }),
+  );
+  await claimed;
+  const { records, disclosure } = mixedModelHistory();
+  f.publishAccount.mockImplementationOnce(
+    async (scope, _token, active, write) => {
+      expect(scope.modelDisclosure).toEqual(disclosure);
+      active.throwIfAborted();
+      write([true, false]);
+    },
+  );
+  const proof = {
+    personId,
+    organizationId,
+    workspaceId,
+    loginSessionId: randomUUID(),
+    owner: {
+      accountId,
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      generation: randomUUID(),
+      leaseEpoch: 1,
+      jobId: 'fixture',
+    },
+    sources: [
+      {
+        employeeInstanceId,
+        threadId: randomUUID(),
+        nativeSessionId: disclosure.sourceNativeSessionId,
+      },
+    ],
+  };
+  const received = once(browser, 'message');
+  peer.send(
+    JSON.stringify({
+      peer: publicationPeer,
+      proof,
+      frame: JSON.stringify({
+        type: 'item',
+        streamId,
+        value: { type: 'snapshot', cursor: 2, records },
+      }),
+      pin: { id, streamId, remainingMs: 750, modelDisclosure: disclosure },
+    }),
+  );
+  const [bytes] = await received;
+  expect(String(bytes)).not.toContain('withdrawn Team derivative');
+  expect(JSON.parse(String(bytes))).toEqual({
+    type: 'item',
+    streamId,
+    value: {
+      type: 'snapshot',
+      cursor: 2,
+      records: [
+        records[0],
+        records[1],
+        expect.objectContaining({
+          event: expect.objectContaining({
+            seq: 2,
+            ignorable: true,
+            data: null,
+          }),
+        }),
+      ],
+    },
+  });
+  const todos = {
+    sourceNativeSessionId: disclosure.sourceNativeSessionId,
+    proofs: [disclosure.proofs[1]],
+    projections: [[['todos'], 0]],
+  };
+  for (const current of [false, true]) {
+    const projection = {
+      type: 'projection',
+      sessionId: disclosure.sourceNativeSessionId,
+      key: 'todos',
+      seq: 9,
+      value: [{ content: 'withdrawn Team todo', status: 'pending' }],
+    };
+    f.publishAccount.mockImplementationOnce(
+      async (scope, _token, signal, write) => {
+        expect(scope.modelDisclosure).toEqual(todos);
+        signal.throwIfAborted();
+        write([current]);
+      },
+    );
+    const received = once(browser, 'message');
+    peer.send(
+      JSON.stringify({
+        peer: publicationPeer,
+        proof: { ...proof, modelDisclosure: todos },
+        frame: JSON.stringify({
+          type: 'item',
+          streamId: 'control',
+          value: projection,
+        }),
+      }),
+    );
+    const [bytes] = await received;
+    expect(JSON.parse(String(bytes))).toEqual({
+      type: 'item',
+      streamId: 'control',
+      value: { ...projection, value: current ? projection.value : null },
+    });
+  }
+  const jobRows = {
+    type: 'rows',
+    jobs: [
+      {
+        id: 'retained-job',
+        owner: disclosure.sourceNativeSessionId,
+        label: 'legal job',
+      },
+      {
+        id: 'withdrawn-job',
+        owner: disclosure.sourceNativeSessionId,
+        label: 'withdrawn Team job',
+      },
+    ],
+  };
+  const jobs = { ...todos, projections: [[['jobs', 'withdrawn-job'], 0]] };
+  f.publishAccount.mockImplementationOnce(
+    async (scope, _token, signal, write) => {
+      expect(scope.modelDisclosure).toEqual(jobs);
+      signal.throwIfAborted();
+      write([false]);
+    },
+  );
+  const jobFrame = once(browser, 'message');
+  peer.send(
+    JSON.stringify({
+      peer: publicationPeer,
+      proof: { ...proof, modelDisclosure: jobs },
+      frame: JSON.stringify({ type: 'item', streamId: 'jobs', value: jobRows }),
+    }),
+  );
+  expect(JSON.parse(String((await jobFrame)[0]))).toEqual({
+    type: 'item',
+    streamId: 'jobs',
+    value: { ...jobRows, jobs: [jobRows.jobs[0]] },
+  });
+});
+
 it('uses the Guest-measured work once and retires only the expired or denied follow stream', async () => {
   const f = await fixture();
   const worker = new WebSocketServer({ host: '127.0.0.1', port: 0 });

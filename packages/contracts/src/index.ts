@@ -249,3 +249,11 @@ export * from './d-entry-account-host.ts';
 export * from './vocational-skills.ts';
 export * from './employee-authored-skill.ts';
 export * from './science-pack.ts';
+
+export * from './d-entry-model-disclosure.ts';
+export {
+  dEntryModelDisclosureProofSchema,
+  dEntryModelProjectionKeys,
+  isDEntryModelProjectionKey,
+  type DEntryModelProjectionKey,
+} from './d-entry-model-disclosure-wire.ts';

@@ -1159,8 +1159,16 @@ export async function controlAccountWorkbench(
             ? (upstream.headers.get('content-type') ?? 'application/json')
             : 'application/javascript';
         let selectionRevision: number | undefined;
-        if (upstream.headers.get(accountPublicationHeader) === 'catalog') {
-          if (!('endpoint' in fields) || !isAccountCatalog(fields.endpoint))
+        const receiptKind = upstream.headers.get(accountPublicationHeader);
+        if (receiptKind === 'catalog' || receiptKind === 'history') {
+          if (
+            !('endpoint' in fields) ||
+            (receiptKind === 'catalog'
+              ? !isAccountCatalog(fields.endpoint)
+              : (fields.endpoint !== 'session/page' &&
+                  fields.endpoint !== 'session/projections') ||
+                !hasDEntryAccountHttpPublication())
+          )
             throw new DataAccessError('authorization_denied');
           const { publication, frame } = z
             .strictObject({
@@ -1168,6 +1176,11 @@ export async function controlAccountWorkbench(
               frame: z.json(),
             })
             .parse(JSON.parse(new TextDecoder().decode(payload)));
+          if (
+            (receiptKind === 'history') !==
+            Boolean(publication.modelDisclosure)
+          )
+            throw new DataAccessError('authorization_denied');
           bindBrowserReply(
             request,
             upstream,
