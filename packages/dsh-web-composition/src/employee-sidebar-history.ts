@@ -12,6 +12,7 @@ export function sessionHistoryDenied(error: unknown) {
     name === 'DelegationStatusUnavailable' ||
     name === 'NotAllowedError' ||
     code === 'remote-access/denied' ||
+    code === 'gateway/unauthorized' ||
     code === 'gateway/forbidden' ||
     code === 'session/not-found'
   );

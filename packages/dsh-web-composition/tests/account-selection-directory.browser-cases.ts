@@ -350,24 +350,24 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       const deniedThreads = new Set<string>();
       const historyOpens: string[] = [];
       const historyCancels = new Set<string>();
+      const historyRequested = Promise.withResolvers<void>();
       const guideReads: string[] = [];
       let recovering = false;
       let historyOpened = false;
       let deliverLateHistory: (() => void) | undefined;
+      const catalogRequested = Promise.withResolvers<void>();
       const catalogRelease = Promise.withResolvers<void>();
-      let catalogHeld = false;
       let missingDelivered = false;
-      let recheck: URL | undefined;
+      const recheckRequested = Promise.withResolvers<URL>();
       try {
         const failure = options.startupFailure;
         if (failure) {
           if (failure === 'catalog-late')
             await page.route('**/api/session/list', async (route) => {
               if (!recovering) return route.fallback();
-              const response = await route.fetch();
-              catalogHeld = true;
+              catalogRequested.resolve();
               await catalogRelease.promise;
-              await route.fulfill({ response }).catch(() => {});
+              await route.fallback().catch(() => {});
             });
           await page.routeWebSocket(/\/api\/remote\.mux/, (socket) => {
             const upstream = socket.connectToServer();
@@ -389,6 +389,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                   scenario.first.root.nativeSessionId
               ) {
                 historyOpens.push(streamId);
+                historyRequested.resolve();
                 if (
                   failure.startsWith('gateway/') ||
                   failure === 'session/not-found'
@@ -657,7 +658,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                 scenario.first.selection.threadId,
             (route) => {
               if (!missingDelivered) return route.fallback();
-              recheck = new URL(route.request().url());
+              recheckRequested.resolve(new URL(route.request().url()));
               // A no-content navigation leaves the retired document observable.
               return route.fulfill({ status: 204 });
             },
@@ -709,9 +710,10 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           historyOpens,
           historyCancels,
           lateHistory: () => deliverLateHistory,
-          catalogHeld: () => catalogHeld,
+          historyRequested: historyRequested.promise,
+          catalogRequested: catalogRequested.promise,
           releaseCatalog: () => catalogRelease.resolve(),
-          recheck: () => recheck,
+          recheckRequested: recheckRequested.promise,
           interceptSelect(handler: typeof select) {
             select = handler;
           },
@@ -726,6 +728,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       { failure: 'timeout-once', attempts: 2, result: 'open' },
       { failure: 'timeout', attempts: 2, result: 'retry' },
       { failure: 'gateway/internal', attempts: 1, result: 'retry' },
+      { failure: 'gateway/unauthorized', attempts: 1, result: 'denied' },
       { failure: 'gateway/forbidden', attempts: 1, result: 'denied' },
       { failure: 'session/not-found', attempts: 1, result: 'recheck' },
     ])(
@@ -736,12 +739,13 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           page,
           calls,
           first,
-          recheck,
+          recheckRequested,
           interceptSelect,
           guideReads,
           historyOpens,
           historyCancels,
           lateHistory,
+          historyRequested,
         } = await open(undefined, result === 'denied', false, {
           startupFailure: failure,
         });
@@ -750,15 +754,16 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         );
         try {
           if (failure.startsWith('timeout')) {
-            await expect.poll(() => historyOpens.length).toBeGreaterThan(0);
-            await expect
-              .poll(() =>
-                page.evaluate(
-                  (id) => window.__f0.retainedBy(id).mainView ?? 0,
-                  first.root.nativeSessionId,
-                ),
-              )
-              .toBe(1);
+            await waitForAccountFixture(
+              'opening session/follow',
+              historyRequested,
+              12_000,
+            );
+            await page.waitForFunction(
+              (id) => window.__f0?.retainedBy(id).mainView === 1,
+              first.root.nativeSessionId,
+              { timeout: 6_000 },
+            );
             expect(
               await page.evaluate(() => window.__f0.selection().thread),
             ).toBeUndefined();
@@ -820,10 +825,12 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               .waitFor({ timeout: 16_000 });
             expect(await editor.count()).toBe(0);
           } else {
-            await expect
-              .poll(() => recheck()?.searchParams.get('threadId'))
-              .toBe(first.root.threadId);
-            expect(Object.fromEntries(recheck()!.searchParams)).toEqual(
+            const recheck = await waitForAccountFixture(
+              'exact server recheck after session/not-found',
+              recheckRequested,
+              12_000,
+            );
+            expect(Object.fromEntries(recheck.searchParams)).toEqual(
               first.selection,
             );
             expect(
@@ -864,14 +871,18 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         first,
         next,
         brandCalls,
-        catalogHeld,
+        catalogRequested,
         releaseCatalog,
         historyOpens,
       } = await open(undefined, false, false, {
         startupFailure: 'catalog-late',
       });
       try {
-        await expect.poll(catalogHeld).toBe(true);
+        await waitForAccountFixture(
+          'initial session catalog call',
+          catalogRequested,
+          12_000,
+        );
         const startupAddress = page.url();
         expect(
           await page.evaluate(
@@ -911,7 +922,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           ).toBeUndefined();
           expect(page.url()).toBe(startupAddress);
           await grant.release();
-          await expect.poll(() => brandCalls).toEqual([next.selection]);
+          await expect
+            .poll(() => brandCalls, { timeout: 7_000 })
+            .toEqual([next.selection]);
           await page.waitForFunction(
             (thread) => window.__f0.selection().thread === thread,
             next.root.threadId,
@@ -941,6 +954,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const nativeCard = page.locator(
           `[data-conversation-content][data-conversation-session="${first.root.nativeSessionId}"] [data-composer-card]`,
         );
+        const placeholder = '发消息或创建任务, / 调用指令, @ 文件或对话';
         const horizontal = (card: ReturnType<Page['locator']>) =>
           card.evaluate((node) => {
             const { left, width, right } = node.getBoundingClientRect();
@@ -993,7 +1007,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           expect(await nativeCard.count()).toBe(0);
           expect(
             await local.getByRole('textbox').getAttribute('placeholder'),
-          ).toBe('发消息或创建任务, / 调用指令, @ 文件或对话');
+          ).toBe(placeholder);
           expect(calls).toEqual([]);
 
           await setWidth(1700);
@@ -1014,6 +1028,13 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             await sidebar.getByText(name.a, { exact: true }).click();
           await row.click();
           await nativeCard.waitFor();
+          await expect
+            .poll(() =>
+              nativeCard
+                .locator('[data-composer-input]')
+                .getAttribute('data-placeholder'),
+            )
+            .toBe(placeholder);
           await expectAligned(nativeCard, dragged);
           await resizeSidebar(-80);
           await expectAligned(nativeCard, wide);
