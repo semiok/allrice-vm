@@ -1,12 +1,10 @@
 import { withDEntryAccountWorkDisk, type getDatabase } from '@allrice/database';
-import { PLATFORM_PERSON_VM_MEMORY_MAX_MIB } from '@allrice/contracts';
 import {
   ApfsPersonVmDisk,
   FilePersonVmKeyStore,
   MacosPersonVmDiskPool,
   MicrosandboxPersonVm,
   PersonVmError,
-  PERSON_VM_CAPACITY_OVERHEAD_MIB,
   createAccountWorkDiskProvisioner,
   createReadonlyVolumeResolver,
   type PersonVmWorkDiskOwner,
@@ -16,6 +14,7 @@ import { readVerifiedProductionPersonVmInputs } from './production-artifacts.js'
 import { createProductionEgressInstallation } from './production-egress.js';
 import { ProductionHostConfigurationUnavailable } from './production-config.js';
 import {
+  assertProductionLaunchMemoryBudget,
   createProductionLaunchProfiles,
   selectLaunchImageCache,
 } from './production-launch-profile.js';
@@ -55,12 +54,10 @@ export async function createProductionPersonVmProviders(
     loaded.platform.memoryMiB,
     industryVm,
   );
-  const maximum = industry?.maximumMemoryMiB ?? platformLaunch.memoryMiB;
-  if (
-    maximum > PLATFORM_PERSON_VM_MEMORY_MAX_MIB &&
-    (lifecycle.hostVmBudgetMiB ?? 0) < maximum + PERSON_VM_CAPACITY_OVERHEAD_MIB
-  )
-    throw new ProductionHostConfigurationUnavailable();
+  assertProductionLaunchMemoryBudget(
+    industry?.maximumMemoryMiB ?? platformLaunch.memoryMiB,
+    lifecycle.hostVmBudgetMiB,
+  );
   const imageCache = selectLaunchImageCache(
     platformLaunch,
     nativeConfiguration.publicImageCache && {

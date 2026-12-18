@@ -1398,6 +1398,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             signal,
           )) as Awaited<ReturnType<DEntryEmployeeSessionNativePort['create']>>;
         },
+        async createAuthorized(args, active, authorizeSend) {
+          let response:
+            ReturnType<DEntryEmployeeSessionNativePort['create']> | undefined;
+          await authorizeSend(() => {
+            active.throwIfAborted();
+            response = this.create(args);
+          });
+          if (!response)
+            throw Error('Fixture lost the authorized native create');
+          return response;
+        },
         async inspect(id, workspaceId, active) {
           const enrolled = receiverWorkspaces.get(workspaceId);
           const fact = await inspectReceiver(id, workspaceId, active);

@@ -208,6 +208,16 @@ function nativeFixture(
     runtimeArtifact,
     ensurePreset: preset,
     create,
+    async createAuthorized(args, active, authorizeSend) {
+      let response:
+        ReturnType<DEntryEmployeeSessionNativePort['create']> | undefined;
+      await authorizeSend(() => {
+        active.throwIfAborted();
+        response = this.create(args);
+      });
+      if (!response) throw Error('Fixture lost the authorized native create');
+      return response;
+    },
     inspect: async (id) => sessions.get(id)!,
     selectBlankPreset: select,
   };

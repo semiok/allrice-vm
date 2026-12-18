@@ -64,20 +64,35 @@ export function createAccountHostInbox(
         agentPreset: value.agentPreset,
         liveAgentPreset: value.liveAgentPreset,
       }));
+    const createReply = z.object({
+      sessionId: nativeId,
+      agentPreset: nativeId.optional(),
+      freshBirth: z.literal(true).optional(),
+      observation: observation.optional(),
+    });
     const sessions: EmployeeSessionNativePort = {
       runtimeArtifact: entry.runtimeArtifact,
       async ensurePreset(preset, signal = owner.revoked) {
         z.null().parse(await invoke('ensure-preset', { preset }, signal));
       },
       async create(args) {
-        return z
-          .object({
-            sessionId: nativeId,
-            agentPreset: nativeId.optional(),
-            freshBirth: z.literal(true).optional(),
-            observation: observation.optional(),
-          })
-          .parse(await invoke('create-session', args, owner.revoked));
+        return createReply.parse(
+          await invoke('create-session', args, owner.revoked),
+        );
+      },
+      async createAuthorized(args, signal, authorizeSend) {
+        return createReply.parse(
+          await call(
+            entry,
+            'create-session',
+            args,
+            signal,
+            owner,
+            undefined,
+            undefined,
+            authorizeSend,
+          ),
+        );
       },
       async inspect(id, workspaceId, signal, assertCurrent, liveModel) {
         const raw = await call(

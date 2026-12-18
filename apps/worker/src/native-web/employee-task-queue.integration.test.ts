@@ -444,6 +444,24 @@ function deferred() {
   });
   return { promise, resolve };
 }
+const offerNativeCreation: NonNullable<
+  EmployeeSessionNativePort['createAuthorized']
+> = async function (
+  this: EmployeeSessionNativePort,
+  args,
+  active,
+  authorizeSend,
+) {
+  let response:
+    ReturnType<DEntryEmployeeSessionNativePort['create']> | undefined;
+  await authorizeSend(() => {
+    active.throwIfAborted();
+    response = this.create(args);
+  });
+  if (!response) throw Error('Fixture lost the authorized native create');
+  return response;
+};
+
 type TransactionSql = Parameters<
   Parameters<DEntryTaskHostAuthority['withEvidenceWriter']>[1]
 >[0];
@@ -16836,10 +16854,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
   });
 
-  it.for(['revoked', 'regranted'] as const)(
-    'blocks a delegated root if the sender grant is %s during recipient preset preparation',
+  it.for([
+    { stage: 'preset preparation', grant: 'revoked' },
+    { stage: 'preset preparation', grant: 'regranted' },
+    { stage: 'native write', grant: 'revoked' },
+    { stage: 'native write', grant: 'regranted' },
+  ] as const)(
+    'blocks a delegated root when the sender grant is $grant during $stage',
     { timeout: 30_000 },
-    async (testCase, test) => {
+    async ({ stage, grant }, test) => {
+      const beforeNativeWrite = stage === 'native write';
       const f = await setup({
         productionFence: true,
         crossWorkspaceColleague: true,
@@ -16933,8 +16957,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                 artifactId: 'sha256:' + 'a'.repeat(64),
               },
               async ensurePreset() {
-                preparing.resolve();
-                await resume.promise;
+                if (!beforeNativeWrite) {
+                  preparing.resolve();
+                  await resume.promise;
+                }
+              },
+              async createAuthorized(args, active, authorizeSend) {
+                if (beforeNativeWrite) {
+                  preparing.resolve();
+                  await resume.promise;
+                }
+                return offerNativeCreation.call(
+                  this,
+                  args,
+                  active,
+                  authorizeSend,
+                );
               },
               create,
             },
@@ -16968,7 +17006,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           active,
           db,
         );
-        if (testCase === 'regranted') {
+        if (grant === 'regranted') {
           await changeTeamTaskPlugin(
             f.context,
             sender,
@@ -16986,7 +17024,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const currentGrant = await db.begin((tx) =>
           readTeamTaskPluginGrant(tx, f.a),
         );
-        if (testCase === 'revoked') expect(currentGrant).toBeNull();
+        if (grant === 'revoked') expect(currentGrant).toBeNull();
         else expect(currentGrant).toBeTypeOf('string');
         expect(currentGrant).not.toBe(grantEpoch);
         resume.resolve();
@@ -17005,7 +17043,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           exists (select 1 from allrice_d_entry_task_queue where request_id=${requestId}
             and person_id=${host.personId}) as queued`,
         ).toEqual([
-          { claimed: false, pinned: false, authorized: false, queued: false },
+          {
+            claimed: beforeNativeWrite,
+            pinned: false,
+            authorized: beforeNativeWrite,
+            queued: false,
+          },
         ]);
       } finally {
         resume.resolve();
@@ -17484,6 +17527,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     >();
     const receiverSessions: EmployeeSessionNativePort = {
       ...f.sessionNative,
+      createAuthorized: offerNativeCreation,
       runtimeArtifact: {
         runtimeGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
         artifactId: 'sha256:' + 'a'.repeat(64),

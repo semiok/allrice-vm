@@ -40,6 +40,7 @@ import {
   PostgresPersonVmStore,
   type PersonVmBinding,
 } from '@allrice/person-vm';
+import type { AuthorizeNativeSend } from './account-prompt-scope.js';
 import { renderEmployeeInstructions } from './employee-instructions.js';
 import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 
@@ -70,6 +71,11 @@ type InboxGuest = {
 
 export type EmployeeSessionNativePort = DEntryEmployeeSessionNativePort & {
   readonly runtimeArtifact?: DEntryNativeRuntimeArtifact;
+  createAuthorized?(
+    input: Parameters<DEntryEmployeeSessionNativePort['create']>[0],
+    signal: AbortSignal,
+    authorizeSend: AuthorizeNativeSend,
+  ): ReturnType<DEntryEmployeeSessionNativePort['create']>;
 };
 
 function assertRevision(
@@ -314,6 +320,8 @@ export function createEmployeeSessionAuthority(
       // A previously authorized delivery keeps its birth preset and fixed
       // native ID even if the original create's outcome was unconfirmed.
       // Dispatch and pin still require the current employee and login.
+      const createAuthorized = native.createAuthorized?.bind(native);
+      if (delegated && !createAuthorized) return deny();
       const { snapshot, operationId, currentPreset } = plan;
       let dispatched = false;
       let birth: DEntryNativeBirthArtifact | undefined;
@@ -321,7 +329,27 @@ export function createEmployeeSessionAuthority(
         ? createDEntryEmployeeSessionGate({
             ...native,
             async create(args) {
-              const reply = await native.create(args);
+              const reply =
+                delegated && createAuthorized
+                  ? await createAuthorized(args, signal, (write) =>
+                      withAuthority(
+                        context,
+                        host,
+                        target,
+                        signal,
+                        async (tx, current, active) => {
+                          assertRevision(currentPreset, current);
+                          const assertSenderCurrent =
+                            await delegated.lockSender(tx, active);
+                          assertSenderCurrent();
+                          active.throwIfAborted();
+                          // The connected transport hands off bytes here. The
+                          // native reply is joined after this transaction ends.
+                          write();
+                        },
+                      ),
+                    )
+                  : await native.create(args);
               if (
                 ('freshBirth' in reply && reply.freshBirth === true) ||
                 (delegatedOperationId && reply.sessionId === operationId)

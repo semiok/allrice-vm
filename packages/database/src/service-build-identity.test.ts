@@ -164,6 +164,11 @@ it('seals the release CLI against its own candidate Worker and private VM storag
         binary: '/msb',
         libkrunfw: '/libkrunfw',
         agentd: '/agentd',
+        artifactChecksums: {
+          binary: 'sha256:' + '1'.repeat(64),
+          libkrunfw: 'sha256:' + '2'.repeat(64),
+          agentd: 'sha256:' + '3'.repeat(64),
+        },
         rootDiskGiB: 8,
         socketRoot: '/tmp/ms',
         image: 'fixture',
@@ -240,6 +245,11 @@ it('seals the release CLI against its own candidate Worker and private VM storag
       lifecycle: { hostVmBudgetMiB: 8192 },
       native: {
         binary: '/msb',
+        artifactChecksums: {
+          binary: 'sha256:' + '1'.repeat(64),
+          libkrunfw: 'sha256:' + '2'.repeat(64),
+          agentd: 'sha256:' + '3'.repeat(64),
+        },
         rootDiskGiB: 8,
         socketRoot: '/tmp/ms',
         accountLaunch: {

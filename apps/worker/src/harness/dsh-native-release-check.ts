@@ -31,6 +31,8 @@ import {
   dEntryRuntimeArtifactFromVerifiedGuest,
   inspectNativeContextCompatibility,
   nativeRootDigest,
+  readAdmittedSteers,
+  readSteeredInto,
   readNativeJournalContractHighWater,
   readSealedPersonVmReleaseStorage,
   resolveDEntryNativeBirthDigest,
@@ -52,7 +54,11 @@ import {
   parseSealedAccountLaunch,
   productionPlatformMemoryMiB,
 } from '../person-vm/production-config.js';
-import { createProductionLaunchProfiles } from '../person-vm/production-launch-profile.js';
+import { verifyProductionPersonVmExecutables } from '../person-vm/production-artifacts.js';
+import {
+  assertProductionLaunchMemoryBudget,
+  createProductionLaunchProfiles,
+} from '../person-vm/production-launch-profile.js';
 import {
   parseNativeScheduleControlReference,
   verifyNativeOnceControlHistory,
@@ -60,6 +66,7 @@ import {
 import {
   indexNativeInboxAcceptances,
   isAdmittedSteer,
+  matchesNativeRequest,
 } from '../native-web/account-capabilities/native-proof.js';
 import {
   checkRetiredDshNativeSettings,
@@ -108,6 +115,8 @@ const checkpointSource = z.object({
 const receiptSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('fence'),
+    executionId: z.uuid(),
+    hostGeneration: z.uuid(),
     id: receiptId,
     cursor: receiptCursor,
     owner: receiptOwner,
@@ -121,7 +130,9 @@ const receiptSchema = z.discriminatedUnion('kind', [
     requestId: receiptId,
     scopeId: z.uuid().nullable(),
     operation: z.enum(['dispatch', 'resume']),
-    resumeEvidence: z.boolean().nullable(),
+    attemptId: z.uuid(),
+    legacyDelegation: z.boolean(),
+    fenceMatched: z.boolean(),
     checkpointSource: checkpointSource.nullable(),
   }),
   z.object({
@@ -131,6 +142,9 @@ const receiptSchema = z.discriminatedUnion('kind', [
     cursor: receiptCursor,
     requestId: receiptId,
     scopeId: z.uuid(),
+    taskId: z.uuid(),
+    steeredInto: z.unknown(),
+    admittedSteers: z.unknown(),
     targetMessageId: receiptId.nullable(),
   }),
   z.object({
@@ -218,7 +232,7 @@ function checkNativeReceipts(
     if (
       fact.kind === 'queue' &&
       fact.operation === 'resume' &&
-      (!fact.resumeEvidence ||
+      (!fact.fenceMatched ||
         (checkpoint &&
           (checkpoint.messageId !== fact.id ||
             checkpoint.cursor !== fact.cursor ||
@@ -227,6 +241,15 @@ function checkNativeReceipts(
               fact.scopeId !== checkpointScope))))
     )
       throw Error('native_history_resume_receipt');
+    if (
+      fact.kind === 'queue' &&
+      (!fact.fenceMatched ||
+        (fact.source === 'delegation' &&
+          fact.operation === 'dispatch' &&
+          !fact.legacyDelegation &&
+          fact.scopeId !== fact.attemptId))
+    )
+      throw Error('native_history_receipt');
     const scopeId =
       fact.kind === 'fence' ? undefined : (fact.scopeId ?? checkpointScope);
     const wanted =
@@ -238,6 +261,12 @@ function checkNativeReceipts(
       messageId: fact.id,
       ...wanted,
       ...(fact.kind === 'steer' && { steered: true }),
+      ...(fact.kind === 'queue' &&
+        fact.operation === 'dispatch' &&
+        (fact.source === 'prompt' ||
+          (fact.source === 'delegation' && !fact.legacyDelegation)) && {
+          requireSplice: true,
+        }),
     });
     const first =
       acceptance?.cursor ??
@@ -249,22 +278,29 @@ function checkNativeReceipts(
       (fact.kind === 'steer' &&
         (!acceptance ||
           !fact.targetMessageId ||
-          !isAdmittedSteer(acceptance.message, fact, fact.targetMessageId)))
+          !isAdmittedSteer(acceptance.message, fact, fact.targetMessageId) ||
+          !hasMatchingSteerAdmission(fact)))
     )
       throw Error(
         fact.kind === 'steer'
           ? 'native_history_steer_receipt'
           : 'native_history_receipt',
       );
-    const nativeSource = acceptance?.message.source;
-    if (nativeSource?.kind === 'user') {
+    if (!acceptance) continue;
+    const sourceRecord = acceptance.message.source;
+    for (const { message } of acceptance.occurrences) {
+      const observed = message.source;
+      if (observed?.kind !== sourceRecord?.kind)
+        throw Error('native_history_principal');
+      if (observed?.kind !== 'user') continue;
       const principal = nativeQueuePrincipal.safeParse(
-        'principal' in nativeSource ? nativeSource.principal : undefined,
+        'principal' in observed ? observed.principal : undefined,
       );
       if (
         !principal.success ||
+        !matchesNativeRequest(observed, wanted) ||
         (fact.kind === 'queue' &&
-          fact.source === 'prompt' &&
+          fact.source !== 'schedule' &&
           !principal.data.scopeId) ||
         Object.entries(principal.data.identity).some(
           ([key, value]) =>
@@ -272,8 +308,44 @@ function checkNativeReceipts(
         )
       )
         throw Error('native_history_principal');
+      if (sourceRecord?.kind === 'user' && 'rpcId' in sourceRecord) {
+        const original = nativeQueuePrincipal.safeParse(
+          'principal' in sourceRecord ? sourceRecord.principal : undefined,
+        );
+        if (
+          !original.success ||
+          !matchesNativeRequest(observed, {
+            requestId: sourceRecord.rpcId,
+            scopeId: original.data.scopeId,
+          }) ||
+          original.data.scopeId !== principal.data.scopeId
+        )
+          throw Error('native_history_principal');
+      }
     }
   }
+}
+
+function hasMatchingSteerAdmission(fact: {
+  taskId: string;
+  requestId: string;
+  scopeId: string;
+  id: string;
+  cursor: number;
+  steeredInto: unknown;
+  admittedSteers: unknown;
+}) {
+  const receipt = readSteeredInto({ steeredInto: fact.steeredInto });
+  return (
+    receipt?.messageId === fact.id &&
+    receipt.cursor === fact.cursor &&
+    readAdmittedSteers({ admittedSteers: fact.admittedSteers }).some(
+      ({ taskId, requestId, scopeId }) =>
+        taskId === fact.taskId &&
+        requestId === fact.requestId &&
+        scopeId === fact.scopeId,
+    )
+  );
 }
 
 const readOnlyRegular =
@@ -1078,6 +1150,20 @@ async function readCandidateVm(artifactId: string, release: ReleaseSource) {
     platformMemory,
     accountLaunch?.industryVm,
   );
+  try {
+    assertProductionLaunchMemoryBudget(
+      profiles.industry?.maximumMemoryMiB ?? profiles.platform.memoryMiB,
+      lifecycle.hostVmBudgetMiB,
+    );
+  } catch {
+    throw Error('vm_candidate_memory_budget');
+  }
+  await verifyProductionPersonVmExecutables(
+    native,
+    AbortSignal.timeout(30_000),
+  ).catch((error: unknown) => {
+    throw Error(releaseFailure(error, 'vm_candidate_host_artifact'));
+  });
   const launch = accountLaunch && {
     artifactRoot: accountLaunch.artifactRoot,
     probeSha256: accountLaunch.probeSha256,

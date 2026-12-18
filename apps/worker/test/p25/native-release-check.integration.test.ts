@@ -1208,6 +1208,9 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             values (${ordinary},302,302,${f.user},${f.org},${f.workspace},${employee.id},${thread.id},${vmId},
               ${root.nativeSessionId},'prompt',${promptRequest},${context.sessionId},
               '{}','succeeded',${promptScope},'dispatch',${instanceId},1,${hostGeneration},${message.id},${message.id},0)`;
+          await db`insert into allrice_d_entry_account_execution_fences
+            (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
+            values (${f.user},${f.org},${ordinary},${hostGeneration},${vmId},${root.nativeSessionId},'finished',${message.id},1)`;
           expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
             2,
           );
@@ -1298,6 +1301,45 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           });
           const repeatedCursor =
             6 + unmatchedPrincipals.length + ambiguousSteers.length;
+          const deliveredOnlyCursor = repeatedCursor + 1;
+          const conflictCursor = deliveredOnlyCursor + 1;
+          const delegationCursor = conflictCursor + 2;
+          const newInput = (requestId: string, scopeId: string) =>
+            createUserMessage({
+              content: [
+                { type: 'text', text: 'One original source and scope.' },
+              ],
+              source: {
+                kind: 'user',
+                rpcId: requestId,
+                principal: {
+                  kind: 'allrice-d-entry',
+                  scopeId,
+                  identity: messageIdentity,
+                },
+              } as Parameters<typeof createUserMessage>[0]['source'],
+            });
+          const deliveredScope = randomUUID();
+          const deliveredRequest = randomUUID();
+          const deliveredOnly = newInput(deliveredRequest, deliveredScope);
+          const conflictScope = randomUUID();
+          const conflictRequest = randomUUID();
+          const originalConflict = newInput(conflictRequest, conflictScope);
+          const corruptedConflict = createUserMessage({
+            content: originalConflict.content,
+            source: {
+              kind: 'user',
+              rpcId: conflictRequest,
+              principal: {
+                kind: 'allrice-d-entry',
+                scopeId: conflictScope,
+                identity: { ...messageIdentity, workspaceId: randomUUID() },
+              },
+            } as Parameters<typeof createUserMessage>[0]['source'],
+          });
+          const delegationScope = randomUUID();
+          const delegationRequest = 'a'.repeat(64);
+          const delegationInput = newInput(delegationRequest, delegationScope);
           const steering = new Context();
           try {
             await steering.plugin(persistence, { root: readerRoot }).await();
@@ -1357,6 +1399,42 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
                 },
               },
             ]);
+            await writer.append([
+              {
+                type: 'user/message',
+                seq: SessionSeq(deliveredOnlyCursor),
+                data: deliveredOnly,
+                surfaceOp: 'append',
+                time: Date.now(),
+              },
+              {
+                type: 'agent/inbox/spliced',
+                seq: SessionSeq(conflictCursor),
+                data: {
+                  target: 'next-turn',
+                  start: 0,
+                  inserted: [originalConflict],
+                },
+                time: Date.now(),
+              },
+              {
+                type: 'user/message',
+                seq: SessionSeq(conflictCursor + 1),
+                data: { ...corruptedConflict, id: originalConflict.id },
+                surfaceOp: 'append',
+                time: Date.now(),
+              },
+              {
+                type: 'agent/inbox/spliced',
+                seq: SessionSeq(delegationCursor),
+                data: {
+                  target: 'next-turn',
+                  start: 0,
+                  inserted: [delegationInput],
+                },
+                time: Date.now(),
+              },
+            ]);
             await writer.flush();
           } finally {
             await steering.fiber.dispose();
@@ -1369,17 +1447,26 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             db.json({
               steeredInto: { messageId: id, cursor, taskId: ordinary },
             });
-          const admitSteer = (
-            requestId: string,
-          ) => db`update allrice_d_entry_task_queue
-            set input=${db.json({
+          const steerLogin = await createSession(f.user);
+          const steerContext = await authenticateSession(steerLogin.token, {
+            organizationId: f.org,
+            workspaceId: f.workspace,
+          });
+          if (
+            !steerContext?.sessionId ||
+            steerContext.sessionId === context.sessionId
+          )
+            throw Error('Missing second Steer login');
+          const admitSteer = (requestId: string, malformed = false) =>
+            db`update allrice_d_entry_task_queue set input=${db.json({
               admittedSteers: [
                 {
                   taskId: steer,
                   requestId,
                   scopeId: attemptId,
-                  loginSessionId: context.sessionId,
+                  loginSessionId: steerContext.sessionId,
                 },
+                ...(malformed ? [{ requestId }] : []),
               ],
             })} where id=${ordinary}`;
           await admitSteer(steerRequest);
@@ -1392,6 +1479,10 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
               'succeeded',${attemptId},'dispatch',${instanceId},1,${hostGeneration},${rightTarget.id},${rightTarget.id},4)`;
           expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
             2,
+          );
+          await admitSteer(steerRequest, true);
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_steer_receipt',
           );
           await db`update allrice_d_entry_task_queue set input='{}' where id=${ordinary}`;
           await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
@@ -1413,6 +1504,62 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             'native_history_steer_receipt',
           );
           await db`delete from allrice_d_entry_task_queue where id=${steer}`;
+          const setFence = (
+            id: string,
+            cursor: number,
+          ) => db`update allrice_d_entry_account_execution_fences
+            set message_id=${id},cursor=${cursor} where execution_id=${ordinary}`;
+          await setFence(rightTarget.id, 4);
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_receipt',
+          );
+
+          async function selectAccepted(
+            input: typeof message,
+            requestId: string,
+            scopeId: string,
+            cursor: number,
+          ) {
+            await setFence(input.id, cursor);
+            await db`update allrice_d_entry_task_queue set request_id=${requestId},native_attempt_id=${scopeId},
+              native_cursor=${cursor},native_receipt_id=${input.id},native_message_id=${input.id} where id=${ordinary}`;
+          }
+          await selectAccepted(
+            deliveredOnly,
+            deliveredRequest,
+            deliveredScope,
+            deliveredOnlyCursor,
+          );
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_receipt',
+          );
+          await selectAccepted(
+            originalConflict,
+            conflictRequest,
+            conflictScope,
+            conflictCursor,
+          );
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_principal',
+          );
+
+          await selectAccepted(
+            delegationInput,
+            delegationRequest,
+            delegationScope,
+            delegationCursor,
+          );
+          await db`update allrice_d_entry_task_queue set source='delegation',
+            input=${db.json({ nativeDispatchScopeId: delegationScope })} where id=${ordinary}`;
+          expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
+            2,
+          );
+          await db`update allrice_d_entry_task_queue set native_attempt_id=${randomUUID()} where id=${ordinary}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_receipt',
+          );
+          await db`update allrice_d_entry_task_queue set source='prompt',input='{}' where id=${ordinary}`;
+          await selectAccepted(message, promptRequest, promptScope, 0);
           const resumeAttempt = randomUUID();
           const checkpoint = {
             checkpointId: '1'.repeat(64),
@@ -1428,9 +1575,8 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
               cursor: 0,
             },
           };
-          await db`insert into allrice_d_entry_account_execution_fences
-            (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
-            values (${f.user},${f.org},${ordinary},${hostGeneration},${vmId},${root.nativeSessionId},'dispatching',${message.id},0)`;
+          await db`update allrice_d_entry_account_execution_fences set stage='dispatching'
+            where execution_id=${ordinary}`;
           await db`update allrice_d_entry_task_queue set state='uncertain',native_attempt_id=${resumeAttempt},
             claim_id=${resumeAttempt},claim_instance_id=${instanceId},claim_epoch=1,claim_generation=${hostGeneration},
             native_operation='resume',native_receipt_id=null,native_message_id=null,native_cursor=null,
@@ -1452,11 +1598,14 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
             2,
           );
-          await db`update allrice_d_entry_account_execution_fences set cursor=1 where execution_id=${ordinary}`;
+          await setFence(message.id, 1);
+          expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
+            2,
+          );
+          await setFence(rightTarget.id, 4);
           await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
             'native_history_resume_receipt',
           );
-          await db`delete from allrice_d_entry_account_execution_fences where execution_id=${ordinary}`;
           await db`update allrice_d_entry_task_queue set native_operation='dispatch' where id=${ordinary}`;
           for (const {
             requestId,
@@ -1464,12 +1613,12 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             cursor,
             input,
           } of unmatchedPrincipals) {
-            await db`update allrice_d_entry_task_queue set request_id=${requestId},native_attempt_id=${scopeId},
-              native_cursor=${cursor},native_message_id=${input.id} where id=${ordinary}`;
+            await selectAccepted(input, requestId, scopeId, cursor);
             await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
               'native_history_principal',
             );
           }
+          await db`delete from allrice_d_entry_account_execution_fences where execution_id=${ordinary}`;
           await db`delete from allrice_d_entry_task_queue where id=${ordinary}`;
           await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
           await writeWorkspace(true);
@@ -1561,7 +1710,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             await writer.append([
               {
                 type: 'turn/start',
-                seq: SessionSeq(repeatedCursor + 1),
+                seq: SessionSeq(delegationCursor + 1),
                 time: Date.now(),
                 data: { turn: 2 },
               },

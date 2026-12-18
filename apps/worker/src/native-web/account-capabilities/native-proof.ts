@@ -177,7 +177,9 @@ export function indexNativeInboxAcceptances({
       });
     }
   });
-  return (wanted: NativeInboxLookup & { messageId: string }) => {
+  return (
+    wanted: NativeInboxLookup & { messageId: string; requireSplice?: true },
+  ) => {
     if (wanted.source === 'prompt' && inherited.has(wanted.messageId)) return;
     const matches = (receipt: Receipt) =>
       (!wanted.steered || receipt.steered) &&
@@ -193,10 +195,12 @@ export function indexNativeInboxAcceptances({
         )
     )
       return;
-    return (
-      splices.get(wanted.messageId)?.find(matches) ??
-      delivered.get(wanted.messageId)?.find(matches)
-    );
+    const inserted = splices.get(wanted.messageId) ?? [];
+    const consumed = delivered.get(wanted.messageId) ?? [];
+    const first =
+      inserted.find(matches) ??
+      (wanted.requireSplice ? undefined : consumed.find(matches));
+    if (first) return { ...first, occurrences: [...inserted, ...consumed] };
   };
 }
 

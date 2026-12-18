@@ -513,6 +513,7 @@ export async function inspectDEntryNativeSessions(
           tx`
       select vm_id,native_session_id,
         jsonb_build_object('kind','fence','id',message_id,'cursor',greatest(cursor,recovery_cursor),
+          'executionId',execution_id,'hostGeneration',generation,
           'owner',jsonb_build_object('organizationId',organization_id,'personId',person_id)) as fact
       from allrice_d_entry_account_execution_fences where message_id is not null`,
         ]
@@ -525,26 +526,26 @@ export async function inspectDEntryNativeSessions(
           'id',${queueMessage},'cursor',${queueCursor},
           'owner',${queueOwner},
           'source',q.source,'requestId',q.request_id,
-          'operation',q.native_operation,
-          'resumeEvidence',case when q.native_operation='resume' then
-            ${
-              hasExecutionFences
-                ? tx`coalesce(original.message_id=${queueMessage}
-              and to_jsonb(original.cursor)=${queueCursor},false)`
-                : tx`false`
-            } end,
+          'operation',q.native_operation,'attemptId',q.native_attempt_id,
+          'legacyDelegation',q.source='delegation' and not (q.input ? 'nativeDispatchScopeId'),
+          'fenceMatched',${
+            hasExecutionFences
+              ? tx`coalesce(original.message_id=${queueMessage}
+                and to_jsonb(original.cursor)>=${queueCursor},false)`
+              : tx`false`
+          },
           'checkpointSource',case when q.native_operation='resume' then q.checkpoint->'source' end,
           'scopeId',case when q.input ? 'steeredInto'
             or (q.source='prompt' and q.native_operation='dispatch') then q.native_attempt_id::text
             when q.source='delegation' then q.input->>'nativeDispatchScopeId' end,
-          'targetMessageId',case when q.input->'steeredInto' @> jsonb_build_object(
-            'messageId',q.native_message_id,'cursor',q.native_cursor)
-            then coalesce(target.native_message_id,target.checkpoint#>>'{source,messageId}') end) as fact
+          'taskId',q.id,'steeredInto',q.input->'steeredInto',
+          'admittedSteers',target.input->'admittedSteers',
+          'targetMessageId',coalesce(target.native_message_id,target.checkpoint#>>'{source,messageId}')) as fact
       from allrice_d_entry_task_queue q
       ${
         hasExecutionFences
           ? tx`left join allrice_d_entry_account_execution_fences original
-        on q.native_operation='resume' and original.execution_id=q.id
+        on original.execution_id=q.id
         and original.generation=q.native_generation and original.person_id=q.person_id
         and original.organization_id=q.organization_id and original.vm_id=q.vm_id
         and original.native_session_id=q.native_session_id`
@@ -558,9 +559,6 @@ export async function inspectDEntryNativeSessions(
         and target.workspace_id=q.workspace_id and target.employee_instance_id=q.employee_instance_id
         and target.thread_id=q.thread_id and target.vm_id=q.vm_id
         and target.native_session_id=q.native_session_id
-        and target.input @> jsonb_build_object('admittedSteers',jsonb_build_array(
-          jsonb_build_object('taskId',q.id,'requestId',q.request_id,
-            'scopeId',q.native_attempt_id,'loginSessionId',q.login_session_id)))
       where q.source<>'goal' and (q.native_message_id is not null
         or (q.native_operation='resume' and (q.checkpoint is not null
           ${hasExecutionFences ? tx`or original.message_id is not null` : tx``})))

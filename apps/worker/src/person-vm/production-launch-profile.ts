@@ -1,5 +1,7 @@
+import { PLATFORM_PERSON_VM_MEMORY_MAX_MIB } from '@allrice/contracts';
 import {
   checkedPersonVmLaunchProfile,
+  PERSON_VM_CAPACITY_OVERHEAD_MIB,
   industryVolumeGuestMount,
   type PersonVmLaunchProfile,
   type PublicImageCache,
@@ -24,6 +26,17 @@ type LaunchProfilePolicy = Readonly<{
   organizations?: ReadonlyMap<string, PersonVmLaunchProfile>;
   industries?: ReadonlyMap<string, PersonVmLaunchProfile>;
 }>;
+
+export function assertProductionLaunchMemoryBudget(
+  maximumMemoryMiB: number,
+  hostVmBudgetMiB?: number,
+) {
+  if (
+    maximumMemoryMiB > PLATFORM_PERSON_VM_MEMORY_MAX_MIB &&
+    (hostVmBudgetMiB ?? 0) < maximumMemoryMiB + PERSON_VM_CAPACITY_OVERHEAD_MIB
+  )
+    throw new ProductionHostConfigurationUnavailable();
+}
 
 export function createProductionLaunchProfiles(
   image: string,

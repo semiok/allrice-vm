@@ -2,7 +2,10 @@ import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { open } from 'node:fs/promises';
 import { verifyReadonlyCommandMemoryDirectory } from '@allrice/person-vm';
-import { readProductionHostConfiguration } from './production-config.js';
+import {
+  readProductionHostConfiguration,
+  type ProductionHostConfiguration,
+} from './production-config.js';
 
 export class ProductionPersonVmArtifactsUnavailable extends Error {
   constructor() {
@@ -13,16 +16,19 @@ export class ProductionPersonVmArtifactsUnavailable extends Error {
 /** The expected hashes must come from the existing verified service seal.
  * This reads actual artifact bytes; no artifact, provider or process is launched.
  * The trusted operator owns these installed files, as for the readonly publisher. */
-export async function readVerifiedProductionPersonVmInputs(
+export async function verifyProductionPersonVmExecutables(
+  native: Pick<
+    ProductionHostConfiguration['native'],
+    'binary' | 'libkrunfw' | 'agentd' | 'artifactChecksums'
+  >,
   signal: AbortSignal,
 ) {
   signal.throwIfAborted();
-  const loaded = await readProductionHostConfiguration(signal);
   for (const name of ['binary', 'libkrunfw', 'agentd'] as const) {
     signal.throwIfAborted();
     try {
       const file = await open(
-        loaded.configuration.native[name],
+        native[name],
         constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
       );
       let checksum: string;
@@ -48,13 +54,24 @@ export async function readVerifiedProductionPersonVmInputs(
         await file.close();
       }
       signal.throwIfAborted();
-      if (checksum !== loaded.configuration.native.artifactChecksums[name])
+      if (checksum !== native.artifactChecksums[name])
         throw new ProductionPersonVmArtifactsUnavailable();
     } catch {
       signal.throwIfAborted();
       throw new ProductionPersonVmArtifactsUnavailable();
     }
   }
+}
+
+export async function readVerifiedProductionPersonVmInputs(
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const loaded = await readProductionHostConfiguration(signal);
+  await verifyProductionPersonVmExecutables(
+    loaded.configuration.native,
+    signal,
+  );
   try {
     await verifyReadonlyCommandMemoryDirectory(
       loaded.configuration.native.readonlyCommandMemoryDirectory,

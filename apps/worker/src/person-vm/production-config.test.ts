@@ -19,6 +19,8 @@ import type { ServiceBuildIdentity } from '@allrice/database';
 import { productionInputsFixture } from './production-inputs.fixture.js';
 import { createProductionEgressInstallation } from './production-egress.js';
 import { createProductionEmployeeRuntime } from './production-employee-runtime.js';
+import { verifyProductionPersonVmExecutables } from './production-artifacts.js';
+import { assertProductionLaunchMemoryBudget } from './production-launch-profile.js';
 
 const source = vi.hoisted<{
   build: ReturnType<typeof vi.fn>;
@@ -229,6 +231,29 @@ afterEach(async () => {
 });
 
 describe('private production Host configuration', () => {
+  it('requires the original sealed Host executable bytes', async () => {
+    const input = await productionInputsFixture();
+    try {
+      const native = input.loaded.configuration.native;
+      await expect(
+        verifyProductionPersonVmExecutables(native, signal()),
+      ).resolves.toBeUndefined();
+      await fs.appendFile(native.agentd, 'changed after the build seal');
+      await expect(
+        verifyProductionPersonVmExecutables(native, signal()),
+      ).rejects.toThrow('PERSON_VM_ARTIFACTS_UNAVAILABLE');
+    } finally {
+      await fs.rm(input.root, { recursive: true, force: true });
+    }
+  });
+
+  it('includes startup overhead in the budget for the maximum industry VM', () => {
+    expect(() => assertProductionLaunchMemoryBudget(8192, 8192)).toThrow(
+      ProductionHostConfigurationUnavailable,
+    );
+    expect(() => assertProductionLaunchMemoryBudget(8192, 8704)).not.toThrow();
+  });
+
   it.each([1, 20])('uses the sealed employee pool width %s', async (width) => {
     const original = value();
     await seal({ ...original, employeePortSlots: width });

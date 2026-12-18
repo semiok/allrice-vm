@@ -718,6 +718,11 @@ export async function readSealedPersonVmReleaseStorage(
         binary: z.string(),
         libkrunfw: z.string(),
         agentd: z.string(),
+        artifactChecksums: z.object({
+          binary: checksum,
+          libkrunfw: checksum,
+          agentd: checksum,
+        }),
         rootDiskGiB: z.int().positive(),
         socketRoot: z.string(),
         image: z.string(),
