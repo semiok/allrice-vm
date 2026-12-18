@@ -198,6 +198,7 @@ const loginScopeFixture = `
   import { useEffect, useState } from 'react';
   import { createRoot } from 'react-dom/client';
   import { EmployeeArchiveDialog } from '../app/chatflow/employee-archive';
+  import { installPageWriteFence, sealIdlePageWrites } from '../lib/d-entry/page-write-safety';
   import '../app/dsh-upstream/design-platform.css';
   import '../app/dsh-upstream/base.css';
   import '@allrice/ui/tokens.css';
@@ -211,6 +212,29 @@ const loginScopeFixture = `
     canAdminister: false,
   };
   const noop = () => {};
+  const guard = new URLSearchParams(location.search).has('account-guard');
+  const lifetime = new AbortController();
+  const root = document.getElementById('root');
+  const app = document.createElement('main');
+  if (guard) {
+    app.id = 'app';
+    root.replaceWith(app);
+    app.append(root);
+    installPageWriteFence(app, (id) => id === 'test-account');
+    window.addEventListener('test-seal-account', () => {
+      app.dataset.writeIdle = String(sealIdlePageWrites(app, 'test-account'));
+    });
+  }
+  function acceptAccountReply(reply) {
+    if (reply.status === 401) {
+      app.hidden = true;
+      app.inert = true;
+      lifetime.abort();
+      app.dataset.signedOut = 'true';
+    }
+    lifetime.signal.throwIfAborted();
+    return reply;
+  }
   function Fixture() {
     const [loginSessionId, setLoginSessionId] = useState('${id(90)}');
     useEffect(() => {
@@ -220,9 +244,11 @@ const loginScopeFixture = `
     }, []);
     return <EmployeeArchiveDialog workspace={{...workspace, loginSessionId}} headers={headers}
       entry="4.0" activeId={stale.id} onEmployeeChanged={noop} onSessionUpdated={noop}
-      onSessionActivities={noop} onSelectSession={noop} onPrepareSession={noop} onClose={noop} />;
+      onSessionActivities={noop} onSelectSession={noop} onPrepareSession={noop} onClose={noop}
+      lifetime={guard ? lifetime.signal : undefined}
+      acceptSessionChangeReply={guard ? acceptAccountReply : undefined} />;
   }
-  createRoot(document.getElementById('root')).render(<Fixture />);
+  createRoot(root).render(<Fixture />);
 `;
 
 suite('U1 employee archive lifecycle', () => {
@@ -331,6 +357,7 @@ suite('U1 employee archive lifecycle', () => {
       failArchivedSessions?: boolean;
       sessionPageSize?: number;
       loginScope?: boolean;
+      accountGuard?: boolean;
     } = {},
   ) {
     const page = await browser.newPage({
@@ -375,6 +402,8 @@ suite('U1 employee archive lifecycle', () => {
         | undefined,
       sessionWrites: [] as unknown[],
       sessionWriteReply: undefined as HeldReply | undefined,
+      sessionReadbackStatus: undefined as number | undefined,
+      sessionReadbacks: 0,
       unsupported: [] as string[],
     };
     const flowName = '流程哥';
@@ -732,6 +761,14 @@ suite('U1 employee archive lifecycle', () => {
           });
       }
       const history = /^\/api\/v1\/sessions\/([a-f0-9-]{36})$/.exec(path);
+      if (
+        history &&
+        request.method() === 'GET' &&
+        state.sessionReadbackStatus
+      ) {
+        state.sessionReadbacks++;
+        return route.fulfill(json({}, state.sessionReadbackStatus));
+      }
       if (history && request.method() === 'PATCH') {
         const body: unknown = request.postDataJSON();
         expect(url.searchParams.get('entry')).toBe('4.0');
@@ -771,7 +808,7 @@ suite('U1 employee archive lifecycle', () => {
       );
     });
     await page.goto(
-      `${origin}/${options.loginScope ? 'login-scope' : ''}?${options.shared ? '&shared=1' : ''}${options.dark ? '&theme=dark' : ''}${options.zero ? '&zero=1' : ''}`,
+      `${origin}/${options.loginScope ? 'login-scope' : ''}?${options.shared ? '&shared=1' : ''}${options.dark ? '&theme=dark' : ''}${options.zero ? '&zero=1' : ''}${options.accountGuard ? '&account-guard=1' : ''}`,
     );
     const openDetails = async (name = flowName) => {
       const sidebar = page.locator('#chat-sidebar');
@@ -1870,6 +1907,63 @@ suite('U1 employee archive lifecycle', () => {
       await f.close();
     }
   });
+
+  it.each(['restore', 'readback', 'rename'] as const)(
+    'routes a %s 401 through account retirement before generic navigation',
+    async (operation) => {
+      const f = await fixture({
+        loginScope: true,
+        accountGuard: true,
+        archived: operation === 'rename',
+        sessionArchived: operation !== 'rename',
+      });
+      try {
+        const dialog = f.page.getByRole('dialog', {
+          name: '已归档',
+          exact: true,
+        });
+        f.state.sessionWriteReply = async () =>
+          json({}, operation === 'readback' ? 503 : 401);
+        if (operation === 'readback') f.state.sessionReadbackStatus = 401;
+        if (operation === 'rename') {
+          await dialog
+            .getByRole('button', { name: '查看对话', exact: true })
+            .click();
+          const row = dialog.locator(`[data-row-key="session:${id(1)}"]`);
+          await row.hover();
+          await row.locator('button[aria-label]').last().click();
+          await f.page.getByText('重命名', { exact: true }).click();
+          const rename = f.page.getByRole('dialog', {
+            name: '重命名会话',
+            exact: true,
+          });
+          const title = rename.getByRole('textbox', { name: '会话名称' });
+          await title.fill('尚未确认的名字');
+          await title.press('Enter');
+        } else {
+          await f.restoreSession(dialog);
+        }
+        const retired = f.page.locator(
+          '#app[data-signed-out="true"][inert][hidden]',
+        );
+        await retired.waitFor({ state: 'attached' });
+        expect(new URL(f.page.url()).pathname).toBe('/login-scope');
+        expect(await dialog.isVisible()).toBe(false);
+        await expect
+          .poll(() =>
+            f.page.evaluate(() => {
+              window.dispatchEvent(new Event('test-seal-account'));
+              return document.getElementById('app')?.dataset.writeIdle;
+            }),
+          )
+          .toBe(operation === 'readback' ? 'false' : 'true');
+        expect(f.state.sessionWrites).toHaveLength(1);
+        expect(f.state.sessionReadbacks).toBe(operation === 'readback' ? 1 : 0);
+      } finally {
+        await f.close();
+      }
+    },
+  );
 
   it.each(['withdrawn', 'quota'] as const)(
     'removes a restore option rejected by %s while keeping its history readable',

@@ -257,7 +257,7 @@ export function useSessionArchive({
     };
   }, [canRead, readKey, lifetime, cancelReads]);
   const rejectAccess = useCallback(
-    (status: number) => {
+    (status: number, acceptReply?: () => void) => {
       if (status !== 401 && status !== 403 && status !== 404) return false;
       // A filtered URL alone cannot establish the extent of revocation.
       if (includeArchivedEmployeeHistory)
@@ -267,12 +267,22 @@ export function useSessionArchive({
           }),
         );
       else if (mounted.current) clearAccess(status);
+      // Retire the account document before the generic sign-in fallback. The
+      // account callback may abort and throw after hiding the old document.
+      acceptReply?.();
       if (status === 401)
         (ports.current.onAuthenticationRequired ?? requireChatflowSignIn)();
       return true;
     },
     [scope, includeArchivedEmployeeHistory, clearAccess],
   );
+  function acceptWriteReply(response: Response) {
+    const accept = () => acceptSessionChangeReply?.(response);
+    if (includeArchivedEmployeeHistory && rejectAccess(response.status, accept))
+      return false;
+    accept();
+    return true;
+  }
   const readPage = useCallback(
     async (
       controller: AbortController,
@@ -655,9 +665,7 @@ export function useSessionArchive({
           }));
         if (!current()) return;
         confirmed = response.status >= 400 && response.status < 500;
-        if (includeArchivedEmployeeHistory && rejectAccess(response.status))
-          return;
-        acceptSessionChangeReply?.(response);
+        if (!acceptWriteReply(response)) return;
         if (response.status === 409) {
           const body = await response.json();
           if (!canPublish()) return;
@@ -691,9 +699,7 @@ export function useSessionArchive({
           signal: lifetime,
         });
         if (!current()) return;
-        if (includeArchivedEmployeeHistory && rejectAccess(receipt.status))
-          return;
-        acceptSessionChangeReply?.(receipt);
+        if (!acceptWriteReply(receipt)) return;
         const { history } = await readJson<{ history?: { session?: Session } }>(
           receipt,
           {
@@ -806,9 +812,7 @@ export function useSessionArchive({
       });
       if (!current()) return false;
       confirmed = response.status >= 400 && response.status < 500;
-      if (includeArchivedEmployeeHistory && rejectAccess(response.status))
-        return false;
-      acceptSessionChangeReply?.(response);
+      if (!acceptWriteReply(response)) return false;
       const result = await readJson<{ session: Session }>(response, {
         onAuthenticationRequired,
       });
