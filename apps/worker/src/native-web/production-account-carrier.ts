@@ -459,6 +459,16 @@ export function projectAccountJobRows(
   });
 }
 
+function catalogProjectionValues<T extends Record<string, JsonValue>>(
+  values: T,
+) {
+  // A catalog can span multiple roots. Todo text is delivered through the
+  // exact session's follow or projection, with that session's source proof.
+  const catalog = { ...values };
+  delete catalog.todos;
+  return catalog;
+}
+
 /** A native Workspace directory is Host-wide. Project it against active A1
  * origins and the current browser's AllRice workspace on every disclosure. */
 export function projectAccountCatalog(
@@ -514,13 +524,9 @@ export function projectAccountCatalog(
     const block = jsonObject.parse(projection);
     const values = jsonObject.parse(block.values);
     if (!Object.hasOwn(values, 'todos')) return projection;
-    // A catalog cut spans several roots. Todo text arrives with the exact
-    // session's follow or sequenced projection and its source proof.
     return {
       ...block,
-      values: Object.fromEntries(
-        Object.entries(values).filter(([key]) => key !== 'todos'),
-      ),
+      values: catalogProjectionValues(values),
     };
   }
   function catalogRow(row: Record<string, JsonValue>) {
@@ -1195,7 +1201,21 @@ export function createProductionAccountCarrier(
         children,
         value: {
           items: [
-            ...items.filter((row) => visible.has(row.sessionId)),
+            ...items.flatMap((row) => {
+              if (!visible.has(row.sessionId)) return [];
+              const { projections } = row;
+              return projections && Object.hasOwn(projections.values, 'todos')
+                ? [
+                    {
+                      ...row,
+                      projections: {
+                        ...projections,
+                        values: catalogProjectionValues(projections.values),
+                      },
+                    },
+                  ]
+                : [row];
+            }),
             ...children,
           ],
         },

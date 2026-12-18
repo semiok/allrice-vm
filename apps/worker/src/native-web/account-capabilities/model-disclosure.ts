@@ -86,6 +86,7 @@ function historyIndex(
   readPluginRecord: typeof pluginRecordOf,
 ) {
   const bySequence = new Map<number, Evidence>();
+  const liveLoginsBySequence = new Map<number, readonly string[]>();
   const byAttempt = new Map<string, AttemptEvidence>();
   const byStep = new Map<string, Evidence>();
   const calls = new Map<string, Extract<SessionEvent, { type: 'tool/call' }>>();
@@ -95,15 +96,27 @@ function historyIndex(
   let step: Extract<SessionEvent, { type: 'step/start' }> | undefined;
   let compaction: number | undefined;
   let compactionProof: Evidence | undefined;
+  let compactionLogins: readonly string[] | undefined;
   let attemptProof: Evidence | undefined;
+  let attemptLogins: readonly string[] | undefined;
   let resultProof: Evidence | undefined;
+  let resultLogins: readonly string[] | undefined;
   let cursor = -1;
   const stepKey = (fact: { turn: number; step: number }) =>
     `${fact.turn}/${fact.step}`;
   const attemptKey = (id: string, startedAfterSeq: number) =>
     `${id}/${startedAfterSeq}`;
+  function remember(
+    seq: number,
+    evidence: Evidence | undefined,
+    logins?: readonly string[],
+  ) {
+    if (evidence) bySequence.set(seq, evidence);
+    if (evidence?.length && logins) liveLoginsBySequence.set(seq, logins);
+  }
   return {
     bySequence,
+    liveLoginsBySequence,
     todoAt(seq: number) {
       const latest = todos.findLast((write) => write.seq <= seq);
       return latest?.written
@@ -126,6 +139,7 @@ function historyIndex(
         if (step) byStep.delete(stepKey(step.data));
         step = event;
         attemptProof = resultProof = undefined;
+        attemptLogins = resultLogins = undefined;
         calls.clear();
         fileReceipts.clear();
         return;
@@ -133,6 +147,7 @@ function historyIndex(
       if (event.type === 'compaction/start') {
         compaction = event.seq;
         compactionProof = undefined;
+        compactionLogins = undefined;
         return;
       }
 
@@ -155,10 +170,12 @@ function historyIndex(
           proof.unconfirmed
             ? [proof]
             : [];
-        if (kind === 'compaction' && anchor === compaction)
+        if (kind === 'compaction' && anchor === compaction) {
           compactionProof = evidence;
-        else if (kind === 'assistant' && step && step.seq === anchor) {
+          compactionLogins = liveLoginIds;
+        } else if (kind === 'assistant' && step && step.seq === anchor) {
           attemptProof = evidence;
+          attemptLogins = liveLoginIds;
           if (attemptId && startedAfterSeq !== undefined)
             byAttempt.set(attemptKey(attemptId, startedAfterSeq), {
               evidence,
@@ -227,17 +244,19 @@ function historyIndex(
         case 'assistant/message':
         case 'assistant/attempt': {
           if (!step || stepKey(event.data) !== stepKey(step.data)) break;
-          if (attemptProof) bySequence.set(event.seq, attemptProof);
-          resultProof =
-            event.type === 'assistant/message' ? attemptProof : undefined;
+          remember(event.seq, attemptProof, attemptLogins);
+          const committed = event.type === 'assistant/message';
+          resultProof = committed ? attemptProof : undefined;
+          resultLogins = committed ? attemptLogins : undefined;
           attemptProof = undefined;
+          attemptLogins = undefined;
           byStep.delete(stepKey(step.data));
           break;
         }
         case 'tool/call': {
           if (!step || stepKey(event.data) !== stepKey(step.data)) break;
           calls.set(event.data.callId, event);
-          if (resultProof) bySequence.set(event.seq, resultProof);
+          remember(event.seq, resultProof, resultLogins);
           break;
         }
         case 'tool/result': {
@@ -302,7 +321,11 @@ function historyIndex(
               id: message.id,
               callId: message.toolCallId,
             });
-            bySequence.set(event.seq, proof);
+            remember(
+              event.seq,
+              proof,
+              currentCall ? liveLoginsBySequence.get(call.seq) : undefined,
+            );
           }
           break;
         }
@@ -310,17 +333,18 @@ function historyIndex(
           todos.push({ seq: event.seq });
           break;
         case 'todo/write':
-          if (resultProof) bySequence.set(event.seq, resultProof);
+          remember(event.seq, resultProof, resultLogins);
           todos.push({ seq: event.seq, evidence: resultProof, written: true });
           break;
         case 'tool/ptc-dispatch':
         case 'subagent/catalog': {
-          if (resultProof) bySequence.set(event.seq, resultProof);
+          remember(event.seq, resultProof, resultLogins);
           break;
         }
         case 'step/end': {
           if (step) byStep.delete(stepKey(step.data));
           step = attemptProof = resultProof = undefined;
+          attemptLogins = resultLogins = undefined;
           break;
         }
         case 'compaction/summary': {
@@ -328,12 +352,13 @@ function historyIndex(
           if (!evidence)
             for (const seq of event.data.shadowedSeqs ?? [])
               evidence = appendEvidence(evidence, bySequence.get(seq));
-          if (evidence) bySequence.set(event.seq, evidence);
+          remember(event.seq, evidence, compactionLogins);
           break;
         }
         case 'compaction/end': {
           compaction = undefined;
           compactionProof = undefined;
+          compactionLogins = undefined;
           break;
         }
         case 'user/message': {
@@ -344,7 +369,11 @@ function historyIndex(
               ? compactionProof
               : undefined;
           const proof = exactCompaction ?? parentProof;
-          if (proof) bySequence.set(event.seq, proof);
+          remember(
+            event.seq,
+            proof,
+            exactCompaction ? compactionLogins : undefined,
+          );
           break;
         }
         default:
@@ -555,17 +584,18 @@ export function installModelDisclosureHistory(
       }
       const bound = cursorState?.attempt;
       const attempt =
-        bound && (!live || live.attemptId === bound.attemptId)
+        bound && live?.attemptId === bound.attemptId
           ? index.attempt(bound)
           : undefined;
-      const whole = position(
-        frame.event
-          ? index.bySequence.get(frame.event.seq)
-          : live
-            ? attempt?.evidence
-            : undefined,
-        attempt?.liveLoginIds,
-      );
+      // A newly appended journal item is live even on a subscription without
+      // assistant-stream start/chunk/end. Historical records below use only
+      // the source proof and the browser's current login.
+      const whole = frame.event
+        ? position(
+            index.bySequence.get(frame.event.seq),
+            cursorState && index.liveLoginsBySequence.get(frame.event.seq),
+          )
+        : position(attempt?.evidence, attempt?.liveLoginIds);
       if (
         cursorState &&
         live?.type === 'end' &&
@@ -590,6 +620,9 @@ export function installModelDisclosureHistory(
               frame.seq === undefined
                 ? [{ unconfirmed: true }]
                 : index.todoAt(frame.seq),
+              frame.seq === undefined
+                ? undefined
+                : index.liveLoginsBySequence.get(frame.seq),
             )
           : todoCut?.values.todos != null
             ? position(
