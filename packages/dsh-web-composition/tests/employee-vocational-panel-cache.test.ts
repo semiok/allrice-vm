@@ -34,6 +34,164 @@ const scope = {
 };
 const signal = new AbortController().signal;
 
+const openingScope = {
+  ...scope,
+  employeeInstanceId: '00000000-0000-4000-8000-000000000100',
+};
+
+function openingCatalog(canInstall: boolean) {
+  return Response.json({
+    employee: {
+      instanceId: openingScope.employeeInstanceId,
+      canInstall,
+      personalSkills: [],
+      platformSkills: [],
+    },
+    library: [],
+    official: [],
+  });
+}
+
+it('uses HEAD for a fresh reopen and one current-cookie GET for a stale reopen', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const cache = new VocationalPanelCache();
+  const revalidate = Promise.withResolvers<Response>();
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(openingCatalog(true))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockReturnValueOnce(revalidate.promise);
+  vi.stubGlobal('fetch', fetcher);
+
+  try {
+    await cache.verifyOpening(openingScope, signal);
+    await cache.verifyOpening(openingScope, signal);
+    for (const resource of [
+      'brand-media',
+      'team-task',
+      'subagent',
+      'industry-packs',
+    ] as const)
+      await cache.load(
+        openingScope,
+        resource,
+        signal,
+        async () => 'old writable projection',
+      );
+
+    vi.setSystemTime(Date.now() + cache.freshMs + 1);
+    let verified = false;
+    const opening = cache.verifyOpening(openingScope, signal).then(() => {
+      verified = true;
+    });
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3));
+    expect(verified).toBe(false);
+    expect(fetcher.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(
+      ['GET', 'HEAD', 'GET'],
+    );
+    for (const [, init] of fetcher.mock.calls) {
+      expect(init).toMatchObject({
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: {
+          'x-allrice-expected-viewer-id': openingScope.personId,
+          'x-allrice-expected-session-id': openingScope.loginSessionId,
+        },
+      });
+    }
+
+    revalidate.resolve(openingCatalog(false));
+    await opening;
+    expect(cache.get(openingScope, 'skills')).toMatchObject({
+      canManage: false,
+      canManageModules: false,
+    });
+    for (const resource of [
+      'brand-media',
+      'team-task',
+      'subagent',
+      'industry-packs',
+    ] as const)
+      expect(cache.get(openingScope, resource)).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('requires its own HEAD when a catalog prefetch is already pending and drops it on 401', async () => {
+  const cache = new VocationalPanelCache();
+  const oldCatalog = Promise.withResolvers<string>();
+  const prefetch = cache.load(
+    openingScope,
+    'skills',
+    signal,
+    () => oldCatalog.promise,
+  );
+  const discarded = expect(prefetch).rejects.toMatchObject({
+    name: 'AbortError',
+  });
+  await cache.load(
+    openingScope,
+    'industry-packs',
+    signal,
+    async () => 'old industry',
+  );
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(new Response(null, { status: 401 }));
+  vi.stubGlobal('fetch', fetcher);
+
+  await expect(cache.verifyOpening(openingScope, signal)).rejects.toMatchObject(
+    { status: 401 },
+  );
+  expect(fetcher).toHaveBeenCalledExactlyOnceWith(
+    expect.any(String),
+    expect.objectContaining({
+      method: 'HEAD',
+    }),
+  );
+  oldCatalog.resolve('prefetched under the previous Cookie');
+  await discarded;
+  expect(cache.blocked(openingScope)).toBe(true);
+  expect(cache.get(openingScope, 'skills')).toBeUndefined();
+  expect(cache.get(openingScope, 'industry-packs')).toBeUndefined();
+});
+
+it('clears the retained login when the expired opening GET is rejected', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const cache = new VocationalPanelCache();
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(openingCatalog(true))
+    .mockResolvedValueOnce(
+      new Response(null, {
+        status: 403,
+        headers: {
+          'x-allrice-panel-access-loss': 'login',
+        },
+      }),
+    );
+  vi.stubGlobal('fetch', fetcher);
+
+  try {
+    await cache.verifyOpening(openingScope, signal);
+    vi.setSystemTime(Date.now() + cache.freshMs + 1);
+    await expect(
+      cache.verifyOpening(openingScope, signal),
+    ).rejects.toMatchObject({
+      status: 403,
+      panelAccessLoss: 'login',
+    });
+    expect(fetcher.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(
+      ['GET', 'GET'],
+    );
+    expect(cache.blocked(openingScope)).toBe(true);
+    expect(cache.get(openingScope, 'skills')).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
 it('retains only projections for the exact login, tenant, workspace, employee, thread and category', async () => {
   const cache = new VocationalPanelCache();
   await cache.load(scope, 'skills', signal, async () => ['skill']);

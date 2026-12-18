@@ -78,6 +78,7 @@ import {
   teamTaskPluginClient,
 } from './employee-team-task-plugin-http';
 import { employeePluginDirectoryChanged } from './employee-plugin-carrier-http';
+import { subscribeIndustryPackChanges } from './employee-science-pack-http';
 import { bindEmployeeAuthoredSkillCard } from './employee-authored-skill-card';
 import { EmployeeVocationalAvatar } from './employee-vocational-avatar';
 import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
@@ -104,6 +105,7 @@ import {
   EmployeeVocationalIndustry,
   independentVocationalEntries,
   useVocationalIndustryPacks,
+  VocationalCatalogSkeleton,
 } from './employee-vocational-industry';
 import {
   EmployeeVocationalPluginCard,
@@ -130,6 +132,7 @@ const sections = [
   ['employees', '员工启停'],
 ] as const;
 type Section = (typeof sections)[number][0];
+const catalogLoadingLabel = '正在读取职业技能';
 type ShelfEmployee = {
   id: string;
   name: string;
@@ -253,6 +256,10 @@ export function bindEmployeeVocationalSkills(
     else signal?.addEventListener('abort', clearPrivateReads, { once: true });
   }
   const stopTrackingDirectory = workbench.subscribeDirectory(syncReadAuthority);
+  const stopTrackingIndustry = subscribeIndustryPackChanges(
+    () => cache.invalidate('industry-packs'),
+    workbench.signal,
+  );
   window.addEventListener(employeePluginDirectoryChanged, clearBrandMedia);
   workbench.signal.addEventListener('abort', clearPrivateReads, { once: true });
   syncReadAuthority();
@@ -330,7 +337,7 @@ export function bindEmployeeVocationalSkills(
           : undefined),
       [owned, workspace, employeeId, workbench.principal.personId],
     );
-    const scope = useMemo(
+    const scope = useMemo<VocationalSkillScope | undefined>(
       () =>
         selectionScope && {
           ...selectionScope,
@@ -420,8 +427,13 @@ export function bindEmployeeVocationalSkills(
       <VerifiedVocationalView
         key={JSON.stringify([
           cacheRevision,
+          scope.organizationId,
+          scope.personId,
+          scope.loginSessionId,
           scope.workspaceId,
-          owned ? viewKeys.get(owned) : scope.employeeInstanceId,
+          scope.employeeInstanceId,
+          scope.threadId,
+          owned && viewKeys.get(owned),
         ])}
         initialPackId={
           industryEntry?.root === owned ? industryEntry?.packId : undefined
@@ -582,6 +594,7 @@ export function bindEmployeeVocationalSkills(
     options?.onPrefetchReady?.(undefined);
     options?.onNavigateReady?.();
     stopTrackingDirectory();
+    stopTrackingIndustry();
     stopWatchingCatalogue?.();
     window.removeEventListener(employeePluginDirectoryChanged, clearBrandMedia);
     workbench.signal.removeEventListener('abort', clearPrivateReads);
@@ -652,21 +665,26 @@ function VocationalPage({
 
 function VerifiedVocationalView(props: ComponentProps<typeof VocationalView>) {
   const { cache, scope, scopeSignal, back } = props;
-  const [verified, setVerified] = useState(() => !cache.hasReads(scope));
+  const [verified, setVerified] = useState(false);
   const [error, setError] = useState<'retry' | 'error'>();
   const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     if (verified) return;
     const active = new AbortController();
     const lifetime = AbortSignal.any([active.signal, scopeSignal]);
-    void cache.checkAccess(scope, lifetime).then(
+    void cache.verifyOpening(scope, lifetime).then(
       () => {
         if (lifetime.aborted) return;
         setVerified(true);
       },
       (failure) => {
         if (lifetime.aborted) return;
-        setError(panelReadRetryable(failure) ? 'retry' : 'error');
+        setError(
+          panelReadRetryable(failure) ||
+            (failure instanceof DOMException && failure.name === 'AbortError')
+            ? 'retry'
+            : 'error',
+        );
       },
     );
     return () => active.abort();
@@ -675,6 +693,7 @@ function VerifiedVocationalView(props: ComponentProps<typeof VocationalView>) {
   // A background tab can retain an A document after its HttpOnly Cookie has
   // changed to B. Requalify the visible scope before reading document memory.
   if (verified) return <VocationalView {...props} />;
+  const section = props.initialPackId ? 'solutions' : 'skills';
   return (
     <VocationalPage back={back}>
       {error ? (
@@ -694,9 +713,12 @@ function VerifiedVocationalView(props: ComponentProps<typeof VocationalView>) {
           )}
         </StatusNotice>
       ) : (
-        <p role="status" className={css.muted}>
-          {employeeSkillHostCopy.loading}
-        </p>
+        <Tabs value={section}>
+          <VocationalSectionTabs disabled />
+          <TabsContent value={section} className={css.body}>
+            <VocationalCatalogSkeleton label={catalogLoadingLabel} />
+          </TabsContent>
+        </Tabs>
       )}
     </VocationalPage>
   );
@@ -756,6 +778,25 @@ function tabLabel(label: string, count: number | undefined) {
     <>
       {label} <span className={css.count}>{count}</span>
     </>
+  );
+}
+
+function VocationalSectionTabs({
+  counts,
+  disabled,
+}: {
+  counts?: Readonly<Record<Section, number | undefined>>;
+  disabled?: boolean;
+}) {
+  return (
+    <TabsList aria-label="职业技能类型" className={css.tabs} activateOnFocus>
+      {sections.map(([value, label]) => (
+        <TabsTrigger key={value} value={value} disabled={disabled}>
+          {tabLabel(label, counts?.[value])}
+          {!counts && <span aria-hidden="true" className={css.tabCountSpace} />}
+        </TabsTrigger>
+      ))}
+    </TabsList>
   );
 }
 
@@ -1580,9 +1621,7 @@ function VocationalView({
         )}
       </div>
     ) : (
-      <p role="status" className={css.empty}>
-        正在读取职业技能…
-      </p>
+      <VocationalCatalogSkeleton label={catalogLoadingLabel} />
     );
   }
 
@@ -2150,11 +2189,25 @@ function VocationalView({
               ([candidate]) => candidate === value,
             )?.[0];
             if (!next || next === section) return;
-            if (next === 'skills' && catalog && !readingCatalog)
+            if (
+              next === 'skills' &&
+              catalog &&
+              !readingCatalog &&
+              !cache.hasFresh(scope, 'skills')
+            )
               setCatalogRead((read) => read + 1);
             if (next === 'plugins' || next === 'employees') {
-              setLoadPlugins(true);
-              setPluginRead((read) => read + 1);
+              if (!loadPlugins) setLoadPlugins(true);
+              else if (
+                pluginVariant !== undefined &&
+                (!cache.hasFresh(scope, 'brand-media', pluginVariant) ||
+                  (catalog?.canManageModules &&
+                    managedPluginReads.some(
+                      (resource) =>
+                        !cache.hasFresh(scope, resource, pluginVariant),
+                    )))
+              )
+                setPluginRead((read) => read + 1);
             }
             if (section === 'employees') {
               setDirectChanges((previous) => {
@@ -2169,23 +2222,15 @@ function VocationalView({
                 return changed ? next : previous;
               });
             }
-            if (next === 'solutions' || next === 'employees') {
+            if (
+              (next === 'solutions' || next === 'employees') &&
+              !cache.hasFresh(scope, 'industry-packs')
+            )
               setIndustryRead((read) => read + 1);
-            }
             setSection(next);
           }}
         >
-          <TabsList
-            aria-label="职业技能类型"
-            className={css.tabs}
-            activateOnFocus
-          >
-            {sections.map(([value, label]) => (
-              <TabsTrigger key={value} value={value} disabled={employeeBatch}>
-                {tabLabel(label, counts[value])}
-              </TabsTrigger>
-            ))}
-          </TabsList>
+          <VocationalSectionTabs counts={counts} disabled={employeeBatch} />
           {!selection && (notice || uncertain || remainingPlugins) && (
             <StatusNotice tone="danger">
               {notice || '有一批员工设置待核对。'}

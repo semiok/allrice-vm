@@ -646,6 +646,7 @@ export function registerVocationalCatalogTests() {
           let awaitingBrandAnchor = false;
           const checkedBrandAnchor = Promise.withResolvers<void>();
           let heldBrandAnchor: Promise<void> | undefined;
+          let vocationalReads = 0;
           let brandShelfReads = 0;
           let teamStatusReads = 0;
           let subagentStatusReads = 0;
@@ -844,6 +845,8 @@ export function registerVocationalCatalogTests() {
               platformSkills: [],
             };
             if (url.pathname.endsWith('/vocational-skills')) {
+              if (request.method() === 'HEAD' || request.method() === 'GET')
+                vocationalReads++;
               if (request.method() === 'HEAD') {
                 if (awaitingBrandAnchor) {
                   checkedBrandAnchor.resolve();
@@ -1577,7 +1580,19 @@ export function registerVocationalCatalogTests() {
               .hover();
             await expect.poll(pluginStatusReads).toEqual(prefetched);
             expect(await shelf.count()).toBe(0);
-            await openCatalog(page);
+            const coldIndustryReply = Promise.withResolvers<void>();
+            pendingIndustry = coldIndustryReply.promise;
+            try {
+              await openCatalog(page);
+              await select(/^行业能力 /);
+              await shelf
+                .getByRole('status', { name: '正在读取行业解决方案' })
+                .waitFor();
+              expect(await shelf.getByRole('article').count()).toBe(0);
+            } finally {
+              pendingIndustry = undefined;
+              coldIndustryReply.resolve();
+            }
             await select(/^应用插件 /);
             const skeletons = shelf.locator(
               '[data-slot="plugin-status-skeleton"]',
@@ -1621,9 +1636,32 @@ export function registerVocationalCatalogTests() {
               expect(await rects()).toEqual(loadingRects.shift());
             },
           });
-          await select(/^通用技能 /);
-          await select(/^应用插件 /);
-          expect(pluginStatusReads()).toEqual(prefetched);
+          const beforeTabSwitch = vocationalReads;
+          const watchShelf = await shelf.evaluateHandle((element) => {
+            let flashed = false;
+            const observer = new MutationObserver(() => {
+              flashed ||=
+                element.querySelector(
+                  '[data-slot="vocational-catalog-skeleton"]',
+                ) !== null;
+            });
+            observer.observe(element, { subtree: true, childList: true });
+            return () => {
+              observer.disconnect();
+              return flashed || !element.isConnected;
+            };
+          });
+          try {
+            await select(/^通用技能 /);
+            expect(await card('Office 文档处理').isVisible()).toBe(true);
+            await select(/^应用插件 /);
+            expect(await card('子智能体').isVisible()).toBe(true);
+            expect(pluginStatusReads()).toEqual(prefetched);
+            expect(vocationalReads).toBe(beforeTabSwitch);
+            expect(await watchShelf.evaluate((stop) => stop())).toBe(false);
+          } finally {
+            await watchShelf.dispose();
+          }
 
           const brandDirectoryChanged = () =>
             page.evaluate(() =>
@@ -3041,6 +3079,19 @@ export function registerVocationalCatalogTests() {
           await groupFilters
             .getByRole('button', { name: /^全部内容 / })
             .waitFor();
+          const industryReadsBeforeTabSwitch = publishedIndustryReads;
+          await select(/^通用技能 /);
+          await industry.click();
+          expect(await groupFilters.isVisible()).toBe(true);
+          await page.evaluate(
+            () =>
+              new Promise<void>((done) =>
+                requestAnimationFrame(() =>
+                  requestAnimationFrame(() => done()),
+                ),
+              ),
+          );
+          expect(publishedIndustryReads).toBe(industryReadsBeforeTabSwitch);
           const heights = await groupFilters
             .getByRole('button')
             .evaluateAll((items) =>
@@ -3218,10 +3269,63 @@ export function registerVocationalCatalogTests() {
             ),
           );
 
+          await shelf.waitFor({ state: 'hidden' });
+          await stale();
+          const expiredStarted = Promise.withResolvers<void>();
+          const expiredReply = Promise.withResolvers<void>();
+          const catalogRoute = '**/vocational-skills?*';
+          const skeleton = shelf.getByRole('status', {
+            name: '正在读取职业技能',
+          });
+          await page.route(catalogRoute, async (route) => {
+            expect(route.request().method()).toBe('GET');
+            expect(
+              route.request().headers()['x-allrice-expected-session-id'],
+            ).toBe(uuid(8));
+            expiredStarted.resolve();
+            await expiredReply.promise;
+            await route.fallback();
+          });
+          try {
+            await openCatalog(page);
+            await awaitBrowserGate(
+              expiredStarted.promise,
+              'the expired catalog GET',
+            );
+            await skeleton.waitFor();
+            await capture(page, shelf, out, 'vocational-reopen-skeleton', {
+              columns: 3,
+              verify: async () => {
+                expect(await shelf.getByRole('article').count()).toBe(0);
+                const shapes = skeleton.locator(
+                  '[data-slot="workbench-capability-grid"] > *',
+                );
+                expect(await shapes.count()).toBe(3);
+                expect(
+                  await shapes
+                    .first()
+                    .locator('span span')
+                    .first()
+                    .evaluate((bar) => getComputedStyle(bar).animationName),
+                ).toBe('none');
+              },
+            });
+            expiredReply.resolve();
+            await card('Office 文档处理').waitFor();
+            await shelf
+              .getByRole('button', { name: '返回聊天', exact: true })
+              .click();
+            await shelf.waitFor({ state: 'hidden' });
+          } finally {
+            expiredReply.resolve();
+            await page.unroute(catalogRoute);
+          }
+
+          // Simulate login loss on a fresh reopen. The independent HEAD
+          // must run even when no catalog refresh is due.
           const revoked = Promise.withResolvers<void>();
           const started = Promise.withResolvers<void>();
-          await stale();
-          await page.route('**/vocational-skills?*', async (route) => {
+          await page.route(catalogRoute, async (route) => {
             expect(route.request().method()).toBe('HEAD');
             started.resolve();
             await revoked.promise;
@@ -3233,6 +3337,7 @@ export function registerVocationalCatalogTests() {
               started.promise,
               'the revoked catalog refresh',
             );
+            await skeleton.waitFor();
             expect(await shelf.getByRole('article').count()).toBe(0);
           } finally {
             revoked.resolve();

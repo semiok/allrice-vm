@@ -1,4 +1,9 @@
-import { Badge, Button, StatusNotice } from '@allrice/ui/workbench';
+import {
+  Badge,
+  Button,
+  CapabilityGrid,
+  StatusNotice,
+} from '@allrice/ui/workbench';
 import {
   IconAgentPresetOutlineRegular,
   IconChecklistOutlineRegular,
@@ -448,33 +453,29 @@ export function useVocationalIndustryPacks({
   const [saving, setSaving] = useState(false);
   const [reloadTick, setReloadTick] = useState(0);
 
-  useEffect(() => {
-    return subscribeIndustryPackChanges(() => {
-      cache.invalidate('industry-packs');
-      setReloadTick((value) => value + 1);
-    }, scopeSignal);
-  }, [cache, scopeSignal]);
+  useEffect(
+    () =>
+      subscribeIndustryPackChanges(
+        () => setReloadTick((value) => value + 1),
+        scopeSignal,
+      ),
+    [scopeSignal],
+  );
 
   useEffect(() => {
     const read = new AbortController();
     const signal = AbortSignal.any([read.signal, scopeSignal]);
     setFailed(undefined);
     void cache
-      .load(
-        scope,
-        'industry-packs',
-        signal,
-        async (active) => {
-          // VocationalPanelCache owns panel caching/invalidation; always bypass
-          // the separate 30s mention-scoped cache here so cache.reset() or
-          // cache.invalidate() always reads fresh server state.
-          const response = await readScopedIndustryPacks(scope, active, {
-            bypassCache: true,
-          });
-          return response.packs;
-        },
-        refresh > 0 || reloadTick > 0 ? { revalidate: true } : undefined,
-      )
+      .load(scope, 'industry-packs', signal, async (active) => {
+        // VocationalPanelCache owns panel caching/invalidation; always bypass
+        // the separate 30s mention-scoped cache here so cache.reset() or
+        // cache.invalidate() always reads fresh server state.
+        const response = await readScopedIndustryPacks(scope, active, {
+          bypassCache: true,
+        });
+        return response.packs;
+      })
       .then(
         (next) => {
           if (signal.aborted) return;
@@ -601,6 +602,51 @@ function memberIcon(kind: IndustryMemberKind) {
   return <IconSkillOutlineRegular size={16} />;
 }
 
+export function VocationalCatalogSkeleton({ label }: { label: string }) {
+  return (
+    <div
+      role="status"
+      aria-label={label}
+      aria-busy="true"
+      data-slot="vocational-catalog-skeleton"
+    >
+      <div aria-hidden="true" className={css.directory}>
+        <div className={css.skeletonFilters}>
+          {[0, 1, 2, 3].map((row) => (
+            <div key={row} className={css.skeletonFilter}>
+              <span />
+              <span />
+            </div>
+          ))}
+        </div>
+        <div className={css.categoryContent}>
+          <div className={css.groupHeading}>
+            <span className={css.skeletonHeading} />
+          </div>
+          <CapabilityGrid className={css.catalogGrid}>
+            {[0, 1, 2].map((card) => (
+              <span key={card} className={css.skeletonCard}>
+                <span className={css.skeletonCardRow}>
+                  <span className={css.skeletonIcon} />
+                  <span className={css.skeletonTitle} />
+                </span>
+                <span className={css.skeletonDescription}>
+                  <span />
+                  <span />
+                </span>
+                <span className={css.skeletonCardRow}>
+                  <span className={css.skeletonMeta} />
+                  <span className={css.skeletonAction} />
+                </span>
+              </span>
+            ))}
+          </CapabilityGrid>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function EmployeeVocationalIndustry({
   packages,
   initialPackId,
@@ -640,13 +686,8 @@ export function EmployeeVocationalIndustry({
   const [saveFailed, setSaveFailed] = useState<string>();
   const opener = useRef<HTMLElement | null>(null);
 
-  if (loading && !packages.length) {
-    return (
-      <p role="status" className={css.empty}>
-        正在读取行业解决方案…
-      </p>
-    );
-  }
+  if (loading && !packages.length)
+    return <VocationalCatalogSkeleton label="正在读取行业解决方案" />;
   if (failed && !packages.length) {
     return (
       <div className={css.empty}>

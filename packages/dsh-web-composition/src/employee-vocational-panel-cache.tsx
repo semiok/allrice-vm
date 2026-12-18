@@ -1,5 +1,6 @@
 import type { EmployeeWorkbenchQueryHub } from './employee-account-workbench';
 import {
+  readVocationalCatalog,
   verifyVocationalPanelAccess,
   type VocationalCatalog,
   type VocationalSkillScope,
@@ -208,13 +209,6 @@ export class VocationalPanelCache {
           },
           { once: true },
         );
-        if (typeof window !== 'undefined') {
-          window.addEventListener(
-            'allrice:industry-pack-changed',
-            () => this.invalidate('industry-packs'),
-            { signal: docSignal },
-          );
-        }
       }
     }
   }
@@ -380,6 +374,39 @@ export class VocationalPanelCache {
       !this.blocked(scope) &&
       this.#freshEntry(readKey(scope, resource, variant)) !== undefined
     );
+  }
+
+  async verifyOpening(scope: VocationalSkillScope, lifetime: AbortSignal) {
+    if (
+      !scope.loginSessionId ||
+      this.hasFresh(scope, 'skills') ||
+      this.#pendingRead(readKey(scope, 'skills'))
+    ) {
+      // A retained value or an earlier prefetch cannot prove today's Cookie.
+      return this.checkAccess(scope, lifetime);
+    }
+
+    const cached = this.get<VocationalCatalog>(scope, 'skills');
+    const hadReads = this.hasReads(scope);
+    // A GET started by this opening carries the same expected login and
+    // viewer, and the handler rechecks current authority before delivery.
+    await this.load(scope, 'skills', lifetime, async (active) => {
+      const current = await readVocationalCatalog(scope, active);
+      active.throwIfAborted();
+      if (
+        cached
+          ? cached.canManageModules !== current.canManageModules
+          : hadReads && !current.canManageModules
+      ) {
+        this.invalidate(
+          'brand-media',
+          'team-task',
+          'subagent',
+          'industry-packs',
+        );
+      }
+      return current;
+    });
   }
 
   async checkAccess(scope: VocationalSkillScope, lifetime: AbortSignal) {
@@ -573,13 +600,8 @@ export class VocationalPanelCache {
     // A consumer may leave the tab while the document still owns this read.
     // Keep the producer available so the next consumer joins the same request.
     if (scope.loginSessionId) {
-      for (const pending of this.#requests)
-        if (
-          pending.key === key &&
-          !pending.discard &&
-          !pending.controller.signal.aborted
-        )
-          return waitForRead(pending.result as Promise<T>, signal);
+      const pending = this.#pendingRead(key);
+      if (pending) return waitForRead(pending.result as Promise<T>, signal);
       const entry = this.#freshEntry(key);
       if (!options?.revalidate && entry) return entry.value as T;
     }
@@ -599,6 +621,16 @@ export class VocationalPanelCache {
     };
     this.#requests.add(request);
     return waitForRead(request.result as Promise<T>, signal);
+  }
+
+  #pendingRead(key: string) {
+    for (const request of this.#requests)
+      if (
+        request.key === key &&
+        !request.discard &&
+        !request.controller.signal.aborted
+      )
+        return request;
   }
 
   async #read<T>(

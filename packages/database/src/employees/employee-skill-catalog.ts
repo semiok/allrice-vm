@@ -7,7 +7,10 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
-import { readContentPrincipal } from '../content-maintenance.ts';
+import {
+  readContentPrincipal,
+  withContentPrincipalReadSnapshot,
+} from '../content-maintenance.ts';
 import { DataAccessError } from '../data.ts';
 import { runtimePolicyDigest } from '../runtime-policy.ts';
 import {
@@ -76,29 +79,32 @@ export async function getVocationalSkillPanelCatalog(
   );
   return getDatabase().begin(
     'isolation level repeatable read read only',
-    async (tx) => {
-      const { principal, instance } = await readCatalogScope(
-        context,
-        instanceId,
-        tx,
-      );
-      const inventory = await readPersonalSkillInventory(context, tx, {
-        currentInstanceId: instance.id,
-      });
-      const employee = await projectEmployeeCatalog(
-        tx,
-        instance,
-        principal,
-        inventory,
-      );
-      const official = await readOfficial(context, tx);
-      signal.throwIfAborted();
-      return {
-        employee,
-        library: inventory.map(({ skill }) => skill),
-        official,
-      };
-    },
+    (tx) =>
+      // Share the login-checked principal only in this snapshot. The HTTP
+      // caller independently rechecks the current Cookie and login at delivery.
+      withContentPrincipalReadSnapshot(tx, context, async () => {
+        const { principal, instance } = await readCatalogScope(
+          context,
+          instanceId,
+          tx,
+        );
+        const inventory = await readPersonalSkillInventory(context, tx, {
+          currentInstanceId: instance.id,
+        });
+        const employee = await projectEmployeeCatalog(
+          tx,
+          instance,
+          principal,
+          inventory,
+        );
+        const official = await readOfficial(context, tx);
+        signal.throwIfAborted();
+        return {
+          employee,
+          library: inventory.map(({ skill }) => skill),
+          official,
+        };
+      }),
   );
 }
 
