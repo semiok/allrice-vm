@@ -656,9 +656,163 @@ export type PublicImageCacheVerifyLogEvent = Readonly<{
   >;
 }>;
 
+type MicrosandboxPersonVmOptions = {
+  binary: string;
+  libkrunfw: string;
+  agentd: string;
+  image: string;
+  /** Host-selected boot specification, scoped to this organization. */
+  launch?: Readonly<{
+    organizationId?: string;
+    profile: PersonVmLaunchProfile;
+    /** Immutable, Host-sealed policy. The OCI inputs remain provider-wide. */
+    resolveProfile?(organizationId: string): PersonVmLaunchProfile;
+    artifactRoot: string;
+    probeSha256: string;
+    /** Original digest-bound OCI bytes when no verified public cache is selected. */
+    imageProof?: LaunchImageProof;
+    /** Optional on the legacy launch path, required for the A2 account layout. */
+    workDisk?: PersonVmWorkDiskOwner;
+  }>;
+  readonlyDshDirectory?: ReadonlyDshDirectory;
+  readonlyDshRuntimeDisk?: ReadonlyDshRuntimeDisk;
+  readonlyCommandMemoryDirectory?: ReadonlyCommandMemoryDirectory;
+  publicImageCache?: PublicImageCache;
+  seededPublicCache?(vmId: string, signal: AbortSignal): Promise<boolean>;
+  /** Read the StockProof-bound PublicImageCacheSeed under the active VM
+   * startup lease and invoke `verify` inside that short lease fence before
+   * returning. Fast fstat verification never runs outside the lease fence,
+   * and slow full-SHA-256 fallback always runs after this hook exits. */
+  readPreparedPublicImageCache?(
+    binding: PersonVmBinding,
+    mount: string,
+    signal: AbortSignal,
+    verify: (
+      receipt: PublicImageCacheSeed | null | undefined,
+      active: AbortSignal,
+      assertCurrent: () => Promise<void>,
+    ) => Promise<void>,
+  ): Promise<void>;
+  refreshBoundPublicCache?(
+    binding: PersonVmBinding,
+    mount: string,
+    signal: AbortSignal,
+    resumeOnly?: boolean,
+  ): Promise<boolean>;
+  onCacheVerify?(event: PublicImageCacheVerifyLogEvent): void;
+  rootDiskGiB: number;
+  socketRoot: string;
+  /** Host-only platform configuration snapshot, never guest/request input. */
+  memoryMiB?: number;
+  /** Reserve against the physical binding. The capacity owner must keep
+   * charging until it can confirm that binding is stopped or absent,
+   * even if the signal aborts or the native start fails without an ACK. */
+  restartMemory?: Readonly<{
+    memoryMiB: number;
+    reserve?(
+      request: RestartMemoryRequest,
+      signal: AbortSignal,
+    ): Promise<RestartMemoryReservation>;
+  }>;
+  employeePortSlots?: number;
+  runner?: CommandRunner;
+  jobCleanupTimeoutMs?: number;
+  onStartupTiming?: PersonVmStartupTimingObserver;
+};
+
+function checkMicrosandboxPersonVmConfiguration(
+  options: MicrosandboxPersonVmOptions,
+  canReserveRestartMemory: boolean,
+) {
+  const checkedOptions = {
+    ...options,
+    ...(options.launch ? { launch: Object.freeze({ ...options.launch }) } : {}),
+    ...(options.restartMemory
+      ? { restartMemory: Object.freeze({ ...options.restartMemory }) }
+      : {}),
+    ...(options.readonlyDshDirectory
+      ? {
+          readonlyDshDirectory: checkedReadonlyDshDirectory(
+            options.readonlyDshDirectory,
+          ),
+        }
+      : {}),
+    ...(options.readonlyDshRuntimeDisk
+      ? {
+          readonlyDshRuntimeDisk: checkedReadonlyDshRuntimeDisk(
+            options.readonlyDshRuntimeDisk,
+          ),
+        }
+      : {}),
+    ...(options.readonlyCommandMemoryDirectory
+      ? {
+          readonlyCommandMemoryDirectory: checkedReadonlyCommandMemoryDirectory(
+            options.readonlyCommandMemoryDirectory,
+          ),
+        }
+      : {}),
+    ...(options.publicImageCache
+      ? {
+          publicImageCache: checkedPublicImageCache(
+            options.publicImageCache,
+            options.image,
+          ),
+        }
+      : {}),
+  };
+  const memoryMiB =
+    options.memoryMiB === undefined ? PERSON_VM_MEMORY_MIB : options.memoryMiB;
+  let launch: PersonVmLaunchProfile | undefined;
+  let resolveVolumes:
+    ReturnType<typeof createReadonlyVolumeResolver> | undefined;
+  if (options.launch) {
+    launch = checkedPersonVmLaunchProfile(options.launch.profile);
+    if (!checkedOptions.publicImageCache)
+      assertLaunchImagePlatform(launch, options.launch.imageProof);
+    resolveVolumes = createReadonlyVolumeResolver(
+      options.launch.artifactRoot,
+      options.launch.probeSha256,
+    );
+    if (
+      launch.imageRef !== options.image ||
+      launch.memoryMiB !== memoryMiB ||
+      (options.restartMemory &&
+        options.restartMemory.memoryMiB !== launch.memoryMiB)
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
+  }
+  if (
+    ![
+      options.binary,
+      options.libkrunfw,
+      options.agentd,
+      options.socketRoot,
+    ].every(isAbsolute) ||
+    !/^.+@sha256:[a-f0-9]{64}$/.test(options.image) ||
+    (options.readonlyCommandMemoryDirectory && !options.readonlyDshDirectory) ||
+    (options.readonlyDshRuntimeDisk &&
+      !options.readonlyCommandMemoryDirectory) ||
+    !Number.isSafeInteger(memoryMiB) ||
+    memoryMiB <= 0 ||
+    (memoryMiB > PLATFORM_PERSON_VM_MEMORY_MAX_MIB &&
+      (!launch || !canReserveRestartMemory)) ||
+    !Number.isSafeInteger(memoryMiB * 1024 ** 2) ||
+    !Number.isInteger(options.rootDiskGiB) ||
+    options.rootDiskGiB <= 0 ||
+    !Number.isFinite(options.jobCleanupTimeoutMs ?? 10000) ||
+    (options.jobCleanupTimeoutMs ?? 10000) <= 0
+  )
+    throw new PersonVmError('PROVIDER_FAILED');
+  assertSocketHome(
+    join(checkedOptions.socketRoot, '0'.repeat(VM_ID_PATH_BYTES)),
+  );
+  return { options: checkedOptions, memoryMiB, launch, resolveVolumes };
+}
+
 /** Uses only the pinned public CLI. Does not edit Microsandbox's private DB. */
 export class MicrosandboxPersonVm implements PersonVmNativePort {
   readonly observesStartDispatch = true;
+  private readonly options: MicrosandboxPersonVmOptions;
   private readonly run: CommandRunner;
   private readonly memoryMiB: number;
   private readonly homes = new Map<string, NativePaths>();
@@ -678,158 +832,24 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     fallbackCount: 0,
     fallbackByReason: {},
   };
-  constructor(
-    private readonly options: {
-      binary: string;
-      libkrunfw: string;
-      agentd: string;
-      image: string;
-      /** Host-selected boot specification, scoped to this organization. */
-      launch?: Readonly<{
-        organizationId?: string;
-        profile: PersonVmLaunchProfile;
-        /** Immutable, Host-sealed policy. The OCI inputs remain provider-wide. */
-        resolveProfile?(organizationId: string): PersonVmLaunchProfile;
-        artifactRoot: string;
-        probeSha256: string;
-        /** Original digest-bound OCI bytes when no verified public cache is selected. */
-        imageProof?: LaunchImageProof;
-        /** Optional on the legacy launch path, required for the A2 account layout. */
-        workDisk?: PersonVmWorkDiskOwner;
-      }>;
-      readonlyDshDirectory?: ReadonlyDshDirectory;
-      readonlyDshRuntimeDisk?: ReadonlyDshRuntimeDisk;
-      readonlyCommandMemoryDirectory?: ReadonlyCommandMemoryDirectory;
-      publicImageCache?: PublicImageCache;
-      seededPublicCache?(vmId: string, signal: AbortSignal): Promise<boolean>;
-      /** Read the StockProof-bound PublicImageCacheSeed under the active VM
-       * startup lease and invoke `verify` inside that short lease fence before
-       * returning. Fast fstat verification never runs outside the lease fence,
-       * and slow full-SHA-256 fallback always runs after this hook exits. */
-      readPreparedPublicImageCache?(
-        binding: PersonVmBinding,
-        mount: string,
-        signal: AbortSignal,
-        verify: (
-          receipt: PublicImageCacheSeed | null | undefined,
-          active: AbortSignal,
-          assertCurrent: () => Promise<void>,
-        ) => Promise<void>,
-      ): Promise<void>;
-      refreshBoundPublicCache?(
-        binding: PersonVmBinding,
-        mount: string,
-        signal: AbortSignal,
-        resumeOnly?: boolean,
-      ): Promise<boolean>;
-      onCacheVerify?(event: PublicImageCacheVerifyLogEvent): void;
-      rootDiskGiB: number;
-      socketRoot: string;
-      /** Host-only platform configuration snapshot, never guest/request input. */
-      memoryMiB?: number;
-      /** Reserve against the physical binding. The capacity owner must keep
-       * charging until it can confirm that binding is stopped or absent,
-       * even if the signal aborts or the native start fails without an ACK. */
-      restartMemory?: Readonly<{
-        memoryMiB: number;
-        reserve?(
-          request: RestartMemoryRequest,
-          signal: AbortSignal,
-        ): Promise<RestartMemoryReservation>;
-      }>;
-      employeePortSlots?: number;
-      runner?: CommandRunner;
-      jobCleanupTimeoutMs?: number;
-      onStartupTiming?: PersonVmStartupTimingObserver;
-    },
+  /** Validate startup configuration without constructing a provider. */
+  static validateConfiguration(
+    options: MicrosandboxPersonVmOptions,
+    canReserveRestartMemory: boolean,
   ) {
-    this.options = {
-      ...options,
-      ...(options.launch
-        ? { launch: Object.freeze({ ...options.launch }) }
-        : {}),
-      ...(options.restartMemory
-        ? { restartMemory: Object.freeze({ ...options.restartMemory }) }
-        : {}),
-      ...(options.readonlyDshDirectory
-        ? {
-            readonlyDshDirectory: checkedReadonlyDshDirectory(
-              options.readonlyDshDirectory,
-            ),
-          }
-        : {}),
-      ...(options.readonlyDshRuntimeDisk
-        ? {
-            readonlyDshRuntimeDisk: checkedReadonlyDshRuntimeDisk(
-              options.readonlyDshRuntimeDisk,
-            ),
-          }
-        : {}),
-      ...(options.readonlyCommandMemoryDirectory
-        ? {
-            readonlyCommandMemoryDirectory:
-              checkedReadonlyCommandMemoryDirectory(
-                options.readonlyCommandMemoryDirectory,
-              ),
-          }
-        : {}),
-      ...(options.publicImageCache
-        ? {
-            publicImageCache: checkedPublicImageCache(
-              options.publicImageCache,
-              options.image,
-            ),
-          }
-        : {}),
-    };
-    this.run = options.runner ?? runCommand;
-    this.memoryMiB =
-      options.memoryMiB === undefined
-        ? PERSON_VM_MEMORY_MIB
-        : options.memoryMiB;
-    if (options.launch) {
-      this.launch = checkedPersonVmLaunchProfile(options.launch.profile);
-      if (!this.options.publicImageCache)
-        assertLaunchImagePlatform(this.launch, options.launch.imageProof);
-      this.resolveVolumes = createReadonlyVolumeResolver(
-        options.launch.artifactRoot,
-        options.launch.probeSha256,
-      );
-      if (
-        this.launch.imageRef !== options.image ||
-        this.launch.memoryMiB !== this.memoryMiB ||
-        (options.restartMemory &&
-          options.restartMemory.memoryMiB !== this.launch.memoryMiB)
-      )
-        throw new PersonVmError('PROVIDER_FAILED');
-    }
-    if (
-      ![
-        options.binary,
-        options.libkrunfw,
-        options.agentd,
-        options.socketRoot,
-      ].every(isAbsolute) ||
-      !/^.+@sha256:[a-f0-9]{64}$/.test(options.image) ||
-      (options.readonlyCommandMemoryDirectory &&
-        !options.readonlyDshDirectory) ||
-      (options.readonlyDshRuntimeDisk &&
-        !options.readonlyCommandMemoryDirectory) ||
-      !Number.isSafeInteger(this.memoryMiB) ||
-      this.memoryMiB <= 0 ||
-      (this.memoryMiB > PLATFORM_PERSON_VM_MEMORY_MAX_MIB &&
-        (!this.launch ||
-          typeof options.restartMemory?.reserve !== 'function')) ||
-      !Number.isSafeInteger(this.memoryMiB * 1024 ** 2) ||
-      !Number.isInteger(options.rootDiskGiB) ||
-      options.rootDiskGiB <= 0 ||
-      !Number.isFinite(options.jobCleanupTimeoutMs ?? 10000) ||
-      (options.jobCleanupTimeoutMs ?? 10000) <= 0
-    )
-      throw new PersonVmError('PROVIDER_FAILED');
-    assertSocketHome(
-      join(this.options.socketRoot, '0'.repeat(VM_ID_PATH_BYTES)),
+    checkMicrosandboxPersonVmConfiguration(options, canReserveRestartMemory);
+  }
+
+  constructor(options: MicrosandboxPersonVmOptions) {
+    const checked = checkMicrosandboxPersonVmConfiguration(
+      options,
+      typeof options.restartMemory?.reserve === 'function',
     );
+    this.options = checked.options;
+    this.memoryMiB = checked.memoryMiB;
+    this.launch = checked.launch;
+    this.resolveVolumes = checked.resolveVolumes;
+    this.run = options.runner ?? runCommand;
   }
   publicImageCacheReceiptStats(): PublicImageCacheReceiptStats {
     return Object.freeze({

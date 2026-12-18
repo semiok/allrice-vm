@@ -77,6 +77,7 @@ import * as NativeArtifact from '../../src/harness/dsh-native-artifact.js';
 import { currentDEntryNativeDataPort } from '../../src/d-entry/native-data.js';
 import type { ResolvedDEntryNativeOwner } from '../../src/d-entry/native-owner.js';
 import { installProductionDEntrySource } from '../../src/person-vm/production-dentry-source.js';
+import type { ProductionHostConfiguration } from '../../src/person-vm/production-config.js';
 import { productionInputsFixture } from '../../src/person-vm/production-inputs.fixture.js';
 import {
   checkNativeReleaseCandidate,
@@ -392,8 +393,15 @@ const primary = {
 async function withCandidateBuild(
   sql: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>['db'],
   run: (fixture: {
-    check(): ReturnType<typeof checkNativeReleaseCandidate>;
-    seal(overrides?: Record<string, number>): Promise<void>;
+    check(
+      phase?: 'pre-stop' | 'stopped',
+    ): ReturnType<typeof checkNativeReleaseCandidate>;
+    seal(
+      overrides?: Record<string, number>,
+      updateNative?: (
+        native: ProductionHostConfiguration['native'],
+      ) => ProductionHostConfiguration['native'],
+    ): Promise<void>;
     clearSeal(): Promise<void>;
     prepareAccountLaunch(): Promise<
       readonly { path: string; contents: Buffer }[]
@@ -451,14 +459,18 @@ async function withCandidateBuild(
     }
     process.argv = [argv[0]!, join(root, wrapper)];
     await run({
-      check: () => checkNativeReleaseCandidate(primary, { sql, release }),
-      async seal(overrides) {
-        if (overrides) {
+      check: (phase) =>
+        checkNativeReleaseCandidate(primary, { sql, release, phase }),
+      async seal(overrides, updateNative) {
+        if (overrides || updateNative) {
           const { configuration } = inputs.loaded;
           await writeFile(
             configurationPath,
             JSON.stringify({
               ...configuration,
+              native: updateNative
+                ? updateNative(configuration.native)
+                : configuration.native,
               employeePortSlots: 5,
               lifecycle: { ...configuration.lifecycle, ...overrides },
             }),
@@ -538,6 +550,35 @@ async function verifyCandidateAccountStartup(
         expect(
           (await check()).dEntry.sessions.map(({ status }) => status),
         ).toEqual(expectedSessions);
+        for (const phase of ['pre-stop', 'stopped'] as const) {
+          for (const socketRoot of ['/tmp/123456789', '/tmp/1234567é']) {
+            await seal({}, (native) => ({ ...native, socketRoot }));
+            expect(
+              (await check(phase)).dEntry.sessions.map(({ status }) => status),
+            ).toEqual(expectedSessions);
+          }
+          for (const socketRoot of ['/tmp/1234567890', '/tmp/12345678é']) {
+            await seal({}, (native) => ({ ...native, socketRoot }));
+            await expect(check(phase)).rejects.toThrow(
+              'vm_candidate_host_configuration',
+            );
+          }
+          await seal({}, (native) => ({
+            ...native,
+            socketRoot: '/tmp/123456789',
+            readonlyDshDirectory: {
+              ...native.readonlyDshDirectory,
+              hostDirectory: join(
+                native.readonlyDshDirectory.hostDirectory,
+                'wrong-layout',
+              ),
+            },
+          }));
+          await expect(check(phase)).rejects.toThrow(
+            'vm_candidate_host_configuration',
+          );
+        }
+        await seal({ employeeMaxRunning: 5 });
         for (const { path, contents } of files) {
           await rm(path);
           await expect(check()).rejects.toThrow(

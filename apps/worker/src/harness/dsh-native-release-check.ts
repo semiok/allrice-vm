@@ -44,8 +44,8 @@ import {
   ACCOUNT_WORK_DISK_NAME,
   ApfsPersonVmDisk,
   FilePersonVmKeyStore,
+  MicrosandboxPersonVm,
   PersonVmError,
-  checkedPublicImageCache,
   createRetainedGuestArtifactVerifier,
   readRetainedLegacyPersonVmRootDisk,
   readRetainedMicrosandboxConfiguration,
@@ -1185,8 +1185,6 @@ async function readCandidateVmHost(
       cause: error,
     });
   });
-  if (native.publicImageCache)
-    checkedPublicImageCache(native.publicImageCache, native.image);
   const disks = new ApfsPersonVmDisk({
     ...disk,
     keys: new FilePersonVmKeyStore(disk.keyRoot),
@@ -1209,6 +1207,27 @@ async function readCandidateVmHost(
   }
   if (lane === 'new-open')
     await verifyAccountLaunch(AbortSignal.timeout(30_000));
+  const accountLaunch = lane === 'new-open' ? native.accountLaunch : undefined;
+  const memoryMiB = profiles.platform.memoryMiB;
+  const restartMemory =
+    lifecycle.hostVmBudgetMiB === undefined ? undefined : { memoryMiB };
+  MicrosandboxPersonVm.validateConfiguration(
+    {
+      ...native,
+      image: profiles.platform.imageRef,
+      memoryMiB,
+      restartMemory,
+      ...(accountLaunch && {
+        launch: {
+          profile: profiles.platform,
+          artifactRoot: accountLaunch.artifactRoot,
+          probeSha256: accountLaunch.probeSha256,
+          imageProof: accountLaunch.imageProof,
+        },
+      }),
+    },
+    restartMemory !== undefined,
+  );
   return {
     root: disk.root,
     disk: disks,
