@@ -22,14 +22,22 @@ const contract = {
   samples: { 'question-card': [check.id] },
   privateEvents: { [event]: [check.id] },
   zeroLossChecks: { [metric]: [check.id] },
+  observations: { [metric]: [check.id] },
 };
-const proof = (value, status = 'passed', count) => {
+const proof = (value, status = 'passed', count = 0, corpus = 'contract-1') => {
   const title = check.testName.replace('%s', value);
   return {
     title,
-    fullName: `contract-1 ${title}`,
+    fullName: `${corpus} ${title}`,
+    ancestorTitles: [
+      'DSH journal contract corpus',
+      `${corpus} under the installed runtime`,
+    ],
     status,
-    meta: count === undefined ? {} : { dshGoldenReplay: { [metric]: count } },
+    meta:
+      count === null
+        ? {}
+        : { dshGoldenReplay: { [metric]: { checked: 1, count } } },
   };
 };
 const evidence = (...assertionResults) => [
@@ -56,6 +64,58 @@ it('requires every named case to execute before publishing an observed zero', ()
   const result = evaluateReplay(root, contract, evidence(parked, answered));
   expect(result.complete).toBe(true);
   expect(result.zeroLoss[metric]).toBe(0);
+  expect(result.zeroLossEvidence[metric].checked).toBe(2);
+  const missing = evaluateReplay(
+    root,
+    contract,
+    evidence(parked, proof('answered-question', 'passed', null)),
+  );
+  expect(missing.complete).toBe(false);
+  expect(missing.zeroLoss[metric]).toBeNull();
+});
+
+it('preserves measurements from a missing registration and blocks that report', () => {
+  const other = proof('different-question', 'failed', 3);
+  const result = evaluateReplay(
+    root,
+    contract,
+    evidence(proof('parked-question'), proof('answered-question'), other),
+  );
+  expect(result.zeroLoss[metric]).toBe(3);
+  expect(result.complete).toBe(false);
+  expect(result.unexpectedObservations).toEqual([
+    { metric, test: other.fullName },
+  ]);
+});
+
+it('requires both corpus instances and rejects a same-title test in another suite', () => {
+  const suites = ['contract-1', 'contract-2'].map(
+    (corpus) => proof('parked-question', 'passed', 0, corpus).ancestorTitles,
+  );
+  const same = { ...contract, checks: [{ ...check, suites }] };
+  const one = proof('parked-question');
+  const two = proof('answered-question');
+  const second = proof('parked-question', 'passed', 0, 'contract-2');
+  const fourth = proof('answered-question', 'passed', 0, 'contract-2');
+  expect(evaluateReplay(root, same, evidence(one, two, second)).complete).toBe(
+    false,
+  );
+  expect(
+    evaluateReplay(root, same, evidence(one, two, second, fourth)).complete,
+  ).toBe(true);
+  expect(
+    evaluateReplay(
+      root,
+      same,
+      evidence(one, two, second, {
+        ...fourth,
+        ancestorTitles: ['another suite'],
+      }),
+    ).complete,
+  ).toBe(false);
+  expect(
+    evaluateReplay(root, contract, evidence(one, two, second)).complete,
+  ).toBe(false);
 });
 
 it('reports concrete losses from finished probes even if a later assertion failed', () => {
@@ -104,4 +164,18 @@ it('rejects missing sample categories, private events and zero-loss counters', a
     delete incomplete.goldenReplayContract[group][key];
     await expect(readReplayContract(root, incomplete)).rejects.toThrow();
   }
+  const fewerCases = globalThis.structuredClone(compatibility);
+  fewerCases.goldenReplay.find(
+    ({ id }) => id === 'unknown-original-acceptance',
+  ).cases = ['committed'];
+  await expect(readReplayContract(root, fewerCases)).rejects.toThrow(
+    'reviewed cases missing',
+  );
+  const noTransfer = globalThis.structuredClone(compatibility);
+  noTransfer.goldenReplayContract.samples['brand-media'] = [
+    'brand-provenance-and-transfer',
+  ];
+  await expect(readReplayContract(root, noTransfer)).rejects.toThrow(
+    'golden replay evidence for brand-media',
+  );
 });

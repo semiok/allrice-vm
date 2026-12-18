@@ -37,9 +37,10 @@ suite('MET153 separate Worker process recovery with actual native DSH', () => {
     vi.unstubAllEnvs();
     await fixture?.close();
   });
-  it.each(['parked', 'active'] as const)(
+  it.for(['parked', 'active'] as const)(
     'kills a %s Worker and preserves the Run without replaying an uncertain dispatch',
-    async (phase) => {
+    { timeout: 90_000 },
+    async (phase, { task }) => {
       const pending = gate();
       const model = await p24Fixture(async (_request, index) => {
         if (phase === 'active') {
@@ -157,8 +158,10 @@ suite('MET153 separate Worker process recovery with actual native DSH', () => {
           await expect
             .poll(first.report, { timeout: 40000 })
             .toMatchObject({ finished: true, processes: 0 });
-          const [wait] =
+          const waits =
             await f.db`select checkpoint,generation from allrice_native_question_waits where run_id=${f.rootRunId} and state='parked'`;
+          expect(waits).toHaveLength(1);
+          const [wait] = waits;
           expect(wait).toBeTruthy();
           expect(first.report()?.questionSuspension).toBe(true);
           const before = await f.db.begin((tx) =>
@@ -166,11 +169,25 @@ suite('MET153 separate Worker process recovery with actual native DSH', () => {
           );
           expect(before!.phase).toBe('waiting');
           await kill(first.child);
+          // The durable card and native checkpoint still identify the same
+          // question after the owning Worker is gone.
+          expect(
+            await f.db`select q.question_id,w.checkpoint,w.generation from allrice_task_questions q
+              left join allrice_native_question_waits w using(run_id,question_id)
+              where q.run_id=${f.rootRunId} and q.pending`,
+          ).toEqual([
+            {
+              question_id: wait!.checkpoint.questionId,
+              checkpoint: wait!.checkpoint,
+              generation: wait!.generation,
+            },
+          ]);
           await f.db`update allrice_task_clocks set changed_at=clock_timestamp()-interval '40 minutes' where run_id=${f.rootRunId}`;
           const userMessage = randomUUID(),
             assistantMessage = randomUUID();
           await f.db`insert into allrice_messages(id,organization_id,workspace_id,session_id,owner_id,role,content)
           values(${userMessage},${f.org},${f.workspace},${f.session},${f.user},'user','{}'),(${assistantMessage},${f.org},${f.workspace},${f.session},${f.user},'assistant','{}')`;
+          const inputId = randomUUID();
           await enqueueRun(
             f.requestContext,
             {
@@ -185,7 +202,7 @@ suite('MET153 separate Worker process recovery with actual native DSH', () => {
                 sessionId: f.session,
                 userMessageId: userMessage,
                 assistantMessageId: assistantMessage,
-                clientUserMessageId: randomUUID(),
+                clientUserMessageId: inputId,
                 requestedMode: 'steer',
                 expectedTurnId: wait!.checkpoint.turnId,
                 expectedGeneration: wait!.generation,
@@ -204,6 +221,14 @@ suite('MET153 separate Worker process recovery with actual native DSH', () => {
             .toMatchObject({ finished: true });
           const [run] =
             await f.db`select state,result from allrice_runs where id=${f.rootRunId}`;
+          Object.assign(task.meta, {
+            dshGoldenReplay: {
+              objectsWithUnknownMigrationStatus: {
+                checked: 1,
+                count: Number(run?.state !== 'succeeded'),
+              },
+            },
+          });
           expect(run).toMatchObject({
             state: 'succeeded',
             result: { answer: 'Same Run recovered successfully.' },
@@ -214,12 +239,30 @@ suite('MET153 separate Worker process recovery with actual native DSH', () => {
           expect(after!.waitingMs).toBeGreaterThanOrEqual(2400000);
           expect(after!.activeMs).toBeGreaterThanOrEqual(before!.activeMs);
           expect(model.requests).toHaveLength(2);
-          const [command] =
+          const commands =
             await f.db`select state,native_proof from allrice_conversation_commands where session_id=${f.session}`;
-          expect(command).toMatchObject({
-            state: 'consumed',
-            native_proof: { status: 'adopted' },
-          });
+          expect(commands).toMatchObject([
+            {
+              state: 'consumed',
+              native_proof: {
+                status: 'adopted',
+                inputId,
+                messageId: wait!.checkpoint.questionId,
+                turnId: wait!.checkpoint.turnId,
+              },
+            },
+          ]);
+          expect(
+            await f.db`select question_id from allrice_task_questions where run_id=${f.rootRunId} and pending`,
+          ).toEqual([]);
+          expect(
+            await f.db`select question_id,state from allrice_native_question_waits where run_id=${f.rootRunId}`,
+          ).toEqual([
+            {
+              question_id: wait!.checkpoint.questionId,
+              state: 'continued',
+            },
+          ]);
         } else {
           await kill(first.child);
           pending.release();
@@ -234,6 +277,17 @@ suite('MET153 separate Worker process recovery with actual native DSH', () => {
             .toMatchObject({ finished: true });
           const [run] =
             await f.db`select state,error_code from allrice_runs where id=${f.rootRunId}`;
+          Object.assign(task.meta, {
+            dshGoldenReplay: {
+              objectsWithUnknownMigrationStatus: {
+                checked: 1,
+                count: Number(
+                  run?.state !== 'failed' ||
+                    run?.error_code !== 'DSH_EXECUTION_OUTCOME_UNKNOWN',
+                ),
+              },
+            },
+          });
           expect(run).toMatchObject({
             state: 'failed',
             error_code: 'DSH_EXECUTION_OUTCOME_UNKNOWN',
@@ -246,6 +300,5 @@ suite('MET153 separate Worker process recovery with actual native DSH', () => {
         await model.close();
       }
     },
-    90000,
   );
 });

@@ -660,7 +660,9 @@ describe('DSH schedule control corpus', () => {
         },
       );
 
-      it('restores the once controller on its frozen journals and delivers the due task once', async () => {
+      it('restores the once controller on its frozen journals and delivers the due task once', async ({
+        task: test,
+      }) => {
         const run = await replay(corpus, 'once');
         try {
           const { task, refused, delivered, due } = onceControls(run.image);
@@ -674,11 +676,33 @@ describe('DSH schedule control corpus', () => {
           const at = Date.parse(due.at) + 90_000;
           run.startAt(at);
           const first = run.open();
-          await tickUntil(
-            first,
-            run.memory,
-            () => run.memory.puts().length > 0,
-          );
+          try {
+            await tickUntil(
+              first,
+              run.memory,
+              () => run.memory.puts().length > 0,
+            );
+          } finally {
+            const count = run.memory
+              .puts()
+              .filter(
+                ({ task }) =>
+                  task.record.id === due.nativeTaskId &&
+                  task.lastDelivery?.scheduledAt === due.at,
+              ).length;
+            Object.assign(test.meta, {
+              dshGoldenReplay: {
+                lostAttachmentsToolResultsOrPendingTasks: {
+                  checked: 1,
+                  count: Number(count === 0),
+                },
+                duplicateExecutionsOrCharges: {
+                  checked: 1,
+                  count: Math.max(0, count - 1),
+                },
+              },
+            });
+          }
           await run.stop(first);
           expect(kinds(run)).toEqual([['put_task', due.controlId]]);
           const [put] = run.memory.puts();

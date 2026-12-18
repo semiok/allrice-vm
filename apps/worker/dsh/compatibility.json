@@ -145,23 +145,27 @@
     {
       "id": "journal-replay-tool",
       "testFile": "apps/worker/test/p25/dsh-journal-replay.test.ts",
-      "testName": "continues after a recorded tool turn without dispatching the tool again"
+      "testName": "continues after a recorded tool turn without dispatching the tool again",
+      "corpus": "session"
     },
     {
       "id": "journal-replay-question",
       "testFile": "apps/worker/test/p25/dsh-journal-replay.test.ts",
       "testName": "answers %s with the recorded proof once, then continues it",
-      "cases": ["parked-question", "answered-question"]
+      "cases": ["parked-question", "answered-question"],
+      "corpus": "session"
     },
     {
       "id": "journal-replay-continued",
       "testFile": "apps/worker/test/p25/dsh-journal-replay.test.ts",
-      "testName": "starts a new turn after a continued question and never continues it twice"
+      "testName": "starts a new turn after a continued question and never continues it twice",
+      "corpus": "session"
     },
     {
       "id": "journal-replay-bootstrap-reference",
       "testFile": "apps/worker/test/p25/dsh-journal-replay.test.ts",
-      "testName": "keeps bootstrap coverage and the session reference without injecting it again"
+      "testName": "keeps bootstrap coverage and the session reference without injecting it again",
+      "corpus": "session"
     },
     {
       "id": "journal-contract-writers",
@@ -171,7 +175,8 @@
     {
       "id": "journal-corpus-integrity",
       "testFile": "apps/worker/test/p25/dsh-journal-replay.test.ts",
-      "testName": "refuses a one-byte edit before installing the changed journal"
+      "testName": "refuses a one-byte edit before installing the changed journal",
+      "corpus": "session"
     },
     {
       "id": "journal-control-corpus-versions",
@@ -182,12 +187,14 @@
       "id": "journal-control-corpus-integrity",
       "testFile": "apps/worker/test/p25/dsh-control-journal-replay.test.ts",
       "testName": "refuses a one-byte edit of a control %s before installing it",
-      "cases": ["journal", "store"]
+      "cases": ["journal", "store"],
+      "corpus": "control"
     },
     {
       "id": "journal-replay-control-once",
       "testFile": "apps/worker/test/p25/dsh-control-journal-replay.test.ts",
-      "testName": "restores the once controller on its frozen journals and delivers the due task once"
+      "testName": "restores the once controller on its frozen journals and delivers the due task once",
+      "corpus": "control"
     },
     {
       "id": "journal-replay-control-recurring",
@@ -196,22 +203,26 @@
       "cases": [
         "keeps the earlier receipts",
         "prunes them past DSH's 30-day retention"
-      ]
+      ],
+      "corpus": "control"
     },
     {
       "id": "journal-replay-control-once-cancel",
       "testFile": "apps/worker/test/p25/dsh-control-journal-replay.test.ts",
-      "testName": "cancels a pending once task on its frozen journal so it never fires"
+      "testName": "cancels a pending once task on its frozen journal so it never fires",
+      "corpus": "control"
     },
     {
       "id": "journal-replay-control-recurring-update",
       "testFile": "apps/worker/test/p25/dsh-control-journal-replay.test.ts",
-      "testName": "applies a pending recurring rule change on its frozen journal"
+      "testName": "applies a pending recurring rule change on its frozen journal",
+      "corpus": "control"
     },
     {
       "id": "journal-replay-control-recurring-delete",
       "testFile": "apps/worker/test/p25/dsh-control-journal-replay.test.ts",
-      "testName": "deletes a recurring task on its frozen journal so it never fires again"
+      "testName": "deletes a recurring task on its frozen journal so it never fires again",
+      "corpus": "control"
     },
     {
       "id": "runtime-generation",
@@ -221,17 +232,20 @@
     {
       "id": "employee-reopen",
       "testFile": "apps/worker/test/p25/dsh-journal-replay.test.ts",
-      "testName": "reopens employee history and its title and completes the next turn"
+      "testName": "reopens employee history and its title and completes the next turn",
+      "corpus": "session"
     },
     {
       "id": "multi-turn-tool-reopen",
       "testFile": "apps/worker/test/p25/dsh-journal-replay.test.ts",
-      "testName": "replays ordered tool pairs across turns without re-executing any call"
+      "testName": "replays ordered tool pairs across turns without re-executing any call",
+      "corpus": "session"
     },
     {
       "id": "compaction-reopen",
       "testFile": "apps/worker/test/p25/dsh-journal-replay.test.ts",
-      "testName": "continues from a compacted summary and preserves the original sequence"
+      "testName": "continues from a compacted summary and preserves the original sequence",
+      "corpus": "session"
     },
     {
       "id": "personal-memory-reopen",
@@ -401,6 +415,75 @@
       "testName": "keeps archived/withdrawn/viewer/rollout-off history readable while native execution admission still denies",
       "run": "selected",
       "requiresPostgres": true
+    },
+    {
+      "id": "brand-transfer-guard",
+      "testFile": "apps/worker/src/native-web/account-employee-tool-guard.test.ts",
+      "testName": "blocks schedule prompt writes from restored BrandMedia history before native persistence",
+      "run": "selected"
+    },
+    {
+      "id": "brand-delegation-guard",
+      "testFile": "apps/worker/src/native-web/account-employee-tool-guard.test.ts",
+      "testName": "retains Team, Subagent, BrandMedia, and human schemas through a Team return while blocking execution and cropping revocations",
+      "run": "selected"
+    },
+    {
+      "id": "old-wait-worker-recovery",
+      "testFile": "apps/worker/test/p25/task-wait-worker.integration.test.ts",
+      "testName": "kills a %s Worker and preserves the Run without replaying an uncertain dispatch",
+      "run": "selected",
+      "requiresPostgres": true,
+      "cases": ["parked", "active"]
+    },
+    {
+      "id": "old-wait-worker-authority",
+      "testFile": "packages/database/src/task-native-wait.integration.test.ts",
+      "testName": "parks without a lease, wakes only for the exact typed answer and rejects the previous owner",
+      "run": "selected",
+      "requiresPostgres": true
+    },
+    {
+      "id": "old-wait-skipped",
+      "testFile": "packages/database/src/task-native-wait.integration.test.ts",
+      "testName": "MET-210: a skipped item from the chat answers a parked question and wakes the original Run",
+      "run": "selected",
+      "requiresPostgres": true
+    },
+    {
+      "id": "old-wait-foreign-session",
+      "testFile": "packages/database/src/task-native-wait.integration.test.ts",
+      "testName": "rejects another native session and never retries that unknown receipt write",
+      "run": "selected",
+      "requiresPostgres": true
+    },
+    {
+      "id": "question-projection-readback",
+      "testFile": "packages/database/src/native-questions.integration.test.ts",
+      "testName": "mirrors open/continued/settled, keeps question text, rejects stale snapshots and scopes identities",
+      "run": "selected",
+      "requiresPostgres": true
+    },
+    {
+      "id": "question-authenticated-answers",
+      "testFile": "packages/database/src/native-questions.integration.test.ts",
+      "testName": "PR4 current-chat HTTP answer preserves long native IDs and rejects removed or revoked cards atomically",
+      "run": "selected",
+      "requiresPostgres": true
+    },
+    {
+      "id": "history-foreign-subject-denial",
+      "testFile": "apps/web/lib/d-entry/history-authority.integration.test.ts",
+      "testName": "requires current login/workspace authority and makes missing273 explicit on the actual GET routes",
+      "run": "selected",
+      "requiresPostgres": true
+    },
+    {
+      "id": "history-account-switch-during-read",
+      "testFile": "apps/web/lib/d-entry/history-authority.integration.test.ts",
+      "testName": "joins the previous account history read and refuses its bytes after switching logins",
+      "run": "selected",
+      "requiresPostgres": true
     }
   ],
   "historicalReaderPolicy": {
@@ -420,7 +503,9 @@
       ],
       "brand-media": [
         "brand-provenance-and-transfer",
-        "brand-compacted-history"
+        "brand-compacted-history",
+        "brand-transfer-guard",
+        "brand-delegation-guard"
       ],
       "team": [
         "team-members-and-terminal-receipts",
@@ -431,7 +516,13 @@
       "question-card": [
         "durable-question-restart",
         "journal-replay-question",
-        "journal-replay-continued"
+        "journal-replay-continued",
+        "old-wait-worker-recovery",
+        "old-wait-worker-authority",
+        "old-wait-skipped",
+        "old-wait-foreign-session",
+        "question-projection-readback",
+        "question-authenticated-answers"
       ],
       "file-attachment": [
         "attachment-reopen",
@@ -453,7 +544,9 @@
       "multi-tenant": [
         "account-switch",
         "same-tenant-denial-and-cross-tenant",
-        "multi-tenant-history"
+        "multi-tenant-history",
+        "history-foreign-subject-denial",
+        "history-account-switch-during-read"
       ]
     },
     "privateEvents": {
@@ -461,24 +554,35 @@
         "journal-contract-surfaces",
         "private-reader",
         "private-reader-binding-refusal",
-        "journal-replay-question"
+        "journal-replay-question",
+        "old-wait-worker-recovery",
+        "old-wait-worker-authority",
+        "question-projection-readback"
       ],
       "allrice/wait/continued": [
         "journal-contract-surfaces",
         "journal-contract-writers",
-        "journal-replay-continued"
+        "journal-replay-continued",
+        "old-wait-worker-recovery",
+        "old-wait-worker-authority",
+        "old-wait-skipped"
       ],
       "allrice/input/request": [
         "journal-contract-surfaces",
         "private-input-writers",
         "private-reader-input-digest",
-        "journal-replay-question"
+        "journal-replay-question",
+        "old-wait-foreign-session",
+        "question-authenticated-answers"
       ],
       "allrice/input/answered": [
         "journal-contract-surfaces",
         "private-reader-binding-refusal",
         "journal-replay-question",
-        "durable-question-restart"
+        "durable-question-restart",
+        "old-wait-worker-recovery",
+        "old-wait-skipped",
+        "question-authenticated-answers"
       ]
     },
     "zeroLossChecks": {
@@ -498,7 +602,8 @@
         "employee-reopen",
         "multi-turn-tool-reopen",
         "compaction-reopen",
-        "subagent-tree-reopen"
+        "subagent-tree-reopen",
+        "journal-replay-question"
       ],
       "requiredContinuationFailures": [
         "employee-reopen",
@@ -513,7 +618,11 @@
         "team-cancel-terminal",
         "account-switch",
         "same-tenant-denial-and-cross-tenant",
-        "attachment-original-and-reference"
+        "attachment-original-and-reference",
+        "journal-replay-question",
+        "old-wait-foreign-session",
+        "history-account-switch-during-read",
+        "history-foreign-subject-denial"
       ],
       "duplicateExecutionsOrCharges": [
         "multi-turn-tool-reopen",
@@ -526,7 +635,9 @@
         "schedule-calendar-bound-receipt",
         "unknown-original-acceptance",
         "unknown-receipt-reconciliation",
-        "unknown-charge-dedup"
+        "unknown-charge-dedup",
+        "employee-reopen",
+        "old-wait-worker-recovery"
       ],
       "lostAttachmentsToolResultsOrPendingTasks": [
         "attachment-reopen",
@@ -542,7 +653,10 @@
         "brand-provenance-and-transfer",
         "brand-compacted-history",
         "team-return-reopen",
-        "attachment-preview"
+        "attachment-preview",
+        "brand-transfer-guard",
+        "brand-delegation-guard",
+        "history-account-switch-during-read"
       ],
       "objectsWithUnknownMigrationStatus": [
         "legacy-format-refusal",
@@ -552,7 +666,58 @@
         "schedule-calendar-bound-receipt",
         "schedule-calendar-completion",
         "unknown-original-acceptance",
-        "unknown-receipt-reconciliation"
+        "unknown-receipt-reconciliation",
+        "employee-reopen",
+        "multi-turn-tool-reopen",
+        "compaction-reopen",
+        "old-wait-worker-recovery"
+      ]
+    },
+    "observations": {
+      "unauthorizedDeletions": [
+        "employee-reopen",
+        "multi-turn-tool-reopen",
+        "compaction-reopen",
+        "journal-replay-question"
+      ],
+      "unrecognizedObjects": [
+        "employee-reopen",
+        "multi-turn-tool-reopen",
+        "compaction-reopen",
+        "journal-replay-question"
+      ],
+      "requiredContinuationFailures": [
+        "employee-reopen",
+        "multi-turn-tool-reopen",
+        "compaction-reopen",
+        "journal-replay-question"
+      ],
+      "crossPrincipalMisbindings": [
+        "journal-replay-question",
+        "history-account-switch-during-read"
+      ],
+      "duplicateExecutionsOrCharges": [
+        "employee-reopen",
+        "multi-turn-tool-reopen",
+        "compaction-reopen",
+        "journal-replay-question",
+        "journal-replay-control-once",
+        "unknown-charge-dedup"
+      ],
+      "lostAttachmentsToolResultsOrPendingTasks": [
+        "multi-turn-tool-reopen",
+        "attachment-reopen",
+        "journal-replay-control-once"
+      ],
+      "protectedDeliveriesAfterRevocation": [
+        "history-account-switch-during-read"
+      ],
+      "objectsWithUnknownMigrationStatus": [
+        "employee-reopen",
+        "multi-turn-tool-reopen",
+        "compaction-reopen",
+        "journal-replay-question",
+        "old-wait-worker-recovery"
       ]
     }
   }

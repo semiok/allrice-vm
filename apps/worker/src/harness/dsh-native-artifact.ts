@@ -7,10 +7,6 @@ import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'acorn';
 import { parseDocument, isMap, isSeq, isScalar } from 'yaml';
-import {
-  DSH_FROZEN_PROFILE_GENERATIONS,
-  DSH_INSTALLED_DISTRIBUTION,
-} from '@allrice/contracts';
 
 const hash = (bytes: string | Buffer) =>
   'sha256:' + createHash('sha256').update(bytes).digest('hex');
@@ -234,11 +230,9 @@ export async function measureDshNativeArtifact(
       (item) => item.generation === distribution.generation,
     );
     if (
-      !DSH_FROZEN_PROFILE_GENERATIONS.some(
-        (id) => id === distribution.generation,
-      ) ||
+      distribution.generation !== 'dsh-0.2.1-rc.2-687f282' ||
       selected.length !== 1 ||
-      selected[0]!.profile !== DSH_INSTALLED_DISTRIBUTION.profile ||
+      selected[0]!.profile !== 'allrice-restricted.cordis.yml' ||
       selected[0]!.frozenProfileAllowed !== true
     )
       fail('V2_DISTRIBUTION');

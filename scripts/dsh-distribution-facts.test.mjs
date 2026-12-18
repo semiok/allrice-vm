@@ -52,13 +52,21 @@ describe('authoritative DSH distribution facts', () => {
   it('cannot silently install an evaluation-only composition', () => {
     const next = globalThis.structuredClone(source);
     const candidate = next.generations.find(
-      (g) => g.generation === next.upgradeCandidateGeneration,
+      (g) => g.generation === next.installedGeneration,
     );
     candidate.frozenProfileAllowed = false;
     candidate.sourceArchiveSha256 = null;
-    next.installedGeneration = next.upgradeCandidateGeneration;
     expect(() => distributionFacts(next)).toThrow(
       'installed generation must be pinned and allowed',
+    );
+  });
+
+  it('generates a valid null candidate without changing the installed projection', () => {
+    const next = { ...source, upgradeCandidateGeneration: null };
+    expect(distributionFacts(next).candidate).toBeNull();
+    expect(upstreamProvenance(next)).toEqual(upstreamProvenance(source));
+    expect(renderDistributionFacts(next)).toContain(
+      'export const DSH_UPGRADE_CANDIDATE = null;',
     );
   });
 

@@ -587,6 +587,76 @@ suite(
       expect(f.bind).not.toHaveBeenCalled();
     });
 
+    it('joins the previous account history read and refuses its bytes after switching logins', async ({
+      task,
+    }) => {
+      const previous = await setup();
+      const current = await setup();
+      const entered = gate();
+      const release = gate();
+      const read = previous.store.read.bind(previous.store);
+      vi.spyOn(previous.store, 'read').mockImplementationOnce(
+        async (...args) => {
+          try {
+            return await read(...args);
+          } finally {
+            entered.release();
+            await release.promise;
+          }
+        },
+      );
+      trace.token = previous.login.token;
+      const previousHistory = createDEntryHistoryRouteHandlers(previous.ports);
+      const pending = previousHistory.history(previous.request());
+      try {
+        await entered.promise;
+        const revocation = once(trace.subscriptions.at(-1)!.revoked, 'abort');
+        await revokeSession(previous.login.token);
+        await revocation;
+        trace.token = current.login.token;
+        const currentResponse = await createDEntryHistoryRouteHandlers(
+          current.ports,
+        ).history(current.request());
+        const currentPage = await currentResponse.json();
+        const denied = await previousHistory.history(previous.request());
+        const deniedText = await denied.text();
+        release.release();
+        const oldResponse = await pending;
+        const oldText = await oldResponse.text();
+        const leaks = (status: number, text: string) =>
+          Number(
+            status === 200 ||
+              text.includes(previous.digest) ||
+              text.includes('关机后读历史，不继续旧执行'),
+          );
+        Object.assign(task.meta, {
+          dshGoldenReplay: {
+            crossPrincipalMisbindings: {
+              checked: 2,
+              count:
+                leaks(denied.status, deniedText) +
+                Number(currentPage.snapshotDigest !== current.digest),
+            },
+            protectedDeliveriesAfterRevocation: {
+              checked: 1,
+              count: leaks(oldResponse.status, oldText),
+            },
+          },
+        });
+        expect(currentResponse.status).toBe(200);
+        expect(currentPage.snapshotDigest).toBe(current.digest);
+        expect(currentPage.snapshotDigest).not.toBe(previous.digest);
+        expect(denied.status).toBe(403);
+        expect(oldResponse.status).toBe(403);
+        expect(
+          leaks(denied.status, deniedText) + leaks(oldResponse.status, oldText),
+        ).toBe(0);
+      } finally {
+        release.release();
+        await Promise.allSettled([pending]);
+      }
+    }, 30_000);
+
     for (const loss of [
       'user',
       'login',

@@ -30,6 +30,7 @@ export interface CorpusFile {
 }
 export interface CorpusScenario {
   id: string;
+  capture?: string;
   sessionId: string;
   nativeTools: string[];
   files: CorpusFile[];

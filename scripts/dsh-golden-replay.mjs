@@ -141,8 +141,13 @@ if (distribution.exitCode === 0) {
   }
 }
 const results = evaluateReplay(root, contract, reports);
+const sourceUnchanged =
+  git('rev-parse', 'HEAD', 'HEAD^{tree}') === [sha, tree].join('\n') &&
+  !git('status', '--porcelain');
 const status =
   distribution.exitCode === 0 &&
+  clean &&
+  sourceUnchanged &&
   results.complete &&
   Object.values(results.zeroLoss).every((count) => count === 0) &&
   Object.values(batches).every(({ ok }) => ok)
@@ -157,6 +162,7 @@ const summary = {
     sha,
     tree,
     clean,
+    unchanged: sourceUnchanged,
     distributionSha256: digest(distributionBytes),
     compatibilitySha256: digest(compatibilityBytes),
   },

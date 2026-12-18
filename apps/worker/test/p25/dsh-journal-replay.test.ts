@@ -11,6 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 
 import { describe, expect, it } from 'vitest';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
+import { KNOWN_SESSION_EVENT_TYPES } from '@deepseek-ai/dsh-session';
 import { foldSessionTitle } from '@deepseek-ai/dsh-session-title';
 
 import { NATIVE_JOURNAL_CONTRACT } from '../../../../packages/contracts/src/native-journal-contract.ts';
@@ -24,6 +25,13 @@ import {
 import { legacySessionFixture } from './legacy-session-fixture.js';
 
 const { current, readsFrom } = NATIVE_JOURNAL_CONTRACT;
+interface Capture {
+  allriceCommit: string;
+  distributionVersion: string;
+  distributionGeneration?: string;
+  nativeArtifactId: string;
+  contract: { current: number };
+}
 const corpora = await Promise.all(
   (await readdir(corpusRoot))
     .filter((name) => /^contract-\d+$/.test(name))
@@ -32,13 +40,14 @@ const corpora = await Promise.all(
       const manifest = JSON.parse(
         await readFile(join(dir, 'manifest.json'), 'utf8'),
       ) as {
-        capturedWith: { contract: { current: number } };
+        capturedWith: Capture;
+        additionalCaptures?: Record<string, Capture>;
         scenarios: CorpusScenario[];
       };
       const scenario = (id: string) =>
         manifest.scenarios.find((item) => item.id === id)!;
       const version = manifest.capturedWith.contract.current;
-      return { dir, name, version, scenario };
+      return { dir, name, version, scenario, manifest };
     }),
 );
 type Corpus = (typeof corpora)[number];
@@ -67,10 +76,20 @@ function retainedRows(original: string, current: string) {
   return rows(original).filter((row) => !retained.has(row)).length;
 }
 
+type Observation = { checked: number; count: number };
+function measure(meta?: object) {
+  const observed: Record<string, Observation> = {};
+  if (meta) Object.assign(meta, { dshGoldenReplay: observed });
+  return (metric: string, checked: number, count: number) => {
+    observed[metric] = { checked, count };
+  };
+}
+
 /** Install one frozen journal into a fresh root and recover it with the
  * installed runtime and the tools it was recorded with. */
-async function replay(corpus: Corpus, id: string, text: string) {
+async function replay(corpus: Corpus, id: string, text: string, meta?: object) {
   const scenario = corpus.scenario(id);
+  const observe = measure(meta);
   const fixture = await legacySessionFixture(async () => ({ text }));
   // A recorded tool must never be dispatched again; the client turns a
   // throwing handler into a JSON-RPC error, so count the calls instead.
@@ -90,12 +109,36 @@ async function replay(corpus: Corpus, id: string, text: string) {
     await installSessions(corpus.dir, scenario, fixture.root);
     const original = await fixture.logs();
     expect(original.length).toBeGreaterThan(0);
-    const { client, notices } = await open();
+    if (meta) {
+      const recorded = events(original);
+      observe(
+        'unrecognizedObjects',
+        recorded.length,
+        recorded.filter(({ type }) => !KNOWN_SESSION_EVENT_TYPES.has(type))
+          .length,
+      );
+    }
+    const { client, notices } = await open().then(
+      (runtime) => {
+        if (meta) observe('objectsWithUnknownMigrationStatus', 1, 0);
+        return runtime;
+      },
+      (error: unknown) => {
+        if (meta) observe('objectsWithUnknownMigrationStatus', 1, 1);
+        throw error;
+      },
+    );
     // One completed model turn; returns what the model was sent.
     const settle = async (action: Promise<unknown>) => {
       const from = notices.length;
-      await action;
-      await completedTurn(notices, from);
+      try {
+        await action;
+        await completedTurn(notices, from);
+      } catch (error) {
+        if (meta) observe('requiredContinuationFailures', 1, 1);
+        throw error;
+      }
+      if (meta) observe('requiredContinuationFailures', 1, 0);
       expect(fixture.requests).toHaveLength(1);
       const [request] = fixture.requests;
       const last = latestTaskMessage(request!)?.content;
@@ -109,6 +152,14 @@ async function replay(corpus: Corpus, id: string, text: string) {
       await client.close();
       const next = await open();
       const log = await fixture.logs();
+      if (meta) {
+        observe(
+          'unauthorizedDeletions',
+          rows(original).length,
+          retainedRows(original, log),
+        );
+        observe('duplicateExecutionsOrCharges', 1, dispatched.length);
+      }
       expect(log).toContain(text);
       return { ...next, log };
     };
@@ -121,6 +172,7 @@ async function replay(corpus: Corpus, id: string, text: string) {
       dispatched,
       original,
       notices,
+      observe,
     };
   } catch (error) {
     await fixture.close();
@@ -140,6 +192,30 @@ describe('DSH journal contract corpus', () => {
     expect(corpora.map(({ version }) => version).sort((a, b) => a - b)).toEqual(
       Array.from({ length: current - readsFrom + 1 }, (_, i) => readsFrom + i),
     );
+  });
+
+  it('binds every frozen scenario to its recorded generation and capture', () => {
+    for (const { manifest, version } of corpora) {
+      for (const { capture } of manifest.scenarios) {
+        const source =
+          capture === undefined
+            ? manifest.capturedWith
+            : manifest.additionalCaptures?.[capture];
+        expect(source?.contract.current).toBe(version);
+        expect(source?.allriceCommit).toMatch(/^[a-f0-9]{40}$/);
+        expect(source?.nativeArtifactId).toMatch(/^sha256:[a-f0-9]{64}$/);
+        expect(source?.distributionVersion).toMatch(/^\d+\.\d+\.\d+/);
+        if (
+          capture !== undefined ||
+          source?.distributionGeneration !== undefined
+        )
+          expect(
+            source?.distributionGeneration?.startsWith(
+              `dsh-${source.distributionVersion}-`,
+            ),
+          ).toBe(true);
+      }
+    }
   });
 
   describe.each(corpora.map((corpus) => [corpus.name, corpus] as const))(
@@ -193,6 +269,7 @@ describe('DSH journal contract corpus', () => {
           corpus,
           'employee-conversation',
           'Continued AR-309.',
+          task.meta,
         );
         try {
           const { sent } = await run.settle(
@@ -202,12 +279,6 @@ describe('DSH journal contract corpus', () => {
             expect(sent).toContain(message);
           expect(sent).toContain('Next decision?');
           const { log } = await run.reopen();
-          Object.assign(task.meta, {
-            dshGoldenReplay: {
-              unauthorizedDeletions: retainedRows(run.original, log),
-              duplicateExecutionsOrCharges: run.dispatched.length,
-            },
-          });
           expect(log.startsWith(run.original)).toBe(true);
           expect(
             foldSessionTitle(
@@ -227,6 +298,7 @@ describe('DSH journal contract corpus', () => {
           corpus,
           'multi-turn-tool',
           'Both results retained.',
+          task.meta,
         );
         try {
           await run.settle(
@@ -239,22 +311,28 @@ describe('DSH journal contract corpus', () => {
             (event) => event.type === 'tool/result',
           );
           const expected = run.scenario.toolResults!;
-          const messages = run.fixture.requests[0]!.messages.filter(
-            ({ role }) => role === 'tool',
-          );
-          const lost = expected.filter(
-            (text) =>
-              !messages.some((message) =>
-                JSON.stringify(message.content).includes(text),
-              ),
-          );
-          Object.assign(task.meta, {
-            dshGoldenReplay: {
-              unauthorizedDeletions: retainedRows(run.original, log),
-              duplicateExecutionsOrCharges: run.dispatched.length,
-              lostAttachmentsToolResultsOrPendingTasks: lost.length,
-            },
+          const sent = run.fixture.requests[0]!.messages;
+          const messages = sent.filter(({ role }) => role === 'tool');
+          const toolCalls = sent.flatMap((message, index) => {
+            if (
+              message.role !== 'assistant' ||
+              !Array.isArray(message.tool_calls)
+            )
+              return [];
+            return message.tool_calls.map((call: unknown) => ({ call, index }));
           });
+          const lost = expected.filter((reply, index) => {
+            const match = messages[index];
+            return (
+              match === undefined ||
+              !JSON.stringify(match.content).includes(reply)
+            );
+          });
+          run.observe(
+            'lostAttachmentsToolResultsOrPendingTasks',
+            expected.length,
+            lost.length,
+          );
           expect(log.startsWith(run.original)).toBe(true);
           expect(calls.map(({ data }) => data.turn)).toEqual([2, 3]);
           expect(new Set(calls.map(({ data }) => data.callId)).size).toBe(2);
@@ -269,6 +347,21 @@ describe('DSH journal contract corpus', () => {
               }),
             ),
           );
+          expect(toolCalls.map(({ call }) => call)).toEqual(
+            calls.map(({ data }) =>
+              expect.objectContaining({
+                id: data.callId,
+                type: 'function',
+                function: { name: data.name, arguments: data.arguments },
+              }),
+            ),
+          );
+          for (const [index, { index: calledAt }] of toolCalls.entries()) {
+            const returnedAt = sent.indexOf(messages[index]!);
+            expect(calledAt).toBeLessThan(returnedAt);
+            if (index + 1 < toolCalls.length)
+              expect(returnedAt).toBeLessThan(toolCalls[index + 1]!.index);
+          }
           expect(run.dispatched).toEqual([]);
         } finally {
           await run.fixture.close();
@@ -282,6 +375,7 @@ describe('DSH journal contract corpus', () => {
           corpus,
           'compacted-conversation',
           'Follow-up after compaction.',
+          task.meta,
         );
         try {
           const { sent } = await run.settle(
@@ -292,12 +386,6 @@ describe('DSH journal contract corpus', () => {
           const summaries = recorded.filter(
             (event) => event.type === 'compaction/summary',
           );
-          Object.assign(task.meta, {
-            dshGoldenReplay: {
-              unauthorizedDeletions: retainedRows(run.original, log),
-              duplicateExecutionsOrCharges: run.dispatched.length,
-            },
-          });
           expect(log.startsWith(run.original)).toBe(true);
           expect(summaries).toHaveLength(1);
           expect(JSON.stringify(summaries[0]!.data.summary)).toContain(
@@ -322,10 +410,11 @@ describe('DSH journal contract corpus', () => {
         }
       }, 30_000);
 
-      it.each(['parked-question', 'answered-question'])(
+      it.for(['parked-question', 'answered-question'])(
         'answers %s with the recorded proof once, then continues it',
-        async (id) => {
-          const run = await replay(corpus, id, 'Replay continued.');
+        { timeout: 30_000 },
+        async (id, { task }) => {
+          const run = await replay(corpus, id, 'Replay continued.', task.meta);
           try {
             const answer = run.scenario.answer!;
             const historical = events(run.original);
@@ -347,6 +436,25 @@ describe('DSH journal contract corpus', () => {
                 turnId: `${answer.sessionId}:turn:99`,
               }),
             ).rejects.toThrow('NATIVE_WAIT_CHANGED');
+            const foreignSessionId = `${answer.sessionId}-foreign`;
+            const foreign = run.client.answerWait({
+              ...answer,
+              sessionId: foreignSessionId,
+              turnId: `${foreignSessionId}:turn:1`,
+            });
+            const rejected = await foreign.then(
+              () => null,
+              (error: unknown) => error,
+            );
+            run.observe(
+              'crossPrincipalMisbindings',
+              1,
+              Number(rejected === null),
+            );
+            expect(rejected).toBeInstanceOf(Error);
+            expect(String(rejected)).toMatch(
+              /HOST_SINGLE_ROOT_REQUIRED|NATIVE_WAIT_CHANGED/,
+            );
             const recorded = corpus.scenario('answered-question').proof;
             // A parked wait is answered now: its sequence depends on what
             // this build appends on open, the rest of the proof does not.
@@ -358,6 +466,14 @@ describe('DSH journal contract corpus', () => {
             );
             // A repeated answer is idempotent and dispatches no model.
             expect((await run.client.answerWait(answer)).proof).toEqual(proof);
+            const conflict = answer.text.replace(
+              '"selected":["Continue"]',
+              '"selected":[]',
+            );
+            expect(conflict).not.toBe(answer.text);
+            await expect(
+              run.client.answerWait({ ...answer, text: conflict }),
+            ).rejects.toThrow('INPUT_ID_CONFLICT');
             expect(run.fixture.requests).toHaveLength(0);
             const { last } = await run.settle(run.client.continueWait(answer));
             const { answers } = JSON.parse(
@@ -374,6 +490,11 @@ describe('DSH journal contract corpus', () => {
             const duplicateCards = [run.notices, next.notices]
               .flat()
               .filter((notice) => notice.method === 'session.user-question');
+            run.observe(
+              'duplicateExecutionsOrCharges',
+              1,
+              duplicateCards.length + run.dispatched.length,
+            );
             expect(next.log.startsWith(run.original)).toBe(true);
             expect(protocol.map(({ type }) => type)).toEqual([
               'allrice/wait/checkpoint',
@@ -397,7 +518,6 @@ describe('DSH journal contract corpus', () => {
             await run.fixture.close();
           }
         },
-        30_000,
       );
 
       it('starts a new turn after a continued question and never continues it twice', async () => {

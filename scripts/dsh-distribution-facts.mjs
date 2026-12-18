@@ -64,9 +64,10 @@ export function distributionFacts(distribution) {
 export function renderDistributionFacts(distribution) {
   const facts = distributionFacts(distribution);
   const value = (name, data) => {
+    if (data === null) return `export const ${name} = null;`;
     // Keep the existing runtime contract shape. The source tree is provenance.
-    const runtime = data && { ...data };
-    if (runtime) delete runtime.sourceTree;
+    const runtime = { ...data };
+    delete runtime.sourceTree;
     return `export const ${name} = ${JSON.stringify(runtime, null, 2)} as const;`;
   };
   return [
@@ -75,14 +76,6 @@ export function renderDistributionFacts(distribution) {
     facts.candidate === facts.installed
       ? 'export const DSH_UPGRADE_CANDIDATE = DSH_INSTALLED_DISTRIBUTION;'
       : value('DSH_UPGRADE_CANDIDATE', facts.candidate),
-    `export const DSH_FROZEN_PROFILE_GENERATIONS = [${distribution.generations
-      .filter((row) => row.frozenProfileAllowed && row.sourceArchiveSha256)
-      .map((row) =>
-        row === facts.installed
-          ? 'DSH_INSTALLED_DISTRIBUTION.generation'
-          : JSON.stringify(row.generation),
-      )
-      .join(', ')}] as const;`,
     '',
   ].join('\n\n');
 }

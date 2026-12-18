@@ -11,7 +11,3 @@ export const DSH_INSTALLED_DISTRIBUTION = {
 } as const;
 
 export const DSH_UPGRADE_CANDIDATE = DSH_INSTALLED_DISTRIBUTION;
-
-export const DSH_FROZEN_PROFILE_GENERATIONS = [
-  DSH_INSTALLED_DISTRIBUTION.generation,
-] as const;

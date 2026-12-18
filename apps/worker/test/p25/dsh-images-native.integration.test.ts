@@ -94,7 +94,9 @@ describe('MET154 native prompt image admission', () => {
     },
   );
 
-  it('keeps names, order and one durable message across native dispatch and restart', async () => {
+  it('keeps names, order and one durable message across native dispatch and restart', async ({
+    task,
+  }) => {
     const model = await p24Fixture(async () => ({ text: 'Images received.' }));
     const clients: DshProtocolClient[] = [];
     const profile = join(model.root, 'images.cordis.yml');
@@ -246,8 +248,19 @@ describe('MET154 native prompt image admission', () => {
       await expect
         .poll(() => model.requests.length, { timeout: 15_000 })
         .toBe(2);
-      expect(JSON.stringify(model.requests[1]?.messages)).toContain(png);
-      expect(JSON.stringify(model.requests[1]?.messages)).toContain(largerPng);
+      const wire = JSON.stringify(model.requests[1]?.messages);
+      Object.assign(task.meta, {
+        dshGoldenReplay: {
+          lostAttachmentsToolResultsOrPendingTasks: {
+            checked: 2,
+            count: [png, largerPng].filter(
+              (original) => !wire.includes(original),
+            ).length,
+          },
+        },
+      });
+      expect(wire).toContain(png);
+      expect(wire).toContain(largerPng);
       expect(JSON.stringify(model.requests[1]?.messages)).toContain(
         'Describe the same images again.',
       );
