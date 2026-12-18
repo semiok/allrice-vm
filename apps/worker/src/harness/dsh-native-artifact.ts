@@ -230,7 +230,6 @@ export async function measureDshNativeArtifact(
       (item) => item.generation === distribution.generation,
     );
     if (
-      distribution.generation !== 'dsh-0.2.1-rc.2-687f282' ||
       selected.length !== 1 ||
       selected[0]!.profile !== 'allrice-restricted.cordis.yml' ||
       selected[0]!.frozenProfileAllowed !== true

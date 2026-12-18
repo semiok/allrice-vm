@@ -16,6 +16,7 @@ import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import type { WorkspaceAnalyzerOptions } from '@deepseek-ai/dsh-typert-generator';
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import { TYPERT_REMOTE } from '@allrice/d-entry-principal/remote';
 import { TYPERT } from '@allrice/d-entry-principal/typert';
 import {
@@ -213,7 +214,7 @@ describe('official generator inputs and same-release artifact closure', () => {
       schema: 1,
       package: '@allrice/d-entry-principal',
       version: '0.1.0',
-      dshVersion: '0.2.1-rc.2',
+      dshVersion: DSH_INSTALLED_DISTRIBUTION.version,
     });
     expect(manifest.files.map((file: { path: string }) => file.path)).toEqual(
       expect.arrayContaining([

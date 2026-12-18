@@ -11,6 +11,7 @@ import {
   DEntryProfileAddressSchema,
   DEntryProfileChunkFilenameSchema,
   DEntryProfileFilePathSchema,
+  DSH_INSTALLED_DISTRIBUTION,
   DEntryProfileGraphSchema,
   DEntryProfileInjectionSchema,
 } from '@allrice/contracts';
@@ -97,7 +98,7 @@ const manifestSchema = z.object({
   source: z.object({ dirty: z.literal(false) }),
   nativeRelease: z.object({
     name: z.literal('@deepseek-ai/dsh-web-frontend'),
-    version: z.literal('0.2.1-rc.2'),
+    version: z.literal(DSH_INSTALLED_DISTRIBUTION.version),
   }),
   closure: z.strictObject({
     publicNativeDist: z.literal(true),

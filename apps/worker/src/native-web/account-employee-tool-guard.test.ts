@@ -12,6 +12,7 @@ import {
   setTimeout as delay,
 } from 'node:timers/promises';
 import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import {
   vocationalManagedToolNames,
   isTeamReturnVocationalToolName,
@@ -20,6 +21,7 @@ import {
 import type { createLinuxAccountGuest } from '@allrice/person-vm/linux-account-guest';
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
+import SessionController from '@deepseek-ai/dsh-api-session-controller';
 import LlmRuntime, { HarnessError } from '@deepseek-ai/dsh-llm';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import {
@@ -43,6 +45,7 @@ import * as RepeatToolReminder from '@deepseek-ai/dsh-repeat-tool-reminder';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import SessionStore, {
   appendPluginRecord,
+  pluginRecordOf,
   SessionId,
 } from '@deepseek-ai/dsh-session';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
@@ -56,6 +59,7 @@ import ToolRuntime, {
   TOOL_RUNTIME_SCHEDULER,
   type ToolExecutionInput,
 } from '@deepseek-ai/dsh-tools';
+import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
@@ -64,7 +68,9 @@ import {
 } from '../../../../packages/model-gateway/src/contract.js';
 import {
   deferred,
+  freshCall,
   gatewayFixture,
+  modelBinding,
   upstreamFixture,
 } from '../../../../packages/model-gateway/src/gateway.fixture.js';
 import {
@@ -3489,13 +3495,6 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
       (name) => name.startsWith('mcp__allrice__'),
       'goal',
     );
-    expect(taintedDisclosure.hidden.has(cleanReply1.id)).toBe(false);
-    expect(taintedDisclosure.hidden.has(cleanReply2.id)).toBe(false);
-    expect(taintedDisclosure.hidden.has(goalReply.id)).toBe(false);
-    expect(taintedDisclosure.hidden.has(memoryReply.id)).toBe(true);
-    expect(taintedDisclosure.hidden.has(replyAfterMemory.id)).toBe(true);
-    expect(taintedDisclosure.hidden.has(legacyCheckpoint.id)).toBe(true);
-
     // End-to-end projection under Goal strips tainted/legacy replies while preserving clean ordinary ones.
     const goalAfterTaint = await prepare({
       provider: 'openai',
@@ -3513,6 +3512,12 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
       ],
       signal: lifetime.signal,
     });
+    expect(taintedDisclosure.hidden.has(cleanReply1.id)).toBe(false);
+    expect(taintedDisclosure.hidden.has(cleanReply2.id)).toBe(false);
+    expect(taintedDisclosure.hidden.has(goalReply.id)).toBe(false);
+    expect(taintedDisclosure.hidden.has(memoryReply.id)).toBe(true);
+    expect(taintedDisclosure.hidden.has(replyAfterMemory.id)).toBe(true);
+    expect(taintedDisclosure.hidden.has(legacyCheckpoint.id)).toBe(true);
     expect(goalAfterTaint?.request.messages.map(({ id }) => id)).toEqual([
       user1.id,
       cleanReply1.id,
@@ -5784,16 +5789,42 @@ it.for(nativeToolStepScenarios)(
   exerciseNativeToolSteps,
 );
 
-it.for([
-  ['delegation', 'current', false],
-  ['team return', 'current', false],
-  ['team return', 'deleted', false],
-  ['delegation', 'current', true],
-  ['delegation', 'changed', true],
-  ['delegation', 'deleted', true],
-] as const)(
-  'projects the next native Skill step through the sealed Worker gateway (%s, %s memory, compacted %s)',
-  async ([turnKind, memoryState, compacted]) => {
+const personalMemoryScenarios = {
+  'delegation, current memory, compacted false': [
+    'delegation',
+    'current',
+    false,
+  ],
+  'team return, current memory, compacted false': [
+    'team return',
+    'current',
+    false,
+  ],
+  'team return, deleted memory, compacted false': [
+    'team return',
+    'deleted',
+    false,
+  ],
+  'delegation, current memory, compacted true': ['delegation', 'current', true],
+  'delegation, changed memory, compacted true': ['delegation', 'changed', true],
+  'delegation, deleted memory, compacted true': ['delegation', 'deleted', true],
+  'team return, current memory, then Goal isolation': [
+    'team return',
+    'current',
+    false,
+  ],
+} as const;
+it.for(
+  Object.keys(
+    personalMemoryScenarios,
+  ) as (keyof typeof personalMemoryScenarios)[],
+)(
+  'projects the next native Skill step through the sealed Worker gateway (%s)',
+  async (scenario, { task }) => {
+    const [turnKind, memoryState, compacted] =
+      personalMemoryScenarios[scenario];
+    const exerciseGoal =
+      scenario === 'team return, current memory, then Goal isolation';
     const ctx = new Context();
     const root = await mkdtemp(join(tmpdir(), 'allrice-memory-replay-'));
     const lifetime = new AbortController();
@@ -5804,6 +5835,23 @@ it.for([
     const skillBody = 'Authorized native Skill content';
     const callId = ToolCallId('native-skill-call');
     const route = { provider: 'fixture', model: 'model' };
+    const goalInput = createUserMessage({
+      source: {
+        kind: 'goal',
+        goalId: GoalId('memory-isolation'),
+        round: 1,
+        revision: 1,
+      },
+      content: [{ type: 'text', text: 'Execute the isolated Goal.' }],
+    });
+    const goalProof = { messageId: goalInput.id, receiptId: randomUUID() };
+    const goalDispatch = vi.fn();
+    const gatewayBinding = modelBinding();
+    const firstMemoryRequest = exerciseGoal ? 1 : 0;
+    const cleanText = 'Ordinary clean Goal history';
+    const memoryText = 'Reply generated with personal memory';
+    let recordingCleanHistory = exerciseGoal;
+    let goalActive = false;
     const frame = {
       type: 'tool-call' as const,
       name: 'skill',
@@ -5814,10 +5862,21 @@ it.for([
     const transport = createOwnedModelTransport('memory-replay-fixture');
     const endpoint = upstream.url + '/v1/chat/completions';
     const memoryIndex = () => {
-      if (!upstream.requests.length || memoryState === 'current') return memory;
+      if (recordingCleanHistory) return '';
+      if (
+        upstream.requests.length <= firstMemoryRequest ||
+        memoryState === 'current'
+      )
+        return memory;
       return memoryState === 'changed' ? 'Revised employee memory' : '';
     };
     const gateway = await gatewayFixture({
+      nextBinding() {
+        const binding = freshCall(gatewayBinding);
+        return goalActive
+          ? { ...binding, native: { ...binding.native, goal: goalProof } }
+          : binding;
+      },
       authority: {
         async assertCall(_call, signal) {
           signal.throwIfAborted();
@@ -5831,9 +5890,16 @@ it.for([
         async confirmOwnerStopped() {
           throw new ModelGatewayError('AUTHORIZATION_DENIED');
         },
+        async withGoalDispatch(binding, signal, dispatch) {
+          expect(binding.native.goal).toEqual(goalProof);
+          goalDispatch(binding.native.goal);
+          await dispatch(signal, {} as Parameters<typeof dispatch>[1], () =>
+            signal.throwIfAborted(),
+          );
+        },
         recordsBrandMediaMemory: () => true,
       },
-      readTrustedContext: async () => memoryIndex(),
+      readTrustedContext: async () => (goalActive ? undefined : memoryIndex()),
       async withTrustedContext(_binding, _signal, _authority, dispatch) {
         await dispatch(memoryIndex());
       },
@@ -5845,6 +5911,7 @@ it.for([
             ? { kind: 'model', protocol: 'openai-chat-completions' }
             : null,
         async *stream(_binding, input, signal) {
+          const index = received.length;
           received.push(input);
           await (
             await fetch(endpoint, {
@@ -5854,7 +5921,20 @@ it.for([
               signal,
             })
           ).text();
-          if (received.length !== 1) {
+          if (
+            recordingCleanHistory ||
+            (exerciseGoal && index === firstMemoryRequest + 1)
+          ) {
+            const text = recordingCleanHistory ? cleanText : memoryText;
+            yield { type: 'block-start', index: 0, blockType: 'text' };
+            yield { type: 'text-delta', index: 0, text };
+            yield {
+              type: 'block-end',
+              index: 0,
+              block: { type: 'text', text },
+            };
+          }
+          if (index !== firstMemoryRequest) {
             yield { type: 'finish', reason: { kind: 'stop' } };
             return;
           }
@@ -5997,9 +6077,10 @@ it.for([
       const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
         admitted: () => new Map([['skill', skill!]]),
         delegationDepthOf: () => (turnKind === 'delegation' ? 1 : 0),
-        readToolTurn: () => 'other',
+        readToolTurn: () =>
+          goalActive ? 'goal' : recordingCleanHistory ? 'human' : 'other',
         teamReturnHistory: () =>
-          turnKind === 'team return'
+          !goalActive && !recordingCleanHistory && turnKind === 'team return'
             ? { notice: input, claims: {} }
             : undefined,
         subagents: {
@@ -6026,6 +6107,7 @@ it.for([
           origins.personalMemoryInput(request.sessionId!),
         ),
       );
+      const prepareTeam = vi.fn(prepareTeamModelRequest!);
       ctx.llm.registerAdapter(
         ['fixture'],
         new GatewayLlmAdapter(gateway.url + '/v1/stream', undefined, {
@@ -6037,33 +6119,76 @@ it.for([
             toolUpdate: 'in-history',
           },
           resolveCallReference: async () => 'a'.repeat(43),
-          prepareTeamModelRequest,
+          prepareTeamModelRequest: prepareTeam,
           prepareBrandMediaModelRequest,
         }),
       );
-      const { agent } = await ctx.agents.create({
+      const handle = await ctx.agents.create({
         sessionId: SessionId(randomUUID()),
         agentOptions: route,
       });
+      const { agent } = handle;
+      if (recordingCleanHistory) {
+        agent.followup(
+          createUserMessage({
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'Record a public task detail.' }],
+          }),
+        );
+        await agent.whenIdle();
+        recordingCleanHistory = false;
+        grant.mockClear();
+        read.mockClear();
+      }
       agent.send(input, 'next-turn', true);
       await agent.whenIdle();
 
-      expect(received).toHaveLength(2);
-      expect(upstream.requests).toHaveLength(2);
+      const endOfMemoryReplay = firstMemoryRequest + 2;
+      expect(received).toHaveLength(endOfMemoryReplay);
+      expect(upstream.requests).toHaveLength(endOfMemoryReplay);
       expect(gateway.errors).toEqual([]);
       const events = agent.session.snapshotEvents();
       expect(events.at(-1)).toMatchObject({
         type: 'turn/end',
         data: { reason: { kind: 'completed' } },
       });
-      const assistant = events.find(
+      const assistantEvent = events.find(
         (event): event is SessionEvent<'assistant/message'> =>
-          event.type === 'assistant/message',
-      )?.data.message;
+          event.type === 'assistant/message' &&
+          event.data.message.content.some(
+            (block) => block.type === 'tool-call' && block.id === callId,
+          ),
+      );
+      const assistant = assistantEvent?.data.message;
       const result = events.find(
         (event): event is SessionEvent<'tool/result'> =>
           event.type === 'tool/result',
       )?.data.message;
+      const second = received[firstMemoryRequest + 1]!;
+      const secondBody = JSON.stringify(second);
+      const pair = second.messages.filter((message) =>
+        [assistant, result].some(
+          (original) =>
+            original &&
+            (message.id === original.id ||
+              (message.role === original.role &&
+                isDeepStrictEqual(message.content, original.content))),
+        ),
+      );
+      if (memoryState !== 'current' && assistant && result) {
+        const protectedIds = new Set([assistant.id, result.id]);
+        Object.assign(task.meta, {
+          dshGoldenReplay: {
+            protectedDeliveriesAfterRevocation: {
+              checked: protectedIds.size + 2,
+              count:
+                pair.length +
+                Number(secondBody.includes(memory)) +
+                Number(secondBody.includes(MODEL_BRAND_MEDIA_MEMORY_FIELD)),
+            },
+          },
+        });
+      }
       expect(result, JSON.stringify(result?.content)).toMatchObject({
         toolCallId: callId,
         isError: false,
@@ -6071,8 +6196,28 @@ it.for([
       expect(JSON.stringify(result)).toContain(skillBody);
       const digest =
         'sha256:' + createHash('sha256').update(memory).digest('hex');
+      const step = events.findLast(
+        (event) =>
+          event.type === 'step/start' &&
+          assistantEvent &&
+          event.seq < assistantEvent.seq &&
+          event.data.turn === assistantEvent.data.turn &&
+          event.data.step === assistantEvent.data.step,
+      );
+      expect(step).toBeDefined();
+      expect(events.map(pluginRecordOf)).toContainEqual(
+        expect.objectContaining({
+          type: accountHistoryRecord,
+          data: expect.objectContaining({
+            phase: 'assistant',
+            anchor: step?.seq,
+            modelMemoryDigest: digest,
+          }),
+        }),
+      );
       const guestSecond =
-        await prepareBrandMediaModelRequest.mock.results[1]?.value;
+        await prepareBrandMediaModelRequest.mock.results[firstMemoryRequest + 1]
+          ?.value;
       if (compacted) {
         const offeredIds =
           prepareBrandMediaModelRequest.mock.calls[1]?.[0].messages.map(
@@ -6090,16 +6235,140 @@ it.for([
       );
       expect(grant).not.toHaveBeenCalled();
       expect(read).not.toHaveBeenCalled();
-      const second = received[1]!;
-      const pair = second.messages.filter(
-        ({ id }) => id === assistant?.id || id === result?.id,
-      );
       expect(pair).toEqual(
         memoryState === 'current' ? [assistant, result] : [],
       );
-      expect(JSON.stringify(second)).not.toContain(
-        MODEL_BRAND_MEDIA_MEMORY_FIELD,
-      );
+      if (memoryState !== 'current') expect(secondBody).not.toContain(memory);
+      expect(secondBody).not.toContain(MODEL_BRAND_MEDIA_MEMORY_FIELD);
+      if (exerciseGoal) {
+        const replyWithText = (text: string) =>
+          events.find(
+            (event): event is SessionEvent<'assistant/message'> =>
+              event.type === 'assistant/message' &&
+              event.data.message.content.some(
+                (block) => block.type === 'text' && block.text === text,
+              ),
+          )?.data.message;
+        const clean = replyWithText(cleanText);
+        const memoryReply = replyWithText(memoryText);
+        const lastTurn = events.at(-1);
+        if (!clean || !memoryReply || lastTurn?.type !== 'turn/end')
+          throw Error('Goal replay history was not saved');
+        // A retained reply received the earlier transcript with no new memory
+        // injection. Its own disclosure record allows ordinary Goal history.
+        const session = agent.session;
+        const turn = lastTurn.data.turn + 1;
+        const retainedTurn = session.append('turn/start', { turn });
+        session.append(
+          'user/message',
+          createUserMessage({
+            source: { kind: 'user' },
+            content: [{ type: 'text', text: 'Summarize the previous reply.' }],
+          }),
+          { surfaceOp: 'append' },
+        );
+        const retainedStep = session.append('step/start', { turn, step: 1 });
+        const derived = createAssistantMessage({
+          source: route,
+          content: [
+            { type: 'text', text: 'Retained derivative of the memory reply' },
+          ],
+        });
+        const emptyMemoryDigest =
+          'sha256:' + createHash('sha256').update('').digest('hex');
+        appendPluginRecord(session, accountHistoryRecord, {
+          phase: 'assistant',
+          anchor: retainedStep.seq,
+          claims: {},
+          disclosurePolicy: accountDisclosurePolicy,
+          modelMemoryDigest: emptyMemoryDigest,
+        });
+        session.append(
+          'assistant/message',
+          { message: derived, turn, step: 1, stream: [] },
+          { surfaceOp: 'append' },
+        );
+        session.append('step/end', { turn, step: 1 });
+        session.append('turn/end', { turn, reason: { kind: 'completed' } });
+        expect(await ctx.sessions.flush(session)).toBe(true);
+        await handle.dispose();
+        await ctx.plugin(TypertRegistry);
+        ctx.provide('fileUploads', {
+          registerAgentResolver: () => () => {},
+          retirePrompt() {},
+        } as unknown as Context['fileUploads']);
+        new SessionController(ctx, { nativeOpen: false, listWorkSliceMs: 16 });
+        const { agent: goalAgent } = await ctx.agents.resume({
+          resumeSessionId: session.id,
+          agentOptions: route,
+        });
+        expect(goalAgent.session.deriveMessages()).toContainEqual(derived);
+        const retainedEvents = goalAgent.session
+          .snapshotEvents()
+          .filter(({ seq }) => seq >= retainedTurn.seq);
+        expect(retainedEvents.map(pluginRecordOf)).toContainEqual(
+          expect.objectContaining({
+            type: accountHistoryRecord,
+            data: expect.objectContaining({
+              anchor: retainedStep.seq,
+              modelMemoryDigest: emptyMemoryDigest,
+            }),
+          }),
+        );
+        expect(
+          readAccountToolDisclosure(
+            retainedEvents,
+            () => false,
+            'goal',
+          ).hidden.has(derived.id),
+        ).toBe(false);
+        goalActive = true;
+        goalAgent.followup(goalInput);
+        await goalAgent.whenIdle();
+        const wire = upstream.requests[endOfMemoryReplay]?.body;
+        const messages = wire?.messages as
+          GatewayModelInput['messages'] | undefined;
+        expect(
+          messages,
+          JSON.stringify({
+            errors: gateway.errors,
+            terminal: goalAgent.session.snapshotEvents().at(-1),
+          }),
+        ).toBeDefined();
+        const restricted = [assistant!, result!, memoryReply, derived];
+        const leaked = messages!.filter((message) =>
+          restricted.some(
+            (source) =>
+              message.id === source.id ||
+              (message.role === source.role &&
+                isDeepStrictEqual(message.content, source.content)),
+          ),
+        );
+        const serialized = JSON.stringify(wire);
+        const staleContext = serialized.includes(memory);
+        const privateFrame = serialized.includes(
+          MODEL_BRAND_MEDIA_MEMORY_FIELD,
+        );
+        Object.assign(task.meta, {
+          dshGoldenReplay: {
+            protectedDeliveriesAfterRevocation: {
+              checked: restricted.length + 2,
+              count:
+                leaked.length + Number(staleContext) + Number(privateFrame),
+            },
+          },
+        });
+        expect(upstream.requests).toHaveLength(endOfMemoryReplay + 1);
+        expect(gateway.errors).toEqual([]);
+        expect(goalDispatch).toHaveBeenCalledExactlyOnceWith(goalProof);
+        expect(prepareTeam.mock.calls.at(-1)?.[0].messages).toEqual(
+          expect.arrayContaining([clean, memoryReply, derived, goalInput]),
+        );
+        expect(messages).toEqual(expect.arrayContaining([clean, goalInput]));
+        expect(leaked).toEqual([]);
+        expect(staleContext).toBe(false);
+        expect(privateFrame).toBe(false);
+      }
     } finally {
       lifetime.abort();
       await ctx.fiber.dispose();

@@ -119,15 +119,16 @@ async function put(root: string, path: string, value: string | object) {
     typeof value === 'string' ? value : JSON.stringify(value),
   );
 }
-async function fixture() {
+async function fixture(version: string = DSH_INSTALLED_DISTRIBUTION.version) {
   const root = await realpath(
     await mkdtemp(join(tmpdir(), 'allrice-native-v2-')),
   );
   owned.push(root);
+  const generation = `dsh-${version}-${DSH_INSTALLED_DISTRIBUTION.commit.slice(0, 7)}`;
   await put(root, 'apps/worker/dsh/distribution.json', {
     schemaVersion: 2,
     installedGeneration: generation,
-    generations: [DSH_INSTALLED_DISTRIBUTION],
+    generations: [{ ...DSH_INSTALLED_DISTRIBUTION, generation, version }],
   });
   for (const name of ['upstream', 'compatibility', 'patch-ledger'])
     await put(root, `apps/worker/dsh/${name}.json`, { provenanceOnly: name });
@@ -726,6 +727,16 @@ describe('native artifact v2: closed runtime boundary', () => {
     catalog.generations.push({ ...catalog.generations[0] });
     await put(root, path, catalog);
     await expect(v2(root)).rejects.toThrow('V2_DISTRIBUTION');
+  });
+
+  it('measures an installed replacement generation with matching package metadata', async () => {
+    const replacement = '9.8.7';
+    const root = await fixture(replacement);
+    expect((await v2(root)).content.installation?.distribution).toEqual({
+      generation: `dsh-${replacement}-${DSH_INSTALLED_DISTRIBUTION.commit.slice(0, 7)}`,
+      version: replacement,
+      commit: DSH_INSTALLED_DISTRIBUTION.commit,
+    });
   });
 
   it('refuses missing/computed control mappings, missing used keys and a split cordis instance', async () => {

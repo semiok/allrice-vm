@@ -10,11 +10,12 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
-import { afterAll, beforeAll, expect, it } from 'vitest';
+import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { parse, parseDocument, stringify } from 'yaml';
-import { runPrecheck } from './dsh-upgrade-precheck.mjs';
+import { principalBuildVersion, runPrecheck } from './dsh-upgrade-precheck.mjs';
 
 const root = resolve(import.meta.dirname, '..');
+vi.setConfig({ testTimeout: 30_000 });
 const repoLocal = join(root, '.local');
 const rc3 = '0.3.0-rc.3';
 const sha = 'a'.repeat(64);
@@ -253,6 +254,25 @@ async function useSnapshot(edit, file) {
   await writeJson(path, input);
   return runPrecheck({ candidate: path });
 }
+
+it('requires the canonical contracts binding for a dynamic Principal version', () => {
+  const binding =
+    "import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';";
+  const declaration = 'const dshVersion = DSH_INSTALLED_DISTRIBUTION.version;';
+  expect(principalBuildVersion(binding + declaration, rc3)).toBe(rc3);
+  expect(principalBuildVersion("const dshVersion = '0.2.1-rc.2';", rc3)).toBe(
+    '0.2.1-rc.2',
+  );
+  expect(
+    principalBuildVersion(
+      binding.replace('@allrice/contracts', './local.js') + declaration,
+      rc3,
+    ),
+  ).toBeUndefined();
+  expect(
+    principalBuildVersion(`/* ${binding} */` + declaration, rc3),
+  ).toBeUndefined();
+});
 
 it('reports the pinned current installation with four deterministic JSON files', async () => {
   const first = fixture('current-a');

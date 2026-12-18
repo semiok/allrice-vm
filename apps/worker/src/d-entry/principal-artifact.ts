@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, resolve } from 'node:path';
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import { z } from 'zod';
 
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/);
@@ -11,7 +12,7 @@ const manifestSchema = z
     schema: z.literal(1),
     package: z.literal('@allrice/d-entry-principal'),
     version: z.literal('0.1.0'),
-    dshVersion: z.literal('0.2.1-rc.2'),
+    dshVersion: z.literal(DSH_INSTALLED_DISTRIBUTION.version),
     files: z.array(fileSchema),
     modules: z.array(
       z

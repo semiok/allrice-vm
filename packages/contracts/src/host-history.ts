@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { UuidSchema } from './common.ts';
+import { DSH_INSTALLED_DISTRIBUTION } from './dsh-distribution.generated.ts';
 import { ChecksumSchema } from './runs.ts';
 
 const seq = z.number().int().nonnegative().safe();
@@ -109,7 +110,7 @@ export const HostHistorySnapshotSchema = z
     binding: HostHistoryBindingSchema,
     source: z
       .object({
-        dshVersion: z.literal('0.2.1-rc.2'),
+        dshVersion: z.enum(['0.2.1-rc.2', DSH_INSTALLED_DISTRIBUTION.version]),
         sessionFormatVersion: z.literal(4),
         headerHash: ChecksumSchema,
         inheritedEventCount: seq,

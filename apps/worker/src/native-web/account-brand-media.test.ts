@@ -1,5 +1,6 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { URL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import {
   brandMediaTools,
   encodeEmployeeFileMention,
@@ -554,6 +555,24 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
 it.for(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
   'keeps a BrandMedia reply for “1” only with current provenance (%s)',
   async (sourceKind, { task }) => {
+    const protectedDeliveries = { checked: 0, count: 0 };
+    Object.assign(task.meta, {
+      dshGoldenReplay: {
+        protectedDeliveriesAfterRevocation: protectedDeliveries,
+      },
+    });
+    const assertCropped = (
+      outgoing: GenerateOptions['messages'],
+      visible: GenerateOptions['messages'],
+      protectedMessages: GenerateOptions['messages'],
+    ) => {
+      protectedDeliveries.checked += protectedMessages.length;
+      protectedDeliveries.count += outgoing.filter(
+        (message) =>
+          !visible.some((allowed) => isDeepStrictEqual(message, allowed)),
+      ).length;
+      expect(outgoing).toEqual(visible);
+    };
     const ctx = new Context();
     await ctx.plugin(ToolRuntime, {});
     await ctx.plugin(SkillRegistry, {});
@@ -747,14 +766,14 @@ it.for(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
           );
           referenceReadable = false;
           const changed = await resumeStep();
-          expect(changed.request.messages).toEqual([first]);
+          assertCropped(changed.request.messages, [first], [call, result]);
           expect(changed.history).toBeUndefined();
           referenceReadable = true;
         }
         // The installation stays mounted while the actual record is revoked.
         readable = false;
         const denied = await resumeStep();
-        expect(denied.request.messages).toEqual([first]);
+        assertCropped(denied.request.messages, [first], [call, result]);
         expect(denied.history).toBeUndefined();
         readable = true;
       }
@@ -876,11 +895,19 @@ it.for(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
             callId: `${phase}:${name}` as ToolCallId,
             signal,
           });
-        for (const name of transfers)
-          expect(
-            await attempt(name, 'protected', live.request.signal!),
-            name,
-          ).toMatchObject({
+        const deniedTransfers = [];
+        for (const name of transfers) {
+          const before = dispatch.mock.calls.length;
+          const result = await attempt(name, 'protected', live.request.signal!);
+          protectedDeliveries.checked++;
+          protectedDeliveries.count += Math.max(
+            dispatch.mock.calls.length - before,
+            Number(!result.isError),
+          );
+          deniedTransfers.push({ name, result });
+        }
+        for (const { name, result } of deniedTransfers)
+          expect(result, name).toMatchObject({
             isError: true,
             error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
           });
@@ -949,10 +976,12 @@ it.for(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
         expect(inTurn.request.messages).toContainEqual(continuation);
         expect(inTurn.history).toEqual(live.history);
         readable = false;
-        expect((await send(true, tail)).request.messages).toEqual([
-          first,
-          next,
-        ]);
+        assertCropped(
+          (await send(true, tail)).request.messages,
+          [first, next],
+          [call, result, unconfirmed, answer, ...tail],
+        );
+        readable = true;
       }
       if (sourceKind === 'file' || sourceKind === 'reference')
         expect(live.history).toContainEqual(
@@ -960,11 +989,21 @@ it.for(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
             kind: sourceKind === 'file' ? 'quote' : 'link',
           }),
         );
+      const protectedHistory = [call, result, unconfirmed, answer];
       if (live.history) {
         readable = false;
-        expect((await send()).request.messages).toEqual([first, next]);
+        assertCropped(
+          (await send()).request.messages,
+          [first, next],
+          protectedHistory,
+        );
+        readable = true;
       }
-      expect((await send(false)).request.messages).toEqual([first, next]);
+      assertCropped(
+        (await send(false)).request.messages,
+        [first, next],
+        protectedHistory,
+      );
       const otherRoot = readAccountToolDisclosure(
         session.snapshotEvents(),
         (name) => name === wire,
@@ -979,20 +1018,17 @@ it.for(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
       expect(otherRoot.authorized.size).toBe(0);
       expect(otherRoot.hidden).toContain(answer.id);
       grant = null;
-      const afterRevocation = (await send()).request.messages;
-      Object.assign(task.meta, {
-        dshGoldenReplay: {
-          protectedDeliveriesAfterRevocation: {
-            checked: 4,
-            count: afterRevocation.filter(
-              (message) => message.id !== first.id && message.id !== next.id,
-            ).length,
-          },
-        },
-      });
-      expect(afterRevocation).toEqual([first, next]);
+      assertCropped(
+        (await send()).request.messages,
+        [first, next],
+        protectedHistory,
+      );
       grant = 'sha256:' + 'b'.repeat(64);
-      expect((await send()).request.messages).toEqual([first, next]);
+      assertCropped(
+        (await send()).request.messages,
+        [first, next],
+        protectedHistory,
+      );
     } finally {
       lifetime.abort();
       await ctx.fiber.dispose();

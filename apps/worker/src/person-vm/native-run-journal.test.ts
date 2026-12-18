@@ -1,6 +1,13 @@
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, readFile, realpath, rm } from 'node:fs/promises';
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
@@ -242,7 +249,7 @@ it('loads the retained probe backend through the sealed CLI tree from an unrelat
     'utf8',
   );
   const root = await mkdtemp(join(tmpdir(), 'allrice-d-entry-probe-'));
-  const run = (readonlyRoot: string) =>
+  const run = (readonlyRoot: string, cliPath = cli) =>
     spawnSync(
       process.execPath,
       [
@@ -259,7 +266,7 @@ try {
   await ctx.fiber.dispose();
 }`,
         '--',
-        cli,
+        cliPath,
         readonlyRoot,
         root,
       ],
@@ -271,6 +278,28 @@ try {
     const escaped = run(dirname(cli));
     expect(escaped.status).toBe(1);
     expect(escaped.stderr).toContain('UNVERIFIED_DSH_READER');
+
+    const sealed = join(await realpath(root), 'sealed');
+    const syntheticCli = join(
+      sealed,
+      'node_modules/@deepseek-ai/dsh/lib/bin.js',
+    );
+    await mkdir(dirname(syntheticCli), { recursive: true });
+    await writeFile(syntheticCli, '');
+    for (const [name, version] of [
+      ['dsh-base', '9.8.7'],
+      ['dsh-session-persistence-jsonl', '9.8.8'],
+    ]) {
+      const directory = join(sealed, 'node_modules/@deepseek-ai', name!);
+      await mkdir(directory);
+      await writeFile(
+        join(directory, 'package.json'),
+        JSON.stringify({ name: '@deepseek-ai/' + name, version }),
+      );
+    }
+    const differentGeneration = run(sealed, syntheticCli);
+    expect(differentGeneration.status).toBe(1);
+    expect(differentGeneration.stderr).toContain('UNVERIFIED_DSH_READER');
   } finally {
     await rm(root, { recursive: true, force: true });
   }

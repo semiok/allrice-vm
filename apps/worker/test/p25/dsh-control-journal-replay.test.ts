@@ -13,6 +13,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
 import type { ScheduleTask } from '@deepseek-ai/dsh-schedule';
+import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
 import { NATIVE_JOURNAL_CONTRACT } from '../../../../packages/contracts/src/native-journal-contract.ts';
@@ -348,6 +349,54 @@ async function replay(
     const memory = memoryStore(image, reference, (value) =>
       schedule.scheduleDomain.tables.tasks.valueSchema.parse(value),
     );
+    // Inspect each physical journal independently so a bad or unreadable
+    // prefix cannot hide deliveries already observed in other journals.
+    const reminderFacts = async () => {
+      const reminders: Record<string, { id: string; at: string[] }[]> = {};
+      const failures: unknown[] = [];
+      for (const control of image.controls) {
+        try {
+          const before = frozen.get(control.controlSessionId)!;
+          const after = await journal(control.controlSessionId);
+          const retained = after.startsWith(before);
+          if (!retained)
+            failures.push(
+              Error(`Changed schedule journal: ${control.controlId}`),
+            );
+          const original = new Set(before.split('\n'));
+          const appended = retained
+            ? after.slice(before.length).split('\n')
+            : after.split('\n').filter((line) => !original.has(line));
+          reminders[control.controlId] = appended
+            .filter(Boolean)
+            .flatMap((line) => {
+              try {
+                const event = JSON.parse(line) as SessionEvent;
+                if (event.type !== 'agent/inbox/spliced') return [];
+                return (event.data.inserted ?? [])
+                  .filter(
+                    ({ source }) =>
+                      (source?.kind as string | undefined) === 'schedule',
+                  )
+                  .map((message) => ({
+                    id: message.id,
+                    at: [
+                      ...JSON.stringify(message.content).matchAll(
+                        /occurrence_at\\?"?:\s*\\?"?([0-9T:.-]+Z)/g,
+                      ),
+                    ].map((match) => match[1]!),
+                  }));
+              } catch (error) {
+                failures.push(error);
+                return [];
+              }
+            });
+        } catch (error) {
+          failures.push(error);
+        }
+      }
+      return { reminders, failures };
+    };
     const controllers: Controller[] = [];
     return {
       image,
@@ -391,30 +440,15 @@ async function replay(
        * Session: the user messages DSH splices into its inbox when a task
        * fires, by message ID (a receipt's messageId) and occurrence. This build
        * appends to the frozen journals and never rewrites them. */
+      reminderFacts,
       async reminders() {
-        const found: Record<string, { id: string; at: string[] }[]> = {};
-        for (const c of image.controls) {
-          const before = frozen.get(c.controlSessionId)!;
-          const after = await journal(c.controlSessionId);
-          expect(after.startsWith(before)).toBe(true);
-          found[c.controlId] = after
-            .slice(before.length)
-            .split('\n')
-            .filter(Boolean)
-            .map((line) => JSON.parse(line))
-            .filter((event) => event.type === 'agent/inbox/spliced')
-            .flatMap((event) => event.data.inserted ?? [])
-            .filter((message) => message.source?.kind === 'schedule')
-            .map((message) => ({
-              id: message.id,
-              at: [
-                ...JSON.stringify(message.content).matchAll(
-                  /occurrence_at\\?"?:\s*\\?"?([0-9T:.-]+Z)/g,
-                ),
-              ].map((match) => match[1]!),
-            }));
-        }
-        return found;
+        const { reminders, failures } = await reminderFacts();
+        if (failures.length)
+          throw new AggregateError(
+            failures,
+            'Schedule journal readback failed',
+          );
+        return reminders;
       },
       async close() {
         try {
@@ -466,8 +500,11 @@ async function reopen(run: Run) {
   const reminders = await run.reminders();
   const controller = run.open();
   let ticks = 0;
-  await tickUntil(controller, run.memory, () => ++ticks > 5);
-  await run.stop(controller);
+  try {
+    await tickUntil(controller, run.memory, () => ++ticks > 5);
+  } finally {
+    await run.stop(controller);
+  }
   expect(run.memory.writes).toHaveLength(writes);
   expect(run.memory.released).toEqual([1, 2]);
   expect(await run.reminders()).toEqual(reminders);
@@ -516,6 +553,71 @@ function onceControls(image: ControlStoreImage) {
     due: only((c) => !!task(c) && !task(c)!.lastDelivery),
   };
 }
+
+async function replayOnceDeliveries(run: Run, at: number, meta: object) {
+  const { due, delivered, refused } = onceControls(run.image);
+  let journalFailures: unknown[] = [];
+  run.startAt(at);
+  try {
+    const first = run.open();
+    try {
+      await tickUntil(first, run.memory, () => run.memory.puts().length > 0);
+    } finally {
+      await run.stop(first);
+    }
+    await reopen(run);
+  } finally {
+    const controls = [due, delivered, refused];
+    const { reminders, failures } = await run.reminderFacts();
+    journalFailures = failures;
+    const receipts = run.memory.puts();
+    const deliveries = controls.map(({ controlId }) =>
+      Math.max(
+        receipts.filter(
+          (write) => write.controlId === controlId && write.task.lastDelivery,
+        ).length,
+        run.memory.occurrences.filter(
+          ({ payload }) => payload.control.controlId === controlId,
+        ).length,
+        reminders[controlId]?.length ?? 0,
+      ),
+    );
+    const dueReceipt = receipts.some(
+      (write) =>
+        write.controlId === due.controlId &&
+        write.task.record.id === due.nativeTaskId &&
+        write.task.lastDelivery?.scheduledAt === due.at,
+    );
+    const dueOccurrence = run.memory.occurrences.some(
+      ({ id, payload }) =>
+        id === due.dispatch.occurrenceId &&
+        payload.control.controlId === due.controlId &&
+        payload.nativeTaskId === due.nativeTaskId,
+    );
+    const dueReminder = reminders[due.controlId]?.some(({ at }) =>
+      at.includes(due.at),
+    );
+    Object.assign(meta, {
+      dshGoldenReplay: {
+        lostAttachmentsToolResultsOrPendingTasks: {
+          checked: 1,
+          count: Number(!dueReceipt || !dueOccurrence || dueReminder === false),
+        },
+        duplicateExecutionsOrCharges: {
+          checked: controls.length,
+          count:
+            Math.max(0, deliveries[0]! - 1) + deliveries[1]! + deliveries[2]!,
+        },
+      },
+    });
+  }
+  if (journalFailures.length)
+    throw new AggregateError(
+      journalFailures,
+      'Schedule journal readback failed',
+    );
+}
+
 /** The recurring partition: every 60 seconds and daily, each delivered once. */
 function recurringControls(image: ControlStoreImage) {
   const controls = image.controls as NativeScheduleRecurringControl[];
@@ -674,36 +776,7 @@ describe('DSH schedule control corpus', () => {
 
           // The release comes up 90 seconds after the pending task was due.
           const at = Date.parse(due.at) + 90_000;
-          run.startAt(at);
-          const first = run.open();
-          try {
-            await tickUntil(
-              first,
-              run.memory,
-              () => run.memory.puts().length > 0,
-            );
-          } finally {
-            const count = run.memory
-              .puts()
-              .filter(
-                ({ task }) =>
-                  task.record.id === due.nativeTaskId &&
-                  task.lastDelivery?.scheduledAt === due.at,
-              ).length;
-            Object.assign(test.meta, {
-              dshGoldenReplay: {
-                lostAttachmentsToolResultsOrPendingTasks: {
-                  checked: 1,
-                  count: Number(count === 0),
-                },
-                duplicateExecutionsOrCharges: {
-                  checked: 1,
-                  count: Math.max(0, count - 1),
-                },
-              },
-            });
-          }
-          await run.stop(first);
+          await replayOnceDeliveries(run, at, test.meta);
           expect(kinds(run)).toEqual([['put_task', due.controlId]]);
           const [put] = run.memory.puts();
           expect(put!.task).toMatchObject({
@@ -729,13 +802,49 @@ describe('DSH schedule control corpus', () => {
               control: c,
               task: task(c),
             });
-          expect(run.memory.released).toEqual([1]);
+          expect(run.memory.released).toEqual([1, 2]);
           expect(await run.reminders()).toEqual(
             remindedOnly(run, { [due.controlId]: put!.task.lastDelivery! }),
           );
 
-          await reopen(run);
           expect(await run.history()).toBe(3);
+        } finally {
+          await run.close();
+        }
+      }, 60_000);
+
+      it('keeps the pending loss count when the first controller cannot commit delivery', async () => {
+        const run = await replay(corpus, 'once');
+        const observed = {};
+        const { due } = onceControls(run.image);
+        const open = vi.spyOn(run, 'open');
+        const commit = vi
+          .spyOn(run.memory.store, 'commitMutation')
+          .mockRejectedValue(Error('Fixture receipt store unavailable'));
+        try {
+          await expect(
+            replayOnceDeliveries(run, Date.parse(due.at) + 90_000, observed),
+          ).rejects.toThrow();
+          expect(open).toHaveBeenCalledOnce();
+          expect(commit).toHaveBeenCalled();
+          expect(run.memory.puts()).toEqual([]);
+          expect(run.memory.occurrences).toEqual([]);
+          const { reminders } = await run.reminderFacts();
+          const { delivered, refused } = onceControls(run.image);
+          expect(reminders[delivered.controlId]).toEqual([]);
+          expect(reminders[refused.controlId]).toEqual([]);
+          expect(observed).toMatchObject({
+            dshGoldenReplay: {
+              lostAttachmentsToolResultsOrPendingTasks: {
+                checked: 1,
+                count: 1,
+              },
+              duplicateExecutionsOrCharges: {
+                checked: 3,
+                count: Math.max(0, reminders[due.controlId]!.length - 1),
+              },
+            },
+          });
         } finally {
           await run.close();
         }

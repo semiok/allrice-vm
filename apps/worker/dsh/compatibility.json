@@ -494,9 +494,39 @@
       "requiresPostgres": true
     },
     {
-      "id": "journal-replay-flushed-rejection",
-      "testFile": "apps/worker/test/p25/dsh-journal-replay.test.ts",
-      "testName": "counts a duplicate continuation written only when a rejected replay closes"
+      "id": "personal-memory-digest",
+      "testFile": "apps/worker/src/native-web/account-employee-tool-guard.test.ts",
+      "testName": "projects the next native Skill step through the sealed Worker gateway (%s)",
+      "run": "selected",
+      "cases": [
+        "delegation, current memory, compacted false",
+        "team return, current memory, compacted false",
+        "delegation, current memory, compacted true"
+      ]
+    },
+    {
+      "id": "personal-memory-revoked-output",
+      "testFile": "apps/worker/src/native-web/account-employee-tool-guard.test.ts",
+      "testName": "projects the next native Skill step through the sealed Worker gateway (%s)",
+      "run": "selected",
+      "cases": [
+        "team return, deleted memory, compacted false",
+        "delegation, changed memory, compacted true",
+        "delegation, deleted memory, compacted true"
+      ]
+    },
+    {
+      "id": "personal-memory-goal-isolation",
+      "testFile": "apps/worker/src/native-web/account-employee-tool-guard.test.ts",
+      "testName": "projects the next native Skill step through the sealed Worker gateway (%s)",
+      "run": "selected",
+      "cases": ["team return, current memory, then Goal isolation"]
+    },
+    {
+      "id": "personal-memory-goal-history-isolation",
+      "testFile": "apps/worker/src/native-web/account-employee-tool-guard.test.ts",
+      "testName": "preserves provably clean ordinary assistant replies for Goal rounds while keeping memory-tainted, restricted, and legacy replies hidden",
+      "run": "selected"
     }
   ],
   "historicalReaderPolicy": {
@@ -512,7 +542,11 @@
       "compacted-session": ["compaction-reopen"],
       "personal-memory": [
         "personal-memory-reopen",
-        "personal-memory-revocation"
+        "personal-memory-revocation",
+        "personal-memory-digest",
+        "personal-memory-revoked-output",
+        "personal-memory-goal-isolation",
+        "personal-memory-goal-history-isolation"
       ],
       "brand-media": [
         "brand-provenance-and-transfer",
@@ -535,8 +569,7 @@
         "old-wait-skipped",
         "old-wait-foreign-session",
         "question-projection-readback",
-        "question-authenticated-answers",
-        "journal-replay-flushed-rejection"
+        "question-authenticated-answers"
       ],
       "file-attachment": [
         "attachment-reopen",
@@ -582,8 +615,7 @@
         "journal-replay-continued",
         "old-wait-worker-recovery",
         "old-wait-worker-authority",
-        "old-wait-skipped",
-        "journal-replay-flushed-rejection"
+        "old-wait-skipped"
       ],
       "allrice/input/request": [
         "journal-contract-surfaces",
@@ -666,8 +698,7 @@
         "old-wait-worker-recovery",
         "journal-replay-tool",
         "journal-replay-bootstrap-reference",
-        "old-wait-worker-active",
-        "journal-replay-flushed-rejection"
+        "old-wait-worker-active"
       ],
       "lostAttachmentsToolResultsOrPendingTasks": [
         "journal-replay-tool",
@@ -687,7 +718,10 @@
         "attachment-preview",
         "brand-transfer-guard",
         "brand-delegation-guard",
-        "history-account-switch-during-read"
+        "history-account-switch-during-read",
+        "personal-memory-revoked-output",
+        "personal-memory-goal-isolation",
+        "personal-memory-goal-history-isolation"
       ],
       "objectsWithUnknownMigrationStatus": [
         "legacy-format-refusal",
@@ -761,7 +795,9 @@
       ],
       "protectedDeliveriesAfterRevocation": [
         "history-account-switch-during-read",
-        "brand-provenance-and-transfer"
+        "brand-provenance-and-transfer",
+        "personal-memory-revoked-output",
+        "personal-memory-goal-isolation"
       ],
       "objectsWithUnknownMigrationStatus": [
         "employee-reopen",

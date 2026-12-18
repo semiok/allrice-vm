@@ -22,7 +22,10 @@ import {
   issue,
 } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { createDEntryPrincipalControl } from './principal-control.js';
-import { DEntryProfileGraphSchema } from '@allrice/contracts';
+import {
+  DEntryProfileGraphSchema,
+  DSH_INSTALLED_DISTRIBUTION,
+} from '@allrice/contracts';
 import { expect, it, vi } from 'vitest';
 import { holdReleasedProfile } from './released-profile.js';
 
@@ -1070,7 +1073,7 @@ it('attests each exact resource in independent rc.2 graph orders and rejects a m
         source: { dirty: false },
         nativeRelease: {
           name: '@deepseek-ai/dsh-web-frontend',
-          version: '0.2.1-rc.2',
+          version: DSH_INSTALLED_DISTRIBUTION.version,
         },
         closure: {
           publicNativeDist: true,
@@ -1549,7 +1552,7 @@ it('caches immutable (frozenRoot, manifestDigest) static parse/combo results acr
       source: { dirty: false },
       nativeRelease: {
         name: '@deepseek-ai/dsh-web-frontend',
-        version: '0.2.1-rc.2',
+        version: DSH_INSTALLED_DISTRIBUTION.version,
       },
       closure: {
         publicNativeDist: true,
