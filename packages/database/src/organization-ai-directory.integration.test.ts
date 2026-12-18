@@ -327,6 +327,7 @@ suite(
       expect(result.details.profile.source).toEqual(s.custom.source);
       expect(result.details.profile.defaultSource).toEqual(s.custom.source);
       expect(result.details.profile.overrides).toEqual({});
+      expect(result.details.profile).not.toHaveProperty('editBinding');
       expect(result.details.profile.personalFields).toEqual([]);
       expect(result.details.profile.canMaintainPersonal).toBe(false);
       expect(result.details.profile.editableFields).toEqual([]);

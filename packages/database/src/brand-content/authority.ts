@@ -5,8 +5,14 @@ import type {
   BrandContentImage,
 } from '@allrice/contracts';
 import { getStoredFile } from '../data.ts';
-import { readContentPrincipal } from '../content-maintenance.ts';
-import { getEmployeeInstance } from '../employees/employee-instances.ts';
+import {
+  readContentPrincipal,
+  usesContentPrincipalReadSnapshot,
+} from '../content-maintenance.ts';
+import {
+  assertEmployeeInstanceReadAccessInSnapshot,
+  getEmployeeInstance,
+} from '../employees/employee-instances.ts';
 import { assertWorkbenchSession, readArtifact } from '../artifact-review.ts';
 import { brandContentFail as fail } from './rules.ts';
 import type {
@@ -37,14 +43,23 @@ export async function requireBrandContentScope(
     authority === 'user' ? scoped : { ...scoped, sessionId: undefined };
   const principal = await readContentPrincipal(identity, tx, lock);
   if (!principal || (write && !principal.writable)) fail('authority_denied');
-  const instance = await getEmployeeInstance(identity, input.instanceId, tx);
-  const [assignment] = await tx`select a.id from allrice_employee_assignments a
+  if (!lock && usesContentPrincipalReadSnapshot(identity, tx)) {
+    await assertEmployeeInstanceReadAccessInSnapshot(
+      identity,
+      input.instanceId,
+      tx,
+    );
+  } else {
+    const instance = await getEmployeeInstance(identity, input.instanceId, tx);
+    const [assignment] =
+      await tx`select a.id from allrice_employee_assignments a
     join allrice_employee_instances i on i.assignment_id=a.id
     where a.id=${instance.assignmentId} and i.id=${input.instanceId}
       and a.organization_id=${context.organizationId} and a.workspace_id=${input.workspaceId}
       and a.user_id=${context.actor.id} and i.owner_id=${context.actor.id} and a.active
       and i.archived_at is null ${lock ? tx`for share of a,i` : tx``}`;
-  if (!assignment) fail('authority_denied');
+    if (!assignment) fail('authority_denied');
+  }
   return {
     organizationId: context.organizationId,
     workspaceId: input.workspaceId,

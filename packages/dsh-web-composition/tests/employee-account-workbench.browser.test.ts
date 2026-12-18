@@ -7848,6 +7848,68 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 await entries.getByRole('button').allTextContents(),
               ).toEqual(['品牌自媒体', '团队任务']);
+              // Reopen with the real module route held. The directory should
+              // render synchronously and join that same request on another open.
+              const catalogPath = `/api/v1/employee-instances/${pendingB.employeeInstanceId}/modules`;
+              const detailCatalogRead = (url: URL) =>
+                url.pathname === catalogPath && !url.searchParams.has('view');
+              const heldCatalog = [0, 1].map(() => ({
+                requested:
+                  Promise.withResolvers<ReturnType<Route['request']>>(),
+                release: Promise.withResolvers<void>(),
+              }));
+              let catalogReads = 0;
+              const holdCatalog = async (route: Route) => {
+                const hold = heldCatalog[catalogReads++];
+                if (hold) {
+                  hold.requested.resolve(route.request());
+                  await hold.release.promise;
+                }
+                await route.fallback().catch(() => {});
+              };
+              await closeDetails('数据分析');
+              await page.route(detailCatalogRead, holdCatalog);
+              try {
+                await openDetails('数据分析');
+                const warmRequest = await waitForAccountFixture(
+                  'warm directory revalidation',
+                  heldCatalog[0]!.requested.promise,
+                );
+                expect(
+                  warmRequest.headers()['x-allrice-expected-session-id'],
+                ).toBe(login.id);
+                expect(await brandShortcut.isVisible()).toBe(true);
+                expect(
+                  await bDetails.getByText('正在读取应用插件…').count(),
+                ).toBe(0);
+                await closeDetails('数据分析');
+                await openDetails('数据分析');
+                expect(await brandShortcut.isVisible()).toBe(true);
+                expect(catalogReads).toBe(1);
+                await closeDetails('数据分析');
+                const cancelledRead = page.waitForEvent('requestfailed', {
+                  predicate: (request) => request === warmRequest,
+                });
+                void cancelledRead.catch(() => {});
+                await invalidateBrandPanelLease(pendingB.employeeInstanceId);
+                heldCatalog[0]!.release.resolve();
+                await waitForAccountFixture(
+                  'invalidated directory request cancellation',
+                  cancelledRead,
+                );
+                await openDetails('数据分析');
+                await waitForAccountFixture(
+                  'fresh directory after grant invalidation',
+                  heldCatalog[1]!.requested.promise,
+                );
+                expect(await brandShortcut.count()).toBe(0);
+                heldCatalog[1]!.release.resolve();
+                await brandShortcut.waitFor();
+                expect(catalogReads).toBe(2);
+              } finally {
+                for (const hold of heldCatalog) hold.release.resolve();
+                await page.unroute(detailCatalogRead, holdCatalog);
+              }
               expect(
                 await bDetails
                   .locator(
@@ -11241,7 +11303,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           if (!publishFixtureDirectory)
             throw Error('Missing account mux publisher');
+          // Keep the row in the sidebar while the Host still needs to admit
+          // its root, even if the native catalog has already seen the session.
+          unlistedThread = created.threadId;
           await publishFixtureDirectory(browserDirectory());
+          await page.waitForFunction(
+            ({ id, title }) => {
+              const directory =
+                window.__ALLRICE_ACCOUNT_WORKBENCH__?.getDirectory();
+              return (
+                directory?.workspace.sessions.some(
+                  (row) => row.id === id && row.title === title,
+                ) &&
+                !directory.roots.some((root) => root.target.threadId === id)
+              );
+            },
+            { id: created.threadId, title: unloadedTitle },
+          );
 
           const selections: (z.infer<typeof accountSelectSchema> & {
             timingId?: string;
@@ -13727,6 +13805,162 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               await db`select id from allrice_chat_sessions where employee_instance_id=${zero.id}`,
             ).toEqual([]);
+
+            for (const loss of ['employee', 'login'] as const) {
+              // A new document can admit the restored employee after the
+              // previous document recorded the employee-wide denial.
+              if (loss === 'login')
+                await coldPage.reload({ waitUntil: 'domcontentloaded' });
+              const name = '数据分析';
+              const target = pendingB.employeeInstanceId;
+              const detailButton = coldPage.getByRole('button', {
+                name: `查看${name}详情`,
+                exact: true,
+              });
+              const detail = coldPage.getByRole('dialog', {
+                name: `${name}员工详情`,
+                exact: true,
+              });
+              const edit = detail.getByRole('button', {
+                name: '编辑员工',
+                exact: true,
+              });
+              const editor = coldPage.getByRole('dialog', {
+                name: '编辑人设',
+                exact: true,
+              });
+              const loading = '正在读取应用插件…';
+              const close = { name: '关闭', exact: true };
+              await detailButton.click();
+              await edit.waitFor();
+              await detail.getByText(loading).waitFor({ state: 'hidden' });
+              await detail.getByRole('button', close).click();
+              await detail.waitFor({ state: 'hidden' });
+
+              const replacement =
+                loss === 'login' ? await createSession(viewerId) : undefined;
+              if (replacement) {
+                expect(replacement.id).not.toBe(login.id);
+                await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${replacement.id}`;
+              }
+              const brandPath = `/api/v1/employee-instances/${target}/modules`;
+              const teamPath = `/api/v1/d-entry/panels/${target}/team-task-plugin`;
+              const readsDirectory = (url: URL) =>
+                url.pathname === teamPath ||
+                (url.pathname === brandPath && !url.searchParams.has('view'));
+              const sawBrand = Promise.withResolvers<PlaywrightRequest>();
+              const sawTeam = Promise.withResolvers<PlaywrightRequest>();
+              const releaseBrand = Promise.withResolvers<void>();
+              const releaseTeam = Promise.withResolvers<void>();
+              const holdDirectory = async (route: Route) => {
+                const request = route.request();
+                if (new URL(request.url()).pathname === teamPath) {
+                  sawTeam.resolve(request);
+                  await releaseTeam.promise;
+                } else {
+                  sawBrand.resolve(request);
+                  await releaseBrand.promise;
+                  if (replacement) {
+                    const headers = new Headers(await request.allHeaders());
+                    headers.set(
+                      'cookie',
+                      `allrice_session=${replacement.token}`,
+                    );
+                    const reply = await fetch(request.url(), { headers });
+                    return route
+                      .fulfill({
+                        status: reply.status,
+                        headers: Object.fromEntries(reply.headers),
+                        body: Buffer.from(await reply.arrayBuffer()),
+                      })
+                      .catch(() => {});
+                  }
+                }
+                await route.fallback().catch(() => {});
+              };
+              let withdrawnAssignment: string | undefined;
+              await coldPage.route(readsDirectory, holdDirectory);
+              try {
+                await detailButton.click();
+                await edit.click();
+                await editor
+                  .getByRole('textbox', { name: '名字', exact: true })
+                  .waitFor();
+                const brandRequest = await waitForAccountFixture(
+                  'BrandMedia directory revalidation',
+                  sawBrand.promise,
+                );
+                const sibling = await waitForAccountFixture(
+                  'sibling team directory request',
+                  sawTeam.promise,
+                );
+                expect(
+                  brandRequest.headers()['x-allrice-expected-session-id'],
+                ).toBe(login.id);
+                const refused = coldPage.waitForResponse(
+                  (reply) => reply.request() === brandRequest,
+                );
+                const cancelled = coldPage.waitForEvent('requestfailed', {
+                  predicate: (request) => request === sibling,
+                });
+                void refused.catch(() => {});
+                void cancelled.catch(() => {});
+                if (loss === 'employee') {
+                  const [assignment] = await db<{ id: string }[]>`
+                    update allrice_employee_assignments a set active=false
+                    from allrice_employee_instances i where i.id=${target}
+                      and i.owner_id=${viewerId} and i.workspace_id=${workspaceId}
+                      and a.id=i.assignment_id and a.active returning a.id`;
+                  withdrawnAssignment = assignment?.id;
+                  expect(withdrawnAssignment).toBeTruthy();
+                }
+                releaseBrand.resolve();
+                const response = await waitForAccountFixture(
+                  'real module authority denial',
+                  refused,
+                );
+                expect(response.status()).toBe(loss === 'employee' ? 403 : 401);
+                expect(response.headers()['x-allrice-panel-access-loss']).toBe(
+                  loss,
+                );
+                await editor.waitFor({ state: 'hidden' });
+                releaseTeam.resolve();
+                await waitForAccountFixture(
+                  'revoked sibling directory cancellation',
+                  cancelled,
+                );
+                expect(
+                  await coldPage.getByRole('dialog').getByText(loading).count(),
+                ).toBe(0);
+                const denied = coldPage.getByRole('dialog', {
+                  name: 'AI 员工详情',
+                  exact: true,
+                });
+                const deniedNotice = denied.getByText(
+                  '无法读取这位 AI 员工的当前详情，请重新打开或联系管理员核对配发。',
+                );
+                if (await denied.isVisible()) {
+                  await denied.getByRole('button', close).click();
+                  await denied.waitFor({ state: 'hidden' });
+                }
+                await detailButton.click();
+                await deniedNotice.waitFor();
+                expect(await detail.count()).toBe(0);
+                expect(
+                  await denied
+                    .getByRole('button', { name: '编辑员工', exact: true })
+                    .count(),
+                ).toBe(0);
+                expect(await denied.getByText(loading).count()).toBe(0);
+                await denied.getByRole('button', close).click();
+              } finally {
+                releaseBrand.resolve();
+                releaseTeam.resolve();
+                await coldPage.unroute(readsDirectory, holdDirectory);
+                if (withdrawnAssignment)
+                  await db`update allrice_employee_assignments set active=true where id=${withdrawnAssignment}`;
+              }
+            }
           } finally {
             releaseColdTeam.resolve();
             await coldPage.close();

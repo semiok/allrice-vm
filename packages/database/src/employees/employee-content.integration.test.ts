@@ -122,6 +122,10 @@ import {
 } from './employee-runtime-content.ts';
 const employeeDetailsEndpoint =
   '../../../../apps/web/app/api/v1/employee-instances/[id]/content/route.ts';
+const employeeInstanceEndpoint =
+  '../../../../apps/web/app/api/v1/employee-instances/[id]/route.ts';
+const employeeModulesEndpoint =
+  '../../../../apps/web/app/api/v1/employee-instances/[id]/modules/route.ts';
 const browser = vi.hoisted(() => ({ context: null as RequestContext | null }));
 function contentGate<T>() {
   let resolve!: (value: T | PromiseLike<T>) => void;
@@ -132,6 +136,7 @@ function contentGate<T>() {
 }
 vi.mock('../../../../apps/web/lib/identity/session', () => ({
   getRequestContext: async () => browser.context,
+  requireRequestContext: async () => browser.context,
 }));
 
 const suite =
@@ -5247,8 +5252,16 @@ suite(
             query.trim().startsWith('begin') ? [index] : [],
           );
           expect(starts).toHaveLength(2);
-          expect(starts[1]! - starts[0]!).toBeLessThanOrEqual(21);
-          expect(queries.length - starts[1]!).toBeLessThanOrEqual(21);
+          for (const start of starts)
+            expect(queries[start]).toMatch(
+              /^begin isolation level repeatable read read only/,
+            );
+          const perSnapshot = [
+            starts[1]! - starts[0]!,
+            queries.length - starts[1]!,
+          ];
+          for (const count of perSnapshot)
+            expect(count).toBeLessThanOrEqual(14);
           expect(details.content).toEqual(scalar);
           expect(details.content.layers).toHaveLength(3);
           expect(details.content.sources).toHaveLength(total);
@@ -5263,10 +5276,120 @@ suite(
       expect(counts[1]).toBe(counts[2]);
       // The 50-reference sample also includes department-owned assets.
       expect(counts[3]! - counts[1]!).toBeLessThanOrEqual(2);
-      expect(Math.max(...counts)).toBeLessThanOrEqual(40);
+      expect(Math.max(...counts)).toBeLessThanOrEqual(28);
     });
 
-    it.each(['login expires', 'membership is withdrawn'] as const)(
+    it('reads only current module admission before policy and projects the binding once afterwards', async () => {
+      const s = await setup();
+      const { GET } = (await import(employeeModulesEndpoint)) as {
+        GET(
+          request: Request,
+          args: { params: Promise<{ id: string }> },
+        ): Promise<Response>;
+      };
+      browser.context = s.a;
+      const trace = await traceMemory(f.db);
+      try {
+        const response = await trace.measure(
+          'employee-modules',
+          1,
+          () =>
+            GET(
+              new Request(
+                `http://localhost/api/v1/employee-instances/${s.instance.id}/modules`,
+              ),
+              { params: Promise.resolve({ id: s.instance.id }) },
+            ),
+          2,
+        );
+        expect(response.status).toBe(200);
+        expect(await response.json()).toMatchObject({
+          modules: [{ binding: null, available: true, enabled: false }],
+          applicationModules: { policy: 'all-enabled' },
+        });
+        const queries = trace.queries();
+        const starts = queries.flatMap((query, index) =>
+          query.startsWith('begin') ? [index] : [],
+        );
+        expect(starts).toHaveLength(2);
+        const admission = queries.slice(starts[0], starts[1]);
+        const current = queries.slice(starts[1]);
+        for (const snapshot of [admission, current]) {
+          expect(snapshot[0]).toMatch(
+            /^begin isolation level repeatable read read only/,
+          );
+          expect(
+            snapshot.filter((query) => query.includes('as maintenance_level')),
+          ).toHaveLength(1);
+          expect(
+            snapshot.some(
+              (query) =>
+                query.includes('i.*') ||
+                query.includes('allrice_employee_version_sources'),
+            ),
+          ).toBe(false);
+        }
+        expect(
+          admission.some((query) =>
+            query.includes('allrice_employee_module_bindings'),
+          ),
+        ).toBe(false);
+        expect(
+          current.filter((query) =>
+            query.includes('allrice_employee_module_bindings'),
+          ),
+        ).toHaveLength(1);
+      } finally {
+        await trace.close();
+      }
+    });
+
+    it('drops the module directory if the login expires as its final transaction finishes', async () => {
+      const s = await setup();
+      const { GET } = (await import(employeeModulesEndpoint)) as {
+        GET(
+          request: Request,
+          args: { params: Promise<{ id: string }> },
+        ): Promise<Response>;
+      };
+      const [login] = await f.db<{ expires_at: Date }[]>`
+        select expires_at from allrice_sessions where id=${s.a.sessionId!}`;
+      const clock = vi.spyOn(Date, 'now');
+      let snapshots = 0;
+      const database = new Proxy(f.db, {
+        get(db, key) {
+          if (key !== 'begin') return Reflect.get(db, key);
+          return async (...args: Parameters<typeof db.begin>) => {
+            const result = await Reflect.apply(db.begin, db, args);
+            if (++snapshots === 2)
+              clock.mockReturnValue(login!.expires_at.getTime());
+            return result;
+          };
+        },
+      });
+      browser.context = s.a;
+      vi.mocked(client.getDatabase).mockReturnValue(database);
+      try {
+        const response = await GET(
+          new Request(
+            `http://localhost/api/v1/employee-instances/${s.instance.id}/modules`,
+          ),
+          { params: Promise.resolve({ id: s.instance.id }) },
+        );
+        expect(snapshots).toBe(2);
+        expect(response.status).toBe(401);
+        expect(await response.json()).not.toHaveProperty('applicationModules');
+      } finally {
+        clock.mockRestore();
+        vi.mocked(client.getDatabase).mockReturnValue(f.db);
+      }
+    });
+
+    it.each([
+      'login expires',
+      'membership is withdrawn',
+      'the instance revision changes',
+    ] as const)(
       'rejects employee details when %s after the original snapshot',
       async (change) => {
         const s = await setup();
@@ -5276,13 +5399,16 @@ suite(
           get(db, key) {
             if (key !== 'begin') return Reflect.get(db, key);
             return async (...args: Parameters<typeof db.begin>) => {
+              const read = ++reads;
               const value = await Reflect.apply(db.begin, db, args);
-              if (++reads === 1) {
+              if (read === 1) {
                 if (change === 'login expires')
                   await db`update allrice_sessions set expires_at=clock_timestamp() where id=${s.a.sessionId!}`;
-                else
+                else if (change === 'membership is withdrawn')
                   await db`update allrice_memberships set active=false
                   where organization_id=${s.a.organizationId} and user_id=${s.a.actor.id}`;
+                else
+                  await db`update allrice_employee_instances set revision=revision+1 where id=${s.instance.id}`;
               }
               return value;
             };
@@ -5297,6 +5423,7 @@ suite(
             ),
             { params: Promise.resolve({ id: s.instance.id }) },
           );
+          expect(reads).toBe(2);
           expect([401, 403]).toContain(response.status);
           expect(await response.json()).not.toHaveProperty('profile');
         } finally {
@@ -5376,6 +5503,13 @@ suite(
         name: 'Research assistant',
         kind: 'custom',
         canMaintainPersonal: true,
+        overrides: s.instance.profile,
+        editBinding: {
+          assignmentId: s.instance.assignmentId,
+          organizationId: s.instance.organizationId,
+          workspaceId: s.instance.workspaceId,
+          ownerId: s.instance.ownerId,
+        },
       });
       expect(
         first.content.sources.some((item) => item.body === rule.body),
@@ -5429,6 +5563,99 @@ suite(
       ).toBe(false);
       await f.db`update allrice_employee_assignments set active=false where id=${s.assigned.id}`;
       await expect(getEmployeeDetails(s.a, s.instance.id)).rejects.toThrow();
+    });
+
+    it('rejects a detail editor pinned to an older source before writing and keeps prior receipts replayable', async () => {
+      const source = await createEmployeeAdministrationFixture(f.db);
+      await source.preview();
+      expect((await source.publish()).valid).toBe(true);
+      const s = await setup(source);
+      const { PATCH } = (await import(employeeInstanceEndpoint)) as {
+        PATCH(
+          request: Request,
+          args: { params: Promise<{ id: string }> },
+        ): Promise<Response>;
+      };
+      browser.context = s.a;
+      const patch = (body: object) =>
+        PATCH(
+          new Request(
+            `http://localhost/api/v1/employee-instances/${s.instance.id}`,
+            {
+              method: 'PATCH',
+              headers: {
+                origin: 'http://localhost',
+                'x-allrice-expected-session-id': s.a.sessionId!,
+              },
+              body: JSON.stringify(body),
+            },
+          ),
+          { params: Promise.resolve({ id: s.instance.id }) },
+        );
+      const original = {
+        workspaceId: s.a.workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: s.instance.revision,
+        expectedSource: s.instance.source,
+        profile: { name: 'Before publication' },
+      };
+      const saved = await patch(original);
+      expect(saved.status).toBe(200);
+      const receipt: unknown = await saved.json();
+      const opened = (await getEmployeeDetails(s.a, s.instance.id)).profile;
+      const stale = {
+        ...original,
+        requestId: randomUUID(),
+        expectedRevision: opened.revision,
+        expectedSource: opened.source,
+        profile: { name: 'After publication' },
+      };
+
+      const draft = await savePlatformEmployeeDraft(source.employeeId, {
+        definition: {
+          ...source.definition,
+          description: 'Editor concurrency V2',
+        },
+        expectedRevisionId: source.revisionId,
+      });
+      await source.preview();
+      expect(
+        (
+          await publishPlatformEmployee(source.employeeId, {
+            scope: 'assigned',
+            expectedRevisionId: draft!.currentDraft!.id,
+          })
+        ).valid,
+      ).toBe(true);
+      const current = (await getEmployeeDetails(s.a, s.instance.id)).profile;
+      expect(current.revision).toBe(opened.revision);
+      expect(current.source).not.toEqual(opened.source);
+
+      const conflict = await patch(stale);
+      expect(conflict.status).toBe(409);
+      expect(await conflict.json()).toMatchObject({
+        error: { code: 'VERSION_CONFLICT' },
+      });
+      expect((await getEmployeeDetails(s.a, s.instance.id)).profile).toEqual(
+        current,
+      );
+      expect(
+        await f.db`select revision from allrice_employee_instance_revisions
+        where instance_id=${s.instance.id} and request_id=${stale.requestId}`,
+      ).toEqual([]);
+
+      const replay = await patch(original);
+      expect(replay.status).toBe(200);
+      expect(await replay.json()).toEqual(receipt);
+      const updated = await patch({ ...stale, expectedSource: current.source });
+      expect(updated.status).toBe(200);
+      expect(await updated.json()).toMatchObject({
+        instance: {
+          revision: current.revision + 1,
+          profile: stale.profile,
+          source: current.source,
+        },
+      });
     });
 
     it('retires raw HTTP/text mutations, preserves original receipts and allows authorized removal of old pins', async () => {

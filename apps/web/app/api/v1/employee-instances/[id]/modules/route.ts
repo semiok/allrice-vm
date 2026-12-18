@@ -3,6 +3,7 @@ import { AddEmployeeModuleInputSchema, UuidSchema } from '@allrice/contracts';
 import {
   DataAccessError,
   addEmployeeInstanceModule,
+  assertEmployeeInstanceModuleReadAccess,
   listEmployeeInstanceModules,
   listVocationalBrandMediaBindings,
   readApplicationBuiltinModules,
@@ -22,32 +23,33 @@ type Route = { params: Promise<{ id: string }> };
 export async function GET(request: Request, { params }: Route) {
   try {
     const context = await requireRequestContext(request);
+    const login = request.headers.get('x-allrice-expected-session-id');
+    const viewer = request.headers.get('x-allrice-expected-viewer-id');
+    if (
+      (login !== null && login !== context.sessionId) ||
+      (viewer !== null && viewer !== context.actor.id)
+    )
+      throw new EmployeePanelAccessLost('login');
     const query = new URL(request.url).searchParams;
     const workspaceId = query.get('workspaceId') ?? context.workspaceId;
+    if (
+      !workspaceId ||
+      (context.workspaceId && context.workspaceId !== workspaceId)
+    )
+      throw new EmployeePanelAccessLost('workspace');
+    const selectedContext = { ...context, workspaceId };
     const scope = {
       workspaceId,
       instanceId: UuidSchema.parse((await params).id).toLowerCase(),
     };
     request.signal.throwIfAborted();
     if (query.get('view') === 'vocational') {
-      const login = request.headers.get('x-allrice-expected-session-id');
-      if (
-        request.headers.get('x-allrice-expected-viewer-id') !==
-          context.actor.id ||
-        (login !== null && login !== context.sessionId)
-      )
-        throw new EmployeePanelAccessLost('login');
+      if (viewer === null) throw new EmployeePanelAccessLost('login');
       const selected = UuidSchema.array()
         .parse(query.getAll('employeeId'))
         .map((id) => id.toLowerCase());
-      if (
-        !workspaceId ||
-        (context.workspaceId && context.workspaceId !== workspaceId)
-      )
-        throw new EmployeePanelAccessLost('workspace');
       if (!selected.includes(scope.instanceId))
         throw new DataAccessError('authorization_denied');
-      const selectedContext = { ...context, workspaceId };
       const bindings = await qualifyEmployeePanel(
         () => listVocationalBrandMediaBindings(selectedContext, selected),
         selectedContext,
@@ -57,11 +59,17 @@ export async function GET(request: Request, { params }: Route) {
       return Response.json({ bindings }, { headers });
     }
     // App builtins are separate from the existing brand module bindings.
-    await listEmployeeInstanceModules(context, scope);
+    await qualifyEmployeePanel(
+      () => assertEmployeeInstanceModuleReadAccess(selectedContext, scope),
+      selectedContext,
+    );
     request.signal.throwIfAborted();
     const applicationModules = await readApplicationBuiltinModules('web');
     request.signal.throwIfAborted();
-    const current = await listEmployeeInstanceModules(context, scope);
+    const current = await qualifyEmployeePanel(
+      () => listEmployeeInstanceModules(selectedContext, scope),
+      selectedContext,
+    );
     request.signal.throwIfAborted();
     return Response.json({ ...current, applicationModules }, { headers });
   } catch (error) {
