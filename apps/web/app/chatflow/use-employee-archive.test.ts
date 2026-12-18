@@ -100,3 +100,45 @@ it('keeps the old history envelope readable without offering restoration', async
   expect(history.instances.get(archived.id)).toEqual(archived);
   expect(history.restorableInstanceIds.size).toBe(0);
 });
+
+it.each([403, 404])(
+  'discards earlier history pages when a later page returns %i',
+  async (status) => {
+    const archived = employee(8);
+    const fetchPage = vi
+      .fn<(beforeId: string | null) => Promise<Response>>()
+      .mockResolvedValueOnce(
+        Response.json({ instances: [archived], nextBeforeId: archived.id }),
+      )
+      .mockResolvedValueOnce(Response.json({}, { status }));
+
+    await expect(
+      readEmployeeArchiveHistory(
+        fetchPage,
+        EmployeeInstanceSchema.parse,
+        new AbortController().signal,
+      ),
+    ).rejects.toMatchObject({ status });
+    expect(fetchPage.mock.calls).toEqual([[null], [archived.id]]);
+  },
+);
+
+it('ignores an authentication response that arrived after the history read was cancelled', async () => {
+  const controller = new AbortController();
+  const onAuthenticationRequired = vi.fn();
+  const fetchPage = vi.fn(async () => {
+    controller.abort();
+    return Response.json({}, { status: 401 });
+  });
+
+  await expect(
+    readEmployeeArchiveHistory(
+      fetchPage,
+      EmployeeInstanceSchema.parse,
+      controller.signal,
+      onAuthenticationRequired,
+    ),
+  ).rejects.toMatchObject({ name: 'AbortError' });
+  expect(fetchPage).toHaveBeenCalledExactlyOnceWith(null);
+  expect(onAuthenticationRequired).not.toHaveBeenCalled();
+});

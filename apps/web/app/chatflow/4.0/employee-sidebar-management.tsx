@@ -82,17 +82,11 @@ export function OpenEmployeeArchive({
   management: EmployeeSidebarManagement;
   onClose(): void;
 }) {
-  const archive = useEmployeeArchive({
-    workspace,
-    headers: management.headers,
-    onChanged: management.onEmployeeChanged,
-    onAuthenticationRequired: management.onAuthenticationRequired,
-  });
   return (
     <EmployeeArchiveDialog
-      archive={archive}
       workspace={workspace}
       headers={management.headers}
+      onEmployeeChanged={management.onEmployeeChanged}
       entry="4.0"
       lifetime={management.lifetime}
       onAuthenticationRequired={management.onAuthenticationRequired}
@@ -159,6 +153,7 @@ export function useEmployeeSidebarManagement(
   const employeeArchive = useEmployeeArchive({
     workspace: confirmation ? workspace : null,
     headers,
+    historyEnabled: false,
     onChanged: management?.onEmployeeChanged ?? noop,
     onAuthenticationRequired: management?.onAuthenticationRequired,
   });

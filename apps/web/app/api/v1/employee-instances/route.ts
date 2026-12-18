@@ -13,17 +13,23 @@ export async function GET(request: Request) {
   try {
     const context = await getRequestContext(request);
     if (!context) throw new DataAccessError('authentication_required');
-    const workspaceId =
-      new URL(request.url).searchParams.get('workspaceId') ?? undefined;
     const query = new URL(request.url).searchParams;
-    if (query.get('view') === 'history')
+    const workspaceId = query.get('workspaceId') ?? undefined;
+    if (query.get('view') === 'history') {
+      const expectedSession = request.headers.get(
+        'x-allrice-expected-session-id',
+      );
+      if (expectedSession !== null && expectedSession !== context.sessionId)
+        throw new DataAccessError('authentication_required');
       return Response.json(
         await listHistoricalEmployeeInstances(
           context,
           workspaceId ?? context.workspaceId ?? '',
           query.get('beforeId') ?? undefined,
         ),
+        { headers: { 'cache-control': 'private, no-store' } },
       );
+    }
     const hub = await listEmployeeHub(context, workspaceId);
     return Response.json({
       instances: hub.assignments.flatMap((a) => a.instances ?? []),

@@ -58,13 +58,16 @@ export async function readEmployeeArchiveHistory(
   const restorableInstanceIds = new Set<string>();
   let cursor: string | null = null;
   do {
+    signal.throwIfAborted();
     const response = await fetchPage(cursor);
+    signal.throwIfAborted();
     let body: unknown;
     try {
       body = await readJson<unknown>(response, { onAuthenticationRequired });
     } catch (cause) {
       throw new InstanceReadError(response.status, cause);
     }
+    signal.throwIfAborted();
     for (const raw of EmployeeInstanceSchema.array().parse(
       field(body, 'instances'),
     )) {
@@ -92,7 +95,7 @@ export async function readEmployeeArchiveHistory(
         restorableInstanceIds.add(instance.id);
       }
     }
-  } while (cursor && !signal.aborted);
+  } while (cursor);
   return {
     instances,
     restorableInstanceIds,
@@ -103,6 +106,7 @@ export function useEmployeeArchive({
   workspace,
   headers,
   selectedInstanceId,
+  historyEnabled = true,
   onChanged,
   onAuthenticationRequired,
 }: {
@@ -110,14 +114,25 @@ export function useEmployeeArchive({
   workspace: Workspace | null;
   headers: Record<string, string>;
   selectedInstanceId?: string;
+  historyEnabled?: boolean;
   onChanged: (instance: EmployeeInstance) => void | Promise<void>;
 }) {
   const organizationId = workspace?.organizationId;
   const workspaceId = workspace?.workspaceId;
   const ownerId = workspace?.viewerId;
-  const scope = `${organizationId}/${workspaceId}/${ownerId}`;
+  const loginSessionId =
+    workspace?.loginSessionId ?? headers['x-allrice-expected-session-id'];
+  const scope = `${organizationId}/${workspaceId}/${ownerId}/${loginSessionId}`;
   const currentScope = useRef(scope);
   currentScope.current = scope;
+  const requestHeaders = loginSessionId
+    ? { ...headers, 'x-allrice-expected-session-id': loginSessionId }
+    : headers;
+  const readPorts = useRef({
+    headers: requestHeaders,
+    onAuthenticationRequired,
+  });
+  readPorts.current = { headers: requestHeaders, onAuthenticationRequired };
   const changed = useRef(onChanged);
   changed.current = onChanged;
   const [revision, setRevision] = useState(0);
@@ -158,14 +173,20 @@ export function useEmployeeArchive({
   );
   const readInstance = useCallback(
     async (id: string, signal: AbortSignal) => {
+      const ports = readPorts.current;
       const response = await fetch(
         `/api/v1/employee-instances/${encodeURIComponent(id)}?workspaceId=${encodeURIComponent(workspaceId ?? '')}`,
-        { headers, cache: 'no-store', signal },
+        { headers: ports.headers, cache: 'no-store', signal },
       );
+      signal.throwIfAborted();
+      if (currentScope.current !== scope)
+        throw new DOMException('Employee scope changed', 'AbortError');
       try {
         return validate(
           field(
-            await readJson<unknown>(response, { onAuthenticationRequired }),
+            await readJson<unknown>(response, {
+              onAuthenticationRequired: ports.onAuthenticationRequired,
+            }),
             'instance',
           ),
           id,
@@ -174,7 +195,7 @@ export function useEmployeeArchive({
         throw new InstanceReadError(response.status, cause);
       }
     },
-    [headers, workspaceId, validate],
+    [workspaceId, validate, scope],
   );
   const remember = useCallback(
     (instance: EmployeeInstance) => {
@@ -213,12 +234,19 @@ export function useEmployeeArchive({
     [scope],
   );
   const reload = useCallback(() => {
-    historyRead.current?.abort();
+    if (!historyEnabled || historyRead.current) return;
     setPage((old) =>
       old ? { ...old, loading: true, restorableInstanceIds: undefined } : old,
     );
     setRevision((value) => value + 1);
-  }, []);
+  }, [historyEnabled]);
+
+  function reloadAfterWrite() {
+    if (currentScope.current !== scope) return;
+    historyRead.current?.abort();
+    historyRead.current = null;
+    reload();
+  }
 
   useEffect(() => {
     requests.current.clear();
@@ -229,8 +257,13 @@ export function useEmployeeArchive({
   }, [scope]);
 
   useEffect(() => {
+    if (!historyEnabled) {
+      setPage(undefined);
+      return;
+    }
     if (!organizationId || !workspaceId || !ownerId) return;
     const controller = new AbortController();
+    const ports = readPorts.current;
     historyRead.current = controller;
     setPage((old) => ({
       scope,
@@ -243,18 +276,23 @@ export function useEmployeeArchive({
     void (async () => {
       const { instances, restorableInstanceIds } =
         await readEmployeeArchiveHistory(
-          (cursor) => {
+          async (cursor) => {
             const query = new URLSearchParams({ workspaceId, view: 'history' });
             if (cursor) query.set('beforeId', cursor);
-            return fetch(`/api/v1/employee-instances?${query}`, {
-              headers,
-              cache: 'no-store',
-              signal: controller.signal,
-            });
+            const response = await fetch(
+              `/api/v1/employee-instances?${query}`,
+              {
+                headers: ports.headers,
+                cache: 'no-store',
+                signal: controller.signal,
+              },
+            );
+            if (currentScope.current !== scope) controller.abort();
+            return response;
           },
           validate,
           controller.signal,
-          onAuthenticationRequired,
+          ports.onAuthenticationRequired,
         );
       if (controller.signal.aborted || currentScope.current !== scope) return;
       setPage((old) => {
@@ -281,26 +319,30 @@ export function useEmployeeArchive({
           ? undefined
           : old,
       );
-    })().catch((cause: unknown) => {
-      if (!controller.signal.aborted && currentScope.current === scope)
-        setPage((old) => ({
-          scope,
-          instances:
-            old?.scope === scope &&
-            !(
-              cause instanceof InstanceReadError &&
-              [401, 403, 404].includes(cause.status)
-            )
-              ? old.instances
-              : [],
-          loading: false,
-          error: '归档列表读取失败，请重试。',
-          denied:
-            (cause instanceof InstanceReadError &&
-              [401, 403, 404].includes(cause.status)) ||
-            (old?.scope === scope && old.denied),
-        }));
-    });
+    })()
+      .catch((cause: unknown) => {
+        if (!controller.signal.aborted && currentScope.current === scope)
+          setPage((old) => ({
+            scope,
+            instances:
+              old?.scope === scope &&
+              !(
+                cause instanceof InstanceReadError &&
+                [401, 403, 404].includes(cause.status)
+              )
+                ? old.instances
+                : [],
+            loading: false,
+            error: '归档列表读取失败，请重试。',
+            denied:
+              (cause instanceof InstanceReadError &&
+                [401, 403, 404].includes(cause.status)) ||
+              (old?.scope === scope && old.denied),
+          }));
+      })
+      .finally(() => {
+        if (historyRead.current === controller) historyRead.current = null;
+      });
     return () => {
       controller.abort();
       if (historyRead.current === controller) historyRead.current = null;
@@ -309,8 +351,8 @@ export function useEmployeeArchive({
     organizationId,
     workspaceId,
     ownerId,
+    historyEnabled,
     scope,
-    headers,
     revision,
     validate,
   ]);
@@ -359,9 +401,10 @@ export function useEmployeeArchive({
   ]);
 
   useEffect(() => {
+    if (!historyEnabled) return;
     window.addEventListener('focus', reload);
     return () => window.removeEventListener('focus', reload);
-  }, [reload]);
+  }, [historyEnabled, reload]);
 
   async function mutate(
     operation: Operation,
@@ -401,7 +444,7 @@ export function useEmployeeArchive({
         if (current && !current.archivedAt) {
           remember(current);
           await changed.current(current);
-          reload();
+          reloadAfterWrite();
           return true;
         }
         input = EmployeeInstanceLifecycleInputSchema.parse({
@@ -422,7 +465,7 @@ export function useEmployeeArchive({
         `/api/v1/employee-instances/${encodeURIComponent(instanceId)}/lifecycle`,
         {
           method: 'POST',
-          headers: { ...headers, 'content-type': 'application/json' },
+          headers: { ...requestHeaders, 'content-type': 'application/json' },
           body: JSON.stringify(input),
           signal: controller.signal,
         },
@@ -463,7 +506,7 @@ export function useEmployeeArchive({
       remember(current);
       requests.current.delete(key);
       await changed.current(current);
-      reload();
+      reloadAfterWrite();
       return true;
     } catch (cause) {
       if (controller.signal.aborted || currentScope.current !== scope)
@@ -510,11 +553,11 @@ export function useEmployeeArchive({
         confirmed = true;
         requests.current.delete(key);
         await changed.current(current);
-        reload();
+        reloadAfterWrite();
         return true;
       }
       if (knownFailure) requests.current.delete(key);
-      if (restoreBlocked) reload();
+      if (restoreBlocked) reloadAfterWrite();
       const confirmedFailure = knownFailure && current !== undefined;
       confirmed = confirmedFailure || denied;
       let refreshedTarget: EmployeeDetailsProfile | undefined;
@@ -522,7 +565,11 @@ export function useEmployeeArchive({
         try {
           const body = await fetch(
             `/api/v1/employee-instances/${encodeURIComponent(instanceId)}/content?workspaceId=${encodeURIComponent(workspaceId)}`,
-            { headers, cache: 'no-store', signal: controller.signal },
+            {
+              headers: requestHeaders,
+              cache: 'no-store',
+              signal: controller.signal,
+            },
           ).then((response) =>
             readJson<unknown>(response, { onAuthenticationRequired }),
           );
@@ -600,7 +647,7 @@ export function useEmployeeArchive({
     scope,
     restorableInstances,
     archivedIds,
-    loading: !page || page.scope !== scope || page.loading,
+    loading: historyEnabled && (!page || page.scope !== scope || page.loading),
     error: page?.scope === scope ? page.error : undefined,
     selectedInstance: scopeDenied ? undefined : selectedRead?.instance,
     selectedError: scopeDenied ? page?.error : selectedRead?.error,

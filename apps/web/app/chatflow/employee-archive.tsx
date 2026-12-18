@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useRef, useState } from 'react';
 import {
   StatusNotice,
   Button,
@@ -35,8 +35,9 @@ import {
   employeeChoices,
   sessionEmployeeKey,
 } from './employee-instances';
-import type { useEmployeeArchive } from './use-employee-archive';
+import { useEmployeeArchive } from './use-employee-archive';
 import { useSessionArchive } from './use-session-archive';
+import { WorkbenchListLoading } from './workbench-list-loading';
 import {
   useEmployeeDialogKeyboard,
   useEmployeeDialogLayer,
@@ -155,7 +156,7 @@ export function EmployeeArchiveConfirmation({
 }
 
 export function EmployeeArchiveDialog({
-  archive,
+  onEmployeeChanged,
   headers,
   onSessionUpdated,
   onSessionActivities,
@@ -169,7 +170,7 @@ export function EmployeeArchiveDialog({
   onAuthenticationRequired,
   acceptSessionChangeReply,
 }: {
-  archive: Archive;
+  onEmployeeChanged: (instance: EmployeeInstance) => void | Promise<void>;
   headers: Record<string, string>;
   onSessionUpdated: (session: Session) => void | Promise<void>;
   onSessionActivities: (sessions: SessionActivity[], scope: string) => void;
@@ -186,15 +187,23 @@ export function EmployeeArchiveDialog({
   const listRoot = useRef<HTMLDivElement>(null);
   const layer = useRef<HTMLDivElement>(null);
   const { ignoreEscape } = useEmployeeDialogKeyboard();
+  const [tab, setTab] = useState<'employees' | 'conversations'>('employees');
+  const [employeeId, setEmployeeId] = useState<string>();
+  const archive = useEmployeeArchive({
+    workspace,
+    headers,
+    historyEnabled: tab === 'employees',
+    onChanged: onEmployeeChanged,
+    onAuthenticationRequired,
+  });
   const sessionArchive = useSessionArchive({
     listRoot,
     workspace,
     headers,
     onUpdated: onSessionUpdated,
     onActivities: onSessionActivities,
-    selectedSession: workspace.sessions.find(
-      (session) => session.id === activeId,
-    ),
+    enabled: tab === 'conversations',
+    employeeInstanceId: employeeId,
     initialFilter: 'only',
     includeArchivedEmployeeHistory: true,
     entry,
@@ -203,8 +212,6 @@ export function EmployeeArchiveDialog({
     acceptSessionChangeReply,
   });
   const Sidebar = entry ? EmployeeSidebarView : EmployeeSidebar;
-  const [tab, setTab] = useState<'employees' | 'conversations'>('employees');
-  const [employeeId, setEmployeeId] = useState<string>();
   const archived = archive.restorableInstances;
   const busy = Boolean(archive.mutation?.busy);
   const close = () => {
@@ -216,14 +223,6 @@ export function EmployeeArchiveDialog({
     setEmployeeId(undefined);
     sessionArchive.setFilter('only');
   };
-  useEffect(() => {
-    if (
-      employeeId &&
-      !sessionArchive.loading &&
-      !sessionArchive.employeePages?.[employeeId]
-    )
-      sessionArchive.loadPreview(employeeId);
-  }, [employeeId, sessionArchive]);
   const sessions: Session[] = employeeId
     ? sessionArchive.sessions.filter(
         (session) => sessionEmployeeKey(session) === employeeId,
@@ -299,9 +298,7 @@ export function EmployeeArchiveDialog({
               </TabsList>
               <TabsContent value="employees">
                 {archive.loading ? (
-                  <p className={css.loading} role="status" aria-busy="true">
-                    正在读取…
-                  </p>
+                  <WorkbenchListLoading label="正在读取归档员工" />
                 ) : archive.error ? (
                   <>
                     <p className={css.error} role="alert">
@@ -394,7 +391,7 @@ export function EmployeeArchiveDialog({
               </TabsContent>
               <TabsContent value="conversations">
                 {sessionArchive.error || sessionArchive.loadError ? (
-                  <div className={css.error} role="alert">
+                  <div className={css.error}>
                     <StatusNotice tone="danger">
                       {sessionArchive.error || sessionArchive.loadError}
                     </StatusNotice>
@@ -408,10 +405,9 @@ export function EmployeeArchiveDialog({
                     </Button>
                   </div>
                 ) : null}
-                {sessionArchive.loading && !sessions.length ? (
-                  <p className={css.loading} role="status">
-                    正在读取…
-                  </p>
+                {sessionArchive.denied ? null : sessionArchive.loading &&
+                  !sessions.length ? (
+                  <WorkbenchListLoading label="正在读取归档会话" />
                 ) : conversationGroups.size || employeeId ? (
                   <div
                     className={css.conversations}

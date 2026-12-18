@@ -1,0 +1,68 @@
+import { randomUUID } from 'node:crypto';
+import type { RequestContext } from '@allrice/contracts';
+import { beforeEach, expect, it, vi } from 'vitest';
+import { GET } from './route';
+
+const ports = vi.hoisted(() => ({ context: vi.fn(), history: vi.fn() }));
+vi.mock('../../../../lib/identity/session', () => ({
+  getRequestContext: ports.context,
+}));
+vi.mock('@allrice/database', async (original) => ({
+  ...(await original<typeof import('@allrice/database')>()),
+  listHistoricalEmployeeInstances: ports.history,
+}));
+
+const context = {
+  requestId: randomUUID(),
+  sessionId: randomUUID(),
+  actor: { type: 'user', id: randomUUID() },
+  organizationId: randomUUID(),
+  workspaceId: randomUUID(),
+  memberships: [],
+  authenticatedAt: '2026-12-18T00:00:00Z',
+} satisfies RequestContext;
+const url = 'https://allrice.test/api/v1/employee-instances?view=history';
+const sessionHeader = 'x-allrice-expected-session-id';
+const history = { instances: [], restorableInstances: [], nextBeforeId: null };
+
+beforeEach(() => {
+  vi.resetAllMocks();
+  ports.context.mockResolvedValue(context);
+  ports.history.mockResolvedValue(history);
+});
+
+it('rejects a different login session for the same viewer before reading history', async () => {
+  const response = await GET(
+    new Request(url, { headers: { [sessionHeader]: randomUUID() } }),
+  );
+
+  expect(response.status).toBe(401);
+  expect(await response.json()).toMatchObject({
+    error: { code: 'AUTHENTICATION_REQUIRED' },
+  });
+  expect(ports.history).not.toHaveBeenCalled();
+});
+
+it.each([true, false])(
+  'reads the requested history page under the authenticated context (expected session sent: %s)',
+  async (bound) => {
+    const cursor = randomUUID();
+    const workspaceId = randomUUID();
+    const request = new Request(
+      `${url}&workspaceId=${workspaceId}&beforeId=${cursor}`,
+      {
+        headers: bound ? { [sessionHeader]: context.sessionId } : undefined,
+      },
+    );
+    const response = await GET(request);
+
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe('private, no-store');
+    expect(await response.json()).toEqual(history);
+    expect(ports.history).toHaveBeenCalledExactlyOnceWith(
+      context,
+      workspaceId,
+      cursor,
+    );
+  },
+);
