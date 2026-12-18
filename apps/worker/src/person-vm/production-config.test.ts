@@ -41,6 +41,7 @@ vi.mock('@allrice/database', async () => ({
 }));
 import {
   ProductionHostConfigurationUnavailable,
+  parseSealedAccountLaunch,
   readProductionHostConfiguration,
 } from './production-config.ts';
 
@@ -1063,6 +1064,21 @@ describe('private production Host configuration', () => {
     expect(parsed.configuration.native.accountLaunch?.industryVm).toEqual(
       validIndustryVm,
     );
+    expect(
+      parseSealedAccountLaunch({
+        ...baseAccountLaunch,
+        industryVm: validIndustryVm,
+      }),
+    ).toEqual(parsed.configuration.native.accountLaunch);
+    expect(() =>
+      parseSealedAccountLaunch({
+        ...baseAccountLaunch,
+        workTemplate: {
+          ...baseAccountLaunch.workTemplate,
+          path: join(root, 'other/empty-work.ext4'),
+        },
+      }),
+    ).toThrow();
 
     const invalidCases = [
       {

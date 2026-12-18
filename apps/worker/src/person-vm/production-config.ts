@@ -382,8 +382,8 @@ const configuration = z
 
 export type ProductionHostConfiguration = z.infer<typeof configuration>;
 export type SealedIndustryVmPolicy = z.infer<typeof industryVm>;
-export function parseSealedIndustryLaunch(value: unknown) {
-  return industryVm.optional().parse(value);
+export function parseSealedAccountLaunch(value: unknown) {
+  return configuration.shape.native.shape.accountLaunch.parse(value);
 }
 export class ProductionHostConfigurationUnavailable extends Error {
   constructor() {

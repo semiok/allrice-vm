@@ -708,12 +708,45 @@ export async function readSealedPersonVmReleaseStorage(
           policy: z.object({ physicalBytes: z.unknown().optional() }),
         })
         .optional(),
+      lifecycle: z.object({
+        hostVmBudgetMiB: z
+          .int()
+          .min(4096 + 512)
+          .optional(),
+      }),
       native: z.object({
+        binary: z.string(),
+        libkrunfw: z.string(),
+        agentd: z.string(),
+        rootDiskGiB: z.int().positive(),
+        socketRoot: z.string(),
         image: z.string(),
+        publicImageCache: z
+          .object({
+            directory: z.string(),
+            manifestSha256: z.string(),
+          })
+          .optional(),
         accountLaunch: z
           .object({
             artifactRoot: z.string(),
             probeSha256: z.string(),
+            workTemplate: z.object({
+              path: z.string(),
+              sha256: z.string(),
+            }),
+            imageProof: z
+              .object({
+                manifestJson: z
+                  .string()
+                  .min(1)
+                  .max(2 * 1024 ** 2),
+                configJson: z
+                  .string()
+                  .min(1)
+                  .max(2 * 1024 ** 2),
+              })
+              .optional(),
             industryVm: z.unknown().optional(),
           })
           .optional(),

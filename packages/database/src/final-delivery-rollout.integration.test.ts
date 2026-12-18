@@ -1,6 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { EmployeeRuntimePackage } from '@allrice/contracts';
+import {
+  DSH_INSTALLED_DISTRIBUTION,
+  type EmployeeRuntimePackage,
+} from '@allrice/contracts';
 import * as client from './core/client.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
 import { createRunAuthorityFixture } from './run-authority.fixture.ts';
@@ -12,6 +15,7 @@ import {
   sendChatMessage,
 } from './workspace/service.ts';
 import { nativeRootDigest } from './conversation/native-root-origin.ts';
+import { inspectNativeContextCompatibility } from './conversation/native-context-compatibility.ts';
 import { selectCheckedFinalDeliveryArtifact } from './final-delivery-rollout.ts';
 
 const suite =
@@ -117,6 +121,7 @@ suite(
         basis?: string;
         digest?: string;
         owner?: string;
+        storageNamespace?: string;
       } = {},
     ) {
       const [birth] =
@@ -126,7 +131,7 @@ suite(
       await fixture.db`insert into allrice_native_session_bindings
       (native_session_id,organization_id,workspace_id,owner_id,context_kind,context_id,storage_context_key,storage_namespace,
        artifact_id,artifact_manifest_digest,distribution_generation,profile_id,first_run_id,first_job_id,first_attempt,binding_basis,root_origin_digest)
-      values(${'dsh-' + f.chat},${f.org},${f.workspace},${overrides.owner ?? f.user},'chat',${f.chat},${f.chat},'/isolated-retained/sessions',
+      values(${'dsh-' + f.chat},${f.org},${f.workspace},${overrides.owner ?? f.user},'chat',${f.chat},${f.chat},${overrides.storageNamespace ?? '/isolated-retained/sessions'},
         ${artifact},${artifact},${birth!.native_root_origin.distributionGeneration},'restricted',${f.rootRunId},${f.worker.jobId},1,
         ${overrides.basis ?? 'business_root_origin'},${overrides.basis === 'approved_compatibility_reader' ? null : (overrides.digest ?? nativeRootDigest(birth!.native_root_origin))})`;
     }
@@ -224,14 +229,38 @@ suite(
       async (kind) => {
         const f = await subject();
         const other = kind === 'owner' ? await subject() : undefined;
+        const census = () =>
+          inspectNativeContextCompatibility(
+            {
+              generation: DSH_INSTALLED_DISTRIBUTION.generation,
+              storageRoots: ['/isolated-retained'],
+            },
+            fixture.db,
+          );
+        const before = kind === 'basis' ? await census() : undefined;
         await pin(
           f,
           kind === 'basis'
-            ? { basis: 'approved_compatibility_reader' }
+            ? {
+                basis: 'approved_compatibility_reader',
+                storageNamespace: [
+                  '/isolated-retained',
+                  f.org,
+                  f.workspace,
+                  f.user,
+                  f.chat,
+                  'sessions',
+                ].join('/'),
+              }
             : kind === 'digest'
               ? { digest: 'sha256:' + 'c'.repeat(64) }
               : { owner: other!.user },
         );
+        if (before) {
+          expect((await census()).incompatiblePins).toBe(
+            before.incompatiblePins + 1,
+          );
+        }
         await expect(send(f)).rejects.toThrow(
           'FINAL_DELIVERY_NATIVE_ORIGIN_CONFLICT',
         );

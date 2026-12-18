@@ -40,12 +40,16 @@ import {
   ACCOUNT_WORK_DISK_NAME,
   ApfsPersonVmDisk,
   FilePersonVmKeyStore,
+  assertLaunchImagePlatform,
+  checkedPublicImageCache,
+  createAccountWorkDiskProvisioner,
   createRetainedGuestArtifactVerifier,
   readRetainedLegacyPersonVmRootDisk,
+  readRetainedMicrosandboxConfiguration,
   readPersonVmWorkDiskFile,
 } from '@allrice/person-vm';
 import {
-  parseSealedIndustryLaunch,
+  parseSealedAccountLaunch,
   productionPlatformMemoryMiB,
 } from '../person-vm/production-config.js';
 import { createProductionLaunchProfiles } from '../person-vm/production-launch-profile.js';
@@ -90,6 +94,17 @@ const queueOwner = receiptOwner.extend({
   employeeInstanceId: z.uuid(),
   threadId: z.uuid(),
 });
+const nativeQueuePrincipal = z.object({
+  kind: z.literal('allrice-d-entry'),
+  identity: queueOwner,
+  scopeId: z.uuid().optional(),
+});
+const checkpointSource = z.object({
+  operation: z.enum(['dispatch', 'resume']),
+  attemptId: z.uuid(),
+  messageId: receiptId,
+  cursor: receiptCursor,
+});
 const receiptSchema = z.discriminatedUnion('kind', [
   z.object({
     kind: z.literal('fence'),
@@ -105,6 +120,9 @@ const receiptSchema = z.discriminatedUnion('kind', [
     source: z.enum(['prompt', 'schedule', 'delegation']),
     requestId: receiptId,
     scopeId: z.uuid().nullable(),
+    operation: z.enum(['dispatch', 'resume']),
+    resumeEvidence: z.boolean().nullable(),
+    checkpointSource: checkpointSource.nullable(),
   }),
   z.object({
     kind: z.literal('steer'),
@@ -194,13 +212,27 @@ function checkNativeReceipts(
         : fact.kind === 'steer'
           ? 'prompt'
           : 'recovery';
+    const checkpoint = fact.kind === 'queue' ? fact.checkpointSource : null;
+    const checkpointScope =
+      checkpoint?.operation === 'dispatch' ? checkpoint.attemptId : undefined;
+    if (
+      fact.kind === 'queue' &&
+      fact.operation === 'resume' &&
+      (!fact.resumeEvidence ||
+        (checkpoint &&
+          (checkpoint.messageId !== fact.id ||
+            checkpoint.cursor !== fact.cursor ||
+            (fact.scopeId &&
+              checkpointScope &&
+              fact.scopeId !== checkpointScope))))
+    )
+      throw Error('native_history_resume_receipt');
+    const scopeId =
+      fact.kind === 'fence' ? undefined : (fact.scopeId ?? checkpointScope);
     const wanted =
       fact.kind === 'fence'
         ? {}
-        : {
-            requestId: fact.requestId,
-            ...(fact.scopeId && { scopeId: fact.scopeId }),
-          };
+        : { requestId: fact.requestId, ...(scopeId && { scopeId }) };
     const acceptance = findAcceptance({
       source,
       messageId: fact.id,
@@ -224,6 +256,23 @@ function checkNativeReceipts(
           ? 'native_history_steer_receipt'
           : 'native_history_receipt',
       );
+    const nativeSource = acceptance?.message.source;
+    if (nativeSource?.kind === 'user') {
+      const principal = nativeQueuePrincipal.safeParse(
+        'principal' in nativeSource ? nativeSource.principal : undefined,
+      );
+      if (
+        !principal.success ||
+        (fact.kind === 'queue' &&
+          fact.source === 'prompt' &&
+          !principal.data.scopeId) ||
+        Object.entries(principal.data.identity).some(
+          ([key, value]) =>
+            session[key as keyof typeof principal.data.identity] !== value,
+        )
+      )
+        throw Error('native_history_principal');
+    }
   }
 }
 
@@ -524,6 +573,8 @@ async function checkVmSnapshot(
     let guestArtifactId: string | undefined;
     if (candidate) {
       const signal = AbortSignal.timeout(180_000);
+      if (session.lane === 'account')
+        await candidate.verifyWorkTemplate(signal);
       const workProof =
         phase === 'stopped'
           ? await verifyActualVmStorage(
@@ -533,6 +584,7 @@ async function checkVmSnapshot(
               tier,
               originalMount,
               work.data,
+              candidate.microsandboxConfiguration(session),
               signal,
             )
           : work.success
@@ -586,6 +638,7 @@ export async function verifyActualVmStorage(
   tier: 'warm' | 'cold',
   originalMount: string,
   work: WorkDiskReference | undefined,
+  configuration: Parameters<typeof readRetainedMicrosandboxConfiguration>[3],
   signal: AbortSignal,
   executable?: string,
 ) {
@@ -598,6 +651,15 @@ export async function verifyActualVmStorage(
         image.device !== vm.sourceImage.device
       )
         throw Error('vm_work_disk_backing');
+      await readRetainedMicrosandboxConfiguration(
+        vm,
+        mount,
+        originalMount,
+        configuration,
+        true,
+      ).catch((error: unknown) => {
+        throw Error(releaseFailure(error, 'vm_retained_configuration'));
+      });
       const ref = join(mount, 'microsandbox/allrice-readonly-dsh.json');
       const stat = await checkedStat(ref);
       if (
@@ -994,11 +1056,10 @@ async function readCandidateVm(artifactId: string, release: ReleaseSource) {
   const approved = currentDshNativeControlArtifact();
   if (approved.artifactId !== artifactId || approved.root !== release.root)
     throw Error('vm_candidate_artifact');
-  const { disk, native, memory } = await readSealedPersonVmReleaseStorage(
-    release,
-  ).catch(() => {
-    throw Error('vm_candidate_build_identity');
-  });
+  const { disk, native, memory, lifecycle } =
+    await readSealedPersonVmReleaseStorage(release).catch(() => {
+      throw Error('vm_candidate_build_identity');
+    });
   if (
     ![disk.root, disk.keyRoot].every(
       (path) => isAbsolute(path) && resolve(path) === path,
@@ -1008,21 +1069,64 @@ async function readCandidateVm(artifactId: string, release: ReleaseSource) {
   await access(releaseExt4Reader, constants.X_OK).catch(() => {
     throw Error('vm_work_disk_reader_unavailable');
   });
-  const launch = native.accountLaunch && {
-    artifactRoot: native.accountLaunch.artifactRoot,
-    probeSha256: native.accountLaunch.probeSha256,
-    resolveProfile: createProductionLaunchProfiles(
-      native.image,
-      productionPlatformMemoryMiB(memory?.policy.physicalBytes),
-      parseSealedIndustryLaunch(native.accountLaunch.industryVm),
-    ).resolve,
+  const accountLaunch = parseSealedAccountLaunch(native.accountLaunch);
+  const platformMemory = productionPlatformMemoryMiB(
+    memory?.policy.physicalBytes,
+  );
+  const profiles = createProductionLaunchProfiles(
+    native.image,
+    platformMemory,
+    accountLaunch?.industryVm,
+  );
+  const launch = accountLaunch && {
+    artifactRoot: accountLaunch.artifactRoot,
+    probeSha256: accountLaunch.probeSha256,
+    resolveProfile: profiles.resolve,
   };
+  const disks = new ApfsPersonVmDisk({
+    ...disk,
+    keys: new FilePersonVmKeyStore(disk.keyRoot),
+  });
+  const accountWork =
+    accountLaunch &&
+    createAccountWorkDiskProvisioner(
+      disks,
+      accountLaunch.workTemplate,
+      disk.capacityGiB * 1024 ** 3,
+    );
+  let workTemplateVerified = false;
   return {
     root: disk.root,
-    disk: new ApfsPersonVmDisk({
-      ...disk,
-      keys: new FilePersonVmKeyStore(disk.keyRoot),
-    }),
+    disk: disks,
+    async verifyWorkTemplate(signal: AbortSignal) {
+      if (!accountWork) throw Error('vm_work_disk_template');
+      if (workTemplateVerified) return;
+      try {
+        if (native.publicImageCache)
+          checkedPublicImageCache(native.publicImageCache, native.image);
+        else
+          assertLaunchImagePlatform(
+            profiles.platform,
+            accountLaunch?.imageProof,
+          );
+      } catch {
+        throw Error('vm_candidate_image_identity');
+      }
+      await accountWork.verifyTemplate(signal).catch((error: unknown) => {
+        throw Error(releaseFailure(error, 'vm_work_disk_template'));
+      });
+      workTemplateVerified = true;
+    },
+    microsandboxConfiguration(session: DEntrySession) {
+      return {
+        ...native,
+        memoryMiB:
+          session.lane === 'account'
+            ? profiles.resolve(session.organizationId).memoryMiB
+            : platformMemory,
+        restartMemoryEnabled: lifecycle.hostVmBudgetMiB !== undefined,
+      };
+    },
     verifyGuest: createRetainedGuestArtifactVerifier({
       image: native.image,
       directory: native.readonlyDshDirectory,
@@ -1123,21 +1227,25 @@ export async function checkNativeReleaseCandidate(
     options,
   );
   const unconfirmed = contexts.dEntryUnconfirmed;
-  if (dEntry.incompatible || unconfirmed.length) {
+  const orphanedReceipts = contexts.dEntryOrphanedReceipts;
+  if (dEntry.incompatible || unconfirmed.length || orphanedReceipts.length) {
     const first = dEntry.sessions.find(
       ({ status }) => status !== 'compatible' && status !== 'purged_vm',
     );
     const detail = first
       ? `${first.status} ${first.vmId}/${first.nativeSessionId}`
-      : `unconfirmed_creation ${unconfirmed[0]!.vm_id}/${unconfirmed[0]!.thread_id}`;
+      : unconfirmed[0]
+        ? `unconfirmed_creation ${unconfirmed[0].vm_id}/${unconfirmed[0].thread_id}`
+        : `native_receipt_origin_missing ${orphanedReceipts[0]!.vm_id}/${orphanedReceipts[0]!.id}`;
     throw Error(
-      `DSH_NATIVE_D_ENTRY_INCOMPATIBLE [${dEntry.incompatible + unconfirmed.length} affected, ${detail}]\n` +
+      `DSH_NATIVE_D_ENTRY_INCOMPATIBLE [${dEntry.incompatible + unconfirmed.length + orphanedReceipts.length} affected, ${detail}]\n` +
         JSON.stringify({
           ...dEntry,
           sessions: dEntry.sessions.filter(
             ({ status }) => status !== 'compatible',
           ),
           unconfirmed,
+          orphanedReceipts,
         }),
     );
   }

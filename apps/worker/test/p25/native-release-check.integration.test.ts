@@ -39,7 +39,11 @@ import {
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import { descriptorOf } from '@deepseek-ai/dsh-storage-domain';
 import { workspaceDomainSpec } from '@deepseek-ai/dsh-workspace';
-import { ApfsPersonVmDisk, FilePersonVmKeyStore } from '@allrice/person-vm';
+import {
+  ApfsPersonVmDisk,
+  FilePersonVmKeyStore,
+  MicrosandboxPersonVm,
+} from '@allrice/person-vm';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import {
   runtimeTaskFixture,
@@ -189,9 +193,31 @@ it.skipIf(
       capacityGiB: 1,
     });
     const signal = AbortSignal.timeout(90_000);
+    let socketRoot: string | undefined;
     try {
+      socketRoot = await mkdtemp('/tmp/m');
+      const configuration = {
+        binary: '/fixture/msb',
+        libkrunfw: '/fixture/libkrunfw',
+        agentd: '/fixture/agentd',
+        socketRoot,
+        rootDiskGiB: 8,
+        memoryMiB: 4096,
+        restartMemoryEnabled: false,
+      };
+      const native = new MicrosandboxPersonVm({
+        ...configuration,
+        image: 'docker.io/library/node@sha256:' + 'c'.repeat(64),
+        runner: async () => 'msb 0.7.16',
+      });
       await disks.create(ref, signal);
       const originalMount = await disks.attach(ref, signal);
+      await native.prepare(
+        { ...id, instanceId: randomUUID(), leaseEpoch: 1 },
+        originalMount,
+        signal,
+      );
+      const configPath = join(originalMount, 'msb-config.json');
       const volume = await disks.inspectMount(ref, signal);
       if (volume.state !== 'attached' || !volume.imageReceipt)
         throw Error('Missing fixture disk custody');
@@ -298,6 +324,7 @@ it.skipIf(
           ref.tier,
           originalMount,
           lane === 'account' ? work : undefined,
+          configuration,
           signal,
           debugfs,
         );
@@ -310,6 +337,28 @@ it.skipIf(
       expect((await disks.inspectMount(ref, signal)).state).toBe('absent');
 
       await disks.attach(ref, signal);
+      await chmod(configPath, 0o644);
+      await disks.detach(ref, signal);
+      await expect(check('account')).rejects.toThrow(
+        'vm_retained_configuration',
+      );
+      expect((await disks.inspectMount(ref, signal)).state).toBe('absent');
+
+      await disks.attach(ref, signal);
+      await chmod(configPath, 0o600);
+      const config = await readFile(configPath, 'utf8');
+      await writeFile(
+        configPath,
+        config.replace('/fixture/msb', '/fixture/other'),
+      );
+      await disks.detach(ref, signal);
+      await expect(check('legacy')).rejects.toThrow(
+        'vm_retained_configuration',
+      );
+      expect((await disks.inspectMount(ref, signal)).state).toBe('absent');
+
+      await disks.attach(ref, signal);
+      await writeFile(configPath, config);
       await chmod(accountPath, 0o644);
       await writeFile(journalState, JSON.stringify({ ...state, layers: [] }));
       await disks.detach(ref, signal);
@@ -321,6 +370,7 @@ it.skipIf(
       await disks.detach(ref, cleanup);
       await disks.verifyOffline(ref, cleanup);
       await rm(root, { recursive: true, force: true });
+      if (socketRoot) await rm(socketRoot, { recursive: true, force: true });
     }
   },
   120_000,
@@ -854,6 +904,13 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
         await writeWorkspace(false);
         const promptScope = randomUUID();
         const promptRequest = randomUUID();
+        const messageIdentity = {
+          organizationId: f.org,
+          workspaceId: f.workspace,
+          personId: f.user,
+          employeeInstanceId: employee.id,
+          threadId: thread.id,
+        };
         const message = createUserMessage({
           content: [
             {
@@ -864,7 +921,11 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           source: {
             kind: 'user',
             rpcId: promptRequest,
-            principal: { kind: 'allrice-d-entry', scopeId: promptScope },
+            principal: {
+              kind: 'allrice-d-entry',
+              scopeId: promptScope,
+              identity: messageIdentity,
+            },
           } as Parameters<typeof createUserMessage>[0]['source'],
         });
         const ctx = new Context();
@@ -1171,23 +1232,72 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             'native_history_scope',
           );
           await db`update allrice_d_entry_task_queue set organization_id=${f.org} where id=${ordinary}`;
+          await db`update allrice_d_entry_task_queue set native_session_id=${randomUUID()} where id=${ordinary}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_receipt_origin_missing',
+          );
+          await db`update allrice_d_entry_task_queue set native_session_id=${root.nativeSessionId} where id=${ordinary}`;
 
           const steerRequest = randomUUID();
-          const steerMessage = (steerTargetMessageId: string) =>
+          const wrongSteerRequest = randomUUID();
+          const ambiguousSteerRequest = randomUUID();
+          const steerMessage = (
+            steerTargetMessageId: string,
+            requestId: string,
+          ) =>
             createUserMessage({
               content: [{ type: 'text', text: 'An admitted steer.' }],
               source: {
                 kind: 'user',
-                rpcId: steerRequest,
+                rpcId: requestId,
                 principal: {
                   kind: 'allrice-d-entry',
                   scopeId: attemptId,
                   steerTargetMessageId,
+                  identity: messageIdentity,
                 },
               } as Parameters<typeof createUserMessage>[0]['source'],
             });
-          const rightTarget = steerMessage(message.id);
-          const wrongTarget = steerMessage(randomUUID());
+          const rightTarget = steerMessage(message.id, steerRequest);
+          const wrongTarget = steerMessage(randomUUID(), wrongSteerRequest);
+          const ambiguousSteers = [
+            steerMessage(message.id, ambiguousSteerRequest),
+            steerMessage(message.id, ambiguousSteerRequest),
+          ];
+          const unmatchedPrincipals = [
+            undefined,
+            ...Object.keys(messageIdentity).map((field) => ({
+              ...messageIdentity,
+              [field]: randomUUID(),
+            })),
+          ].map((identity, index) => {
+            const requestId = randomUUID();
+            const scopeId = randomUUID();
+            return {
+              requestId,
+              scopeId,
+              cursor: 6 + index,
+              input: createUserMessage({
+                content: [
+                  {
+                    type: 'text',
+                    text: 'An acceptance with mismatched source.',
+                  },
+                ],
+                source: {
+                  kind: 'user',
+                  rpcId: requestId,
+                  principal: {
+                    kind: 'allrice-d-entry',
+                    scopeId,
+                    ...(identity && { identity }),
+                  },
+                } as Parameters<typeof createUserMessage>[0]['source'],
+              }),
+            };
+          });
+          const repeatedCursor =
+            6 + unmatchedPrincipals.length + ambiguousSteers.length;
           const steering = new Context();
           try {
             await steering.plugin(persistence, { root: readerRoot }).await();
@@ -1210,6 +1320,43 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
                 },
               })),
             );
+            await writer.append(
+              unmatchedPrincipals.map(({ cursor, input }) => ({
+                type: 'agent/inbox/spliced' as const,
+                seq: SessionSeq(cursor),
+                time: Date.now(),
+                data: {
+                  target: 'next-turn' as const,
+                  start: 0,
+                  inserted: [input],
+                },
+              })),
+            );
+            await writer.append(
+              ambiguousSteers.map((input, index) => ({
+                type: 'agent/inbox/spliced' as const,
+                seq: SessionSeq(6 + unmatchedPrincipals.length + index),
+                time: Date.now(),
+                data: {
+                  target: 'next-step' as const,
+                  start: index,
+                  inserted: [input],
+                },
+              })),
+            );
+            await writer.append([
+              {
+                type: 'agent/inbox/spliced',
+                seq: SessionSeq(repeatedCursor),
+                time: Date.now(),
+                data: {
+                  target: 'next-turn',
+                  start: unmatchedPrincipals.length,
+                  removedCount: 1,
+                  inserted: [message],
+                },
+              },
+            ]);
             await writer.flush();
           } finally {
             await steering.fiber.dispose();
@@ -1222,6 +1369,20 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             db.json({
               steeredInto: { messageId: id, cursor, taskId: ordinary },
             });
+          const admitSteer = (
+            requestId: string,
+          ) => db`update allrice_d_entry_task_queue
+            set input=${db.json({
+              admittedSteers: [
+                {
+                  taskId: steer,
+                  requestId,
+                  scopeId: attemptId,
+                  loginSessionId: context.sessionId,
+                },
+              ],
+            })} where id=${ordinary}`;
+          await admitSteer(steerRequest);
           await db`insert into allrice_d_entry_task_queue
             (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
              thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state,
@@ -1232,12 +1393,84 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
             2,
           );
-          await db`update allrice_d_entry_task_queue set input=${steeredInto(5, wrongTarget.id)},
+          await db`update allrice_d_entry_task_queue set input='{}' where id=${ordinary}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_steer_receipt',
+          );
+          await admitSteer(wrongSteerRequest);
+          await db`update allrice_d_entry_task_queue set request_id=${wrongSteerRequest},input=${steeredInto(5, wrongTarget.id)},
             native_cursor=5,native_message_id=${wrongTarget.id} where id=${steer}`;
           await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
             'native_history_steer_receipt',
           );
-          await db`delete from allrice_d_entry_task_queue where id in (${steer},${ordinary})`;
+          const ambiguityCursor = 6 + unmatchedPrincipals.length;
+          await admitSteer(ambiguousSteerRequest);
+          await db`update allrice_d_entry_task_queue
+            set request_id=${ambiguousSteerRequest},
+              input=${steeredInto(ambiguityCursor, ambiguousSteers[0]!.id)},
+              native_cursor=${ambiguityCursor},native_message_id=${ambiguousSteers[0]!.id} where id=${steer}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_steer_receipt',
+          );
+          await db`delete from allrice_d_entry_task_queue where id=${steer}`;
+          const resumeAttempt = randomUUID();
+          const checkpoint = {
+            checkpointId: '1'.repeat(64),
+            evidenceId: message.id,
+            source: {
+              operation: 'dispatch' as const,
+              attemptId: promptScope,
+              generation: hostGeneration,
+              instanceId,
+              leaseEpoch: 1,
+              receiptId: message.id,
+              messageId: message.id,
+              cursor: 0,
+            },
+          };
+          await db`insert into allrice_d_entry_account_execution_fences
+            (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
+            values (${f.user},${f.org},${ordinary},${hostGeneration},${vmId},${root.nativeSessionId},'dispatching',${message.id},0)`;
+          await db`update allrice_d_entry_task_queue set state='uncertain',native_attempt_id=${resumeAttempt},
+            claim_id=${resumeAttempt},claim_instance_id=${instanceId},claim_epoch=1,claim_generation=${hostGeneration},
+            native_operation='resume',native_receipt_id=null,native_message_id=null,native_cursor=null,
+            checkpoint=${db.json(checkpoint)} where id=${ordinary}`;
+          expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
+            2,
+          );
+          await db`update allrice_d_entry_task_queue set checkpoint=${db.json({
+            ...checkpoint,
+            source: { ...checkpoint.source, attemptId: resumeAttempt },
+          })} where id=${ordinary}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_receipt',
+          );
+          await db`update allrice_d_entry_task_queue set state='succeeded',native_receipt_id=${message.id},
+            claim_id=null,claim_instance_id=null,claim_epoch=null,claim_generation=null,
+            native_message_id=${message.id},native_cursor=0,checkpoint=null where id=${ordinary}`;
+          await db`update allrice_d_entry_account_execution_fences set stage='finished' where execution_id=${ordinary}`;
+          expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
+            2,
+          );
+          await db`update allrice_d_entry_account_execution_fences set cursor=1 where execution_id=${ordinary}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_resume_receipt',
+          );
+          await db`delete from allrice_d_entry_account_execution_fences where execution_id=${ordinary}`;
+          await db`update allrice_d_entry_task_queue set native_operation='dispatch' where id=${ordinary}`;
+          for (const {
+            requestId,
+            scopeId,
+            cursor,
+            input,
+          } of unmatchedPrincipals) {
+            await db`update allrice_d_entry_task_queue set request_id=${requestId},native_attempt_id=${scopeId},
+              native_cursor=${cursor},native_message_id=${input.id} where id=${ordinary}`;
+            await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+              'native_history_principal',
+            );
+          }
+          await db`delete from allrice_d_entry_task_queue where id=${ordinary}`;
           await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
           await writeWorkspace(true);
           await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
@@ -1328,7 +1561,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             await writer.append([
               {
                 type: 'turn/start',
-                seq: SessionSeq(6),
+                seq: SessionSeq(repeatedCursor + 1),
                 time: Date.now(),
                 data: { turn: 2 },
               },
@@ -1360,6 +1593,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           );
         } finally {
           launch.mockRestore();
+          await db`delete from allrice_d_entry_task_queue where thread_id=${thread.id} and vm_id=${vmId}`;
           await db`delete from allrice_chat_sessions where id=${thread.id}`;
         }
       },

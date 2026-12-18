@@ -35,6 +35,7 @@ import { getDatabase, withDatabaseShortRead } from './core/client.ts';
 import { DataAccessError } from './data.ts';
 import type { subscribeDEntryScopedChanges } from './d-entry-authority.ts';
 import { dEntrySessionTitleChannel } from './d-entry-authority-channel.ts';
+import { nativePromptAccepted } from './d-entry-first-prompt.ts';
 import {
   accountThreadOnPurgedPriorDisk,
   requireDEntryNativeIdentity,
@@ -501,6 +502,11 @@ export async function inspectDEntryNativeSessions(
 ) {
   const queueOwner = tx`jsonb_build_object('organizationId',q.organization_id,'personId',q.person_id,
     'workspaceId',q.workspace_id,'employeeInstanceId',q.employee_instance_id,'threadId',q.thread_id)`;
+  // The resumed ticket keeps its original inbox acceptance in the
+  // checkpoint until the resume ACK is committed. The armed fence records
+  // that same message and cursor both before and after the ACK.
+  const queueMessage = tx`coalesce(q.native_message_id,q.checkpoint#>>'{source,messageId}')`;
+  const queueCursor = tx`coalesce(to_jsonb(q.native_cursor),q.checkpoint#>'{source,cursor}')`;
   const accepted = [
     ...(hasExecutionFences
       ? [
@@ -516,16 +522,34 @@ export async function inspectDEntryNativeSessions(
           tx`
       select q.vm_id,q.native_session_id,
         jsonb_build_object('kind',case when q.input ? 'steeredInto' then 'steer' else 'queue' end,
-          'id',q.native_message_id,'cursor',q.native_cursor,
+          'id',${queueMessage},'cursor',${queueCursor},
           'owner',${queueOwner},
           'source',q.source,'requestId',q.request_id,
+          'operation',q.native_operation,
+          'resumeEvidence',case when q.native_operation='resume' then
+            ${
+              hasExecutionFences
+                ? tx`coalesce(original.message_id=${queueMessage}
+              and to_jsonb(original.cursor)=${queueCursor},false)`
+                : tx`false`
+            } end,
+          'checkpointSource',case when q.native_operation='resume' then q.checkpoint->'source' end,
           'scopeId',case when q.input ? 'steeredInto'
             or (q.source='prompt' and q.native_operation='dispatch') then q.native_attempt_id::text
             when q.source='delegation' then q.input->>'nativeDispatchScopeId' end,
           'targetMessageId',case when q.input->'steeredInto' @> jsonb_build_object(
             'messageId',q.native_message_id,'cursor',q.native_cursor)
-            then target.native_message_id end) as fact
+            then coalesce(target.native_message_id,target.checkpoint#>>'{source,messageId}') end) as fact
       from allrice_d_entry_task_queue q
+      ${
+        hasExecutionFences
+          ? tx`left join allrice_d_entry_account_execution_fences original
+        on q.native_operation='resume' and original.execution_id=q.id
+        and original.generation=q.native_generation and original.person_id=q.person_id
+        and original.organization_id=q.organization_id and original.vm_id=q.vm_id
+        and original.native_session_id=q.native_session_id`
+          : tx``
+      }
       left join allrice_d_entry_task_queue target
         on target.id=case when pg_input_is_valid(q.input#>>'{steeredInto,taskId}','uuid')
           then (q.input#>>'{steeredInto,taskId}')::uuid end
@@ -534,7 +558,12 @@ export async function inspectDEntryNativeSessions(
         and target.workspace_id=q.workspace_id and target.employee_instance_id=q.employee_instance_id
         and target.thread_id=q.thread_id and target.vm_id=q.vm_id
         and target.native_session_id=q.native_session_id
-      where q.native_message_id is not null and q.source<>'goal'
+        and target.input @> jsonb_build_object('admittedSteers',jsonb_build_array(
+          jsonb_build_object('taskId',q.id,'requestId',q.request_id,
+            'scopeId',q.native_attempt_id,'loginSessionId',q.login_session_id)))
+      where q.source<>'goal' and (q.native_message_id is not null
+        or (q.native_operation='resume' and (q.checkpoint is not null
+          ${hasExecutionFences ? tx`or original.message_id is not null` : tx``})))
       union all
       select q.vm_id,q.native_session_id,
         jsonb_build_object('kind','goal','executionId',q.id,'round',r.value,'owner',${queueOwner}) as fact
@@ -728,6 +757,59 @@ export async function inspectDEntryLegacyRoots(tx: TransactionSql) {
       },
     };
   });
+}
+
+/** A retained accepted task must have a scoped Root even when its receipt
+ * has already reached a terminal state. Report missing owners in one query. */
+export async function inspectOrphanedDEntryReceipts(
+  tx: TransactionSql,
+  hasExecutionFences: boolean,
+) {
+  return tx<
+    {
+      id: string;
+      vm_id: string;
+      native_session_id: string;
+      thread_id: string;
+      organization_id: string;
+      workspace_id: string;
+      employee_instance_id: string;
+      person_id: string;
+    }[]
+  >`
+    select q.id,q.vm_id,q.native_session_id,q.thread_id,q.organization_id,
+           q.workspace_id,q.employee_instance_id,q.person_id
+    from allrice_d_entry_task_queue q
+    where (q.native_message_id is not null
+      or (q.native_operation='resume' and q.checkpoint is not null)
+      ${hasExecutionFences ? tx`or ${nativePromptAccepted(tx)}` : tx``}
+      or (case when jsonb_typeof(q.input#>'{goal,rounds}')='array'
+        then jsonb_array_length(q.input#>'{goal,rounds}')>0 else false end))
+      and not exists (
+        select 1 from allrice_d_entry_employee_sessions n
+        where n.vm_id=q.vm_id and n.native_session_id=q.native_session_id
+          and n.organization_id=q.organization_id and n.person_id=q.person_id
+          and n.workspace_id=q.workspace_id and n.thread_id=q.thread_id
+          and n.employee_instance_id=q.employee_instance_id
+          and n.parent_native_session_id is null
+      )
+      and not (
+        not exists (
+          select 1 from person_virtual_machines v where v.vm_id=q.vm_id
+            and v.organization_id=q.organization_id and v.person_id=q.person_id
+            and v.disk_retained and v.phase<>'deleted'
+        ) and exists (
+          select 1 from person_vm_audit a where a.vm_id=q.vm_id
+            and a.organization_id=q.organization_id and a.person_id=q.person_id
+            and a.action='delete-disk' and a.result='succeeded'
+          union all
+          select 1 from allrice_audit_events a where a.resource_id=q.vm_id
+            and a.organization_id=q.organization_id and a.resource_type='person_vm'
+            and a.action='person_vm.platform.purge-disk.succeeded'
+            and a.metadata @> jsonb_build_object('personId',q.person_id::text)
+        )
+      )
+    order by q.id`;
 }
 
 export async function inspectUnconfirmedDEntryRoots(

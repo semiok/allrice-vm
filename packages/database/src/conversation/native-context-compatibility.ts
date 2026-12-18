@@ -12,6 +12,7 @@ import {
 import {
   inspectDEntryNativeSessions,
   inspectDEntryLegacyRoots,
+  inspectOrphanedDEntryReceipts,
   inspectUnconfirmedDEntryRoots,
 } from '../d-entry-native-root.ts';
 
@@ -101,6 +102,7 @@ export async function inspectNativeContextCompatibility(
       {
         generation: string;
         origin: unknown;
+        origin_scope_matches: boolean;
         profile_id: 'restricted' | 'technical';
         basis: string;
         origin_digest: string | null;
@@ -114,6 +116,14 @@ export async function inspectNativeContextCompatibility(
     >`
       select b.distribution_generation as generation, b.profile_id,
         coalesce(c.native_root_origin, t.native_root_origin, p.native_root_origin) as origin,
+        coalesce(case b.context_kind
+          when 'chat' then c.organization_id=b.organization_id and c.workspace_id=b.workspace_id and c.owner_id=b.owner_id
+          when 'platform_technical' then t.organization_id=b.organization_id
+            and t.workspace_id=b.workspace_id and t.owner_id=b.owner_id
+          when 'platform_employee_test' then p.native_root_origin->>'schemaVersion' is distinct from '2'
+            or p.native_root_origin->'scope'=jsonb_build_object(
+              'organizationId',b.organization_id,'workspaceId',b.workspace_id,'ownerId',b.owner_id)
+          end, false) as origin_scope_matches,
         b.binding_basis as basis,b.root_origin_digest as origin_digest,b.context_kind,b.context_id,
         b.storage_context_key as storage_key,b.storage_namespace,
         jsonb_build_object('organizationId',b.organization_id,'workspaceId',b.workspace_id,
@@ -121,13 +131,8 @@ export async function inspectNativeContextCompatibility(
         b.artifact_id=b.artifact_manifest_digest as artifact_matches
       from allrice_native_session_bindings b
       left join allrice_chat_sessions c on b.context_kind='chat' and c.id=b.context_id
-        and c.organization_id=b.organization_id and c.workspace_id=b.workspace_id and c.owner_id=b.owner_id
       left join allrice_platform_technical_tasks t on b.context_kind='platform_technical' and t.id=b.context_id
-        and t.organization_id=b.organization_id and t.workspace_id=b.workspace_id and t.owner_id=b.owner_id
       left join allrice_platform_employee_test_runs p on b.context_kind='platform_employee_test' and p.id=b.context_id
-        and (p.native_root_origin->>'schemaVersion' is distinct from '2'
-          or p.native_root_origin->'scope' = jsonb_build_object(
-            'organizationId',b.organization_id,'workspaceId',b.workspace_id,'ownerId',b.owner_id))
       where ${live()}`;
     const dEntrySessions = schema?.account
       ? await inspectDEntryNativeSessions(
@@ -144,6 +149,10 @@ export async function inspectNativeContextCompatibility(
       !!schema?.account,
       !!schema?.legacy_root,
     );
+    const dEntryOrphanedReceipts =
+      schema?.account && schema.task_queue
+        ? await inspectOrphanedDEntryReceipts(tx, schema.execution_fences)
+        : [];
     const roots = [
       ...input.storageRoots,
       ...(input.employeePreviewRoot ? [input.employeePreviewRoot] : []),
@@ -217,7 +226,8 @@ export async function inspectNativeContextCompatibility(
           !compatible(pin.generation, pin.profile_id)
         )
           return true;
-        if (pin.basis === 'approved_compatibility_reader') return false;
+        if (pin.basis === 'approved_compatibility_reader')
+          return pin.origin !== null;
         const origin = NativeRootOriginSchema.safeParse(pin.origin);
         const expectedNamespace = (root: string) =>
           nativeSessionStorageNamespace(root, pin.scope);
@@ -233,6 +243,7 @@ export async function inspectNativeContextCompatibility(
           ) === pin.storage_namespace;
         return (
           pin.basis !== 'business_root_origin' ||
+          !pin.origin_scope_matches ||
           (!inRuntime && !inPreview) ||
           !origin.success ||
           origin.data.contextKind !== pin.context_kind ||
@@ -248,6 +259,7 @@ export async function inspectNativeContextCompatibility(
       dEntrySessions,
       dEntryLegacyRoots,
       dEntryUnconfirmed,
+      dEntryOrphanedReceipts,
     };
   });
 }

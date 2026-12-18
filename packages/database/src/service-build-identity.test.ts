@@ -159,8 +159,23 @@ it('seals the release CLI against its own candidate Worker and private VM storag
         keyRoot: join(root, 'keys'),
         capacityGiB: 10,
       },
+      lifecycle: { hostVmBudgetMiB: 8192 },
       native: {
+        binary: '/msb',
+        libkrunfw: '/libkrunfw',
+        agentd: '/agentd',
+        rootDiskGiB: 8,
+        socketRoot: '/tmp/ms',
         image: 'fixture',
+        accountLaunch: {
+          artifactRoot: '/account-artifacts',
+          probeSha256: 'f'.repeat(64),
+          workTemplate: {
+            path: '/account-artifacts/empty-work.ext4',
+            sha256: 'e'.repeat(64),
+          },
+          imageProof: { manifestJson: '{}', configJson: '{}' },
+        },
         readonlyDshDirectory: {
           descriptorPath: '/descriptor',
           hostDirectory: '/directory',
@@ -220,7 +235,22 @@ it('seals the release CLI against its own candidate Worker and private VM storag
     releaseSha: sourceSha,
     phase: 'stopped',
     stopped: true,
-    checked: { disk: { root: join(root, 'disks') } },
+    checked: {
+      disk: { root: join(root, 'disks') },
+      lifecycle: { hostVmBudgetMiB: 8192 },
+      native: {
+        binary: '/msb',
+        rootDiskGiB: 8,
+        socketRoot: '/tmp/ms',
+        accountLaunch: {
+          workTemplate: {
+            path: '/account-artifacts/empty-work.ext4',
+            sha256: 'e'.repeat(64),
+          },
+          imageProof: { manifestJson: '{}', configJson: '{}' },
+        },
+      },
+    },
   });
   expect(checked.checked).not.toHaveProperty('omittedScope');
   await writeFile(path, '{}');

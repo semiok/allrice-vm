@@ -305,6 +305,152 @@ type NativePaths = {
   upgrade?: PersonVmWebEndpointReceipt['upgrade'];
 };
 
+type RetainedMicrosandboxConfiguration = Readonly<{
+  binary: string;
+  libkrunfw: string;
+  agentd: string;
+  socketRoot: string;
+  rootDiskGiB: number;
+}>;
+
+function configurationBytes(
+  options: RetainedMicrosandboxConfiguration,
+  home: string,
+  target: string,
+  memoryMiB: number,
+) {
+  return JSON.stringify({
+    version: 1,
+    home,
+    allowed_backends: ['local'],
+    paths: {
+      msb: options.binary,
+      libkrunfw: options.libkrunfw,
+      agentd: options.agentd,
+      ...Object.fromEntries(
+        ['cache', 'sandboxes', 'volumes', 'snapshots', 'logs', 'secrets'].map(
+          (name) => [name, join(name === 'sandboxes' ? target : home, name)],
+        ),
+      ),
+    },
+    sandbox_defaults: {
+      cpus: 2,
+      memory_mib: memoryMiB,
+      oci: {
+        root_disk: {
+          kind: 'flat',
+          size_mib: options.rootDiskGiB * 1024,
+          clone: 'auto',
+        },
+      },
+    },
+  });
+}
+async function hasMicrosandboxSocketAlias(
+  socketRoot: string,
+  home: string,
+  target: string,
+) {
+  try {
+    const directory = await lstat(socketRoot);
+    if (!directory.isDirectory() || (directory.mode & 0o777) !== 0o700)
+      throw new PersonVmAccountAttestationFailed();
+    const alias = await lstat(home);
+    if (!alias.isSymbolicLink() || (await readlink(home)) !== target)
+      throw new PersonVmAccountAttestationFailed();
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return false;
+  }
+}
+
+/** Read the same configuration used for retained startup on the actual volume.
+ * An offline mount may have a different host path from the saved launch path. */
+export async function readRetainedMicrosandboxConfiguration(
+  binding: Pick<PersonVmBinding, 'vmId' | 'organizationId' | 'personId'>,
+  mount: string,
+  originalMount: string,
+  options: RetainedMicrosandboxConfiguration &
+    Readonly<{ memoryMiB: number; restartMemoryEnabled: boolean }>,
+  allowMissingSocketAlias = false,
+) {
+  const home = join(options.socketRoot, binding.vmId);
+  const target = join(originalMount, 'microsandbox');
+  const actualTarget = join(mount, 'microsandbox');
+  const paths: NativePaths = {
+    home,
+    userHome: join(mount, 'host-home'),
+    config: join(mount, 'msb-config.json'),
+  };
+  assertSocketHome(home);
+  for (const directory of [actualTarget, paths.userHome]) {
+    const stat = await lstat(directory);
+    if (!stat.isDirectory() || (stat.mode & 0o777) !== 0o700)
+      throw new PersonVmAccountAttestationFailed();
+  }
+  const hasAlias = await hasMicrosandboxSocketAlias(
+    options.socketRoot,
+    home,
+    target,
+  );
+  if (!hasAlias && !allowMissingSocketAlias)
+    throw new PersonVmError('PROVIDER_FAILED');
+  const config = await open(
+    paths.config,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const expected = configurationBytes(
+      options,
+      home,
+      target,
+      options.memoryMiB,
+    );
+    const stat = await config.stat();
+    if (
+      !stat.isFile() ||
+      (stat.mode & 0o777) !== 0o600 ||
+      stat.size >
+        Buffer.byteLength(
+          configurationBytes(
+            options,
+            home,
+            target,
+            PERSON_VM_LAUNCH_MEMORY_MAX_MIB,
+          ),
+        )
+    )
+      throw new PersonVmAccountAttestationFailed();
+    const saved = await config.readFile('utf8');
+    if (saved !== expected) {
+      // Preflight opens the retained CLI configuration read-only. For
+      // unsealed VMs, a memory change takes effect under startup reservation;
+      // for launch-sealed (v3/v4) VMs, tier changes still fail closed at
+      // readonlyArtifactReference() so the account disk stays intact for
+      // managed rebuild.
+      if (!options.restartMemoryEnabled)
+        throw new PersonVmAccountAttestationFailed();
+      let previous: unknown;
+      try {
+        previous = JSON.parse(saved)?.sandbox_defaults?.memory_mib;
+      } catch (cause) {
+        throw new PersonVmAccountAttestationFailed(cause);
+      }
+      const memory = PersonVmLaunchMemoryMiBSchema.safeParse(previous);
+      if (
+        !memory.success ||
+        saved !== configurationBytes(options, home, target, memory.data)
+      )
+        throw new PersonVmAccountAttestationFailed();
+    }
+  } finally {
+    await config.close();
+  }
+  paths.upgrade = await readWebUpgrade(actualTarget, binding, !hasAlias);
+  return { paths, hasAlias };
+}
+
 type AccountArtifactScope = {
   paths: NativePaths;
   scope: PersonVmStartingScope;
@@ -1344,51 +1490,11 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       ),
     ]);
   }
-  private configurationBytes(home: string, target: string, memoryMiB: number) {
-    return JSON.stringify({
-      version: 1,
-      home,
-      allowed_backends: ['local'],
-      paths: {
-        msb: this.options.binary,
-        libkrunfw: this.options.libkrunfw,
-        agentd: this.options.agentd,
-        ...Object.fromEntries(
-          ['cache', 'sandboxes', 'volumes', 'snapshots', 'logs', 'secrets'].map(
-            (name) => [name, join(name === 'sandboxes' ? target : home, name)],
-          ),
-        ),
-      },
-      sandbox_defaults: {
-        cpus: 2,
-        memory_mib: memoryMiB,
-        oci: {
-          root_disk: {
-            kind: 'flat',
-            size_mib: this.options.rootDiskGiB * 1024,
-            clone: 'auto',
-          },
-        },
-      },
-    });
-  }
-  private async hasSocketAlias(home: string, target: string) {
-    try {
-      const directory = await lstat(this.options.socketRoot);
-      if (!directory.isDirectory() || (directory.mode & 0o777) !== 0o700)
-        throw new PersonVmAccountAttestationFailed();
-      const alias = await lstat(home);
-      if (!alias.isSymbolicLink() || (await readlink(home)) !== target)
-        throw new PersonVmAccountAttestationFailed();
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      return false;
-    }
-  }
   private async ensureSocketAlias(home: string, target: string) {
     await privateDirectory(this.options.socketRoot);
-    if (!(await this.hasSocketAlias(home, target)))
+    if (
+      !(await hasMicrosandboxSocketAlias(this.options.socketRoot, home, target))
+    )
       await symlink(target, home, 'dir');
   }
   async prepare(binding: PersonVmBinding, mount: string, signal: AbortSignal) {
@@ -1403,9 +1509,13 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     await privateDirectory(userHome);
     await this.ensureSocketAlias(home, target);
     const config = join(mount, 'msb-config.json');
-    await writeFile(config, this.configurationBytes(home, target, memoryMiB), {
-      mode: 0o600,
-    });
+    await writeFile(
+      config,
+      configurationBytes(this.options, home, target, memoryMiB),
+      {
+        mode: 0o600,
+      },
+    );
     this.homes.set(binding.vmId, {
       home,
       config,
@@ -1421,76 +1531,22 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     mount: string,
     restoreSocketAlias = false,
   ) {
-    const home = join(this.options.socketRoot, binding.vmId);
-    const target = join(mount, 'microsandbox');
-    const paths: NativePaths = {
-      home,
-      userHome: join(mount, 'host-home'),
-      config: join(mount, 'msb-config.json'),
-    };
-    assertSocketHome(home);
-    for (const directory of [target, paths.userHome]) {
-      const stat = await lstat(directory);
-      if (!stat.isDirectory() || (stat.mode & 0o777) !== 0o700)
-        throw new PersonVmAccountAttestationFailed();
-    }
-    const hasAlias = await this.hasSocketAlias(home, target);
-    if (!hasAlias && !restoreSocketAlias)
-      throw new PersonVmError('PROVIDER_FAILED');
-    const config = await open(
-      paths.config,
-      constants.O_RDONLY | constants.O_NOFOLLOW,
+    const { paths, hasAlias } = await readRetainedMicrosandboxConfiguration(
+      binding,
+      mount,
+      mount,
+      {
+        ...this.options,
+        memoryMiB: this.memoryFor(binding),
+        restartMemoryEnabled: !!this.options.restartMemory,
+      },
+      restoreSocketAlias,
     );
-    try {
-      const expected = this.configurationBytes(
-        home,
-        target,
-        this.memoryFor(binding),
-      );
-      const stat = await config.stat();
-      if (
-        !stat.isFile() ||
-        (stat.mode & 0o777) !== 0o600 ||
-        stat.size >
-          Buffer.byteLength(
-            this.configurationBytes(
-              home,
-              target,
-              PERSON_VM_LAUNCH_MEMORY_MAX_MIB,
-            ),
-          )
-      )
-        throw new PersonVmAccountAttestationFailed();
-      const saved = await config.readFile('utf8');
-      if (saved !== expected) {
-        // Preflight opens the retained CLI configuration read-only. For
-        // unsealed VMs, a memory change takes effect under startup reservation;
-        // for launch-sealed (v3/v4) VMs, tier changes still fail closed at
-        // readonlyArtifactReference() so the account disk stays intact for
-        // managed rebuild.
-        if (!this.options.restartMemory)
-          throw new PersonVmAccountAttestationFailed();
-        let previous: unknown;
-        try {
-          previous = JSON.parse(saved)?.sandbox_defaults?.memory_mib;
-        } catch (cause) {
-          throw new PersonVmAccountAttestationFailed(cause);
-        }
-        const memory = PersonVmLaunchMemoryMiBSchema.safeParse(previous);
-        if (
-          !memory.success ||
-          saved !== this.configurationBytes(home, target, memory.data)
-        )
-          throw new PersonVmAccountAttestationFailed();
-      }
-    } finally {
-      await config.close();
-    }
-    paths.upgrade = await readWebUpgrade(target, binding, !hasAlias);
     // On guarded retained startup only, recreate the normal short Host alias
     // after verifying the on-disk configuration and manifest. Use the same
     // public list path against the original MSB_HOME.
-    if (!hasAlias) await this.ensureSocketAlias(home, target);
+    if (!hasAlias)
+      await this.ensureSocketAlias(paths.home, join(mount, 'microsandbox'));
     return paths;
   }
   async readAttachedStatus(

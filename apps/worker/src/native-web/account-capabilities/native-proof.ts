@@ -141,25 +141,40 @@ export function indexNativeInboxAcceptances({
   type Receipt = { cursor: number; message: UserMessage; steered: boolean };
   const splices = new Map<string, Receipt[]>();
   const delivered = new Map<string, Receipt[]>();
+  const requests = new Map<string, Receipt[]>();
   const inherited = new Set<string>();
-  function add(byId: typeof splices, receipt: Receipt) {
-    const prior = byId.get(receipt.message.id);
+  function add(byId: typeof splices, id: string, receipt: Receipt) {
+    const prior = byId.get(id);
     if (prior) prior.push(receipt);
-    else byId.set(receipt.message.id, [receipt]);
+    else byId.set(id, [receipt]);
+  }
+  function record(byId: typeof splices, receipt: Receipt) {
+    add(byId, receipt.message.id, receipt);
+    const { source } = receipt.message;
+    if (
+      source?.kind === 'user' &&
+      'rpcId' in source &&
+      typeof source.rpcId === 'string'
+    )
+      add(requests, source.rpcId, receipt);
   }
   events.forEach((event, offset) => {
     if (event.type === 'agent/inbox/spliced') {
       for (const message of event.data.inserted) {
         if (offset < inheritedEventCount) inherited.add(message.id);
         else
-          add(splices, {
+          record(splices, {
             cursor: event.seq,
             message,
             steered: event.data.target === 'next-step',
           });
       }
     } else if (offset >= inheritedEventCount && event.type === 'user/message') {
-      add(delivered, { cursor: event.seq, message: event.data, steered: true });
+      record(delivered, {
+        cursor: event.seq,
+        message: event.data,
+        steered: true,
+      });
     }
   });
   return (wanted: NativeInboxLookup & { messageId: string }) => {
@@ -167,6 +182,17 @@ export function indexNativeInboxAcceptances({
     const matches = (receipt: Receipt) =>
       (!wanted.steered || receipt.steered) &&
       matchesInboxSource(receipt.message.source, wanted);
+    if (
+      wanted.requestId &&
+      wanted.source !== 'schedule' &&
+      requests
+        .get(wanted.requestId)
+        ?.some(
+          (receipt) =>
+            receipt.message.id !== wanted.messageId && matches(receipt),
+        )
+    )
+      return;
     return (
       splices.get(wanted.messageId)?.find(matches) ??
       delivered.get(wanted.messageId)?.find(matches)
