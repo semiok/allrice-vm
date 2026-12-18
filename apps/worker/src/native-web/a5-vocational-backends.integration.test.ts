@@ -104,10 +104,10 @@ import { exportDEntryWorkspaceData } from '../tool-broker/handlers/delivery.js';
 import { readAccountGuestSession } from './account-host/sessions.js';
 import { createEmployeeSessionAuthority } from './employee-session-authority.js';
 import {
-  changeTeamTaskPlugin,
   readTeamTaskEmployeeVersion,
   readTeamTaskPluginGrant,
 } from '@allrice/database/team-task-plugin';
+import { changeTeamTaskPlugin } from '../../../../packages/database/src/team-task-plugin.fixture.ts';
 import { assertAccountTeamReturn } from './account-team-return-authority.js';
 
 const suite =

@@ -54,10 +54,8 @@ import {
   type ModelCallBinding,
 } from '@allrice/model-gateway';
 import { parsePersonalSkill } from '@allrice/skill-import';
-import {
-  changeTeamTaskPlugin,
-  lockTeamTaskEmployee,
-} from '@allrice/database/team-task-plugin';
+import { lockTeamTaskEmployee } from '@allrice/database/team-task-plugin';
+import { changeTeamTaskPlugin } from '../../../../packages/database/src/team-task-plugin.fixture.ts';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { SessionId } from '@deepseek-ai/dsh-session';
@@ -110,7 +108,7 @@ import {
   type EmployeeSessionNativePort,
 } from './employee-session-authority.js';
 import { createEmployeeTaskDispatcher } from './employee-task-queue.js';
-import { runAccountTeamTaskControl } from './account-team-task-control.js';
+import { runAccountTeamTaskControl } from '../../test/account-team-task-control.fixture.js';
 import * as nativeSkills from './skill-source.js';
 import { createBrowserArtifacts } from '../../../../packages/dsh-web-composition/tests/browser-artifacts.ts';
 import {

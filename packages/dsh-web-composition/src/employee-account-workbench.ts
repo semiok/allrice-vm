@@ -3,11 +3,10 @@ import {
   bindEmployeeDetailPlugins,
   type EmployeePluginSelectionAdmission,
 } from './employee-detail-plugins';
-import { bindEmployeeAntCollab } from './employee-ant-collab.js';
+import { bindEmployeeTeamDisplay } from './employee-team-display.js';
 import {
   createElement,
   type ComponentProps,
-  useLayoutEffect,
   useSyncExternalStore,
   type ReactNode,
 } from 'react';
@@ -42,8 +41,7 @@ import {
   type DEntryDelegationStatus,
   type DEntryDelegationTeam,
   type DEntryAccountWorkbenchRoot,
-  type AccountAntCollabViewState,
-  type AccountAntCollabState,
+  type AccountTeamAccess,
   type AccountDraftModelCatalog,
   type AccountDraftModelCatalogInput,
   type DEntryDraftModel,
@@ -291,7 +289,6 @@ export interface EmployeeAccountWorkbenchPort {
   prepareDraftPrompt?(
     root: AccountWorkbenchRoot,
     requestId: string,
-    team?: AccountAntCollabState,
     model?: DEntryDraftModel,
   ): void;
   subscribeDraftModelCatalog?(listener: () => void): () => void;
@@ -388,16 +385,10 @@ export interface EmployeeAccountWorkbenchPort {
     root: DEntryAccountWorkbenchRoot,
     signal: AbortSignal,
   ): Promise<DEntryDelegationTeam>;
-  antCollab?(
+  readTeamAccess?(
     root: DEntryAccountWorkbenchRoot,
-    wanted:
-      | AccountAntCollabViewState
-      | { readbackGrantEpoch: string; rootProof: string }
-      | undefined,
     signal: AbortSignal,
-    /** Stop waiting to send without cancelling a write already on the wire. */
-    beforeDispatch?: AbortSignal,
-  ): Promise<AccountAntCollabViewState>;
+  ): Promise<AccountTeamAccess>;
   /** Right-panel/settings owners use the current committed grant. */
   bindWorkspaceContributions?(
     ctx: Context,
@@ -509,7 +500,6 @@ export function bindEmployeeAccountWorkbench(
         opening?: AccountWorkbenchRoot;
         revealing?: boolean;
         releasePending?: () => void;
-        teamPreference?: AccountAntCollabViewState;
       };
       let draft: DraftOwner | undefined;
       const retainedDrafts = new Map<string, DraftOwner>();
@@ -1048,28 +1038,6 @@ export function bindEmployeeAccountWorkbench(
           subscribeGuideCatalog,
           readGuideCatalog,
         );
-        useLayoutEffect(() => {
-          if (!owner || owner.view.signal.aborted) return;
-          const { view } = owner;
-          const stop = new AbortController();
-          const signal = AbortSignal.any([view.signal, stop.signal]);
-          const update = (allowed: boolean | undefined) => {
-            if (signal.aborted || draft !== owner || guideCatalog !== binding)
-              return;
-            const current = view.snapshot();
-            if (
-              current.teamAllowed !== (allowed === true) ||
-              (allowed === false && current.teamEnabled !== undefined)
-            )
-              view.patch({
-                teamAllowed: allowed === true,
-                ...(allowed === false && { teamEnabled: undefined }),
-              });
-          };
-          update(undefined);
-          if (teamDock) binding?.watchDraftTeam(view.scope, signal, update);
-          return () => stop.abort();
-        }, [owner, binding]);
         if (!owner || owner.view.signal.aborted) return null;
         return createElement(AccountDraftView, {
           key: owner.view.key,
@@ -1462,30 +1430,11 @@ export function bindEmployeeAccountWorkbench(
             signal,
             AbortSignal.timeout(8_000),
           ]);
-          const readTeam = async () => {
-            if (!teamDock) return;
-            const previous = teamDock.getSnapshot();
-            if (
-              previous.root === rootView &&
-              !previous.busy &&
-              previous.historyGrant !== false &&
-              !previous.preference
-            )
-              teamDock.retry(rootView);
-            return waitForDraftSnapshot(
-              () => {
-                const current = teamDock.getSnapshot();
-                if (current.root === rootView && !current.busy) return current;
-              },
-              teamDock.subscribe,
-              readySignal,
-            );
-          };
           const queue = taskQueue;
           if (!queue) throw Error('Draft queue unavailable');
           attachments = conversation.createDrafts(id, input.files);
           const files = attachments.filter(({ kind }) => kind === 'file');
-          const [, , catalog, team] = await Promise.all([
+          const [, , catalog] = await Promise.all([
             waitForDraftSnapshot(
               () => (queue.ready(root) ? true : undefined),
               queue.subscribe,
@@ -1506,47 +1455,7 @@ export function bindEmployeeAccountWorkbench(
                 if (!ok) throw Error('Draft attachment upload failed');
               }),
             input.model && readDraftModels(signal),
-            readTeam(),
           ]);
-          let teamPreference: AccountAntCollabViewState | undefined;
-          if (teamDock && team) {
-            if (!team.granted && team.historyGrant === false) {
-              if (input.teamEnabled !== undefined)
-                throw Error('Draft team authorization changed');
-            } else {
-              const current = team.preference;
-              if (!current) throw Error('Draft team preference unavailable');
-              const enabled = input.teamEnabled !== false;
-              const own = owner.teamPreference;
-              const writing = current.enabled !== enabled;
-              if (
-                writing &&
-                current.revision !== 0 &&
-                (own?.revision !== current.revision ||
-                  own.grantEpoch !== current.grantEpoch)
-              ) {
-                // Re-present the draft for a new user gesture after observing
-                // the intervening change. The current attempt never overwrites it.
-                owner.teamPreference = current;
-                throw Error('Draft team preference changed');
-              }
-              teamPreference = await teamDock.setDraftPreference(
-                rootView,
-                enabled,
-                current,
-                signal,
-              );
-              if (
-                !teamPreference ||
-                teamPreference.grantEpoch !== current.grantEpoch ||
-                teamPreference.revision !==
-                  current.revision + Number(writing) ||
-                teamPreference.enabled !== enabled
-              )
-                throw Error('Draft team preference changed');
-              if (writing) owner.teamPreference = teamPreference;
-            }
-          }
           const intendedModel = input.model;
           let draftModel: DEntryDraftModel | undefined;
           if (intendedModel) {
@@ -1595,12 +1504,7 @@ export function bindEmployeeAccountWorkbench(
           let submittedId: string | undefined;
           queue.observeSubmission(submitting, (requestId) => {
             submittedId = requestId;
-            const team = teamPreference && {
-              enabled: teamPreference.enabled,
-              grantEpoch: teamPreference.grantEpoch,
-              revision: teamPreference.revision,
-            };
-            port.prepareDraftPrompt?.(root, requestId, team, draftModel);
+            port.prepareDraftPrompt?.(root, requestId, draftModel);
             firstMessageTitles.set(root, firstMessageTitle(text));
             stagingThreads.delete(root.target.threadId);
             publish();
@@ -3761,36 +3665,17 @@ export function bindEmployeeAccountWorkbench(
           },
         );
       }
-      const antCollab = port.antCollab;
-      const teamDock = antCollab
-        ? bindEmployeeAntCollab(
+      const readTeamAccess = port.readTeamAccess;
+      const teamDock = readTeamAccess
+        ? bindEmployeeTeamDisplay(
             native,
-            async (root, wanted, signal, beforeDispatch) => {
-              const source = selected;
-              const result = await antCollab(
-                root,
-                wanted,
-                signal,
-                beforeDispatch,
-              );
-              // A write already requires its input grant epoch to match. A late
-              // write receipt cannot update the viewer's grant observation.
-              if (
-                !wanted &&
-                source?.root.target === root &&
-                !signal.aborted &&
-                selected === source &&
-                activeRoot() === source.root
-              )
-                teamSidebar?.observeGrant(source, result.grantEpoch);
-              return result;
-            },
+            port,
             {
               subscribe,
               getSnapshot() {
                 const root = activeRoot();
                 const id = nativeSelection.selected();
-                if (!root || !id) return null;
+                if (draft || !root || !id) return null;
                 if (id === root.target.nativeSessionId) return selected;
                 const child = native.sessions.binding(id)?.session.getSnapshot()
                   .subagent?.address;
@@ -3799,6 +3684,13 @@ export function bindEmployeeAccountWorkbench(
                   ? selected
                   : null;
               },
+            },
+            async (owner, signal) => {
+              const { epoch } = await readTeamAccess(owner.root.target, signal);
+              signal.throwIfAborted();
+              if (epoch && selected === owner && activeRoot() === owner.root)
+                teamSidebar?.observeGrant(owner, epoch);
+              return epoch !== null;
             },
           )
         : undefined;
@@ -3842,8 +3734,6 @@ export function bindEmployeeAccountWorkbench(
             selection,
             selectPluginEmployee,
             active,
-            teamDock,
-            port.antCollab,
           ),
         }),
       });
@@ -3865,7 +3755,6 @@ export function bindEmployeeAccountWorkbench(
               selection,
               employeeName,
               {
-                teamTasks: teamDock,
                 loginSessionId,
                 catalogScope({ workspaceId, employeeInstanceId }, signal) {
                   const { organizationId, personId } = port.principal;

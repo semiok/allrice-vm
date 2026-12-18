@@ -3,20 +3,13 @@ import {
   createLinkedAbortSignal,
   withLinkedAbortSignal,
 } from '@allrice/person-vm';
-import {
-  createHmac,
-  randomBytes,
-  randomUUID,
-  timingSafeEqual,
-} from 'node:crypto';
+import { randomUUID } from 'node:crypto';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
   PLATFORM_WORK_MODEL_LABELS,
   DEntryGoalMutationSchema,
   DEntryModelDisclosureSchema,
-  accountAntCollabEndpointSchema,
-  accountAntCollabRootProofSchema,
-  accountAntCollabStateSchema,
+  accountTeamAccessEndpoint,
   accountDraftModelCatalogEndpoint,
   accountDraftModelCatalogInput,
   accountDraftModelCatalogResult,
@@ -57,6 +50,7 @@ import {
   readDEntryAccountModelSelection,
   readDEntryDelegationTeam,
   publishDEntryAccountHistoryCatalog,
+  currentDEntryDelegationEvidence,
   readDEntryEmployeeSessionOriginWithRoot,
   readDEntryEmployeeSessionOriginsWithRoots,
   requireDEntryAccountSessionChangeRoot,
@@ -101,6 +95,7 @@ import {
   type DEntryAccountDocument,
 } from '../d-entry/account-workbench-http.js';
 import type { OpenAccountNativeCarrier } from '../d-entry/account-workbench-owner.js';
+import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
 import {
   controlTitleTargets,
   snapshotTitleTarget,
@@ -123,7 +118,6 @@ import { scheduleEndpoints } from '../d-entry/schedules.js';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 import { awaitAccountVmShortRead } from '../person-vm/model-authorization/authority-read.js';
 import { sameModelRoute } from '@allrice/model-gateway';
-import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
 import {
   accountModelSelectionEnabled,
   pinnedAccountModelRoute,
@@ -783,11 +777,6 @@ export function createProductionAccountCarrier(
     // stop cannot be re-bound to another A4 occurrence, even after a lost
     // reply. Keep every marker until retirement instead of evicting old ids.
     const admittedStops = new Set<string>();
-    const teamProofKey = randomBytes(32);
-    const teamRootProof = (sessionId: string, grantEpoch: string) =>
-      createHmac('sha256', teamProofKey)
-        .update(JSON.stringify([sessionId, grantEpoch]))
-        .digest('base64url');
     let teamCatalog:
       | {
           signal: AbortSignal;
@@ -2558,15 +2547,15 @@ export function createProductionAccountCarrier(
                 withDatabaseShortRead(
                   reading,
                   async (tx, checking) => {
-                    if (
-                      delegated &&
-                      !(await readTeamTaskPluginGrant(tx, selected))
-                    )
-                      throw denied();
                     const [task] = await tx<
-                      { messageId: string; memberAttemptId: string | null }[]
+                      {
+                        messageId: string;
+                        memberAttemptId: string | null;
+                        preProof: boolean;
+                      }[]
                     >`
-                  select q.native_message_id as "messageId",
+                  select not (q.input ? 'teamReturnAuthorization') as "preProof",
+                    q.native_message_id as "messageId",
                     case when q.source='delegation' then q.native_attempt_id end as "memberAttemptId"
                   from allrice_d_entry_task_queue q
                   where q.organization_id=${target.organizationId}
@@ -2585,6 +2574,7 @@ export function createProductionAccountCarrier(
                       or (
                         q.source='delegation'
                         and q.input->>'teamReturnToLead' is distinct from 'true'
+                        and ${currentDEntryDelegationEvidence(tx, selected)}
                         and q.native_instance_id=q.claim_instance_id
                         and q.native_epoch=q.claim_epoch
                         and q.native_operation='dispatch'
@@ -2615,6 +2605,12 @@ export function createProductionAccountCarrier(
                         )
                       )
                     )`;
+                    if (
+                      delegated &&
+                      task?.preProof &&
+                      !(await readTeamTaskPluginGrant(tx, selected))
+                    )
+                      throw denied();
                     checking.throwIfAborted();
                     return task;
                   },
@@ -3109,58 +3105,21 @@ export function createProductionAccountCarrier(
                 });
               }
             }
-            const antEndpoint =
-              accountAntCollabEndpointSchema.safeParse(method);
-            if (antEndpoint.success) {
+            if (method === accountTeamAccessEndpoint) {
               const { args } =
                 DEntryPageRpcRequestSchema.shape.payload.parse(payload);
               const root = requireSelection();
-
-              const { sessionId, state, readbackGrantEpoch, rootProof } = z
-                .strictObject({
-                  sessionId: z.string().min(1).max(256),
-                  state: accountAntCollabStateSchema.optional(),
-                  readbackGrantEpoch: z.uuid().optional(),
-                  rootProof: accountAntCollabRootProofSchema.optional(),
-                })
+              const { sessionId } = z
+                .strictObject({ sessionId: z.string().min(1).max(256) })
                 .parse(args);
-              const foreground = !state && !readbackGrantEpoch;
-              if (
-                (foreground && sessionId !== root.nativeSessionId) ||
-                (state && readbackGrantEpoch) ||
-                (antEndpoint.data === 'allrice-ant-collab/set') !==
-                  Boolean(state)
-              )
-                throw denied();
-              const epoch = state?.grantEpoch ?? readbackGrantEpoch;
-              if (
-                epoch &&
-                (!rootProof ||
-                  !timingSafeEqual(
-                    Buffer.from(rootProof),
-                    Buffer.from(teamRootProof(sessionId, epoch)),
-                  ))
-              )
-                throw denied();
-              // A preference write or its stored receipt uses the already
-              // authorized root and epoch. Only the foreground read can
-              // confirm an active view and restore its tools.
-              const result = await native.antCollab(
+              if (sessionId !== root.nativeSessionId) throw denied();
+              const result = await native.readTeamAccess(
                 context,
                 sessionId,
-                state,
                 signal,
-                readbackGrantEpoch,
               );
-              if (foreground && selection !== root) throw denied();
-              return encodeResult(
-                rpcId,
-                {
-                  ...result,
-                  rootProof: teamRootProof(sessionId, result.grantEpoch),
-                },
-                [],
-              );
+              if (selection !== root) throw denied();
+              return encodeResult(rpcId, result, []);
             }
             if (method === 'session/selectModel') {
               try {

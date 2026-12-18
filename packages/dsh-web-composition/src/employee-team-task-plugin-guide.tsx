@@ -3,9 +3,7 @@ import css from './employee-vocational-catalog.module.css';
 export function TeamTaskGuide() {
   return (
     <>
-      <p>
-        为员工启用后，在对话输入框下方开启「团队任务」。员工可以把工作交给账号内的同事。
-      </p>
+      <p>员工可以把工作委派给账号内有权限的同事。</p>
       <dl className={css.pluginFeatures}>
         <dt>委派进度</dt>
         <dd>在原对话里查看受理、排队、执行和结果。</dd>

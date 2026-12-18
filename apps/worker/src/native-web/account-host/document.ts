@@ -1,7 +1,6 @@
-import { runAccountTeamTaskControl } from '../account-team-task-control.js';
+import { readDEntryTeamAccess } from '@allrice/database/team-task-plugin';
 import type {
   DEntryGoalMutation,
-  accountAntCollabStateSchema,
   DEntryAccountHostKey,
   RequestContext,
 } from '@allrice/contracts';
@@ -12,14 +11,11 @@ import {
   getDatabase,
   readDEntryEmployeeSessionOrigin,
   withDEntryAccountReadPublication,
+  withDEntryBusinessAuthority,
   type DEntryAccountPublicationSource,
 } from '@allrice/database';
 import { createDEntryEmployeeSessionGate } from '@allrice/d-entry-principal/policy';
-import {
-  createLinkedAbortSignal,
-  PostgresPersonVmStore,
-} from '@allrice/person-vm';
-import type { z } from 'zod';
+import { createLinkedAbortSignal } from '@allrice/person-vm';
 import type { BusinessTransaction } from '../../person-vm/production-dentry-business.js';
 import type { StageAAccountControlPort } from '../account-runtime.js';
 import { awaitAccountVmShortRead } from '../../person-vm/model-authorization/authority-read.js';
@@ -48,6 +44,41 @@ import {
   type AccountHostUploads,
   type Entry,
 } from './state.js';
+
+export function readAccountTeamAccess(
+  host: DEntryAccountHostKey,
+  jobId: string,
+  context: RequestContext,
+  nativeSessionId: string,
+  signal: AbortSignal,
+) {
+  return withDEntryBusinessAuthority(
+    {
+      host,
+      address: { ...host, nativeSessionId },
+      source: { kind: 'human', context },
+    },
+    signal,
+    async ({ origin }, tx, active) => {
+      if (origin.session.parentNativeSessionId !== null) throw denied();
+      await assertDEntryA2WriteOpen(tx, origin.session);
+      const { epoch } = await readDEntryTeamAccess(tx, origin.session);
+      active.throwIfAborted();
+      return { epoch };
+    },
+    (query) =>
+      withDEntryAccountReadPublication(
+        getDatabase(),
+        signal,
+        async (tx, read) => {
+          await assertDEntryAccountHostReader(tx, host, jobId, read.signal);
+          const result = await query(tx);
+          read.check();
+          return result;
+        },
+      ),
+  );
+}
 
 export function createAccountHostDocument(
   input: AccountHostInput,
@@ -338,40 +369,19 @@ export function createAccountHostDocument(
       sessions: guest.sessions,
       ...(guest.history && { history: guest.history }),
       employeeWorkspace: guest.employeeWorkspace,
-      async antCollab(
+      async readTeamAccess(
         context: RequestContext,
         rootSessionId: string,
-        state: z.infer<typeof accountAntCollabStateSchema> | undefined,
         signal: AbortSignal,
-        readbackGrantEpoch?: string,
       ) {
-        return runAccountTeamTaskControl({
-          host: entry.host,
+        await assertCurrent(context, signal);
+        return readAccountTeamAccess(
+          entry.host,
+          args.jobId,
           context,
           rootSessionId,
-          state,
           signal,
-          readbackGrantEpoch,
-          assertCurrent: () => assertCurrent(context, signal),
-          async invoke(command, args) {
-            const send = () => call(entry, command, args, signal, owner);
-            if (command !== 'set-ant-collab')
-              return readbackGrantEpoch
-                ? PostgresPersonVmStore.withDedicatedReads(send)
-                : send();
-
-            // The matching grant check comes back over a new HTTP request.
-            // Keep it off the ordinary reader queue while the writer owns the lock.
-            const writes = (entry.teamPreferenceWrites ??= new Set());
-            const write = { rootId: args.id };
-            writes.add(write);
-            try {
-              return await PostgresPersonVmStore.withDedicatedReads(send);
-            } finally {
-              writes.delete(write);
-            }
-          },
-        });
+        );
       },
       async listWorkspaceDirectory(
         context: RequestContext,

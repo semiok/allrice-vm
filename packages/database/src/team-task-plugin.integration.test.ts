@@ -19,11 +19,13 @@ import {
 } from './d-entry-authority-channel.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
 import {
-  changeTeamTaskPlugin,
-  readTeamTaskPlugin,
   readTeamTaskPluginGrant,
   TeamTaskPluginConflict,
 } from './team-task-plugin.ts';
+import {
+  changeTeamTaskPlugin,
+  readTeamTaskPlugin,
+} from './team-task-plugin.fixture.ts';
 
 it('decodes the complete Team Task roster after more than one grant batch', () => {
   const enabledEmployeeIds = Array.from({ length: 101 }, () => randomUUID());

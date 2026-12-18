@@ -91,6 +91,105 @@ function fixture() {
   };
 }
 
+it('confirms Team availability during a stream gap without retaining withdrawn or unconfirmed authority', async () => {
+  const f = fixture();
+  const epoch = f.snapshot.team!;
+  const grant = { epoch, teamAvailable: true };
+  const observe = (load: Parameters<typeof f.leases.readTeamGrant>[1]) =>
+    f.leases.readTeamGrant(f.agent, load).then((read) => read());
+  try {
+    f.send({ ...f.snapshot, teamAvailable: true });
+    await vi.waitFor(() =>
+      expect(f.leases.teamAvailable(f.agent, epoch)).toBe(true),
+    );
+    f.close();
+    await vi.waitFor(() =>
+      expect(f.leases.teamAvailable(f.agent, epoch)).toBe(false),
+    );
+    await expect(observe(async () => grant)).resolves.toBe(epoch);
+    expect(f.leases.teamAvailable(f.agent, epoch)).toBe(true);
+    expect(f.leases.teamAvailable({ ...f.agent }, epoch)).toBe(false);
+    expect(f.leases.teamAvailable(f.agent, randomUUID())).toBe(false);
+
+    const lost = Error('Unconfirmed Host read');
+    await expect(
+      observe(async () => {
+        throw lost;
+      }),
+    ).rejects.toBe(lost);
+    expect(f.leases.teamAvailable(f.agent, epoch)).toBe(false);
+    const stale = deferred<typeof grant>();
+    const pending = observe(() => stale.promise);
+    await expect(observe(async () => null)).resolves.toBeNull();
+    expect(f.leases.teamGrantAbsent(f.agent)).toBe(true);
+    stale.resolve(grant);
+    await expect(pending).resolves.toBeNull();
+    expect(f.leases.teamAvailable(f.agent, epoch)).toBe(false);
+
+    f.leases.watch(f.agent);
+    await vi.waitFor(() => expect(f.open).toHaveBeenCalledTimes(2));
+    f.send({ ...f.snapshot, teamAvailable: true });
+    await vi.waitFor(() =>
+      expect(f.leases.teamAvailable(f.agent, epoch)).toBe(true),
+    );
+    const absentBeforeRenewal = deferred<null>();
+    const staleDenial = f.leases.readTeamGrant(
+      f.agent,
+      () => absentBeforeRenewal.promise,
+    );
+    absentBeforeRenewal.resolve(null);
+    const lateDenial = await staleDenial;
+    const snapshots = f.observed.mock.calls.length;
+    f.send({ ...f.snapshot, teamAvailable: true });
+    await vi.waitFor(() =>
+      expect(f.observed).toHaveBeenCalledTimes(snapshots + 1),
+    );
+    expect(lateDenial()).toBe(epoch);
+    expect(f.leases.teamAvailable(f.agent, epoch)).toBe(true);
+    expect(f.leases.teamGrantAbsent(f.agent)).toBe(false);
+    const leasedPositive = await f.leases.readTeamGrant(
+      f.agent,
+      async () => grant,
+    );
+    await expect(observe(async () => null)).resolves.toBeNull();
+    expect(leasedPositive()).toBeNull();
+    expect(f.leases.teamAvailable(f.agent, epoch)).toBe(false);
+    const beforeRevocation = deferred<typeof grant>();
+    const staleRead = observe(() => beforeRevocation.promise);
+    f.send({ ...f.snapshot, team: null });
+    await vi.waitFor(() =>
+      expect(f.leases.read(f.agent, 'team')?.epoch).toBeNull(),
+    );
+    f.close();
+    await vi.waitFor(() =>
+      expect(f.leases.read(f.agent, 'team')).toBeUndefined(),
+    );
+    beforeRevocation.resolve(grant);
+    await expect(staleRead).resolves.toBeUndefined();
+    expect(f.leases.teamAvailable(f.agent, epoch)).toBe(false);
+  } finally {
+    await f.leases.close();
+  }
+});
+
+it('waits for an unblocked lease when human work follows a delegation', async () => {
+  const f = fixture();
+  const signal = AbortSignal.timeout(2_000);
+  try {
+    f.send({ ...f.snapshot, delegationActive: true, subagent: null });
+    await f.leases.ready(f.agent, signal);
+    const resolved = vi.fn();
+    const ready = f.leases.ready(f.agent, signal, true).then(resolved);
+    await Promise.resolve();
+    expect(resolved).not.toHaveBeenCalled();
+    f.send(f.snapshot);
+    await ready;
+    expect(resolved).toHaveBeenCalledOnce();
+  } finally {
+    await f.leases.close();
+  }
+});
+
 it('keeps independent proofs through a renewal and clears them on revocation, epoch change or EOF', async () => {
   const f = fixture();
   try {

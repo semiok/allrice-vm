@@ -844,68 +844,6 @@ it('resolves, verifies, and dispatches read-sessions in a single short-read tran
   request.socket.destroy();
 });
 
-it('keeps a reverse grant proof off the short-read queue during its Team preference write', async () => {
-  const current = entry();
-  const marker = { rootId: 'native-root' };
-  const writes = (current.teamPreferenceWrites = new Set([marker]));
-  const rejected = Error('stop after selecting the proof reader');
-  const dedicated: boolean[] = [];
-  const transaction = {} as BusinessTransaction;
-  const source = {} as ReturnType<typeof database.getDatabase>;
-  vi.spyOn(database, 'getDatabase').mockReturnValue(source);
-  const normalProof = vi
-    .spyOn(database, 'withDatabaseShortRead')
-    .mockImplementation((active, read) => read(transaction, active));
-  const reservedProof = vi.fn();
-  function withDedicatedRead<T>(
-    active: AbortSignal,
-    read: (tx: BusinessTransaction) => Promise<T>,
-  ) {
-    reservedProof(active, read);
-    return read(transaction);
-  }
-  const assertExact = vi.fn(async () => {
-    dedicated.push(PostgresPersonVmStore.usesDedicatedReads() === true);
-    throw rejected;
-  });
-  const service = createAccountHostReverseService(
-    new Map([[current.host.personId, current]]),
-    { assertExact, withDedicatedRead },
-    vi.fn(),
-  );
-  const signal = new AbortController().signal;
-  async function grant(id: string, forExecution?: true) {
-    const request = new IncomingMessage(new Socket());
-    request.headers = { 'x-allrice-account-control': current.secret };
-    request.push(
-      JSON.stringify({
-        command: 'read-ant-collab-grant',
-        generation: current.host.generation,
-        args: { id, forExecution },
-      }),
-    );
-    request.push(null);
-    try {
-      await expect(service.resolve(request, current.host, signal)).rejects.toBe(
-        rejected,
-      );
-    } finally {
-      request.socket.destroy();
-    }
-  }
-  await grant(marker.rootId);
-  await grant('other-root');
-  await grant(marker.rootId, true);
-  writes.delete(marker);
-  await grant(marker.rootId);
-  expect(dedicated).toEqual([true, false, false, false]);
-  expect(reservedProof).toHaveBeenCalledExactlyOnceWith(
-    expect.any(AbortSignal),
-    expect.any(Function),
-  );
-  expect(normalProof).toHaveBeenCalledTimes(3);
-});
-
 it('rejects a pooled model proof when the Host is revoked while the read is pending', async () => {
   const current = entry();
   const proofStarted = deferred<AbortSignal>();
@@ -1103,9 +1041,16 @@ it('pushes committed root grants after the feed barrier and fences a disconnecte
     .mockResolvedValue(undefined);
   const epoch = randomUUID();
   const subagent = randomUUID();
+  const availableTeam = { legacy: null, epoch, available: true, history: true };
+  const unavailableTeam = {
+    legacy: null,
+    epoch: null,
+    available: false,
+    history: false,
+  };
   const teamRead = vi
-    .spyOn(teams, 'readTeamTaskPluginGrant')
-    .mockResolvedValue(epoch);
+    .spyOn(teams, 'readDEntryTeamAccess')
+    .mockResolvedValue(availableTeam);
   const subagentRead = vi
     .spyOn(subagents, 'readSubagentPluginGrant')
     .mockResolvedValue(subagent);
@@ -1134,7 +1079,7 @@ it('pushes committed root grants after the feed barrier and fences a disconnecte
     expect(begin).not.toHaveBeenCalled();
     expect(assertOpen).not.toHaveBeenCalled();
     expect(write).not.toHaveBeenCalled();
-    teamRead.mockResolvedValue(null);
+    teamRead.mockResolvedValue(unavailableTeam);
     changes[0]!();
     expect(write).not.toHaveBeenCalled();
     hold.resolve();
@@ -1215,7 +1160,7 @@ it('pushes committed root grants after the feed barrier and fences a disconnecte
       );
     }
 
-    teamRead.mockResolvedValue(epoch);
+    teamRead.mockResolvedValue(availableTeam);
     const freshRun = randomUUID();
     const overflow = write.mock.calls.length;
     for (let i = 0; i <= accountTeamHistoryExclusionLimit; i++)

@@ -25,7 +25,6 @@ import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
 } from './employee-account-workbench';
-import type { EmployeeTeamTaskDock } from './employee-ant-collab';
 import {
   AppsArt,
   GuideArt,
@@ -51,10 +50,7 @@ import {
   type NewSessionGuideSources,
 } from './employee-new-session-guide-catalog';
 import { exampleInsertion } from './employee-plugin-example-insertion';
-import {
-  subagentPluginClient,
-  teamTaskPluginClient,
-} from './employee-team-task-plugin-http';
+import { subagentPluginClient } from './employee-subagent-plugin-http';
 import {
   assertEmployeePanelSession,
   employeePanelKinds,
@@ -72,7 +68,7 @@ const cards = {
   },
   apps: {
     title: '应用插件',
-    description: '从已启用的应用插件开始。',
+    description: '从可用的应用插件开始。',
     Art: AppsArt,
   },
   guide: {
@@ -136,7 +132,6 @@ type GuideSources = Omit<NewSessionGuideSources, 'watchIndustry'> & {
     ) => void,
     visibility: GuideVisibility,
   ): void;
-  readonly teamTasks?: Pick<EmployeeTeamTaskDock, 'getSnapshot' | 'subscribe'>;
   catalogScope(
     target: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
     signal: AbortSignal,
@@ -146,13 +141,9 @@ export interface DraftGuideInput {
   target: VocationalSkillScope;
   name: string;
   signal: AbortSignal;
-  teamAllowed: boolean;
   current(): boolean;
   insert(text: string): void;
 }
-const noTeam = () => null;
-const subscribeNoTeam = () => () => {};
-
 const brandExample: Example = {
   kind: 'brand',
   title: brandMediaModule.displayName,
@@ -163,7 +154,7 @@ const brandExample: Example = {
 const teamExample: Example = {
   kind: 'team',
   title: '团队任务',
-  description: '开启当前员工的团队任务后，可以把一项工作交给账号内的同事。',
+  description: '可以把一项工作交给有权限的同事，并在对话中查看结果。',
   example: '先看看有哪些同事，再把核对这份资料里关键结论的任务交给合适的同事。',
 };
 const subagentExample: Example = {
@@ -205,25 +196,11 @@ export function bindEmployeeNewSessionGuide(
       },
     );
     watchGuidePluginInstallation(
-      teamTaskPluginClient,
-      pluginScope,
-      signal,
-      (teamInstalled, teamAllowed, status) =>
-        update({
-          teamInstalled,
-          teamAllowed,
-          teamStatus: status,
-        }),
-      visibility,
-      false,
-    );
-    watchGuidePluginInstallation(
       subagentPluginClient,
       pluginScope,
       signal,
       (subagentInstalled, subagentAllowed, status) =>
         update({
-          subagentInstalled,
           subagentAllowed,
           subagentStatus: status,
         }),
@@ -285,28 +262,6 @@ export function bindEmployeeNewSessionGuide(
     ),
   );
   return {
-    watchDraftTeam(
-      target: VocationalSkillScope,
-      signal: AbortSignal,
-      publish: (allowed: boolean | undefined) => void,
-    ) {
-      const scoped = sources.catalogScope(target, signal);
-      if (!scoped) return;
-      const report = () => {
-        const { teamStatus, teamAllowed } = cache.get(
-          scoped.key,
-          scoped.signal,
-        );
-        publish(
-          teamStatus === 'ready' || teamStatus === 'denied'
-            ? teamAllowed
-            : undefined,
-        );
-      };
-      const off = cache.subscribe(report);
-      signal.addEventListener('abort', off, { once: true });
-      report();
-    },
     renderDraft(draft: DraftGuideInput) {
       return (
         <NewSessionGuide
@@ -428,10 +383,7 @@ function NewSessionGuide({
   );
   const {
     industry,
-    brandInstalled,
     brandMedia: boundBrandMedia,
-    teamInstalled,
-    subagentInstalled,
     subagentAllowed,
   } = firstCatalog;
   const brandMedia = !draft && boundBrandMedia;
@@ -442,12 +394,6 @@ function NewSessionGuide({
     if (root) releasePreload(root.root.signal);
     return stop;
   }, [cache, catalogKey, catalogAuthority, releasePreload, root, target]);
-  const team = useSyncExternalStore(
-    sources.teamTasks?.subscribe ?? subscribeNoTeam,
-    sources.teamTasks?.getSnapshot ?? noTeam,
-  );
-  const teamTasks =
-    draft?.teamAllowed ?? (!!team && team.root === root && team.granted);
   const [page, setPage] = useState<NewSessionGuidePage>();
   const [detail, setDetail] = useState<Example>();
   const [opening, setOpening] = useState(false);
@@ -489,19 +435,11 @@ function NewSessionGuide({
       document.removeEventListener('focusout', captureLeavingInput, true);
   }, [ctx, inputActions, lifetime, root, selection, sessionId]);
 
-  const brand = brandMedia || brandInstalled;
-  const subagent = subagentInstalled;
-  const teamInstallation =
-    team && team.root === root && !team.busy ? team.installed : teamInstalled;
-  const pages = newSessionGuidePages(
-    industry,
-    Boolean(brand || teamInstallation || subagent),
-  );
+  const pages = newSessionGuidePages(industry, true);
   const shownPage = page && pages.includes(page) ? page : undefined;
   const shownDetail =
     shownPage &&
     (detail?.kind !== 'brand' || brandMedia) &&
-    (detail?.kind !== 'team' || teamTasks) &&
     (detail?.kind !== 'subagent' || subagentAllowed) &&
     (detail?.kind !== 'science' ||
       industry.some(
@@ -669,34 +607,25 @@ function NewSessionGuide({
       } finally {
         finishDetailRequest(operation);
       }
-    } else if (
-      binding &&
-      span &&
-      (example.kind === 'team' || example.kind === 'subagent')
-    ) {
+    } else if (binding && span && example.kind === 'subagent') {
       const scope = root.root.target;
       const operation = new AbortController();
       detailRequest.current = operation;
       setOpening(true);
       // An invalidation can arrive before the in-flight grant read resolves.
-      const stopWatchingGrant =
-        example.kind === 'subagent'
-          ? subagentPluginClient.watch(scope, () => operation.abort())
-          : undefined;
+      const stopWatchingGrant = subagentPluginClient.watch(scope, () =>
+        operation.abort(),
+      );
       try {
-        const allowed =
-          example.kind === 'team'
-            ? await sources.teamTasks?.verify(root, operation.signal)
-            : await subagentPluginClient
-                .request(
-                  { ...scope, loginSessionId: sources.loginSessionId },
-                  AbortSignal.any([root.signal, operation.signal]),
-                )
-                .then(
-                  (plugin) =>
-                    canUseGuidePlugin(plugin, scope.employeeInstanceId),
-                  () => false,
-                );
+        const allowed = await subagentPluginClient
+          .request(
+            { ...scope, loginSessionId: sources.loginSessionId },
+            AbortSignal.any([root.signal, operation.signal]),
+          )
+          .then(
+            (plugin) => canUseGuidePlugin(plugin, scope.employeeInstanceId),
+            () => false,
+          );
         if (
           operation.signal.aborted ||
           current() !== binding ||
@@ -894,7 +823,7 @@ function NewSessionGuide({
               {shownPage === 'apps' && (
                 <>
                   <p className={css.intro}>
-                    打开已启用的应用插件，或把示例带入对话。
+                    打开可用的应用插件，或把示例带入对话。
                   </p>
                   <div className={css.list}>
                     {(
@@ -906,7 +835,7 @@ function NewSessionGuide({
                         },
                         {
                           key: 'team',
-                          available: teamTasks,
+                          available: true,
                           example: teamExample,
                         },
                         {
@@ -940,9 +869,6 @@ function NewSessionGuide({
                         ),
                     )}
                   </div>
-                  {!brandMedia && !teamTasks && !subagentAllowed && (
-                    <p className={css.intro}>当前员工暂无已启用的应用插件。</p>
-                  )}
                 </>
               )}
               {shownPage === 'industry' && (

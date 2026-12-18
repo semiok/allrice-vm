@@ -3,6 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { UserMessage } from '@deepseek-ai/dsh-llm';
 import type { z as Zod } from 'zod';
+import type { readAccountGuestTeamGrantReceipt } from './guest-control.js';
 import { matchesNativeRequest } from './native-proof.js';
 import type { TeamHistoryReturnProof } from './team-history.js';
 import {
@@ -24,6 +25,7 @@ type Grant = Readonly<{
   epoch: string | null;
   blocked: boolean;
   teamHistory?: AccountTeamHistoryExclusion;
+  teamAvailable?: boolean;
   retainedHistory?: true;
   signal: AbortSignal;
   revocation?: AbortSignal;
@@ -159,6 +161,7 @@ export function createAccountToolLeases(input: {
       stop: AbortController;
       changed: AbortController;
       readyThrough: Record<AccountToolGrantKind, number>;
+      delegationActive: boolean;
       terminal: boolean;
       waiters: number;
       transientFailures: number;
@@ -171,6 +174,14 @@ export function createAccountToolLeases(input: {
         epoch: string;
         history: AccountTeamHistoryExclusion | undefined;
       };
+      teamReadRevision: number;
+      teamShortRead?: {
+        revision: number;
+        expiresAt?: number;
+        epoch?: string | null;
+        available?: boolean;
+        forExecution?: true;
+      };
       subagentAuthority?: { epoch: string | null; stop: AbortController };
       returnSubagent?: Snapshot;
       grants: Partial<Record<AccountToolGrantKind, Snapshot>>;
@@ -181,10 +192,11 @@ export function createAccountToolLeases(input: {
   const lost = () => Error('D_ENTRY_ACCOUNT_TOOL_LEASE_LOST');
   const observers = new Set<Promise<void>>();
 
-  function isReady(root: Root) {
+  function isReady(root: Root, requireUnblocked: boolean) {
     const now = performance.now();
     return (
       !root.mounting &&
+      (!requireUnblocked || !root.delegationActive) &&
       root.readyThrough.team > now &&
       root.readyThrough.subagent > now
     );
@@ -346,6 +358,11 @@ export function createAccountToolLeases(input: {
               for (const kind of kinds) invalidate(root, kind);
               throw lost();
             }
+            root.delegationActive = frame.delegationActive;
+            if (frame.team !== undefined || frame.delegationActive)
+              root.teamShortRead = {
+                revision: ++root.teamReadRevision,
+              };
             const subagentEpoch = frame.delegationActive
               ? null
               : frame.subagent;
@@ -383,6 +400,8 @@ export function createAccountToolLeases(input: {
                 continue;
               }
               const blocked = frame.delegationActive;
+              const teamAvailable =
+                kind === 'team' ? frame.teamAvailable : undefined;
               const teamHistory =
                 kind === 'team' ? frame.teamHistory : undefined;
               if (kind === 'team') {
@@ -399,6 +418,7 @@ export function createAccountToolLeases(input: {
                 current &&
                 (current.grant.epoch !== epoch ||
                   current.grant.blocked !== blocked ||
+                  current.grant.teamAvailable !== teamAvailable ||
                   !isDeepStrictEqual(current.grant.teamHistory, teamHistory) ||
                   current.expiresAt <= performance.now())
               ) {
@@ -417,6 +437,7 @@ export function createAccountToolLeases(input: {
                   epoch,
                   blocked,
                   teamHistory,
+                  teamAvailable,
                   signal: stop.signal,
                   ...(revocation && { revocation }),
                   ...(kind === 'team' && {
@@ -493,8 +514,87 @@ export function createAccountToolLeases(input: {
     for (const kind of kinds) invalidate(root, kind);
   }
 
+  function currentTeamShortRead(agent: Agent) {
+    const proof = roots.get(agent)?.teamShortRead;
+    if (
+      !input.lifetime.aborted &&
+      proof?.expiresAt !== undefined &&
+      proof.expiresAt > performance.now()
+    )
+      return proof;
+  }
+
   return {
     read,
+    teamAvailable(agent: Agent, epoch: string) {
+      const grant = read(agent, 'team');
+      if (grant?.blocked) return false;
+      const proof = currentTeamShortRead(agent);
+      if (
+        proof?.epoch !== undefined &&
+        (proof.available !== undefined || proof.epoch === null)
+      )
+        return proof.epoch === epoch && proof.available === true;
+      return grant?.epoch === epoch && grant.teamAvailable === true;
+    },
+    teamGrantAbsent(agent: Agent) {
+      const grant = read(agent, 'team');
+      if (grant?.blocked) return false;
+      const proof = currentTeamShortRead(agent);
+      return (proof?.epoch === undefined ? grant?.epoch : proof.epoch) === null;
+    },
+    async readTeamGrant(
+      agent: Agent | undefined,
+      load: () => ReturnType<typeof readAccountGuestTeamGrantReceipt>,
+      forExecution?: true,
+    ) {
+      const root = agent && roots.get(agent);
+      const revision = root ? ++root.teamReadRevision : 0;
+      const expiresAt = performance.now() + accountToolLeaseMs;
+      let receipt: Awaited<ReturnType<typeof load>> | undefined;
+      let epoch: string | null | undefined;
+      try {
+        receipt = await load();
+        epoch = receipt?.delegationActive
+          ? undefined
+          : (receipt?.epoch ?? null);
+      } finally {
+        if (
+          root &&
+          !root.stop.signal.aborted &&
+          !input.lifetime.aborted &&
+          revision > (root.teamShortRead?.revision ?? 0)
+        )
+          root.teamShortRead = {
+            revision,
+            expiresAt,
+            epoch,
+            available: receipt?.teamAvailable,
+            forExecution,
+          };
+      }
+      // A newer lease can arrive after this read resolves but before its
+      // caller consumes the result and changes the mounted definitions.
+      return () => {
+        if (input.lifetime.aborted || root?.stop.signal.aborted) return;
+        const newer = root?.teamShortRead;
+        if (agent && newer && revision < newer.revision) {
+          if (newer.expiresAt !== undefined) {
+            if (
+              newer.expiresAt > performance.now() &&
+              (!forExecution || newer.forExecution)
+            )
+              return newer.epoch;
+            return;
+          }
+          const grant = read(agent, 'team');
+          if (grant)
+            return grant.blocked && forExecution ? undefined : grant.epoch;
+          return;
+        }
+        if (performance.now() < expiresAt) return epoch;
+      };
+    },
     returnNotices(agent: Agent) {
       const root = roots.get(agent);
       if (root?.binding && input.matches(agent, root.binding))
@@ -505,11 +605,16 @@ export function createAccountToolLeases(input: {
       for (const agent of roots.keys()) retire(agent);
       await Promise.all(observers);
     },
-    async ready(agent: Agent, caller: AbortSignal) {
+    async ready(agent: Agent, caller: AbortSignal, requireUnblocked = false) {
       caller.throwIfAborted();
       input.lifetime.throwIfAborted();
       const root = roots.get(agent);
-      if (!root || root.terminal || root.stop.signal.aborted || isReady(root))
+      if (
+        !root ||
+        root.terminal ||
+        root.stop.signal.aborted ||
+        isReady(root, requireUnblocked)
+      )
         return;
       const windowMs = accountToolLeaseInitialMs;
       const deadline = AbortSignal.any([
@@ -523,7 +628,7 @@ export function createAccountToolLeases(input: {
       try {
         // Timed-out calls detach from the state change signal immediately.
         while (!deadline.aborted) {
-          if (root.terminal || isReady(root)) return;
+          if (root.terminal || isReady(root, requireUnblocked)) return;
           await delay(windowMs, undefined, {
             signal: AbortSignal.any([deadline, root.changed.signal]),
             ref: false,
@@ -534,7 +639,12 @@ export function createAccountToolLeases(input: {
       }
       caller.throwIfAborted();
       input.lifetime.throwIfAborted();
-      if (root.stop.signal.aborted || root.terminal || isReady(root)) return;
+      if (
+        root.stop.signal.aborted ||
+        root.terminal ||
+        isReady(root, requireUnblocked)
+      )
+        return;
       throw new AccountToolLeaseUnconfirmedError();
     },
     watch(agent: Agent) {
@@ -552,9 +662,11 @@ export function createAccountToolLeases(input: {
         stop: new AbortController(),
         changed: new AbortController(),
         readyThrough: { team: 0, subagent: 0 },
+        delegationActive: false,
         terminal: false,
         waiters: 0,
         transientFailures: 0,
+        teamReadRevision: 0,
         grants: {},
       };
       roots.set(agent, root);

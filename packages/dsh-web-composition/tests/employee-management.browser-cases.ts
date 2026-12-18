@@ -167,11 +167,6 @@ async function routeDirectory(page: Page) {
       return route.fulfill({ json: { instance } });
     },
   );
-  await page.route('**/api/v1/d-entry/panels/*/team-task-plugin?*', (route) =>
-    route.fulfill({
-      json: { revision: 1, installed: true, enabledEmployeeIds: [id(7)] },
-    }),
-  );
 }
 
 async function preset(
@@ -493,17 +488,10 @@ export function registerEmployeeManagementBrowserCases() {
             exact: true,
           });
           expect(await guideClose.count()).toBe(1);
-          const toggle = guide.getByRole('switch', { name: '团队任务' });
-          expect(await toggle.getAttribute('aria-checked')).toBe('false');
-          await toggle.click();
-          expect(await toggle.getAttribute('aria-checked')).toBe('true');
-          const thumb = toggle.locator('[data-slot="workbench-switch-thumb"]');
-          expect(
-            await thumb.evaluate((node) => getComputedStyle(node).borderWidth),
-          ).toBe('0px');
-          expect(
-            await thumb.evaluate((node) => getComputedStyle(node).boxShadow),
-          ).not.toBe('none');
+          expect(await guide.getByRole('switch').count()).toBe(0);
+          await guide
+            .getByRole('button', { name: '填入示例到对话', exact: true })
+            .waitFor();
           await shot('team-guide');
           await guide
             .getByRole('button', { name: '返回员工详情', exact: true })

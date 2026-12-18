@@ -20,7 +20,6 @@ import {
   type PersonalSkillItem,
   type PersonalSkillPreviewResponse,
 } from '@allrice/contracts';
-import { EmployeeApplicationPluginChangeSchema } from '@allrice/contracts/employee-application-plugin';
 import { chromium, type Locator, type Page } from 'playwright-core';
 import { expect, it, vi } from 'vitest';
 import { z } from 'zod';
@@ -632,12 +631,9 @@ export function registerVocationalCatalogTests() {
           );
           const grants = new Map<string, EmployeeModuleBinding>();
           let canManage = true;
-          let teamEnabled = false;
-          let teamReadable = true;
-          let teamWrites = 0;
-          let teamRevision = 1;
-          let teamEmployees = [target.employeeInstanceId];
+          let retiredTeamRequests = 0;
           let subagentInstalled = false;
+          let subagentReadable = true;
           let subagentRevision = 1;
           let subagentEmployees = [peer];
           let holdSubagentRead: (() => Promise<void>) | undefined;
@@ -648,12 +644,10 @@ export function registerVocationalCatalogTests() {
           let heldBrandAnchor: Promise<void> | undefined;
           let vocationalReads = 0;
           let brandShelfReads = 0;
-          let teamStatusReads = 0;
           let subagentStatusReads = 0;
           let heldPluginStatus: Promise<void> | undefined;
           const pluginStatusReads = () => [
             brandShelfReads,
-            teamStatusReads,
             subagentStatusReads,
           ];
           let holdPeerModules = false;
@@ -662,11 +656,9 @@ export function registerVocationalCatalogTests() {
           const bulkPeerReady = Promise.withResolvers<void>();
           let loseBrandReplyFor: string | undefined;
           let heldBrandWrite: Promise<void> | undefined;
-          let loseTeamBeforeSave = false;
-          let lostTeamRequests = 0;
-          let holdTeamRetry = false;
-          const teamRetryStarted = Promise.withResolvers<void>();
-          const teamRetryReply = Promise.withResolvers<void>();
+          let subagentWriteGate:
+            { started(): void; release: Promise<void> } | undefined;
+          let subagentWrites = 0;
           let lostBrand:
             | {
                 request: z.infer<typeof SetEmployeeModuleEnabledInputSchema>;
@@ -676,8 +668,6 @@ export function registerVocationalCatalogTests() {
           let lostBrandReplays = 0;
           const peerModulesStarted = Promise.withResolvers<void>();
           const peerModulesReady = Promise.withResolvers<void>();
-          const teamSaveStarted = Promise.withResolvers<void>();
-          const teamSaveReply = Promise.withResolvers<void>();
           const writes: unknown[] = [];
           const guidedSkillWrite = Promise.withResolvers<void>();
           const previewWrite = Promise.withResolvers<void>();
@@ -977,53 +967,8 @@ export function registerVocationalCatalogTests() {
                 },
               });
             } else if (url.pathname.endsWith('/team-task-plugin')) {
-              if (request.method() === 'POST') {
-                const change = EmployeeApplicationPluginChangeSchema.parse(
-                  request.postDataJSON(),
-                );
-                const enabled = teamWrites === 0;
-                expect(change).toEqual({
-                  operation: 'configure',
-                  revision: teamRevision,
-                  employeeChanges: [{ employeeId: peer, enabled }],
-                });
-                if (loseTeamBeforeSave) {
-                  expect(enabled).toBe(false);
-                  loseTeamBeforeSave = false;
-                  lostTeamRequests++;
-                  await route.fulfill({ status: 503, json: {} });
-                  return;
-                }
-                if (holdTeamRetry) {
-                  expect(enabled).toBe(false);
-                  teamRetryStarted.resolve();
-                  await teamRetryReply.promise;
-                }
-                teamWrites++;
-                teamRevision++;
-                teamEmployees = enabled
-                  ? [target.employeeInstanceId, peer]
-                  : [target.employeeInstanceId];
-                if (enabled) {
-                  teamSaveStarted.resolve();
-                  await teamSaveReply.promise;
-                }
-              } else if (!teamReadable) {
-                await route.fulfill({ status: 403, json: {} });
-                return;
-              } else {
-                teamStatusReads++;
-                await heldPluginStatus;
-              }
-              await route.fulfill({
-                json: teamEnabled
-                  ? {
-                      revision: teamRevision,
-                      installed: true,
-                      enabledEmployeeIds: teamEmployees,
-                    }
-                  : { revision: 0, installed: false, enabledEmployeeIds: [] },
-              });
+              retiredTeamRequests++;
+              await route.fulfill({ status: 404 });
             } else if (url.pathname.endsWith('/subagent-plugin')) {
               if (request.method() === 'POST') {
                 expect(request.postDataJSON()).toEqual({
@@ -1031,7 +976,12 @@ export function registerVocationalCatalogTests() {
                   revision: subagentRevision,
                   employeeChanges: [{ employeeId: peer, enabled: false }],
                 });
+                if (subagentWriteGate) {
+                  subagentWriteGate.started();
+                  await subagentWriteGate.release;
+                }
                 subagentRevision++;
+                subagentWrites++;
                 subagentEmployees = [];
               }
               const json = {
@@ -1043,6 +993,10 @@ export function registerVocationalCatalogTests() {
                 subagentStatusReads++;
                 await heldPluginStatus;
                 await holdSubagentRead?.();
+                if (!subagentReadable) {
+                  await route.fulfill({ status: 403, json: {} });
+                  return;
+                }
               }
               await route.fulfill({ json });
             } else if (
@@ -1229,14 +1183,14 @@ export function registerVocationalCatalogTests() {
           const subagentChanged = `allrice.subagent-plugin:${target.organizationId}:${target.personId}`;
           try {
             await welcome.getByRole('button', { name: /^使用指南/ }).waitFor();
-            expect(await cardOrder()).toEqual(['guide']);
+            expect(await cardOrder()).toEqual(['apps', 'guide']);
           } finally {
             pendingIndustry = undefined;
             licenseRead.resolve();
           }
           industryPacks = installedIndustry;
           await updateGuide('allrice:industry-pack-changed');
-          await expect.poll(cardOrder).toEqual(['industry', 'guide']);
+          await expect.poll(cardOrder).toEqual(['industry', 'apps', 'guide']);
           const industryCard = welcome.getByRole('button', {
             name: /^科研专用能力/,
           });
@@ -1268,10 +1222,7 @@ export function registerVocationalCatalogTests() {
           await updateGuide('allrice:industry-pack-changed');
           await expect.poll(cardOrder).toEqual(['apps', 'guide']);
           await welcome.getByRole('button', { name: /^应用插件/ }).click();
-          expect(
-            await welcome.getByRole('button', { name: /^团队任务/ }).count(),
-          ).toBe(0);
-          await welcome.getByText('当前员工暂无已启用的应用插件。').waitFor();
+          await welcome.getByRole('button', { name: /^团队任务/ }).waitFor();
           subagentEmployees = [target.employeeInstanceId];
           await updateGuide(subagentChanged);
           await welcome.getByRole('button', { name: /^子智能体/ }).click();
@@ -1349,7 +1300,7 @@ export function registerVocationalCatalogTests() {
           await backFromGuide.click();
           subagentInstalled = false;
           await updateGuide(subagentChanged);
-          await expect.poll(cardOrder).toEqual(['guide']);
+          await expect.poll(cardOrder).toEqual(['apps', 'guide']);
           failPeerModules = false;
           grants.set(
             peer,
@@ -1367,14 +1318,17 @@ export function registerVocationalCatalogTests() {
           await updateGuide('allrice.employee-plugin-directory-changed');
           await expect.poll(cardOrder).toEqual(['apps', 'guide']);
           await welcome.getByRole('button', { name: /^应用插件/ }).click();
-          await welcome.getByText('当前员工暂无已启用的应用插件。').waitFor();
+          await welcome.getByRole('button', { name: /^团队任务/ }).waitFor();
+          expect(
+            await welcome.getByRole('button', { name: /^子智能体/ }).count(),
+          ).toBe(0);
           expect(
             await welcome.getByRole('button', { name: /^品牌自媒体/ }).count(),
           ).toBe(0);
           await backFromGuide.click();
           grants.delete(peer);
           await updateGuide('allrice.employee-plugin-directory-changed');
-          await expect.poll(cardOrder).toEqual(['guide']);
+          await expect.poll(cardOrder).toEqual(['apps', 'guide']);
           failPeerModules = true;
           // The remaining catalog cases start from the original installed Subagent fixture.
           subagentInstalled = true;
@@ -1600,7 +1554,7 @@ export function registerVocationalCatalogTests() {
             const skeletons = shelf.locator(
               '[data-slot="plugin-status-skeleton"]',
             );
-            expect(await skeletons.count()).toBe(3);
+            expect(await skeletons.count()).toBe(2);
             expect(await shelf.getByText('正在读取插件状态…').count()).toBe(0);
             expect(
               await skeletons.evaluateAll((nodes) =>
@@ -1609,7 +1563,7 @@ export function registerVocationalCatalogTests() {
                   return { width, height };
                 }),
               ),
-            ).toEqual(Array(3).fill({ width: 40, height: 12 }));
+            ).toEqual(Array(2).fill({ width: 40, height: 12 }));
             await capture(page, shelf, out, 'plugin-status-loading', {
               columns: 3,
               verify: async () => {
@@ -1624,9 +1578,7 @@ export function registerVocationalCatalogTests() {
           await card('品牌自媒体')
             .getByRole('button', { name: '安装', exact: true })
             .waitFor();
-          await card('团队任务')
-            .getByRole('button', { name: '安装', exact: true })
-            .waitFor();
+          await card('团队任务').getByText('已内置', { exact: true }).waitFor();
           await card('子智能体')
             .getByRole('button', { name: '已安装', exact: true })
             .waitFor();
@@ -2294,164 +2246,151 @@ export function registerVocationalCatalogTests() {
             .getByRole('button', { name: '关闭', exact: true })
             .click();
           await childManage.waitFor({ state: 'hidden' });
-          teamEnabled = true;
-          await stale();
-          await select(/^通用技能 /);
-          await select(/^应用插件 /);
-          const team = card('团队任务');
-          const pluginInstalled = shelf
-            .getByRole('tablist', { name: '应用插件筛选' })
-            .getByRole('tab', { name: /^已安装 / });
-          await pluginInstalled.click();
-          await team
-            .getByRole('button', { name: '已安装', exact: true })
-            .waitFor();
-          await team
-            .getByRole('button', { name: '已安装', exact: true })
-            .click();
-          await configure.waitFor();
-          const peerChoice = configure.getByRole('switch', {
-            name: '产品策划',
-            exact: true,
-          });
-          expect(await peerChoice.getAttribute('aria-checked')).toBe('false');
-          await peerChoice.click();
-          await page.keyboard.press('Shift+Escape');
-          expect(await peerChoice.getAttribute('aria-checked')).toBe('true');
-          expect(teamWrites).toBe(0);
+          await detail('团队任务').click();
+          await configure.getByText('委派进度', { exact: true }).waitFor();
+          expect(await configure.getByRole('switch').count()).toBe(0);
+          expect(
+            await configure
+              .getByRole('button', { name: /^(安装|卸载|保存)$/u })
+              .count(),
+          ).toBe(0);
           await configure
             .getByRole('button', { name: '关闭', exact: true })
             .click();
           await configure.waitFor({ state: 'hidden' });
+          expect(retiredTeamRequests).toBe(0);
 
-          const invalidateTeam = () =>
-            page.evaluate((scope) => {
-              window.dispatchEvent(
-                new CustomEvent(
-                  `allrice.team-task-plugin:${scope.organizationId}:${scope.personId}`,
-                ),
-              );
-            }, target);
-          await detail('团队任务').click();
-          await configure
+          const childInstalled = child.getByRole('button', {
+            name: '已安装',
+            exact: true,
+          });
+          const anchorSwitch = childManage.getByRole('switch', {
+            name: '小 A',
+            exact: true,
+          });
+          const invalidateSubagent = () => updateGuide(subagentChanged);
+          await detail('子智能体').click();
+          await childManage
             .getByRole('button', { name: '卸载', exact: true })
             .click();
-          const teamRemove = dialog('卸载团队任务？');
-          const confirmRemove = teamRemove.getByRole('button', {
+          const childRemoval = dialog('卸载子智能体？');
+          const confirmRemove = childRemoval.getByRole('button', {
             name: '确认卸载',
+            exact: true,
           });
           expect(await confirmRemove.isEnabled()).toBe(true);
-          teamRevision++;
-          teamEmployees = [target.employeeInstanceId, peer];
-          await invalidateTeam();
-          await teamRemove
+          subagentRevision++;
+          subagentEmployees = [peer, target.employeeInstanceId];
+          await invalidateSubagent();
+          await childRemoval
             .getByText('员工授权已变化，请返回详情核对后再卸载。')
             .waitFor();
           expect(await confirmRemove.isDisabled()).toBe(true);
-          expect(teamWrites).toBe(0);
-          await teamRemove
+          expect(subagentWrites).toBe(0);
+          await childRemoval
             .getByRole('button', { name: '取消', exact: true })
             .click();
           await expect
-            .poll(() => peerChoice.getAttribute('aria-checked'))
+            .poll(() => anchorSwitch.getAttribute('aria-checked'))
             .toBe('true');
-          teamRevision++;
-          teamEmployees = [target.employeeInstanceId];
-          await invalidateTeam();
+          subagentRevision++;
+          subagentEmployees = [peer];
+          await invalidateSubagent();
           await expect
-            .poll(() => peerChoice.getAttribute('aria-checked'))
+            .poll(() => anchorSwitch.getAttribute('aria-checked'))
             .toBe('false');
-          await configure
+          await childManage
             .getByRole('button', { name: '关闭', exact: true })
             .click();
-          await configure.waitFor({ state: 'hidden' });
+          await childManage.waitFor({ state: 'hidden' });
 
-          await team
-            .getByRole('button', { name: '已安装', exact: true })
-            .click();
-          await configure.waitFor();
-          teamReadable = false;
-          await invalidateTeam();
-          await configure.waitFor({ state: 'hidden' });
-          const denied = shelf.getByText('当前账号或员工的面板权限已变化。', {
+          const panelDenied = shelf.getByText(
+            '当前账号或员工的面板权限已变化。',
+            {
+              exact: true,
+            },
+          );
+          const panelRetry = shelf.getByRole('button', {
+            name: '重试',
             exact: true,
           });
-          await denied.waitFor();
-          expect(teamWrites).toBe(0);
+          await childInstalled.click();
+          await childManage.waitFor();
+          subagentReadable = false;
+          await invalidateSubagent();
+          await childManage.waitFor({ state: 'hidden' });
+          await panelDenied.waitFor();
+          expect(subagentWrites).toBe(0);
           expect(await shelf.getByRole('article').count()).toBe(0);
-          expect(
-            await shelf
-              .getByRole('button', { name: '重试', exact: true })
-              .count(),
-          ).toBe(0);
-          teamReadable = true;
+          expect(await panelRetry.count()).toBe(0);
+          subagentReadable = true;
           await renewPanelAuthority();
           await select(/^应用插件 /);
-          await team
-            .getByRole('button', { name: '已安装', exact: true })
-            .waitFor();
+          await childInstalled.waitFor();
 
-          const teamNotifications: unknown[] = [];
-          await page.exposeFunction('observeLateTeamSave', (detail: unknown) =>
-            teamNotifications.push(detail),
+          const lateSubagentNotices: unknown[] = [];
+          await page.exposeFunction(
+            'observeLateSubagentSave',
+            (detail: unknown) => {
+              lateSubagentNotices.push(detail);
+            },
           );
-          await page.evaluate((scope) => {
-            const channel = new BroadcastChannel(
-              `allrice.team-task-plugin:${scope.organizationId}:${scope.personId}`,
-            );
+          await page.evaluate((topic) => {
+            const channel = new BroadcastChannel(topic);
             channel.addEventListener(
               'message',
-              (event) =>
+              (event) => {
                 void (
                   window as typeof window & {
-                    observeLateTeamSave(detail: unknown): Promise<number>;
+                    observeLateSubagentSave(detail: unknown): Promise<void>;
                   }
-                ).observeLateTeamSave(event.data),
+                ).observeLateSubagentSave(event.data);
+                channel.close();
+              },
               { once: true },
             );
             window.addEventListener('pagehide', () => channel.close(), {
               once: true,
             });
-          }, target);
-          await team
-            .getByRole('button', { name: '已安装', exact: true })
+          }, subagentChanged);
+          await childInstalled.click();
+          await childManage
+            .getByRole('switch', { name: '产品策划', exact: true })
             .click();
-          await peerChoice.click();
+          const lateSaveStarted = Promise.withResolvers<void>();
+          const lateSaveReply = Promise.withResolvers<void>();
+          subagentWriteGate = {
+            started: lateSaveStarted.resolve,
+            release: lateSaveReply.promise,
+          };
           try {
-            await configure
+            await childManage
               .getByRole('button', { name: '保存', exact: true })
               .click();
             await awaitBrowserGate(
-              teamSaveStarted.promise,
-              'the pending team mutation',
+              lateSaveStarted.promise,
+              'the pending Subagent mutation',
             );
-            teamReadable = false;
-            await invalidateTeam();
-            await configure.waitFor({ state: 'hidden' });
-            await denied.waitFor();
+            subagentReadable = false;
+            await invalidateSubagent();
+            await childManage.waitFor({ state: 'hidden' });
+            await panelDenied.waitFor();
           } finally {
-            teamSaveReply.resolve();
+            subagentWriteGate = undefined;
+            lateSaveReply.resolve();
           }
           await expect
-            .poll(() => teamNotifications)
+            .poll(() => lateSubagentNotices)
             .toEqual([{ workspaceId: target.workspaceId, employees: [peer] }]);
-          expect(
-            await team
-              .getByRole('button', { name: /去对话使用|已安装/ })
-              .count(),
-          ).toBe(0);
-          expect(teamWrites).toBe(1);
-          expect(
-            await shelf
-              .getByRole('button', { name: '重试', exact: true })
-              .count(),
-          ).toBe(0);
-          teamReadable = true;
+          expect(subagentWrites).toBe(1);
+          expect(await childInstalled.count()).toBe(0);
+          expect(await panelRetry.count()).toBe(0);
+          subagentRevision++;
+          subagentEmployees = [peer];
+          subagentReadable = true;
           await renewPanelAuthority();
           await select(/^应用插件 /);
-          await team
-            .getByRole('button', { name: '已安装', exact: true })
-            .waitFor();
+          await childInstalled.waitFor();
 
           // Preserve a legacy enabled resource-bearing import so bulk disable
           // proves it can revoke an unavailable capability.
@@ -2765,7 +2704,7 @@ export function registerVocationalCatalogTests() {
             instanceId: peer,
             operation: 'disable',
           });
-          expect(teamWrites).toBe(1);
+          expect(retiredTeamRequests).toBe(0);
           expect(grants.get(peer)?.revokedAt).toBeNull();
           const other = grants.get(target.employeeInstanceId)!;
           grants.set(other.instanceId, {
@@ -2790,7 +2729,7 @@ export function registerVocationalCatalogTests() {
             instanceId: peer,
             enabled: false,
           });
-          expect(teamWrites).toBe(1);
+          expect(retiredTeamRequests).toBe(0);
           expect(subagentEmployees).toEqual([peer]);
           await shelf
             .getByRole('button', { name: '返回聊天', exact: true })
@@ -2800,24 +2739,25 @@ export function registerVocationalCatalogTests() {
           await resumeBatch.waitFor();
           await select(/^员工启停 /);
           await expect.poll(() => brandReconcile.isEnabled()).toBe(true);
-          loseTeamBeforeSave = true;
-          await resumeBatch.click();
-          await expect.poll(() => lostTeamRequests).toBe(1);
-          await expect.poll(() => lostBrandReplays).toBe(2);
-          expect(teamWrites).toBe(1);
-          expect(subagentEmployees).toEqual([peer]);
-          const teamToggle = peerRow.getByRole('switch', {
-            name: '产品策划 · 团队任务',
-            exact: true,
-          });
-          await expect.poll(() => teamToggle.isEnabled()).toBe(true);
-          holdTeamRetry = true;
+          const writesBeforeResuming = subagentWrites;
+          const subagentWriteStarted = Promise.withResolvers<void>();
+          const releaseSubagentWrite = Promise.withResolvers<void>();
+          subagentWriteGate = {
+            started: subagentWriteStarted.resolve,
+            release: releaseSubagentWrite.promise,
+          };
           try {
             await resumeBatch.click();
             await awaitBrowserGate(
-              teamRetryStarted.promise,
-              'the team mutation reconciliation',
+              subagentWriteStarted.promise,
+              'the remaining subagent mutation',
             );
+            expect(subagentEmployees).toEqual([peer]);
+            expect(
+              await peerRow
+                .getByRole('switch', { name: '产品策划 · 团队任务' })
+                .count(),
+            ).toBe(0);
             await shelf
               .getByRole('button', { name: '返回聊天', exact: true })
               .click();
@@ -2825,19 +2765,20 @@ export function registerVocationalCatalogTests() {
             await openCatalog(page);
             await resumeBatch.waitFor();
             expect(await resumeBatch.isDisabled()).toBe(true);
-            expect(teamWrites).toBe(1);
+            expect(subagentWrites).toBe(writesBeforeResuming);
           } finally {
-            holdTeamRetry = false;
-            teamRetryReply.resolve();
+            subagentWriteGate = undefined;
+            releaseSubagentWrite.resolve();
           }
-          await expect.poll(() => teamWrites).toBe(2);
-          expect(subagentEmployees).toEqual([peer]);
+          await expect.poll(() => lostBrandReplays).toBe(2);
+          await expect
+            .poll(() => subagentWrites)
+            .toBe(writesBeforeResuming + 1);
+          await expect.poll(() => subagentEmployees).toEqual([]);
+          await expect.poll(() => resumeBatch.isEnabled()).toBe(true);
           await resumeBatch.click();
           await resumeBatch.waitFor({ state: 'hidden' });
-          await expect
-            .poll(() => teamEmployees)
-            .toEqual([target.employeeInstanceId]);
-          await expect.poll(() => subagentEmployees).toEqual([]);
+          expect(subagentWrites).toBe(writesBeforeResuming + 1);
           await select(/^员工启停 /);
           await expect
             .poll(() => peerBrand.getAttribute('aria-checked'))
@@ -2848,7 +2789,7 @@ export function registerVocationalCatalogTests() {
           await peerRow.getByText('不可开启', { exact: true }).waitFor();
           expect(legacy.bindings[0]?.enabled).toBe(false);
           expect(lostSkillReplays).toBe(1);
-          expect(teamWrites).toBe(2);
+          expect(retiredTeamRequests).toBe(0);
           expect(await readyBulk.isChecked()).toBe(false);
           expect(
             await readyBulk.evaluate(

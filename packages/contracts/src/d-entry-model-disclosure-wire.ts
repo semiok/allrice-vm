@@ -29,7 +29,7 @@ export function dEntryModelDisclosureProofSchema(z: typeof Zod) {
         .array(
           z.strictObject({
             runId: z.uuid(),
-            preferenceRevision: z.int().nonnegative(),
+            preferenceRevision: z.int().nonnegative().optional(),
             memberIds: z.array(z.uuid()),
           }),
         )

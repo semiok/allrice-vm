@@ -19,7 +19,7 @@ import {
 import {
   lockTeamTaskEmployee,
   readTeamTaskEmployeeVersion,
-  readTeamTaskPluginGrant,
+  matchesDEntryTeamAuthorization,
 } from '@allrice/database/team-task-plugin';
 import { z } from 'zod';
 import { isDeepStrictEqual } from 'node:util';
@@ -76,7 +76,11 @@ const teamReturnReport = z.union([
   z.object({ status: z.literal('unavailable') }),
 ]);
 
-export function teamReturnPreferenceMatches(raw: unknown, revision: number) {
+export function teamReturnPreferenceMatches(
+  raw: unknown,
+  revision: number | undefined,
+) {
+  if (revision === undefined) return false;
   const state = z
     .strictObject({
       enabled: z.boolean(),
@@ -98,7 +102,10 @@ export async function warmAccountTeamReturnPreference(
   if (
     task.input.teamReturnToLead !== true ||
     !readPreference?.checkReady ||
-    readDEntryAdmittedTeamIntent(task.input, binding.nativeSessionId)
+    readDEntryAdmittedTeamIntent(task.input, binding.nativeSessionId) ||
+    DEntryTeamReturnAuthorizationSchema.parse(
+      task.input.teamReturnAuthorization,
+    ).kind === 'built-in'
   )
     return;
   const { grantEpoch } = DEntryTeamReturnAuthorizationSchema.parse(
@@ -121,7 +128,10 @@ export async function prepareAccountTeamReturnPreference(
 ): Promise<VerifiedTeamReturnPreference | undefined> {
   if (
     task.input.teamReturnToLead !== true ||
-    readDEntryAdmittedTeamIntent(task.input, binding.nativeSessionId)
+    readDEntryAdmittedTeamIntent(task.input, binding.nativeSessionId) ||
+    DEntryTeamReturnAuthorizationSchema.parse(
+      task.input.teamReturnAuthorization,
+    ).kind === 'built-in'
   )
     return undefined;
   if (!readPreference) throw new DataAccessError('authorization_denied');
@@ -213,12 +223,13 @@ export async function assertAccountTeamReturn(
   await tx`set local statement_timeout = '1500ms'`;
   if (admitted) {
     if (
+      proof.kind === 'built-in' ||
       !admitted.enabled ||
       admitted.grantEpoch !== proof.grantEpoch ||
       admitted.preferenceRevision !== proof.preferenceRevision
     )
       throw denied();
-  } else {
+  } else if (proof.kind !== 'built-in') {
     if (!preference) throw denied();
     if (!lockedDelivery && !(await lockTeamTaskEmployee(tx, binding)))
       throw new NativePromptReprepare();
@@ -239,7 +250,7 @@ export async function assertAccountTeamReturn(
   await assertDEntryA2WriteOpen(tx, binding, { pinRoot: true, signal });
   if (
     !lockedDelivery &&
-    (await readTeamTaskPluginGrant(tx, binding, true)) !== proof.grantEpoch
+    !(await matchesDEntryTeamAuthorization(tx, binding, proof, true))
   )
     throw new AccountTeamReturnRevoked();
 
@@ -255,8 +266,7 @@ export async function assertAccountTeamReturn(
     delivery.employeeInstanceId !== binding.employeeInstanceId ||
     delivery.loginSessionId !== task.loginSessionId ||
     !isDeepStrictEqual(delivery.admittedTeamIntent ?? undefined, admitted) ||
-    delivery.authorization.grantEpoch !== proof.grantEpoch ||
-    delivery.authorization.preferenceRevision !== proof.preferenceRevision
+    !isDeepStrictEqual(delivery.authorization, proof)
   )
     throw denied();
   const reported = allowRedaction
@@ -315,7 +325,9 @@ export function accountTeamReturnHistoryProof(
   return {
     teamEpoch: proof.grantEpoch,
     runId,
-    preferenceRevision: proof.preferenceRevision,
+    ...(proof.preferenceRevision !== undefined && {
+      preferenceRevision: proof.preferenceRevision,
+    }),
     memberIds,
   };
 }

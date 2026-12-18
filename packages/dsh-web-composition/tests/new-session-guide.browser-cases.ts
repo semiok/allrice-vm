@@ -51,7 +51,6 @@ export async function verifyDraftComposerParity(
     openDraft(): Promise<void>;
     openNative(): Promise<void>;
     setTheme(mode: 'light' | 'dark'): Promise<void>;
-    nativeTeam(checked: boolean): Promise<void>;
     nativeAccent: string;
     draftAccent: string;
   },
@@ -67,11 +66,10 @@ export async function verifyDraftComposerParity(
   const draft = localSessionDraft(page).locator('form');
   const switchName = '当前会话的团队任务';
   const states = [
-    { text: '', team: false },
-    { text: '核对目录\n保留上下文\n记录结果', team: true },
+    { text: '' },
+    { text: '核对目录\n保留上下文\n记录结果' },
     {
       text: Array.from({ length: 20 }, (_, i) => `记录 ${i + 1}`).join('\n'),
-      team: true,
     },
   ];
 
@@ -97,14 +95,6 @@ export async function verifyDraftComposerParity(
       const send = local
         ? card.querySelector('[data-composer-action="send"]')!
         : trailing.lastElementChild!;
-      const toggle = card.querySelector(
-        '[role="switch"][aria-label="当前会话的团队任务"]',
-      )!;
-      await Promise.all(
-        toggle
-          .getAnimations({ subtree: true })
-          .map((motion) => motion.finished.catch(() => {})),
-      );
       const bounds = card.getBoundingClientRect();
       const shape = (node: Element) => {
         const { x, y, width, height } = node.getBoundingClientRect();
@@ -120,12 +110,9 @@ export async function verifyDraftComposerParity(
       const fill = `color-mix(in srgb, ${accent} 54%, black)`;
       probe.style.backgroundColor = fill;
       const expectedSend = getComputedStyle(probe).backgroundColor;
-      probe.style.backgroundColor = `color-mix(in srgb, ${fill} 40%, var(--dsw-specific-input-major))`;
-      const expectedActiveSwitch = getComputedStyle(probe).backgroundColor;
       probe.remove();
       return {
         expectedSend,
-        expectedActiveSwitch,
         x: bounds.x,
         width: bounds.width,
         height: bounds.height,
@@ -169,25 +156,6 @@ export async function verifyDraftComposerParity(
           box: shape(send),
           style: css(send, ['background-color', 'transform']),
         },
-        team: {
-          box: shape(toggle),
-          label: css(toggle.closest('label')!, [
-            'height',
-            'gap',
-            'padding',
-            'color',
-            'font-size',
-            'line-height',
-          ]),
-          switch: css(toggle, ['padding', 'background-color']),
-          thumb: css(toggle.firstElementChild!, [
-            'width',
-            'height',
-            'transform',
-            'background-color',
-            'box-shadow',
-          ]),
-        },
       };
     }, sample);
   };
@@ -211,8 +179,7 @@ export async function verifyDraftComposerParity(
         await page.evaluate(() => document.fonts.ready);
         const stock = [];
         await native.waitFor();
-        for (const [index, { text, team }] of states.entries()) {
-          await options.nativeTeam(team);
+        for (const [index, { text }] of states.entries()) {
           const editor = native.locator(
             '[data-composer-input][contenteditable="true"]',
           );
@@ -226,14 +193,14 @@ export async function verifyDraftComposerParity(
             });
         }
         await clearGuideDraft(native.locator('[data-composer-input]'));
-        await options.nativeTeam(false);
         await options.openDraft();
         const toggle = draft.getByRole('switch', { name: switchName });
-        await toggle.waitFor();
+        expect(await toggle.count()).toBe(0);
+        expect(
+          await native.getByRole('switch', { name: switchName }).count(),
+        ).toBe(0);
         const editor = draft.getByRole('textbox');
-        for (const [index, { text, team }] of states.entries()) {
-          if ((await toggle.getAttribute('aria-checked')) !== String(team))
-            await toggle.click();
+        for (const [index, { text }] of states.entries()) {
           await editor.fill(text);
           await page.mouse.move(0, 0);
           results.push({
@@ -290,21 +257,6 @@ export async function verifyDraftComposerParity(
       }
       expect(local.scroll.scrollable, label).toBe(state === 2);
       expect(stock.scroll.scrollable, label).toBe(state === 2);
-      expect(local.team.label, label).toEqual(stock.team.label);
-      if (state !== 0)
-        expect(stock.team.switch[1], `${label} native switch accent`).toBe(
-          stock.expectedActiveSwitch,
-        );
-      expect(local.team.switch, label).toEqual([
-        stock.team.switch[0],
-        state === 0 ? stock.team.switch[1] : local.expectedActiveSwitch,
-      ]);
-      expect(local.team.thumb, label).toEqual(stock.team.thumb);
-      for (const dimension of ['left', 'top', 'width', 'height'] as const)
-        expect(local.team.box[dimension], label).toBeCloseTo(
-          stock.team.box[dimension],
-          0,
-        );
     }
   } finally {
     await page.setViewportSize(viewport);
@@ -1250,7 +1202,9 @@ export async function captureNewSessionGuide(
       .toEqual(
         variant === 'guide'
           ? ['files', 'materials', 'skills', 'schedules']
-          : [variant === 'apps' ? 'brand' : 'team', 'subagent'],
+          : variant === 'apps'
+            ? ['brand', 'team', 'subagent']
+            : ['team', 'subagent'],
       );
   }
   const enabled = process.env.ALLRICE_RUN_GUIDE_ARTIFACTS;

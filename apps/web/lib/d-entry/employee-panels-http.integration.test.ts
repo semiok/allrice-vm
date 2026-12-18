@@ -91,10 +91,6 @@ import {
   POST as changeSubagentPlugin,
 } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/subagent-plugin/route';
 import {
-  GET as readTeamTaskPlugin,
-  POST as changeTeamTaskPlugin,
-} from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/team-task-plugin/route';
-import {
   GET as readAuthoredSkill,
   POST as confirmAuthoredSkill,
 } from '../../app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/skills/authored/[draftId]/route';
@@ -253,8 +249,6 @@ suite(
       'HEAD vocational-skills': readVocationalSkills,
       'POST vocational-skills': changeVocationalSkill,
       'GET scene-skills': readCapabilityScenes,
-      'GET team-task-plugin': readTeamTaskPlugin,
-      'POST team-task-plugin': changeTeamTaskPlugin,
       'GET subagent-plugin': readSubagentPlugin,
       'POST subagent-plugin': changeSubagentPlugin,
     };
@@ -1153,7 +1147,6 @@ suite(
         await closeCutover();
       }
       for (const [plugin, read, change] of [
-        ['team-task', readTeamTaskPlugin, changeTeamTaskPlugin],
         ['subagent', readSubagentPlugin, changeSubagentPlugin],
       ] as const) {
         const path = panel + '/' + plugin + '-plugin';
@@ -1532,7 +1525,7 @@ suite(
         releaseNewLogin = resolve;
       });
       const shelfRoutes =
-        /\/api\/v1\/(?:d-entry\/panels\/[^/]+\/(?:skills|vocational-skills|scene-skills|team-task-plugin|subagent-plugin)|employee-instances\/[^/]+\/modules)(?:\?|$)/;
+        /\/api\/v1\/(?:d-entry\/panels\/[^/]+\/(?:skills|vocational-skills|scene-skills|subagent-plugin)|employee-instances\/[^/]+\/modules)(?:\?|$)/;
       const counts = (method: string, route: string) =>
         requests.filter(
           (item) => item.method === method && item.route === route,
@@ -1698,15 +1691,12 @@ suite(
         await skill.waitFor();
         expect(await skeleton.count()).toBe(0);
 
-        const [team, subagentRead, brand] = await Promise.all([
-          replyFor('GET', '/team-task-plugin'),
+        const [subagentRead, brand] = await Promise.all([
           replyFor('GET', '/subagent-plugin'),
           replyFor('GET', '/modules'),
           sections.getByRole('tab', { name: /^应用插件/ }).click(),
         ]);
-        expect([team.status(), subagentRead.status(), brand.status()]).toEqual([
-          200, 200, 200,
-        ]);
+        expect([subagentRead.status(), brand.status()]).toEqual([200, 200]);
         const subagent = shelf.getByRole('article', {
           name: '子智能体',
           exact: true,

@@ -5,7 +5,11 @@ import {
   accountPickerReceipt,
   accountSelectedModelReceipt,
 } from './model-wire.js';
-import { dEntryEmployeeSessionSchemas } from './session-binding-wire.js';
+import {
+  dEntryEmployeeSessionSchemas,
+  legacyPreferenceEvidenceSchema,
+  builtInDelegationEvidenceSchema,
+} from './session-binding-wire.js';
 
 export const accountTurnProtocolUnconfirmed = Symbol(
   'account turn protocol unconfirmed',
@@ -61,23 +65,11 @@ export function accountTurnContextReceipts(z: typeof Zod) {
     modelRoute: accountSelectedModelReceipt(z).nullable(),
     picker: accountPickerReceipt(z).optional(),
   });
-  const team = {
-    rootSessionId: z.string().min(1).max(256),
-    preferenceRevision: z.int().nonnegative(),
-  };
   const prep = dispatch.extend({
     teamIntent: z
-      .discriminatedUnion('enabled', [
-        z.strictObject({
-          ...team,
-          enabled: z.literal(true),
-          grantEpoch: z.uuid(),
-        }),
-        z.strictObject({
-          ...team,
-          enabled: z.literal(false),
-          grantEpoch: z.uuid().optional(),
-        }),
+      .union([
+        legacyPreferenceEvidenceSchema(z),
+        builtInDelegationEvidenceSchema(z),
       ])
       .optional(),
     sessionBinding: sessionBinding.extend({

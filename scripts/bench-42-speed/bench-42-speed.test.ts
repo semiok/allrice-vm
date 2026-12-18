@@ -1597,6 +1597,7 @@ process.exit(0);
       host: {},
       offering: new Set<string>(),
       isUnconfirmedAccountDispatch: () => false,
+      usesDelegationRecoveryCut: () => false,
       async observeInbox() {
         expect(request.getStore()).toBe('request-id');
         return { kind: 'unknown' };

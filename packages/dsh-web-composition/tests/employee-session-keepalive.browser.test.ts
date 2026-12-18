@@ -213,19 +213,14 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               threadId: first.threadId,
             },
             sidebar: { openEmployeeSettings() {} },
-            async antCollab(root, _wanted, signal) {
+            async readTeamAccess(root, signal) {
               signal.throwIfAborted();
               if (root.nativeSessionId !== seeds[15]!.sessionId)
                 throw new DOMException(
                   'No fixture team grant',
                   'NotAllowedError',
                 );
-              return {
-                enabled: true,
-                revision: 1,
-                grantEpoch: version,
-                rootProof: 'A'.repeat(43),
-              };
+              return { epoch: version };
             },
             async readDelegationTeam(root, signal) {
               signal.throwIfAborted();
@@ -360,17 +355,6 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             json: { activeLimit: 16, tasks: [], nextCursor: null, firstPrompt },
           });
         });
-        await page.route(/\/team-task-plugin\?/, (route) =>
-          route.fulfill({
-            json: {
-              installed: true,
-              revision: 1,
-              enabledEmployeeIds: [
-                new URL(route.request().url()).pathname.split('/').at(-2),
-              ],
-            },
-          }),
-        );
         await page.route(/\/deliverables\?.*projection=unread/, (route) =>
           route.fulfill({ json: { viewerId: accountIds[1], objectIds: [] } }),
         );

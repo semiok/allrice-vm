@@ -1,8 +1,4 @@
-import {
-  accountAntCollabStateSchema,
-  type DEntryAccountHostKey,
-  type RequestContext,
-} from '@allrice/contracts';
+import type { DEntryAccountHostKey, RequestContext } from '@allrice/contracts';
 import {
   assertDEntryA2WriteOpen,
   assertDEntryCutoverAdmission,
@@ -15,12 +11,17 @@ import {
   readTeamTaskPluginGrant,
   withTeamTaskRootPreference,
 } from '@allrice/database/team-task-plugin';
-import type { z } from 'zod';
+import { z } from 'zod';
 import {
   accountControlDiagnostic,
   accountWorkbenchClientDisconnected,
-} from './startup-diagnostic.js';
+} from '../src/native-web/startup-diagnostic.js';
 
+const accountAntCollabStateSchema = z.strictObject({
+  enabled: z.boolean(),
+  revision: z.number().int().nonnegative(),
+  grantEpoch: z.uuid(),
+});
 type AccountTeamTaskState = z.infer<typeof accountAntCollabStateSchema>;
 const storedPreference = accountAntCollabStateSchema
   .pick({ enabled: true, revision: true })

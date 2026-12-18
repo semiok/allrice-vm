@@ -6,7 +6,6 @@ import {
 import type { EmployeeApplicationPluginView } from '@allrice/contracts/employee-application-plugin';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
-import type { EmployeeAccountActiveRoot } from './employee-account-workbench';
 import { observeBrandMediaGrant } from './employee-brand-media';
 import { readBrandMediaBindingShelf } from './employee-brand-media-shelf';
 import { sameEmployeePluginGrant } from './employee-plugin-carrier-authority';
@@ -25,7 +24,7 @@ import {
   VocationalSkillRequestError,
   type VocationalSkillScope,
 } from './employee-vocational-skills-http';
-import type { teamTaskPluginClient } from './employee-team-task-plugin-http';
+import type { subagentPluginClient } from './employee-subagent-plugin-http';
 import { panelReadDenied } from './employee-vocational-panel-cache';
 
 type InputDock = PropsRuntime<'conversation.input.dock'>;
@@ -71,17 +70,6 @@ export type GuideReadStatus = 'ready' | 'denied' | 'unavailable';
 /** Provider values represent only confirmed grants for this exact scope.
  * A provider clears a revoked or uncertain grant before rereading. */
 export interface NewSessionGuideSources {
-  readonly teamTasks?: {
-    watch(
-      root: EmployeeAccountActiveRoot,
-      signal: AbortSignal,
-      publish: (available: boolean) => void,
-    ): void;
-    verify(
-      root: EmployeeAccountActiveRoot,
-      signal: AbortSignal,
-    ): Promise<boolean | undefined>;
-  };
   readonly brandEmployees: {
     getIds(scope: VocationalSkillScope): readonly string[];
     subscribe(listener: () => void): () => void;
@@ -246,7 +234,7 @@ export type GuideVisibility = {
 };
 
 export function watchGuidePluginInstallation(
-  client: typeof teamTaskPluginClient,
+  client: typeof subagentPluginClient,
   scope: VocationalSkillScope,
   signal: AbortSignal,
   publish: (
@@ -430,9 +418,6 @@ export type GuideCatalog = Readonly<{
   brandInstalled?: boolean;
   brandStatus?: GuideReadStatus;
   brandMedia: boolean;
-  teamInstalled?: boolean;
-  teamAllowed: boolean;
-  teamStatus?: GuideReadStatus;
   subagentInstalled?: boolean;
   subagentStatus?: GuideReadStatus;
   subagentAllowed: boolean;
@@ -441,7 +426,6 @@ export type GuideCatalog = Readonly<{
 export const emptyGuideCatalog: GuideCatalog = {
   industry: [],
   brandMedia: false,
-  teamAllowed: false,
   subagentAllowed: false,
 };
 
@@ -449,7 +433,6 @@ export function draftGuideCatalogState(catalog: GuideCatalog) {
   const status = [
     catalog.industryStatus,
     catalog.brandStatus,
-    catalog.teamStatus,
     catalog.subagentStatus,
   ];
   if (status.some((value) => value === undefined)) return 'loading';
@@ -457,7 +440,6 @@ export function draftGuideCatalogState(catalog: GuideCatalog) {
   if (status.includes('denied')) return 'denied';
   return catalog.industry.length ||
     catalog.brandInstalled ||
-    catalog.teamInstalled ||
     catalog.subagentInstalled
     ? 'ready'
     : 'empty';

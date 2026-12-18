@@ -43,9 +43,7 @@ import type { AccountWorkbenchPrincipal } from '../../../apps/web/lib/d-entry/ac
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
-  EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
-import type { EmployeeTeamTaskDock } from './employee-ant-collab';
 import type { EmployeePluginPanel } from './employee-plugin-carrier';
 import {
   employeePluginDirectoryChanged,
@@ -57,11 +55,6 @@ import {
   sameEmployeePluginScope,
   type EmployeePluginScope,
 } from './employee-plugin-carrier-authority';
-import {
-  requestTeamTaskPlugin,
-  watchTeamTaskPluginChanges,
-} from './employee-team-task-plugin-http';
-import type { NewSessionGuideSources } from './employee-new-session-guide-catalog';
 import {
   VocationalSkillRequestError,
   vocationalRequestError,
@@ -89,17 +82,12 @@ const teamExample =
 type Plugin = typeof brand | typeof team;
 type InputDock = PropsRuntime<typeof dockSlot>;
 type Editor = InputDock['inputActions'];
-type TeamSnapshot = ReturnType<EmployeeTeamTaskDock['getSnapshot']>;
-const getNoTeam = (): TeamSnapshot | null => null;
-const subscribeNoTeam = () => () => {};
 const directoryTimeoutMs = 8_000;
 const directoryResource = 'employee-detail-plugins';
 
 type EmployeeScope = Omit<EmployeePluginScope, 'threadId'> & {
   loginSessionId: string;
 };
-type TeamDock = EmployeeTeamTaskDock &
-  Pick<NonNullable<NewSessionGuideSources['teamTasks']>, 'verify'>;
 type PluginStatus = 'enabled' | 'absent' | 'failed';
 function directoryKey(scope: EmployeeScope, plugin: Plugin) {
   return [
@@ -161,18 +149,7 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-async function readPlugin(
-  scope: EmployeeScope,
-  plugin: Plugin,
-  signal: AbortSignal,
-) {
-  if (plugin.id === team.id) {
-    const entry = await requestTeamTaskPlugin(scope, signal);
-    return (
-      entry.installed &&
-      entry.enabledEmployeeIds.includes(scope.employeeInstanceId)
-    );
-  }
+async function readPlugin(scope: EmployeeScope, signal: AbortSignal) {
   // The employee inventory is readable before opening a native conversation.
   // The carrier still requires a thread-bound grant when opening BrandMedia.
   const headers = vocationalSkillHeaders(scope);
@@ -235,10 +212,8 @@ export function bindEmployeeDetailPlugins(
     | undefined
   >,
   lifetime: AbortSignal,
-  teamDock?: TeamDock,
-  readTeamMode?: EmployeeAccountWorkbenchPort['antCollab'],
 ) {
-  const plugins = teamDock ? [brand, team] : [brand];
+  const plugins = [brand, team];
   const queryDocument = ctx.get('allriceWorkbenchQueries')?.document;
   const watchedDirectories = new WeakSet<WorkbenchQueryScope>();
   function watchDirectory(cache: WorkbenchQueryScope, scope: EmployeeScope) {
@@ -256,14 +231,11 @@ export function bindEmployeeDetailPlugins(
     window.addEventListener(employeePluginGrantChanged(scope), brandChanged, {
       signal,
     });
-    const stopTeam =
-      teamDock && watchTeamTaskPluginChanges(scope, () => invalidate(team));
     // A closed dialog can still have cached or in-flight data. Keep listening
     // until its admitted employee scope (or the login) ends.
     signal.addEventListener(
       'abort',
       () => {
-        stopTeam?.();
         cache.evictResource(directoryResource, {
           predicate: ([login]) => login === loginSessionId,
         });
@@ -525,10 +497,6 @@ export function bindEmployeeDetailPlugins(
       selection.subscribe,
       selection.getSnapshot,
     );
-    const teamState = useSyncExternalStore(
-      teamDock?.subscribe ?? subscribeNoTeam,
-      teamDock?.getSnapshot ?? getNoTeam,
-    );
     const [teamRoot, setTeamRoot] = useState<EmployeeAccountActiveRoot>();
     const teamOpener = useRef<HTMLButtonElement>(null);
     const [working, setWorking] = useState(false);
@@ -540,9 +508,9 @@ export function bindEmployeeDetailPlugins(
     }>(undefined);
     const guide = useRef<AbortController>(undefined);
 
-    async function readAvailable(plugin: Plugin, signal: AbortSignal) {
+    async function readAvailable(signal: AbortSignal) {
       try {
-        return await readPlugin(scope, plugin, signal);
+        return await readPlugin(scope, signal);
       } catch (cause) {
         if (!signal.aborted && cause instanceof VocationalSkillRequestError) {
           const loss = cause.panelAccessLoss;
@@ -570,10 +538,9 @@ export function bindEmployeeDetailPlugins(
       resource: directoryResource,
       params: directoryKey(scope, plugin),
       gcTime: 60_000,
-      enabled: !lifetime.aborted && (plugin.id !== team.id || !!teamDock),
+      enabled: !lifetime.aborted,
       read: (signal: AbortSignal) =>
         readAvailable(
-          plugin,
           AbortSignal.any([
             lifetime,
             signal,
@@ -586,20 +553,15 @@ export function bindEmployeeDetailPlugins(
       undefined,
       directoryScope,
     );
-    const teamDirectory = useWorkbenchQuery(
-      readDirectory(team),
-      undefined,
-      directoryScope,
-    );
     const brandStatus = pluginStatus(brandDirectory);
-    const teamStatus = pluginStatus(teamDirectory);
-    const directory = { [brand.id]: brandStatus, [team.id]: teamStatus };
+    const directory = {
+      [brand.id]: brandStatus,
+      [team.id]: 'enabled' as const,
+    };
     const refreshBrand = brandDirectory.refetch;
-    const refreshTeam = teamDirectory.refetch;
     const reload = useCallback(() => {
       void refreshBrand({ cancelRefetch: false });
-      if (teamDock) void refreshTeam({ cancelRefetch: false });
-    }, [refreshBrand, refreshTeam]);
+    }, [refreshBrand]);
 
     useLayoutEffect(
       () => watchDirectory(directoryScope, scope),
@@ -634,21 +596,19 @@ export function bindEmployeeDetailPlugins(
     }, [directoryScope, reload]);
     useEffect(() => {
       const attempt = opening.current;
-      if (!attempt) return;
-      const status = attempt.plugin.id === brand.id ? brandStatus : teamStatus;
-      if (status === 'absent' || status === 'failed')
+      if (
+        attempt?.plugin.id === brand.id &&
+        (brandStatus === 'absent' || brandStatus === 'failed')
+      )
         attempt.controller.abort();
-    }, [brandStatus, teamStatus]);
+    }, [brandStatus]);
 
     const allowed = plugins.filter(({ id }) => directory[id] === 'enabled');
     const loading = plugins.some(({ id }) => directory[id] === undefined);
     const failed = plugins.some(({ id }) => directory[id] === 'failed');
     const ownsTeam =
       !!teamRoot && selected === teamRoot && !teamRoot.signal.aborted;
-    const canShowTeam =
-      ownsTeam &&
-      teamState?.root === teamRoot &&
-      (teamState.granted || teamState.busy || teamState.retryable);
+    const canShowTeam = ownsTeam;
     const closeTeam = useCallback((message = '') => {
       guide.current?.abort();
       guide.current = undefined;
@@ -659,9 +619,7 @@ export function bindEmployeeDetailPlugins(
     useEffect(() => {
       if (!teamRoot) return;
       if (!ownsTeam) closeTeam();
-      else if (!canShowTeam || teamStatus === 'absent')
-        closeTeam('当前员工暂时无法使用团队任务。');
-    }, [teamRoot, ownsTeam, canShowTeam, teamStatus, closeTeam]);
+    }, [teamRoot, ownsTeam, closeTeam]);
 
     async function open(plugin: Plugin, trigger: HTMLButtonElement) {
       if (
@@ -683,9 +641,6 @@ export function bindEmployeeDetailPlugins(
       let brandNavigation: AbortSignal | undefined;
       let directoryRevision = 0;
       const notices = new AbortController();
-      const stopTeam =
-        plugin.id === team.id &&
-        watchTeamTaskPluginChanges(scope, () => attempt.controller.abort());
       setWorking(true);
       setError('');
       let restoreSelection:
@@ -751,7 +706,8 @@ export function bindEmployeeDetailPlugins(
                 lease,
               );
               enabled = true;
-            } else enabled = await readAvailable(plugin, lease);
+            } else
+              enabled = plugin.id === team.id || (await readAvailable(lease));
             lease.throwIfAborted();
           } while (!currentRevision());
           return enabled;
@@ -788,10 +744,6 @@ export function bindEmployeeDetailPlugins(
         if (!owns || owns.signal.aborted || selection.getSnapshot() !== owns)
           throw Error('The requested employee was not selected');
         if (plugin.id === team.id) {
-          const state = teamDock?.getSnapshot();
-          if (!teamDock || state?.root !== owns)
-            throw Error('Team task controller unavailable');
-          if (!state.granted && !state.busy) teamDock.retry(owns);
           guide.current = new AbortController();
           teamOpener.current = trigger;
           setTeamRoot(owns);
@@ -823,7 +775,6 @@ export function bindEmployeeDetailPlugins(
         }
       } finally {
         notices.abort();
-        if (stopTeam) stopTeam();
         openingBrand?.close();
         const restored = restoreSelection?.(brandNavigation?.aborted ?? true);
         if (restored && openingBrand) {
@@ -851,25 +802,8 @@ export function bindEmployeeDetailPlugins(
       }
     }
 
-    async function setTeamEnabled(enabled: boolean) {
-      if (!teamRoot || !teamDock || working || !guide.current) return;
-      const signal = AbortSignal.any([
-        lifetime,
-        teamRoot.signal,
-        guide.current.signal,
-        ctx.layout.beginNavigation(),
-      ]);
-      setError('');
-      if (
-        !(await teamDock.setEnabled(teamRoot, enabled, signal)) &&
-        !signal.aborted
-      )
-        setError('暂时无法切换团队任务，请重试。');
-    }
-
     async function insertTeamExample() {
-      if (!teamRoot || !teamDock || !readTeamMode || working || !guide.current)
-        return;
+      if (!teamRoot || working || !guide.current) return;
       const owns = teamRoot;
       const id = owns.root.target.nativeSessionId as InputDock['sessionId'];
       const exampleLifetime = AbortSignal.any([
@@ -886,17 +820,9 @@ export function bindEmployeeDetailPlugins(
       setWorking(true);
       setError('');
       try {
-        const grantSignal = AbortSignal.any([exampleLifetime, navigation]);
-        if (
-          !(await teamDock.setEnabled(owns, true, grantSignal)) ||
-          !(await teamDock.verify(owns, grantSignal))
-        )
-          throw Error('Team task state unavailable');
-        if (!current()) return;
         const remembered = lastInsertion.get(owns);
         const revealChat =
           ctx.layout.panelInfo.getSnapshot().activePanelId !== null;
-        const needsMountGrant = revealChat || !editors.has(id);
         if (revealChat) {
           ctx.layout.selectPanel(null);
           navigation = ctx.layout.beginNavigation();
@@ -907,24 +833,6 @@ export function bindEmployeeDetailPlugins(
           AbortSignal.any([delivery, AbortSignal.timeout(5000)]),
         );
         if (!current()) return;
-        if (needsMountGrant && !(await teamDock.verify(owns, delivery)))
-          throw Error('Team task state unavailable after mounting the editor');
-        const observed = teamDock.getSnapshot().preferenceVersion;
-        const liveMode = await readTeamMode(
-          owns.root.target,
-          undefined,
-          AbortSignal.any([delivery, AbortSignal.timeout(directoryTimeoutMs)]),
-        );
-        if (!current()) return;
-        const state = teamDock.getSnapshot();
-        if (
-          !liveMode.enabled ||
-          state.root !== owns ||
-          state.preferenceVersion !== observed ||
-          !state.granted ||
-          !state.enabled
-        )
-          throw Error('Team task is no longer enabled for this conversation');
         const live = actions.captureInsertion();
         const range =
           remembered?.actions === actions &&
@@ -947,7 +855,6 @@ export function bindEmployeeDetailPlugins(
       }
     }
 
-    const teamEnabled = teamState?.enabled === true;
     return (
       <section className={css.section} aria-label="应用插件">
         <h3>应用插件</h3>
@@ -990,20 +897,16 @@ export function bindEmployeeDetailPlugins(
             <StatusNotice tone="danger">{error}</StatusNotice>
           )}
         </div>
-        {canShowTeam && teamState && (
+        {canShowTeam && (
           <EmployeeDetailsSubview
             title={team.name}
             onBack={closeTeam}
             opener={teamOpener.current}
           >
             <EmployeeTeamTaskGuide
-              state={teamState}
-              enabled={teamEnabled}
               working={working}
               example={teamExample}
               error={error}
-              change={(enabled) => void setTeamEnabled(enabled)}
-              retry={() => teamDock?.retry(teamRoot)}
               insert={() => void insertTeamExample()}
             />
           </EmployeeDetailsSubview>

@@ -1,5 +1,6 @@
 import {
   UuidSchema,
+  readBuiltInDelegationEvidence,
   readDEntryAdmittedTeamIntent,
   type DEntryEmployeeSessionBinding,
   type RequestContext,
@@ -267,10 +268,13 @@ export async function pushAccountTurnPreparation(input: {
           tx,
           context,
         );
-        const teamIntent = readDEntryAdmittedTeamIntent(
-          armed.input ?? {},
-          binding.nativeSessionId,
-        );
+        const input = armed.input ?? {};
+        const teamIntent =
+          readBuiltInDelegationEvidence(input, binding, {
+            id: task.id,
+            loginSessionId: task.login_session_id,
+            requestId: locator.requestId,
+          }) ?? readDEntryAdmittedTeamIntent(input, binding.nativeSessionId);
         const preparation = {
           ...(teamIntent && { teamIntent }),
           sessionBinding: {
@@ -499,25 +503,34 @@ export function readAccountTurnContext(
               // A4 owns the single admitted native occurrence for this root.
               // Rebuild the same intent after resume or when no push was staged.
               const [task, conflicting] = await tx<
-                { input: Record<string, unknown> }[]
+                {
+                  id: string;
+                  requestId: string;
+                  loginSessionId: string | null;
+                  input: Record<string, unknown>;
+                }[]
               >`
-            select input from allrice_d_entry_task_queue
+            select id,input,request_id as "requestId",login_session_id as "loginSessionId" from allrice_d_entry_task_queue q
             where person_id=${binding.personId} and organization_id=${binding.organizationId}
               and vm_id=${binding.vmId} and workspace_id=${binding.workspaceId}
               and employee_instance_id=${binding.employeeInstanceId}
               and native_session_id=${binding.nativeSessionId} and thread_id=${binding.threadId}
               and claim_generation=${entry.host.generation}
               and state in ('dispatching','running','recovering') and source='prompt'
+              and exists (select 1 from allrice_sessions login where login.id=q.login_session_id
+                and login.user_id=q.person_id and login.revoked_at is null
+                and login.expires_at>clock_timestamp())
             limit 2`;
               if (conflicting) throw denied();
               return {
                 sessionBinding,
                 teamIntent:
                   task &&
-                  readDEntryAdmittedTeamIntent(
-                    task.input,
-                    binding.nativeSessionId,
-                  ),
+                  (readBuiltInDelegationEvidence(task.input, binding, task) ??
+                    readDEntryAdmittedTeamIntent(
+                      task.input,
+                      binding.nativeSessionId,
+                    )),
               };
             },
             verifyCurrentHost,

@@ -37,10 +37,6 @@ import {
   POST as manageVocationalSkill,
 } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/vocational-skills/route';
 import {
-  GET as readTeamTaskPlugin,
-  POST as changeTeamTaskPlugin,
-} from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/team-task-plugin/route';
-import {
   GET as readSubagentPlugin,
   POST as changeSubagentPlugin,
 } from '../../../../apps/web/app/api/v1/d-entry/panels/[panelEmployeeInstanceId]/subagent-plugin/route';
@@ -57,7 +53,7 @@ export async function serveAccountBrandMedia(
   outgoing: ServerResponse,
 ) {
   const panel =
-    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|materials(?:\/revisions\/([^/]+)\/(selection|preview|download))?|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|team-task-plugin|subagent-plugin|brand-media(?:\/workspace(?:\/(?:context|events|files|ai))?)?)$/.exec(
+    /^\/api\/v1\/d-entry\/panels\/([^/]+)\/(modules|materials(?:\/revisions\/([^/]+)\/(selection|preview|download))?|scene-skills|skills(?:\/(?:preview|confirm))?|vocational-skills|subagent-plugin|brand-media(?:\/workspace(?:\/(?:context|events|files|ai))?)?)$/.exec(
       url.pathname,
     );
   const employee =
@@ -151,12 +147,6 @@ export async function serveAccountBrandMedia(
               ? changeSubagentPlugin
               : readSubagentPlugin
           )(request, route);
-        case 'team-task-plugin':
-          return (
-            incoming.method === 'POST'
-              ? changeTeamTaskPlugin
-              : readTeamTaskPlugin
-          )(request, route);
         case 'brand-media':
           return readBrandMedia(request, route);
         case 'brand-media/workspace/context':
@@ -245,7 +235,7 @@ type CaptureAccountBrandMedia = (
 
 export async function expectPluginCardLayout(
   shelf: Locator,
-  labels: readonly [PluginCardAction, PluginCardAction, PluginCardAction],
+  labels: readonly [PluginCardAction, PluginCardAction],
 ) {
   // Compare resting controls after the previous click leaves the pointer over
   // the newly rendered action.
@@ -253,15 +243,21 @@ export async function expectPluginCardLayout(
   const titles = ['品牌自媒体', '团队任务', '子智能体'] as const;
   const controls = titles.map((title, index) => {
     const card = shelf.getByRole('article', { name: title, exact: true });
-    const action = labels[index]!;
+    const action = title === '团队任务' ? null : labels[index === 0 ? 0 : 1]!;
     return {
       title,
       card,
       action,
-      button: card.getByRole('button', { name: action, exact: true }),
+      button: action && card.getByRole('button', { name: action, exact: true }),
     };
   });
-  await Promise.all(controls.map(({ button }) => button.waitFor()));
+  await Promise.all(
+    controls.map(({ card, button }) =>
+      button
+        ? button.waitFor()
+        : card.getByText('已内置', { exact: true }).waitFor(),
+    ),
+  );
   // The current employee can use the plugin before the other catalogs finish.
   // Measure the resting geometry after their loading rows have cleared.
   await expect
@@ -290,43 +286,47 @@ export async function expectPluginCardLayout(
       expect(description.x + description.width).toBeLessThan(
         bounds.x + bounds.width,
       );
-      const measured = await button.evaluate((node, variant) => {
-        const style = getComputedStyle(node, '::before');
-        const box = node.getBoundingClientRect();
-        const probe = document.createElement('span');
-        probe.hidden = true;
-        node.append(probe);
-        const color = (value: string) => {
-          probe.style.color = value;
-          return getComputedStyle(probe).color;
-        };
-        const edge =
-          variant === 'outline'
-            ? 'var(--dsw-alias-border-l3)'
-            : 'var(--dsw-alias-border-l2)';
-        const fillsMatch =
-          style.backgroundColor === color('var(--dsw-alias-bg-layer-1)');
-        const edgesMatch = style.borderTopColor === color(edge);
-        probe.remove();
-        return {
-          variant: node.getAttribute('data-variant'),
-          center: box.y + box.height / 2,
-          height: style.height,
-          border: style.borderTopWidth,
-          borderStyle: style.borderTopStyle,
-          fillsMatch,
-          edgesMatch,
-        };
-      }, pluginCardVariants[action]);
-      expect(measured).toMatchObject({
-        variant: pluginCardVariants[action],
-        height: '32px',
-        border: '1px',
-        borderStyle: 'solid',
-        fillsMatch: true,
-        edgesMatch: true,
-      });
-      expect(measured.center).toBeGreaterThan(description.y);
+      if (button && action) {
+        const measured = await button.evaluate((node, variant) => {
+          const style = getComputedStyle(node, '::before');
+          const box = node.getBoundingClientRect();
+          const probe = document.createElement('span');
+          probe.hidden = true;
+          node.append(probe);
+          const color = (value: string) => {
+            probe.style.color = value;
+            return getComputedStyle(probe).color;
+          };
+          const edge =
+            variant === 'outline'
+              ? 'var(--dsw-alias-border-l3)'
+              : 'var(--dsw-alias-border-l2)';
+          const fillsMatch =
+            style.backgroundColor === color('var(--dsw-alias-bg-layer-1)');
+          const edgesMatch = style.borderTopColor === color(edge);
+          probe.remove();
+          return {
+            variant: node.getAttribute('data-variant'),
+            center: box.y + box.height / 2,
+            height: style.height,
+            border: style.borderTopWidth,
+            borderStyle: style.borderTopStyle,
+            fillsMatch,
+            edgesMatch,
+          };
+        }, pluginCardVariants[action]);
+        expect(measured).toMatchObject({
+          variant: pluginCardVariants[action],
+          height: '32px',
+          border: '1px',
+          borderStyle: 'solid',
+          fillsMatch: true,
+          edgesMatch: true,
+        });
+        expect(measured.center).toBeGreaterThan(description.y);
+      } else {
+        expect(await card.getByRole('button').count()).toBe(1);
+      }
       expect(detailsBounds.x).toBeCloseTo(bounds.x + 1, 0);
       expect(detailsBounds.y).toBeCloseTo(bounds.y + 1, 0);
       expect(detailsBounds.width).toBeCloseTo(bounds.width - 2, 0);
@@ -546,7 +546,7 @@ export async function exerciseAccountBrandMedia({
   await openShelf();
   // The planner's earlier binding was revoked. The account still has the
   // plugin, and the analyst still needs a first employee binding.
-  await expectPluginCardLayout(shelf, ['已安装', '安装', '已安装']);
+  await expectPluginCardLayout(shelf, ['已安装', '已安装']);
   const brandMetadata = card.getByText(/^AllRice 官方 · \d/u);
   await brandMetadata.waitFor();
   await capture('empty');
@@ -557,7 +557,7 @@ export async function exerciseAccountBrandMedia({
     name: '团队任务',
     exact: true,
   });
-  await teamDetails.getByText(/^应用插件 · DSH 原生 · \d/u).waitFor();
+  await teamDetails.getByText('内置对话能力', { exact: true }).waitFor();
   await capture('team-task-detail');
   await teamDetails.getByRole('button', { name: '关闭', exact: true }).click();
   const installed = page.waitForResponse(
@@ -584,7 +584,7 @@ export async function exerciseAccountBrandMedia({
   await pluginDetails
     .getByRole('button', { name: '关闭', exact: true })
     .click();
-  await expectPluginCardLayout(shelf, ['已安装', '安装', '已安装']);
+  await expectPluginCardLayout(shelf, ['已安装', '已安装']);
   await capture('installed');
 
   await shelf.getByRole('tab', { name: /^员工启停 /u }).click();

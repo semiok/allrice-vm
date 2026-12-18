@@ -66,6 +66,7 @@ import {
   recordDEntryA2Write,
   createEmployeeInstance,
   createSession,
+  DataAccessError,
   DEntryAccountModelPolicyBusy,
   DEntryAccountPublicationStale,
   dEntryReleasePolicyKey,
@@ -80,10 +81,8 @@ import {
   withDatabaseShortRead,
   withContentPrincipalReadSnapshot,
 } from '@allrice/database';
-import {
-  changeTeamTaskPlugin,
-  readTeamTaskPluginGrant,
-} from '@allrice/database/team-task-plugin';
+import { readDEntryTeamAccess } from '@allrice/database/team-task-plugin';
+import { changeTeamTaskPlugin } from '../../../packages/database/src/team-task-plugin.fixture.ts';
 import { expect, it, vi } from 'vitest';
 import type {
   DEntryPageNativeCall,
@@ -494,7 +493,6 @@ async function clickTeamCancel(input: {
   loginId: string;
   token: string;
   webOrigin: string;
-  grantEpoch: string;
   member: string;
   turn: Awaited<ReturnType<typeof startNativeMemberTurn>>;
   cleanup: (() => Promise<unknown>)[];
@@ -505,7 +503,6 @@ async function clickTeamCancel(input: {
     loginId,
     token,
     webOrigin,
-    grantEpoch,
     member,
     turn,
     cleanup,
@@ -540,10 +537,6 @@ async function clickTeamCancel(input: {
         };
         window.__ALLRICE_ACCOUNT_WORKBENCH__ = {
           ...workbench,
-          antCollab: async (_root, _wanted, signal) => {
-            signal.throwIfAborted();
-            return { enabled: true, revision: 1, grantEpoch: ${JSON.stringify(grantEpoch)}, rootProof: 'A'.repeat(43) };
-          },
           sidebar: { openEmployeeSettings() {} },
         };
         const wire = new URL('/api/remote.mux', location.href);
@@ -643,15 +636,6 @@ async function clickTeamCancel(input: {
     });
     await route.fulfill({ response });
   });
-  await page.route('**/team-task-plugin?*', (route) =>
-    route.fulfill({
-      json: {
-        installed: true,
-        revision: 1,
-        enabledEmployeeIds: [bootstrap.initial.employeeInstanceId],
-      },
-    }),
-  );
   await page.route(
     (url) => url.pathname === '/api/v1/me/native-task-queue',
     (route) =>
@@ -864,6 +848,24 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         revoked: active,
         async assertCurrent(_context: unknown, signal: AbortSignal) {
           signal.throwIfAborted();
+        },
+        async readTeamAccess(
+          _context: RequestContext,
+          id: string,
+          signal: AbortSignal,
+        ) {
+          const origin = await readDEntryEmployeeSessionOrigin(
+            { ...host, nativeSessionId: id },
+            db,
+          );
+          signal.throwIfAborted();
+          if (!origin || origin.binding.parentNativeSessionId !== null)
+            throw new DataAccessError('authorization_denied');
+          const { epoch } = await db.begin((tx) =>
+            readDEntryTeamAccess(tx, origin.binding),
+          );
+          signal.throwIfAborted();
+          return { epoch };
         },
         owner: {
           acquirePrincipal: () => ({
@@ -1565,15 +1567,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
         const webOrigin = await listen(web);
         cleanup.push(() => closeServer(web));
-        const grantEpoch = await readTeamTaskPluginGrant(db, leadIdentity);
-        if (!grantEpoch) throw Error('Missing Team grant for the lead');
         browserProof = await clickTeamCancel({
           profile: browserProfile,
           bootstrap,
           loginId: login.id,
           token: login.token,
           webOrigin,
-          grantEpoch,
           member: member.nativeSessionId,
           turn,
           cleanup,
@@ -2873,9 +2872,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }),
         },
       } as unknown as Awaited<ReturnType<OpenNative>>;
+      const openCarrier = createProductionAccountCarrier(async () => native);
+      let accountCarrier: Awaited<ReturnType<typeof openCarrier>> | undefined;
       const owner = createStageAAccountWorkbenchOwner({
         lifetime: signal,
-        openCarrier: createProductionAccountCarrier(async () => native),
+        async openCarrier(...args) {
+          accountCarrier = await openCarrier(...args);
+          return accountCarrier;
+        },
         runtime: {
           service: {
             resolve: async () => host,
@@ -3648,6 +3652,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const refreshedBody = await refreshed.text();
       expect(refreshedBody).not.toContain(initial.threadId);
       expect(refreshedBody).toContain(other.threadId);
+      // The HTTP body can arrive before the Worker records its published
+      // directory. Open the shared stream after the carrier sees the cut.
+      await expect
+        .poll(
+          () => {
+            const roots = accountCarrier?.publishedDirectoryRootIds?.();
+            return (
+              roots && {
+                withdrawn: !roots.includes(initial.nativeSessionId),
+                surviving: roots.includes(other.nativeSessionId),
+              }
+            );
+          },
+          { timeout: 5_000 },
+        )
+        .toEqual({ withdrawn: true, surviving: true });
       const afterWithdrawal = observeControl('after-focused-withdrawal');
       await expect
         .poll(() => afterWithdrawal.deltas)

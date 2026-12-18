@@ -64,7 +64,6 @@ export type Entry = {
     discarded: Map<string, number>;
   };
   delegationResults?: Map<string, { messageId: string; result: string | null }>;
-  teamPreferenceWrites?: Set<{ readonly rootId: string }>;
   openingDelegationRoots?: Set<string>;
 };
 

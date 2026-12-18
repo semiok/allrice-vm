@@ -3,13 +3,14 @@ import type { TransactionSql } from 'postgres';
 import { z } from 'zod';
 import {
   DEntryTeamReturnAuthorizationSchema,
+  readBuiltInDelegationEvidence,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionBinding,
   type DEntryModelDisclosure,
 } from '@allrice/contracts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { readDEntryReturnFileProofs } from './d-entry-operation-files.ts';
-import { readTeamTaskPluginGrant } from './team-task-plugin.ts';
+import { readDEntryTeamEpoch } from './team-task-plugin.ts';
 import { DataAccessError } from './data.ts';
 import { DEntryA2WriteFrozenError } from './d-entry-a2-write-revocation.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
@@ -27,7 +28,7 @@ import {
 
 export type DEntryTeamHistoryProof = {
   runId: string;
-  preferenceRevision: number;
+  preferenceRevision?: number;
   memberIds: readonly string[];
 };
 
@@ -61,10 +62,11 @@ async function readHistoricalReturns(
       requestId: string;
       loginSessionId: string | null;
       authorization: unknown;
+      input: Record<string, unknown>;
       disclosed: unknown;
     }[]
   >`
-    select q.id, q.source, q.request_id as "requestId", q.login_session_id as "loginSessionId",
+    select q.id, q.input, q.source, q.request_id as "requestId", q.login_session_id as "loginSessionId",
       q.input->'teamReturnAuthorization' as authorization,
       q.input->'teamReturnDisclosedMemberIds' as disclosed
     from allrice_d_entry_task_queue q
@@ -110,6 +112,11 @@ async function readHistoricalReturns(
       supplied.size !== disclosed.data.length ||
       new Set(disclosed.data).size !== supplied.size ||
       disclosed.data.some((id) => !supplied.has(id))
+    )
+      return [];
+    if (
+      authorization.data.kind === 'built-in' &&
+      !readBuiltInDelegationEvidence(lead.input, root, lead)
     )
       return [];
     return [
@@ -412,9 +419,7 @@ export async function lockDEntryModelDisclosure(
   const hasTeam = disclosure.proofs.some(
     ({ teamGrantEpoch }) => teamGrantEpoch,
   );
-  const epoch = hasTeam
-    ? await readTeamTaskPluginGrant(tx, root, true)
-    : undefined;
+  const epoch = hasTeam ? await readDEntryTeamEpoch(tx, root, true) : undefined;
   const applicable = disclosure.proofs.filter(
     ({ teamGrantEpoch, unconfirmed }) =>
       !unconfirmed && (!teamGrantEpoch || teamGrantEpoch === epoch),

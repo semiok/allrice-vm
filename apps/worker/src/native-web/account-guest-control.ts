@@ -45,7 +45,6 @@ import {
   createAccountAntCollab,
   createAccountAntCollabPreferenceStore,
 } from './account-ant-collab.js';
-import type { AntCollabPreference } from './account-ant-collab.js';
 import type { AccountBrandMediaDescriptor } from './account-brand-media.js';
 import { assertNativeEmployeeAgent } from './employee-session-native.js';
 import {
@@ -82,6 +81,7 @@ import {
   AccountGuestReadError,
   readAccountGuestSubagentGrant,
   readAccountGuestTeamGrant,
+  readAccountGuestTeamGrantReceipt,
   readAccountGuestVocationalTools,
   setAccountAntCollabStatus,
   submitAccountWriteReceipt,
@@ -922,7 +922,7 @@ export async function apply(ctx: Context, config: Configuration) {
   const { joinContextSections } = (await import(
     pathToFileURL(sdk.resolve('@deepseek-ai/dsh-system-prompt')).href
   )) as Pick<typeof NativeSystemPrompt, 'joinContextSections'>;
-  const preferences = createAccountAntCollabPreferenceStore(ctx, z);
+  const preferences = createAccountAntCollabPreferenceStore(ctx, z, true);
   await preferences.ensureAvailable().catch(() => {
     ctx.logger.warn('Native Team preference storage unavailable');
   });
@@ -947,14 +947,22 @@ export async function apply(ctx: Context, config: Configuration) {
     preferences,
     {
       signal: closing.signal,
-      ...(turnContext && { admittedTurns: true }),
+      admittedTurns: true,
+      teamAvailable: (agent, epoch) => toolLeases.teamAvailable(agent, epoch),
+      teamGrantAbsent: (agent) => toolLeases.teamGrantAbsent(agent),
       readGrant: (id, signal, forExecution) =>
-        readAccountGuestTeamGrant(
-          config,
-          closing.signal,
-          id,
-          signal,
-          z,
+        toolLeases.readTeamGrant(
+          ctx.agents.get(id as SessionId),
+          () =>
+            readAccountGuestTeamGrantReceipt(
+              config,
+              closing.signal,
+              id,
+              signal,
+              z,
+              forExecution,
+              true,
+            ),
           forExecution,
         ),
     },
@@ -1143,7 +1151,11 @@ export async function apply(ctx: Context, config: Configuration) {
     readToolLease: (agent, kind) =>
       delegationFence.blocks(agent) ? undefined : toolLeases.read(agent, kind),
     waitForToolLease: async (agent, signal) => {
-      if (!delegationFence.blocks(agent)) await toolLeases.ready(agent, signal);
+      if (!delegationFence.blocks(agent)) {
+        // A completed Team Return can leave its blocked frame in flight.
+        // Wait for the normal authority refresh before assembling human tools.
+        await toolLeases.ready(agent, signal, true);
+      }
     },
     readReturnToolLease: (agent, kind) => {
       if (!delegationFence.returnHistory(agent)) return;
@@ -1289,7 +1301,7 @@ export async function apply(ctx: Context, config: Configuration) {
   const teamReturnProof = z.strictObject({
     teamEpoch: z.uuid(),
     runId: z.uuid(),
-    preferenceRevision: z.int().nonnegative(),
+    preferenceRevision: z.int().nonnegative().optional(),
     memberIds: z.array(z.uuid()),
   });
   const delegationDispatch = z.strictObject({
@@ -1388,11 +1400,6 @@ export async function apply(ctx: Context, config: Configuration) {
         ? { ...sample, metadataPending: guest.history.metadataPending() }
         : sample;
     },
-    'read-ant-collab': (
-      args: { id: string; grantEpoch: string },
-      signal: AbortSignal,
-    ) =>
-      readAccountAntCollabStatus(args, signal, ant, preferences.available, z),
     'read-ant-collab-preference': async (
       args: { id: string; grantEpoch: string; storedOnly?: boolean },
       signal: AbortSignal,
@@ -1420,10 +1427,6 @@ export async function apply(ctx: Context, config: Configuration) {
         .parse(args);
       return ant.checkReadyReturnPreference(id, grantEpoch, signal);
     },
-    'set-ant-collab': (
-      args: { id: string; state: AntCollabPreference; grantEpoch: string },
-      signal: AbortSignal,
-    ) => setAccountAntCollabStatus(args, signal, ant, z),
     'workspace-enroll': (args: AccountWorkspaceIdentity, signal: AbortSignal) =>
       guest.enrollEmployee(args, signal),
     workspace: (args: { id: string }, signal: AbortSignal) =>

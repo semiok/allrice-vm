@@ -34,12 +34,13 @@ type TeamHistory = {
   teamHistorySubjects?: readonly string[];
   teamHistoryReturns?: readonly {
     runId: string;
-    preferenceRevision: number;
+    preferenceRevision?: number;
     memberIds: readonly string[];
   }[];
 };
 
 type TeamModelProof = TeamHistory & {
+  delegationOffered?: true;
   grantEpoch?: string;
   subagentGrantEpoch?: string;
   revoked?: AbortSignal;
@@ -103,6 +104,7 @@ type ManagedGuestModelCall = {
         model: string;
         sessionId: NonNullable<GenerateOptions['sessionId']>;
         teamGrantEpoch?: string;
+        teamDelegationOffered?: true;
         subagentGrantEpoch?: string;
         brandMediaGrant?: string;
         brandMediaHistory?: readonly BrandMediaHistoryProof[];
@@ -352,6 +354,9 @@ export class GatewayLlmAdapter extends LlmAdapter {
           model,
           sessionId,
           ...(team?.grantEpoch && { teamGrantEpoch: team.grantEpoch }),
+          ...(team?.delegationOffered && {
+            teamDelegationOffered: true as const,
+          }),
           ...(team?.teamHistorySubjects?.length && {
             teamHistorySubjects: team.teamHistorySubjects,
           }),

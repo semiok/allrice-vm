@@ -3,26 +3,17 @@ import {
   type EmployeeApplicationPluginChange,
   type EmployeeApplicationPluginView,
 } from '@allrice/contracts/employee-application-plugin';
-import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
-import teamPackage from '@deepseek-ai/dsh-experimental-agent-team/package.json';
 import subagentPackage from '@deepseek-ai/dsh-subagent/package.json';
 import { Button, StatusNotice } from '@allrice/ui/workbench';
-import {
-  IconAgentPresetOutlineRegular,
-  IconUsersOutlineRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives';
+import { IconAgentPresetOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
-import {
-  subagentPluginClient,
-  teamTaskPluginClient,
-} from './employee-team-task-plugin-http';
+import { subagentPluginClient } from './employee-subagent-plugin-http';
 import type { VocationalPlugin } from './employee-vocational-plugin-card';
 import {
   panelReadDenied,
   panelReadRetryable,
   type VocationalPanelCache,
 } from './employee-vocational-panel-cache';
-import { TeamTaskGuide } from './employee-team-task-plugin-guide';
 import {
   VocationalSkillRequestError,
   type VocationalSkillScope,
@@ -30,17 +21,9 @@ import {
 
 const responseTimeoutMs = 8_000;
 const uncertainWriteMessage = '暂时无法确认操作结果，请重新读取。';
-type PluginDefinition = typeof teamTaskPlugin | typeof subagentPlugin;
-const managedClients = {
-  'team-task': teamTaskPluginClient,
-  subagent: subagentPluginClient,
-};
-type ManagedPluginRead = keyof typeof managedClients;
-
 export function loadManagedVocationalPlugin(
   cache: VocationalPanelCache,
   scope: VocationalSkillScope,
-  resource: ManagedPluginRead,
   roster: readonly string[],
   variant: string,
   signal: AbortSignal,
@@ -48,10 +31,10 @@ export function loadManagedVocationalPlugin(
 ) {
   return cache.load(
     scope,
-    resource,
+    'subagent',
     signal,
     async (active) => {
-      const view = await managedClients[resource].request(scope, active);
+      const view = await subagentPluginClient.request(scope, active);
       const allowed = new Set(roster);
       return {
         ...view,
@@ -107,33 +90,24 @@ function canReadChange(
   );
 }
 
-export function useManagedVocationalPlugins(props: PluginProps) {
-  const team = useManagedPlugin(props, teamTaskPlugin, 'team-task');
-  const subagent = useManagedPlugin(props, subagentPlugin, 'subagent');
-  return [team, subagent];
-}
-
-function useManagedPlugin(
-  {
-    scope,
-    scopeSignal,
-    cache,
-    roster,
-    variant,
-    employees,
-    pendingChanges,
-    inFlightChanges,
-    canManage,
-    active,
-    refresh,
-    back,
-  }: PluginProps,
-  plugin: PluginDefinition,
-  resource: ManagedPluginRead,
-): VocationalPlugin {
+export function useSubagentVocationalPlugin({
+  scope,
+  scopeSignal,
+  cache,
+  roster,
+  variant,
+  employees,
+  pendingChanges,
+  inFlightChanges,
+  canManage,
+  active,
+  refresh,
+  back,
+}: PluginProps): VocationalPlugin {
+  const plugin = subagentPlugin;
   const loadError = `暂时无法读取${plugin.name}状态。`;
-  const isTeam = resource === 'team-task';
-  const client = managedClients[resource];
+  const resource = 'subagent';
+  const client = subagentPluginClient;
   const [loaded, setView] = useState<EmployeeApplicationPluginView>();
   const view =
     !active || variant === undefined
@@ -254,7 +228,6 @@ function useManagedPlugin(
       void loadManagedVocationalPlugin(
         cache,
         scope,
-        resource,
         roster,
         variant,
         lifetime,
@@ -381,7 +354,6 @@ function useManagedPlugin(
       const next = await loadManagedVocationalPlugin(
         cache,
         scope,
-        resource,
         roster,
         variant,
         lifetime,
@@ -409,7 +381,7 @@ function useManagedPlugin(
     }
   }
 
-  const Icon = isTeam ? IconUsersOutlineRegular : IconAgentPresetOutlineRegular;
+  const Icon = IconAgentPresetOutlineRegular;
   const currentEnabled = view?.enabledEmployeeIds.includes(employeeInstanceId);
   const unconfirmedChange = pendingChanges.get(pendingKey);
   return {
@@ -419,7 +391,7 @@ function useManagedPlugin(
     icon: <Icon size={16} />,
     kind: 'conversation',
     source: 'DSH 原生',
-    version: isTeam ? teamPackage.version : subagentPackage.version,
+    version: subagentPackage.version,
     installed: view?.installed,
     revision: String(view?.revision ?? ''),
     choices: employees.map(({ id, name }) => ({
@@ -440,9 +412,7 @@ function useManagedPlugin(
     opening: entryOpening,
     canManage: canManage && !!view && !error && !reading,
     denied,
-    guide: isTeam ? (
-      <TeamTaskGuide />
-    ) : (
+    guide: (
       <p>
         启用后，可在对话中请员工派出子智能体，并在对话顶部查看子任务的进度和过程。
       </p>

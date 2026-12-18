@@ -63,9 +63,9 @@ describe('workbench style policy', () => {
     expect(
       graph.resolveLocal(
         prefix + 'employee-account-workbench.ts',
-        './employee-ant-collab.js',
+        './employee-session-draft.js',
       ),
-    ).toBe(prefix + 'employee-ant-collab.tsx');
+    ).toBe(prefix + 'employee-session-draft.tsx');
   });
 
   it('checks CSS keys on the expanded production graph and allows style-free rest props', () => {

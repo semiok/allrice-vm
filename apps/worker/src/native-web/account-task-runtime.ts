@@ -2,9 +2,7 @@ import { accountUpgradeAdmission } from '../person-vm/host-lifecycle/account-upg
 import { addAbortListener } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
 import type {
-  AccountAntCollabState,
   DEntryAccountHostKey,
-  DEntryAdmittedTeamIntent,
   DEntryDraftModel,
   DEntryEmployeeSessionBinding,
   DEntryTaskEnqueue,
@@ -27,7 +25,6 @@ import {
   type DEntryAccountHostStore,
   type DEntryTeamReturn,
 } from '@allrice/database';
-import { withTeamTaskRootPreference } from '@allrice/database/team-task-plugin';
 import { DEntryTaskEnqueueSchema } from '@allrice/contracts';
 import {
   createLinkedAbortSignal,
@@ -220,10 +217,6 @@ export function createAccountTaskRuntime(input: {
     disclosedMemberIds: string[];
     confirmPreference: (signal: AbortSignal) => Promise<boolean>;
   } | null>;
-  readTeamIntent?(
-    binding: DEntryEmployeeSessionBinding,
-    signal: AbortSignal,
-  ): Promise<DEntryAdmittedTeamIntent>;
   authorizePrompt(
     context: RequestContext,
     sessionId: string,
@@ -887,7 +880,6 @@ export function createAccountTaskRuntime(input: {
       options?: {
         lookup?: { taskId?: string };
         deadline?: number;
-        draftTeam?: AccountAntCollabState;
         draftModel?: DEntryDraftModel;
       },
     ) {
@@ -928,42 +920,17 @@ export function createAccountTaskRuntime(input: {
             requestId,
             input: args,
           });
-          const enqueue = (
-            admittedTeamIntent?: DEntryAdmittedTeamIntent,
-            replayOnly = false,
-          ) =>
-            queue.enqueuePrompt(context, target, submitted, active, undefined, {
-              guardFirstPrompt: true,
-              admittedTeamIntent,
-              ...(replayOnly || options?.draftTeam || options?.draftModel
-                ? {
-                    draft: {
-                      team: options?.draftTeam,
-                      model: options?.draftModel,
-                      replayOnly,
-                    },
-                  }
-                : {}),
-            });
-          const read = input.readTeamIntent;
-          if (!read) return enqueue();
-          return withTeamTaskRootPreference(
-            binding,
-            'readback',
+          return queue.enqueuePrompt(
+            context,
+            target,
+            submitted,
             active,
-            async () => {
-              // An original ticket does not depend on the current toggle.
-              if (
-                await queue.readPromptAcceptance(
-                  context,
-                  target,
-                  undefined,
-                  requestId,
-                  active,
-                )
-              )
-                return enqueue(undefined, true);
-              return enqueue(await read(binding, active));
+            undefined,
+            {
+              guardFirstPrompt: true,
+              ...(options?.draftModel && {
+                draft: { model: options.draftModel },
+              }),
             },
           );
         }).catch((error: unknown) => {

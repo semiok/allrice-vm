@@ -10,13 +10,11 @@ import {
   Button as DshButton,
   IconPaperclipOutlineRegular,
   IconPlusOutlineMedium,
-  Switch,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { DshTextarea } from '../../../apps/web/components/dsh-textarea';
 import type { DraftGuideInput } from './employee-new-session-guide';
 import { conversationWidthPreference } from './employee-account-navigation-panels';
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
-import teamStyles from './employee-ant-collab.module.css';
 import css from './employee-new-session-guide.module.css';
 
 export type DraftModel = {
@@ -62,8 +60,6 @@ type DraftInput = {
   currentModel?: DraftModel;
   model?: DraftModel;
   modelsLoading: boolean;
-  teamEnabled?: boolean;
-  teamAllowed: boolean;
   busy: boolean;
   checkingReceipt?: boolean;
   focusRequest: number;
@@ -82,7 +78,6 @@ export class EmployeeSessionDraft {
     files: [],
     models: [],
     modelsLoading: false,
-    teamAllowed: false,
     busy: false,
     focusRequest: 0,
   };
@@ -103,8 +98,6 @@ export class EmployeeSessionDraft {
           models: [],
           model: undefined,
           currentModel: undefined,
-          teamAllowed: false,
-          teamEnabled: undefined,
         };
         this.listeners.forEach((listener) => listener());
         this.listeners.clear();
@@ -220,13 +213,7 @@ export function EmployeeSessionDraftView({
       resize.disconnect();
       document.fonts.removeEventListener('loadingdone', measure);
     };
-  }, [
-    selectedModel,
-    input.modelsLoading,
-    input.models.length,
-    input.teamAllowed,
-    input.failure,
-  ]);
+  }, [selectedModel, input.modelsLoading, input.models.length, input.failure]);
   const canSend =
     !input.busy && (!!input.text.trim() || input.files.length > 0);
   const submit = () => {
@@ -280,7 +267,6 @@ export function EmployeeSessionDraftView({
           target: draft.scope,
           signal: draft.signal,
           name: draft.name,
-          teamAllowed: input.teamAllowed,
           current: editable,
           insert(text) {
             if (!editable()) return;
@@ -395,24 +381,6 @@ export function EmployeeSessionDraftView({
               >
                 <IconPlusOutlineMedium size={14} />
               </DshButton>
-              {input.teamAllowed && (
-                <label className={teamStyles.toggle}>
-                  <span>团队任务</span>
-                  <Switch
-                    label="当前会话的团队任务"
-                    className={teamStyles.switch}
-                    checked={input.teamEnabled !== false}
-                    disabled={input.busy}
-                    onChange={() => {
-                      const current = draft.snapshot();
-                      if (editable() && current.teamAllowed)
-                        draft.patch({
-                          teamEnabled: current.teamEnabled === false,
-                        });
-                    }}
-                  />
-                </label>
-              )}
             </div>
             <div className={css.draftTrailing}>
               <ModelPicker

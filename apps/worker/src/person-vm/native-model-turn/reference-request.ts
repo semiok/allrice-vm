@@ -20,12 +20,13 @@ const wireSelection = z
     adapterId: z.string().regex(/^[a-f0-9]{64}$/),
     recipient: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
     teamGrantEpoch: z.uuid().optional(),
+    teamDelegationOffered: z.literal(true).optional(),
     teamHistorySubjects: z.array(z.uuid()).min(1).optional(),
     teamHistoryReturns: z
       .array(
         z.strictObject({
           runId: z.uuid(),
-          preferenceRevision: z.int().nonnegative(),
+          preferenceRevision: z.int().nonnegative().optional(),
           memberIds: z.array(z.uuid()),
         }),
       )
@@ -44,8 +45,17 @@ const wireSelection = z
       .optional(),
   })
   .strict()
-  .refine(({ teamGrantEpoch, teamHistorySubjects, teamHistoryReturns }) =>
-    Boolean(teamGrantEpoch || (!teamHistorySubjects && !teamHistoryReturns)),
+  .refine(
+    ({
+      teamGrantEpoch,
+      teamDelegationOffered,
+      teamHistorySubjects,
+      teamHistoryReturns,
+    }) =>
+      Boolean(
+        teamGrantEpoch ||
+        (!teamDelegationOffered && !teamHistorySubjects && !teamHistoryReturns),
+      ),
   )
   .refine(({ brandMediaGrant, brandMediaHistory }) =>
     Boolean(

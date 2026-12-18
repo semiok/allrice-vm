@@ -1,4 +1,12 @@
-import { z } from 'zod';
+import { z, type z as Zod } from 'zod';
+import {
+  legacyPreferenceEvidenceSchema,
+  builtInDelegationEvidenceSchema,
+} from './d-entry-employee-session-wire.ts';
+import {
+  sameDEntryEmployeeSessionTarget,
+  type DEntryEmployeeSessionBinding,
+} from './d-entry-employee-session.ts';
 import { createDEntryDelegationToolInput } from './d-entry-delegation-tool.ts';
 import { TimestampSchema, UuidSchema } from './common.ts';
 import { EmployeeAccentColorSchema } from './employee-colors.ts';
@@ -75,27 +83,13 @@ export const DEntryDelegationOriginSchema = z.strictObject({
   nativeSessionId: z.string().min(1).max(256),
   callId: z.string().min(1).max(256),
 });
-// Stored beside the accepted prompt. Only the Host supplies this field.
+// Existing records retain their original opt-in and nonnegative revision.
 export const dEntryAdmittedTeamIntentKey = 'admittedTeamIntent';
-const teamIntentBase = {
-  rootSessionId: z.string().min(1).max(256),
-  preferenceRevision: z.int().nonnegative(),
-};
-export const DEntryAdmittedTeamIntentSchema = z.discriminatedUnion('enabled', [
-  z.strictObject({
-    ...teamIntentBase,
-    enabled: z.literal(true),
-    grantEpoch: UuidSchema,
-  }),
-  z.strictObject({
-    ...teamIntentBase,
-    enabled: z.literal(false),
-    grantEpoch: UuidSchema.optional(),
-  }),
-]);
-export type DEntryAdmittedTeamIntent = z.infer<
+export const DEntryAdmittedTeamIntentSchema = legacyPreferenceEvidenceSchema(z);
+export type LegacyPreferenceEvidence = z.infer<
   typeof DEntryAdmittedTeamIntentSchema
 >;
+export type DEntryAdmittedTeamIntent = LegacyPreferenceEvidence;
 
 export function readDEntryAdmittedTeamIntent(
   input: Record<string, unknown>,
@@ -109,10 +103,57 @@ export function readDEntryAdmittedTeamIntent(
   return intent;
 }
 
-export const DEntryTeamReturnAuthorizationSchema = z.strictObject({
-  grantEpoch: UuidSchema,
-  preferenceRevision: z.number().int().nonnegative(),
-});
+// Written by Queue with its authenticated human admission. Neither this
+// identity nor a lease epoch proves current authority on its own.
+export const dEntryBuiltInDelegationKey = 'builtInDelegation';
+export const BuiltInDelegationEvidenceSchema =
+  builtInDelegationEvidenceSchema(z);
+export type BuiltInDelegationEvidence = z.infer<
+  typeof BuiltInDelegationEvidenceSchema
+>;
+
+export function readBuiltInDelegationEvidence(
+  input: Record<string, unknown>,
+  binding: DEntryEmployeeSessionBinding,
+  task: { id: string; requestId: string; loginSessionId: string | null },
+) {
+  const raw = input[dEntryBuiltInDelegationKey];
+  if (raw === undefined) return undefined;
+  const evidence = BuiltInDelegationEvidenceSchema.parse(raw);
+  if (
+    input[dEntryAdmittedTeamIntentKey] !== undefined ||
+    evidence.taskId !== task.id ||
+    evidence.requestId !== task.requestId ||
+    evidence.loginSessionId !== task.loginSessionId ||
+    evidence.binding.nativeSessionId !== binding.nativeSessionId ||
+    binding.parentNativeSessionId !== null ||
+    !sameDEntryEmployeeSessionTarget(evidence.binding, binding) ||
+    evidence.binding.preset.agentPreset !== binding.preset.agentPreset ||
+    evidence.binding.preset.employeeRevision !==
+      binding.preset.employeeRevision ||
+    evidence.binding.preset.employeeVersionId !==
+      binding.preset.employeeVersionId
+  )
+    throw Error('D_ENTRY_TEAM_ADMISSION_MISMATCH');
+  return evidence;
+}
+
+export function teamReturnAuthorizationSchema(z: typeof Zod) {
+  return z.union([
+    z.strictObject({
+      grantEpoch: z.uuid(),
+      preferenceRevision: z.int().nonnegative(),
+      kind: z.never().optional(),
+    }),
+    z.strictObject({
+      kind: z.literal('built-in'),
+      grantEpoch: z.uuid(),
+      preferenceRevision: z.never().optional(),
+    }),
+  ]);
+}
+export const DEntryTeamReturnAuthorizationSchema =
+  teamReturnAuthorizationSchema(z);
 export type DEntryTeamReturnAuthorization = z.infer<
   typeof DEntryTeamReturnAuthorizationSchema
 >;

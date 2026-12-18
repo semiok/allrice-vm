@@ -1,39 +1,27 @@
-import { randomUUID } from 'node:crypto';
+import { createHash } from 'node:crypto';
 import {
-  sameDEntryIdentity,
   UuidSchema,
   type DEntryIdentity,
-  type RequestContext,
+  type DEntryEmployeeSessionAddress,
+  type DEntryTeamReturnAuthorization,
 } from '@allrice/contracts';
-import {
-  TeamTaskPluginChangeSchema,
-  teamTaskPlugin,
-  type TeamTaskPluginChange,
-  type TeamTaskPluginView,
-} from '@allrice/contracts/team-task-plugin';
+import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
 import type { Sql, TransactionSql } from 'postgres';
 import { z } from 'zod';
-import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
-import { DataAccessError } from './data.ts';
-import {
-  dEntryAuthorityChannel,
-  dEntryTeamTaskPluginChange,
-} from './d-entry-authority-channel.ts';
-import { requireEmployeePanelsAccess } from './employee-panels-access.ts';
-
+import { activeAssignmentPredicate } from './employees/employee-instances.ts';
 const grantSchema = z.strictObject({
   workspaceId: UuidSchema,
   employeeInstanceId: UuidSchema,
   epoch: UuidSchema,
 });
-const storedSchema = z.strictObject({
+export const LegacyTeamTaskSettingSchema = z.strictObject({
   schemaVersion: z.literal(1),
   revision: z.number().int().nonnegative(),
   installed: z.boolean(),
   grants: z.array(grantSchema),
 });
-const uninstalled: z.infer<typeof storedSchema> = {
+const uninstalled: z.infer<typeof LegacyTeamTaskSettingSchema> = {
   schemaVersion: 1,
   revision: 0,
   installed: false,
@@ -43,33 +31,24 @@ const uninstalled: z.infer<typeof storedSchema> = {
 type Account = Pick<DEntryIdentity, 'organizationId' | 'personId'>;
 type Employee = Account &
   Pick<DEntryIdentity, 'workspaceId' | 'employeeInstanceId'>;
-type Setting = z.infer<typeof storedSchema>;
+type Setting = z.infer<typeof LegacyTeamTaskSettingSchema>;
 type Store = ReturnType<typeof getDatabase>;
 export const teamTaskPluginSettingKey = ({ organizationId }: Account) =>
   'vocational.plugin.' + teamTaskPlugin.id + ':' + organizationId;
 
 export class TeamTaskPluginConflict extends Error {}
 
-async function readSetting(
+function settingQuery(
   tx: Store | TransactionSql,
   account: Account,
-  lock: 'share' | 'update' | false = false,
-): Promise<Setting> {
-  const [row] = await tx<{ value: unknown }[]>`
-    select value from allrice_settings
+  lock: 'share' | false,
+) {
+  return tx`select value from allrice_settings
     where scope_type='user' and scope_id=${account.personId} and key=${teamTaskPluginSettingKey(account)}
-    ${lock === 'share' ? tx`for share` : lock === 'update' ? tx`for update` : tx``}`;
-  return row ? storedSchema.parse(row.value) : uninstalled;
+    ${lock === 'share' ? tx`for share` : tx``}`;
 }
 
-/** The worker passes its already authenticated root employee, never a page
- * selector. SHARE serializes command admission with employee disable/uninstall. */
-export async function readTeamTaskPluginGrant(
-  tx: TransactionSql | Sql,
-  employee: Employee,
-  lock = false,
-) {
-  const state = await readSetting(tx, employee, lock ? 'share' : false);
+function legacyEpoch(state: Setting, employee: Employee) {
   return state.installed
     ? (state.grants.find(
         (grant) =>
@@ -77,6 +56,146 @@ export async function readTeamTaskPluginGrant(
           grant.employeeInstanceId === employee.employeeInstanceId,
       )?.epoch ?? null)
     : null;
+}
+
+export async function readTeamTaskPluginGrant(
+  tx: TransactionSql | Sql,
+  employee: Employee,
+  lock = false,
+) {
+  const [row] = await settingQuery(tx, employee, lock ? 'share' : false);
+  return legacyEpoch(
+    row ? LegacyTeamTaskSettingSchema.parse(row.value) : uninstalled,
+    employee,
+  );
+}
+
+// Existing roots with an effective legacy epoch keep the same history
+// correlation key. A derived epoch is an identifier, never a credential.
+function builtInEpoch(employee: Employee) {
+  const bytes = createHash('sha256')
+    .update(
+      JSON.stringify([
+        'allrice-built-in-team-v1',
+        employee.organizationId,
+        employee.personId,
+        employee.workspaceId,
+        employee.employeeInstanceId,
+      ]),
+    )
+    .digest();
+  bytes[6] = (bytes[6]! & 15) | 128;
+  bytes[8] = (bytes[8]! & 63) | 128;
+  const hex = bytes.toString('hex', 0, 16);
+  return [
+    hex.slice(0, 8),
+    hex.slice(8, 12),
+    hex.slice(12, 16),
+    hex.slice(16, 20),
+    hex.slice(20),
+  ].join('-');
+}
+
+/** The caller pins the exact employee, root, and current 4.0 release. This
+ * projection replaces the lease's legacy grant statement. Candidate identity
+ * and names stay in PG. List, dispatch and disclosure still pin actual people. */
+export async function readDEntryTeamAccess(
+  tx: TransactionSql | Sql,
+  employee: Employee &
+    Pick<DEntryEmployeeSessionAddress, 'vmId' | 'nativeSessionId'>,
+  lock = false,
+) {
+  const {
+    organizationId,
+    personId,
+    employeeInstanceId,
+    vmId,
+    nativeSessionId,
+  } = employee;
+  const [row] = await tx<
+    {
+      value: unknown;
+      available: boolean;
+      builtInHistory: boolean;
+      legacyHistory: boolean;
+    }[]
+  >`
+    with settings as materialized (${settingQuery(tx, employee, lock ? 'share' : false)})
+    select (select value from settings) as value,
+      exists (
+        select 1 from allrice_employee_instances i
+        join allrice_employee_assignments a on a.id=i.assignment_id
+          and a.user_id=i.owner_id and a.organization_id=i.organization_id
+          and a.workspace_id=i.workspace_id
+        join allrice_employees e on e.id=a.employee_id and e.organization_id=i.organization_id
+          and e.workspace_id=i.workspace_id
+        join allrice_employee_versions v on v.id=a.employee_version_id and v.employee_id=e.id
+          and v.organization_id=i.organization_id and v.workspace_id=i.workspace_id
+        join allrice_workspaces w on w.id=i.workspace_id and w.organization_id=i.organization_id
+          and w.archived_at is null
+        where i.organization_id=${organizationId} and i.owner_id=${personId}
+          and i.id<>${employeeInstanceId} and i.archived_at is null
+          and ${activeAssignmentPredicate(tx)}
+          and exists (select 1 from allrice_memberships m
+            where m.organization_id=i.organization_id and m.user_id=i.owner_id
+              and m.active and m.role in ('admin','member')
+              and (m.workspace_id is null or m.workspace_id=i.workspace_id))
+      ) as available,
+      exists (
+        select 1 from allrice_d_entry_task_queue q
+        where q.person_id=${personId} and q.organization_id=${organizationId} and q.vm_id=${vmId}
+          and q.source='delegation' and q.input->>'teamReturnToLead' is distinct from 'true'
+          and q.input->'delegation'->>'nativeSessionId'=${nativeSessionId}
+          and q.input->'teamReturnAuthorization'->>'kind'='built-in'
+      ) as "builtInHistory",
+      exists (
+        select 1 from allrice_d_entry_task_queue q
+        where q.person_id=${personId} and q.organization_id=${organizationId} and q.vm_id=${vmId}
+          and q.source='delegation' and q.input->>'teamReturnToLead' is distinct from 'true'
+          and q.input->'delegation'->>'nativeSessionId'=${nativeSessionId}
+          and q.input->'teamReturnAuthorization'->>'kind' is distinct from 'built-in'
+      ) as "legacyHistory"`;
+  const legacy = legacyEpoch(
+    LegacyTeamTaskSettingSchema.safeParse(row?.value).data ?? uninstalled,
+    employee,
+  );
+  const available = row?.available === true;
+  const history =
+    row?.builtInHistory === true || Boolean(legacy && row?.legacyHistory);
+  return {
+    legacy,
+    available,
+    history,
+    epoch: available || history ? (legacy ?? builtInEpoch(employee)) : null,
+  };
+}
+
+/** This only resolves a correlation key. Use it after the caller's normal
+ * identity/locking checks, and preserve original legacy epoch comparisons. */
+export async function readDEntryTeamEpoch(
+  tx: TransactionSql | Sql,
+  employee: Employee,
+  lock = false,
+) {
+  const [row] = await settingQuery(tx, employee, lock ? 'share' : false);
+  const legacy = legacyEpoch(
+    LegacyTeamTaskSettingSchema.safeParse(row?.value).data ?? uninstalled,
+    employee,
+  );
+  return legacy ?? builtInEpoch(employee);
+}
+
+export async function matchesDEntryTeamAuthorization(
+  tx: TransactionSql | Sql,
+  employee: Employee,
+  authorization: DEntryTeamReturnAuthorization,
+  lock = false,
+) {
+  const epoch =
+    authorization.kind === 'built-in'
+      ? await readDEntryTeamEpoch(tx, employee, lock)
+      : await readTeamTaskPluginGrant(tx, employee, lock);
+  return epoch === authorization.grantEpoch;
 }
 
 function teamTaskEmployeeLockKey(employee: Employee) {
@@ -338,133 +457,4 @@ export async function withTeamTaskRootPreference<T>(
   } finally {
     release();
   }
-}
-
-function view(state: Setting, workspaceId: string): TeamTaskPluginView {
-  return {
-    revision: state.revision,
-    installed: state.installed,
-    enabledEmployeeIds: state.installed
-      ? state.grants
-          .filter((grant) => grant.workspaceId === workspaceId)
-          .map((grant) => grant.employeeInstanceId)
-      : [],
-  };
-}
-
-async function authorize(
-  context: RequestContext,
-  expected: DEntryIdentity,
-  db: Store,
-  tx?: TransactionSql,
-) {
-  if (
-    !context.sessionId ||
-    !(await readContentPrincipal(context, tx ?? db, tx !== undefined))?.writable
-  )
-    throw new DataAccessError('authorization_denied');
-  const actual = await requireEmployeePanelsAccess(
-    context,
-    {
-      workspaceId: expected.workspaceId,
-      employeeInstanceId: expected.employeeInstanceId,
-    },
-    tx,
-  );
-  if (!sameDEntryIdentity(expected, actual))
-    throw new DataAccessError('authorization_denied');
-}
-
-export async function readTeamTaskPlugin(
-  context: RequestContext,
-  identity: DEntryIdentity,
-  db: Store = getDatabase(),
-) {
-  // The GET path checks current ownership without taking employee row locks.
-  await authorize(context, identity, db);
-  return view(await readSetting(db, identity), identity.workspaceId);
-}
-
-export function changeTeamTaskPlugin(
-  context: RequestContext,
-  identity: DEntryIdentity,
-  input: TeamTaskPluginChange,
-  signal: AbortSignal,
-  db: Store = getDatabase(),
-) {
-  const change = TeamTaskPluginChangeSchema.parse(input);
-  return db.begin(async (tx) => {
-    signal.throwIfAborted();
-    await authorize(context, identity, db, tx);
-    const changes =
-      change.operation === 'install'
-        ? [...new Set(change.employeeIds)].map((employeeId) => ({
-            employeeId,
-            enabled: true,
-          }))
-        : change.operation === 'configure'
-          ? change.employeeChanges
-          : [];
-    for (const { employeeId } of [...changes].sort((a, b) =>
-      a.employeeId.localeCompare(b.employeeId),
-    )) {
-      if (employeeId === identity.employeeInstanceId) continue;
-      await requireEmployeePanelsAccess(
-        context,
-        { workspaceId: identity.workspaceId, employeeInstanceId: employeeId },
-        tx,
-      );
-    }
-    // Concurrent initial installs cannot both allocate revision 1.
-    await tx`select pg_advisory_xact_lock(hashtextextended(${teamTaskPluginSettingKey(identity) + ':' + identity.personId},0))`;
-    const current = await readSetting(tx, identity, 'update');
-    if (
-      current.revision !== change.revision ||
-      current.installed === (change.operation === 'install')
-    )
-      throw new TeamTaskPluginConflict();
-
-    const installed = change.operation !== 'uninstall';
-    const grants = installed ? [...current.grants] : [];
-    for (const { employeeId, enabled } of changes) {
-      const existing = grants.findIndex(
-        (grant) =>
-          grant.workspaceId === identity.workspaceId &&
-          grant.employeeInstanceId === employeeId,
-      );
-      if (enabled && existing === -1) {
-        grants.push({
-          workspaceId: identity.workspaceId,
-          employeeInstanceId: employeeId,
-          epoch: randomUUID(),
-        });
-      } else if (!enabled && existing !== -1) {
-        grants.splice(existing, 1);
-      }
-    }
-    const next = {
-      schemaVersion: 1 as const,
-      revision: current.revision + 1,
-      installed,
-      grants,
-    };
-    signal.throwIfAborted();
-    const [setting] = await tx<{ id: string }[]>`
-      insert into allrice_settings(scope_type,scope_id,key,value,updated_by)
-      values('user',${identity.personId},${teamTaskPluginSettingKey(identity)},${tx.json(next)},${identity.personId})
-      on conflict(scope_type,scope_id,key) do update
-      set value=excluded.value,updated_by=excluded.updated_by,updated_at=clock_timestamp()
-      returning id`;
-    await tx`select pg_notify(${dEntryAuthorityChannel}, jsonb_build_object(
-      'schema',current_schema(),'table',${dEntryTeamTaskPluginChange}::text,'id',null,
-      'organizationId',${identity.organizationId}::text,'workspaceId',null,
-      'personId',${identity.personId}::text)::text)`;
-    await tx`insert into allrice_audit_events
-      (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,request_id,metadata)
-      values(${identity.organizationId},${identity.workspaceId},${identity.personId},
-        ${'vocational.plugin.' + change.operation},'setting',${setting!.id},'recorded','account_owner',
-        ${context.requestId},${tx.json({ plugin: teamTaskPlugin.id, revision: next.revision, employeeChanges: changes })})`;
-    signal.throwIfAborted();
-    return view(next, identity.workspaceId);
-  });
 }

@@ -56,8 +56,9 @@ export async function readLockedDEntryTaskModelAdmission(
       row.input.teamReturnAuthorization,
     );
     if (!proof.success) return null;
-    const { readTeamTaskPluginGrant } = await import('../team-task-plugin.ts');
-    if ((await readTeamTaskPluginGrant(tx, binding)) !== proof.data.grantEpoch)
+    const { matchesDEntryTeamAuthorization } =
+      await import('../team-task-plugin.ts');
+    if (!(await matchesDEntryTeamAuthorization(tx, binding, proof.data)))
       return null;
   }
   if (row?.source === 'delegation')
@@ -126,8 +127,9 @@ export async function readLockedDEntryTaskSucceededTerminal(
       row.input.teamReturnAuthorization,
     );
     if (!proof.success) return null;
-    const { readTeamTaskPluginGrant } = await import('../team-task-plugin.ts');
-    if ((await readTeamTaskPluginGrant(tx, binding)) !== proof.data.grantEpoch)
+    const { matchesDEntryTeamAuthorization } =
+      await import('../team-task-plugin.ts');
+    if (!(await matchesDEntryTeamAuthorization(tx, binding, proof.data)))
       return null;
   }
   if (row.source === 'delegation')

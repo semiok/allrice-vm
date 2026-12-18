@@ -39,7 +39,7 @@ import type {
   EmployeeAccountSelection,
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
-import type { EmployeeTeamTaskDock } from './employee-ant-collab';
+import type { EmployeeTeamTaskDock } from './employee-team-display';
 import type { DelegationReader } from './employee-delegation-card';
 import {
   sessionHistoryDenied,

@@ -1156,7 +1156,7 @@ export function accountModelRetrySource(source) {
     [
       /if \(error instanceof DEntryA2WriteFrozenError\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu,
       '"a2-write-frozen"',
-      { cause: 'error' },
+      { cause: 'error', count: 3 },
     ],
     [
       /if \(raw === null\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu,

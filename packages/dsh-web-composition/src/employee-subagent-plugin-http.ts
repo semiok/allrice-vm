@@ -12,9 +12,7 @@ import {
   type VocationalSkillScope,
 } from './employee-vocational-skills-http';
 
-function applicationPluginClient(
-  route: 'team-task-plugin' | 'subagent-plugin',
-) {
+function applicationPluginClient(route: 'subagent-plugin') {
   async function request(
     scope: VocationalSkillScope,
     signal: AbortSignal,
@@ -103,10 +101,4 @@ function applicationPluginClient(
   return { request, notify, watch };
 }
 
-export const teamTaskPluginClient = applicationPluginClient('team-task-plugin');
 export const subagentPluginClient = applicationPluginClient('subagent-plugin');
-export const {
-  request: requestTeamTaskPlugin,
-  notify: notifyTeamTaskPluginChange,
-  watch: watchTeamTaskPluginChanges,
-} = teamTaskPluginClient;
