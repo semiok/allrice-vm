@@ -24,7 +24,7 @@ import {
   vocationalPluginVariant,
 } from '../src/employee-vocational-panel-cache';
 import {
-  readVocationalCatalog,
+  type VocationalCatalog,
   VocationalSkillRequestError,
 } from '../src/employee-vocational-skills-http';
 
@@ -662,10 +662,7 @@ it('retires skill and industry projections when a different employee is denied',
     await cache.loadIndustryPacks(s, signal, async () => packs);
     const alternateThread = { ...s, threadId: 'pending-thread' };
     const opened = Promise.withResolvers<void>();
-    const old =
-      Promise.withResolvers<
-        Awaited<ReturnType<typeof readVocationalCatalog>>
-      >();
+    const old = Promise.withResolvers<VocationalCatalog>();
     const pending = cache.loadCatalog(alternateThread, signal, () => {
       opened.resolve();
       return old.promise;
