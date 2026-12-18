@@ -432,7 +432,7 @@ const workDiskReference = z.object({
 });
 type WorkDiskReference = z.infer<typeof workDiskReference>;
 
-const ext4Name = /^[A-Za-z0-9_.%+@-]+$/;
+const ext4Name = /^[A-Za-z0-9_.%+@~-]+$/;
 const execFileAsync = promisify(execFile);
 const releaseExt4Reader =
   process.platform === 'darwin'
@@ -1136,6 +1136,7 @@ async function readCandidateVmHost(
   release: ReleaseSource,
   lane: Awaited<ReturnType<typeof readDEntryCutoverState>>,
 ) {
+  const requiresAccountLaunch = lane !== 'legacy';
   const approved = currentDshNativeControlArtifact();
   if (approved.artifactId !== artifactId || approved.root !== release.root)
     throw Error('vm_candidate_artifact');
@@ -1151,7 +1152,7 @@ async function readCandidateVmHost(
     );
   });
   if (!sealed) {
-    if (lane === 'new-open') throw Error('vm_candidate_host_configuration');
+    if (requiresAccountLaunch) throw Error('vm_candidate_host_configuration');
     return null;
   }
   const { configuration } = sealed;
@@ -1205,9 +1206,11 @@ async function readCandidateVmHost(
     });
     accountLaunchVerified = true;
   }
-  if (lane === 'new-open')
+  if (requiresAccountLaunch)
     await verifyAccountLaunch(AbortSignal.timeout(30_000));
-  const accountLaunch = lane === 'new-open' ? native.accountLaunch : undefined;
+  const accountLaunch = requiresAccountLaunch
+    ? native.accountLaunch
+    : undefined;
   const memoryMiB = profiles.platform.memoryMiB;
   const restartMemory =
     lifecycle.hostVmBudgetMiB === undefined ? undefined : { memoryMiB };

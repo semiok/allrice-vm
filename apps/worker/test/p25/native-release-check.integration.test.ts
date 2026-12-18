@@ -134,8 +134,8 @@ it.skipIf(macos && !localTools)(
       const input = join(root, 'payload');
       const sessions = join(input, home, 'sessions');
       const workspace = join(input, home, 'storages/workspace.json');
-      const log = join(sessions, 'session', 'journal.jsonl');
-      await mkdir(join(sessions, 'session'), { recursive: true });
+      const log = join(sessions, 'session~002Fid', 'journal.jsonl');
+      await mkdir(dirname(log), { recursive: true });
       await mkdir(join(workspace, '..'), { recursive: true });
       await writeFile(workspace, '{"version":1}');
       await writeFile(log, '{"record":"approved"}\n');
@@ -527,6 +527,7 @@ async function withCandidateBuild(
 async function verifyCandidateAccountStartup(
   db: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>['db'],
   expectedSessions: string[],
+  lane: 'frozen' | 'new-open' = 'new-open',
 ) {
   const cutover = createDEntryCutoverGateStore(db);
   const plan = {
@@ -537,14 +538,18 @@ async function verifyCandidateAccountStartup(
   };
   await cutover.freeze(plan);
   try {
-    const activation = 'b'.repeat(64);
-    await cutover.openOnce(plan, activation, async () => activation);
+    if (lane === 'new-open') {
+      const activation = 'b'.repeat(64);
+      await cutover.openOnce(plan, activation, async () => activation);
+    }
     await withCandidateBuild(
       db,
       async ({ check, seal, prepareAccountLaunch }) => {
-        await expect(check()).rejects.toThrow(
-          'vm_candidate_host_configuration',
-        );
+        for (const phase of ['pre-stop', 'stopped'] as const) {
+          await expect(check(phase)).rejects.toThrow(
+            'vm_candidate_host_configuration',
+          );
+        }
         const files = await prepareAccountLaunch();
         await seal({ employeeMaxRunning: 5 });
         expect(
@@ -581,15 +586,19 @@ async function verifyCandidateAccountStartup(
         await seal({ employeeMaxRunning: 5 });
         for (const { path, contents } of files) {
           await rm(path);
-          await expect(check()).rejects.toThrow(
-            'vm_candidate_account_startup_artifacts',
-          );
+          for (const phase of ['pre-stop', 'stopped'] as const) {
+            await expect(check(phase)).rejects.toThrow(
+              'vm_candidate_account_startup_artifacts',
+            );
+          }
           const modified = Buffer.from(contents);
           modified[0] = modified[0]! ^ 1;
           await writeFile(path, modified, { mode: 0o444 });
-          await expect(check()).rejects.toThrow(
-            'vm_candidate_account_startup_artifacts',
-          );
+          for (const phase of ['pre-stop', 'stopped'] as const) {
+            await expect(check(phase)).rejects.toThrow(
+              'vm_candidate_account_startup_artifacts',
+            );
+          }
           await rm(path);
           await writeFile(path, contents, { mode: 0o444 });
         }
@@ -726,6 +735,11 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
       () => verifyCandidateAccountStartup(fixture.db, []),
     );
 
+    itWithLatestSchema(
+      'requires the sealed account Host and its startup files during the cutover freeze',
+      () => verifyCandidateAccountStartup(fixture.db, [], 'frozen'),
+    );
+
     it('refuses a non-empty retired setting and another generation', async () => {
       vi.stubEnv('ALLRICE_DSH_RETAINED_1_ROOT', '/retired/root');
       try {
@@ -746,18 +760,11 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
     itWithLatestSchema(
       'checks the live schema before the nullable birth column is applied',
       async () => {
-        const migration = await readFile(
-          new URL(
-            '../../../../packages/database/migrations/0290_d_entry_session_birth_artifact.sql',
-            import.meta.url,
-          ),
-          'utf8',
-        );
-        await fixture.db`alter table allrice_d_entry_employee_sessions drop column birth_artifact`;
+        await fixture.db`alter table allrice_d_entry_employee_sessions rename birth_artifact to fixture_birth_artifact`;
         try {
           expect((await check()).dEntry.verified).toBe(0);
         } finally {
-          await fixture.db.unsafe(migration);
+          await fixture.db`alter table allrice_d_entry_employee_sessions rename fixture_birth_artifact to birth_artifact`;
         }
       },
     );

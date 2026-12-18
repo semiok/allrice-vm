@@ -798,7 +798,7 @@ export async function inspectOrphanedDEntryReceipts(
       or (q.native_operation='resume' and q.checkpoint is not null)
       ${hasExecutionFences ? tx`or ${nativePromptAccepted(tx)}` : tx``}
       or (case when jsonb_typeof(q.input#>'{goal,rounds}')='array'
-        then jsonb_array_length(q.input#>'{goal,rounds}')>0 else false end))
+        then jsonb_array_length(q.input#>'{goal,rounds}')>0 else q.input ? 'goal' end))
       and not exists (
         select 1 from allrice_d_entry_employee_sessions n
         where n.vm_id=q.vm_id and n.native_session_id=q.native_session_id
@@ -848,7 +848,7 @@ export async function inspectUnconfirmedDEntryRoots(
             'nativeSessionId',c.operation_id,'nativeWorkspaceId',c.native_workspace_id,
             'employeeInstanceId',t.employee_instance_id,'agentPreset',c.preset_id)
           and not exists (select 1 from allrice_audit_events r
-            where r.resource_id=a.resource_id and r.resource_type=a.resource_type
+            where r.resource_id=a.resource_id and r.resource_type='chat_session'
               and r.organization_id=a.organization_id and r.workspace_id=a.workspace_id and r.actor_id=a.actor_id
               and r.action='d_entry_root.recover' and r.reason='fixed_guest_create_recovery'
               and r.decision='recorded' and r.metadata=a.metadata))

@@ -15,6 +15,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import type { Sql, TransactionSql } from 'postgres';
+import { ZodError } from 'zod';
 import type { DEntryAccountPublicationSource } from './d-entry-account-publication.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
@@ -27,6 +28,11 @@ import {
   type DEntryAccountReadBudget,
 } from './d-entry-account-host.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
+import {
+  assertDEntryNativeDistribution,
+  projectDEntryEmployeeOrigin,
+  type DEntryEmployeeOriginRow,
+} from './d-entry-native-root.ts';
 import {
   readDEntryOrganizationRelease,
   readDEntryReleasePolicy,
@@ -586,7 +592,8 @@ export async function lockDEntryDelegationPublicationSources(
 }
 
 function participantJoins(tx: TransactionSql) {
-  return tx`join allrice_chat_sessions s on s.id=n.thread_id and s.owner_id=n.person_id
+  return tx`join allrice_d_entry_employee_presets p on p.id=n.preset_id
+    join allrice_chat_sessions s on s.id=n.thread_id and s.owner_id=n.person_id
       and s.organization_id=n.organization_id and s.workspace_id=n.workspace_id
       and s.employee_instance_id=n.employee_instance_id and s.archived_at is null
       and s.visibility='private' and s.execution_generation='4.0'
@@ -622,6 +629,30 @@ function participantColumns(tx: TransactionSql) {
     coalesce(i.profile->>'name',v.name) as "employeeName",i.profile->'appearance'->>'accentColor' as accent`;
 }
 
+function participantOrigin(tx: TransactionSql) {
+  return tx`to_jsonb(n) || jsonb_build_object(
+    'employee_revision',p.employee_revision,'employee_version_id',p.employee_version_id)`;
+}
+
+function hasCompatibleDelegationOrigin(row: DEntryEmployeeOriginRow) {
+  try {
+    assertDEntryNativeDistribution(
+      projectDEntryEmployeeOrigin(row),
+      row.birth_artifact,
+    );
+    return true;
+  } catch (error) {
+    if (
+      error instanceof ZodError ||
+      (error instanceof Error &&
+        (error.message === 'DSH_NATIVE_D_ENTRY_CONTEXT_INCOMPATIBLE' ||
+          error.message === 'DSH_NATIVE_D_ENTRY_BIRTH_EVIDENCE_CONFLICT'))
+    )
+      return false;
+    throw error;
+  }
+}
+
 type ParticipantRow = Omit<DEntryDelegationReadRoot, 'nativeWorkspaceId'> & {
   employeeName: string;
   accent: unknown;
@@ -643,15 +674,25 @@ export async function readDEntryDelegationRoots(
   mode: 'status' | 'team',
   lock = false,
 ) {
-  const rows = await tx<(ParticipantRow & { nativeWorkspaceId: string })[]>`
-    select ${participantColumns(tx)},n.native_workspace_id as "nativeWorkspaceId"
+  const rows = await tx<
+    (ParticipantRow & {
+      nativeWorkspaceId: string;
+      origin: DEntryEmployeeOriginRow;
+    })[]
+  >`
+    select ${participantColumns(tx)},n.native_workspace_id as "nativeWorkspaceId",
+      ${participantOrigin(tx)} as origin
     from allrice_d_entry_employee_sessions n ${participantJoins(tx)}
     where ${currentParticipant(tx, host)}
       and n.native_session_id=any(${nativeIds}::text[])
       ${mode === 'status' ? tx`and ${delegationA2Open(tx)}` : tx``}
     ${lock ? tx`order by n.thread_id for share of n,s,i,a,e,w` : tx``}`;
   return new Map(
-    rows.map((row) => [row.nativeSessionId, participantView(row)]),
+    rows.flatMap(({ origin, ...row }) =>
+      hasCompatibleDelegationOrigin(origin)
+        ? [[row.nativeSessionId, participantView(row)] as const]
+        : [],
+    ),
   );
 }
 
@@ -677,12 +718,14 @@ export async function readDEntryActiveDelegationSessions(
       revision: number;
       version_id: string;
       a2_open: boolean;
+      origin: DEntryEmployeeOriginRow;
     }[]
   >`
     select n.native_session_id,n.workspace_id,n.employee_instance_id,
       i.revision,a.employee_version_id as version_id,
-      (${delegationA2Open(tx)}) as a2_open
+      (${delegationA2Open(tx)}) as a2_open,${participantOrigin(tx)} as origin
     from allrice_d_entry_employee_sessions n
+    join allrice_d_entry_employee_presets p on p.id=n.preset_id
     join allrice_chat_sessions s on s.id=n.thread_id and s.owner_id=n.person_id
       and s.organization_id=n.organization_id and s.workspace_id=n.workspace_id
       and s.employee_instance_id=n.employee_instance_id and s.archived_at is null
@@ -706,6 +749,7 @@ export async function readDEntryActiveDelegationSessions(
   const allowedIds: string[] = [];
   const frozenIds: string[] = [];
   for (const row of rows) {
+    if (!hasCompatibleDelegationOrigin(row.origin)) continue;
     if (
       selectDEntryGeneration(policy, {
         organizationId: host.organizationId,
@@ -797,8 +841,9 @@ export async function readDEntryDelegationTeamMembers(
       state: DEntryTaskQueueState;
       description: string;
       canCancel: boolean;
+      origin: DEntryEmployeeOriginRow;
     })[]
-  >`select q.id,q.state,${participantColumns(tx)},
+  >`select q.id,q.state,${participantColumns(tx)},${participantOrigin(tx)} as origin,
       ${
         options.cancellationLoginId
           ? tx`q.login_session_id=${options.cancellationLoginId}
@@ -839,25 +884,17 @@ export async function readDEntryDelegationTeamMembers(
       }
     order by q.position desc`;
   const tasks: DEntryDelegationTeam['tasks'] = [];
-  if (options.targetThreadId) {
-    const page = await query;
+  const pages = options.targetThreadId ? [await query] : query.cursor(64);
+  for await (const page of pages) {
     check?.();
-    for (const { canCancel, ...row } of page)
+    for (const { canCancel, origin, ...row } of page) {
+      if (!hasCompatibleDelegationOrigin(origin)) continue;
       tasks.push({
         ...participantView(row),
         description: row.description.slice(0, 1000),
         ...(canCancel && { canCancel: true }),
       });
-    return tasks;
-  }
-  for await (const page of query.cursor(64)) {
-    check?.();
-    for (const { canCancel, ...row } of page)
-      tasks.push({
-        ...participantView(row),
-        description: row.description.slice(0, 1000),
-        ...(canCancel && { canCancel: true }),
-      });
+    }
   }
   return tasks;
 }

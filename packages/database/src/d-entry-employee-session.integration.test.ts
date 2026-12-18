@@ -13,9 +13,11 @@ import {
   pinDEntryEmployeeSession,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
+  recordUnsentDEntryDelegatedEmployeeSessionRoot,
   releaseUnsentDEntryEmployeeSessionRoot,
   withDEntryEmployeeSessionAuthority,
 } from './d-entry-employee-session.ts';
+import { inspectUnconfirmedDEntryRoots } from './d-entry-native-root.ts';
 import { readDEntryAccountDirectory } from './d-entry-account-workbench.ts';
 import { dEntryReleasePolicyKey } from './d-entry-release-policy.ts';
 import { createEmployeeInstance } from './employees/employee-instances.ts';
@@ -1513,5 +1515,66 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         );
       }
     }, 60_000);
+
+    it('uses both bounded handoff audit lookups after an unsent delegation is recovered', async () => {
+      const { db, preset, createTarget } = await setupAccount();
+      const target = await createTarget('Retained delegated root');
+      const snapshot = { ...preset, instructions: 'Synthetic handoff' };
+      const birth = {
+        birthGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+        artifactId: 'sha256:' + 'b'.repeat(64),
+      };
+      const claim = () =>
+        db.begin((tx) =>
+          claimDEntryDelegatedEmployeeSessionRoot(
+            tx,
+            target,
+            snapshot,
+            target.threadId,
+            birth,
+          ),
+        );
+      const inventory = () =>
+        db.begin((tx) => inspectUnconfirmedDEntryRoots(tx, true, false));
+      const pending = expect.objectContaining({ thread_id: target.threadId });
+
+      expect(await claim()).toMatchObject({ fresh: true });
+      await recordUnsentDEntryDelegatedEmployeeSessionRoot(
+        target,
+        target.threadId,
+        snapshot,
+        birth,
+      );
+      expect(await inventory()).not.toContainEqual(pending);
+      expect(await claim()).toMatchObject({ fresh: false });
+
+      await db`insert into allrice_audit_events
+        (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason)
+        select ${target.organizationId},${target.workspaceId},${target.personId},
+          'fixture.noise','chat_session',gen_random_uuid(),'recorded','fixture'
+        from generate_series(1,4000)`;
+      await db`analyze allrice_audit_events`;
+
+      let inventoryQuery: string | undefined;
+      const previousDebug = db.options.debug;
+      db.options.debug = (_connection, query) => {
+        if (query.includes("a.action='d_entry_root.unsent'"))
+          inventoryQuery = query;
+      };
+      try {
+        expect(await inventory()).toContainEqual(pending);
+      } finally {
+        db.options.debug = previousDebug;
+      }
+      if (!inventoryQuery) throw Error('Missing release inventory statement');
+      const [plan] = await db.unsafe<[{ 'QUERY PLAN': unknown }]>(
+        `explain (analyze, buffers, format json) ${inventoryQuery}`,
+      );
+      const index = 'allrice_audit_events_d_entry_root_handoff';
+      const serialized = JSON.stringify(plan['QUERY PLAN']);
+      expect(
+        serialized.match(new RegExp(`"Index Name":"${index}"`, 'g')),
+      ).toHaveLength(2);
+    }, 30_000);
   },
 );

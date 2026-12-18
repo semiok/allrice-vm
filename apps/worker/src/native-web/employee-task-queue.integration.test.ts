@@ -104,6 +104,7 @@ import {
   publishDEntryNativeRunTerminal,
   publishReference,
   readDEntryAccountDirectory,
+  readDEntryDelegationRoots,
   readDEntryDelegationTeam,
   readDEntryTeamReturns,
   readDEntryAccountModelPool,
@@ -10347,6 +10348,87 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'queues a colleague at quota one and reconciles %s delegation receipts after Host takeover',
     verifyDelegationRecovery,
   );
+
+  it('returns only proven compatible colleague roots in single and batch Guest reads', async (test) => {
+    const f = await setup({ productionFence: true, historicalEmployee: true });
+    await openModelGate(test);
+    const { db } = isolated;
+
+    async function retainRoot(
+      employee: DEntryEmployeeSessionBinding,
+      birthGeneration: string,
+    ) {
+      const thread = await createChatSession(
+        f.context,
+        {
+          workspaceId: employee.workspaceId,
+          employeeInstanceId: employee.employeeInstanceId,
+          title: 'Retained colleague fixture',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const nativeSessionId = randomUUID();
+      await db.begin(async (tx) => {
+        await tx`insert into allrice_d_entry_employee_root_claims
+          (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+          values (${thread.id},${randomUUID()},${employee.vmId},${employee.nativeWorkspaceId},${employee.preset.agentPreset})`;
+        await tx`insert into allrice_d_entry_employee_sessions
+          (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,
+            thread_id,native_workspace_id,cwd,preset_id,birth_artifact)
+          values (${employee.vmId},${nativeSessionId},${employee.organizationId},${employee.workspaceId},
+            ${employee.personId},${employee.employeeInstanceId},${thread.id},${employee.nativeWorkspaceId},
+            ${employee.cwd},${employee.preset.agentPreset},${tx.json({
+              birthGeneration,
+              artifactId: 'sha256:' + 'a'.repeat(64),
+            })})`;
+      });
+      return nativeSessionId;
+    }
+
+    const allowed = await retainRoot(
+      f.a,
+      DSH_INSTALLED_DISTRIBUTION.generation,
+    );
+    const incompatible = await retainRoot(f.b, 'dsh-9.0.0-9999999');
+    const unproven = f.b.nativeSessionId;
+    const ids = [unproven, allowed, incompatible, allowed];
+    const reverse = await openBrandMediaControlFixture(
+      f.initial,
+      f.hostStore,
+      db,
+      f.jobId,
+    );
+    const previousRole = process.env.ALLRICE_SERVICE_ROLE;
+    vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
+    try {
+      await expect(
+        reverse.request('read-session', { id: allowed }, test.signal),
+      ).resolves.toMatchObject({
+        status: 200,
+        body: { binding: { nativeSessionId: allowed } },
+      });
+      for (const id of [incompatible, unproven]) {
+        await expect(
+          reverse.request('read-session', { id }, test.signal),
+        ).rejects.toThrow('DSH_NATIVE_D_ENTRY_CONTEXT_INCOMPATIBLE');
+      }
+      await expect(
+        reverse.request('read-sessions', { ids }, test.signal),
+      ).resolves.toEqual({
+        status: 200,
+        body: { allowedIds: [allowed], frozenIds: [] },
+      });
+      const roots = await db.begin((tx) =>
+        readDEntryDelegationRoots(tx, f.initial, ids, 'team'),
+      );
+      expect([...roots.keys()]).toEqual([allowed]);
+      expect(roots.get(allowed)).not.toHaveProperty('origin');
+    } finally {
+      vi.stubEnv('ALLRICE_SERVICE_ROLE', previousRole);
+      await reverse.close();
+    }
+  }, 30_000);
+
   it(
     'reads the installed BrandMedia topic under the accepted account login until that employee grant is withdrawn',
     { timeout: 90_000 },

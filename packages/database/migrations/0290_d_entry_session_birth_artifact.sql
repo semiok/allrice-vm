@@ -11,3 +11,9 @@ alter table allrice_d_entry_employee_sessions add column birth_artifact jsonb
     and coalesce(jsonb_typeof(birth_artifact->'artifactId') = 'string'
       and birth_artifact->>'artifactId' ~ '^sha256:[a-f0-9]{64}$', false)
   ));
+
+-- Release inventory probes these two facts per retained delegated root claim.
+create index allrice_audit_events_d_entry_root_handoff
+  on allrice_audit_events (organization_id, resource_id, action)
+  where resource_type = 'chat_session'
+    and action in ('d_entry_root.unsent', 'd_entry_root.recover');
