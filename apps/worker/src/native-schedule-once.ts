@@ -1075,6 +1075,12 @@ function createNativeScheduleController(
       if (table !== 'tasks') return failure('task_invalid');
       const { codec, deletion } = scheduleV2!;
       await fenced(g);
+      const calendar = g.calendar;
+      // The native edit may have waited behind a delivery that advanced the
+      // arm after the controller selected it for retirement. Re-read the
+      // committed arm and its retirement intent before capturing the batch.
+      if (calendar && keys.some((id) => calendar.hasTask(id)))
+        await calendar.reload();
       const controls = new Map(
         [...g.controls.values()].flatMap((c) =>
           c.kind !== 'calendar' && c.nativeTaskId && !c.taskDeleted
@@ -1087,13 +1093,11 @@ function createNativeScheduleController(
       for (const id of new Set(keys)) {
         let mutation: V2Deletion['write']['mutation'];
         let commandId: string | null;
-        if (g.calendar?.hasTask(id)) {
-          const retirement = g.calendar.retireMutation(id);
+        if (calendar?.hasTask(id)) {
+          const retirement = calendar.retireMutation(id);
           mutation = retirement.mutation;
           commandId = null;
-          accepted.push(() =>
-            g.calendar!.acceptedRetirement(retirement.binding),
-          );
+          accepted.push(() => calendar.acceptedRetirement(retirement.binding));
         } else {
           const c = controls.get(id);
           if (!c) continue;
@@ -1244,7 +1248,25 @@ function createNativeScheduleController(
                     controlId: control.controlId,
                     task,
                   });
-                  update(g, control, { nativeTaskId: id });
+                  if (!scheduleV2) {
+                    update(g, control, { nativeTaskId: id });
+                  } else if (control.nativeTaskId === null) {
+                    // A delivery for an existing ID changes no control
+                    // binding. Never overwrite a command refreshed while its
+                    // receipt was waiting on SQL. Only first bind merges the
+                    // ID into the current control.
+                    const current = g.controls.get(control.controlId);
+                    if (
+                      !current ||
+                      current.kind === 'calendar' ||
+                      current.taskDeleted ||
+                      (current.nativeTaskId !== null &&
+                        current.nativeTaskId !== id)
+                    )
+                      return failure('binding_invalid');
+                    if (current.nativeTaskId === null)
+                      update(g, current, { nativeTaskId: id });
+                  }
                 } catch (error) {
                   quarantine(
                     g,

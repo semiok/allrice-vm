@@ -102,6 +102,7 @@ it.each(['committed', 'unknown'] as const)(
     }
     const exact = vi.fn(async () => readback);
     const endMount = deferred<void>();
+    let mountStarted = false;
     const commit = vi.fn<
       Parameters<
         typeof createNativeScheduleV2Controller
@@ -127,6 +128,7 @@ it.each(['committed', 'unknown'] as const)(
             ...host,
             decodeTask: codec.decodeControlTask,
             async mountSchedule() {
+              mountStarted = true;
               const backend = ports.backend;
               let unit: V2Unit | undefined;
               let opened:
@@ -218,7 +220,7 @@ it.each(['committed', 'unknown'] as const)(
               }
             },
             async close() {
-              await endMount.promise;
+              if (mountStarted) await endMount.promise;
               await host.close();
             },
           };

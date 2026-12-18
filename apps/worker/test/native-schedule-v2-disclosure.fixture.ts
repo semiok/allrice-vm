@@ -39,6 +39,7 @@ export async function rehearseScheduleDisclosure(input: {
     threadId: null,
   };
   let deliveredFromWorker = 0;
+  let targetDenials = 0;
   const targetOwner = {
     ...source.owner,
     endpoint: {
@@ -47,7 +48,12 @@ export async function rehearseScheduleDisclosure(input: {
       employeeInstanceId: target.employeeInstanceId,
     },
     async assertCurrent() {
-      await input.assertWorkspace(target.workspaceId);
+      try {
+        await input.assertWorkspace(target.workspaceId);
+      } catch (error) {
+        targetDenials++;
+        throw error;
+      }
     },
     async runSchedule() {
       deliveredFromWorker++;
@@ -92,26 +98,23 @@ export async function rehearseScheduleDisclosure(input: {
         return [];
       },
     },
-    async () => {
-      const local = {
+    // Keep the directory identical across the revocation. The actual target
+    // owner check must deny publication even with an unchanged roster.
+    async () => [
+      {
         id: source.identity.employeeInstanceId,
         workspaceId: source.identity.workspaceId,
         name: 'Source',
-      };
-      if (targetRevoked) return [local];
-      return [
-        local,
-        {
-          id: target.employeeInstanceId,
-          workspaceId: target.workspaceId,
-          name: 'Target',
-        },
-      ];
-    },
+      },
+      {
+        id: target.employeeInstanceId,
+        workspaceId: target.workspaceId,
+        name: 'Target',
+      },
+    ],
     async () => undefined,
   );
   let revokeOnPublish = false;
-  let targetRevoked = false;
   const stop = new AbortController();
   const pageRpc = createDEntryPageRpc(
     {
@@ -130,7 +133,6 @@ export async function rehearseScheduleDisclosure(input: {
                 if (revokeOnPublish) {
                   expect(JSON.stringify(result.result)).toContain(input.marker);
                   await input.revokeTarget();
-                  targetRevoked = true;
                 }
                 return result;
               },
@@ -187,6 +189,7 @@ export async function rehearseScheduleDisclosure(input: {
     expect(body).not.toContain('scheduleDirectory');
     expect(body).not.toContain('server-response');
     expect(deliveredFromWorker).toBe(2);
+    expect(targetDenials).toBe(1);
     revokeOnPublish = false;
     await authorizeSource();
     const after = await read();

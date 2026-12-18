@@ -1374,6 +1374,8 @@ suite(
         ...storeOptions,
         decodeTask: codec.decodeControlTask,
       });
+      const { pausedIds: priorPauses } =
+        await deletion.loadTaskSnapshot(writer);
       const inputs: { c: NativeOnceControl; raw: NativeOnceTask }[] = [];
       for (let i = 0; i < 10; i++) {
         const session = await chat();
@@ -1423,7 +1425,12 @@ suite(
       const before = await snapshot();
       const { records: saved, pausedIds } =
         await deletion.loadTaskSnapshot(writer);
-      expect(pausedIds).toHaveLength(9);
+      expect([...pausedIds].sort()).toEqual(
+        [
+          ...priorPauses,
+          ...inputs.slice(0, -1).map(({ raw }) => raw.record.id),
+        ].sort(),
+      );
       for (const { c, raw } of inputs) {
         expect(saved[raw.record.id]).toEqual(raw);
         expect(

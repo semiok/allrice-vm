@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, realpath, rename, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, realpath, rename, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -26,15 +26,26 @@ import { createNativeOnceWorkerRuntime } from '../src/native-schedule-once-runti
 import {
   createNativeScheduleV2Controller,
   NativeScheduleOnceError,
+  type NativeScheduleControlSource,
   type NativeScheduleOnceStore,
+  type NativeScheduleWrite,
   type NativeScheduleWriter,
 } from '../src/native-schedule-once.ts';
+import { createNativeOnceV2SqlStore } from '../../../packages/database/src/native-schedule-once-sql.ts';
+import { createNativeRecurringV2SqlStore } from '../../../packages/database/src/native-schedule-recurring-sql.ts';
 import {
-  createNativeOnceV2SqlStore,
-  type NativeOnceSqlOptions,
-} from '../../../packages/database/src/native-schedule-once-sql.ts';
+  changeRecurringTask,
+  createRecurringTask,
+  initializeNativeRecurringPartition,
+  lockNativeRecurringAdmissions,
+} from '../../../packages/database/src/native-schedule-recurring-product.ts';
+import {
+  lockNativeCalendarAdmissions,
+  materializeNativeCalendar,
+} from '../../../packages/database/src/native-schedule-calendar-consumers.ts';
 import { lockNativeOnceAdmissions } from '../../../packages/database/src/native-schedule-once-product.ts';
 import { nativeOnceDigest } from '../../../packages/database/src/native-schedule-once-state.ts';
+import type { NativeOnceTask } from '../../../packages/database/src/native-schedule-once-state.ts';
 import {
   claimNextJob,
   failJob,
@@ -116,13 +127,13 @@ suite(
         }
       }
     }, 30_000);
-    const runtime = () => {
+    const runtime = (controlSource = source) => {
       const value = createNativeOnceWorkerRuntime({
         enabled: true,
         workerId: randomUUID(),
-        reference: source.reference,
-        loadModules: () => source.loadModules(),
-        loadHostFactory: () => source.loadHostFactory(),
+        reference: controlSource.reference,
+        loadModules: () => controlSource.loadModules(),
+        loadHostFactory: () => controlSource.loadHostFactory(),
       });
       runtimes.push(value);
       return value;
@@ -136,9 +147,11 @@ suite(
     async function isolatedV2Reader(
       hooks: {
         beforeMount?(): Promise<void>;
-        beforeFlush?(id: string): Promise<void>;
+        beforeCommit?(write: NativeScheduleWrite): Promise<void>;
         beforeDelete?(): void;
+        beforeDeleteCommit?(): Promise<void>;
       } = {},
+      controlSource: NativeScheduleControlSource = source,
     ) {
       const { codec, domain, schedule, cordis } = rc;
       if (!domain || !schedule || !cordis)
@@ -155,18 +168,18 @@ suite(
       const deliveries: { sessionId: string; messageId: string }[] = [];
       const ctx = new cordis.Context();
       let stop: (() => Promise<void>) | undefined;
-      const options: NativeOnceSqlOptions = {
+      const recurring =
+        controlSource.reference.profileId === 'allrice-recurring-control-v1';
+      const options = {
         db: fixture.db,
-        partitionId: 'allrice-once-v1',
-        reference: source.reference,
+        reference: controlSource.reference,
         ownerId: randomUUID(),
         readiness: () => activation,
-        lockAdmission: lockNativeOnceAdmissions,
         decodeTask: codec.decodeControlTask,
-        async proveClosed(w) {
+        async proveClosed(w: NativeScheduleWriter) {
           return hostDrained
             ? {
-                kind: 'public_host_backend_drained',
+                kind: 'public_host_backend_drained' as const,
                 proofId: randomUUID(),
                 partitionId: w.partitionId,
                 ownerId: w.ownerId,
@@ -177,25 +190,78 @@ suite(
             : null;
         },
       };
-      const sql = createNativeOnceV2SqlStore(options);
+      const recurringSql = recurring
+        ? createNativeRecurringV2SqlStore({
+            ...options,
+            partitionId: 'allrice-recurring-v1',
+            lockAdmission: lockNativeRecurringAdmissions,
+            calendar: {
+              enabled: true,
+              lockAdmission: lockNativeCalendarAdmissions,
+            },
+          })
+        : undefined;
+      const onceSql = recurring
+        ? undefined
+        : createNativeOnceV2SqlStore({
+            ...options,
+            partitionId: 'allrice-once-v1',
+            lockAdmission: lockNativeOnceAdmissions,
+          });
+      const sql = recurringSql ?? onceSql!;
+      const calendar = recurringSql?.calendar;
       const store: NativeScheduleOnceStore = {
         ...sql,
+        calendar: calendar && {
+          ...calendar,
+          materialize: (writer) =>
+            materializeNativeCalendar(
+              calendar,
+              writer,
+              controlSource.reference,
+            ),
+        },
         async acquireWriter() {
           const grant = await sql.acquireWriter();
           activeWriter = grant?.writer;
           return grant;
         },
         async commitMutation(writer, write) {
+          await hooks.beforeCommit?.(write);
+          if (recurringSql) {
+            if (write.mutation.kind === 'reject_command') return 'rejected';
+            if (write.mutation.kind === 'calendar')
+              return recurringSql.commitMutation(writer, {
+                ...write,
+                mutation: write.mutation,
+              });
+            return recurringSql.commitMutation(writer, {
+              ...write,
+              mutation: write.mutation,
+            });
+          }
           if (write.mutation.kind === 'calendar')
             throw Error('wrong partition');
-          return sql.commitMutation(writer, {
+          return onceSql!.commitMutation(writer, {
             ...write,
             mutation: write.mutation,
           });
         },
         async readExactCommit(writer, write) {
+          if (recurringSql) {
+            if (write.mutation.kind === 'reject_command') return 'unknown';
+            if (write.mutation.kind === 'calendar')
+              return recurringSql.readExactCommit(writer, {
+                ...write,
+                mutation: write.mutation,
+              });
+            return recurringSql.readExactCommit(writer, {
+              ...write,
+              mutation: write.mutation,
+            });
+          }
           if (write.mutation.kind === 'calendar') return 'unknown';
-          return sql.readExactCommit(writer, {
+          return onceSql!.readExactCommit(writer, {
             ...write,
             mutation: write.mutation,
           });
@@ -204,7 +270,7 @@ suite(
       const controller = createNativeScheduleV2Controller(
         {
           enabled: true,
-          source,
+          source: controlSource,
           store,
           async hostFactory({ backend }) {
             const ops = createNativeScheduleV2HostOperations(
@@ -224,8 +290,7 @@ suite(
               },
             });
             ctx.provide('sessions', {
-              async flush(session: { id: string }) {
-                await hooks.beforeFlush?.(session.id);
+              async flush() {
                 return true;
               },
             });
@@ -264,7 +329,7 @@ suite(
               },
               async mountSchedule() {
                 await verifyNativeOnceControlHistory(
-                  source.reference,
+                  controlSource.reference,
                   [...restored].map((id) => ({
                     controlSessionId: id,
                     sessionState: 'ready',
@@ -285,7 +350,17 @@ suite(
             };
           },
         },
-        { codec, deletion: sql, loadTaskSnapshot: sql.loadTaskSnapshot },
+        {
+          codec,
+          deletion: {
+            ...sql,
+            async commitDeleteBatch(writer, batch) {
+              await hooks.beforeDeleteCommit?.();
+              return sql.commitDeleteBatch(writer, batch);
+            },
+          },
+          loadTaskSnapshot: sql.loadTaskSnapshot,
+        },
       );
       return {
         controller,
@@ -714,8 +789,12 @@ suite(
           // native Schedule opens, without relying on scheduler timing.
           await cancelOnceTask(fixture.context, cold.sessionId, cold.id);
         },
-        async beforeFlush(id) {
-          if (id !== map(late.id).control_session_id) return;
+        async beforeCommit({ mutation }) {
+          if (
+            mutation.kind !== 'put_task' ||
+            mutation.task.record.id !== map(late.id).native_task_id
+          )
+            return;
           await cancelOnceTask(fixture.context, late.sessionId, late.id);
           inflight = true;
           await flush;
@@ -741,9 +820,19 @@ suite(
           timeout: 22_000,
           interval: 50,
         });
-        // Refresh observes the committed delete commands before entering the
-        // real V2 edit. Its entry releases the already delivered native receipt.
+        // The write has captured the old binding and is waiting to commit.
+        // Entering the real V2 delete proves refresh has loaded the new command.
         await host.controller.tick();
+        expect(host.controller.status()).toMatchObject({ state: 'active' });
+        const deleted = await fixture.db`
+          select snapshot->'control' as control from allrice_native_once_controls
+          where automation_id in ${fixture.db([cold.id, late.id])}`;
+        expect(deleted).toHaveLength(2);
+        for (const { control } of deleted)
+          expect(control).toMatchObject({
+            taskDeleted: true,
+            command: { kind: 'delete', status: 'confirmed' },
+          });
         expect(host.deliveries.map((e) => e.sessionId).sort()).toEqual(
           [
             map(queued.id).control_session_id,
@@ -798,5 +887,186 @@ suite(
         await reopened.controller.stop();
       }
     }, 60_000);
+
+    it('MET-309 03 audits the first RC receipt after calendar closure and retires the original V1 arm', async () => {
+      vi.stubEnv('ALLRICE_NATIVE_RECURRING_ENABLED', '1');
+      vi.stubEnv('ALLRICE_NATIVE_CALENDAR_ENABLED', '1');
+      const calendarRoot = join(stateRoot, 'calendar');
+      await mkdir(calendarRoot);
+      const reference = {
+        ...source.reference,
+        profileId: 'allrice-recurring-control-v1' as const,
+        storageId: 'isolated-real-calendar-host-sql',
+        stateRoot: calendarRoot,
+      };
+      vi.stubEnv(
+        'ALLRICE_NATIVE_RECURRING_REFERENCE',
+        JSON.stringify(reference),
+      );
+      const calendarSource = createNativeOnceControlSource(
+        reference,
+        controlPorts,
+      );
+      await initializeNativeRecurringPartition(reference);
+      const session = await createChatSession(fixture.context, {
+        workspaceId: fixture.workspaceId,
+        employeeAssignmentId: fixture.assignmentId,
+        title: 'Calendar closure during first delivery',
+      });
+      const at = new Date(Math.floor((Date.now() + 20_000) / 1000) * 1000);
+      const calendar = await createRecurringTask(fixture.context, session.id, {
+        clientRequestId: randomUUID(),
+        name: 'First receipt calendar fixture',
+        prompt: 'Synthetic fixture',
+        rule: {
+          kind: 'monthly',
+          monthDay: at.getUTCDate(),
+          time: at.toISOString().slice(11, 19),
+          timezone: 'UTC',
+        },
+      });
+      const v1 = runtime(calendarSource);
+      try {
+        await v1.tick();
+      } finally {
+        await v1.stop();
+      }
+      const [binding] = await fixture.db<
+        {
+          period_id: string;
+          arm_id: string;
+          native_task_id: string;
+          business_scheduled_for: Date;
+          business_decision_id: string | null;
+          task_snapshot: NativeOnceTask;
+        }[]
+      >`select p.period_id,p.business_scheduled_for,p.business_decision_id,
+        a.arm_id,a.native_task_id,a.task_snapshot
+        from allrice_native_calendar_periods p join allrice_native_calendar_arms a on a.arm_id=p.current_arm_id
+        where p.automation_id=${calendar.id}`;
+      expect(binding).toMatchObject({
+        business_scheduled_for: at,
+        business_decision_id: null,
+        task_snapshot: {
+          status: 'active',
+          record: { scheduledAt: at.toISOString() },
+        },
+      });
+      expect(binding!.task_snapshot.lastDelivery).toBeUndefined();
+      const original = binding!.task_snapshot;
+      const occurrences = () => fixture.db`
+        select occurrence_id from allrice_native_recurring_occurrences where calendar_period_id=${binding!.period_id}`;
+      let release!: () => void;
+      const receiptGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      let receiptWrite: NativeScheduleWrite | undefined;
+      let finalTask: NativeOnceTask | undefined;
+      const host = await isolatedV2Reader(
+        {
+          async beforeCommit(write) {
+            const { mutation } = write;
+            if (mutation.kind !== 'calendar' || mutation.action !== 'put_task')
+              return;
+            const { lastDelivery } = rc.codec.decodeControlTask(mutation.task);
+            if (!lastDelivery) return;
+            expect(mutation.armId).toBe(binding!.arm_id);
+            expect(host.deliveries).toEqual([
+              {
+                sessionId: original.sessionId,
+                messageId: lastDelivery.messageId,
+              },
+            ]);
+            expect(await occurrences()).toHaveLength(0);
+            await changeRecurringTask(
+              fixture.context,
+              session.id,
+              calendar.id,
+              {
+                operationId: randomUUID(),
+                expectedRevision: 1,
+                action: 'pause',
+              },
+            );
+            const [closed] =
+              await fixture.db`select business_decision_id from allrice_native_calendar_periods where period_id=${binding!.period_id}`;
+            expect(closed?.business_decision_id).toBeTruthy();
+            receiptWrite = write;
+            await receiptGate;
+          },
+          beforeDelete: release,
+          async beforeDeleteCommit() {
+            const cold = await host.sql.loadTaskSnapshot(host.writer()!);
+            expect(cold.pausedIds).toContain(binding!.native_task_id);
+            const coldTask = rc.codec.decodeControlTask(
+              cold.records[binding!.native_task_id],
+            );
+            finalTask = coldTask;
+            expect(rc.codec.project(coldTask, true, true)).toMatchObject({
+              record: original.record,
+              target: { kind: 'session', sessionId: original.sessionId },
+              status: 'ended',
+              lastDelivery: { messageId: host.deliveries[0]!.messageId },
+            });
+          },
+        },
+        calendarSource,
+      );
+      try {
+        await host.controller.tick();
+        expect((await host.tasks())[binding!.native_task_id]).toMatchObject({
+          status: 'active',
+        });
+        await vi.waitFor(() => expect(receiptWrite).toBeDefined(), {
+          timeout: 30_000,
+          interval: 100,
+        });
+        // The calendar reader refreshes the closed arm while the original
+        // putRecord is held. The native edit then waits behind that receipt.
+        await host.controller.tick();
+        expect(host.controller.status()).toMatchObject({ state: 'active' });
+        expect(finalTask).toBeDefined();
+        const [audit] =
+          await fixture.db`select journal->'unprojectedReceipt' as unprojected,
+          journal->'receiptLinks' as occurrences from allrice_native_recurring_journal
+          where write_id=${receiptWrite!.writeId}`;
+        expect(audit).toMatchObject({
+          unprojected: {
+            reason: 'paused_or_deleted',
+            receipt: {
+              scheduledAt: at.toISOString(),
+              messageId: host.deliveries[0]!.messageId,
+            },
+          },
+          occurrences: [],
+        });
+        expect(await occurrences()).toHaveLength(0);
+      } finally {
+        release();
+        await host.controller.stop();
+      }
+      const next = await isolatedV2Reader({}, calendarSource);
+      try {
+        await next.controller.tick();
+        expect(next.controller.status()).toMatchObject({ state: 'active' });
+        expect(next.writer()?.epoch).toBe(host.writer()!.epoch + 1);
+        expect((await next.tasks())[binding!.native_task_id]).toBeUndefined();
+        expect(next.deliveries).toEqual([]);
+        expect(await occurrences()).toHaveLength(0);
+        expect(
+          await fixture.db`select r.arm_id,r.native_task_id,r.task_snapshot
+          from allrice_native_calendar_retirements r join allrice_native_calendar_retirement_intents i using (retirement_id)
+          where i.arm_id=${binding!.arm_id}`,
+        ).toEqual([
+          {
+            arm_id: binding!.arm_id,
+            native_task_id: binding!.native_task_id,
+            task_snapshot: finalTask,
+          },
+        ]);
+      } finally {
+        await next.controller.stop();
+      }
+    }, 90_000);
   },
 );
