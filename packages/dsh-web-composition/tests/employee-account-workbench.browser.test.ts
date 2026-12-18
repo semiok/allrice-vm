@@ -13635,17 +13635,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             return route.fallback();
           };
-          let refusedModel = false;
+          let refusedPrompt: PlaywrightRequest | undefined;
           const rejectStaleModel = async (route: Route) => {
             const body = route.request().postDataJSON();
             if (
               body.endpoint !== 'session/prompt' ||
               body.promptReceipt ||
               !body.draftModel ||
-              refusedModel
+              refusedPrompt
             )
               return route.fallback();
-            refusedModel = true;
+            refusedPrompt = route.request();
             const { request } = JSON.parse(body.envelope).payload.args;
             const refused = await route.fetch({
               postData: {
@@ -13690,8 +13690,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               { timeout: 15_000 },
             );
             void replayPublication.catch(() => {});
+            const modelRefusal = page.waitForResponse(
+              (reply) => reply.request() === refusedPrompt,
+              { timeout: 15_000 },
+            );
+            void modelRefusal.catch(() => {});
             await replay.click();
             expect((await replayPublication).status()).toBe(200);
+            expect((await modelRefusal).status()).toBe(200);
             await expect.poll(() => replayAttempts.length).toBe(2);
             await expect
               .poll(() => explicitCreates.length)
@@ -13713,16 +13719,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             exact: true,
           });
           await modelRetry.waitFor();
-          const modelCalls = calls.filter(
-            (call) =>
-              call.phase === 'draft-team-disabled' &&
-              [
-                'session/modelCatalog',
-                'session/selectModel',
-                'session/prompt',
-              ].includes(call.method),
-          );
-          expect(refusedModel, JSON.stringify(modelCalls)).toBe(true);
           expect(await offDraft.getByRole('textbox').inputValue()).toBe(
             offText,
           );
