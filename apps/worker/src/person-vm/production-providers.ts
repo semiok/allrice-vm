@@ -5,19 +5,51 @@ import {
   MacosPersonVmDiskPool,
   MicrosandboxPersonVm,
   PersonVmError,
+  assertLaunchImagePlatform,
+  checkedPublicImageCache,
   createAccountWorkDiskProvisioner,
   createReadonlyVolumeResolver,
+  type PersonVmLaunchProfile,
   type PersonVmWorkDiskOwner,
   type PersonVmDiskPoolOptions,
 } from '@allrice/person-vm';
 import { readVerifiedProductionPersonVmInputs } from './production-artifacts.js';
 import { createProductionEgressInstallation } from './production-egress.js';
-import { ProductionHostConfigurationUnavailable } from './production-config.js';
+import {
+  ProductionHostConfigurationUnavailable,
+  type ProductionHostConfiguration,
+} from './production-config.js';
 import {
   assertProductionLaunchMemoryBudget,
   createProductionLaunchProfiles,
   selectLaunchImageCache,
 } from './production-launch-profile.js';
+
+export async function verifyProductionAccountLaunch(
+  disk: PersonVmWorkDiskOwner['disk'],
+  configuration: ProductionHostConfiguration,
+  platformLaunch: PersonVmLaunchProfile,
+  signal: AbortSignal,
+) {
+  const { accountLaunch, publicImageCache } = configuration.native;
+  if (!accountLaunch || (!publicImageCache && !accountLaunch.imageProof))
+    throw new ProductionHostConfigurationUnavailable();
+  const { artifactRoot, probeSha256, imageProof, workTemplate } = accountLaunch;
+  const provisioner = createAccountWorkDiskProvisioner(
+    disk,
+    workTemplate,
+    configuration.disk.capacityGiB * 1024 ** 3,
+  );
+  await provisioner.verifyTemplate(signal);
+  await createReadonlyVolumeResolver(artifactRoot, probeSha256)(
+    platformLaunch,
+    signal,
+  );
+  if (publicImageCache)
+    checkedPublicImageCache(publicImageCache, platformLaunch.imageRef);
+  else assertLaunchImagePlatform(platformLaunch, imageProof);
+  return { artifactRoot, probeSha256, imageProof, provisioner };
+}
 
 /** Real inert provider construction only, not an installed Host or runtime.
  * Nothing boots or allocates a disk here. The final single-service composition
@@ -101,21 +133,13 @@ export async function createProductionPersonVmProviders(
   }
   let launch: ConstructorParameters<typeof MicrosandboxPersonVm>[0]['launch'];
   if (account) {
-    const { accountLaunch } = nativeConfiguration;
-    if (!accountLaunch || (!imageCache && !accountLaunch.imageProof))
-      throw new ProductionHostConfigurationUnavailable();
-    const { artifactRoot, probeSha256, imageProof, workTemplate } =
-      accountLaunch;
-    const provisioner = createAccountWorkDiskProvisioner(
-      disk,
-      workTemplate,
-      capacityGiB * 1024 ** 3,
-    );
-    await provisioner.verifyTemplate(signal);
-    await createReadonlyVolumeResolver(artifactRoot, probeSha256)(
-      platformLaunch,
-      signal,
-    );
+    const { artifactRoot, probeSha256, imageProof, provisioner } =
+      await verifyProductionAccountLaunch(
+        disk,
+        loaded.configuration,
+        platformLaunch,
+        signal,
+      );
     const workDisk: PersonVmWorkDiskOwner = {
       disk,
       withCurrent: (binding, active, operation) =>

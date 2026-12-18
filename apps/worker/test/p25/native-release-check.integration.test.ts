@@ -25,6 +25,7 @@ import {
   NATIVE_JOURNAL_CONTRACT,
   dEntryEmployeeAgentPresetId,
 } from '@allrice/contracts';
+import { createDEntryCutoverGateStore } from '../../../../packages/database/src/d-entry-account-cutover.ts';
 import { dEntryReleasePolicyKey } from '../../../../packages/database/src/d-entry-release-policy.ts';
 import { requireDEntryNativeIdentity } from '../../../../packages/database/src/d-entry.ts';
 import { Context } from '@deepseek-ai/cordis';
@@ -109,7 +110,7 @@ vi.mock('@allrice/contracts', async (importOriginal) => {
     },
   };
 });
-const digest = (text: string) =>
+const digest = (text: string | Buffer) =>
   'sha256:' + createHash('sha256').update(text).digest('hex');
 const localTools = process.env.ALLRICE_MET309_EXT4_TOOLS;
 const debugfs = localTools
@@ -394,6 +395,9 @@ async function withCandidateBuild(
     check(): ReturnType<typeof checkNativeReleaseCandidate>;
     seal(overrides?: Record<string, number>): Promise<void>;
     clearSeal(): Promise<void>;
+    prepareAccountLaunch(): Promise<
+      readonly { path: string; contents: Buffer }[]
+    >;
   }) => Promise<void>,
 ) {
   const inputs = await productionInputsFixture();
@@ -465,11 +469,97 @@ async function withCandidateBuild(
         await writeFile(manifestPath, JSON.stringify(manifest));
       },
       clearSeal: () => rm(manifestPath),
+      async prepareAccountLaunch() {
+        const artifactRoot = join(root, 'account-artifacts');
+        const configJson = JSON.stringify({
+          os: 'linux',
+          architecture: 'arm64',
+        });
+        const manifestJson = JSON.stringify({
+          schemaVersion: 2,
+          config: { digest: digest(configJson) },
+        });
+        const probe = Buffer.from('sealed mount probe');
+        const probeSha256 = digest(probe).slice(7);
+        const probeDirectory = join(artifactRoot, '.mount-probe', probeSha256);
+        await mkdir(probeDirectory, { recursive: true });
+        const template = Buffer.alloc(1024 ** 2);
+        template.writeUInt16LE(0xef53, 1024 + 56);
+        const files = [
+          { path: join(artifactRoot, 'empty-work.ext4'), contents: template },
+          { path: join(probeDirectory, 'volume.ext4'), contents: probe },
+        ] as const;
+        for (const { path, contents } of files)
+          await writeFile(path, contents, { mode: 0o444 });
+        const { native } = inputs.loaded.configuration;
+        native.image = 'example.test/account-fixture@' + digest(manifestJson);
+        native.accountLaunch = {
+          artifactRoot,
+          probeSha256,
+          workTemplate: {
+            path: files[0].path,
+            sha256: digest(template).slice(7),
+          },
+          imageProof: { manifestJson, configJson },
+        };
+        return files;
+      },
     });
   } finally {
     process.argv = argv;
     approved.mockRestore();
     await rm(inputs.root, { recursive: true, force: true });
+  }
+}
+
+async function verifyCandidateAccountStartup(
+  db: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>['db'],
+  expectedSessions: string[],
+) {
+  const cutover = createDEntryCutoverGateStore(db);
+  const plan = {
+    cutoverId: randomUUID(),
+    generation: '41',
+    fence: randomUUID(),
+    plan: 'a'.repeat(64),
+  };
+  await cutover.freeze(plan);
+  try {
+    const activation = 'b'.repeat(64);
+    await cutover.openOnce(plan, activation, async () => activation);
+    await withCandidateBuild(
+      db,
+      async ({ check, seal, prepareAccountLaunch }) => {
+        await expect(check()).rejects.toThrow(
+          'vm_candidate_host_configuration',
+        );
+        const files = await prepareAccountLaunch();
+        await seal({ employeeMaxRunning: 5 });
+        expect(
+          (await check()).dEntry.sessions.map(({ status }) => status),
+        ).toEqual(expectedSessions);
+        for (const { path, contents } of files) {
+          await rm(path);
+          await expect(check()).rejects.toThrow(
+            'vm_candidate_account_startup_artifacts',
+          );
+          const modified = Buffer.from(contents);
+          modified[0] = modified[0]! ^ 1;
+          await writeFile(path, modified, { mode: 0o444 });
+          await expect(check()).rejects.toThrow(
+            'vm_candidate_account_startup_artifacts',
+          );
+          await rm(path);
+          await writeFile(path, contents, { mode: 0o444 });
+        }
+        expect(
+          (await check()).dEntry.sessions.map(({ status }) => status),
+        ).toEqual(expectedSessions);
+      },
+    );
+  } finally {
+    await db`delete from allrice_settings where scope_type='system' and key='d_entry_account_cutover'
+      and value->>'cutoverId'=${plan.cutoverId}`;
   }
 }
 
@@ -580,6 +670,11 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           },
         );
       },
+    );
+
+    it.skipIf(throughMigration !== undefined)(
+      'verifies the account template and mount probe before any D-entry session exists',
+      () => verifyCandidateAccountStartup(fixture.db, []),
     );
 
     it('refuses a non-empty retired setting and another generation', async () => {
@@ -2069,6 +2164,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
               'vm_candidate_host_configuration',
             );
           });
+          await verifyCandidateAccountStartup(db, ['purged_vm', 'purged_vm']);
         } finally {
           launch.mockRestore();
           await db`delete from allrice_d_entry_task_queue where thread_id=${thread.id} and vm_id=${vmId}`;

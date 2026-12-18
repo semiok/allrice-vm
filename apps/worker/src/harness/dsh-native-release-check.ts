@@ -29,9 +29,11 @@ import {
   checkDshGenerationCompatibility,
   dEntryNativeRetentionManifest,
   dEntryRuntimeArtifactFromVerifiedGuest,
+  getDatabase,
   inspectNativeContextCompatibility,
   nativeRootDigest,
   readAdmittedSteers,
+  readDEntryCutoverState,
   readSteeredInto,
   readNativeJournalContractHighWater,
   readSealedPersonVmReleaseStorage,
@@ -43,9 +45,7 @@ import {
   ApfsPersonVmDisk,
   FilePersonVmKeyStore,
   PersonVmError,
-  assertLaunchImagePlatform,
   checkedPublicImageCache,
-  createAccountWorkDiskProvisioner,
   createRetainedGuestArtifactVerifier,
   readRetainedLegacyPersonVmRootDisk,
   readRetainedMicrosandboxConfiguration,
@@ -53,6 +53,7 @@ import {
 } from '@allrice/person-vm';
 import { parseProductionHostConfiguration } from '../person-vm/production-config.js';
 import { verifyProductionPersonVmHostArtifacts } from '../person-vm/production-artifacts.js';
+import { verifyProductionAccountLaunch } from '../person-vm/production-providers.js';
 import {
   assertProductionHostMemoryCapacity,
   assertProductionLaunchMemoryBudget,
@@ -652,7 +653,7 @@ async function checkVmSnapshot(
     if (candidate) {
       const signal = AbortSignal.timeout(180_000);
       if (session.lane === 'account')
-        await candidate.verifyWorkTemplate(signal);
+        await candidate.verifyAccountLaunch(signal);
       const workProof =
         phase === 'stopped'
           ? await verifyActualVmStorage(
@@ -1130,7 +1131,11 @@ type CandidateVmHost = NonNullable<
   Awaited<ReturnType<typeof readCandidateVmHost>>
 >;
 
-async function readCandidateVmHost(artifactId: string, release: ReleaseSource) {
+async function readCandidateVmHost(
+  artifactId: string,
+  release: ReleaseSource,
+  lane: Awaited<ReturnType<typeof readDEntryCutoverState>>,
+) {
   const approved = currentDshNativeControlArtifact();
   if (approved.artifactId !== artifactId || approved.root !== release.root)
     throw Error('vm_candidate_artifact');
@@ -1145,9 +1150,17 @@ async function readCandidateVmHost(artifactId: string, release: ReleaseSource) {
       { cause: error },
     );
   });
-  if (!sealed) return null;
-  const { disk, native, memory, lifecycle, egress } = sealed.configuration;
-  if (!egress || (disk.preprovision?.enabled && process.platform !== 'darwin'))
+  if (!sealed) {
+    if (lane === 'new-open') throw Error('vm_candidate_host_configuration');
+    return null;
+  }
+  const { configuration } = sealed;
+  const { disk, native, memory, lifecycle, egress } = configuration;
+  if (
+    !egress ||
+    (disk.preprovision?.enabled && process.platform !== 'darwin') ||
+    (lane === 'legacy' && native.accountLaunch?.industryVm)
+  )
     throw Error('vm_candidate_host_configuration');
   const platformMemory = memory.policy.physicalBytes / 1024 ** 2;
   const profiles = createProductionLaunchProfiles(
@@ -1172,54 +1185,56 @@ async function readCandidateVmHost(artifactId: string, release: ReleaseSource) {
       cause: error,
     });
   });
-  return { disk, native, lifecycle, platformMemory, profiles };
+  if (native.publicImageCache)
+    checkedPublicImageCache(native.publicImageCache, native.image);
+  const disks = new ApfsPersonVmDisk({
+    ...disk,
+    keys: new FilePersonVmKeyStore(disk.keyRoot),
+  });
+  let accountLaunchVerified = false;
+  async function verifyAccountLaunch(signal: AbortSignal) {
+    if (accountLaunchVerified) return;
+    await verifyProductionAccountLaunch(
+      disks,
+      configuration,
+      profiles.platform,
+      signal,
+    ).catch((error: unknown) => {
+      throw Error(
+        releaseFailure(error, 'vm_candidate_account_startup_artifacts'),
+        { cause: error },
+      );
+    });
+    accountLaunchVerified = true;
+  }
+  if (lane === 'new-open')
+    await verifyAccountLaunch(AbortSignal.timeout(30_000));
+  return {
+    root: disk.root,
+    disk: disks,
+    native,
+    lifecycle,
+    platformMemory,
+    profiles,
+    verifyAccountLaunch,
+  };
 }
 
 async function readCandidateVm(host: CandidateVmHost) {
-  const { disk, native, lifecycle, platformMemory, profiles } = host;
   await access(releaseExt4Reader, constants.X_OK).catch(() => {
     throw Error('vm_work_disk_reader_unavailable');
   });
+  const { native, platformMemory, lifecycle, profiles } = host;
   const { accountLaunch } = native;
   const launch = accountLaunch && {
     artifactRoot: accountLaunch.artifactRoot,
     probeSha256: accountLaunch.probeSha256,
     resolveProfile: profiles.resolve,
   };
-  const disks = new ApfsPersonVmDisk({
-    ...disk,
-    keys: new FilePersonVmKeyStore(disk.keyRoot),
-  });
-  const accountWork =
-    accountLaunch &&
-    createAccountWorkDiskProvisioner(
-      disks,
-      accountLaunch.workTemplate,
-      disk.capacityGiB * 1024 ** 3,
-    );
-  let workTemplateVerified = false;
   return {
-    root: disk.root,
-    disk: disks,
-    async verifyWorkTemplate(signal: AbortSignal) {
-      if (!accountWork) throw Error('vm_work_disk_template');
-      if (workTemplateVerified) return;
-      try {
-        if (native.publicImageCache)
-          checkedPublicImageCache(native.publicImageCache, native.image);
-        else
-          assertLaunchImagePlatform(
-            profiles.platform,
-            accountLaunch?.imageProof,
-          );
-      } catch {
-        throw Error('vm_candidate_image_identity');
-      }
-      await accountWork.verifyTemplate(signal).catch((error: unknown) => {
-        throw Error(releaseFailure(error, 'vm_work_disk_template'));
-      });
-      workTemplateVerified = true;
-    },
+    root: host.root,
+    disk: host.disk,
+    verifyAccountLaunch: host.verifyAccountLaunch,
     microsandboxConfiguration(session: DEntrySession) {
       return {
         ...native,
@@ -1270,13 +1285,34 @@ export async function checkNativeReleaseCandidate(
   const ignoredSettings = checkRetiredDshNativeSettings();
   if (primary.generation !== DSH_INSTALLED_DISTRIBUTION.generation)
     throw Error('DSH_NATIVE_ARTIFACT_GENERATION');
-  const journal = await readNativeJournalContractHighWater(options.sql);
+  const sql = options.sql ?? getDatabase();
+  const journal = await readNativeJournalContractHighWater(sql);
   assertNativeJournalContractCovers(NATIVE_JOURNAL_CONTRACT, journal.highWater);
+  const lane = options.release ? await readDEntryCutoverState(sql) : null;
+  // The active Host must be able to initialize before any sessions exist.
+  const candidateHost =
+    options.release && lane
+      ? await readCandidateVmHost(
+          primary.artifactId,
+          options.release,
+          lane,
+        ).catch((error: unknown) => {
+          const status = releaseFailure(
+            error,
+            'vm_candidate_host_configuration',
+          );
+          throw Error(
+            `DSH_NATIVE_D_ENTRY_INCOMPATIBLE [${status}]\n` +
+              JSON.stringify({ candidateHost: { status } }),
+            { cause: error },
+          );
+        })
+      : null;
   const storageRoots = [configuredDshRuntimeRoot()];
   const employeePreviewRoot = employeePreviewStorageRoot();
   const contexts = await inspectNativeContextCompatibility(
     { generation: primary.generation, storageRoots, employeePreviewRoot },
-    options.sql,
+    sql,
   );
   if (contexts.pinsOutsideStorageRoots)
     throw Error(
@@ -1323,23 +1359,6 @@ export async function checkNativeReleaseCandidate(
       );
     }
   }
-  // The sealed Host will initialize even when there is no retained disk.
-  // Account for its startup separately from the per-session storage proof.
-  const candidateHost = options.release
-    ? await readCandidateVmHost(primary.artifactId, options.release).catch(
-        (error: unknown) => {
-          const status = releaseFailure(
-            error,
-            'vm_candidate_host_configuration',
-          );
-          throw Error(
-            `DSH_NATIVE_D_ENTRY_INCOMPATIBLE [${status}]\n` +
-              JSON.stringify({ candidateHost: { status } }),
-            { cause: error },
-          );
-        },
-      )
-    : null;
   const dEntry = await checkDEntrySessions(
     primary,
     [...contexts.dEntrySessions, ...contexts.dEntryLegacyRoots],
@@ -1373,16 +1392,19 @@ export async function checkNativeReleaseCandidate(
         }),
     );
   }
-  const latestJournal = await readNativeJournalContractHighWater(options.sql);
+  const latestJournal = await readNativeJournalContractHighWater(sql);
   assertNativeJournalContractCovers(
     NATIVE_JOURNAL_CONTRACT,
     latestJournal.highWater,
   );
   const latest = await inspectNativeContextCompatibility(
     { generation: primary.generation, storageRoots, employeePreviewRoot },
-    options.sql,
+    sql,
   );
-  if (nativeRootDigest(latest) !== nativeRootDigest(contexts))
+  if (
+    nativeRootDigest(latest) !== nativeRootDigest(contexts) ||
+    (lane !== null && (await readDEntryCutoverState(sql)) !== lane)
+  )
     throw Error('DSH_NATIVE_CONTEXT_INVENTORY_CHANGED');
   return {
     journalContract: { ...NATIVE_JOURNAL_CONTRACT, ...latestJournal },
