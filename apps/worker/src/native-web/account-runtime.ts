@@ -19,7 +19,6 @@ import {
   withContentPrincipalReadSnapshot,
   withDatabaseShortRead,
 } from '@allrice/database';
-import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 import { DEntryNativeHostReplaced } from '../d-entry/native-owner.js';
 import {
@@ -54,7 +53,10 @@ import {
   type AccountHostReconciliationStage,
   type DEntryAccountHostProcessPort,
 } from './account-host-supervisor.js';
-import { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import {
+  createEmployeeSessionAuthority,
+  type EmployeeSessionNativePort,
+} from './employee-session-authority.js';
 import type { accountGuestHistory } from './account-guest-runtime.js';
 import type {
   DEntryAccountMetadataAdmission,
@@ -89,7 +91,7 @@ export type StageAAccountGuestControl = Readonly<{
       signal: AbortSignal,
     ): Promise<void>;
   }>;
-  sessions: DEntryEmployeeSessionNativePort;
+  sessions: EmployeeSessionNativePort;
   history?: Pick<
     ReturnType<typeof accountGuestHistory>,
     'readTitle' | 'readArchived'
