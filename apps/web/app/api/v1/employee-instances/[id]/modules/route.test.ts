@@ -7,6 +7,7 @@ import { DataAccessError } from '@allrice/database';
 
 const ports = vi.hoisted(() => ({
   context: vi.fn(),
+  admit: vi.fn(),
   list: vi.fn(),
   application: vi.fn(),
 }));
@@ -16,6 +17,7 @@ vi.mock('../../../../../../lib/identity/session', () => ({
 }));
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
+  assertEmployeeInstanceModuleReadAccess: ports.admit,
   listEmployeeInstanceModules: ports.list,
   readApplicationBuiltinModules: ports.application,
 }));
@@ -62,6 +64,7 @@ const route = () => ({ params: Promise.resolve({ id: instanceId }) });
 beforeEach(() => {
   vi.resetAllMocks();
   ports.context.mockResolvedValue(context);
+  ports.admit.mockResolvedValue(undefined);
   ports.list.mockResolvedValue(legacy);
   ports.application.mockResolvedValue(application);
 });
@@ -79,19 +82,16 @@ describe('current employee module management application source', () => {
     });
     expect(ports.context).toHaveBeenCalledExactlyOnceWith(incoming);
     expect(ports.application).toHaveBeenCalledExactlyOnceWith('web');
-    expect(ports.list).toHaveBeenCalledTimes(2);
-    for (const call of ports.list.mock.calls)
-      expect(call).toEqual([
-        context,
-        { workspaceId: context.workspaceId, instanceId },
-      ]);
+    const scope = { workspaceId: context.workspaceId, instanceId };
+    expect(ports.admit).toHaveBeenCalledExactlyOnceWith(context, scope);
+    expect(ports.list).toHaveBeenCalledExactlyOnceWith(context, scope);
     // Browser flags do not alter application policy, create old bindings or
     // fabricate B/config/native owners; the unchanged owner reads still guard.
-    expect(ports.list.mock.invocationCallOrder[0]).toBeLessThan(
+    expect(ports.admit.mock.invocationCallOrder[0]).toBeLessThan(
       ports.application.mock.invocationCallOrder[0]!,
     );
     expect(ports.application.mock.invocationCallOrder[0]).toBeLessThan(
-      ports.list.mock.invocationCallOrder[1]!,
+      ports.list.mock.invocationCallOrder[0]!,
     );
   });
 
@@ -104,7 +104,7 @@ describe('current employee module management application source', () => {
     async (code) => {
       if (code === 'authentication_required')
         ports.context.mockRejectedValueOnce(new DataAccessError(code));
-      else ports.list.mockRejectedValueOnce(new DataAccessError(code));
+      else ports.admit.mockRejectedValueOnce(new DataAccessError(code));
       const response = await GET(request(), route());
       expect(response.status).toBe(
         code === 'authentication_required'
@@ -114,16 +114,35 @@ describe('current employee module management application source', () => {
             : 403,
       );
       expect(ports.application).not.toHaveBeenCalled();
+      expect(ports.list).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(['x-allrice-expected-session-id', 'x-allrice-expected-viewer-id'])(
+    'rejects a directory request pinned to a different %s before reading modules',
+    async (header) => {
+      const incoming = request();
+      incoming.headers.set(header, randomUUID());
+      const response = await GET(incoming, route());
+      expect(response.status).toBe(403);
+      expect(response.headers.get('x-allrice-panel-access-loss')).toBe('login');
+      expect(ports.admit).not.toHaveBeenCalled();
+      expect(ports.list).not.toHaveBeenCalled();
     },
   );
 
   it('refuses authority withdrawn during the application read instead of returning an earlier module list', async () => {
-    const denied = new DataAccessError('authorization_denied');
-    ports.list.mockResolvedValueOnce(legacy).mockRejectedValueOnce(denied);
+    ports.application.mockImplementationOnce(async () => {
+      ports.list.mockRejectedValueOnce(
+        new DataAccessError('authorization_denied'),
+      );
+      return application;
+    });
     const response = await GET(request(), route());
     expect(response.status).toBe(403);
     expect(await response.json()).not.toHaveProperty('applicationModules');
-    expect(ports.list).toHaveBeenCalledTimes(2);
+    expect(ports.admit).toHaveBeenCalledTimes(1);
+    expect(ports.list).toHaveBeenCalledTimes(1);
   });
 
   it('propagates invalid build metadata without falling back to legacy bindings or a forged browser release', async () => {
@@ -133,7 +152,8 @@ describe('current employee module management application source', () => {
     const response = await GET(request(), route());
     expect(response.status).toBe(500);
     expect(await response.json()).not.toHaveProperty('applicationModules');
-    expect(ports.list).toHaveBeenCalledTimes(1);
+    expect(ports.admit).toHaveBeenCalledTimes(1);
+    expect(ports.list).not.toHaveBeenCalled();
   });
 
   it('joins actual pending policy work after cancellation and discards the result before another owner read', async () => {
@@ -161,7 +181,8 @@ describe('current employee module management application source', () => {
       const response = await outcome;
       expect(response.status).not.toBe(200);
       expect(await response.json()).not.toHaveProperty('applicationModules');
-      expect(ports.list).toHaveBeenCalledTimes(1);
+      expect(ports.admit).toHaveBeenCalledTimes(1);
+      expect(ports.list).not.toHaveBeenCalled();
     } finally {
       finish(application);
       await outcome;

@@ -39,13 +39,16 @@ import {
   getContentAccess,
   readContentPrincipal,
   readContentOwnershipAccess,
+  usesContentPrincipalReadSnapshot,
   withContentPrincipalReadSnapshot,
   requireContentMaintenance,
   type ContentIdentity,
 } from '../content-maintenance.ts';
 import { runtimePolicyDigest } from '../runtime-policy.ts';
 import {
+  EmployeeWorkspaceAccessLost,
   getEmployeeInstance,
+  readEmployeeInstanceTargetInSnapshot,
   readEmployeeVersionPublication,
 } from './employee-instances.ts';
 import {
@@ -192,13 +195,11 @@ async function resolveTarget(
   target: ContentTarget,
   sql: ContentSql,
   lock: boolean,
-  qualifiedInstance?: EmployeeInstance,
 ): Promise<ResolvedTarget> {
   let versionId: string;
   const instance =
     target.kind === 'instance'
-      ? (qualifiedInstance ??
-        (await getEmployeeInstance(context, target.instanceId, sql)))
+      ? await getEmployeeInstance(context, target.instanceId, sql)
       : null;
   const [initial] = instance
     ? await sql<{ employee_id: string }[]>`
@@ -1254,13 +1255,18 @@ export async function readPersonalEmployeeSceneLayer(
   lock = false,
 ) {
   const instanceId = UuidSchema.parse(instanceIdInput);
-  const target = await resolveTarget(
-    context,
-    { kind: 'instance', instanceId },
-    sql,
-    lock,
-  );
-  const instance = await getEmployeeInstance(context, instanceId, sql);
+  const qualified =
+    !lock && usesContentPrincipalReadSnapshot(context, sql)
+      ? await readEmployeeInstanceTargetInSnapshot(context, instanceId, sql)
+      : undefined;
+  const target =
+    qualified ??
+    (await resolveTarget(context, { kind: 'instance', instanceId }, sql, lock));
+  // Preserve the post-lock instance check, and the live reread outside a
+  // qualified snapshot (the caller can be in a read-committed transaction).
+  const instance =
+    qualified?.instance ??
+    (await getEmployeeInstance(context, instanceId, sql));
   if (!(await canUsePersonalEmployeeScenes(instance, sql)))
     throw new DataAccessError('not_found');
   const [row] = await sql<ContentSetRow[]>`
@@ -1493,12 +1499,15 @@ async function readDetailsProfile(
     'id' | 'kind' | 'revision' | 'source' | 'profile'
   >,
   tx: ContentTx,
-  canMaintainPersonal: boolean,
-  ownerView = true,
-  facts?: DetailsVersionFacts,
-  ownerInstance?: EmployeeInstance,
+  owner?: {
+    instance: EmployeeInstance;
+    writable: boolean;
+    version: DetailsVersionFacts;
+  },
 ) {
   const instanceId = instance.id;
+  const facts = owner?.version;
+  const canMaintainPersonal = owner?.writable ?? false;
   const row = facts?.version ?? (await readDetailsVersion(context, target, tx));
   const parsed = EmployeeManifestSchema.safeParse(row.manifest);
   const manifest = parsed.success ? parsed.data : null;
@@ -1579,13 +1588,7 @@ async function readDetailsProfile(
           safetyBoundaries: [],
         };
   const personal = instance.profile;
-  const rice =
-    ownerView &&
-    instance.kind === 'general' &&
-    (await isBaseRiceInstance(
-      ownerInstance ?? (await getEmployeeInstance(context, instance.id, tx)),
-      tx,
-    ));
+  const rice = !!owner && (await isBaseRiceInstance(owner.instance, tx));
   const custom = instance.kind === 'custom' || rice ? personal : {};
   const defaults = {
     name: platformDefinition?.name ?? manifest?.name ?? row.name,
@@ -1619,7 +1622,7 @@ async function readDetailsProfile(
       mission: custom.mission ?? defaults.mission,
       workStyle: custom.workStyle ?? defaults.workStyle,
     },
-    expressionStyle: ownerView
+    expressionStyle: owner
       ? (personal.expressionStyle ?? defaultExpression)
       : undefined,
     personalFields: Object.keys(
@@ -1638,10 +1641,20 @@ async function readDetailsProfile(
         ? EmployeeInstanceProfileSchema.keyof().options
         : ['expressionStyle'],
     // Shared administration has no owner profile permissions or default-reset control.
-    isDefaultRice: ownerView ? rice : undefined,
-    canArchive: ownerView && canMaintainPersonal && !rice,
+    isDefaultRice: owner ? rice : undefined,
+    canArchive: canMaintainPersonal && !rice,
     defaults,
     overrides: personal,
+    ...(owner?.writable && (instance.kind === 'custom' || rice)
+      ? {
+          editBinding: {
+            assignmentId: owner.instance.assignmentId,
+            organizationId: owner.instance.organizationId,
+            workspaceId: owner.instance.workspaceId,
+            ownerId: owner.instance.ownerId,
+          },
+        }
+      : {}),
     ...(defaultSource !== undefined ? { defaultSource } : {}),
   });
 }
@@ -1665,8 +1678,6 @@ export async function getOrganizationSharedEmployeeDetails(
       target,
       { ...instance, profile: {} },
       tx,
-      false,
-      false,
     ),
     content: await readEffectiveContent(
       reader.context,
@@ -1689,16 +1700,11 @@ export async function getEmployeeDetails(
   const read = () =>
     db.begin('isolation level repeatable read read only', (tx) =>
       withContentPrincipalReadSnapshot(tx, context, async () => {
-        const instance = await getEmployeeInstance(context, instanceId, tx);
-        const target = await resolveTarget(
-          context,
-          { kind: 'instance', instanceId },
-          tx,
-          false,
-          instance,
-        );
         const principal = await readContentPrincipal(context, tx);
-        if (!principal) throw new DataAccessError('authorization_denied');
+        if (!principal) throw new EmployeeWorkspaceAccessLost();
+        const { instance, employeeId, versionId } =
+          await readEmployeeInstanceTargetInSnapshot(context, instanceId, tx);
+        const target = { employeeId, versionId, instanceId };
         const snapshot = await readDetailsContentSnapshot(
           context,
           target,
@@ -1710,16 +1716,11 @@ export async function getEmployeeDetails(
           profile: {
             canManageMemory:
               principal.writable && builtinModules['employee-memory'],
-            ...(await readDetailsProfile(
-              context,
-              target,
+            ...(await readDetailsProfile(context, target, instance, tx, {
               instance,
-              tx,
-              principal.writable,
-              true,
-              snapshot.version,
-              instance,
-            )),
+              writable: principal.writable,
+              version: snapshot.version,
+            })),
           },
           content: await readEffectiveContent(
             context,

@@ -32,6 +32,16 @@ export const EmployeeDetailsProfileSchema = z
     // Raw owner presence, not a permissions grant or an effective-value diff.
     // Optional without defaults so older detail DTOs keep their exact shape.
     overrides: EmployeeInstanceProfileSchema.optional(),
+    // Owner editor receipt binding, read with this profile's revision and source.
+    editBinding: z
+      .object({
+        assignmentId: UuidSchema,
+        organizationId: UuidSchema,
+        workspaceId: UuidSchema,
+        ownerId: UuidSchema,
+      })
+      .strict()
+      .optional(),
     // Platform only after verification. tenant_version retains its existing
     // meaning (platform provenance unknown); absent means unconfirmed here,
     // including a declared platform source whose evidence did not verify.

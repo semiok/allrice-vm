@@ -104,6 +104,7 @@ suite('U1 Rice full persona from the real employee entry', () => {
       width?: number;
       dark?: boolean;
       fields?: 'full' | 'missing' | 'style' | 'visible-only';
+      legacyDetails?: boolean;
       maintain?: boolean;
       appearance?: EmployeeInstance['profile']['appearance'];
     } = {},
@@ -219,6 +220,15 @@ suite('U1 Rice full persona from the real employee entry', () => {
           ...(accentColor === undefined ? {} : { accentColor }),
         },
         expressionStyle: instance.profile.expressionStyle,
+        ...(!options.legacyDetails && {
+          overrides: instance.profile,
+          editBinding: {
+            assignmentId: instance.assignmentId,
+            organizationId: instance.organizationId,
+            workspaceId: instance.workspaceId,
+            ownerId: instance.ownerId,
+          },
+        }),
         personalFields: EmployeeInstanceProfileSchema.keyof().options.filter(
           (field) => field in instance.profile,
         ),
@@ -390,17 +400,20 @@ suite('U1 Rice full persona from the real employee entry', () => {
     { kind: 'general' as const, name: 'Rice', index: 0 },
     { kind: 'custom' as const, name: '流程哥', index: 1 },
   ])(
-    'keeps untouched defaults inherited in a $kind name-only save through the real entry',
+    'opens a $kind editor without a raw GET and keeps untouched defaults inherited on save',
     async ({ kind, name, index }) => {
       const f = await fixture();
       await f.run(async () => {
         const before = structuredClone(f.state.instances[index]!);
         await f.openDetails(name);
+        f.holdRaw();
         const editor = await f.openEditor();
         const renamed = kind === 'general' ? '青禾' : '青禾自定义';
         await editor
           .getByRole('textbox', { name: '名字', exact: true })
           .fill(renamed);
+        expect(await editor.getByText('正在读取员工设置…').count()).toBe(0);
+        expect(f.state.rawReads).toEqual([]);
         await editor.getByRole('button', { name: '保存', exact: true }).click();
         await f.page
           .getByRole('dialog', { name: `${renamed}员工详情`, exact: true })
@@ -656,7 +669,7 @@ suite('U1 Rice full persona from the real employee entry', () => {
       { source: { kind: 'tenant_version', employeeVersionId: id(888) } },
     ];
     for (const rawOverride of cases) {
-      const f = await fixture();
+      const f = await fixture({ legacyDetails: true });
       await f.run(async () => {
         f.state.rawOverride = rawOverride;
         await f.openDetails();
@@ -680,7 +693,7 @@ suite('U1 Rice full persona from the real employee entry', () => {
   }, 50_000);
 
   it('cancels a pending Rice read and opens the other real employee without reusing the late raw profile', async () => {
-    const f = await fixture({ width: 390 });
+    const f = await fixture({ width: 390, legacyDetails: true });
     await f.run(async () => {
       f.holdRaw();
       await f.openDetails();

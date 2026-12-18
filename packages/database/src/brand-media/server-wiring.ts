@@ -63,6 +63,7 @@ import { assertDEntryCutoverAdmission } from '../d-entry-account-cutover.ts';
 import { assertLegacyBrandMediaWriter } from '../d-entry-release-policy.ts';
 import {
   readContentPrincipal,
+  withContentPrincipalReadSnapshot,
   type ContentIdentity,
 } from '../content-maintenance.ts';
 import { DataAccessError } from '../data.ts';
@@ -488,42 +489,70 @@ async function requestOnce<T>(
       ${tx.json({ instanceId: scope.instanceId, module: brandMediaRelease, inputDigest: digest, requestId })})`;
   return { result, replayed: false };
 }
-export async function listEmployeeInstanceModules(
+function readEmployeeModuleSnapshot<T>(
+  context: BrandContentIdentity,
+  raw: unknown,
+  db: Db,
+  read: (tx: Tx, scope: BrandMediaScope) => Promise<T>,
+) {
+  const input = EmployeeModuleScopeSchema.parse(raw);
+  const identity = { ...context, workspaceId: input.workspaceId };
+  return employeeAccessTransaction(
+    db,
+    (tx) =>
+      withContentPrincipalReadSnapshot(tx, identity, async () => {
+        const scope = await requireBrandContentScope(
+          tx,
+          context,
+          input,
+          false,
+          'user',
+          false,
+        );
+        const result = await read(tx, scope);
+        // The snapshot shares principal facts but the login can expire as time
+        // advances. Check the deadline against the clock at the end of the read.
+        const [login] = await tx`select id from allrice_sessions
+        where id=${context.sessionId!} and user_id=${scope.ownerId} and revoked_at is null
+          and expires_at>clock_timestamp()`;
+        if (!login) throw new DataAccessError('authentication_required');
+        return result;
+      }),
+    { mode: 'isolation level repeatable read read only' },
+  );
+}
+
+export function assertEmployeeInstanceModuleReadAccess(
   context: BrandContentIdentity,
   raw: unknown,
   db: Db = getDatabase(),
 ) {
-  const input = EmployeeModuleScopeSchema.parse(raw);
-  return transaction(
-    db,
-    async (tx) => {
-      const scope = await requireBrandContentScope(
-        tx,
-        context,
-        input,
-        false,
-        'user',
-        false,
-      );
-      const binding = await readEmployeeModuleBinding(
-        tx,
-        scope,
-        brandMediaModule.id,
-        false,
-      );
-      const available =
-        !binding &&
-        (
-          await readContentPrincipal(
-            { ...context, workspaceId: scope.workspaceId },
-            tx,
-          )
-        )?.writable === true;
-      // Static assembly, no second registration or mutable catalog authority.
-      return { modules: [brandMediaModuleEntry(binding, available)] };
-    },
-    true,
-  );
+  return readEmployeeModuleSnapshot(context, raw, db, async () => {});
+}
+
+export function listEmployeeInstanceModules(
+  context: BrandContentIdentity,
+  raw: unknown,
+  db: Db = getDatabase(),
+) {
+  return readEmployeeModuleSnapshot(context, raw, db, async (tx, scope) => {
+    const binding = await readEmployeeModuleBinding(
+      tx,
+      scope,
+      brandMediaModule.id,
+      false,
+    );
+    const available =
+      !binding &&
+      (
+        await readContentPrincipal(
+          { ...context, workspaceId: scope.workspaceId },
+          tx,
+        )
+      )?.writable === true;
+    // Static assembly, no second registration or mutable catalog authority.
+    return { modules: [brandMediaModuleEntry(binding, available)] };
+  });
 }
 export async function addEmployeeInstanceModule(
   context: BrandContentIdentity,

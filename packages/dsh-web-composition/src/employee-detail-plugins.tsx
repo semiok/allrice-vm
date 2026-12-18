@@ -15,7 +15,15 @@ import {
 } from './employee-brand-media-reads';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
-import { StatusNotice, Button, CapabilityGrid } from '@allrice/ui/workbench';
+import {
+  StatusNotice,
+  Button,
+  CapabilityGrid,
+  useLocalWorkbenchQueryScope,
+  useOptionalWorkbenchQueryScope,
+  useWorkbenchQuery,
+  type WorkbenchQueryScope,
+} from '@allrice/ui/workbench';
 import {
   IconChevronRightOutlineRegular,
   IconListPenOutlineRegular,
@@ -54,7 +62,11 @@ import {
   watchTeamTaskPluginChanges,
 } from './employee-team-task-plugin-http';
 import type { NewSessionGuideSources } from './employee-new-session-guide-catalog';
-import { vocationalSkillHeaders } from './employee-vocational-skills-http';
+import {
+  VocationalSkillRequestError,
+  vocationalRequestError,
+  vocationalSkillHeaders,
+} from './employee-vocational-skills-http';
 import { exampleInsertion } from './employee-plugin-example-insertion';
 import { EmployeeTeamTaskGuide } from './employee-team-task-guide';
 import css from './employee-detail-plugins.module.css';
@@ -81,11 +93,33 @@ type TeamSnapshot = ReturnType<EmployeeTeamTaskDock['getSnapshot']>;
 const getNoTeam = (): TeamSnapshot | null => null;
 const subscribeNoTeam = () => () => {};
 const directoryTimeoutMs = 8_000;
+const directoryResource = 'employee-detail-plugins';
 
-type EmployeeScope = Omit<EmployeePluginScope, 'threadId'>;
+type EmployeeScope = Omit<EmployeePluginScope, 'threadId'> & {
+  loginSessionId: string;
+};
 type TeamDock = EmployeeTeamTaskDock &
   Pick<NonNullable<NewSessionGuideSources['teamTasks']>, 'verify'>;
 type PluginStatus = 'enabled' | 'absent' | 'failed';
+function directoryKey(scope: EmployeeScope, plugin: Plugin) {
+  return [
+    scope.loginSessionId,
+    scope.organizationId,
+    scope.personId,
+    scope.workspaceId,
+    scope.employeeInstanceId,
+    plugin.id,
+  ] as const;
+}
+
+function pluginStatus(read: {
+  data: boolean | undefined;
+  error: Error | null;
+}): PluginStatus | undefined {
+  if (read.error) return 'failed';
+  if (read.data === undefined) return undefined;
+  return read.data ? 'enabled' : 'absent';
+}
 
 export interface EmployeePluginSelectionAdmission {
   current(): boolean;
@@ -141,13 +175,26 @@ async function readPlugin(
   }
   // The employee inventory is readable before opening a native conversation.
   // The carrier still requires a thread-bound grant when opening BrandMedia.
-  const { modules } = await createBrandMediaModuleClient({
-    workspaceId: scope.workspaceId,
-    instanceId: scope.employeeInstanceId,
-    organizationId: scope.organizationId,
-    ownerId: scope.personId,
-    headers: vocationalSkillHeaders(scope),
-  }).catalog(signal);
+  const headers = vocationalSkillHeaders(scope);
+  const { modules } = await createBrandMediaModuleClient(
+    {
+      workspaceId: scope.workspaceId,
+      instanceId: scope.employeeInstanceId,
+      organizationId: scope.organizationId,
+      ownerId: scope.personId,
+      headers,
+    },
+    async (url, options) => {
+      const response = await fetch(url, {
+        ...options,
+        cache: 'no-store',
+        headers,
+      });
+      if (!response.ok) throw vocationalRequestError(response);
+      return response.json();
+    },
+  ).catalog(signal);
+  signal.throwIfAborted();
   return modules.some(
     ({ enabled, binding }) =>
       enabled &&
@@ -192,6 +239,37 @@ export function bindEmployeeDetailPlugins(
   readTeamMode?: EmployeeAccountWorkbenchPort['antCollab'],
 ) {
   const plugins = teamDock ? [brand, team] : [brand];
+  const watchedDirectories = new WeakSet<WorkbenchQueryScope>();
+  function watchDirectory(cache: WorkbenchQueryScope, scope: EmployeeScope) {
+    const signal = AbortSignal.any([lifetime, cache.signal]);
+    if (signal.aborted || watchedDirectories.has(cache)) return;
+    watchedDirectories.add(cache);
+    const invalidate = (plugin: Plugin) => {
+      if (!signal.aborted)
+        void cache.evict(directoryResource, ...directoryKey(scope, plugin));
+    };
+    const brandChanged = () => invalidate(brand);
+    window.addEventListener(employeePluginDirectoryChanged, brandChanged, {
+      signal,
+    });
+    window.addEventListener(employeePluginGrantChanged(scope), brandChanged, {
+      signal,
+    });
+    const stopTeam =
+      teamDock && watchTeamTaskPluginChanges(scope, () => invalidate(team));
+    // A closed dialog can still have cached or in-flight data. Keep listening
+    // until its admitted employee scope (or the login) ends.
+    signal.addEventListener(
+      'abort',
+      () => {
+        stopTeam?.();
+        cache.evictResource(directoryResource, {
+          predicate: ([login]) => login === loginSessionId,
+        });
+      },
+      { once: true },
+    );
+  }
   const editors = new Map<InputDock['sessionId'], Editor>();
   const lastInsertion = new WeakMap<
     EmployeeAccountActiveRoot,
@@ -425,12 +503,22 @@ export function bindEmployeeDetailPlugins(
   }) {
     const scope = useMemo(
       () => ({
+        loginSessionId,
         organizationId: principal.organizationId,
         personId: principal.personId,
         workspaceId,
         employeeInstanceId,
       }),
       [workspaceId, employeeInstanceId],
+    );
+    const inheritedScope = useOptionalWorkbenchQueryScope();
+    const directoryScope = useLocalWorkbenchQueryScope(
+      inheritedScope ?? undefined,
+      JSON.stringify([loginSessionId, employeeInstanceId]),
+      workspaceId,
+      principal.personId,
+      directoryResource,
+      ctx,
     );
     const selected = useSyncExternalStore(
       selection.subscribe,
@@ -440,10 +528,6 @@ export function bindEmployeeDetailPlugins(
       teamDock?.subscribe ?? subscribeNoTeam,
       teamDock?.getSnapshot ?? getNoTeam,
     );
-    const [directory, setDirectory] = useState<
-      Partial<Record<Plugin['id'], PluginStatus>>
-    >({});
-    const [refresh, setRefresh] = useState(0);
     const [teamRoot, setTeamRoot] = useState<EmployeeAccountActiveRoot>();
     const teamOpener = useRef<HTMLButtonElement>(null);
     const [working, setWorking] = useState(false);
@@ -455,6 +539,61 @@ export function bindEmployeeDetailPlugins(
     }>(undefined);
     const guide = useRef<AbortController>(undefined);
 
+    async function readAvailable(plugin: Plugin, signal: AbortSignal) {
+      try {
+        return await readPlugin(scope, plugin, signal);
+      } catch (cause) {
+        if (!signal.aborted && cause instanceof VocationalSkillRequestError) {
+          if (cause.status === 401 || cause.panelAccessLoss === 'login') {
+            directoryScope.denyLogin();
+          } else if ([403, 404].includes(cause.status)) {
+            // Retire the data and the write epoch for both related directory
+            // reads. A slower sibling response must not fill the denied domain.
+            directoryScope.clearResourceData(directoryResource);
+          }
+        }
+        throw cause;
+      }
+    }
+    const readDirectory = (plugin: Plugin) => ({
+      resource: directoryResource,
+      params: directoryKey(scope, plugin),
+      gcTime: 60_000,
+      enabled: !lifetime.aborted && (plugin.id !== team.id || !!teamDock),
+      read: (signal: AbortSignal) =>
+        readAvailable(
+          plugin,
+          AbortSignal.any([
+            lifetime,
+            signal,
+            AbortSignal.timeout(directoryTimeoutMs),
+          ]),
+        ),
+    });
+    const brandDirectory = useWorkbenchQuery(
+      readDirectory(brand),
+      undefined,
+      directoryScope,
+    );
+    const teamDirectory = useWorkbenchQuery(
+      readDirectory(team),
+      undefined,
+      directoryScope,
+    );
+    const brandStatus = pluginStatus(brandDirectory);
+    const teamStatus = pluginStatus(teamDirectory);
+    const directory = { [brand.id]: brandStatus, [team.id]: teamStatus };
+    const refreshBrand = brandDirectory.refetch;
+    const refreshTeam = teamDirectory.refetch;
+    const reload = useCallback(() => {
+      void refreshBrand({ cancelRefetch: false });
+      if (teamDock) void refreshTeam({ cancelRefetch: false });
+    }, [refreshBrand, refreshTeam]);
+
+    useLayoutEffect(
+      () => watchDirectory(directoryScope, scope),
+      [directoryScope, scope],
+    );
     useLayoutEffect(
       () => () => {
         if (!opening.current?.handedOff) opening.current?.controller.abort();
@@ -466,77 +605,29 @@ export function bindEmployeeDetailPlugins(
     );
     useEffect(() => {
       const owner = new AbortController();
-      const signal = AbortSignal.any([lifetime, owner.signal]);
-      const reads = new Map<Plugin, AbortController>();
-      const reload = (
-        plugin: Plugin,
-        mode: 'foreground' | 'hint' | 'changed' = 'foreground',
-      ) => {
-        const previous = reads.get(plugin);
-        if (
-          signal.aborted ||
-          (mode === 'foreground' && (document.hidden || previous))
-        )
-          return;
-        const cancelOpening = () => {
-          const attempt = opening.current;
-          if (attempt?.plugin === plugin) attempt.controller.abort();
-        };
-        previous?.abort();
-        if (mode === 'changed') {
-          cancelOpening();
-          setDirectory((current) => ({ ...current, [plugin.id]: undefined }));
-        }
-        const request = new AbortController();
-        reads.set(plugin, request);
-        const pending = AbortSignal.any([signal, request.signal]);
-        const lease = AbortSignal.any([
-          pending,
-          AbortSignal.timeout(directoryTimeoutMs),
-        ]);
-        void readPlugin(scope, plugin, lease)
-          .then<PluginStatus, PluginStatus>(
-            (enabled) => (enabled ? 'enabled' : 'absent'),
-            () => 'failed',
-          )
-          .then((status) => {
-            if (pending.aborted) return;
-            if (status !== 'enabled') cancelOpening();
-            setDirectory((current) => ({ ...current, [plugin.id]: status }));
-          })
-          .finally(() => {
-            if (reads.get(plugin) === request) reads.delete(plugin);
-          });
+      const signal = AbortSignal.any([
+        lifetime,
+        directoryScope.signal,
+        owner.signal,
+      ]);
+      const foreground = () => {
+        if (!signal.aborted && !document.hidden) reload();
       };
-      plugins.forEach((plugin) => reload(plugin, 'changed'));
-      const foreground = () => plugins.forEach((plugin) => reload(plugin));
-      const invalidateBrand = () => reload(brand, 'changed');
-      const stopTeam =
-        teamDock &&
-        watchTeamTaskPluginChanges(scope, () => reload(team, 'changed'));
       const timer = window.setInterval(foreground, 10_000);
       window.addEventListener('focus', foreground, { signal });
       document.addEventListener('visibilitychange', foreground, { signal });
-      // A global notice may concern a sibling employee. Refresh the inventory
-      // and let the scoped result decide whether this opening must stop.
-      window.addEventListener(
-        employeePluginDirectoryChanged,
-        () => reload(brand, 'hint'),
-        { signal },
-      );
-      window.addEventListener(
-        employeePluginGrantChanged(scope),
-        invalidateBrand,
-        {
-          signal,
-        },
-      );
       return () => {
         owner.abort();
         window.clearInterval(timer);
-        stopTeam?.();
       };
-    }, [scope, refresh]);
+    }, [directoryScope, reload]);
+    useEffect(() => {
+      const attempt = opening.current;
+      if (!attempt) return;
+      const status = attempt.plugin.id === brand.id ? brandStatus : teamStatus;
+      if (status === 'absent' || status === 'failed')
+        attempt.controller.abort();
+    }, [brandStatus, teamStatus]);
 
     const allowed = plugins.filter(({ id }) => directory[id] === 'enabled');
     const loading = plugins.some(({ id }) => directory[id] === undefined);
@@ -557,12 +648,17 @@ export function bindEmployeeDetailPlugins(
     useEffect(() => {
       if (!teamRoot) return;
       if (!ownsTeam) closeTeam();
-      else if (!canShowTeam || directory[team.id] === 'absent')
+      else if (!canShowTeam || teamStatus === 'absent')
         closeTeam('当前员工暂时无法使用团队任务。');
-    }, [teamRoot, ownsTeam, canShowTeam, directory, closeTeam]);
+    }, [teamRoot, ownsTeam, canShowTeam, teamStatus, closeTeam]);
 
     async function open(plugin: Plugin, trigger: HTMLButtonElement) {
-      if (working || opening.current || directory[plugin.id] !== 'enabled')
+      if (
+        working ||
+        opening.current ||
+        directoryScope.signal.aborted ||
+        directory[plugin.id] !== 'enabled'
+      )
         return;
       const attempt = {
         plugin,
@@ -576,6 +672,9 @@ export function bindEmployeeDetailPlugins(
       let brandNavigation: AbortSignal | undefined;
       let directoryRevision = 0;
       const notices = new AbortController();
+      const stopTeam =
+        plugin.id === team.id &&
+        watchTeamTaskPluginChanges(scope, () => attempt.controller.abort());
       setWorking(true);
       setError('');
       let restoreSelection:
@@ -628,14 +727,21 @@ export function bindEmployeeDetailPlugins(
                 lease,
                 loginSessionId,
               );
-              if (!grant) return false;
+              lease.throwIfAborted();
+              if (!grant) {
+                directoryScope.clearKeyData(
+                  directoryResource,
+                  ...directoryKey(scope, brand),
+                );
+                return false;
+              }
               await readBrandMediaOpening(
                 seed,
                 { scope: target, grant, signal: lease },
                 lease,
               );
               enabled = true;
-            } else enabled = await readPlugin(scope, plugin, lease);
+            } else enabled = await readAvailable(plugin, lease);
             lease.throwIfAborted();
           } while (!currentRevision());
           return enabled;
@@ -647,11 +753,12 @@ export function bindEmployeeDetailPlugins(
             const enabled = await readCurrent(pending);
             pending.throwIfAborted();
             if (enabled) return;
-            if (!attempt.handedOff)
-              setDirectory((current) => ({
-                ...current,
-                [plugin.id]: 'absent',
-              }));
+            if (!attempt.handedOff && !directoryScope.signal.aborted)
+              await directoryScope.setData(
+                directoryResource,
+                false,
+                ...directoryKey(scope, plugin),
+              );
             throw Error('Employee plugin grant withdrawn');
           },
           plugin.id === brand.id
@@ -706,6 +813,7 @@ export function bindEmployeeDetailPlugins(
         }
       } finally {
         notices.abort();
+        if (stopTeam) stopTeam();
         openingBrand?.close();
         const restored = restoreSelection?.(brandNavigation?.aborted ?? true);
         if (restored && openingBrand) {
@@ -855,10 +963,7 @@ export function bindEmployeeDetailPlugins(
               <StatusNotice tone="danger">
                 暂时无法读取{allowed.length ? '部分' : ''}应用插件。
               </StatusNotice>
-              <Button
-                variant="outline"
-                onClick={() => setRefresh((count) => count + 1)}
-              >
+              <Button variant="outline" onClick={reload}>
                 重试
               </Button>
             </>

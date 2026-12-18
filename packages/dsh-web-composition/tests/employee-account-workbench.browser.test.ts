@@ -7848,6 +7848,68 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 await entries.getByRole('button').allTextContents(),
               ).toEqual(['品牌自媒体', '团队任务']);
+              // Reopen with the real module route held. The directory should
+              // render synchronously and join that same request on another open.
+              const catalogPath = `/api/v1/employee-instances/${pendingB.employeeInstanceId}/modules`;
+              const detailCatalogRead = (url: URL) =>
+                url.pathname === catalogPath && !url.searchParams.has('view');
+              const heldCatalog = [0, 1].map(() => ({
+                requested:
+                  Promise.withResolvers<ReturnType<Route['request']>>(),
+                release: Promise.withResolvers<void>(),
+              }));
+              let catalogReads = 0;
+              const holdCatalog = async (route: Route) => {
+                const hold = heldCatalog[catalogReads++];
+                if (hold) {
+                  hold.requested.resolve(route.request());
+                  await hold.release.promise;
+                }
+                await route.fallback().catch(() => {});
+              };
+              await closeDetails('数据分析');
+              await page.route(detailCatalogRead, holdCatalog);
+              try {
+                await openDetails('数据分析');
+                const warmRequest = await waitForAccountFixture(
+                  'warm directory revalidation',
+                  heldCatalog[0]!.requested.promise,
+                );
+                expect(
+                  warmRequest.headers()['x-allrice-expected-session-id'],
+                ).toBe(login.id);
+                expect(await brandShortcut.isVisible()).toBe(true);
+                expect(
+                  await bDetails.getByText('正在读取应用插件…').count(),
+                ).toBe(0);
+                await closeDetails('数据分析');
+                await openDetails('数据分析');
+                expect(await brandShortcut.isVisible()).toBe(true);
+                expect(catalogReads).toBe(1);
+                await closeDetails('数据分析');
+                const cancelledRead = page.waitForEvent('requestfailed', {
+                  predicate: (request) => request === warmRequest,
+                });
+                void cancelledRead.catch(() => {});
+                await invalidateBrandPanelLease(pendingB.employeeInstanceId);
+                heldCatalog[0]!.release.resolve();
+                await waitForAccountFixture(
+                  'invalidated directory request cancellation',
+                  cancelledRead,
+                );
+                await openDetails('数据分析');
+                await waitForAccountFixture(
+                  'fresh directory after grant invalidation',
+                  heldCatalog[1]!.requested.promise,
+                );
+                expect(await brandShortcut.count()).toBe(0);
+                heldCatalog[1]!.release.resolve();
+                await brandShortcut.waitFor();
+                expect(catalogReads).toBe(2);
+              } finally {
+                for (const hold of heldCatalog) hold.release.resolve();
+                await page.unroute(detailCatalogRead, holdCatalog);
+              }
               expect(
                 await bDetails
                   .locator(

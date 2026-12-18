@@ -53,6 +53,19 @@ function authenticationFailed(cause: unknown) {
   return cause instanceof Error && 'status' in cause && cause.status === 401;
 }
 
+type ProfileEditInstance = Pick<
+  EmployeeInstance,
+  | 'id'
+  | 'kind'
+  | 'revision'
+  | 'source'
+  | 'profile'
+  | 'assignmentId'
+  | 'organizationId'
+  | 'workspaceId'
+  | 'ownerId'
+>;
+
 interface EmployeeDetailsDialogProps {
   open: boolean;
   scopeId: string;
@@ -129,7 +142,7 @@ function EmployeeDetailsReader(props: EmployeeDetailsDialogProps) {
   });
   const [reference, setReference] = useState<ReferenceSelection | null>(null);
   const [editor, setEditor] = useState<{
-    instance?: EmployeeInstance;
+    instance?: ProfileEditInstance;
     loading: boolean;
     error?: string;
   } | null>(null);
@@ -338,14 +351,48 @@ function EmployeeDetailsReader(props: EmployeeDetailsDialogProps) {
       !instanceUrl ||
       !data ||
       props.organizationView ||
+      props.scopeDenied ||
+      queryScope?.signal.aborted ||
       !canEditEmployeePersona(data.profile)
     )
       return;
     editRead.current?.abort();
+    editRead.current = null;
+    setPrepareError('');
+    const { editBinding, overrides, instanceId, kind, revision, source } =
+      data.profile;
+    const viewerId = props.headers['x-allrice-expected-viewer-id'];
+    const organizationId = props.headers['x-allrice-organization-id'];
+    const matchesOwner = (binding: NonNullable<typeof editBinding>) =>
+      binding.workspaceId === props.workspaceId &&
+      (!viewerId || binding.ownerId === viewerId) &&
+      (!organizationId || binding.organizationId === organizationId);
+    const changed = '员工设置已变化，请重新读取详情后再编辑。';
+    if (editBinding && overrides) {
+      if (!matchesOwner(editBinding)) {
+        evictDetails();
+        setEditor({ loading: false, error: changed });
+        setResult({ attempt, error: changed });
+        return;
+      }
+      setEditor({
+        loading: false,
+        instance: {
+          ...editBinding,
+          id: instanceId,
+          kind,
+          revision,
+          source,
+          profile: overrides,
+        },
+      });
+      return;
+    }
+
+    // Older detail responses may lack the owner binding or raw overrides.
     const controller = new AbortController();
     editRead.current = controller;
     setEditor({ loading: true });
-    setPrepareError('');
     let responseStatus = 0;
     try {
       const response = await fetch(
@@ -364,14 +411,15 @@ function EmployeeDetailsReader(props: EmployeeDetailsDialogProps) {
       });
       const instance = EmployeeInstanceSchema.parse(value.instance);
       if (
-        instance.id !== props.instanceId ||
-        instance.workspaceId !== props.workspaceId ||
-        instance.kind !== data.profile.kind ||
+        instance.id !== instanceId ||
+        !matchesOwner(instance) ||
+        (editBinding && instance.assignmentId !== editBinding.assignmentId) ||
+        instance.kind !== kind ||
         instance.archivedAt ||
-        instance.revision !== data.profile.revision ||
-        JSON.stringify(instance.source) !== JSON.stringify(data.profile.source)
+        instance.revision !== revision ||
+        JSON.stringify(instance.source) !== JSON.stringify(source)
       )
-        throw Error('员工设置已变化，请重新读取详情后再编辑。');
+        throw Error(changed);
       if (!controller.signal.aborted) setEditor({ loading: false, instance });
     } catch (cause) {
       if (!controller.signal.aborted) {

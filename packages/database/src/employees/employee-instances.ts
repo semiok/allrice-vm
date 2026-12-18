@@ -34,6 +34,7 @@ import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
 import {
   readContentPrincipal,
+  usesContentPrincipalReadSnapshot,
   type ContentIdentity,
 } from '../content-maintenance.ts';
 import { isBaseRiceInstance } from './employee-instance-policy.ts';
@@ -988,10 +989,35 @@ export async function getEmployeeInstance(
   idInput: string,
   sql: Sql = getDatabase(),
 ) {
+  return (await readEmployeeInstanceWithAssignment(context, idInput, sql))
+    .instance;
+}
+
+async function readEmployeeInstanceWithAssignment(
+  context: Identity,
+  idInput: string,
+  sql: Sql,
+) {
   const instance = await getEmployeeInstanceForHistory(context, idInput, sql);
-  await assignment(context, instance.assignmentId, sql);
+  const current = await assignment(context, instance.assignmentId, sql);
   if (instance.archivedAt) throw new EmployeeInstanceError('instance_archived');
-  return instance;
+  return {
+    instance,
+    employeeId: current.employee_id,
+    versionId: current.employee_version_id,
+  };
+}
+
+/** The instance source and active assignment version describe the same view
+ * only inside the caller's qualified read-only snapshot. */
+export async function readEmployeeInstanceTargetInSnapshot(
+  context: Identity,
+  id: string,
+  sql: Sql,
+) {
+  if (!usesContentPrincipalReadSnapshot(context, sql))
+    throw Error('Employee instance target requires a qualified read snapshot');
+  return readEmployeeInstanceWithAssignment(context, id, sql);
 }
 
 /** Resolve an already-authorized owner's exact targets in one statement.
@@ -1064,12 +1090,33 @@ export async function getEmployeeInstanceForHistory(
   await authority(context, sql);
   const [row] = await sql<
     InstanceRow[]
-  >`select i.*,a.employee_version_id current_version_id
-    from allrice_employee_instances i join allrice_employee_assignments a on a.id=i.assignment_id
-    where i.id=${UuidSchema.parse(idInput)} and i.organization_id=${context.organizationId}
-      and i.workspace_id=${context.workspaceId} and i.owner_id=${actorId(context)}`;
+  >`select i.*,a.employee_version_id current_version_id ${ownerInstance(context, idInput, sql)}`;
   if (!row) throw new DataAccessError('not_found');
   return (await mapInstances([row], sql))[0]!;
+}
+
+function ownerInstance(context: Identity, id: string, sql: Sql) {
+  return sql`from allrice_employee_instances i join allrice_employee_assignments a on a.id=i.assignment_id
+    where i.id=${UuidSchema.parse(id)} and i.organization_id=${context.organizationId}
+      and i.workspace_id=${context.workspaceId} and i.owner_id=${actorId(context)}`;
+}
+
+/** Same current owner/assignment admission without loading the profile or version sources. */
+export async function assertEmployeeInstanceReadAccessInSnapshot(
+  context: Identity,
+  id: string,
+  tx: Tx,
+) {
+  if (!usesContentPrincipalReadSnapshot(context, tx))
+    throw Error(
+      'Employee instance admission requires a qualified read snapshot',
+    );
+  await authority(context, tx);
+  const [row] = await tx<Pick<InstanceRow, 'assignment_id' | 'archived_at'>[]>`
+    select i.assignment_id,i.archived_at ${ownerInstance(context, id, tx)}`;
+  if (!row) throw new DataAccessError('not_found');
+  await assignment(context, row.assignment_id, tx);
+  if (row.archived_at) throw new EmployeeInstanceError('instance_archived');
 }
 
 export async function getEmployeeInstanceHistory(
