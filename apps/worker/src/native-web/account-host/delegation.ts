@@ -27,6 +27,7 @@ import {
   dEntryTeamReturnContext,
   getDatabase,
   getEmployeeInstance,
+  lockDEntryTeamEmployees,
   openDEntryAccountThread,
   readContentPrincipal,
   readCurrentPersonVmWakeEmployee,
@@ -49,7 +50,6 @@ import { DEntryDelegationReturnTextLimit } from '../account-delegation-wire.js';
 import type { createAccountTaskRuntime } from '../account-task-runtime.js';
 import {
   lockAccountTeamHistory,
-  lockCurrentTeamEmployees,
   teamReturnInstruction,
   teamReturnPreferenceMatches,
 } from '../account-team-return-authority.js';
@@ -843,36 +843,24 @@ export function runAccountTeamDelegation(
             issuer.proof,
           );
           await requireGrant(tx, current.binding);
-          const workspaces = new Set<string>();
-          for (const workspaceId of new Set(
-            roster.map(({ workspaceId }) => workspaceId),
-          )) {
-            if (
-              (
-                await readContentPrincipal(
-                  { ...current.context, workspaceId },
-                  tx,
-                  true,
-                )
-              )?.writable
-            )
-              workspaces.add(workspaceId);
-          }
+          // Issuer validation pins the account and login. The batch
+          // locks each colleague's writable seat and projects the live name.
           const candidates = roster.filter(
-            ({ id, workspaceId }) =>
-              id !== current.binding.employeeInstanceId &&
-              workspaces.has(workspaceId),
+            ({ id }) => id !== current.binding.employeeInstanceId,
           );
-          const lockedEmployees = await lockCurrentTeamEmployees(
+          const employees = await lockDEntryTeamEmployees(
             tx,
             host,
             candidates.map(({ id }) => id),
             signal,
             true,
           );
-          const colleagues = candidates.flatMap(({ id, name, workspaceId }) =>
-            lockedEmployees.get(id) === workspaceId ? [{ id, name }] : [],
-          );
+          const colleagues = candidates.flatMap(({ id, workspaceId }) => {
+            const employee = employees.get(id);
+            return employee?.workspaceId === workspaceId && employee.name
+              ? [{ id, name: employee.name }]
+              : [];
+          });
           signal.throwIfAborted();
           ports.rosterVerified?.(colleagues.map(({ id }) => id));
           return { colleagues };

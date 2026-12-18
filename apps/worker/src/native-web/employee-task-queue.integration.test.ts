@@ -226,6 +226,13 @@ import {
 import { createProductionPersonVmAuthority } from '../person-vm/production-authority.js';
 import { createProductionEgressAuthority } from '../person-vm/production-egress-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
+import * as releasedProfile from '../d-entry/released-profile.js';
+import { createProductionAccountCarrier } from './production-account-carrier.js';
+import {
+  publishDEntryAccountOutput,
+  publishDEntryAccountSocketOutput,
+  type DEntryAccountPublicationSource,
+} from '../../../../packages/database/src/d-entry-account-publication.ts';
 import { createProductionAccountModelDispatch } from '../person-vm/production-sources.js';
 import { withAccountModelDispatchTransaction } from '../person-vm/production-dentry-business.js';
 import type { ReadModelRouteSnapshot } from '../person-vm/model-authorization/codex-subscription.js';
@@ -484,10 +491,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     productionFence = false,
     historicalEmployee = false,
     thirdEmployee,
+    crossWorkspaceColleague = false,
   }: {
     productionFence?: boolean;
     historicalEmployee?: boolean;
     thirdEmployee?: string;
+    crossWorkspaceColleague?: boolean;
   } = {}) {
     const { db } = isolated;
     const f = await createRunAuthorityFixture(db, { configure: false });
@@ -553,13 +562,25 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     };
     const sessionAuthority = createEmployeeSessionAuthority(sessionNative);
-    async function makeEmployee(name: string, instanceId?: string) {
+    async function makeEmployee(
+      name: string,
+      instanceId?: string,
+      workspaceId = f.workspace,
+    ) {
+      const scopedContext =
+        workspaceId === f.workspace
+          ? context!
+          : await authenticateSession(login.token, {
+              organizationId: f.org,
+              workspaceId,
+            });
+      if (!scopedContext) throw Error('Missing colleague workspace login');
       const employeeId =
         instanceId ??
         (
-          await createEmployeeInstance(context!, {
+          await createEmployeeInstance(scopedContext, {
             expectedOwnerId: f.user,
-            workspaceId: f.workspace,
+            workspaceId,
             requestId: randomUUID(),
             profile: { name },
           })
@@ -569,22 +590,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       paths.set(workspace, cwd);
       return async () => {
         const thread = await createChatSession(
-          context!,
+          scopedContext,
           {
-            workspaceId: f.workspace,
+            workspaceId,
             employeeInstanceId: employeeId,
             title: 'queue fixture',
           },
           { executionGeneration: '4.0' },
         );
         return sessionAuthority.open(
-          context!,
+          scopedContext,
           host,
           {
             vmId: host.vmId,
             personId: host.personId,
             organizationId: host.organizationId,
-            workspaceId: f.workspace,
+            workspaceId,
             employeeInstanceId: employeeId,
             nativeWorkspaceId: workspace,
             cwd,
@@ -600,7 +621,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       'Queue A',
       historicalEmployee ? f.assignment : undefined,
     );
-    const employeeB = await makeEmployee('Queue B');
+    let colleagueWorkspace = f.workspace;
+    if (crossWorkspaceColleague) {
+      colleagueWorkspace = randomUUID();
+      await db`insert into allrice_workspaces (id,organization_id,slug,name)
+        values (${colleagueWorkspace},${f.org},'colleague','Colleague workspace')`;
+      await db`insert into allrice_memberships (organization_id,workspace_id,user_id,role)
+        values (${f.org},${colleagueWorkspace},${f.user},'member')`;
+    }
+    const employeeB = await makeEmployee(
+      'Queue B',
+      undefined,
+      colleagueWorkspace,
+    );
     const employeeC = thirdEmployee ? await makeEmployee(thirdEmployee) : null;
     await db`insert into person_virtual_machines
       (person_id,vm_id,organization_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
@@ -783,6 +816,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     binding: DEntryEmployeeSessionBinding,
     options: {
       teamGrantEpoch?: string;
+      history?: Pick<
+        Parameters<ReturnType<typeof createProductionAccountModel>>[1],
+        'teamHistoryReturns' | 'teamHistorySubjects' | 'returnFileProofIds'
+      >;
+      excludeTeamHistory?: Awaited<
+        ReturnType<ProductionAccountModelOwner['currentModel']>
+      >['excludeTeamHistory'];
+      kind?: 'assistant' | 'compaction';
       readTeamReturnPreference?: ReadTeamReturnPreference;
       accepted?: { requestId: string; receipt: DEntryTaskNativeAcceptance };
       active?: AbortSignal;
@@ -804,7 +845,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     if (armed)
       expect(await queue.accepted(f.initial, armed, receipt)).toBe(true);
     const attempt = {
-      kind: 'assistant' as const,
+      kind: options.kind ?? 'assistant',
       id: randomUUID(),
       turn: 1,
       cursor: SessionSeq(receipt.cursor),
@@ -865,6 +906,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           guest,
           sessions: f.sessionNative,
           readTeamReturnPreference: options.readTeamReturnPreference,
+          excludeTeamHistory: options.excludeTeamHistory,
           taskRuntimeRevoked: options.taskRuntimeRevoked,
           async readAcceptedMessage() {
             return null;
@@ -873,15 +915,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     };
     const authorize = createProductionAccountModel(owner);
+    const selection = {
+      sessionId: binding.nativeSessionId,
+      adapterId: guest.modelAdapterId!,
+      recipient: attempt.recipient,
+      ...(options.teamGrantEpoch && { teamGrantEpoch: options.teamGrantEpoch }),
+      ...options.history,
+    };
     const admission = await authorize(
       f.initial,
-      {
-        sessionId: binding.nativeSessionId,
-        adapterId: guest.modelAdapterId!,
-        recipient: attempt.recipient,
-        teamGrantEpoch: options.teamGrantEpoch,
-      },
-      'assistant',
+      selection,
+      attempt.kind,
       active,
     );
     return {
@@ -889,14 +933,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       binding,
       host: f.initial,
       owner,
-      selection: {
-        sessionId: binding.nativeSessionId,
-        adapterId: guest.modelAdapterId!,
-        recipient: attempt.recipient,
-        ...(options.teamGrantEpoch && {
-          teamGrantEpoch: options.teamGrantEpoch,
-        }),
-      },
+      kind: attempt.kind,
+      selection,
+      accepted: { requestId: accepted?.requestId ?? requestId, receipt },
       startStep() {
         attempt.id = randomUUID();
       },
@@ -1057,6 +1096,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     model: Awaited<ReturnType<typeof modelInbox>>,
     report?: () => Promise<void>,
     pool?: typeof isolated.db,
+    options: {
+      beforePayload?(signal: AbortSignal): Promise<void>;
+      beforeTerminal?(signal: AbortSignal): Promise<void>;
+      messages?: GenerateOptions['messages'];
+      text?: string;
+    } = {},
   ) {
     const body: Buffer[] = [];
     const writerBackends = new Set<number>();
@@ -1185,6 +1230,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         authority: {
           ...execution.authority,
           withAccountModelDispatch: pool ? withPeerRoute : withRoute,
+          ...(options.beforeTerminal && {
+            openDelivery(binding, lifetime) {
+              const delivery = execution.authority.openDelivery!(
+                binding,
+                lifetime,
+              );
+              if (!delivery?.deliverTerminal)
+                throw Error('Missing terminal delivery');
+              return {
+                ...delivery,
+                async deliverTerminal(active, write) {
+                  await options.beforeTerminal!(active);
+                  return delivery.deliverTerminal!(active, write);
+                },
+              };
+            },
+          }),
         },
         provider: {
           classify: () => ({
@@ -1193,21 +1255,49 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           }),
           fetchOwned: transport.fetchOwned,
           requireTransportProof: true,
-          async *stream(call, _input, active) {
+          async *stream(call, input, active) {
             const response = await fetch(endpoint, {
               method: 'POST',
               headers: { 'content-type': 'application/json' },
-              body: JSON.stringify({ model: call.model }),
+              body: JSON.stringify({
+                model: call.model,
+                ...(options.messages && { messages: input.messages }),
+              }),
               signal: active,
             });
             await response.text();
-            yield { type: 'text-delta', index: 0, text: 'report fixture' };
+            await options.beforePayload?.(active);
+            yield {
+              type: 'text-delta',
+              index: 0,
+              text: options.text ?? 'report fixture',
+            };
             yield { type: 'finish', reason: { kind: 'stop' } };
           },
         },
       });
       resources.push(() => gateway.close());
+      const wire: string[] = [];
+      if (options.messages) {
+        gateway.server.on('request', (_request, response) => {
+          const write = response.write.bind(response);
+          response.write = ((chunk: Buffer | string, ...args: unknown[]) => {
+            wire.push(chunk.toString());
+            return Reflect.apply(write, response, [chunk, ...args]);
+          }) as typeof response.write;
+        });
+      }
+      const stream = (caller: AbortSignal) =>
+        gateway.adapter.stream({
+          ...gateway.input(caller),
+          ...(options.messages && { messages: options.messages }),
+          ...(model.kind === 'compaction' && {
+            purpose: 'compaction' as const,
+          }),
+        });
       return {
+        stream,
+        wire,
         body,
         writerBackends,
         async prepare(caller: AbortSignal) {
@@ -1228,11 +1318,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             httpVersionMinor: 1,
           }) as IncomingMessage;
           const response = new ServerResponse(request);
-          const reference = await attached.references![0]!.resolve!(
-            request,
-            model.host,
-            caller,
-          );
+          const reference = await attached.references![
+            model.kind === 'compaction' ? 1 : 0
+          ]!.resolve!(request, model.host, caller);
           await reference.dispatch(response, caller);
           expect(response.statusCode).toBe(200);
           call = reserve.mock.lastCall![0];
@@ -1241,9 +1329,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         async collect(revoked: boolean, caller: AbortSignal) {
           const frames: Awaited<ReturnType<typeof gateway.collect>> = [];
           try {
-            for await (const frame of gateway.adapter.stream(
-              gateway.input(caller),
-            )) {
+            for await (const frame of stream(caller)) {
               frames.push(frame);
               if (frame.type === 'text-delta') await report?.();
             }
@@ -17436,6 +17522,289 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     expect(inTxRpcCalls).toBe(0);
   }, 60_000);
 
+  it('keeps the automation roster and Team list within a fixed PostgreSQL budget across workspaces', async (test) => {
+    const f = await setup();
+    await openModelGate(test);
+    const { db } = isolated;
+    const host = f.initial;
+    const signal = test.signal;
+    // A live Team tool always has an issuer in one workspace. Measure zero
+    // through fifty additional workspaces, both empty and with real employees.
+    const workspaces: string[] = Array.from({ length: 50 }, () => randomUUID());
+    await db`insert into allrice_workspaces (id,organization_id,slug,name)
+      select w.id,${host.organizationId},'roster-'||w.id,'Roster workspace'
+      from unnest(${workspaces}::uuid[]) w(id)`;
+    await db`insert into allrice_memberships (organization_id,workspace_id,user_id,role)
+      select ${host.organizationId},w.id,${host.personId},'member'
+      from unnest(${workspaces}::uuid[]) w(id)`;
+    const rows = await db<{ id: string; workspaceId: string; name: string }[]>`
+      with employees as (
+        insert into allrice_employees (organization_id,workspace_id,employee_key,name)
+        select ${host.organizationId},w.id,'colleague','Colleague '||w.ordinality
+        from unnest(${workspaces}::uuid[]) with ordinality w(id,ordinality)
+        returning id,organization_id,workspace_id,name
+      ), versions as (
+        insert into allrice_employee_versions
+          (organization_id,workspace_id,employee_id,version,name,model,system_prompt,capabilities,config_checksum)
+        select organization_id,workspace_id,id,1,name,'fixture','Fixture','[]','sha256:'||repeat('a',64)
+        from employees returning id,organization_id,workspace_id,employee_id,name
+      ), assignments as (
+        insert into allrice_employee_assignments
+          (organization_id,workspace_id,employee_id,employee_version_id,user_id)
+        select organization_id,workspace_id,employee_id,id,${host.personId} from versions
+        returning id,organization_id,workspace_id,user_id,employee_version_id
+      ), instances as (
+        insert into allrice_employee_instances
+          (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id,archived_at)
+        select id,organization_id,workspace_id,user_id,id,'general',employee_version_id,clock_timestamp()
+        from assignments returning id,workspace_id,creation_version_id
+      )
+      select i.id,i.workspace_id as "workspaceId",v.name
+      from instances i join versions v on v.id=i.creation_version_id`;
+    await db`update allrice_employee_instances set archived_at=clock_timestamp()
+      where id=${f.b.employeeInstanceId}`;
+
+    const capture = async <T>(operation: () => Promise<T>) => {
+      const queries: { connection: number; statement: string }[] = [];
+      const start = performance.now();
+      const previous = db.options.debug;
+      db.options.debug = (connection, statement, parameters) => {
+        queries.push({ connection, statement });
+        expect(parameters).not.toContain(
+          'employee-content:' + host.organizationId,
+        );
+      };
+      try {
+        const value = await operation();
+        // The pool may rotate idle backends between the sequential issuer,
+        // roster and final authorization transactions. Every statement must
+        // stay on the one physical connection holding the current transaction.
+        let inTransaction: number | undefined;
+        for (const { connection, statement } of queries) {
+          if (statement.startsWith('begin ')) {
+            expect(inTransaction).toBeUndefined();
+            inTransaction = connection;
+          }
+          expect(connection).toBe(inTransaction);
+          if (statement === 'commit' || statement === 'rollback')
+            inTransaction = undefined;
+        }
+        expect(inTransaction).toBeUndefined();
+        return {
+          value,
+          sql: queries.length,
+          ms: Math.round(performance.now() - start),
+        };
+      } finally {
+        db.options.debug = previous;
+      }
+    };
+
+    await db`update allrice_memberships set active=false where user_id=${host.personId}`;
+    const noWorkspace = await capture(() =>
+      expect(
+        readPersonAutomationRoster(f.context, signal),
+      ).rejects.toMatchObject({
+        code: 'authorization_denied',
+      }),
+    );
+    await db`update allrice_memberships set active=true where user_id=${host.personId}
+      and workspace_id=${f.a.workspaceId}`;
+
+    const access = await requireEmployeePanelsAccess(
+      f.context,
+      {
+        workspaceId: f.a.workspaceId,
+        employeeInstanceId: f.a.employeeInstanceId,
+      },
+      db,
+    );
+    await changeTeamTaskPlugin(
+      f.context,
+      access,
+      {
+        operation: 'install',
+        revision: 0,
+        employeeIds: [f.a.employeeInstanceId],
+      },
+      signal,
+      db,
+    );
+    const grantEpoch = await db.begin((tx) => readTeamTaskPluginGrant(tx, f.a));
+    if (!grantEpoch) throw Error('Missing Team grant');
+    const lead = await f.prompt(f.a);
+    const claim = (await f.queue.reserve(host))!;
+    const armed = (await f.queue.arm(host, claim, 'dispatch'))!;
+    const receipt = acceptance(armed);
+    expect(await f.queue.accepted(host, armed, receipt)).toBe(true);
+    await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+      values (${lead.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+    await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+      values (${lead.id},${db.json({
+        employee: { session: f.a, rootNativeSessionId: f.a.nativeSessionId },
+        source: { kind: 'human', loginSessionId: f.context.sessionId },
+      })})`;
+    await db`update allrice_d_entry_task_queue set input=input || ${db.json({
+      [dEntryAdmittedTeamIntentKey]: {
+        rootSessionId: f.a.nativeSessionId,
+        enabled: true,
+        preferenceRevision: 1,
+        grantEpoch,
+      },
+    })} where id=${lead.id}`;
+    const list = () =>
+      runAccountTeamDelegation(
+        {
+          host,
+          id: f.a.nativeSessionId,
+          callId: randomUUID(),
+          messageId: receipt.messageId,
+          grantEpoch,
+          preferenceRevision: 1,
+          request: {
+            operation: 'list',
+            employeeInstanceId: undefined,
+            instructions: undefined,
+          },
+        },
+        signal,
+        {
+          enqueue: async () => {
+            throw Error('Unexpected delegation');
+          },
+        },
+      );
+
+    const counts: {
+      workspaces: number;
+      colleagues: number;
+      rosterSql: number;
+      listSql: number;
+      rosterMs: number;
+      listMs: number;
+    }[] = [];
+    // The issuer adds one workspace and one employee to every sample.
+    for (const size of [0, 1, 7, 8, 49, 50]) {
+      const allowed = workspaces.slice(0, size);
+      await db`update allrice_memberships set active=workspace_id=any(${allowed}::uuid[])
+        where user_id=${host.personId} and workspace_id<>${f.a.workspaceId}`;
+      for (const populated of size === 0 ? [false] : [false, true]) {
+        await db`update allrice_employee_instances
+          set archived_at=${populated ? null : new Date()}::timestamptz
+          where workspace_id=any(${workspaces}::uuid[])`;
+        const colleagues = populated
+          ? rows
+              .filter(({ workspaceId }) => allowed.includes(workspaceId))
+              .sort((a, b) => a.workspaceId.localeCompare(b.workspaceId))
+          : [];
+        const roster = await capture(() =>
+          readPersonAutomationRoster(f.context, signal),
+        );
+        const result = await capture(list);
+        expect(
+          roster.value.filter(({ id }) => id !== f.a.employeeInstanceId),
+        ).toEqual(colleagues);
+        expect(result.value).toEqual({
+          colleagues: colleagues.map(({ id, name }) => ({ id, name })),
+        });
+        counts.push({
+          workspaces: size + 1,
+          colleagues: colleagues.length,
+          rosterSql: roster.sql,
+          listSql: result.sql,
+          rosterMs: roster.ms,
+          listMs: result.ms,
+        });
+      }
+    }
+    console.info(
+      'MET-309 PG SQL (business statements and transaction control)',
+      {
+        noWorkspace: noWorkspace.sql,
+        counts,
+      },
+    );
+    expect(noWorkspace.sql).toBeLessThanOrEqual(3);
+    for (const row of counts) {
+      expect(row.rosterSql).toBeLessThanOrEqual(4);
+      expect(row.listSql).toBeLessThanOrEqual(85);
+    }
+
+    // Commit a rename and access losses after the candidate
+    // snapshot and before the final Host/Queue/Grant/roster transaction.
+    const renamed = rows[0]!;
+    const viewer = rows[1]!;
+    const archived = rows[2]!;
+    const unassigned = rows[3]!;
+    const retired = rows[4]!;
+    const snapshot = deferred();
+    const resume = deferred();
+    const begin = db.begin.bind(db);
+    const pause = vi.spyOn(db, 'begin').mockImplementation((async (
+      options: string | ((tx: TransactionSql) => Promise<unknown>),
+      read?: (tx: TransactionSql) => Promise<unknown>,
+    ) => {
+      if (typeof options !== 'string') return begin(options);
+      const result = await begin(options, read!);
+      if (options === 'isolation level repeatable read read only') {
+        snapshot.resolve();
+        await resume.promise;
+      }
+      return result;
+    }) as typeof db.begin);
+    const pending = list();
+    try {
+      await Promise.race([
+        snapshot.promise,
+        pending.then(() => {
+          throw Error('Team list skipped its candidate snapshot');
+        }),
+      ]);
+      pause.mockRestore();
+      await db.begin(async (tx) => {
+        await tx`update allrice_employee_instances set profile='{"name":"Latest colleague"}'
+          where id=${renamed.id}`;
+        await tx`update allrice_memberships set role='viewer'
+          where user_id=${host.personId} and workspace_id=${viewer.workspaceId}`;
+        await tx`update allrice_workspaces set archived_at=clock_timestamp()
+          where id=${archived.workspaceId}`;
+        await tx`update allrice_employee_assignments set active=false where id=${unassigned.id}`;
+        await tx`update allrice_employees set status='archived' where id=(
+          select employee_id from allrice_employee_assignments where id=${retired.id}
+        )`;
+      });
+      resume.resolve();
+      const withdrawn = new Set([
+        viewer.id,
+        archived.id,
+        unassigned.id,
+        retired.id,
+      ]);
+      const kept = rows.filter(({ id }) => !withdrawn.has(id));
+      expect(await pending).toEqual({
+        colleagues: kept
+          .sort((a, b) => a.workspaceId.localeCompare(b.workspaceId))
+          .map(({ id, name }) => ({
+            id,
+            name: id === renamed.id ? 'Latest colleague' : name,
+          })),
+      });
+    } finally {
+      pause.mockRestore();
+      resume.resolve();
+      await Promise.allSettled([pending]);
+    }
+    // Workspace viewer alone is read-only. The same workspace becomes
+    // writable again with a current organization-level member role.
+    await db`insert into allrice_memberships (organization_id,user_id,role)
+      values (${host.organizationId},${host.personId},'member')`;
+    expect(await list()).toMatchObject({
+      colleagues: expect.arrayContaining([
+        { id: viewer.id, name: viewer.name },
+      ]),
+    });
+  }, 45_000);
+
   it('batches schedule advisory locks and Team employee roster locks with O(1) sorted unnest SQL (PG-C04)', async (test) => {
     const f = await setup();
     await openModelGate(test);
@@ -17667,16 +18036,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
   }, 45_000);
 
-  it('preserves historical Team Return across logout and re-login for the same user while still rejecting revocations and other users (E2E-1a)', async (test) => {
-    const f = await setup({ thirdEmployee: 'Queue C' });
-    await openModelGate(test);
-    const active = test.signal;
+  const protectedTeamResult = 'QA42_PEER_OK';
+
+  async function seedHistoricalTeamReturn(
+    f: Awaited<ReturnType<typeof setup>>,
+    active: AbortSignal,
+  ) {
     const db = isolated.db;
     const host = f.initial;
     const queue = createDEntryTaskQueue(db, f.hostStore);
     await queue.configureAccount(host.personId, 2);
-
-    // 1. Login L1: install Team plugin, run lead prompt -> delegate to B -> seal & accept Team Return.
     const employeeA = await requireEmployeePanelsAccess(
       f.context,
       {
@@ -17781,7 +18150,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             employee: 'Queue B',
             status: 'succeeded',
             task: '报一个数',
-            result: 'QA42_PEER_OK',
+            result: protectedTeamResult,
           },
         ],
       });
@@ -17829,6 +18198,473 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       preferenceRevision: 1,
       memberIds: [memberTask.id],
     };
+
+    return {
+      queue,
+      grant,
+      plugin,
+      employeeA,
+      leadPrompt,
+      historyReturn,
+      returnText,
+    };
+  }
+
+  async function followModelInWorkbench(
+    f: Awaited<ReturnType<typeof setup>>,
+    read: () => AsyncIterable<StreamChunk>,
+    active: AbortSignal,
+    wire: string[],
+  ) {
+    // Only the Guest transport and released asset reads are fixtures.
+    // Run the real follow carrier, pin protocol and PostgreSQL Web publisher.
+    const seal = vi
+      .spyOn(releasedProfile, 'readWorkerEmployeeWebSeal')
+      .mockResolvedValue({
+        directory: 'fixture',
+        manifestSha256: 'a'.repeat(64),
+      });
+    const asset = vi
+      .spyOn(releasedProfile, 'holdReleasedProfile')
+      .mockResolvedValue({ injections: [] } as unknown as Awaited<
+        ReturnType<typeof releasedProfile.holdReleasedProfile>
+      >);
+    const closed = deferred();
+    const host = f.initial;
+    const browserScope = {
+      organizationId: host.organizationId,
+      personId: host.personId,
+      workspaceId: f.a.workspaceId,
+      loginSessionId: f.context.sessionId,
+      owner: {
+        vmId: host.vmId,
+        instanceId: host.instanceId,
+        leaseEpoch: host.leaseEpoch,
+        generation: host.generation,
+        accountId: randomUUID(),
+        jobId: f.jobId,
+      },
+    };
+    const publish = (
+      sources: DEntryAccountPublicationSource[],
+      signal: AbortSignal,
+      write: () => void,
+      terminal?: true,
+    ) =>
+      publishDEntryAccountSocketOutput(
+        publishDEntryAccountOutput,
+        { ...browserScope, sources },
+        f.login.token,
+        signal,
+        write,
+        terminal,
+        { pinned: true },
+      );
+    type Open = Parameters<typeof createProductionAccountCarrier>[0];
+    const openCarrier = createProductionAccountCarrier(
+      async () =>
+        ({
+          host,
+          jobId: f.jobId,
+          revoked: active,
+          assertCurrent: async (_context: unknown, signal: AbortSignal) =>
+            signal.throwIfAborted(),
+          owner: {
+            acquirePrincipal({ scopeId }: { scopeId: string }) {
+              const frames = new Map<string, StreamChunk>();
+              return {
+                async run() {
+                  return {
+                    revoked: active,
+                    opened: { followWithdrawals: true },
+                    async *streamPage() {
+                      for await (const frame of read()) {
+                        const frameId = randomUUID();
+                        frames.set(frameId, frame);
+                        yield {
+                          scopeId,
+                          value: { allriceFollowFrame: frameId },
+                        };
+                      }
+                    },
+                    async invokePage({
+                      endpoint,
+                      args,
+                    }: {
+                      endpoint: string;
+                      args: { frameId: string };
+                    }) {
+                      expect(endpoint).toBe('allrice/follow-publication');
+                      const frame = frames.get(args.frameId);
+                      if (!frame) throw Error('Missing fixture follow frame');
+                      frames.delete(args.frameId);
+                      return {
+                        endpoint,
+                        attachments: [],
+                        value: {
+                          observedMs: 0,
+                          validForMs: 1_000,
+                          value: frame,
+                        },
+                      };
+                    },
+                  };
+                },
+                async close() {},
+              };
+            },
+          },
+        }) as unknown as Awaited<ReturnType<Open>>,
+    );
+    try {
+      const carrier = await openCarrier({
+        host,
+        jobId: f.jobId,
+        context: f.context,
+        workspaceId: f.a.workspaceId,
+        signal: active,
+        initial: f.a,
+      });
+      try {
+        let finished = false;
+        await carrier
+          .mux({
+            signal: active,
+            publication: true,
+            current: async () => f.context,
+            publish: async () => {},
+            send: async (frame, check) => {
+              check?.();
+              wire.push(frame);
+            },
+            async sendPinned(sources, caller, claim) {
+              const pin = await claim(caller);
+              if (!pin || typeof pin.frame !== 'string')
+                throw Error('Missing pinned browser item');
+              const body = pin.frame;
+              await publish(sources, caller, () => {
+                expect(performance.now()).toBeLessThan(pin.deadline);
+                wire.push(body);
+              });
+            },
+            async finishFollow(frame, caller) {
+              try {
+                await publish([], caller, () => wire.push(frame), true);
+                finished = true;
+              } finally {
+                closed.resolve();
+              }
+            },
+            incoming: (async function* () {
+              yield {
+                type: 'open' as const,
+                streamId: 'a5-follow',
+                endpoint: 'session/follow',
+                payload: {
+                  args: {
+                    request: {
+                      address: {
+                        kind: 'session',
+                        sessionId: f.a.nativeSessionId,
+                      },
+                    },
+                  },
+                },
+              };
+              await waitForPromptFact(closed.promise, active);
+            })(),
+          })
+          .catch((error: unknown) => {
+            if (
+              active.aborted ||
+              !finished ||
+              !(error instanceof DOMException && error.name === 'AbortError')
+            )
+              throw error;
+          });
+      } finally {
+        closed.resolve();
+        await carrier.close();
+      }
+    } finally {
+      seal.mockRestore();
+      asset.mockRestore();
+    }
+  }
+
+  it.for(['membership', 'assignment', 'deployment', 'file'] as const)(
+    'fences ordinary Team history at the gateway after first write and before %s delivery',
+    { timeout: 45_000 },
+    async (revocation, test) => {
+      const f = await setup({
+        thirdEmployee: 'Queue C',
+        crossWorkspaceColleague: true,
+      });
+      await openModelGate(test);
+      const active = test.signal;
+      const { db } = isolated;
+      const { grant, leadPrompt, historyReturn, returnText } =
+        await seedHistoricalTeamReturn(f, active);
+      const { organizationId, personId } = f.initial;
+      const { workspaceId, employeeInstanceId } = f.b;
+      const otherColleague = f.c!.employeeInstanceId;
+      const excludeTeamHistory = vi.fn();
+      const assistant = (text: string) =>
+        createAssistantMessage({
+          content: [{ type: 'text', text }],
+          source: { provider: 'deepseek', model: 'fixture' },
+        });
+      const followUp = (text: string) =>
+        createUserMessage({
+          content: [{ type: 'text', text }],
+          source: { kind: 'user' },
+        });
+      const ordinary = assistant('Ordinary history that must survive');
+      const retained = assistant('Authorized colleague C remains visible');
+      const protectedMessage = assistant(returnText);
+      expect(protectedMessage.content).toContainEqual(
+        expect.objectContaining({
+          type: 'text',
+          text: expect.stringContaining(protectedTeamResult),
+        }),
+      );
+
+      const deployment = randomUUID();
+      if (revocation === 'deployment') {
+        const [published] = await db`select employee_id,id
+          from allrice_platform_employee_revisions where status='published' order by id limit 1`;
+        expect(published).toBeDefined();
+        await db`insert into allrice_platform_employee_tenant_assignments
+          (id,employee_id,revision_id,organization_id,workspace_id,tenant_employee_id,tenant_employee_version_id)
+          select ${deployment},${published!.employee_id},${published!.id},a.organization_id,a.workspace_id,a.employee_id,a.employee_version_id
+          from allrice_employee_assignments a join allrice_employee_instances i on i.assignment_id=a.id
+          where i.id=${employeeInstanceId}`;
+      }
+
+      const file = randomUUID();
+      const fileProof = randomUUID();
+      if (revocation === 'file') {
+        const checksum = 'sha256:' + 'a'.repeat(64);
+        await db`insert into allrice_storage_objects
+          (id,organization_id,workspace_id,owner_id,object_key,category,media_type,size_bytes,checksum,immutable,state)
+          values (${file},${organizationId},${f.a.workspaceId},${personId},${'fixture/' + file},
+            'uploads','text/plain',12,${checksum},true,'ready')`;
+        await db`insert into allrice_file_references
+          (organization_id,workspace_id,object_id,session_id,owner_id,file_name)
+          values (${organizationId},${f.a.workspaceId},${file},${f.a.threadId},${personId},'sealed.txt')`;
+        await db`insert into allrice_run_events (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+          values (${fileProof},${organizationId},${f.a.workspaceId},${leadPrompt.id},1,'harness.native',${db.json(
+            {
+              source: 'dsh-native-tool-operation-v1',
+              kind: 'return-document',
+              ownerId: personId,
+              threadId: f.a.threadId,
+              nativeSessionId: f.a.nativeSessionId,
+              objectId: file,
+              checksum,
+              fileThreadId: f.a.threadId,
+            },
+          )})`;
+      }
+
+      const readPreference: ReadTeamReturnPreference = Object.assign(
+        async () => ({ enabled: true, revision: 1 }),
+        { checkReady: async () => ({ enabled: true, revision: 1 }) },
+      );
+      const model = await modelInbox(f, f.a, {
+        active,
+        kind: revocation === 'deployment' ? 'compaction' : 'assistant',
+        teamGrantEpoch: grant,
+        readTeamReturnPreference: readPreference,
+        excludeTeamHistory,
+        history: {
+          teamHistoryReturns: [historyReturn],
+          teamHistorySubjects: [otherColleague],
+          ...(revocation === 'file' && { returnFileProofIds: [fileProof] }),
+        },
+      });
+      const entered = deferred();
+      const release = deferred();
+      const terminal = revocation === 'assignment';
+      const hold = async (signal: AbortSignal) => {
+        entered.resolve();
+        await waitForPromptFact(release.promise, signal);
+      };
+      const gateway = await openModelInboxGateway(model, undefined, undefined, {
+        messages: [ordinary, retained, protectedMessage, followUp('Continue')],
+        text: terminal
+          ? 'Already delivered while authorized'
+          : 'Derived: ' + protectedTeamResult,
+        ...(terminal ? { beforeTerminal: hold } : { beforePayload: hold }),
+      });
+      const frames: StreamChunk[] = [];
+      const browser: string[] = [];
+      let pending: Promise<unknown> | undefined;
+      try {
+        await gateway.prepare(active);
+        let interrupted: unknown;
+        const read = async function* () {
+          try {
+            for await (const frame of gateway.stream(active)) {
+              frames.push(frame);
+              yield frame;
+            }
+          } catch (error) {
+            interrupted = error;
+          }
+        };
+        pending = (
+          revocation === 'membership'
+            ? followModelInWorkbench(f, read, active, browser)
+            : Readable.from(read()).toArray()
+        ).then(() => interrupted);
+        await Promise.race([
+          entered.promise,
+          pending.then((error) => {
+            throw Error('Model delivery ended before the write gate', {
+              cause: error,
+            });
+          }),
+        ]);
+        // The actual owned provider request completed while the historical
+        // return was valid. The body and its lineage were used on first write.
+        const firstWrite = Buffer.concat(gateway.body).toString();
+        for (const marker of [
+          protectedTeamResult,
+          'Ordinary history that must survive',
+          'Authorized colleague C remains visible',
+        ])
+          expect(firstWrite).toContain(marker);
+        expect(excludeTeamHistory).not.toHaveBeenCalled();
+        const before = gateway.wire.length;
+        if (terminal) expect(before).toBeGreaterThan(0);
+        else expect(before).toBe(0);
+
+        // Commit the revoker while no model response write can run.
+        if (revocation === 'membership')
+          await db`update allrice_memberships set active=false
+            where organization_id=${organizationId} and workspace_id=${workspaceId} and user_id=${personId}`;
+        else if (revocation === 'assignment')
+          await db`update allrice_employee_assignments set active=false
+            where id=(select assignment_id from allrice_employee_instances where id=${employeeInstanceId})`;
+        else if (revocation === 'deployment')
+          await db`update allrice_platform_employee_tenant_assignments set active=false where id=${deployment}`;
+        else
+          await db`delete from allrice_file_references where object_id=${file}`;
+        release.resolve();
+
+        const failure = await pending;
+        expect(gateway.wire.slice(before)).toEqual([]);
+        if (revocation === 'membership') {
+          expect(browser.map((frame) => JSON.parse(frame))).toContainEqual({
+            type: 'end',
+            streamId: 'a5-follow',
+          });
+          expect(
+            browser
+              .map((frame) => JSON.parse(frame))
+              .filter(
+                ({ type, streamId }) =>
+                  type === 'item' && streamId === 'a5-follow',
+              ),
+          ).toEqual([]);
+        }
+        if (terminal)
+          expect(frames).toEqual([
+            expect.objectContaining({
+              type: 'text-delta',
+              text: 'Already delivered while authorized',
+            }),
+          ]);
+        else expect(frames).toEqual([]);
+        expect(failure).toMatchObject({ code: 'CONNECTION_CLOSED' });
+        if (revocation === 'file')
+          expect(excludeTeamHistory).not.toHaveBeenCalled();
+        else
+          expect(excludeTeamHistory.mock.calls).toEqual([
+            [f.a.nativeSessionId, grant, 'returns', historyReturn.runId],
+          ]);
+      } finally {
+        release.resolve();
+        await gateway.close();
+        await pending;
+      }
+
+      // A fresh provider/Guest connection on the same admitted turn still
+      // delivers unrelated history. Only B's return or the removed file pin
+      // is absent. This also checks that denial did not clear C's authority.
+      const retry = await modelInbox(f, f.a, {
+        active,
+        accepted: model.accepted,
+        teamGrantEpoch: grant,
+        readTeamReturnPreference: readPreference,
+        excludeTeamHistory,
+        history: {
+          teamHistorySubjects: [otherColleague],
+          ...(revocation === 'file' && { teamHistoryReturns: [historyReturn] }),
+        },
+      });
+      const reconnected = await openModelInboxGateway(
+        retry,
+        undefined,
+        undefined,
+        {
+          messages: [
+            ordinary,
+            retained,
+            ...(revocation === 'file' ? [protectedMessage] : []),
+            followUp('Continue with currently authorized history'),
+          ],
+          text: 'Legal colleague and ordinary history',
+        },
+      );
+      try {
+        if (revocation === 'membership') {
+          const resumed: string[] = [];
+          await reconnected.prepare(active);
+          await followModelInWorkbench(
+            f,
+            () => reconnected.stream(active),
+            active,
+            resumed,
+          );
+          expect(resumed.map((frame) => JSON.parse(frame))).toContainEqual({
+            type: 'item',
+            streamId: 'a5-follow',
+            value: {
+              type: 'text-delta',
+              index: 0,
+              text: 'Legal colleague and ordinary history',
+            },
+          });
+        } else {
+          expect(await reconnected.run(false, active)).toContainEqual(
+            expect.objectContaining({
+              type: 'text-delta',
+              text: 'Legal colleague and ordinary history',
+            }),
+          );
+        }
+        const restored = Buffer.concat(reconnected.body).toString();
+        expect(restored).toContain('Ordinary history that must survive');
+        expect(restored).toContain('Authorized colleague C remains visible');
+        if (revocation === 'file')
+          expect(restored).toContain(protectedTeamResult);
+        else expect(restored).not.toContain(protectedTeamResult);
+      } finally {
+        await reconnected.close();
+      }
+    },
+  );
+
+  it('preserves historical Team Return across logout and re-login for the same user while still rejecting revocations and other users (E2E-1a)', async (test) => {
+    const f = await setup({ thirdEmployee: 'Queue C' });
+    await openModelGate(test);
+    const active = test.signal;
+    const db = isolated.db;
+    const host = f.initial;
+    const { queue, grant, plugin, employeeA, leadPrompt, historyReturn } =
+      await seedHistoricalTeamReturn(f, active);
 
     // 2. User logs out of L1 (revoking L1 in allrice_sessions), then re-logs in as
     //    the SAME user with fresh session L2 and sends turn 1 in the SAME thread!

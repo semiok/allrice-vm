@@ -35,6 +35,7 @@ import {
   dEntryTeamReturnRequestId,
   getDatabase,
   getEmployeeInstance,
+  lockDEntryTeamHistoryDeliveryRoot,
   MAX_ADMITTED_STEERS_PER_TURN,
   readAccountBrandMediaGrant,
   readAdmittedSteers,
@@ -1241,6 +1242,9 @@ export function createProductionAccountModel(
     }
     const teamEmployee = root.binding;
     const teamReturnTask = task.input.teamReturnToLead === true ? task : null;
+    const protectTeamHistory = Boolean(
+      wanted.teamHistorySubjects?.length || wanted.teamHistoryReturns?.length,
+    );
     const teamMemberTask =
       task.source === 'delegation' &&
       !teamReturnTask &&
@@ -1482,11 +1486,12 @@ export function createProductionAccountModel(
                   from limits`;
                 if (!settings) return denied();
                 active.throwIfAborted();
-                // Team return has separate Guest preference and attribution
-                // pins. Ordinary frames reuse the live stream authority checked
-                // by the gateway at enqueue, then pin the exact disclosure rows.
+                // A follow-up that consumed Team history has the same source
+                // disclosure obligation as the original Team return.
                 let assertCurrent: (() => void) | undefined;
-                if (teamReturnTask || teamMemberTask) {
+                if (protectTeamHistory && !teamReturnTask)
+                  await lockTaskAdmission(active, tx, allowSucceeded);
+                if (teamReturnTask || teamMemberTask || protectTeamHistory) {
                   if (
                     !(await readPersonVmWakeRoster(
                       tx,
@@ -1504,8 +1509,21 @@ export function createProductionAccountModel(
                       allowSucceeded,
                       'delivery',
                     );
+                  else if (protectTeamHistory)
+                    assertCurrent = await lockPluginModelDispatch(
+                      active,
+                      tx,
+                      undefined,
+                      'delivery',
+                    );
                   else await lockTaskAdmission(active, tx, allowSucceeded);
                 }
+                if (
+                  protectTeamHistory &&
+                  !teamReturnTask &&
+                  !(await lockDEntryTeamHistoryDeliveryRoot(tx, teamEmployee))
+                )
+                  return denied();
                 active.throwIfAborted();
                 const [running] = await tx`select id from allrice_runs
             where id=${runId} and organization_id=${identity.organizationId}
@@ -1518,6 +1536,7 @@ export function createProductionAccountModel(
                   context,
                 );
                 await assertSkillContext(active, tx);
+                await assertReturnFileContext(tx);
                 active.throwIfAborted();
                 remainingMs();
                 // A published frame's commit receipt has its original
@@ -1536,12 +1555,14 @@ export function createProductionAccountModel(
                 void written.catch(() => {});
               }
             };
-            if (teamReturnTask)
+            if (teamReturnTask || protectTeamHistory)
               await withTeamFirstWrite(reading, queueResponse, warm);
             else await queueResponse();
           },
           (error) =>
-            !publishing && accountAuthorityTemporarilyUnavailable(error),
+            !publishing &&
+            (error instanceof DEntryA2WriteFrozenError ||
+              accountAuthorityTemporarilyUnavailable(error)),
         );
       } catch (error) {
         canceled.abort(error);
@@ -2184,6 +2205,10 @@ export function createProductionAccountModel(
       withDelegationDelivery: teamMemberTask
         ? withProtectedDelivery
         : undefined,
+      withTeamHistoryDelivery:
+        protectTeamHistory && !teamReturnTask
+          ? withProtectedDelivery
+          : undefined,
       withSkillDelivery:
         (wanted.skillHistoryFence || wanted.returnFileProofIds?.length) &&
         !teamReturnTask

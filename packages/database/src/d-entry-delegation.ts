@@ -19,6 +19,7 @@ import type { DEntryAccountPublicationSource } from './d-entry-account-publicati
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
+import { DEntryA2WriteFrozenError } from './d-entry-a2-write-revocation.ts';
 import { readTeamTaskPluginGrant } from './team-task-plugin.ts';
 import {
   assertDEntryAccountHostWriter,
@@ -335,6 +336,118 @@ function delegationA2Open(tx: TransactionSql) {
         )
     ))
   )`;
+}
+
+/** The current recipient's roster rows are already locked. Pin its private
+ * root and read freezes on a fresh snapshot before releasing protected output. */
+export async function lockDEntryTeamHistoryDeliveryRoot(
+  tx: TransactionSql,
+  root: DEntryEmployeeSessionBinding,
+) {
+  const [current] = await tx<{ open: boolean }[]>`
+    select (${delegationA2Open(tx)}) as open
+    from allrice_chat_sessions s
+    join allrice_employee_instances i on i.id=s.employee_instance_id
+      and i.organization_id=s.organization_id and i.workspace_id=s.workspace_id and i.owner_id=s.owner_id
+    join allrice_employee_assignments a on a.id=i.assignment_id
+    where s.id=${root.threadId} and s.workspace_id=${root.workspaceId}
+      and s.organization_id=${root.organizationId} and s.owner_id=${root.personId}
+      and s.employee_instance_id=${root.employeeInstanceId}
+      and s.visibility='private' and s.archived_at is null and s.execution_generation='4.0'
+    for share of s nowait`;
+  if (!current) return false;
+  if (!current.open) throw new DEntryA2WriteFrozenError();
+  return true;
+}
+
+/** Batch-lock current active Team employees in deterministic sorted ID order
+ * via a single unnest query, then verify deployments and 4.0 release policy.
+ * The issuer pins the shared login. Each colleague needs a writable seat in
+ * their workspace, backed by a locked active organization or workspace member. */
+export async function lockDEntryTeamEmployees(
+  tx: TransactionSql,
+  host: Pick<DEntryAccountHostKey, 'organizationId' | 'personId'>,
+  employeeInstanceIds: readonly string[],
+  signal: AbortSignal,
+  allowPartial = false,
+) {
+  const uniqueIds = [...new Set(employeeInstanceIds)].sort();
+  const result = new Map<string, { workspaceId: string; name: string }>();
+  if (uniqueIds.length === 0) return result;
+  signal.throwIfAborted();
+  const rows = await tx<
+    {
+      workspace_id: string;
+      instance_id: string;
+      name: string;
+    }[]
+  >`
+    select i.workspace_id,i.id as instance_id,coalesce(i.profile->>'name',v.name) as name
+    from unnest(${uniqueIds}::uuid[]) with ordinality as wanted(id, ord)
+    join allrice_employee_instances i on i.id=wanted.id
+      and i.organization_id=${host.organizationId}
+      and i.owner_id=${host.personId}
+      and i.archived_at is null
+    join allrice_employee_assignments a on a.id=i.assignment_id
+      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
+      and a.user_id=i.owner_id and a.active
+    join allrice_employees e on e.id=a.employee_id
+      and e.organization_id=i.organization_id and e.workspace_id=i.workspace_id
+      and e.status='active'
+    join allrice_employee_versions v on v.id=a.employee_version_id and v.employee_id=a.employee_id
+      and v.organization_id=a.organization_id and v.workspace_id=a.workspace_id
+    join allrice_users u on u.id=i.owner_id and u.status='active'
+    join allrice_organizations o on o.id=i.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
+    join allrice_workspaces ws on ws.id=i.workspace_id and ws.organization_id=o.id
+      and ws.archived_at is null
+    join lateral (
+      select m.id from allrice_memberships m
+      where m.organization_id=o.id and m.user_id=u.id
+        and m.active and m.role in ('admin','member')
+        and (m.workspace_id is null or m.workspace_id=ws.id)
+      order by m.id limit 1 for share of m nowait
+    ) membership on true
+    where not exists (
+      select 1 from allrice_platform_employee_tenant_assignments d
+      where d.organization_id=o.id and d.workspace_id=ws.id
+        and d.tenant_employee_id=e.id and not d.active
+    )
+    order by wanted.ord
+    for share of i,a,u,o,ws,e nowait`;
+  signal.throwIfAborted();
+  if (!rows.length || (!allowPartial && rows.length !== uniqueIds.length))
+    return result;
+  // Read again after the employee locks in READ COMMITTED: a deployment
+  // withdrawal can have committed while the roster statement was taking locks.
+  const deployments = await tx<{ instance_id: string; active: boolean }[]>`
+    select i.id as instance_id,d.active
+    from allrice_platform_employee_tenant_assignments d
+    join allrice_employee_assignments a on a.employee_id=d.tenant_employee_id
+      and a.organization_id=d.organization_id and a.workspace_id=d.workspace_id
+    join allrice_employee_instances i on i.assignment_id=a.id
+    where i.id=any(${rows.map(({ instance_id }) => instance_id)}::uuid[])
+    order by d.id for share of d nowait`;
+  const { released } = await readDEntryOrganizationRelease(
+    host,
+    tx,
+    true,
+    signal,
+  );
+  signal.throwIfAborted();
+  if (!released) return result;
+  const withdrawn = new Set(
+    deployments
+      .filter(({ active }) => !active)
+      .map(({ instance_id }) => instance_id),
+  );
+  if (!allowPartial && withdrawn.size) return result;
+  for (const row of rows)
+    if (!withdrawn.has(row.instance_id))
+      result.set(row.instance_id, {
+        workspaceId: row.workspace_id,
+        name: row.name,
+      });
+  return result;
 }
 
 /** Delegations can bind several workspaces to the same exact account. The

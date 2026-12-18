@@ -2,7 +2,6 @@ import {
   DEntryDelegationOriginSchema,
   readDEntryAdmittedTeamIntent,
   DEntryTeamReturnAuthorizationSchema,
-  hasDEntryPersonRelease,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
@@ -12,7 +11,7 @@ import {
   DataAccessError,
   DEntryA2WriteFrozenError,
   dEntryTeamReturnRequestId,
-  readDEntryOrganizationRelease,
+  lockDEntryTeamEmployees,
   readContentPrincipal,
   readDEntryActiveDelegationSessions,
   readDEntryDelegationRoots,
@@ -172,8 +171,6 @@ export async function prepareAccountTeamReturnPreference(
   return { snapshot, mutationVersion };
 }
 
-/** Batch-lock current active Team employees in deterministic sorted ID order
- * via a single unnest query, then verify deployments and 4.0 release policy. */
 export async function lockCurrentTeamEmployees(
   tx: EmployeeInboxTransaction,
   host: DEntryAccountHostKey,
@@ -181,77 +178,16 @@ export async function lockCurrentTeamEmployees(
   signal: AbortSignal,
   allowPartial = false,
 ): Promise<Map<string, string>> {
-  const uniqueIds = [...new Set(employeeInstanceIds)].sort();
-  const result = new Map<string, string>();
-  if (uniqueIds.length === 0) return result;
-  signal.throwIfAborted();
-  const rows = await tx<
-    {
-      workspace_id: string;
-      instance_id: string;
-    }[]
-  >`
-    select i.workspace_id, i.id as instance_id
-    from unnest(${uniqueIds}::uuid[]) with ordinality as wanted(id, ord)
-    join allrice_employee_instances i on i.id=wanted.id
-      and i.organization_id=${host.organizationId}
-      and i.owner_id=${host.personId}
-      and i.archived_at is null
-    join allrice_employee_assignments a on a.id=i.assignment_id
-      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
-      and a.user_id=i.owner_id and a.active
-    join allrice_employees e on e.id=a.employee_id
-      and e.organization_id=i.organization_id and e.workspace_id=i.workspace_id
-      and e.status='active'
-    join allrice_users u on u.id=i.owner_id and u.status='active'
-    join allrice_organizations o on o.id=i.organization_id and o.archived_at is null and o.slug<>'allrice-platform'
-    join allrice_workspaces ws on ws.id=i.workspace_id and ws.organization_id=o.id
-      and ws.archived_at is null
-    join lateral (
-      select m.id from allrice_memberships m
-      where m.organization_id=o.id and m.user_id=u.id
-        and m.active and m.role in ('admin','member')
-        and (m.workspace_id is null or m.workspace_id=ws.id)
-      order by m.id limit 1 for share of m nowait
-    ) membership on true
-    where not exists (
-      select 1 from allrice_platform_employee_tenant_assignments d
-      where d.organization_id=o.id and d.workspace_id=ws.id
-        and d.tenant_employee_id=e.id and not d.active
-    )
-    order by wanted.ord
-    for share of i,a,u,o,ws,e nowait`;
-  signal.throwIfAborted();
-  if (!rows.length || (!allowPartial && rows.length !== uniqueIds.length))
-    return result;
-  // Read again after the employee locks in READ COMMITTED: a deployment
-  // withdrawal can have committed while the roster statement was taking locks.
-  const deployments = await tx<{ instance_id: string; active: boolean }[]>`
-    select i.id as instance_id,d.active
-    from allrice_platform_employee_tenant_assignments d
-    join allrice_employee_assignments a on a.employee_id=d.tenant_employee_id
-      and a.organization_id=d.organization_id and a.workspace_id=d.workspace_id
-    join allrice_employee_instances i on i.assignment_id=a.id
-    where i.id=any(${rows.map(({ instance_id }) => instance_id)}::uuid[])
-    order by d.id for share of d nowait`;
-  const { policy } = await readDEntryOrganizationRelease(
-    host,
+  const employees = await lockDEntryTeamEmployees(
     tx,
-    true,
+    host,
+    employeeInstanceIds,
     signal,
+    allowPartial,
   );
-  signal.throwIfAborted();
-  if (!hasDEntryPersonRelease(policy, host)) return result;
-  const withdrawn = new Set(
-    deployments
-      .filter(({ active }) => !active)
-      .map(({ instance_id }) => instance_id),
+  return new Map(
+    [...employees].map(([id, { workspaceId }]) => [id, workspaceId]),
   );
-  if (!allowPartial && withdrawn.size) return result;
-  for (const row of rows)
-    if (!withdrawn.has(row.instance_id))
-      result.set(row.instance_id, row.workspace_id);
-  return result;
 }
 
 /** Check the original preference under the caller's existing Host fence
