@@ -11303,7 +11303,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           if (!publishFixtureDirectory)
             throw Error('Missing account mux publisher');
+          // Keep the row in the sidebar while the Host still needs to admit
+          // its root, even if the native catalog has already seen the session.
+          unlistedThread = created.threadId;
           await publishFixtureDirectory(browserDirectory());
+          await page.waitForFunction(
+            ({ id, title }) => {
+              const directory =
+                window.__ALLRICE_ACCOUNT_WORKBENCH__?.getDirectory();
+              return (
+                directory?.workspace.sessions.some(
+                  (row) => row.id === id && row.title === title,
+                ) &&
+                !directory.roots.some((root) => root.target.threadId === id)
+              );
+            },
+            { id: created.threadId, title: unloadedTitle },
+          );
 
           const selections: (z.infer<typeof accountSelectSchema> & {
             timingId?: string;
