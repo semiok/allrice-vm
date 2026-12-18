@@ -1099,6 +1099,154 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
         with open(trace) as f:
             self.assertEqual(f.read().splitlines(), ['pre-stop', 'lock', 'stop', 'stopped'])
 
+    def test_managed_vm_switch_keeps_recovery_through_start_and_smoke(self):
+        config = os.path.join(self.home, 'allrice40-dev/config/person-vm-host.json')
+        write(config, '{}', 0o600)
+        stubs, smoke = self.successful_deploy_stubs()
+        stubs += r"""
+            precheck() {
+                echo "${5:-pre-stop}" >> "$TRACE"
+                if [ "${5:-}" = resign-source ]; then echo dsh-0.2.1-rc.2-687f282; fi
+                if [ "${5:-}" = resign-plan ]; then
+                    [ "$6" = dsh-0.2.1-rc.2-687f282 ] && [ "$7" = "$(release_of)" ] &&
+                    [ "$8" = aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ] || return 99
+                fi
+            }
+            take_lock() { echo lock >> "$TRACE"; }
+            stop_both() { echo "stop:$1" >> "$TRACE"; RELEASE_STOP_ATTEMPTED=1; }
+            pre_migrate_snapshot() { echo snapshot >> "$TRACE"; }
+            run_managed_resign() {
+                [ -f "$INFLIGHT/person-vm-resign.json" ] || return 99
+                [ ! -f "$WORKER_PLIST" ] || return 98
+                echo "resign:$1" >> "$TRACE"
+            }
+            start_both_on() {
+                echo "start:${1:0:8}" >> "$TRACE"
+                [ "$CASE" != startup ] || [ "${1:0:8}" = aaaaaaaa ]
+            }
+            deploy_smoke() {
+                [ -f "$INFLIGHT/person-vm-resign.json" ] || return 99
+                echo smoke >> "$TRACE"
+                [ "$CASE" != smoke ] || return 5
+            }
+            release_lock() { echo unlock >> "$TRACE"; }
+            deploy --resign-retained-person-vms
+        """
+        trace = os.path.join(self.tmp, 'resign.trace')
+        initial = ['resign-source', 'resign-plan', 'lock', 'stop:release',
+                   'snapshot', 'resign:apply', 'start:bbbbbbbb']
+        for failure in ('none', 'startup', 'smoke'):
+            with self.subTest(failure=failure):
+                self.seed_legacy_plists()
+                write(trace, '')
+                result = self.run_dd(stubs, FILES + ARCHIVED, CONTRACT='row:1',
+                                     CANDIDATE=self.release(sha='b' * 40), SMOKE=smoke,
+                                     ART='sha256:' + 'b' * 64, TRACE=trace, CASE=failure)
+                expected = initial[:]
+                if failure != 'startup':
+                    expected.append('smoke')
+                if failure != 'none':
+                    expected.extend(['stop:resign-restore', 'resign:rollback', 'stopped', 'start:aaaaaaaa'])
+                self.assertEqual(result.returncode, {'none': 0, 'startup': 1, 'smoke': 5}[failure],
+                                 result.stdout + result.stderr)
+                with open(trace) as f:
+                    self.assertEqual(f.read().splitlines(), expected + (['unlock', 'unlock'] if failure == 'none' else ['unlock']))
+                self.assertFalse(os.path.exists(os.path.join(self.home, 'allrice40-dev/qa/deploy-inflight')))
+                self.remove_deploy_build()
+
+    def managed_vm_fixture_state(self):
+        self.saved_release(self.initial_release)
+        path = os.path.join(self.home, 'allrice40-dev/qa/deploy-inflight')
+        write(os.path.join(path, 'state'), 'resigning\n' + 'a' * 40 + '\n')
+        operation = 'be70f746-1562-4ca0-b5e6-a7b2fd41470a'
+        write(os.path.join(path, 'person-vm-resign.json'),
+              json.dumps({'operationId': operation, 'previousRoot': self.initial_release,
+                          'previousSha': 'a' * 40}), 0o600)
+        return path, operation
+
+    def test_managed_vm_failed_candidate_web_stays_closed_when_its_worker_refuses_drain(self):
+        write(os.path.join(self.initial_release, '.local/person-vm-host.json'), '{}', 0o600)
+        manifest = os.path.join(self.initial_release, '.local/dev-build-identity.json')
+        with open(manifest) as f:
+            identity = json.load(f)
+        identity['files'] = [{'path': '.local/person-vm-host.json', 'scope': 'worker'}]
+        write(manifest, json.dumps(identity))
+        plist = self.read_plist(self.live_plist('worker'))
+        plist['KeepAlive'] = {'SuccessfulExit': False}
+        with open(self.live_plist('worker'), 'wb') as f:
+            plistlib.dump(plist, f)
+        result = self.run_dd(r"""
+            mkdir -p "$INFLIGHT"
+            job_state() { echo 'running 73001'; }
+            worker_boot() { echo '661e00de-c0fc-45e6-a1db-bfd158aedad8'; }
+            worker_vm_recovery() { return 1; }
+            verify_no_committed_vm_wakes() { :; }
+            DRAIN_TOKEN=fixture
+            stop_job() { echo "stop:$1"; }
+            read_drain_receipt() { echo drain-refused >&2; return 1; }
+            resume_restored_web() { echo CANDIDATE_WEB_REOPENED; }
+            stop_both resign-restore
+        """, FILES, CONTRACT='row:1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('drain missing or refused', result.stdout)
+        self.assertIn('stop:ai.bplabs.allrice40-dev-web', result.stdout)
+        self.assertNotIn('CANDIDATE_WEB_REOPENED', result.stdout)
+        self.assertFalse(os.path.exists(self.live_plist('web')))
+        self.assertTrue(os.path.exists(self.live_plist('worker')))
+
+    def test_managed_vm_recovery_resumes_original_web_after_worker_was_restored(self):
+        state, operation = self.managed_vm_fixture_state()
+        checkpoint = os.path.join(state, 'person-vm-resign-restored')
+        write(checkpoint, operation + ' ' + 'a' * 40 + '\n', 0o600)
+        result = self.run_dd(r"""
+            take_lock() { :; }
+            job_state() {
+                if [ "$1" = "$WORKER_LABEL" ]; then echo 'running 73001'; else echo gone; fi
+            }
+            worker_vm_recovery() { echo '661e00de-c0fc-45e6-a1db-bfd158aedad8 host-ready'; }
+            stop_both() { echo UNEXPECTED_STOP; return 1; }
+            run_managed_resign() { echo UNEXPECTED_ROLLBACK; return 1; }
+            start_job() { echo "start:$1"; }
+            wait_ready() { echo "ready:$4"; }
+            recover
+        """, FILES + ARCHIVED, CONTRACT='row:1')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn('start:ai.bplabs.allrice40-dev-web', result.stdout)
+        self.assertIn('ready:web', result.stdout)
+        self.assertNotIn('UNEXPECTED_', result.stdout)
+        self.assertFalse(os.path.exists(state))
+
+    def test_managed_vm_recovery_checks_old_journal_contract_before_reversing_seals(self):
+        self.managed_vm_fixture_state()
+        os.unlink(os.path.join(self.initial_release, 'packages/database/dist/native-journal-contract-store.js'))
+        result = self.run_dd(r"""
+            take_lock() { :; }
+            stop_both() { echo stopped; }
+            run_managed_resign() { echo UNEXPECTED_ROLLBACK; return 1; }
+            start_both_on() { echo UNEXPECTED_START; }
+            recover
+        """, FILES + ARCHIVED, CONTRACT='row:70')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('stopped', result.stdout)
+        self.assertIn('not starting', result.stdout)
+        self.assertNotIn('UNEXPECTED_', result.stdout)
+        self.assert_parked()
+
+    def test_managed_vm_recovery_keeps_services_parked_when_rollback_is_unconfirmed(self):
+        state, _ = self.managed_vm_fixture_state()
+        result = self.run_dd(r"""
+            take_lock() { :; }
+            stop_both() { :; }
+            run_managed_resign() { echo interrupted; return 1; }
+            start_both_on() { echo UNEXPECTED_START; }
+            recover
+        """, FILES + ARCHIVED, CONTRACT='row:1')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('interrupted', result.stdout)
+        self.assertNotIn('UNEXPECTED_START', result.stdout)
+        self.assert_parked()
+        self.assertTrue(os.path.exists(os.path.join(state, 'person-vm-resign.json')))
+
     def test_deploy_seals_optional_person_vm_host_configuration(self):
         stubs, smoke = self.successful_deploy_stubs()
         sha = 'b' * 40

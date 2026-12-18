@@ -751,6 +751,39 @@ async function diskFixture(root: string, c: ReadonlyDshDirectory) {
   return { disk, content, receipt };
 }
 
+it('verifies a configured candidate runtime disk before keeping a directory-based VM on its original transport', async () => {
+  const old = await fixture('original directory');
+  const next = await fixture('candidate directory');
+  const { disk } = await diskFixture(next.root, next.c);
+  const scope = {
+    vmId: randomUUID(),
+    personId: randomUUID(),
+    organizationId: randomUUID(),
+  };
+  const saved = {
+    version: 2,
+    vmId: scope.vmId,
+    personId: scope.personId,
+    ...old.c,
+    descriptorSha256: old.c.sealedManifestSha256,
+  };
+  const candidate = createRetainedGuestArtifactVerifier({
+    directory: next.c,
+    disk,
+    image,
+  });
+  const ref = await candidate.prepareReplacement(saved, scope, signal());
+  expect(ref).toMatchObject({ artifactSha256: next.c.artifactSha256 });
+  expect(ref).not.toHaveProperty('runtimeDiskSha256');
+  await candidate(ref, scope, signal());
+  await chmod(disk.diskPath, 0o600);
+  await writeFile(disk.diskPath, 'forged candidate extent');
+  await chmod(disk.diskPath, 0o444);
+  await expect(
+    candidate.prepareReplacement(saved, scope, signal()),
+  ).rejects.toBeInstanceOf(PersonVmAccountAttestationFailed);
+});
+
 it('validates the exact disk receipt, OCI base and bytes, and detects changes after a cache hit', async () => {
   const f = await fixture();
   const { disk, content, receipt } = await diskFixture(f.root, f.c);

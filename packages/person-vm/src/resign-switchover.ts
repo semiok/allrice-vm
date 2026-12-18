@@ -1,0 +1,467 @@
+import { createHash } from 'node:crypto';
+import { constants } from 'node:fs';
+import { lstat, open, realpath, rename, rm } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { isDeepStrictEqual } from 'node:util';
+import type { PersonVmBinding } from './contract.ts';
+import type { ApfsPersonVmDisk, PersonDisk } from './encrypted-disk.ts';
+import { syncDiskPoolDirectory } from './disk-pool-ledger.ts';
+import { READONLY_ARTIFACT_REFERENCE } from './readonly-artifact.ts';
+import {
+  replaceResignMounts,
+  resumableMountRecord,
+  withResignCatalog,
+  type ResignMountRecord,
+} from './resign-catalog.ts';
+import { assertStoppedResignWebEndpoints } from './web-endpoints.ts';
+
+type Scope = Pick<PersonVmBinding, 'vmId' | 'personId' | 'organizationId'>;
+type Backing = { volumeUuid: string; inode: string };
+type MountedBacking = Backing & { legacyDevice?: string; device: string };
+type VerifySeal = (
+  reference: unknown,
+  mount: string,
+  backing: MountedBacking,
+) => Promise<void>;
+type FileRevision = Readonly<{
+  reference: string;
+  digest: string;
+  mounts: ResignMountRecord;
+  mountDigest: string;
+}>;
+type Receipt = Readonly<{
+  version: 1;
+  state: 'prepared';
+  operationId: string;
+  scope: Scope;
+  backing: Backing;
+  nativeName: string;
+  storageDigest: string;
+  workDigest: string;
+  original: FileRevision;
+  candidate: FileRevision;
+}>;
+
+export type PersonVmResignRequest = Readonly<{
+  phase: 'stopped';
+  operationId: string;
+  scope: Scope;
+  tier: PersonDisk['tier'];
+  originalDigest: string;
+  imageInode: string;
+  signal: AbortSignal;
+  /** Held across the operation by the stopped release owner. */
+  assertStopped(): Promise<void>;
+  /** Check the actual retained configuration, work disk and approved capture
+   * on this attachment. Return the stopped native name and storage hash. */
+  readStorage(
+    mount: string,
+    original: unknown,
+    backing: MountedBacking,
+  ): Promise<{ nativeName: string; storageDigest: string; workDigest: string }>;
+  original: { controlsHost: string; verify: VerifySeal };
+  candidate?: {
+    controlsHost: string;
+    prepare: (
+      original: unknown,
+      mount: string,
+      backing: MountedBacking,
+    ) => Promise<unknown>;
+    verify: VerifySeal;
+  };
+}>;
+
+const maxSeal = 1024 * 1024;
+const maxReceipt = 8 * maxSeal;
+const sha = (bytes: Uint8Array) =>
+  'sha256:' + createHash('sha256').update(bytes).digest('hex');
+
+function requireResign(condition: unknown, code: string): asserts condition {
+  if (!condition) throw Error('vm_resign_' + code);
+}
+
+async function privateBytes(
+  path: string,
+  limit: number,
+  device: bigint,
+  signal: AbortSignal,
+  optional = false,
+) {
+  const file = await open(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  ).catch((error: NodeJS.ErrnoException) => {
+    if (optional && error.code === 'ENOENT') return null;
+    throw error;
+  });
+  if (!file) return null;
+  try {
+    const stat = await file.stat({ bigint: true });
+    requireResign(
+      stat.isFile() &&
+        stat.dev === device &&
+        stat.nlink === 1n &&
+        stat.uid === BigInt(process.getuid?.() ?? -1) &&
+        (stat.mode & 0o7777n) === 0o600n &&
+        stat.size > 0n &&
+        stat.size <= BigInt(limit),
+      'private_file',
+    );
+    const bytes = await file.readFile({ signal });
+    requireResign(BigInt(bytes.length) === stat.size, 'private_file');
+    return bytes;
+  } finally {
+    await file.close();
+  }
+}
+
+function referenceBytes(revision: FileRevision) {
+  const bytes = Buffer.from(revision.reference, 'base64');
+  requireResign(
+    bytes.length <= maxSeal && sha(bytes) === revision.digest,
+    'receipt_digest',
+  );
+  return bytes;
+}
+
+function makeRevision(
+  reference: Buffer,
+  mounts: ResignMountRecord,
+): FileRevision {
+  return {
+    reference: reference.toString('base64'),
+    digest: sha(reference),
+    mounts,
+    mountDigest: sha(Buffer.from(JSON.stringify(mounts))),
+  };
+}
+
+async function replaceBytes(
+  path: string,
+  staging: string,
+  bytes: Buffer,
+  guard: () => Promise<void>,
+) {
+  await rm(staging, { force: true });
+  const file = await open(staging, 'wx', 0o600);
+  try {
+    try {
+      await file.writeFile(bytes);
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    await guard();
+    await rename(staging, path);
+    await syncDiskPoolDirectory(dirname(path));
+  } finally {
+    await rm(staging, { force: true });
+  }
+}
+
+async function hasStaging(...paths: string[]) {
+  const found = await Promise.all(
+    paths.map((path) =>
+      lstat(path).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      }),
+    ),
+  );
+  return found.some(Boolean);
+}
+
+export function createPersonVmResignSwitchover(
+  disks: Pick<ApfsPersonVmDisk, 'withResignMount'>,
+) {
+  async function run(
+    action: 'prepare' | 'apply' | 'rollback' | 'inspect',
+    input: PersonVmResignRequest,
+    planned?: Receipt,
+  ) {
+    const { scope, operationId, signal, candidate } = input;
+    const disk = { vmId: scope.vmId, tier: input.tier };
+    const writable = action === 'apply' || action === 'rollback';
+    const guard = async () => {
+      requireResign(input.phase === 'stopped', 'writer_open');
+      signal.throwIfAborted();
+      await input.assertStopped();
+      signal.throwIfAborted();
+    };
+    await guard();
+    return disks.withResignMount(
+      disk,
+      operationId,
+      writable,
+      signal,
+      async (mount, image, receipt) => {
+        const { volumeUuid, inode } = receipt;
+        const backing = { volumeUuid, inode };
+        const custody = { ...receipt, device: image.device };
+        requireResign(
+          image.inode === input.imageInode && inode === image.inode,
+          'image_identity',
+        );
+        const device = (await lstat(mount, { bigint: true })).dev;
+        const home = join(mount, 'microsandbox');
+        const directory = await lstat(home, { bigint: true });
+        requireResign(
+          directory.isDirectory() &&
+            directory.dev === device &&
+            directory.uid === BigInt(process.getuid?.() ?? -1) &&
+            (directory.mode & 0o7777n) === 0o700n &&
+            (await realpath(home)) === home,
+          'native_home',
+        );
+        const path = join(home, READONLY_ARTIFACT_REFERENCE);
+        const backup = join(
+          home,
+          '.allrice-dsh-resign-' + operationId + '.json',
+        );
+        const staging = backup + '.tmp';
+        const sealStage = backup + '.seal.tmp';
+        const bytes = (await privateBytes(path, maxSeal, device, signal))!;
+        const saved = await privateBytes(
+          backup,
+          maxReceipt,
+          device,
+          signal,
+          true,
+        );
+        const durable: Receipt | undefined = saved
+          ? JSON.parse(saved.toString('utf8'))
+          : undefined;
+        if (saved) {
+          requireResign(
+            durable?.version === 1 &&
+              durable.state === 'prepared' &&
+              durable.operationId === operationId &&
+              isDeepStrictEqual(durable.scope, scope) &&
+              isDeepStrictEqual(durable.backing, backing) &&
+              durable.original.digest === input.originalDigest,
+            'receipt_identity',
+          );
+          for (const revision of [durable.original, durable.candidate]) {
+            referenceBytes(revision);
+            const record = resumableMountRecord(revision.mounts);
+            requireResign(
+              sha(Buffer.from(JSON.stringify(record))) === revision.mountDigest,
+              'receipt_digest',
+            );
+          }
+        } else {
+          requireResign(sha(bytes) === input.originalDigest, 'original_digest');
+        }
+        const originalBytes = durable
+          ? referenceBytes(durable.original)
+          : bytes;
+        const original = JSON.parse(originalBytes.toString('utf8'));
+        requireResign(
+          original?.vmId === scope.vmId &&
+            original.personId === scope.personId &&
+            (original.launch
+              ? original.organizationId === scope.organizationId
+              : original.organizationId === undefined),
+          'vm_identity',
+        );
+        await input.original.verify(original, mount, custody);
+        const verifyStorage = () => input.readStorage(mount, original, custody);
+        const storage = await verifyStorage();
+        const { nativeName, storageDigest, workDigest } = storage;
+        requireResign(
+          nativeName === 'allrice-' + scope.vmId ||
+            nativeName === 'allrice-' + scope.vmId + '-web',
+          'native_name',
+        );
+        const readMounts = () =>
+          withResignCatalog(mount, nativeName, false, (catalog) =>
+            catalog.read(),
+          );
+        const currentMounts = await readMounts();
+        const current = makeRevision(bytes, currentMounts);
+        const originalMounts = durable?.original.mounts ?? currentMounts;
+        replaceResignMounts(
+          originalMounts,
+          original,
+          original,
+          input.original.controlsHost,
+          input.original.controlsHost,
+        );
+        await assertStoppedResignWebEndpoints(
+          home,
+          scope,
+          nativeName,
+          JSON.parse(originalMounts.config),
+        );
+        if (currentMounts.config !== originalMounts.config)
+          await assertStoppedResignWebEndpoints(
+            home,
+            scope,
+            nativeName,
+            JSON.parse(currentMounts.config),
+          );
+
+        let intent = durable;
+        if (candidate && (action === 'prepare' || action === 'apply')) {
+          const replacement = await candidate.prepare(original, mount, custody);
+          await candidate.verify(replacement, mount, custody);
+          const next = makeRevision(
+            isDeepStrictEqual(original, replacement)
+              ? originalBytes
+              : Buffer.from(JSON.stringify(replacement)),
+            replaceResignMounts(
+              originalMounts,
+              original,
+              replacement,
+              input.original.controlsHost,
+              candidate.controlsHost,
+            ),
+          );
+          referenceBytes(next);
+          intent = {
+            version: 1,
+            state: 'prepared',
+            scope,
+            operationId,
+            backing,
+            nativeName,
+            storageDigest,
+            workDigest,
+            original: makeRevision(originalBytes, originalMounts),
+            candidate: next,
+          };
+          requireResign(
+            !durable || isDeepStrictEqual(durable, intent),
+            'candidate_changed',
+          );
+          requireResign(
+            !planned || isDeepStrictEqual(planned, intent),
+            'prepared_evidence_changed',
+          );
+        }
+        if (!intent) {
+          requireResign(
+            action !== 'apply' && action !== 'prepare',
+            'candidate_missing',
+          );
+          if (writable) {
+            await guard();
+            await rm(staging, { force: true });
+            await rm(sealStage, { force: true });
+          }
+          return {
+            status: 'original' as const,
+            digest: current.digest,
+            stagePending: !writable && (await hasStaging(staging, sealStage)),
+          };
+        }
+        requireResign(
+          intent.nativeName === nativeName &&
+            intent.storageDigest === storageDigest,
+          'storage_changed',
+        );
+        const isOldSeal = current.digest === intent.original.digest;
+        const isNewSeal = current.digest === intent.candidate.digest;
+        const isOldMounts = isDeepStrictEqual(
+          currentMounts,
+          intent.original.mounts,
+        );
+        const isNewMounts = isDeepStrictEqual(
+          currentMounts,
+          intent.candidate.mounts,
+        );
+        requireResign(
+          (isOldSeal || isNewSeal) && (isOldMounts || isNewMounts),
+          'unknown_revision',
+        );
+        const status =
+          isOldSeal && isOldMounts
+            ? ('original' as const)
+            : isNewSeal && isNewMounts
+              ? ('applied' as const)
+              : ('interrupted' as const);
+        if (!writable)
+          return {
+            status,
+            digest: current.digest,
+            intent,
+            stagePending: await hasStaging(staging, sealStage),
+          };
+        const target = action === 'apply' ? intent.candidate : intent.original;
+        const targetBytes = referenceBytes(target);
+        if (
+          !durable &&
+          action === 'apply' &&
+          !isDeepStrictEqual(current, target)
+        ) {
+          await replaceBytes(
+            backup,
+            staging,
+            Buffer.from(JSON.stringify(intent)),
+            guard,
+          );
+        }
+        if (!isDeepStrictEqual(currentMounts, target.mounts)) {
+          await guard();
+          await withResignCatalog(mount, nativeName, true, (catalog) =>
+            catalog.replace(currentMounts, target.mounts),
+          );
+        }
+        if (current.digest !== target.digest)
+          await replaceBytes(path, sealStage, targetBytes, guard);
+        const actual = (await privateBytes(path, maxSeal, device, signal))!;
+        requireResign(
+          actual.equals(targetBytes) &&
+            isDeepStrictEqual(await readMounts(), target.mounts) &&
+            isDeepStrictEqual(await verifyStorage(), storage),
+          'readback',
+        );
+        const verifyTarget =
+          action === 'apply' ? candidate!.verify : input.original.verify;
+        await verifyTarget(JSON.parse(actual.toString('utf8')), mount, custody);
+        await assertStoppedResignWebEndpoints(
+          home,
+          scope,
+          nativeName,
+          JSON.parse(target.mounts.config),
+        );
+        await guard();
+        await rm(staging, { force: true });
+        await rm(sealStage, { force: true });
+        await syncDiskPoolDirectory(home);
+        return {
+          status:
+            action === 'apply' && !isDeepStrictEqual(intent.original, target)
+              ? ('applied' as const)
+              : ('original' as const),
+          digest: target.digest,
+          intent,
+        };
+      },
+    );
+  }
+  return {
+    prepare: (input: PersonVmResignRequest) => run('prepare', input),
+    async apply(input: PersonVmResignRequest) {
+      const prepared = await run('prepare', input);
+      if (
+        !prepared.stagePending &&
+        (prepared.status === 'applied' ||
+          (prepared.intent &&
+            isDeepStrictEqual(
+              prepared.intent.original,
+              prepared.intent.candidate,
+            )))
+      )
+        return prepared;
+      return run('apply', input, prepared.intent);
+    },
+    async rollback(input: PersonVmResignRequest) {
+      const observed = await run('inspect', input);
+      if (observed.status === 'original' && !observed.stagePending)
+        return observed;
+      return run('rollback', input);
+    },
+    inspect: (input: PersonVmResignRequest) => run('inspect', input),
+  };
+}

@@ -177,3 +177,7 @@ export {
   createAccountWorkDiskProvisioner,
   type AccountWorkDiskTemplate,
 } from './account-work-disk.ts';
+export {
+  createPersonVmResignSwitchover,
+  type PersonVmResignRequest,
+} from './resign-switchover.ts';

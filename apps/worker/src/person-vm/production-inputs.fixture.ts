@@ -10,10 +10,10 @@ import type {
   readProductionHostConfiguration,
 } from './production-config.ts';
 
-export async function productionInputsFixture() {
+export async function productionInputsFixture(directory?: string) {
   // Sibling socket/disk/key roots remain private to this short random root.
   // Keep /tmp spelling: the provider checks this literal socket path.
-  const root = await mkdtemp('/tmp/h');
+  const root = directory ?? (await mkdtemp('/tmp/h'));
   const hash = '1'.repeat(64);
   const native = {
     binary: join(root, 'msb'),
