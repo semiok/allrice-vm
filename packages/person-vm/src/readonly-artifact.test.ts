@@ -23,6 +23,7 @@ import {
   checkedReadonlyDshDirectory,
   checkedReadonlyDshRuntimeDisk,
   createReadonlyDshDiskVerifier,
+  createRetainedGuestArtifactVerifier,
   hashCommandMemoryControlFiles,
   readonlyArtifactReference,
   selectedReadonlyRuntimeDisk,
@@ -51,10 +52,10 @@ afterEach(async () => {
   for (const path of roots.splice(0)) await remove(path);
 });
 
-async function fixture() {
+async function fixture(archive = 'small synthetic archive') {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'ar-ro-')));
   roots.push(root);
-  const artifactSha256 = sha('small synthetic archive'),
+  const artifactSha256 = sha(archive),
     release = join(root, artifactSha256),
     hostDirectory = join(release, 'public');
   await mkdir(join(hostDirectory, 'node_modules/.bin'), {
@@ -113,6 +114,44 @@ async function fixture() {
   return { root, c, changeSeal };
 }
 const signal = () => new AbortController().signal;
+it('verifies the launch-sealed Guest and rejects a different artifact with the same DSH version', async () => {
+  const running = await fixture();
+  const home = join(running.root, 'existing-vm');
+  await mkdir(home);
+  await readonlyArtifactReference(
+    home,
+    {
+      vmId: randomUUID(),
+      personId: randomUUID(),
+      organizationId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+    },
+    running.c,
+    true,
+    signal(),
+    running.c.sealedManifestSha256,
+  );
+  const reference = JSON.parse(
+    await readFile(join(home, 'allrice-readonly-dsh.json'), 'utf8'),
+  );
+  await expect(
+    createRetainedGuestArtifactVerifier({ directory: running.c, image })(
+      reference,
+      signal(),
+    ),
+  ).resolves.toMatchObject({
+    dshVersion: '0.2.1-rc.2',
+    descriptorSha256: running.c.sealedManifestSha256,
+  });
+  const next = await fixture('different published Guest bytes');
+  await expect(
+    createRetainedGuestArtifactVerifier({ directory: next.c, image })(
+      reference,
+      signal(),
+    ),
+  ).rejects.toBeInstanceOf(PersonVmAccountAttestationFailed);
+});
 function inspection(c: ReadonlyDshDirectory) {
   const config = {
     mounts: [

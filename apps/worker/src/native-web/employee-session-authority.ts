@@ -25,6 +25,7 @@ import {
   readDEntryEmployeeSessionRoot,
   readLockedPersonVmEmployeeInstructions,
   releaseUnsentDEntryEmployeeSessionRoot,
+  verifyDEntryDelegatedBirthDispatch,
   withDEntryEmployeeSessionAuthority,
   type DEntryAccountHostStore,
   type DEntryNativeBirthArtifact,
@@ -302,18 +303,24 @@ export function createEmployeeSessionAuthority(
       // Dispatch and pin still require the current employee and login.
       const { snapshot, operationId, fresh, currentPreset } = plan;
       let dispatched = false;
+      let dispatchEvidenceAttempted = false;
       let birth: DEntryNativeBirthArtifact | undefined;
       const runtime = native.runtimeArtifact;
+      const birthArtifact = runtime && {
+        birthGeneration: runtime.runtimeGeneration,
+        artifactId: runtime.artifactId,
+      };
+      let verifiedDelegatedDispatch = false;
       const create = runtime
         ? createDEntryEmployeeSessionGate({
             ...native,
             async create(args) {
               const reply = await native.create(args);
-              if ('freshBirth' in reply && reply.freshBirth === true)
-                birth = {
-                  birthGeneration: runtime.runtimeGeneration,
-                  artifactId: runtime.artifactId,
-                };
+              if (
+                ('freshBirth' in reply && reply.freshBirth === true) ||
+                (verifiedDelegatedDispatch && reply.sessionId === operationId)
+              )
+                birth = birthArtifact;
               return reply;
             },
           })
@@ -323,10 +330,29 @@ export function createEmployeeSessionAuthority(
           target,
           snapshot,
           signal,
-          () =>
-            withAuthority(context, host, target, signal, async (_tx, current) =>
-              assertRevision(currentPreset, current),
-            ),
+          async () => {
+            await withAuthority(
+              context,
+              host,
+              target,
+              signal,
+              async (tx, current) => {
+                assertRevision(currentPreset, current);
+                if (birthArtifact && delegatedOperationId) {
+                  dispatchEvidenceAttempted = true;
+                  await verifyDEntryDelegatedBirthDispatch(tx, target, {
+                    operationId,
+                    agentPreset: snapshot.agentPreset,
+                    birth: birthArtifact,
+                    firstDispatch: fresh,
+                  });
+                }
+              },
+            );
+            verifiedDelegatedDispatch = Boolean(
+              birthArtifact && delegatedOperationId,
+            );
+          },
           () => {
             dispatched = true;
           },
@@ -334,7 +360,9 @@ export function createEmployeeSessionAuthority(
           mode === 'workbench' ? true : undefined,
         )
         .catch(async (error: unknown) => {
-          if (!dispatched && fresh) {
+          // A lost audit transaction ACK may leave a durable Guest proof.
+          // Keep its claim so a second artifact cannot reuse the operation.
+          if (!dispatched && !dispatchEvidenceAttempted && fresh) {
             if (delegatedOperationId && accountHost) {
               await getDatabase().begin(async (tx) => {
                 await assertDEntryAccountHostWriter(

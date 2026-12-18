@@ -25,6 +25,7 @@ import {
   createDedicatedDatabase,
   createDEntryAccountHostStore,
   createDEntryAuthorityFeed,
+  dEntryRuntimeArtifactFromVerifiedGuest,
   createPostgresPersonVmScheduledWakeStore,
   getDatabase,
   observePersonVmAdmissionLock,
@@ -1280,6 +1281,7 @@ export function createProductionPersonVmHost(input: {
         });
       personVm = vm;
       const { native, web } = providers.configuration;
+      const nativeProvider = providers.native;
       const memory = web.nativeMemoryEnabled
         ? (configuredMemory ?? createProductionNativeMemorySource())
         : undefined;
@@ -1291,6 +1293,21 @@ export function createProductionPersonVmHost(input: {
       startup = createAssignedNativeWebStartup({
         vm,
         hotGuest: providers.native,
+        async attestGuestBirthArtifact(binding, active) {
+          const guest = await nativeProvider.attestRetainedDshGuest(
+            binding,
+            active,
+          );
+          const verified = dEntryRuntimeArtifactFromVerifiedGuest(
+            guest.dshVersion,
+            guest.artifactSha256,
+          );
+          if (!verified) throw new PersonVmError('PROVIDER_FAILED');
+          return {
+            birthGeneration: verified.runtimeGeneration,
+            artifactId: verified.artifactId,
+          };
+        },
         employeeRuntime,
         archive: {
           subscribe: subscribeDEntryEmployeeArchive,

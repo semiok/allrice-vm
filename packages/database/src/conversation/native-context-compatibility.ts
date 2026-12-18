@@ -1,3 +1,4 @@
+import { posix } from 'node:path';
 import { z } from 'zod';
 import { getDatabase } from '../core/client.ts';
 import { checkDshGenerationCompatibility } from './current-execution-binding.ts';
@@ -36,6 +37,7 @@ export async function inspectNativeContextCompatibility(
         legacy_root: boolean;
         account: boolean;
         execution_fences: boolean;
+        task_queue: boolean;
       }[]
     >`
       select exists (
@@ -45,7 +47,8 @@ export async function inspectNativeContextCompatibility(
       exists (select 1 from pg_attribute where attrelid='allrice_chat_sessions'::regclass
         and attname='d_entry_native_root' and not attisdropped) as legacy_root,
       to_regclass('allrice_d_entry_employee_sessions') is not null as account,
-      to_regclass('allrice_d_entry_account_execution_fences') is not null as execution_fences`;
+      to_regclass('allrice_d_entry_account_execution_fences') is not null as execution_fences,
+      to_regclass('allrice_d_entry_task_queue') is not null as task_queue`;
     const compatible = (
       birthGeneration: string | null,
       profileId: 'restricted' | 'technical',
@@ -58,14 +61,15 @@ export async function inspectNativeContextCompatibility(
     const chats = await tx<
       {
         generation: string | null;
+        birth_package_generation: string | null;
         package_generation: string | null;
         has_origin: boolean;
         n: number;
       }[]
     >`
       select c.native_root_origin->>'distributionGeneration' as generation,
-        (case when c.native_root_origin->>'schemaVersion'='2' then null
-          when allrice_native_session_version_compatible(c.native_root_origin,latest.manifest)
+        c.native_root_origin#>>'{birthSource,declaredGeneration}' as birth_package_generation,
+        (case when allrice_native_session_version_compatible(c.native_root_origin,latest.manifest)
           then latest.manifest else frozen.manifest end)
           #>>'{runtimePackage,runtimeManifest,distributionGeneration}' as package_generation,
         c.native_root_origin is not null as has_origin,
@@ -81,7 +85,7 @@ export async function inspectNativeContextCompatibility(
       ${schema?.d_entry ? tx`and c.execution_generation is distinct from '4.0'` : tx``}
       and not exists (select 1 from allrice_native_context_retirements r
         where r.context_kind='chat' and r.context_id=c.id)
-      group by 1,2,3`;
+      group by 1,2,3,4`;
     const live = () => tx`not exists (select 1 from allrice_chat_sessions c
       where b.context_kind='chat' and c.id=b.context_id and c.archived_at is not null)
       and not exists (select 1 from allrice_native_context_retirements r
@@ -96,13 +100,17 @@ export async function inspectNativeContextCompatibility(
         context_kind: string;
         context_id: string;
         storage_key: string;
+        storage_namespace: string;
+        scope_suffix: string;
         artifact_matches: boolean;
       }[]
     >`
       select b.distribution_generation as generation, b.profile_id,
         coalesce(c.native_root_origin, t.native_root_origin, p.native_root_origin) as origin,
         b.binding_basis as basis,b.root_origin_digest as origin_digest,b.context_kind,b.context_id,
-        b.storage_context_key as storage_key,b.artifact_id=b.artifact_manifest_digest as artifact_matches
+        b.storage_context_key as storage_key,b.storage_namespace,
+        '/'||b.organization_id||'/'||b.workspace_id||'/'||b.owner_id||'/'||b.storage_context_key||'/sessions' as scope_suffix,
+        b.artifact_id=b.artifact_manifest_digest as artifact_matches
       from allrice_native_session_bindings b
       left join allrice_chat_sessions c on b.context_kind='chat' and c.id=b.context_id
         and c.organization_id=b.organization_id and c.workspace_id=b.workspace_id and c.owner_id=b.owner_id
@@ -114,7 +122,11 @@ export async function inspectNativeContextCompatibility(
             'organizationId',b.organization_id,'workspaceId',b.workspace_id,'ownerId',b.owner_id))
       where ${live()}`;
     const dEntrySessions = schema?.account
-      ? await inspectDEntryNativeSessions(tx, !!schema.execution_fences)
+      ? await inspectDEntryNativeSessions(
+          tx,
+          schema.execution_fences,
+          schema.task_queue,
+        )
       : [];
     const dEntryLegacyRoots = schema?.legacy_root
       ? await inspectDEntryLegacyRoots(tx)
@@ -131,8 +143,24 @@ export async function inspectNativeContextCompatibility(
       select count(*)::int as n from allrice_native_session_bindings b
       where not exists (select 1 from unnest(${tx.array(roots)}::text[]) r(root)
         where starts_with(b.storage_namespace, r.root)) and ${live()}`;
-    const rows = await tx<{ partition_id: string; reference: unknown }[]>`
-      select partition_id,reference from allrice_native_once_partitions order by partition_id`;
+    const rows = await tx<
+      {
+        partition_id: string;
+        reference: unknown;
+        writer_closed: boolean;
+      }[]
+    >`
+      select p.partition_id,p.reference,
+        p.closed and coalesce(case when p.epoch=0 then p.close_proof->>'kind'='never_acquired'
+          else p.close_proof->>'kind' in ('public_host_backend_drained','verified_process_exit')
+            and p.close_proof @> jsonb_build_object('partitionId',p.partition_id,
+              'ownerId',p.owner_id,'epoch',p.epoch,'tokenDigest',p.token_digest)
+            and jsonb_typeof(p.close_proof->'evidence')='object' and p.close_proof->'evidence'<>'{}'::jsonb
+            and e.proof_id=p.close_proof->>'proofId'
+            and e.proof=p.close_proof end,false) as writer_closed
+      from allrice_native_once_partitions p
+      left join allrice_native_once_close_proofs e on e.partition_id=p.partition_id and e.epoch=p.epoch
+      order by p.partition_id`;
     const controlPartitions = [];
     for (const row of rows) {
       const profileId = (row.reference as { profileId?: unknown } | null)
@@ -153,6 +181,7 @@ export async function inspectNativeContextCompatibility(
       controlPartitions.push({
         partitionId: row.partition_id,
         reference: row.reference,
+        writerClosed: row.writer_closed,
         controls: controls.map((c) => ({
           controlSessionId: c.control_session_id,
           sessionState: SessionStateSchema.parse(c.session_state),
@@ -162,6 +191,8 @@ export async function inspectNativeContextCompatibility(
     const incompatible = chats.filter(
       (chat) =>
         !compatible(chat.generation, 'restricted') ||
+        (chat.birth_package_generation != null &&
+          !compatible(chat.birth_package_generation, 'restricted')) ||
         (chat.package_generation != null &&
           !compatible(chat.package_generation, 'restricted')),
     );
@@ -181,6 +212,8 @@ export async function inspectNativeContextCompatibility(
         const origin = NativeRootOriginSchema.safeParse(pin.origin);
         return (
           pin.basis !== 'business_root_origin' ||
+          posix.normalize(pin.storage_namespace) !== pin.storage_namespace ||
+          !pin.storage_namespace.endsWith(pin.scope_suffix) ||
           !origin.success ||
           origin.data.contextKind !== pin.context_kind ||
           origin.data.contextId !== pin.context_id ||

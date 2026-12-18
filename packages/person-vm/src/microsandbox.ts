@@ -889,6 +889,17 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     );
     return artifact;
   }
+
+  async attestRetainedDshGuest(binding: PersonVmBinding, signal: AbortSignal) {
+    const artifact = await this.assertArtifact(binding, signal);
+    const directory = this.options.readonlyDshDirectory;
+    if (!directory || !artifact?.dshVersion)
+      throw new PersonVmAccountAttestationFailed();
+    return {
+      dshVersion: artifact.dshVersion,
+      artifactSha256: directory.artifactSha256,
+    };
+  }
   private async verifyLiveGuestMountsAndInspect(
     binding: PersonVmBinding,
     name: string,

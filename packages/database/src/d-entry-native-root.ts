@@ -69,6 +69,7 @@ import {
 } from './conversation/current-execution-binding.ts';
 
 export { checkDshGenerationCompatibility };
+export { readSealedPersonVmReleaseStorage } from './service-build-identity.ts';
 
 const originalDEntryDistribution = 'dsh-0.2.1-rc.2-687f282';
 const artifactDigest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
@@ -423,6 +424,7 @@ const claimSchema = z
     operationId: UuidSchema,
     releaseRevision: z.string().min(1),
     forkedFromNativeSessionId: z.string().min(1).optional(),
+    birthArtifact: DEntryNativeBirthArtifactSchema.optional(),
   })
   .strict();
 const pinSchema = claimSchema.extend({ nativeSessionId: z.string().min(1) });
@@ -432,6 +434,7 @@ const pinSchema = claimSchema.extend({ nativeSessionId: z.string().min(1) });
 export type DEntryNativeRootCreation = Readonly<{
   nativeSessionId: string;
   host: z.infer<typeof hostSchema>;
+  birthArtifact?: DEntryNativeBirthArtifact;
 }>;
 /** Current history authority with persistent birth provenance, not a live lease. */
 export type DEntryHistoryRootPin = Readonly<{
@@ -493,7 +496,46 @@ export function projectDEntryEmployeeOrigin(row: DEntryEmployeeOriginRow) {
 export async function inspectDEntryNativeSessions(
   tx: TransactionSql,
   hasExecutionFences: boolean,
+  hasTaskQueue: boolean,
 ) {
+  const accepted = [
+    ...(hasExecutionFences
+      ? [
+          tx`
+      select vm_id,organization_id,person_id,native_session_id,
+        jsonb_build_object('kind','fence','id',message_id,'cursor',greatest(cursor,recovery_cursor)) as fact
+      from allrice_d_entry_account_execution_fences where message_id is not null`,
+        ]
+      : []),
+    ...(hasTaskQueue
+      ? [
+          tx`
+      select vm_id,organization_id,person_id,native_session_id,
+        jsonb_build_object('kind',case when input ? 'steeredInto' then 'steer' else 'queue' end,
+          'id',native_message_id,'cursor',native_cursor,
+          'source',source,'requestId',request_id,
+          'scopeId',case when input ? 'steeredInto' then native_attempt_id::text
+            else input->>'nativeDispatchScopeId' end) as fact
+      from allrice_d_entry_task_queue where native_message_id is not null and source<>'goal'
+      union all
+      select q.vm_id,q.organization_id,q.person_id,q.native_session_id,
+        jsonb_build_object('kind','goal','executionId',q.id,'round',r.value) as fact
+      from allrice_d_entry_task_queue q
+      cross join lateral jsonb_array_elements(case
+        when jsonb_typeof(q.input#>'{goal,rounds}')='array' then q.input#>'{goal,rounds}'
+        else jsonb_build_array(q.input#>'{goal,rounds}') end) r(value)
+      where q.input ? 'goal'`,
+        ]
+      : []),
+  ];
+  const receipts = accepted.length
+    ? tx`left join (
+    select vm_id,organization_id,person_id,native_session_id,jsonb_agg(fact order by fact) as receipts
+    from (${accepted[0]!}${accepted[1] ? tx` union all ${accepted[1]}` : tx``}) accepted
+    group by vm_id,organization_id,person_id,native_session_id
+  ) f on f.vm_id=n.vm_id and f.organization_id=n.organization_id and f.person_id=n.person_id
+    and f.native_session_id=n.native_session_id`
+    : tx``;
   const rows = await tx<
     (DEntryEmployeeOriginRow & {
       organization: boolean;
@@ -508,7 +550,7 @@ export async function inspectDEntryNativeSessions(
       disk_tier: 'warm' | 'cold' | null;
       purged: boolean;
       archived: boolean;
-      receipts: { id: string; cursor: number }[] | null;
+      receipts: unknown[] | null;
     })[]
   >`
     select n.organization_id,n.person_id,n.vm_id,n.workspace_id,n.employee_instance_id,
@@ -525,7 +567,7 @@ export async function inspectDEntryNativeSessions(
       (n.parent_native_session_id is null or parent.native_session_id is not null) as parent,
       root.native_session_id is not null and c.thread_id is not null as root,
       coalesce(vm.disk_retained and vm.phase<>'deleted',false) as vm,
-      vm.disk_tier, ${hasExecutionFences ? tx`f.receipts` : tx`null`} as receipts,
+      vm.disk_tier, ${accepted.length ? tx`f.receipts` : tx`null`} as receipts,
       exists (
         select 1 from person_vm_audit a where a.vm_id=n.vm_id and a.person_id=n.person_id
           and a.organization_id=n.organization_id and a.action='delete-disk' and a.result='succeeded'
@@ -561,18 +603,7 @@ export async function inspectDEntryNativeSessions(
       and c.native_workspace_id=root.native_workspace_id and c.preset_id=root.preset_id
     left join person_virtual_machines vm on vm.vm_id=n.vm_id
       and vm.organization_id=n.organization_id and vm.person_id=n.person_id
-    ${
-      hasExecutionFences
-        ? tx`left join (
-      select vm_id, organization_id, person_id, native_session_id,
-        jsonb_agg(jsonb_build_object('id', message_id, 'cursor', cursor)
-          order by execution_id,generation) as receipts
-      from allrice_d_entry_account_execution_fences where message_id is not null
-      group by vm_id,organization_id,person_id,native_session_id
-    ) f on f.vm_id=n.vm_id and f.organization_id=n.organization_id and f.person_id=n.person_id
-      and f.native_session_id=n.native_session_id`
-        : tx``
-    }
+    ${receipts}
     order by n.vm_id,n.native_session_id`;
   return rows.map((row) => {
     let origin: DEntryEmployeeSessionBinding | undefined;
@@ -668,7 +699,9 @@ export async function inspectDEntryLegacyRoots(tx: TransactionSql) {
       cwd: '/work/employees/' + row.employee,
       presetId: null,
       parentNativeSessionId: pin?.forkedFromNativeSessionId ?? null,
-      birthArtifact: null,
+      birthArtifact: pin
+        ? (pinSchema.parse(row.pin).birthArtifact ?? null)
+        : null,
       originDigest: pin?.rootOriginDigest ?? null,
       purged: false,
       checks: {
@@ -763,6 +796,7 @@ async function readPin(
   history = false,
   lock = false,
   privateOnly = false,
+  checkBirth = !history,
 ) {
   const [row] = await sql`select d_entry_native_root from allrice_chat_sessions
     where id=${identity.threadId} and organization_id=${identity.organizationId}
@@ -774,12 +808,12 @@ async function readPin(
   if (!row) return deny();
   if (row.d_entry_native_root == null) return null;
   const pin = projectPin(row.d_entry_native_root, identity);
-  if (!history)
+  if (checkBirth)
     assertDEntryBirthGeneration(
       resolveDEntryNativeBirthDigest(
         { ...identity, vmId: pin.vmId },
         pin.rootOriginDigest,
-        null,
+        pinSchema.parse(row.d_entry_native_root).birthArtifact,
       )?.birthGeneration,
     );
   return pin;
@@ -842,7 +876,7 @@ async function readScheduledPin(
     resolveDEntryNativeBirthDigest(
       { ...pin.identity, vmId: pin.vmId },
       pin.rootOriginDigest,
-      null,
+      pinSchema.parse(rows[0]!.root).birthArtifact,
     )?.birthGeneration,
   );
   return vm.published ? pin : null;
@@ -988,7 +1022,14 @@ export async function requireDEntrySessionChangeRoot(
   const { threadId, ...employee } = selection;
   const identity = await requireDEntryNativeIdentity(context, employee);
   const sql = getDatabase();
-  const pin = await readPin(sql, { ...identity, threadId }, true, false, true);
+  const pin = await readPin(
+    sql,
+    { ...identity, threadId },
+    true,
+    false,
+    true,
+    true,
+  );
   if (!pin) return deny();
   const [vm] = await sql`select vm_id from person_virtual_machines
     where organization_id=${identity.organizationId} and person_id=${identity.personId}
@@ -1696,6 +1737,10 @@ export async function registerDEntryPageNativeRoot(
   signal: AbortSignal,
 ) {
   const host = hostSchema.parse(receipt.host);
+  const birthArtifact =
+    receipt.birthArtifact &&
+    DEntryNativeBirthArtifactSchema.parse(receipt.birthArtifact);
+  assertDEntryBirthGeneration(birthArtifact?.birthGeneration);
   const { binding } = host;
   const { forkSource } = receipt;
   const nativeSessionId = z
@@ -1829,6 +1874,7 @@ export async function registerDEntryPageNativeRoot(
       host,
       operationId: randomUUID(),
       releaseRevision: policy.revision,
+      ...(birthArtifact && { birthArtifact }),
       ...(forkedFromNativeSessionId && { forkedFromNativeSessionId }),
     });
     const pin = pinSchema.parse({ ...claim, nativeSessionId });
@@ -1855,6 +1901,7 @@ export async function ensureDEntryNativeRoot(
   creation: {
     operationId: string;
     host: DEntryNativeRootCreation['host'];
+    birthArtifact?: DEntryNativeBirthArtifact;
     signal: AbortSignal;
     create(signal: AbortSignal): Promise<DEntryNativeRootCreation>;
   },
@@ -1864,6 +1911,9 @@ export async function ensureDEntryNativeRoot(
   }).parse(input);
   const operationId = UuidSchema.parse(creation.operationId);
   const host = hostSchema.parse(creation.host);
+  const birthArtifact =
+    creation.birthArtifact &&
+    DEntryNativeBirthArtifactSchema.parse(creation.birthArtifact);
   const scope = { ...context, workspaceId: selection.workspaceId };
   const current = await requireDEntryNativeIdentity(scope, selection);
   if (
@@ -1881,6 +1931,7 @@ export async function ensureDEntryNativeRoot(
     if (existing.vmId !== host.binding.vmId) return deny();
     return existing;
   }
+  assertDEntryBirthGeneration(birthArtifact?.birthGeneration);
   // Current identity → assignment → instance → Session → release locks.
   // Both short transactions recheck authority; neither holds a business
   // pool slot/identity lock across the native call or its real close join.
@@ -1931,6 +1982,7 @@ export async function ensureDEntryNativeRoot(
       host,
       operationId,
       releaseRevision: policy.revision,
+      ...(birthArtifact && { birthArtifact }),
     });
     const [written] =
       await tx`update allrice_chat_sessions set d_entry_native_root_claim=${tx.json(value)}
@@ -1945,7 +1997,10 @@ export async function ensureDEntryNativeRoot(
   active.throwIfAborted();
   if (
     JSON.stringify(hostSchema.parse(receipt.host)) !==
-    JSON.stringify(claim.host)
+      JSON.stringify(claim.host) ||
+    (birthArtifact &&
+      nativeRootDigest(receipt.birthArtifact ?? null) !==
+        nativeRootDigest(birthArtifact))
   )
     return deny();
   return getDatabase().begin(async (tx) => {

@@ -126,6 +126,7 @@ export {
   COMMAND_MEMORY_CONTROL_FILES,
   COMMAND_MEMORY_STATE_ROOT,
   checkedReadonlyCommandMemoryDirectory,
+  createRetainedGuestArtifactVerifier,
   checkedPersonVmLaunchProfile,
   INDUSTRY_VM_MEMORY_MIB,
   industryVolumeGuestMount,

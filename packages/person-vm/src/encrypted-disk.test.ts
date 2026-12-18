@@ -75,6 +75,7 @@ async function rebootFixture(version: 1 | 2) {
   const ref = { vmId: randomUUID(), tier: 'warm' as const };
   let correctKey: string;
   let attached: string | undefined;
+  let attachArgs: readonly string[] | undefined;
   let encrypted = true;
   let volumeUuid = fixtureVolumeUuid;
   const runner = syntheticApfsRunner(
@@ -90,6 +91,7 @@ async function rebootFixture(version: 1 | 2) {
         if (args[0] === 'imageinfo')
           return JSON.stringify({ Properties: { Encrypted: encrypted } });
         attached = args.at(-1);
+        attachArgs = args;
       }
       if (args[0] === 'detach') attached = undefined;
       if (args[0] === 'info')
@@ -151,6 +153,7 @@ async function rebootFixture(version: 1 | 2) {
     reviewed,
     provider,
     disk,
+    lastAttach: () => attachArgs,
     setForeign(path: string) {
       foreignPath = path;
     },
@@ -166,6 +169,34 @@ async function rebootFixture(version: 1 | 2) {
     },
   };
 }
+
+it('opens the exact retained image readonly and joins cleanup when inspection fails', async () => {
+  const f = await rebootFixture(2);
+  let releaseMount: string | undefined;
+  await expect(
+    f.disk.withReleaseReadOnlyMount(
+      f.ref,
+      signal(),
+      async (mount, actual, receipt) => {
+        releaseMount = mount;
+        expect(f.lastAttach()).toContain('-readonly');
+        expect(f.lastAttach()).toContain(f.image);
+        expect(actual.inode).toBe(f.receipt.inode);
+        expect(receipt.volumeUuid).toBe(fixtureVolumeUuid);
+        throw Error('capture bytes differ');
+      },
+    ),
+  ).rejects.toThrow('capture bytes differ');
+  await expect(lstat(releaseMount!)).rejects.toMatchObject({ code: 'ENOENT' });
+  const official = await f.disk.attach(f.ref, signal());
+  await expect(
+    f.disk.withReleaseReadOnlyMount(f.ref, signal(), async () => {
+      throw Error('an attached Writer image must not be read');
+    }),
+  ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+  expect(await f.disk.verifyAttachedMount(f.ref, signal())).toBe(official);
+  await f.disk.detach(f.ref, signal());
+});
 
 it.each([1, 2] as const)(
   'opens a v%i formal disk after st_dev changes and preserves its erase identity',

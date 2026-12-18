@@ -10,6 +10,7 @@ import {
 import { join, dirname } from 'node:path';
 import { tmpdir } from 'node:os';
 import { createRequire } from 'node:module';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   ServiceBuildManifestSchema,
@@ -105,6 +106,126 @@ async function fixture() {
       }),
   };
 }
+
+it('seals the release CLI against its own candidate Worker and private VM storage', async () => {
+  const { root: temporary } = await fixture();
+  const root = await realpath(temporary);
+  const wrapper = 'scripts/dev-release/verify-native-retention.mjs';
+  const original = new URL(
+    '../../../scripts/dev-release/verify-native-retention.mjs',
+    import.meta.url,
+  );
+  const identityModule = new URL(
+    '../dist/service-build-identity.js',
+    import.meta.url,
+  );
+  const files = {
+    '.gitignore': '.local/\nnode_modules/\n',
+    [wrapper]: await readFile(original, 'utf8'),
+    'apps/worker/dist/harness/dsh-native-artifact.js': `
+      export const installDshNativeArtifact = async () => ({ artifactId: "measured-candidate", generation: "fixture" });
+      export const checkedDshNativeLaunch = () => {};
+    `,
+    'apps/worker/dist/harness/dsh/runtime-pool.js':
+      'export const configuredDshNativeLaunch = () => ({});',
+    'apps/worker/dist/harness/dsh-native-release-check.js': `
+      import { readSealedPersonVmReleaseStorage } from ${JSON.stringify(identityModule.href)};
+      export async function checkNativeReleaseCandidate(primary, options) {
+        const checked = await readSealedPersonVmReleaseStorage(options.release);
+        return { checked, stopped: options.phase === 'stopped' };
+      }
+    `,
+    'packages/database/dist/index.js':
+      'export async function closeDatabase() {}',
+  };
+  for (const [path, content] of Object.entries(files)) {
+    await mkdir(dirname(join(root, path)), { recursive: true });
+    await writeFile(join(root, path), content);
+  }
+  for (const packagePath of [
+    'apps/worker/package.json',
+    'packages/database/package.json',
+  ]) {
+    const file = join(root, packagePath);
+    const metadata = JSON.parse(await readFile(file, 'utf8'));
+    await writeFile(file, JSON.stringify({ ...metadata, type: 'module' }));
+  }
+  const path = join(root, '.local/person-vm-host.json');
+  await writeFile(
+    path,
+    JSON.stringify({
+      disk: {
+        root: join(root, 'disks'),
+        keyRoot: join(root, 'keys'),
+        capacityGiB: 10,
+      },
+      native: {
+        image: 'fixture',
+        readonlyDshDirectory: {
+          descriptorPath: '/descriptor',
+          hostDirectory: '/directory',
+          guestDirectory: '/guest',
+          artifactSha256: 'a'.repeat(64),
+          manifestSha256: 'b'.repeat(64),
+          sealedManifestSha256: 'c'.repeat(64),
+          treeSha256: 'd'.repeat(64),
+        },
+      },
+      omittedScope: 'kept private',
+    }),
+    { mode: 0o600 },
+  );
+  const git = (...args: string[]) =>
+    execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
+  git('init', '-q');
+  git('add', '-A');
+  git(
+    '-c',
+    'user.name=Release Fixture',
+    '-c',
+    'user.email=fixture@example.invalid',
+    '-c',
+    'commit.gpgsign=false',
+    'commit',
+    '-qm',
+    'Candidate release fixture',
+  );
+  const sourceSha = git('rev-parse', 'HEAD');
+  const sourceTree = git('rev-parse', 'HEAD^{tree}');
+  const manifest = await prepareServiceBuildManifest({
+    root,
+    sourceSha,
+    sourceTree,
+  });
+  await writeFile(
+    join(root, '.local/dev-build-identity.json'),
+    JSON.stringify(manifest),
+  );
+  const run = () =>
+    spawnSync(
+      process.execPath,
+      [join(root, wrapper), '--root=' + root, '--release-sha=' + sourceSha],
+      {
+        cwd: root,
+        encoding: 'utf8',
+        timeout: 15_000,
+        env: { ...process.env, ALLRICE_NATIVE_RETENTION_PHASE: 'stopped' },
+      },
+    );
+  const receipt = run();
+  expect(receipt.stderr).toBe('');
+  expect(receipt.status).toBe(0);
+  const checked = JSON.parse(receipt.stdout);
+  expect(checked).toMatchObject({
+    releaseSha: sourceSha,
+    phase: 'stopped',
+    stopped: true,
+    checked: { disk: { root: join(root, 'disks') } },
+  });
+  expect(checked.checked).not.toHaveProperty('omittedScope');
+  await writeFile(path, '{}');
+  expect(run().stderr).toContain('DEV_BUILD_IDENTITY_INVALID');
+}, 30_000);
 it('measures actual service files and transitive compiled packages; roles share the sealed manifest but retain distinct artifacts and boots', async () => {
   const f = await fixture(),
     web = await f.verify('web'),

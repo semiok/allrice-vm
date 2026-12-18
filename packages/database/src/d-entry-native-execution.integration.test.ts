@@ -1,7 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
 import postgres, { type TransactionSql } from 'postgres';
-import type { StoragePort } from '@allrice/contracts';
+import {
+  DSH_INSTALLED_DISTRIBUTION,
+  type StoragePort,
+} from '@allrice/contracts';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from './core/client.ts';
 import { lockWorkspaceStorageQuota } from './core/storage-quota.ts';
@@ -11,6 +14,7 @@ import { createEnterpriseMaterialsPort } from './enterprise-materials-port.ts';
 import { requireEmployeePanelsAccess } from './employee-panels-access.ts';
 import { withEmployeeFileMentions } from './employee-file-mention.ts';
 import { createDEntryAuthorityFeed } from './d-entry-authority.ts';
+import { requireDEntryNativeIdentity } from './d-entry.ts';
 import * as rootPin from './d-entry-native-root.ts';
 import { dEntryReleasePolicyKey } from './d-entry-release-policy.ts';
 import { pinDEntryToolOperationFixture } from './d-entry-tool-operation.fixture.ts';
@@ -73,6 +77,88 @@ suite('4.0 native Run audit projection with real PostgreSQL', () => {
   afterAll(async () => {
     vi.restoreAllMocks();
     await fixture?.close();
+  });
+
+  it('requires a verified Guest before a legacy root is created and retains its birth for the next request', async () => {
+    const { db } = fixture;
+    const f = await createRunAuthorityFixture(db, {
+      configure: false,
+      executionGeneration: '4.0',
+    });
+    const login = await createSession(f.user);
+    const context = (await authenticateSession(login.token, {
+      organizationId: f.org,
+      workspaceId: f.workspace,
+    }))!;
+    await db.begin((tx) => ensureGeneralEmployeeInstance(tx, f.assignment));
+    await db`insert into allrice_settings(scope_type,key,value)
+      values ('system',${dEntryReleasePolicyKey},${db.json({
+        revision: randomUUID(),
+        defaultGeneration: '3.x',
+        selections: [{ organizationId: f.org, personId: f.user }],
+      })}) on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
+    const selection = {
+      workspaceId: f.workspace,
+      employeeInstanceId: f.assignment,
+      threadId: f.session,
+    };
+    const identity = await requireDEntryNativeIdentity(context, selection);
+    const host = {
+      binding: {
+        organizationId: f.org,
+        personId: f.user,
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        leaseEpoch: 1,
+      },
+      bindingRef: randomUUID(),
+      rosterDigest: 'sha256:' + 'a'.repeat(64),
+    };
+    await db`insert into person_virtual_machines
+      (person_id,organization_id,vm_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+      values (${f.user},${f.org},${host.binding.vmId},'running','warm',true,${host.binding.instanceId},1,'{}')`;
+    const birthArtifact = {
+      birthGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+      artifactId: 'sha256:' + 'b'.repeat(64),
+    };
+    const create = vi.fn(async () => ({
+      nativeSessionId: randomUUID(),
+      birthArtifact,
+      host,
+    }));
+    const dispatch = {
+      operationId: randomUUID(),
+      host,
+      signal: AbortSignal.timeout(5_000),
+      create,
+    };
+    vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
+    try {
+      await expect(
+        rootPin.ensureDEntryNativeRoot(context, selection, identity, dispatch),
+      ).rejects.toThrow('DSH_NATIVE_D_ENTRY_CONTEXT_INCOMPATIBLE');
+      expect(create).not.toHaveBeenCalled();
+      const pin = await rootPin.ensureDEntryNativeRoot(
+        context,
+        selection,
+        identity,
+        { ...dispatch, birthArtifact },
+      );
+      expect(create).toHaveBeenCalledTimes(1);
+      await expect(
+        rootPin.getDEntryNativeRootPin(context, selection),
+      ).resolves.toEqual(pin);
+      await expect(
+        rootPin.requireDEntrySessionChangeRoot(context, selection),
+      ).resolves.toMatchObject({
+        rootOriginDigest: pin.rootOriginDigest,
+      });
+      expect(
+        await db`select d_entry_native_root->'birthArtifact' birth from allrice_chat_sessions where id=${f.session}`,
+      ).toEqual([{ birth: birthArtifact }]);
+    } finally {
+      vi.stubEnv('ALLRICE_SERVICE_ROLE', undefined);
+    }
   });
 
   it('observes committed thread authority changes before the fence despite restoration, without invalidating a title edit', async () => {

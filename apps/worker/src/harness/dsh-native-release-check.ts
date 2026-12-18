@@ -1,13 +1,26 @@
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
-import { lstat, open, readdir, realpath } from 'node:fs/promises';
+import {
+  access,
+  lstat,
+  mkdir,
+  mkdtemp,
+  open,
+  readdir,
+  realpath,
+  rm,
+} from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
 import type * as NativeCordis from '@deepseek-ai/cordis';
 import type * as NativePersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import type * as NativeSession from '@deepseek-ai/dsh-session';
 import {
+  DEntryGoalRoundReceiptSchema,
   DSH_INSTALLED_DISTRIBUTION,
   NATIVE_JOURNAL_CONTRACT,
 } from '@allrice/contracts';
@@ -15,18 +28,25 @@ import {
   assertNativeJournalContractCovers,
   checkDshGenerationCompatibility,
   dEntryNativeRetentionManifest,
+  dEntryRuntimeArtifactFromVerifiedGuest,
   inspectNativeContextCompatibility,
   nativeRootDigest,
   readNativeJournalContractHighWater,
-  readSealedPersonVmHostConfiguration,
+  readSealedPersonVmReleaseStorage,
   resolveDEntryNativeBirthDigest,
-  verifyServiceBuildIdentity,
   type readDEntryNativeRetentionManifest,
 } from '@allrice/database';
+import {
+  ACCOUNT_WORK_DISK_NAME,
+  ApfsPersonVmDisk,
+  FilePersonVmKeyStore,
+  createRetainedGuestArtifactVerifier,
+} from '@allrice/person-vm';
 import {
   parseNativeScheduleControlReference,
   verifyNativeOnceControlHistory,
 } from '../native-schedule-once-loader.js';
+import { nativeInboxFacts } from '../native-web/account-capabilities/native-proof.js';
 import {
   checkRetiredDshNativeSettings,
   currentDshNativeControlArtifact,
@@ -51,6 +71,118 @@ type ContextInventory = Awaited<
 type DEntrySession =
   | ContextInventory['dEntrySessions'][number]
   | ContextInventory['dEntryLegacyRoots'][number];
+
+const receiptId = z.string().min(1);
+const receiptCursor = z.int().nonnegative();
+const receiptSchema = z.discriminatedUnion('kind', [
+  z.object({ kind: z.literal('fence'), id: receiptId, cursor: receiptCursor }),
+  z.object({
+    kind: z.literal('queue'),
+    id: receiptId,
+    cursor: receiptCursor,
+    source: z.enum(['prompt', 'schedule', 'delegation']),
+    requestId: receiptId,
+    scopeId: z.uuid().nullable(),
+  }),
+  z.object({
+    kind: z.literal('steer'),
+    id: receiptId,
+    cursor: receiptCursor,
+    requestId: receiptId,
+    scopeId: z.uuid(),
+  }),
+  z.object({
+    kind: z.literal('goal'),
+    executionId: z.uuid(),
+    round: DEntryGoalRoundReceiptSchema,
+  }),
+]);
+
+function checkNativeReceipts(
+  session: DEntrySession,
+  events: readonly NativeSession.SessionEvent[],
+  inheritedEventCount: NativeSession.SessionLogOffset,
+) {
+  if (!session.receipts.length) return;
+  const parsed = z.array(receiptSchema).safeParse(session.receipts);
+  if (!parsed.success) throw Error('native_history_receipt');
+  const goals = new Map<string, number>();
+  const own = events.slice(inheritedEventCount);
+  for (const fact of parsed.data) {
+    if (fact.kind !== 'goal') continue;
+    const { scope, messageId, cursor, nativeTurn, nativeTurnStartSequence } =
+      fact.round;
+    const input = own[cursor - inheritedEventCount];
+    const start = own[nativeTurnStartSequence - inheritedEventCount];
+    if (
+      scope.executionId !== fact.executionId ||
+      scope.host.vmId !== session.vmId ||
+      scope.host.organizationId !== session.organizationId ||
+      scope.host.personId !== session.personId ||
+      scope.nativeSessionId !== session.nativeSessionId ||
+      scope.employeeInstanceId !== session.employeeInstanceId ||
+      input?.type !== 'user/message' ||
+      input.seq !== cursor ||
+      input.data.id !== messageId ||
+      input.data.source.kind !== 'goal' ||
+      input.data.source.goalId !== fact.round.goalId ||
+      input.data.source.revision !== fact.round.revision ||
+      input.data.source.round !== fact.round.round ||
+      start?.type !== 'turn/start' ||
+      start.data.turn !== nativeTurn ||
+      start.seq !== nativeTurnStartSequence ||
+      start.seq >= cursor ||
+      own
+        .slice(
+          start.seq - inheritedEventCount + 1,
+          cursor - inheritedEventCount,
+        )
+        .some(
+          (event) => event.type === 'turn/start' || event.type === 'turn/end',
+        )
+    )
+      throw Error('native_history_goal_receipt');
+    goals.set(messageId, cursor);
+  }
+  for (const fact of parsed.data) {
+    if (fact.kind === 'goal') continue;
+    const source =
+      fact.kind === 'queue'
+        ? fact.source
+        : fact.kind === 'steer'
+          ? 'prompt'
+          : 'recovery';
+    const wanted =
+      fact.kind === 'fence'
+        ? {}
+        : {
+            requestId: fact.requestId,
+            ...(fact.scopeId && { scopeId: fact.scopeId }),
+          };
+    const acceptance = nativeInboxFacts(
+      { events, inheritedEventCount },
+      {
+        source,
+        messageId: fact.id,
+        ...wanted,
+        ...(fact.kind === 'steer' && { steered: true }),
+      },
+    );
+    const first =
+      acceptance?.cursor ??
+      (fact.kind === 'fence' ? goals.get(fact.id) : undefined);
+    if (
+      first === undefined ||
+      fact.cursor > (own.at(-1)?.seq ?? -1) ||
+      (fact.kind === 'steer' ? first !== fact.cursor : first > fact.cursor)
+    )
+      throw Error(
+        fact.kind === 'steer'
+          ? 'native_history_steer_receipt'
+          : 'native_history_receipt',
+      );
+  }
+}
 
 const readOnlyRegular =
   constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
@@ -127,14 +259,151 @@ const workDiskReference = z.object({
     ]),
   ),
 });
+type WorkDiskReference = z.infer<typeof workDiskReference>;
+
+const ext4Name = /^[A-Za-z0-9_.%+@-]+$/;
+const execFileAsync = promisify(execFile);
+const releaseExt4Reader =
+  process.platform === 'darwin'
+    ? '/opt/homebrew/opt/e2fsprogs/sbin/debugfs'
+    : '/usr/sbin/debugfs';
+
+export async function extractDEntryJournalTree(
+  workDisk: string,
+  nativeHome: string,
+  output: string,
+  includeWorkspace: boolean,
+  signal: AbortSignal,
+  executable = releaseExt4Reader,
+) {
+  // Hdiutil only opens the backing APFS volume. The Guest work filesystem is
+  // ext4. Debugfs reads its inodes directly and is never given -w.
+  const read = async (command: string) => {
+    try {
+      return await execFileAsync(executable, ['-R', command, workDisk], {
+        signal,
+        maxBuffer: 16 * 1024 * 1024,
+      });
+    } catch (error) {
+      if ((error as { code?: string }).code === 'ENOENT')
+        throw Error('vm_work_disk_reader_unavailable');
+      throw error;
+    }
+  };
+  async function list(path: string, strict = false) {
+    const { stdout, stderr } = await read('ls -p ' + path);
+    if (
+      !stdout ||
+      stderr
+        .trim()
+        .split('\n')
+        .some((line) => !/^debugfs [0-9.]+ \(.*\)$/.test(line))
+    )
+      throw Error('vm_work_disk_directory');
+    const entries = stdout
+      .trim()
+      .split('\n')
+      .filter(Boolean)
+      .flatMap((line) => {
+        const match = /^\/(\d+)\/([0-7]+)\/\d+\/\d+\/([^/]*)\/(\d*)\/$/.exec(
+          line,
+        );
+        if (!match) {
+          if (strict) throw Error('vm_work_disk_directory');
+          return [];
+        }
+        const [, inode, mode, name, size] = match;
+        return [
+          {
+            inode,
+            kind: Number.parseInt(mode!, 8) & 0o170000,
+            name: name!,
+            size,
+          },
+        ];
+      })
+      .filter(
+        ({ inode, name }) => inode !== '0' && name !== '.' && name !== '..',
+      );
+    if (strict && entries.some(({ name }) => !ext4Name.test(name)))
+      throw Error('vm_work_disk_directory');
+    return entries;
+  }
+  async function directory(path: string) {
+    let parent = '/';
+    for (const name of path.split('/').filter(Boolean)) {
+      if (
+        !(await list(parent)).some(
+          (e) => e.name === name && e.kind === 0o040000,
+        )
+      )
+        throw Error('vm_work_disk_directory');
+      parent = join(parent, name);
+    }
+  }
+  async function dump(path: string, target: string, size?: string) {
+    const { stderr } = await read(`dump ${path} ${target}`);
+    if (
+      stderr
+        .trim()
+        .split('\n')
+        .some((line) => !/^debugfs [0-9.]+ \(.*\)$/.test(line)) ||
+      !size ||
+      String((await checkedStat(target)).size) !== size
+    )
+      throw Error('vm_work_disk_export');
+  }
+  async function walk(path: string, target: string) {
+    await mkdir(target, { mode: 0o700 });
+    for (const entry of await list(path, true)) {
+      if (entry.kind === 0o040000)
+        await walk(join(path, entry.name), join(target, entry.name));
+      else if (entry.kind === 0o100000)
+        await dump(
+          join(path, entry.name),
+          join(target, entry.name),
+          entry.size,
+        );
+      else throw Error('vm_work_disk_storage_type');
+    }
+  }
+  // No links or debugfs command text are accepted from Guest filenames.
+  if (
+    /\s/.test(output) ||
+    nativeHome
+      .split('/')
+      .slice(1)
+      .some((name) => !ext4Name.test(name))
+  )
+    throw Error('vm_work_disk_export');
+  const sessions = join(nativeHome, 'sessions');
+  await directory(sessions);
+  const root = join(output, 'sessions');
+  await walk(sessions, root);
+  let workspace: string | undefined;
+  if (includeWorkspace) {
+    const storage = join(nativeHome, 'storages');
+    await directory(storage);
+    const record = (await list(storage)).find(
+      (e) => e.name === 'workspace.json' && e.kind === 0o100000,
+    );
+    if (!record) throw Error('native_workspace_unreadable');
+    workspace = join(output, 'workspace.json');
+    await dump(join(storage, record.name), workspace, record.size);
+  }
+  return digestDEntryNativeStorage(root, workspace);
+}
 
 async function checkVmSnapshot(
   vm: VmSnapshot,
   session: DEntrySession,
   diskRoot: string,
+  candidate?: Awaited<ReturnType<typeof readCandidateVm>>,
+  phase?: 'pre-stop' | 'stopped',
 ) {
-  if (!session.diskTier) throw Error('vm_source_image_identity');
-  const sourcePath = join(diskRoot, session.diskTier, vm.vmId + '.sparseimage');
+  const tier = session.diskTier;
+  if (!tier) throw Error('vm_source_image_identity');
+  const sourcePath = join(diskRoot, tier, vm.vmId + '.sparseimage');
   const assertSource = async () => {
     if (
       nativeRootDigest(await dEntrySourceImageIdentity(sourcePath)) !==
@@ -168,12 +437,12 @@ async function checkVmSnapshot(
           binding.organizationId !== vm.organizationId)
     )
       throw Error('vm_snapshot_identity');
-    if (session.lane === 'account') {
-      const work = workDiskReference.safeParse(binding.launch?.workDisk);
+    const work = workDiskReference.safeParse(binding.launch?.workDisk);
+    if (session.lane === 'account' || work.success) {
       if (
         !work.success ||
         work.data.hostPath !==
-          join(diskRoot, 'mounts', vm.vmId, 'work-4.1.ext4') ||
+          join(diskRoot, 'mounts', vm.vmId, ACCOUNT_WORK_DISK_NAME) ||
         vm.workDiskDigest !== nativeRootDigest(binding.launch.workDisk)
       )
         throw Error('vm_work_disk_identity');
@@ -193,15 +462,111 @@ async function checkVmSnapshot(
       session.lane === 'account'
         ? join(dirname(root), 'storages/workspace.json')
         : undefined;
-    if (
-      (await digestDEntryNativeStorage(root, workspace)) !==
-      vm.nativeStorageDigests[storageKey(session)]
-    )
-      throw Error('vm_storage_capture_digest');
-    return { root, workspace, assertSource };
+    const assertCapture = async () => {
+      if (
+        (await digestDEntryNativeStorage(root, workspace)) !==
+        vm.nativeStorageDigests[storageKey(session)]
+      )
+        throw Error('vm_storage_capture_digest');
+    };
+    await assertCapture();
+    let guestArtifactId: string | undefined;
+    if (candidate) {
+      const signal = AbortSignal.timeout(180_000);
+      try {
+        const verified = await candidate.verifyGuest(binding, signal);
+        const guest = dEntryRuntimeArtifactFromVerifiedGuest(
+          verified.dshVersion,
+          binding.artifactSha256,
+        );
+        if (!guest) throw Error('vm_guest_distribution');
+        guestArtifactId = guest.artifactId;
+      } catch (error) {
+        throw Error(releaseFailure(error, 'vm_guest_artifact_identity'));
+      }
+      if (phase === 'stopped') {
+        if (!work.success) throw Error('vm_work_disk_layout');
+        await verifyActualWorkDisk(
+          candidate.disk,
+          vm,
+          session,
+          tier,
+          work.data,
+          signal,
+        );
+        await assertSource();
+      }
+    }
+    return {
+      root,
+      workspace,
+      assertSource,
+      assertCapture,
+      guestArtifactId,
+      actualStorageVerified: !!candidate && phase === 'stopped',
+    };
   } finally {
     await file.close();
   }
+}
+
+async function verifyActualWorkDisk(
+  disks: ApfsPersonVmDisk,
+  vm: VmSnapshot,
+  session: DEntrySession,
+  tier: 'warm' | 'cold',
+  work: WorkDiskReference,
+  signal: AbortSignal,
+) {
+  await disks.withReleaseReadOnlyMount(
+    { vmId: vm.vmId, tier },
+    signal,
+    async (mount, image, receipt) => {
+      const accountImage = work.accountImage;
+      if (
+        image.inode !== vm.sourceImage.inode ||
+        image.device !== vm.sourceImage.device ||
+        accountImage.inode !== receipt.inode ||
+        ('volumeUuid' in accountImage
+          ? accountImage.volumeUuid !== receipt.volumeUuid
+          : accountImage.device !== (receipt.legacyDevice ?? image.device))
+      )
+        throw Error('vm_work_disk_backing');
+      const workPath = join(mount, ACCOUNT_WORK_DISK_NAME);
+      const workStat = await checkedStat(workPath);
+      if (
+        !workStat.isFile() ||
+        workStat.nlink !== 1n ||
+        String(workStat.ino) !== work.inode ||
+        workStat.dev !== (await checkedStat(mount)).dev
+      )
+        throw Error('vm_work_disk_identity');
+      const ref = join(mount, 'microsandbox/allrice-readonly-dsh.json');
+      if ((await fileDigest(ref)) !== vm.referenceDigest)
+        throw Error('vm_snapshot_reference');
+      const output = await realpath(
+        await mkdtemp(join(tmpdir(), 'allrice-release-dsh-')),
+      );
+      try {
+        const nativeHome =
+          session.lane === 'account'
+            ? '/.allrice-host-private/dsh'
+            : '/.allrice/employees/' + session.employeeInstanceId + '/dsh';
+        if (
+          (await extractDEntryJournalTree(
+            workPath,
+            nativeHome,
+            output,
+            session.lane === 'account',
+            signal,
+          )) !== vm.nativeStorageDigests[storageKey(session)]
+        )
+          throw Error('vm_actual_storage_capture_digest');
+      } finally {
+        await rm(output, { recursive: true, force: true });
+      }
+    },
+  );
 }
 
 async function openDEntryCandidateReader(
@@ -303,30 +668,7 @@ async function openDEntryCandidateReader(
           )
             throw Error('native_effective_preset');
         }
-        if (session.receipts.length) {
-          // Pending inputs are durable before the Agent consumes them. Never
-          // use an inherited event as evidence of a write to this session.
-          const accepted = new Map<string, number>();
-          for (const event of events.slice(handle.inheritedEventCount)) {
-            const messages =
-              event.type === 'agent/inbox/spliced'
-                ? event.data.inserted
-                : event.type === 'user/message'
-                  ? [event.data]
-                  : [];
-            for (const { id } of messages)
-              if (!accepted.has(id)) accepted.set(id, event.seq);
-          }
-          if (
-            !session.receipts.every(
-              ({ id, cursor }) =>
-                Number.isSafeInteger(cursor) &&
-                (accepted.get(id) ?? Infinity) <= cursor &&
-                cursor <= (events.at(-1)?.seq ?? -1),
-            )
-          )
-            throw Error('native_history_receipt');
-        }
+        checkNativeReceipts(session, events, handle.inheritedEventCount);
       },
       dispose: () => ctx.fiber.dispose(),
     };
@@ -372,9 +714,14 @@ async function checkDEntrySessions(
   primary: { artifactId: string; generation: string },
   sessions: DEntrySession[],
   inventory: SnapshotInventory,
-  explicitDiskRoot?: string,
+  options: {
+    release?: ReleaseSource;
+    phase?: 'pre-stop' | 'stopped';
+    vmDiskRoot?: string;
+  },
 ) {
   const reports = [];
+  let candidate: Awaited<ReturnType<typeof readCandidateVm>> | undefined;
   // Rows are ordered by VM in the single PG snapshot. At most one candidate
   // reader is open at a time and no file I/O holds the PG snapshot connection.
   let current:
@@ -385,6 +732,21 @@ async function checkDEntrySessions(
         reader?: Awaited<ReturnType<typeof openDEntryCandidateReader>>;
       }
     | undefined;
+  async function closeReader() {
+    const scope = current;
+    current = undefined;
+    if (!scope?.reader) return;
+    await scope.reader.dispose();
+    if (options.phase !== 'stopped') return;
+    try {
+      await scope.snapshot!.assertCapture();
+      await scope.snapshot!.assertSource();
+    } catch (error) {
+      throw Error(
+        `DSH_NATIVE_D_ENTRY_INCOMPATIBLE [${releaseFailure(error, 'vm_storage_changed')} ${scope.storageKey}]`,
+      );
+    }
+  }
   try {
     for (const session of sessions.toSorted((a, b) =>
       storageKey(a).localeCompare(storageKey(b)),
@@ -394,6 +756,7 @@ async function checkDEntrySessions(
       const checks = {
         ...identity.checks,
         vmStorageRoot: false,
+        actualVmStorage: false,
         nativeHistory: false,
       };
       const result = {
@@ -402,6 +765,7 @@ async function checkDEntrySessions(
         runtimeGeneration: primary.generation,
         birthGeneration: null as string | null,
         birthArtifactId: null as string | null,
+        guestArtifactId: null as string | null,
         expectedMessages: receipts.length,
         status: 'compatible',
       };
@@ -448,14 +812,22 @@ async function checkDEntrySessions(
       }
       const key = storageKey(session);
       if (current?.storageKey !== key) {
-        await current?.reader?.dispose();
+        await closeReader();
         current = { storageKey: key };
         try {
-          explicitDiskRoot ??= await readCandidateDiskRoot(primary.artifactId);
+          if (options.release)
+            candidate ??= await readCandidateVm(
+              primary.artifactId,
+              options.release,
+            );
+          const root = candidate?.root ?? options.vmDiskRoot;
+          if (!root) throw Error('vm_candidate_build_identity');
           current.snapshot = await checkVmSnapshot(
             vm,
             session,
-            explicitDiskRoot,
+            root,
+            candidate,
+            options.phase,
           );
         } catch (error) {
           current.storageFailure = releaseFailure(
@@ -465,6 +837,8 @@ async function checkDEntrySessions(
         }
       }
       checks.vmStorageRoot = Boolean(current.snapshot);
+      checks.actualVmStorage = current.snapshot?.actualStorageVerified ?? false;
+      result.guestArtifactId = current.snapshot?.guestArtifactId ?? null;
       if (compatibility !== 'compatible') {
         result.status = compatibility;
         continue;
@@ -492,7 +866,7 @@ async function checkDEntrySessions(
       }
     }
   } finally {
-    await current?.reader?.dispose();
+    await closeReader();
   }
   return {
     sessions: reports,
@@ -504,30 +878,51 @@ async function checkDEntrySessions(
 }
 
 function releaseFailure(error: unknown, fallback: string) {
+  if (
+    error instanceof Error &&
+    ['TimeoutError', 'AbortError'].includes(error.name)
+  )
+    return fallback.startsWith('vm_')
+      ? 'vm_storage_timeout'
+      : 'native_history_timeout';
   return error instanceof Error && /^(?:vm|native)_[a-z_]+$/.test(error.message)
     ? error.message
     : fallback;
 }
 
-async function readCandidateDiskRoot(artifactId: string) {
+type ReleaseSource = Parameters<typeof readSealedPersonVmReleaseStorage>[0];
+
+async function readCandidateVm(artifactId: string, release: ReleaseSource) {
   const approved = currentDshNativeControlArtifact();
-  if (approved.artifactId !== artifactId) throw Error('vm_candidate_artifact');
-  const build = await verifyServiceBuildIdentity({
-    entrypoint: join(approved.root, 'apps/worker/dist/index.js'),
-    service: 'worker',
-    mode: 'production',
+  if (approved.artifactId !== artifactId || approved.root !== release.root)
+    throw Error('vm_candidate_artifact');
+  const { disk, native } = await readSealedPersonVmReleaseStorage(
+    release,
+  ).catch(() => {
+    throw Error('vm_candidate_build_identity');
   });
-  const config = build && (await readSealedPersonVmHostConfiguration(build));
-  const disk = z
-    .object({ disk: z.object({ root: z.string() }) })
-    .safeParse(config?.configuration);
   if (
-    !disk.success ||
-    !isAbsolute(disk.data.disk.root) ||
-    resolve(disk.data.disk.root) !== disk.data.disk.root
+    ![disk.root, disk.keyRoot].every(
+      (path) => isAbsolute(path) && resolve(path) === path,
+    )
   )
     throw Error('vm_candidate_disk_root');
-  return disk.data.disk.root;
+  await access(releaseExt4Reader, constants.X_OK).catch(() => {
+    throw Error('vm_work_disk_reader_unavailable');
+  });
+  return {
+    root: disk.root,
+    disk: new ApfsPersonVmDisk({
+      ...disk,
+      keys: new FilePersonVmKeyStore(disk.keyRoot),
+    }),
+    verifyGuest: createRetainedGuestArtifactVerifier({
+      image: native.image,
+      directory: native.readonlyDshDirectory,
+      disk: native.readonlyDshRuntimeDisk,
+      controls: native.readonlyCommandMemoryDirectory,
+    }),
+  };
 }
 
 function storageKey(session: DEntrySession) {
@@ -541,14 +936,16 @@ function storageKey(session: DEntrySession) {
  * generation and the journal contract, not to an artifact ID: this checks the
  * generation, that the contract reads every journal already written, that every
  * pin is under this deployment's storage roots, and that each control
- * partition's history is readable with the candidate. It writes nothing and
- * reads no close observations: stop_job proves the old Worker exited. Every
- * failure carries the DSH_NATIVE_ prefix deploy-dev reports. */
+ * partition's history is readable with the candidate. The stopped phase
+ * additionally checks the audited Writer close and the actual readonly disk.
+ * Every failure carries the DSH_NATIVE_ prefix deploy-dev reports. */
 export async function checkNativeReleaseCandidate(
   primary: { artifactId: string; generation: string },
   options: {
     sql?: Parameters<typeof inspectNativeContextCompatibility>[1];
     verifyControlHistory?: typeof verifyNativeOnceControlHistory;
+    phase?: 'pre-stop' | 'stopped';
+    release?: ReleaseSource;
     dEntryRetention?: SnapshotInventory;
     vmDiskRoot?: string;
   } = {},
@@ -578,6 +975,10 @@ export async function checkNativeReleaseCandidate(
   let controlSessionsVerified = 0;
   let controlSessionsInitializing = 0;
   for (const partition of contexts.controlPartitions) {
+    if (options.phase === 'stopped' && !partition.writerClosed)
+      throw Error(
+        `DSH_NATIVE_CONTROL_WRITER_NOT_CLOSED [${partition.partitionId}]`,
+      );
     // A session still initializing reaches disk on its first flush, and the
     // candidate prepares it exactly as the current release does: checking it
     // would only block a deploy racing a new reminder.
@@ -611,7 +1012,7 @@ export async function checkNativeReleaseCandidate(
     primary,
     [...contexts.dEntrySessions, ...contexts.dEntryLegacyRoots],
     options.dEntryRetention ?? dEntryNativeRetentionManifest,
-    options.vmDiskRoot,
+    options,
   );
   const unconfirmed = contexts.dEntryUnconfirmed;
   if (dEntry.incompatible || unconfirmed.length) {
@@ -623,7 +1024,13 @@ export async function checkNativeReleaseCandidate(
       : `unconfirmed_creation ${unconfirmed[0]!.vm_id}/${unconfirmed[0]!.thread_id}`;
     throw Error(
       `DSH_NATIVE_D_ENTRY_INCOMPATIBLE [${dEntry.incompatible + unconfirmed.length} affected, ${detail}]\n` +
-        JSON.stringify({ ...dEntry, unconfirmed }),
+        JSON.stringify({
+          ...dEntry,
+          sessions: dEntry.sessions.filter(
+            ({ status }) => status !== 'compatible',
+          ),
+          unconfirmed,
+        }),
     );
   }
   const latestJournal = await readNativeJournalContractHighWater(options.sql);

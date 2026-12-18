@@ -3,14 +3,17 @@ import {
   chmod,
   lstat,
   mkdir,
+  mkdtemp,
   open,
   readdir,
+  realpath,
   rename,
   rm,
   rmdir,
   stat,
 } from 'node:fs/promises';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { PersonVmError } from './contract.ts';
@@ -384,11 +387,11 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
     disk: PersonDisk,
     signal: AbortSignal,
     previous?: PersonDisk,
+    mount = this.mount(disk),
   ): Promise<MountState> {
     const canonical = systemPathNormalizer();
     const image = await canonical(this.image(disk));
     const oldImage = previous && (await canonical(this.image(previous)));
-    const mount = this.mount(disk);
     const canonicalMount = await canonical(mount);
     const { images } = await this.info(signal, canonical);
     signal.throwIfAborted();
@@ -805,6 +808,85 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
   async verifyAttachedMount(disk: PersonDisk, signal: AbortSignal) {
     const match = await this.inspectMount(disk, signal);
     return match.state === 'attached' ? match.mount : null;
+  }
+
+  /** Inspect the original offline image without changing its formal mount or
+   * upgrading any disk record. The release lock and drained VM fence are held
+   * by the caller. Never detach someone else's mount. */
+  async withReleaseReadOnlyMount<T>(
+    disk: PersonDisk,
+    signal: AbortSignal,
+    inspect: (
+      mount: string,
+      image: PersonVmDiskIdentity,
+      receipt: VerifiedDiskImage,
+    ) => Promise<T>,
+  ) {
+    const observed = await this.inspectExisting(disk.vmId, signal);
+    if (
+      observed.state !== 'ready' ||
+      observed.disk.tier !== disk.tier ||
+      (await this.mountState(disk, signal)).state !== 'absent'
+    )
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    const mount = await realpath(
+      await mkdtemp(join(tmpdir(), 'allrice-release-disk-')),
+    );
+    const detach = async () => {
+      const cleanup = AbortSignal.timeout(20_000);
+      const mounted = await this.mountState(disk, cleanup, undefined, mount);
+      if (mounted.state === 'attached')
+        await this.command(['detach', mount], cleanup);
+      if (
+        (await this.mountState(disk, cleanup, undefined, mount)).state !==
+        'absent'
+      )
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+      await rmdir(mount);
+    };
+    let inspectionFailure: { cause: unknown } | undefined;
+    try {
+      await this.withKey(disk, false, async (key) => {
+        if (
+          (await this.mountState(disk, signal, undefined, mount)).state !==
+            'absent' ||
+          !isDeepStrictEqual(
+            observed.image,
+            await this.imageIdentity(disk, observed.image.device),
+          )
+        )
+          throw new PersonVmError('CLEANUP_INCOMPLETE');
+        await this.command(
+          [
+            'attach',
+            this.image(disk),
+            '-readonly',
+            '-stdinpass',
+            '-nobrowse',
+            '-mountpoint',
+            mount,
+          ],
+          signal,
+          key,
+        );
+      });
+      if (
+        (await this.mountState(disk, signal, undefined, mount)).state !==
+        'attached'
+      )
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+      return await inspect(mount, observed.image, observed.imageReceipt);
+    } catch (cause) {
+      inspectionFailure = { cause };
+      throw cause;
+    } finally {
+      await detach().catch((cleanupFailure) => {
+        if (!inspectionFailure) throw cleanupFailure;
+        throw new PersonVmError('CLEANUP_INCOMPLETE', {
+          cause: new AggregateError([inspectionFailure.cause, cleanupFailure]),
+        });
+      });
+    }
   }
   async create(
     disk: PersonDisk,

@@ -1235,6 +1235,72 @@ export async function selectedReadonlyRuntimeDisk(
 
 const READONLY_ARTIFACT_REFERENCE = 'allrice-readonly-dsh.json';
 
+function readonlyArtifactFields(
+  directory: ReadonlyDshDirectory | undefined,
+  descriptorSha256: string | undefined,
+  controls: ReadonlyCommandMemoryDirectory | undefined,
+  disk: ReadonlyDshRuntimeDisk | undefined,
+) {
+  return {
+    ...directory,
+    ...(directory && { descriptorSha256 }),
+    ...(controls && { commandMemorySha256: controls.sha256 }),
+    ...(disk && {
+      runtimeDiskPath: disk.diskPath,
+      runtimeDiskSha256: disk.diskSha256,
+      runtimeCandidatePath: disk.candidatePath,
+      runtimeCandidateSha256: disk.candidateSha256,
+    }),
+  };
+}
+
+/** Verify the artifact part of the same immutable VM reference used at Guest
+ * start without provisioning, repairing, or starting a VM. */
+export function createRetainedGuestArtifactVerifier(config: {
+  image: string;
+  directory: ReadonlyDshDirectory;
+  disk?: ReadonlyDshRuntimeDisk;
+  controls?: ReadonlyCommandMemoryDirectory;
+}) {
+  const directory = checkedReadonlyDshDirectory(config.directory);
+  const disk = config.disk && checkedReadonlyDshRuntimeDisk(config.disk);
+  const controls =
+    config.controls && checkedReadonlyCommandMemoryDirectory(config.controls);
+  const verifyDisk = createReadonlyDshDiskVerifier();
+  const knownKeys = [
+    ...Object.keys(directory),
+    'descriptorSha256',
+    'commandMemorySha256',
+    'runtimeDiskPath',
+    'runtimeDiskSha256',
+    'runtimeCandidatePath',
+    'runtimeCandidateSha256',
+  ];
+  return async (raw: unknown, signal: AbortSignal) => {
+    const saved = object(raw);
+    const retainedDisk = Object.hasOwn(saved, 'runtimeDiskSha256')
+      ? disk
+      : undefined;
+    const expected = readonlyArtifactFields(
+      directory,
+      directory.sealedManifestSha256,
+      controls,
+      retainedDisk,
+    );
+    const persisted = Object.fromEntries(
+      knownKeys
+        .filter((key) => Object.hasOwn(saved, key))
+        .map((key) => [key, saved[key]]),
+    );
+    if (!isDeepStrictEqual(persisted, expected))
+      throw new PersonVmAccountAttestationFailed();
+    if (controls) await verifyReadonlyCommandMemoryDirectory(controls, signal);
+    return retainedDisk
+      ? verifyDisk(retainedDisk, directory, config.image, signal)
+      : verifyReadonlyDshDirectory(directory, config.image, signal);
+  };
+}
+
 /** An unconfigured provider may still shut down an owned sandbox. It cannot
  * bring a previously sealed sandbox to readiness without its original inputs. */
 export async function assertNoReadonlyArtifactReference(home: string) {
@@ -1289,20 +1355,11 @@ export async function readonlyArtifactReference(
       version: industry ? 4 : launch ? 3 : 2,
       vmId: binding.vmId,
       personId: binding.personId,
-      ...c,
-      ...(c ? { descriptorSha256 } : {}),
+      ...readonlyArtifactFields(c, descriptorSha256, undefined, undefined),
       ...(savedLaunch
         ? { organizationId: binding.organizationId, launch: savedLaunch }
         : {}),
-      ...(controls ? { commandMemorySha256: controls.sha256 } : {}),
-      ...(runtimeDisk
-        ? {
-            runtimeDiskPath: runtimeDisk.diskPath,
-            runtimeDiskSha256: runtimeDisk.diskSha256,
-            runtimeCandidatePath: runtimeDisk.candidatePath,
-            runtimeCandidateSha256: runtimeDisk.candidateSha256,
-          }
-        : {}),
+      ...readonlyArtifactFields(undefined, undefined, controls, runtimeDisk),
     };
   }
   type Reference = ReturnType<typeof reference>;

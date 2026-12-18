@@ -42,14 +42,18 @@ const { checkNativeReleaseCandidate } = await moduleAt(
 );
 const db = await moduleAt('/packages/database/dist/index.js');
 try {
+  const sourceTree = git('rev-parse', 'HEAD^{tree}');
   const primary = await installDshNativeArtifact({
     root,
     expectedId: process.env.ALLRICE_DSH_NATIVE_ARTIFACT_ID ?? '',
     sourceSha: sha,
-    sourceTree: git('rev-parse', 'HEAD^{tree}'),
+    sourceTree,
   });
   checkedDshNativeLaunch(configuredDshNativeLaunch());
-  const checked = await checkNativeReleaseCandidate(primary);
+  const checked = await checkNativeReleaseCandidate(primary, {
+    phase,
+    release: { root, sourceSha: sha, sourceTree },
+  });
   console.log(
     JSON.stringify({
       verified: true,

@@ -575,10 +575,10 @@ async function readSealedPersonVmHostFile(
     'mode' | 'manifestDigest' | 'sourceSha' | 'sourceTree'
   >,
   signal?: AbortSignal,
+  launcher = process.argv[1],
 ) {
   signal?.throwIfAborted();
   try {
-    const launcher = process.argv[1];
     const {
       mode,
       manifestDigest: expectedDigest,
@@ -663,6 +663,76 @@ async function readSealedPersonVmHostFile(
     signal?.throwIfAborted();
     throw Error('DEV_BUILD_IDENTITY_INVALID');
   }
+}
+
+/** Only the matching release verifier gets the storage and Guest inputs for
+ * its sealed Worker build. The rest of the Host configuration stays private. */
+export async function readSealedPersonVmReleaseStorage(
+  release: { root: string; sourceSha: string; sourceTree: string },
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const root = await realpath(release.root);
+  if (
+    root !== release.root ||
+    !process.argv[1] ||
+    (await realpath(process.argv[1])) !==
+      join(root, 'scripts/dev-release/verify-native-retention.mjs')
+  )
+    throw Error('DEV_BUILD_IDENTITY_INVALID');
+  const entrypoint = root + serviceEntrypoints.worker;
+  const build = await verifyServiceBuildIdentity({
+    entrypoint,
+    service: 'worker',
+    mode: 'production',
+    claimedSha: release.sourceSha,
+  });
+  if (!build || build.sourceTree !== release.sourceTree)
+    throw Error('DEV_BUILD_IDENTITY_INVALID');
+  const sealed = await readSealedPersonVmHostFile(
+    'worker',
+    build,
+    signal,
+    entrypoint,
+  );
+  if (!sealed) throw Error('DEV_BUILD_IDENTITY_INVALID');
+  return z
+    .object({
+      disk: z.object({
+        root: z.string(),
+        keyRoot: z.string(),
+        capacityGiB: z.int().positive(),
+      }),
+      native: z.object({
+        image: z.string(),
+        readonlyDshDirectory: z.object({
+          descriptorPath: z.string(),
+          hostDirectory: z.string(),
+          guestDirectory: z.string(),
+          artifactSha256: z.string(),
+          manifestSha256: z.string(),
+          sealedManifestSha256: z.string(),
+          treeSha256: z.string(),
+        }),
+        readonlyDshRuntimeDisk: z
+          .object({
+            diskPath: z.string(),
+            diskSha256: z.string(),
+            candidatePath: z.string(),
+            candidateSha256: z.string(),
+            provision: z.enum(['disk', 'directory']),
+          })
+          .optional(),
+        readonlyCommandMemoryDirectory: z
+          .object({
+            hostDirectory: z.string(),
+            guestDirectory: z.string(),
+            sha256: z.string(),
+          })
+          .optional(),
+      }),
+    })
+    .parse(sealed.configuration);
 }
 
 /** The verified Worker entrypoint is the only consumer of private Host fields. */

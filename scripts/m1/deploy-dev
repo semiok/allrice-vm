@@ -705,10 +705,10 @@ trap 'exit 130' INT TERM HUP
 
 # Runs the target's native verifier with its release identity and the Dev database.
 precheck() { # rel sha art log [stopped] -> prints the reason on failure
-  local phase="${5:-pre-stop}" env_args=()
-  if [ "$phase" = stopped ]; then env_args+=(ALLRICE_NATIVE_RETENTION_PHASE=stopped); fi
+  local phase="${5:-pre-stop}" env_args=(-u ALLRICE_NATIVE_RETENTION_PHASE)
+  if [ "$phase" = stopped ]; then env_args=(ALLRICE_NATIVE_RETENTION_PHASE=stopped); fi
   local from; from=$(( $([ -f "$4" ] && wc -l < "$4" || echo 0) + 1 )) # read only this check's output
-  if ( cd "$1" && "$BIN/with-env" worker env ${env_args[@]+"${env_args[@]}"} ALLRICE_DSH_NATIVE_ARTIFACT_ID="$3" \
+  if ( cd "$1" && "$BIN/with-env" worker env "${env_args[@]}" ALLRICE_DSH_NATIVE_ARTIFACT_ID="$3" \
          ALLRICE_DSH_CORDIS_CONFIG="$1/apps/worker/dsh/allrice-restricted.cordis.yml" \
          node scripts/dev-release/verify-native-retention.mjs --root="$1" --release-sha="$2" ) >> "$4" 2>&1; then return 0; fi
   local out reason code; out=$(tail -n "+$from" "$4")

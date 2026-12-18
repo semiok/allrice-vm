@@ -65,6 +65,7 @@ import {
 } from './current-execution-binding.ts';
 import { selectCheckedFinalDeliveryArtifact } from '../final-delivery-rollout.ts';
 import { readSessionNativeSubagentTarget } from './native-subagent-query.ts';
+import { inspectNativeContextCompatibility } from './native-context-compatibility.ts';
 import { synchronizeTenantEmployeeAccess } from '../tenant-employee-access.ts';
 import { updateEmployeeRelease } from '../employees/employee-quality.ts';
 import { skillBundleChecksum } from '../skill-bundles.ts';
@@ -700,6 +701,54 @@ integration(
       },
       30_000,
     );
+
+    it('detects a 0235 publication selected for a compatible Origin whose package lacks a direct edge', async () => {
+      const f = await subject('current-package2');
+      const snapshot = () =>
+        inspectNativeContextCompatibility(
+          {
+            generation: newNativeGeneration,
+            storageRoots: ['/fixture'],
+          },
+          fixture.db,
+        );
+      const before = await snapshot();
+      const pkg = packageFor('legacy-package2');
+      const manifest = EmployeeDefinitionSchema.parse({
+        ...f.manifest,
+        runtimePackage: pkg,
+        systemPrompt: runtimePackageSystemPrompt({
+          platformPolicy: definition.systemPrompt,
+          runtimePackage: pkg,
+        }),
+      });
+      const version = randomUUID();
+      await fixture.db`insert into allrice_employee_versions
+        (id,organization_id,workspace_id,employee_id,version,name,model,system_prompt,capabilities,config_checksum,manifest,provider_snapshot)
+        values (${version},${f.org},${f.workspace},${f.employee},2,${manifest.name},${manifest.provider.model},
+          ${manifest.systemPrompt},${fixture.db.json(manifest.capabilities)},${pkg.checksum},
+          ${fixture.db.json(manifest)},${fixture.db.json(manifest.provider)})`;
+      await fixture.db.begin((tx) =>
+        insertLegacyEmployeePublicationFixture(tx, {
+          platformEmployeeId: platformSource.employeeId,
+          revision: packageRevisions['legacy-package2'],
+          historicalGeneration: oldGeneration,
+          definition,
+          organizationId: f.org,
+          workspaceId: f.workspace,
+          employeeId: f.employee,
+          employeeVersionId: version,
+          runtimePackage: pkg,
+        }),
+      );
+      await fixture.db`update allrice_employee_assignments set employee_version_id=${version} where id=${f.assignment}`;
+      expect((await snapshot()).incompatibleRetainedChats).toBe(
+        before.incompatibleRetainedChats + 1,
+      );
+      await expect(send(f)).rejects.toThrow(
+        'CURRENT_EXECUTION_SOURCE_GENERATION_UNSUPPORTED',
+      );
+    });
 
     it('pre-A2 signed publication admits a new chat and follow-up without reviving retired tools', async () => {
       const f = await subject('current-package2-retired-memory');

@@ -14,6 +14,7 @@ import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import {
   DataAccessError,
   isDEntryNativeTitleRetryable,
+  type DEntryNativeBirthArtifact,
   type DEntryPageForkSource,
 } from '@allrice/database';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
@@ -190,6 +191,7 @@ export function createDEntryPageRpc(
                 await page.assertCurrent(active);
                 let native: Response;
                 let created: string | undefined;
+                let birthArtifact: DEntryNativeBirthArtifact | undefined;
                 let authorizeSchedule:
                   ((signal: AbortSignal) => Promise<void>) | undefined;
                 try {
@@ -215,6 +217,12 @@ export function createDEntryPageRpc(
                     );
                     native = encodeScopedResult(rpcId, result);
                   } else {
+                    if (
+                      endpoint === 'session/create' ||
+                      endpoint === 'session/fork'
+                    )
+                      birthArtifact =
+                        await page.readGuestBirthArtifact?.(active);
                     const call = {
                       kind: 'page' as const,
                       scopeId: input.scopeId,
@@ -278,6 +286,7 @@ export function createDEntryPageRpc(
                       created,
                       forkSource,
                       active,
+                      birthArtifact,
                     )
                   : undefined;
                 const bytes = Buffer.from(await native.arrayBuffer());

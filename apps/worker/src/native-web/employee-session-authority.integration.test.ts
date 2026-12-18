@@ -1200,8 +1200,13 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         string,
         { nativeSessionId: string; agentPreset: string }
       >();
-      const v2Port: DEntryEmployeeSessionNativePort = {
+      const runtimeArtifact = {
+        runtimeGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+        artifactId: 'sha256:' + 'b'.repeat(64),
+      };
+      const v2Port: EmployeeSessionNativePort = {
         ...n.port,
+        runtimeArtifact,
         create: vi.fn(async (req) => {
           const id = req.sessionId!;
           if (v2Sessions.has(id)) {
@@ -1247,25 +1252,55 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       expect(
         await db`select archived_at from allrice_chat_sessions where id=${v2Target.threadId}`,
       ).toEqual([{ archived_at: null }]);
-      await expect(
-        v2Authority.open(
+      const open = (
+        authority: ReturnType<typeof createEmployeeSessionAuthority>,
+      ) =>
+        authority.open(
           context,
           v2Host,
           v2Target,
           signal,
           undefined,
           v2Target.threadId,
-        ),
-      ).rejects.toThrow('v2 delegated create ACK lost after Guest persisted');
-      expect(v2Creates).toBe(1);
-      const v2Recovered = await v2Authority.open(
-        context,
-        v2Host,
-        v2Target,
-        signal,
-        undefined,
-        v2Target.threadId,
+        );
+      await expect(open(v2Authority)).rejects.toThrow(
+        'v2 delegated create ACK lost after Guest persisted',
       );
+      expect(v2Creates).toBe(1);
+      vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
+      const v2Recovered = await (async () => {
+        try {
+          const otherGuest = createEmployeeSessionAuthority({
+            ...v2Port,
+            runtimeArtifact: {
+              ...runtimeArtifact,
+              artifactId: 'sha256:' + 'c'.repeat(64),
+            },
+          });
+          await expect(open(otherGuest)).rejects.toThrow(
+            'DSH_NATIVE_D_ENTRY_BIRTH_EVIDENCE_MISSING',
+          );
+          expect(v2Port.create).toHaveBeenCalledTimes(1);
+          const binding = await open(v2Authority);
+          await expect(
+            readDEntryEmployeeSessionOrigin(binding),
+          ).resolves.toMatchObject({ binding });
+          expect(
+            await db`select birth_artifact from allrice_d_entry_employee_sessions
+            where vm_id=${v2VmId} and native_session_id=${v2Target.threadId}`,
+          ).toEqual([
+            {
+              birth_artifact: {
+                birthGeneration: runtimeArtifact.runtimeGeneration,
+                artifactId: runtimeArtifact.artifactId,
+              },
+            },
+          ]);
+          return binding;
+        } finally {
+          vi.stubEnv('ALLRICE_SERVICE_ROLE', undefined);
+        }
+      })();
       expect(v2Recovered.vmId).toBe(v2VmId);
       expect(v2Recovered.nativeSessionId).toBe(v2Target.threadId);
       expect(v2Creates).toBe(1);

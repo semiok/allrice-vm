@@ -294,6 +294,55 @@ export function claimDEntryDelegatedEmployeeSessionRoot(
   return claimEmployeeSessionRoot(tx, target, snapshot, operationId);
 }
 
+/** Before the fixed-ID native RPC leaves this process, retain its exact Guest
+ * target under the original claim. Only the native placement ACK can turn this
+ * dispatch evidence into an immutable session birth. */
+export async function verifyDEntryDelegatedBirthDispatch(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  proof: {
+    operationId: string;
+    agentPreset: string;
+    birth: DEntryNativeBirthArtifact;
+    firstDispatch: boolean;
+  },
+) {
+  const { operationId, agentPreset, firstDispatch } = proof;
+  const [claim] = await tx`select c.operation_id
+    from allrice_d_entry_employee_root_claims c
+    join allrice_d_entry_employee_presets p on p.id=c.preset_id
+    where c.thread_id=${target.threadId} and c.vm_id=${target.vmId}
+      and c.native_workspace_id=${target.nativeWorkspaceId}
+      and c.operation_id=${operationId} and p.id=${agentPreset}
+      and p.organization_id=${target.organizationId} and p.workspace_id=${target.workspaceId}
+      and p.person_id=${target.personId} and p.employee_instance_id=${target.employeeInstanceId}
+    for share of c,p`;
+  if (!claim) return deny();
+  const metadata = tx.json({
+    ...DEntryNativeBirthArtifactSchema.parse(proof.birth),
+    operationId,
+    nativeSessionId: operationId,
+    vmId: target.vmId,
+    nativeWorkspaceId: target.nativeWorkspaceId,
+    employeeInstanceId: target.employeeInstanceId,
+    agentPreset,
+  });
+  if (!firstDispatch) {
+    const [dispatch] = await tx`select 1 from allrice_audit_events
+      where organization_id=${target.organizationId} and workspace_id=${target.workspaceId}
+        and actor_id=${target.personId} and resource_type='chat_session'
+        and resource_id=${target.threadId} and action='d_entry_root.dispatch'
+        and reason='verified_guest_create' and decision='recorded' and metadata=${metadata}
+      limit 1`;
+    if (!dispatch) throw Error('DSH_NATIVE_D_ENTRY_BIRTH_EVIDENCE_MISSING');
+    return;
+  }
+  await tx`insert into allrice_audit_events
+    (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,metadata)
+    values (${target.organizationId},${target.workspaceId},${target.personId},
+      'd_entry_root.dispatch','chat_session',${target.threadId},'recorded','verified_guest_create',${metadata})`;
+}
+
 async function claimEmployeeSessionRoot(
   tx: TransactionSql,
   target: DEntryEmployeeSessionTarget,
