@@ -33,6 +33,7 @@ const continuationReviewSchema = z.strictObject({
   birthGeneration: DshDistributionGenerationSchema,
   runtimeGeneration: DshDistributionGenerationSchema,
   profileId: z.enum(['restricted', 'technical', 'account']),
+  birthJournalContract: z.number().int().positive(),
   journalContract: z.number().int().positive(),
   replayEvidence: digest,
 });
@@ -54,6 +55,7 @@ export function checkDshGenerationCompatibility(
     runtimeGeneration: string;
     profileId: ContinuationReview['profileId'];
     journalContract?: number;
+    journalReadsFrom?: number;
   },
   reviews: readonly ContinuationReview[] = reviewedContinuations,
 ) {
@@ -63,15 +65,49 @@ export function checkDshGenerationCompatibility(
   if (birthGeneration === runtimeGeneration) return 'compatible';
   const journalContract =
     input.journalContract ?? NATIVE_JOURNAL_CONTRACT.current;
+  const journalReadsFrom =
+    input.journalReadsFrom ?? NATIVE_JOURNAL_CONTRACT.readsFrom;
   return reviews.some(
     (review) =>
       review.birthGeneration === birthGeneration &&
       review.runtimeGeneration === runtimeGeneration &&
       review.profileId === profileId &&
-      review.journalContract === journalContract,
+      review.journalContract === journalContract &&
+      review.birthJournalContract >= journalReadsFrom &&
+      // Existing Worker startup raises 0218's high water before admitting any
+      // writer. A cross-generation replay must prove a strictly newer fence.
+      review.birthJournalContract < journalContract,
   )
     ? 'compatible'
     : 'unreviewed_generation_transition';
+}
+
+export function installedDshContinues(
+  birthGeneration: string | null | undefined,
+  profileId: ContinuationReview['profileId'],
+) {
+  return (
+    checkDshGenerationCompatibility({
+      birthGeneration,
+      runtimeGeneration: newNativeGeneration,
+      profileId,
+    }) === 'compatible'
+  );
+}
+
+export function installedDshCompatibleBirths(
+  profileId: ContinuationReview['profileId'],
+) {
+  return [
+    ...new Set([
+      newNativeGeneration,
+      ...reviewedContinuations
+        .map(({ birthGeneration }) => birthGeneration)
+        .filter((birthGeneration) =>
+          installedDshContinues(birthGeneration, profileId),
+        ),
+    ]),
+  ];
 }
 
 import { nativeRootDigest } from './native-identity-digest.ts';

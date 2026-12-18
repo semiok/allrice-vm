@@ -53,14 +53,19 @@ it('requires a direct, exact-profile journal replay edge and a proven birth', ()
   const g4 = 'dsh-0.4.0-4444444';
   const g5 = 'dsh-0.5.0-5555555';
   for (const profileId of ['restricted', 'account'] as const) {
-    const edge = (birthGeneration: string, runtimeGeneration: string) => ({
+    const edge = (
+      birthGeneration: string,
+      runtimeGeneration: string,
+      journalContract: number,
+    ) => ({
       birthGeneration,
       runtimeGeneration,
       profileId,
-      journalContract: 2,
+      birthJournalContract: journalContract - 1,
+      journalContract,
       replayEvidence: artifact,
     });
-    const reviews = [edge(g2, g3), edge(g3, g4), edge(g4, g5)];
+    const reviews = [edge(g2, g3, 2), edge(g3, g4, 3), edge(g4, g5, 4)];
     const check = (
       birthGeneration: string | null,
       runtimeGeneration: string,
@@ -71,10 +76,33 @@ it('requires a direct, exact-profile journal replay edge and a proven birth', ()
         reviews,
       );
     expect(check(g2, g3)).toBe('compatible');
-    expect(check(g3, g4)).toBe('compatible');
+    expect(check(g3, g4, 3)).toBe('compatible');
     expect(check(g4, g3)).toBe('unreviewed_generation_transition');
-    expect(check(g3, g5)).toBe('unreviewed_generation_transition');
-    expect(check(g3, g4, 3)).toBe('unreviewed_generation_transition');
+    expect(check(g3, g5, 4)).toBe('unreviewed_generation_transition');
+    expect(check(g3, g4, 2)).toBe('unreviewed_generation_transition');
+    expect(
+      checkDshGenerationCompatibility(
+        {
+          birthGeneration: g2,
+          runtimeGeneration: g3,
+          profileId,
+          journalContract: 2,
+          journalReadsFrom: 2,
+        },
+        reviews,
+      ),
+    ).toBe('unreviewed_generation_transition');
+    expect(
+      checkDshGenerationCompatibility(
+        {
+          birthGeneration: g3,
+          runtimeGeneration: g4,
+          profileId,
+          journalContract: 3,
+        },
+        [{ ...edge(g3, g4, 3), birthJournalContract: 3 }],
+      ),
+    ).toBe('unreviewed_generation_transition');
     expect(check(null, g4)).toBe('missing_birth_generation');
     expect(check('4.0', g4)).toBe('missing_birth_generation');
     expect(check(randomUUID(), g4)).toBe('missing_birth_generation');
@@ -84,7 +112,7 @@ it('requires a direct, exact-profile journal replay edge and a proven birth', ()
           birthGeneration: g3,
           runtimeGeneration: g4,
           profileId: 'technical',
-          journalContract: 2,
+          journalContract: 3,
         },
         reviews,
       ),

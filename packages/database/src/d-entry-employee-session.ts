@@ -54,6 +54,7 @@ export function parseOriginRow(row: OriginRow) {
 export async function readDEntryEmployeeSessionOrigin(
   address: DEntryEmployeeSessionAddress,
   sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+  expectedBirth?: DEntryNativeBirthArtifact,
 ) {
   const [row] = await sql<OriginRow[]>`
     select s.*,p.employee_revision,p.employee_version_id,p.instructions
@@ -63,6 +64,17 @@ export async function readDEntryEmployeeSessionOrigin(
       and s.organization_id=${address.organizationId} and s.person_id=${address.personId}`;
   if (!row) return null;
   const checked = parseOriginRow(row);
+  if (expectedBirth) {
+    const persisted = DEntryNativeBirthArtifactSchema.safeParse(
+      row.birth_artifact,
+    );
+    if (
+      !persisted.success ||
+      persisted.data.artifactId !== expectedBirth.artifactId ||
+      persisted.data.birthGeneration !== expectedBirth.birthGeneration
+    )
+      throw Error('DSH_NATIVE_D_ENTRY_BIRTH_EVIDENCE_CONFLICT');
+  }
   assertDEntryNativeDistribution(checked.binding, row.birth_artifact);
   return checked;
 }
@@ -558,7 +570,7 @@ export async function pinDEntryEmployeeSession(
       on conflict do nothing`;
   }
 
-  const stored = await readDEntryEmployeeSessionOrigin(pin, tx);
+  const stored = await readDEntryEmployeeSessionOrigin(pin, tx, birth);
   if (
     !stored ||
     !sameDEntryEmployeeSessionTarget(pin, stored.binding) ||

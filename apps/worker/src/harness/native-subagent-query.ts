@@ -1,7 +1,10 @@
 import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { NativeSubagentSummarySchema } from '@allrice/contracts';
-import type { NativeSubagentQueryTarget } from '@allrice/database';
+import {
+  checkDshGenerationCompatibility,
+  type NativeSubagentQueryTarget,
+} from '@allrice/database';
 import { configuredDshRuntimeRoot } from './dsh/runtime-pool.js';
 import { currentDshNativeLaunch } from './dsh-native-artifact.js';
 import type { HarnessAdapter } from './adapter.js';
@@ -20,7 +23,11 @@ export function nativeSubagentQuerySource(target: NativeSubagentQueryTarget) {
   const launch = currentDshNativeLaunch(pin.profileId);
   if (
     pin.storageNamespace !== expected ||
-    launch.generation !== pin.distributionGeneration
+    checkDshGenerationCompatibility({
+      birthGeneration: pin.distributionGeneration,
+      runtimeGeneration: launch.generation,
+      profileId: pin.profileId,
+    }) !== 'compatible'
   )
     throw Error('NATIVE_QUERY_READER_UNAVAILABLE');
   return { expected, launch };

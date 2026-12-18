@@ -44,6 +44,7 @@ vi.mock('@allrice/contracts', async (importOriginal) => {
   const actual = await importOriginal<typeof ContractExports>();
   return {
     ...actual,
+    NATIVE_JOURNAL_CONTRACT: { current: 2, readsFrom: 1 },
     DSH_INSTALLED_DISTRIBUTION: {
       ...actual.DSH_INSTALLED_DISTRIBUTION,
       nativeSessionCompatibility: [
@@ -51,7 +52,8 @@ vi.mock('@allrice/contracts', async (importOriginal) => {
           birthGeneration: forwardFixtureBirth,
           runtimeGeneration: actual.DSH_INSTALLED_DISTRIBUTION.generation,
           profileId: 'restricted',
-          journalContract: 1,
+          birthJournalContract: 1,
+          journalContract: 2,
           replayEvidence: 'sha256:' + 'e'.repeat(64),
         },
       ],

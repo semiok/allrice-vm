@@ -64,6 +64,7 @@ import {
   newNativeGeneration,
 } from './current-execution-binding.ts';
 import { selectCheckedFinalDeliveryArtifact } from '../final-delivery-rollout.ts';
+import { readSessionNativeSubagentTarget } from './native-subagent-query.ts';
 import { synchronizeTenantEmployeeAccess } from '../tenant-employee-access.ts';
 import { updateEmployeeRelease } from '../employees/employee-quality.ts';
 import { skillBundleChecksum } from '../skill-bundles.ts';
@@ -74,6 +75,7 @@ vi.mock('@allrice/contracts', async (importOriginal) => {
   const original = await importOriginal<typeof ContractExports>();
   return {
     ...original,
+    NATIVE_JOURNAL_CONTRACT: { current: 2, readsFrom: 1 },
     DSH_INSTALLED_DISTRIBUTION: {
       ...original.DSH_INSTALLED_DISTRIBUTION,
       nativeSessionCompatibility: [
@@ -81,7 +83,8 @@ vi.mock('@allrice/contracts', async (importOriginal) => {
           birthGeneration: earlierBirth,
           runtimeGeneration: original.DSH_INSTALLED_DISTRIBUTION.generation,
           profileId: 'restricted',
-          journalContract: 1,
+          birthJournalContract: 1,
+          journalContract: 2,
           replayEvidence: 'sha256:' + 'e'.repeat(64),
         },
       ],
@@ -603,76 +606,100 @@ integration(
       });
     };
 
-    it('resumes a forward-compatible birth and keeps the original Run and writer provenance', async () => {
-      const template = await subject('current-package2');
-      const f = { ...template, chat: randomUUID() };
-      const current = CurrentEmployeeChatOriginSchema.parse(
-        await birth(template),
-      );
-      const origin = {
-        ...current,
-        contextId: f.chat,
-        rootSeed: f.chat,
-        artifactId: otherArtifact,
-        distributionGeneration: earlierBirth,
-        sourcePolicy: {
-          ...current.sourcePolicy,
-          digest: nativeRootDigest({
-            family: current.sourcePolicy.family,
-            variant: current.sourcePolicy.variant,
-            manifestSchema: current.birthSource.manifestSchema,
-            packageSchema: current.birthSource.packageSchema,
-            declaredGeneration: current.birthSource.declaredGeneration,
-            executionGeneration: earlierBirth,
-            profileId: 'restricted',
-            validation:
-              'original-checksums-known-tools-reviewed-frozen-bundles-v1',
-          }),
-        },
-      };
-      // Insert the earlier release's original shape in the fixture schema.
-      await fixture.db`insert into allrice_chat_sessions
+    it.each(['existing', 'first'] as const)(
+      'resumes a forward-compatible birth with the %s writer Pin',
+      async (pinKind) => {
+        const template = await subject('current-package2');
+        const f = { ...template, chat: randomUUID() };
+        const current = CurrentEmployeeChatOriginSchema.parse(
+          await birth(template),
+        );
+        const origin = {
+          ...current,
+          contextId: f.chat,
+          rootSeed: f.chat,
+          artifactId: otherArtifact,
+          distributionGeneration: earlierBirth,
+          sourcePolicy: {
+            ...current.sourcePolicy,
+            digest: nativeRootDigest({
+              family: current.sourcePolicy.family,
+              variant: current.sourcePolicy.variant,
+              manifestSchema: current.birthSource.manifestSchema,
+              packageSchema: current.birthSource.packageSchema,
+              declaredGeneration: current.birthSource.declaredGeneration,
+              executionGeneration: earlierBirth,
+              profileId: 'restricted',
+              validation:
+                'original-checksums-known-tools-reviewed-frozen-bundles-v1',
+            }),
+          },
+        };
+        // Insert the earlier release's original shape in the fixture schema.
+        await fixture.db`insert into allrice_chat_sessions
         (id,organization_id,workspace_id,owner_id,employee_assignment_id,employee_instance_id,
          employee_version_id,title,visibility,native_root_origin,execution_generation)
         select ${f.chat},organization_id,workspace_id,owner_id,employee_assignment_id,employee_instance_id,
           employee_version_id,title,visibility,${fixture.db.json(toJsonValue(origin))},execution_generation
         from allrice_chat_sessions where id=${template.chat}`;
-      const runId = await send(f);
-      const leased = await lease(f, runId);
-      const { descriptor } = leased;
-      const source = await stored(runId);
-      expect(source.native_execution_binding.execution).toEqual({
-        artifactId: otherArtifact,
-        generation: earlierBirth,
-        profileId: 'restricted',
-      });
-      // An old descriptor alone may not materialize a missing Pin.
-      const oldPinDescriptor = {
-        ...descriptor,
-        distributionGeneration: earlierBirth,
-        artifactId: otherArtifact,
-        artifactManifestDigest: otherArtifact,
-      };
-      await expect(
-        bindJobNativeSession({ ...leased, descriptor: oldPinDescriptor }),
-      ).rejects.toThrow();
-      await fixture.db`insert into allrice_native_session_bindings
+        const runId = await send(f);
+        const leased = await lease(f, runId);
+        const { descriptor } = leased;
+        const source = await stored(runId);
+        expect(source.native_execution_binding.execution).toEqual({
+          artifactId: otherArtifact,
+          generation: earlierBirth,
+          profileId: 'restricted',
+        });
+        // An old descriptor alone may not materialize a missing Pin.
+        const oldPinDescriptor = {
+          ...descriptor,
+          distributionGeneration: earlierBirth,
+          artifactId: otherArtifact,
+          artifactManifestDigest: otherArtifact,
+        };
+        await expect(
+          bindJobNativeSession({ ...leased, descriptor: oldPinDescriptor }),
+        ).rejects.toThrow();
+        if (pinKind === 'existing') {
+          await fixture.db`insert into allrice_native_session_bindings
         (native_session_id,organization_id,workspace_id,owner_id,context_kind,context_id,
          storage_context_key,storage_namespace,artifact_id,artifact_manifest_digest,distribution_generation,profile_id,
          first_run_id,first_job_id,first_attempt,binding_basis,root_origin_digest)
         values (${descriptor.nativeSessionId},${f.org},${f.workspace},${f.user},'chat',${f.chat},
           ${descriptor.storageContextKey},${descriptor.storageNamespace},${otherArtifact},${otherArtifact},${earlierBirth},
           'restricted',${runId},${leased.jobId},${leased.attempt},'business_root_origin',${nativeRootDigest(origin)})`;
-      const prepared = await prepare(leased);
-      expect(prepared).toMatchObject({
-        origin,
-        executionBinding: source.native_execution_binding,
-        binding: oldPinDescriptor,
-        requiresRecovery: true,
-      });
-      expect(await birth(f)).toEqual(origin);
-      expect(await stored(runId)).toEqual(source);
-    }, 30_000);
+        }
+        const writerDescriptor =
+          pinKind === 'existing' ? oldPinDescriptor : descriptor;
+        const bound = await bindJobNativeSession({
+          ...leased,
+          descriptor: writerDescriptor,
+        });
+        expect(bound?.binding).toMatchObject(writerDescriptor);
+        const prepared = await prepare(leased);
+        expect(prepared).toMatchObject({
+          origin,
+          executionBinding: source.native_execution_binding,
+          binding: writerDescriptor,
+          requiresRecovery: true,
+        });
+        await expect(
+          readSessionNativeSubagentTarget(fixture.db, scope(f)),
+        ).resolves.toMatchObject({
+          rootOriginDigest: nativeRootDigest(origin),
+          descriptor: writerDescriptor,
+        });
+        await expect(
+          fixture.db.begin((tx) =>
+            selectCheckedFinalDeliveryArtifact(tx, scope(f)),
+          ),
+        ).resolves.toBe(otherArtifact);
+        expect(await birth(f)).toEqual(origin);
+        expect(await stored(runId)).toEqual(source);
+      },
+      30_000,
+    );
 
     it('pre-A2 signed publication admits a new chat and follow-up without reviving retired tools', async () => {
       const f = await subject('current-package2-retired-memory');

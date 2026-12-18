@@ -132,6 +132,8 @@ class DeployDevMigrations(unittest.TestCase):
         os.makedirs(self.releases, exist_ok=True)
         rel = tempfile.mkdtemp(prefix='rel-', dir=self.releases)
         self.seed_identity(rel, sha)
+        write(os.path.join(rel, 'scripts/dev-release/verify-native-retention.mjs'),
+              'console.log(process.env.ALLRICE_NATIVE_RETENTION_PHASE ?? "pre-stop");\n')
         db = os.path.join(rel, 'packages/database')
         for name in files:
             write(os.path.join(db, 'migrations', name), '-- %s\n' % name)
@@ -585,6 +587,22 @@ class DeployDevMigrations(unittest.TestCase):
                 self.assertIn(records[-1]['reason'], p.stderr)
         self.assertIn('STOPPED', run(CONTRACT='row:1').stdout)
 
+    def test_rollback_refuses_new_native_evidence_after_stop(self):
+        target = self.release()
+        log = os.path.join(self.home, 'allrice40-dev/qa/deploys.jsonl')
+        write(log, json.dumps({'kind': 'deploy', 'toRelease': target, 'toSha': 'a' * 40,
+                               'toArtifact': 'sha256:' + 'a' * 64}) + '\n')
+        trace = os.path.join(self.tmp, 'rollback-retention.trace')
+        stubs = ('precheck() { echo "${5:-pre-stop}" >> "$TRACE"; '
+                 '[ "${5:-}" != stopped ] || { echo changed-native-contents; return 1; }; }; '
+                 'take_lock() { echo lock >> "$TRACE"; }; inflight_begin() { :; }; '
+                 'stop_both() { echo stop >> "$TRACE"; }; activate_plists() { echo activate >> "$TRACE"; }; ')
+        p = self.run_dd(stubs + 'rollback "$TARGET"', FILES + ARCHIVED, TARGET=target, TRACE=trace, CONTRACT='row:1')
+        self.assertEqual(p.returncode, 4, p.stdout + p.stderr)
+        self.assertIn('changed-native-contents', p.stderr)
+        with open(trace) as f:
+            self.assertEqual(f.read().splitlines(), ['pre-stop', 'lock', 'stop', 'stopped'])
+
     def test_deploy_refuses_an_old_candidate_before_stopping(self):
         old = self.release(store=False, sha='b' * 40)
         stubs = self.FLOW_STUBS + (
@@ -748,6 +766,20 @@ class DeployDevMigrations(unittest.TestCase):
                     self.assertIn('STARTED', p.stdout)
                     self.assertIn('is healthy again', p.stdout)
                     self.assertFalse(os.path.exists(os.path.join(self.home, 'allrice40-dev/qa/deploy-inflight')))
+
+    def test_recovery_checks_native_data_after_stopping_the_replacement(self):
+        prior = self.release()
+        self.saved_release(prior)
+        write(os.path.join(prior, 'scripts/dev-release/verify-native-retention.mjs'),
+              'if (process.env.ALLRICE_NATIVE_RETENTION_PHASE !== "stopped") process.exit(2);\n'
+              'throw Error("DSH_NATIVE_D_ENTRY_INCOMPATIBLE [1 affected, missing_birth_generation]");\n')
+        p = self.run_dd('take_lock() { :; }; stop_both() { echo STOPPED; }; '
+                        'start_both_on() { echo STARTED; }; recover', FILES + ARCHIVED, CONTRACT='row:1')
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn('STOPPED', p.stdout)
+        self.assertIn('missing_birth_generation', p.stdout)
+        self.assertNotIn('STARTED', p.stdout)
+        self.assert_parked()
 
     def test_point_plists_cleans_both_roles_even_when_artifact_is_unchanged(self):
         rel = self.release(sha='b' * 40)
@@ -1051,6 +1083,21 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
             'worker_boot() { :; }; report_after_stop() { :; }; prune_releases() { :; }; '
             'start_job() { [ -f "$2" ] && echo STARTED:$1; }; wait_ready() { echo READY:$2; }; BIN=$SMOKE; ')
         return stubs, smoke
+
+    def test_deploy_rechecks_native_data_before_database_prepare(self):
+        stubs, smoke = self.successful_deploy_stubs()
+        candidate = self.release(sha='b' * 40)
+        trace = os.path.join(self.tmp, 'deploy-retention.trace')
+        stubs += ('precheck() { echo "${5:-pre-stop}" >> "$TRACE"; '
+                  '[ "${5:-}" != stopped ] || { echo changed-native-contents; return 1; }; }; '
+                  'take_lock() { echo lock >> "$TRACE"; }; stop_both() { echo stop >> "$TRACE"; }; '
+                  'pre_migrate_snapshot() { echo snapshot >> "$TRACE"; }; ')
+        p = self.run_dd(stubs + 'deploy --skip-smoke', FILES + ARCHIVED, CONTRACT='row:1',
+                        CANDIDATE=candidate, SMOKE=smoke, ART='sha256:' + 'b' * 64, TRACE=trace)
+        self.assertEqual(p.returncode, 4, p.stdout + p.stderr)
+        self.assertIn('changed-native-contents', p.stderr)
+        with open(trace) as f:
+            self.assertEqual(f.read().splitlines(), ['pre-stop', 'lock', 'stop', 'stopped'])
 
     def test_deploy_seals_optional_person_vm_host_configuration(self):
         stubs, smoke = self.successful_deploy_stubs()

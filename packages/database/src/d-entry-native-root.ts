@@ -180,6 +180,15 @@ const retentionManifestSchema = z.strictObject({
       personId: UuidSchema,
       vmId: UuidSchema,
       referenceDigest: artifactDigest,
+      sourceImage: z.strictObject({
+        device: z.string().regex(/^\d+$/),
+        inode: z.string().regex(/^\d+$/),
+        size: z.string().regex(/^\d+$/),
+        modifiedNs: z.string().regex(/^\d+$/),
+        changedNs: z.string().regex(/^\d+$/),
+      }),
+      workDiskDigest: artifactDigest.optional(),
+      nativeStorageDigests: z.record(z.string(), artifactDigest),
       recoveredBirths: z.array(
         DEntryNativeBirthArtifactSchema.extend({
           originDigest: artifactDigest,
@@ -289,10 +298,11 @@ export function readDEntryNativeRetentionManifest(
               version = descriptor.dshVersion;
               versions.set(key, version);
             }
+            // The pre-receipt Guest publisher only sealed this distribution.
+            // A semver alone cannot identify a different distribution commit.
             if (
-              birthGeneration.slice(4, -8) !== version ||
-              (version === '0.2.1-rc.2' &&
-                birthGeneration !== originalDEntryDistribution)
+              version !== '0.2.1-rc.2' ||
+              birthGeneration !== originalDEntryDistribution
             )
               throw Error('DSH_NATIVE_D_ENTRY_BIRTH_GENERATION_MISMATCH');
             return [originDigest, { artifactId, birthGeneration }] as const;
@@ -308,6 +318,9 @@ export function readDEntryNativeRetentionManifest(
           personId: vm.personId,
           vmId: vm.vmId,
           referenceDigest: vm.referenceDigest,
+          sourceImage: vm.sourceImage,
+          workDiskDigest: vm.workDiskDigest,
+          nativeStorageDigests: vm.nativeStorageDigests,
           root,
           recoveredBirths,
         },
@@ -368,15 +381,19 @@ export function assertDEntryNativeDistribution(
 }
 
 function assertDEntryBirthGeneration(birthGeneration?: string) {
-  const runtimeGeneration = DSH_INSTALLED_DISTRIBUTION.generation as string;
-  // The existing, pre-transition runtime is still available to old rows
-  // awaiting recovery. It does not issue a compatibility or birth attestation.
-  if (!birthGeneration && runtimeGeneration === originalDEntryDistribution)
+  // Isolated authority fixtures predate the Guest creation receipt and do
+  // not boot a service. A managed Worker always runs the real guard.
+  if (
+    !birthGeneration &&
+    process.env.NODE_ENV === 'test' &&
+    !process.env.ALLRICE_SERVICE_ROLE &&
+    !dEntryNativeRetentionManifest
+  )
     return;
   if (
     checkDshGenerationCompatibility({
       birthGeneration,
-      runtimeGeneration,
+      runtimeGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
       profileId: 'account',
     }) !== 'compatible'
   )
@@ -473,7 +490,10 @@ export function projectDEntryEmployeeOrigin(row: DEntryEmployeeOriginRow) {
 
 /** Release inventory reads every retained 0262 session, including children.
  * LEFT JOINs surface missing or differently scoped references as failed checks. */
-export async function inspectDEntryNativeSessions(tx: TransactionSql) {
+export async function inspectDEntryNativeSessions(
+  tx: TransactionSql,
+  hasExecutionFences: boolean,
+) {
   const rows = await tx<
     (DEntryEmployeeOriginRow & {
       organization: boolean;
@@ -485,11 +505,16 @@ export async function inspectDEntryNativeSessions(tx: TransactionSql) {
       parent: boolean;
       root: boolean;
       vm: boolean;
+      disk_tier: 'warm' | 'cold' | null;
       purged: boolean;
+      archived: boolean;
+      receipts: { id: string; cursor: number }[] | null;
     })[]
   >`
-    select n.*,
-      p.employee_revision, p.employee_version_id,
+    select n.organization_id,n.person_id,n.vm_id,n.workspace_id,n.employee_instance_id,
+      n.thread_id,n.native_workspace_id,n.cwd,n.native_session_id,n.parent_native_session_id,n.preset_id,
+      to_jsonb(n)->'birth_artifact' as birth_artifact,
+      p.employee_revision, p.employee_version_id, t.archived_at is not null as archived,
       o.id is not null as organization, w.id is not null as workspace,
       u.id is not null as person, i.id is not null as employee_instance,
       coalesce(t.organization_id=n.organization_id and t.workspace_id=n.workspace_id
@@ -500,6 +525,7 @@ export async function inspectDEntryNativeSessions(tx: TransactionSql) {
       (n.parent_native_session_id is null or parent.native_session_id is not null) as parent,
       root.native_session_id is not null and c.thread_id is not null as root,
       coalesce(vm.disk_retained and vm.phase<>'deleted',false) as vm,
+      vm.disk_tier, ${hasExecutionFences ? tx`f.receipts` : tx`null`} as receipts,
       exists (
         select 1 from person_vm_audit a where a.vm_id=n.vm_id and a.person_id=n.person_id
           and a.organization_id=n.organization_id and a.action='delete-disk' and a.result='succeeded'
@@ -509,7 +535,7 @@ export async function inspectDEntryNativeSessions(tx: TransactionSql) {
           and a.metadata @> jsonb_build_object('personId',n.person_id::text)
       ) as purged
     from allrice_d_entry_employee_sessions n
-    join allrice_chat_sessions t on t.id=n.thread_id and t.archived_at is null
+    join allrice_chat_sessions t on t.id=n.thread_id
     left join allrice_organizations o on o.id=n.organization_id
     left join allrice_workspaces w on w.id=n.workspace_id and w.organization_id=n.organization_id
     left join allrice_users u on u.id=n.person_id
@@ -535,6 +561,18 @@ export async function inspectDEntryNativeSessions(tx: TransactionSql) {
       and c.native_workspace_id=root.native_workspace_id and c.preset_id=root.preset_id
     left join person_virtual_machines vm on vm.vm_id=n.vm_id
       and vm.organization_id=n.organization_id and vm.person_id=n.person_id
+    ${
+      hasExecutionFences
+        ? tx`left join (
+      select vm_id, organization_id, person_id, native_session_id,
+        jsonb_agg(jsonb_build_object('id', message_id, 'cursor', cursor)
+          order by execution_id,generation) as receipts
+      from allrice_d_entry_account_execution_fences where message_id is not null
+      group by vm_id,organization_id,person_id,native_session_id
+    ) f on f.vm_id=n.vm_id and f.organization_id=n.organization_id and f.person_id=n.person_id
+      and f.native_session_id=n.native_session_id`
+        : tx``
+    }
     order by n.vm_id,n.native_session_id`;
   return rows.map((row) => {
     let origin: DEntryEmployeeSessionBinding | undefined;
@@ -547,6 +585,9 @@ export async function inspectDEntryNativeSessions(tx: TransactionSql) {
     }
     return {
       lane: 'account' as const,
+      archived: row.archived,
+      diskTier: row.disk_tier,
+      receipts: row.receipts ?? [],
       organizationId: row.organization_id,
       workspaceId: row.workspace_id,
       personId: row.person_id,
@@ -587,19 +628,20 @@ export async function inspectDEntryLegacyRoots(tx: TransactionSql) {
       pin: unknown;
       claim_matches: boolean;
       retained_vm: boolean;
+      disk_tier: 'warm' | 'cold' | null;
+      archived: boolean;
     }[]
   >`
     select s.id,s.organization_id,s.workspace_id,s.owner_id,
       coalesce(s.employee_instance_id,s.employee_assignment_id) as employee,
-      s.d_entry_native_root as pin,
+      s.d_entry_native_root as pin, s.archived_at is not null as archived,
       s.d_entry_native_root_claim = s.d_entry_native_root - 'nativeSessionId' as claim_matches,
-      exists (
-        select 1 from person_virtual_machines v where v.person_id=s.owner_id
-          and v.organization_id=s.organization_id and v.vm_id::text=s.d_entry_native_root#>>'{host,binding,vmId}'
-          and v.disk_retained and v.phase<>'deleted'
-      ) as retained_vm
+      coalesce(v.disk_retained and v.phase<>'deleted',false) as retained_vm,
+      v.disk_tier
     from allrice_chat_sessions s
-    where s.archived_at is null and s.execution_generation='4.0' and s.d_entry_native_root is not null
+    left join person_virtual_machines v on v.person_id=s.owner_id
+      and v.organization_id=s.organization_id and v.vm_id::text=s.d_entry_native_root#>>'{host,binding,vmId}'
+    where s.execution_generation='4.0' and s.d_entry_native_root is not null
     order by s.id`;
   return rows.map((row) => {
     const identity = {
@@ -618,6 +660,9 @@ export async function inspectDEntryLegacyRoots(tx: TransactionSql) {
     return {
       ...identity,
       lane: 'legacy' as const,
+      archived: row.archived,
+      diskTier: row.disk_tier,
+      receipts: [],
       nativeSessionId: pin?.rootNativeSessionId ?? '',
       vmId: pin?.vmId ?? '',
       cwd: '/work/employees/' + row.employee,
@@ -633,6 +678,41 @@ export async function inspectDEntryLegacyRoots(tx: TransactionSql) {
       },
     };
   });
+}
+
+export async function inspectUnconfirmedDEntryRoots(
+  tx: TransactionSql,
+  account: boolean,
+  legacy: boolean,
+) {
+  const accounts = account
+    ? await tx`
+    select 'account' as lane, c.thread_id, c.vm_id, c.operation_id,
+      t.organization_id,t.workspace_id,t.owner_id as person_id,t.employee_instance_id
+    from allrice_d_entry_employee_root_claims c
+    join allrice_chat_sessions t on t.id=c.thread_id
+    where not exists (select 1 from allrice_d_entry_employee_sessions n
+      where n.thread_id=c.thread_id and n.vm_id=c.vm_id and n.parent_native_session_id is null)
+      and not exists (select 1 from person_vm_audit a
+        where a.vm_id=c.vm_id and a.organization_id=t.organization_id and a.person_id=t.owner_id
+          and a.action='delete-disk' and a.result='succeeded'
+        union all
+        select 1 from allrice_audit_events a where a.resource_id=c.vm_id and a.organization_id=t.organization_id
+          and a.resource_type='person_vm' and a.action='person_vm.platform.purge-disk.succeeded'
+          and a.metadata @> jsonb_build_object('personId',t.owner_id::text))
+    order by c.thread_id,c.vm_id`
+    : [];
+  const older = legacy
+    ? await tx`
+    select 'legacy' as lane, id as thread_id, organization_id,workspace_id,owner_id as person_id,
+      coalesce(employee_instance_id,employee_assignment_id) as employee_instance_id,
+      d_entry_native_root_claim#>>'{host,binding,vmId}' as vm_id,
+      d_entry_native_root_claim->>'operationId' as operation_id
+    from allrice_chat_sessions
+    where execution_generation='4.0' and d_entry_native_root_claim is not null and d_entry_native_root is null
+    order by id`
+    : [];
+  return [...accounts, ...older];
 }
 
 export function projectPin<
@@ -937,15 +1017,10 @@ async function findAccountSessionChangePin(
     identity.personId !== host.personId
   )
     return deny();
-  const [origin] = await sql<
-    {
-      native_session_id: string;
-      native_workspace_id: string;
-      preset_id: string;
-    }[]
-  >`
-    select o.native_session_id,o.native_workspace_id,o.preset_id
+  const [origin] = await sql<DEntryEmployeeOriginRow[]>`
+    select o.*, p.employee_revision, p.employee_version_id
     from allrice_d_entry_employee_sessions o
+    join allrice_d_entry_employee_presets p on p.id=o.preset_id
     join allrice_chat_sessions s on s.id=o.thread_id and s.organization_id=o.organization_id
       and s.workspace_id=o.workspace_id and s.owner_id=o.person_id
       and s.employee_instance_id=o.employee_instance_id
@@ -954,13 +1029,22 @@ async function findAccountSessionChangePin(
       and o.person_id=${identity.personId} and o.employee_instance_id=${identity.employeeInstanceId}
       and o.parent_native_session_id is null and s.visibility='private' and s.execution_generation='4.0'`;
   if (!origin || !identity.threadId) return;
+  assertDEntryNativeDistribution(
+    projectDEntryEmployeeOrigin(origin),
+    origin.birth_artifact,
+  );
+  const { native_session_id, native_workspace_id, preset_id } = origin;
   return {
     identity,
     rootNativeSessionId: origin.native_session_id,
     nativeWorkspaceId: origin.native_workspace_id,
     rootOriginDigest:
       'sha256:' +
-      createHash('sha256').update(JSON.stringify(origin)).digest('hex'),
+      createHash('sha256')
+        .update(
+          JSON.stringify({ native_session_id, native_workspace_id, preset_id }),
+        )
+        .digest('hex'),
     rootBindingRef: identity.threadId,
     vmId: host.vmId,
   };

@@ -19,7 +19,8 @@
 #    (or with none at all), or with journals above contract 1 for a candidate that
 #    predates the journal contract (a rollback checks both before anything stops);
 #    stop Web and Worker and wait until launchd has dropped both jobs, their processes
-#    have exited and their ports are closed; when the candidate has migrations not yet
+#    have exited and their ports are closed; recheck retained native data before
+#    changing the database or service target. When the candidate has migrations not yet
 #    applied (or with --force-snapshot), snapshot the database, the state directories,
 #    .env and both launchd files into qa/pre-migrate/<release>/ (newest two kept; restore:
 #    docs/runbooks/m1-database.md); `pnpm db:prepare` (migrate, sync platform content,
@@ -607,7 +608,8 @@ resume_restored_web() { # preserve the already running original Worker
 # previous SHA. Every step is checked: on any failure the saved files stay for a person.
 restore() {
   local prev; prev=$(sed -n 2p "$INFLIGHT/state" 2>/dev/null) && [ -n "$prev" ] || { say "no saved previous version to restore"; return 1; }
-  local why rel; rel=$(release_of "$INFLIGHT/worker.plist") || return 1
+  local why rel phase; rel=$(release_of "$INFLIGHT/worker.plist") || return 1
+  phase=$(sed -n 1p "$INFLIGHT/state") || return 1
   recovery_pair "$INFLIGHT/web.plist" "$INFLIGHT/worker.plist" "$prev" && dev_plist_pair || return 1
   say "restoring the previous version ${prev:0:8}"
   local mode=release need_wake=no process proof
@@ -635,6 +637,13 @@ restore() {
   # The new Worker may have raised the journal contract: never start a version that cannot read it.
   if ! why=$(check_contract_known "$rel"); then
     refuse_restore restore-contract "$prev" "$why"; return 1
+  fi
+  if [ "$phase" = switching ] || [ "$mode" = release ]; then
+    # A replacement may have accepted writes after the earlier checks.
+    local art; art=$(penv "$INFLIGHT/worker.plist" ALLRICE_DSH_NATIVE_ARTIFACT_ID) || return 1
+    if ! why=$(check_stopped_native "$rel" "$prev" "$art"); then
+      refuse_restore restore-native-retention "$prev" "$why"; return 1
+    fi
   fi
   cp -p "$INFLIGHT/web.plist" "$WEB_PLIST" && cp -p "$INFLIGHT/worker.plist" "$WORKER_PLIST" \
     && cmp -s "$INFLIGHT/web.plist" "$WEB_PLIST" && cmp -s "$INFLIGHT/worker.plist" "$WORKER_PLIST" \
@@ -694,11 +703,12 @@ on_exit() { # rc
 trap 'on_exit $?' EXIT
 trap 'exit 130' INT TERM HUP
 
-# Pre-stop check: does the candidate cover every chat, origin and schedule control that
-# exists now? Runs the candidate's own verifier against the live database.
-precheck() { # rel sha art log -> prints the reason on failure
+# Runs the target's native verifier with its release identity and the Dev database.
+precheck() { # rel sha art log [stopped] -> prints the reason on failure
+  local phase="${5:-pre-stop}" env_args=()
+  if [ "$phase" = stopped ]; then env_args+=(ALLRICE_NATIVE_RETENTION_PHASE=stopped); fi
   local from; from=$(( $([ -f "$4" ] && wc -l < "$4" || echo 0) + 1 )) # read only this check's output
-  if ( cd "$1" && "$BIN/with-env" worker env ALLRICE_DSH_NATIVE_ARTIFACT_ID="$3" \
+  if ( cd "$1" && "$BIN/with-env" worker env ${env_args[@]+"${env_args[@]}"} ALLRICE_DSH_NATIVE_ARTIFACT_ID="$3" \
          ALLRICE_DSH_CORDIS_CONFIG="$1/apps/worker/dsh/allrice-restricted.cordis.yml" \
          node scripts/dev-release/verify-native-retention.mjs --root="$1" --release-sha="$2" ) >> "$4" 2>&1; then return 0; fi
   local out reason code; out=$(tail -n "+$from" "$4")
@@ -706,11 +716,22 @@ precheck() { # rel sha art log -> prints the reason on failure
   if grep -qE 'relation "[^"]+" does not exist' <<<"$out"; then
     echo "the candidate's checker needs tables from migrations not yet applied: a defect, the checker must run on the schema before its migrations"
   elif [[ "$code" == *INCOMPATIBLE* ]]; then
-    echo "existing contexts are incompatible with this version: ${reason:0:300}. Archive them or confirm first"
+    echo "existing contexts are incompatible with this version: ${reason:0:300}. Evidence: $4"
   elif [[ "$code" == *JOURNAL_CONTRACT* ]]; then
     echo "this version's journal contract range does not cover the journals in the database: ${reason:0:300}"
-  else echo "pre-stop native check failed: ${reason:-see $4}"; fi
+  else echo "$phase native check failed: ${reason:-see $4}"; fi
   return 1
+}
+
+check_stopped_native() { # rel sha art; call only after stop_both, under the deploy lock
+  local log="$BLOG"
+  if [ -z "$log" ]; then
+    mkdir -p "$STATE/deploy-logs" || return 1
+    log="$STATE/deploy-logs/recover-$(date +%Y%m%d-%H%M%S).log"
+  fi
+  # Repeat the journal check even when the retained target predates the wrapper.
+  local why; if ! why=$(check_contract_known "$1"); then echo "$why"; return 1; fi
+  precheck "$1" "$2" "$3" "$log" stopped
 }
 
 discard() { git -C "$REPO" worktree remove --force "$1" 2>/dev/null || rm -rf -- "$1"; git -C "$REPO" worktree prune; }
@@ -867,6 +888,7 @@ rollback() { # [release-dir]
   say "rolling back to $(basename "$target") (${sha:0:8}); database migrations are not reverted"
   inflight_begin "$cur_sha"
   stop_both release || die "services did not stop"
+  why=$(check_stopped_native "$target" "$sha" "$art") || die "$why" 4
   inflight_phase switching
   activate_plists
   start_both_on "$sha" || die "rollback target did not become healthy"
@@ -972,6 +994,7 @@ deploy() {
   say "stopping web and worker"
   stop_both release || die "services did not stop"
   report_after_stop "$boot"
+  why=$(check_stopped_native "$rel" "$sha" "$art") || die "$why" 4
   pre_migrate_snapshot "$(basename "$rel")" "$pending" "$snap"
   inflight_phase migrating
   say "db:prepare (migrate, sync platform content, verify)"

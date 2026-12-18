@@ -1,5 +1,9 @@
 import type postgres from 'postgres';
 import type { EmployeeExecutionSnapshot } from '@allrice/contracts';
+import {
+  installedDshCompatibleBirths,
+  installedDshContinues,
+} from './conversation/current-execution-binding.ts';
 import { readChatNativeRootOrigin } from './conversation/native-session-binding.ts';
 import { nativeRootDigest } from './conversation/native-root-origin.ts';
 type DeliveryAdmissionSnapshot = Omit<
@@ -67,13 +71,16 @@ export async function selectCheckedFinalDeliveryArtifact(
   await tx`select id from allrice_chat_sessions where id=${input.sessionId} and organization_id=${input.organizationId} and workspace_id=${input.workspaceId} and owner_id=${input.ownerId} for share`;
   const origin = await readChatNativeRootOrigin(tx, input);
   if (!origin) return; // Explicit old business birth, never current primary.
+  if (!installedDshContinues(origin.distributionGeneration, 'restricted'))
+    throw Error('FINAL_DELIVERY_NATIVE_ORIGIN_CONFLICT');
   // A pin's artifact is its first writer, which may be a later release than
   // the origin's; only scope, generation, profile and origin must agree.
   const [conflict] = await tx`select 1 from allrice_native_session_bindings
     where context_kind='chat' and context_id=${input.sessionId} and (
       organization_id<>${input.organizationId} or workspace_id<>${input.workspaceId}
       or owner_id<>${input.ownerId} or storage_context_key<>${input.sessionId}
-      or distribution_generation<>${origin.distributionGeneration} or profile_id<>'restricted'
+      or not (distribution_generation=any(${tx.array(installedDshCompatibleBirths('restricted'))}::text[]))
+      or profile_id<>'restricted'
       or binding_basis<>'business_root_origin'
       or root_origin_digest is distinct from ${nativeRootDigest(origin)}) limit 1`;
   if (conflict) throw Error('FINAL_DELIVERY_NATIVE_ORIGIN_CONFLICT');

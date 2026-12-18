@@ -2,8 +2,13 @@ import { z } from 'zod';
 import { getDatabase } from '../core/client.ts';
 import { checkDshGenerationCompatibility } from './current-execution-binding.ts';
 import {
+  NativeRootOriginSchema,
+  nativeRootDigest,
+} from './native-root-origin.ts';
+import {
   inspectDEntryNativeSessions,
   inspectDEntryLegacyRoots,
+  inspectUnconfirmedDEntryRoots,
 } from '../d-entry-native-root.ts';
 
 const PARTITIONS = {
@@ -28,13 +33,19 @@ export async function inspectNativeContextCompatibility(
     const [schema] = await tx<
       {
         d_entry: boolean;
+        legacy_root: boolean;
         account: boolean;
+        execution_fences: boolean;
       }[]
     >`
       select exists (
         select 1 from pg_attribute where attrelid='allrice_chat_sessions'::regclass
           and attname='execution_generation' and not attisdropped
-      ) as d_entry, to_regclass('allrice_d_entry_employee_sessions') is not null as account`;
+      ) as d_entry,
+      exists (select 1 from pg_attribute where attrelid='allrice_chat_sessions'::regclass
+        and attname='d_entry_native_root' and not attisdropped) as legacy_root,
+      to_regclass('allrice_d_entry_employee_sessions') is not null as account,
+      to_regclass('allrice_d_entry_account_execution_fences') is not null as execution_fences`;
     const compatible = (
       birthGeneration: string | null,
       profileId: 'restricted' | 'technical',
@@ -48,13 +59,16 @@ export async function inspectNativeContextCompatibility(
       {
         generation: string | null;
         package_generation: string | null;
+        has_origin: boolean;
         n: number;
       }[]
     >`
       select c.native_root_origin->>'distributionGeneration' as generation,
-        (case when allrice_native_session_version_compatible(c.native_root_origin,latest.manifest)
+        (case when c.native_root_origin->>'schemaVersion'='2' then null
+          when allrice_native_session_version_compatible(c.native_root_origin,latest.manifest)
           then latest.manifest else frozen.manifest end)
           #>>'{runtimePackage,runtimeManifest,distributionGeneration}' as package_generation,
+        c.native_root_origin is not null as has_origin,
         count(*)::int as n
       from allrice_chat_sessions c
       left join allrice_employee_assignments a on a.id=c.employee_assignment_id
@@ -65,20 +79,30 @@ export async function inspectNativeContextCompatibility(
         and frozen.organization_id=c.organization_id and frozen.workspace_id=c.workspace_id and frozen.employee_id=a.employee_id
       where c.archived_at is null
       ${schema?.d_entry ? tx`and c.execution_generation is distinct from '4.0'` : tx``}
-      group by 1,2`;
+      and not exists (select 1 from allrice_native_context_retirements r
+        where r.context_kind='chat' and r.context_id=c.id)
+      group by 1,2,3`;
     const live = () => tx`not exists (select 1 from allrice_chat_sessions c
-      where b.context_kind='chat' and c.id=b.context_id and c.archived_at is not null)`;
+      where b.context_kind='chat' and c.id=b.context_id and c.archived_at is not null)
+      and not exists (select 1 from allrice_native_context_retirements r
+        where r.context_kind=b.context_kind and r.context_id=b.context_id)`;
     const pins = await tx<
       {
         generation: string;
-        origin: string | null;
+        origin: unknown;
         profile_id: 'restricted' | 'technical';
-        n: number;
+        basis: string;
+        origin_digest: string | null;
+        context_kind: string;
+        context_id: string;
+        storage_key: string;
+        artifact_matches: boolean;
       }[]
     >`
-      select b.distribution_generation as generation, case when b.binding_basis='business_root_origin'
-        then coalesce(c.native_root_origin, t.native_root_origin, p.native_root_origin)->>'distributionGeneration'
-        end as origin, b.profile_id, count(*)::int as n
+      select b.distribution_generation as generation, b.profile_id,
+        coalesce(c.native_root_origin, t.native_root_origin, p.native_root_origin) as origin,
+        b.binding_basis as basis,b.root_origin_digest as origin_digest,b.context_kind,b.context_id,
+        b.storage_context_key as storage_key,b.artifact_id=b.artifact_manifest_digest as artifact_matches
       from allrice_native_session_bindings b
       left join allrice_chat_sessions c on b.context_kind='chat' and c.id=b.context_id
         and c.organization_id=b.organization_id and c.workspace_id=b.workspace_id and c.owner_id=b.owner_id
@@ -88,13 +112,18 @@ export async function inspectNativeContextCompatibility(
         and (p.native_root_origin->>'schemaVersion' is distinct from '2'
           or p.native_root_origin->'scope' = jsonb_build_object(
             'organizationId',b.organization_id,'workspaceId',b.workspace_id,'ownerId',b.owner_id))
-      where ${live()} group by 1,2,3`;
+      where ${live()}`;
     const dEntrySessions = schema?.account
-      ? await inspectDEntryNativeSessions(tx)
+      ? await inspectDEntryNativeSessions(tx, !!schema.execution_fences)
       : [];
-    const dEntryLegacyRoots = schema?.d_entry
+    const dEntryLegacyRoots = schema?.legacy_root
       ? await inspectDEntryLegacyRoots(tx)
       : [];
+    const dEntryUnconfirmed = await inspectUnconfirmedDEntryRoots(
+      tx,
+      !!schema?.account,
+      !!schema?.legacy_root,
+    );
     const roots = input.storageRoots.map(
       (root) => root.replace(/\/+$/, '') + '/',
     );
@@ -130,26 +159,42 @@ export async function inspectNativeContextCompatibility(
         })),
       });
     }
+    const incompatible = chats.filter(
+      (chat) =>
+        !compatible(chat.generation, 'restricted') ||
+        (chat.package_generation != null &&
+          !compatible(chat.package_generation, 'restricted')),
+    );
     return {
-      incompatibleChats: chats
-        .filter(
-          (chat) =>
-            !compatible(chat.generation, 'restricted') ||
-            (chat.package_generation != null &&
-              !compatible(chat.package_generation, 'restricted')),
+      incompatibleChats: incompatible.reduce((sum, chat) => sum + chat.n, 0),
+      incompatibleRetainedChats: incompatible.reduce(
+        (sum, chat) => sum + (chat.has_origin ? chat.n : 0),
+        0,
+      ),
+      incompatiblePins: pins.filter((pin) => {
+        if (
+          !pin.artifact_matches ||
+          !compatible(pin.generation, pin.profile_id)
         )
-        .reduce((sum, chat) => sum + chat.n, 0),
-      incompatiblePins: pins
-        .filter(
-          (pin) =>
-            !compatible(pin.origin, pin.profile_id) ||
-            !compatible(pin.generation, pin.profile_id),
-        )
-        .reduce((sum, pin) => sum + pin.n, 0),
+          return true;
+        if (pin.basis === 'approved_compatibility_reader') return false;
+        const origin = NativeRootOriginSchema.safeParse(pin.origin);
+        return (
+          pin.basis !== 'business_root_origin' ||
+          !origin.success ||
+          origin.data.contextKind !== pin.context_kind ||
+          origin.data.contextId !== pin.context_id ||
+          origin.data.rootSeed !== pin.storage_key ||
+          origin.data.profileId !== pin.profile_id ||
+          nativeRootDigest(origin.data) !== pin.origin_digest ||
+          !compatible(origin.data.distributionGeneration, pin.profile_id)
+        );
+      }).length,
       pinsOutsideStorageRoots: moved!.n,
       controlPartitions,
       dEntrySessions,
       dEntryLegacyRoots,
+      dEntryUnconfirmed,
     };
   });
 }
