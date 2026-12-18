@@ -40,13 +40,11 @@ commit `b150a551b8d465e31e418e1b2eaf5e79bbb7d28e`:
 - `packages/client/ui-layout/src/client/AppFrame.module.css`
 - `packages/client/ui-sidebar/src/client/SidebarRoot.module.css`
 - `packages/client/ui-conversation/src/client/**`
-- `packages/client/ui-primitives/src/icons/index.tsx` (six queue glyphs and Think glyph)
-- `packages/client/ui-primitives/src/DisclosureRow.tsx` and `DisclosureRow.module.css`
 
-`work-process.tsx` uses the native `DisclosureRow` primitive (imports and string
-class joining adapted) and unchanged `ReasoningRow.module.css`. AllRice adds
-Chinese grouping over public tool events and server timing; it does not expose
-raw model reasoning or create a second execution timeline.
+`work-process.tsx` imports `DisclosureRow` and icons from the public
+`@deepseek-ai/dsh-client-ui-primitives` package and retains the upstream
+`ReasoningRow.module.css`. AllRice groups public tool events and server timing
+with Chinese labels.
 
 The copied files live under `apps/web/app/dsh-upstream` and
 `apps/web/app/chatflow/dsh-upstream`. AllRice supplies a SaaS adapter over those
@@ -86,8 +84,8 @@ file links; it does not fork the native incremental Markdown renderer.
 
 DSH `0.1.7-rc.1`, commit `46a7f68b0922371ce7144b668b90e377d8e799f4`,
 https://github.com/deepseek-ai/deepseek-harness, MIT.
-Native workspace Rows/tree/locales and the collapsedSessionRows excerpt are
-preserved under `apps/web/app/chatflow/dsh-upstream/workspace/`. Source hashes
+Native workspace Rows/tree/locales are preserved under
+`apps/web/app/chatflow/dsh-upstream/workspace/`. Source hashes
 and minimal host-projection/employee/accessibility patches are recorded in
 `apps/web/app/dsh-upstream/upstream.json` and `scripts/dsh-ui-patches/`.
 The official ui-primitives package and its runtime dependencies are consumed
@@ -145,23 +143,21 @@ browser actions and keep the native card button clear of legacy panel styles.
 The MIT notice above applies; hashes and patches are in the WebUI ledger.
 
 Message images retain ui-attachment MessageImage/ImageGallery and original CSS,
-ui-conversation HistoricalImageCache and nextPaint from the same 0.1.7-rc.1
+ui-conversation HistoricalImageCache from the same 0.1.7-rc.1
 commit. Recorded patches adapt the Allrice session HTTP transport and optional
 image dimensions, and decode durable bytes before releasing the preview. The
 DeepSeek MIT notice above applies; source and patch hashes are in the WebUI ledger.
 
 ### Fixed Web UI 0.2.1-rc.2 compatibility integration
 
-The twelve recorded component groups and the installed Web UI packages are
+The recorded component groups and the installed Web UI packages are
 updated to official commit `687f282e8625c6b8d11ff58211a90524be2e4317`
 (`0.2.1-rc.2`). This also includes the existing public UI components' required
 `dsh-util-code-language` utility, the small process group-tree classifier, and
 limited radius, focus, material, semantic-color and typography declarations
 from the official theme styles. The DeepSeek MIT notice above applies.
 
-The earlier top-level theme/style sources remain independently pinned, as does
-`collapsedSessionRows` at `46a7f68b0922371ce7144b668b90e377d8e799f4`
-(`0.1.7-rc.1`) to preserve the existing AllRice session-list behavior. Exact
+The earlier top-level theme/style sources remain independently pinned. Exact
 sources, patches, published assets and dependency resolution checks are recorded
 in `apps/web/app/dsh-upstream/upstream.json`; this upgrade does not replace
 AllRice authentication, stores, file permissions or Worker execution services.

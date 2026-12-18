@@ -13,16 +13,14 @@ skills/office/references/docx.md
 skills/office/references/xlsx.md
 skills/office/references/pptx.md
 
-# Native DSH reasoning/disclosure presentation styles.
+# Native DSH reasoning presentation styles.
 apps/web/app/chatflow/dsh-upstream/ReasoningRow.module.css
-apps/web/app/chatflow/dsh-upstream/DisclosureRow.module.css
 
 # Pinned DSH workspace source (source/patch checks in UI provenance).
 apps/web/app/chatflow/dsh-upstream/workspace/Rows.tsx
 apps/web/app/chatflow/dsh-upstream/workspace/Rows.module.css
 apps/web/app/chatflow/dsh-upstream/workspace/tree.ts
 apps/web/app/chatflow/dsh-upstream/workspace/locales.ts
-apps/web/app/chatflow/dsh-upstream/workspace/collapsed-session-rows.ts
 
 apps/web/app/chatflow/dsh-upstream/dock/
 
@@ -34,9 +32,6 @@ apps/web/app/chatflow/dsh-upstream/feedback/
 
 # Pinned official conversation grouping; verified with recorded compatibility patches.
 apps/web/app/chatflow/dsh-upstream/process/
-
-# Native DSH task plan panel; source and lifecycle patch verified in the UI ledger.
-apps/web/app/chatflow/dsh-upstream/todo/
 
 # Pinned native archive components; exact source/patch bytes verified by dsh-ui.
 apps/web/app/chatflow/dsh-upstream/archive/ArchiveSession.tsx

@@ -6,6 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual, parseArgs } from 'node:util';
 import { parse } from 'yaml';
 import semver from 'semver';
+import ts from 'typescript';
 import { accountNativeProfileRestrictions } from '../packages/contracts/src/d-entry-account-workbench.ts';
 import { sensitivePageUpgradeCapability } from '../packages/d-entry-principal/src/page-capability-policy.ts';
 import {
@@ -126,16 +127,18 @@ const upgradeDisabled = [
   'device-hub',
   'ui-device-info',
   'remote-connection',
+  'shared-texture',
+  'authentication-token',
 ];
 
 const surfacePatterns = {
   'computer-use':
-    /\b(?:cua|computer[ -]?use|computer[ -]?control|desktop[ -]?control|frame[ -]?forwarding|app[ -]?cast|screen[ -]?cast)\b/i,
+    /\b(?:cua|computer[ -]?use|computer[ -]?control|desktop[ -]?control|frame[ -]?forwarding|shared[ -]?texture|app[ -]?cast|screen[ -]?cast)\b/i,
   'cloud-audio':
     /\b(?:cloud[ -]?audio|voice[ -]?input|speech[ -]?to[ -]?text|text[ -]?to[ -]?speech|audio[ -]?transcri\w*)\b/i,
   'remote-pairing':
-    /\b(?:device[ -]?(?:hub|info|pair\w*)|remote[ -]?(?:connection|pair\w*|relay)|cross[ -]?device|pairing)\b/i,
-  'log-upload': /\bsession[ -]?(?:log|telemetry)\b/i,
+    /\b(?:device[ -]?(?:hub|info|pair\w*)|remote[ -]?(?:connection|pair\w*|relay)|cross[ -]?device|authentication[ -]?token|pairing)\b/i,
+  'log-upload': /\b(?:session[ -]?(?:log|telemetry)|log[ -]?upload)\b/i,
   feedback: /\bfeedback\b/i,
   telemetry:
     /\b(?:telemetry|metrics|otel|otlp|analytics|crash[ -]?report\w*)\b/i,
@@ -150,6 +153,7 @@ const surfacePatterns = {
   'updates-resources': /\b(?:update\w*|download\w*|resources?)\b/i,
 };
 const deniedSurfaces = ['computer-use', 'cloud-audio', 'remote-pairing'];
+const privateOutboundSurfaces = ['feedback', 'log-upload', 'telemetry'];
 const monitored = [...Object.keys(surfacePatterns), 'other'];
 
 function surfaces(...identities) {
@@ -293,22 +297,61 @@ const yamlEntries = (text) =>
     ],
   });
 
-async function bundleLayers(packages, names, missing, digests) {
+async function candidateWebTemplate(packages) {
+  const boot = packages.find(
+    ({ meta }) => meta.name === '@deepseek-ai/dsh-app-boot',
+  );
+  const main = boot?.meta.main;
+  if (
+    typeof main !== 'string' ||
+    !/^(?:\.\/)?[\w/-]+(?:\.[\w-]+)*\.(?:m?js|cjs)$/.test(main)
+  )
+    return;
+  const bytes = await optional(readFile(join(boot.directory, main), 'utf8'));
+  if (bytes === undefined) return;
+  const file = ts.createSourceFile(main, bytes, ts.ScriptTarget.Latest);
+  const template = file.statements
+    .filter(ts.isVariableStatement)
+    .flatMap((statement) => [...statement.declarationList.declarations])
+    .find(
+      (declaration) => declaration.name.getText(file) === 'PROFILE_TEMPLATES',
+    );
+  const property = (node, key) =>
+    node &&
+    ts.isObjectLiteralExpression(node) &&
+    node.properties.find(
+      (prop) =>
+        ts.isPropertyAssignment(prop) &&
+        (ts.isIdentifier(prop.name) || ts.isStringLiteral(prop.name)) &&
+        prop.name.text === key,
+    )?.initializer;
+  const bundles = property(property(template?.initializer, 'web'), 'bundles');
+  if (
+    bundles &&
+    ts.isArrayLiteralExpression(bundles) &&
+    bundles.elements.every(ts.isStringLiteral)
+  )
+    return bundles.elements.map(({ text }) => text);
+}
+
+async function bundleLayers(packages, names, sources, evidence) {
   const layers = [];
   for (const name of names) {
     const bundle = packages.find(({ meta }) => meta.name === name);
     const patches = bundlePaths(bundle?.meta);
-    if (!patches.length) missing.add(name);
+    if (!patches.length) evidence.missingBundles.add(name);
     for (const path of patches) {
       if (!validBundlePath(path)) throw new Error('Invalid bundle patch path');
-      const content = await optional(
-        readFile(join(bundle.directory, path), 'utf8'),
-      );
       const key = name + '/' + path.slice(2);
-      if (content === undefined) missing.add(key);
+      const disk =
+        bundle.directory &&
+        (await optional(readFile(join(bundle.directory, path), 'utf8')));
+      const content = disk ?? sources[key];
+      if (disk !== undefined) evidence.diskBundleDigests[key] = sha256(disk);
+      if (content === undefined) evidence.missingBundles.add(key);
       else {
         layers.push(yamlEntries(content));
-        digests[key] = sha256(content);
+        evidence.bundleDigests[key] = sha256(content);
       }
     }
   }
@@ -431,10 +474,39 @@ function outboundConfig(config, prefix = '') {
 function profileIdentity(value) {
   if (
     typeof value === 'string' &&
-    /(?:^[/\\]|(?:^|\/)[a-z][a-z\d.+-]*:[/\\])/i.test(value)
+    /(?:^|\/)(?:[/\\]|[a-z][a-z\d.+-]*:[/\\])/i.test(value)
   )
     return `local-path-sha256:${sha256(value)}`;
   return value;
+}
+
+function safeProfileLabel(value) {
+  if (value === undefined) return;
+  return label(value)
+    ? profileIdentity(value)
+    : `redacted-sha256:${sha256(String(value))}`;
+}
+
+const pluginPath = (row) => row.path ?? row.id;
+const presetPaths = (plugins) =>
+  plugins
+    .filter((row) => row.package === '@deepseek-ai/dsh-agent-preset')
+    .map(pluginPath)
+    .sort((a, b) => b.length - a.length);
+const containingPreset = (path, presets) =>
+  presets.find((parent) => path.startsWith(parent + '/'));
+
+function pluginConflicts(plugins) {
+  const presets = presetPaths(plugins);
+  const groups = Map.groupBy(plugins, (row) =>
+    JSON.stringify([containingPreset(pluginPath(row), presets), row.id]),
+  );
+  return [
+    ...[...groups.values()].filter((rows) => rows.length > 1),
+    ...[...Map.groupBy(plugins, pluginPath).values()].filter(
+      (rows) => new Set(rows.map(({ id }) => id)).size > 1,
+    ),
+  ];
 }
 
 function configuredOutbound(profiles) {
@@ -486,24 +558,33 @@ function profileView(rows) {
         accountGoalEnabled: profile.accountGoalEnabled,
         emptyCapabilities: profile.emptyCapabilities,
         contextSha256: profile.contextSha256,
+        warnings: profile.warnings,
         plugins: sorted(
           Object.fromEntries(
-            profile.plugins.map(
-              ({ id, path, package: pkg, state, conditionSha256, inject }) => [
-                profileIdentity(path ?? id),
-                {
-                  id: profileIdentity(id),
-                  path: profileIdentity(path),
-                  package: profileIdentity(pkg),
-                  state,
-                  ...(profile.evidence !== 'isolated-runtime' && {
-                    conditionSha256,
-                    inject: Array.isArray(inject)
-                      ? inject.map(profileIdentity)
-                      : undefined,
-                  }),
-                },
-              ],
+            [...Map.groupBy(profile.plugins, pluginPath)].flatMap(
+              ([key, matches]) => {
+                if (matches.length > 1) return [];
+                const [
+                  { id, path, package: pkg, state, conditionSha256, inject },
+                ] = matches;
+                return [
+                  [
+                    safeProfileLabel(key),
+                    {
+                      id: safeProfileLabel(id),
+                      path: safeProfileLabel(path),
+                      package: safeProfileLabel(pkg),
+                      state,
+                      ...(profile.evidence !== 'isolated-runtime' && {
+                        conditionSha256,
+                        inject: Array.isArray(inject)
+                          ? inject.map(profileIdentity)
+                          : undefined,
+                      }),
+                    },
+                  ],
+                ];
+              },
             ),
           ),
         ),
@@ -517,7 +598,7 @@ async function composeProfiles(
   packages,
   patch,
   root,
-  { installed = false, missing = new Set(), digests = {} } = {},
+  { webTemplateBundles, bundlePatches = {} } = {},
 ) {
   // Use the pinned installation's native Cordis patch algorithm on data.
   // Candidate JS and !!js expressions are never evaluated.
@@ -527,29 +608,34 @@ async function composeProfiles(
   const profile = await json(
     join(root, web, 'profiles/allrice-web/package.json'),
   );
-  const upstream = await bundleLayers(
-    packages,
-    PROFILE_TEMPLATES.web.bundles,
-    missing,
-    digests,
-  );
-  const allrice = await bundleLayers(
-    packages,
-    profile.dsh.profile.bundles.filter(
-      (name) => name !== '@allrice/dsh-web-composition',
-    ),
-    missing,
-    digests,
-  );
-  const assemble = (layers, managed = false) => ({
-    evidence: 'cordis-composition',
-    plugins: profileRows(
-      composeEntries(layers, () => {}),
-      'enabled',
-      '',
-      managed,
-    ),
-  });
+  const template = webTemplateBundles ?? PROFILE_TEMPLATES.web.bundles;
+  const evidence = {
+    webTemplateBundles: template,
+    missingBundles: new Set(),
+    bundleDigests: {},
+    diskBundleDigests: {},
+  };
+  const readBundles = (names) =>
+    bundleLayers(packages, names, bundlePatches, evidence);
+  const upstream = await readBundles(template);
+  const allrice = webTemplateBundles
+    ? upstream
+    : await readBundles(profile.dsh.profile.bundles.filter(isDsh));
+  const assemble = (layers, managed = false) => {
+    const warnings = [];
+    const rows = composeEntries(layers, (message) =>
+      warnings.push(
+        message.replace(/"(?:[^"\\]|\\.)*"/g, (quoted) =>
+          JSON.stringify(safeProfileLabel(JSON.parse(quoted))),
+        ),
+      ),
+    );
+    return {
+      evidence: 'cordis-composition',
+      plugins: profileRows(rows, 'enabled', '', managed),
+      warnings: unique(warnings),
+    };
+  };
   const output = {};
   if (upstream.length) output['upstream-default'] = assemble(upstream);
   if (allrice.length) {
@@ -579,18 +665,16 @@ async function composeProfiles(
     );
     for (const name of accountProfiles) output[name] = account;
   }
-  if (installed) {
-    const read = async (name) => ({
-      evidence: 'cordis-config',
-      plugins: profileRows(
-        yamlEntries(await readFile(join(root, worker, name), 'utf8')),
-      ),
-    });
-    output['allrice-restricted'] = await read('allrice-restricted.cordis.yml');
-    output['technical-employee'] = await read('allrice-technical.cordis.yml');
-    output.worker = output['allrice-restricted'];
-  }
-  return output;
+  const read = async (name) => ({
+    evidence: 'cordis-config',
+    plugins: profileRows(
+      yamlEntries(await readFile(join(root, worker, name), 'utf8')),
+    ),
+  });
+  output['allrice-restricted'] = await read('allrice-restricted.cordis.yml');
+  output['technical-employee'] = await read('allrice-technical.cordis.yml');
+  output.worker = output['allrice-restricted'];
+  return { profiles: output, ...evidence };
 }
 
 async function privateAssets(packages, expected) {
@@ -624,7 +708,7 @@ async function currentFacts(root) {
     ledger,
     upstream,
     ui,
-    patch,
+    patchSource,
     upgradePatch,
     lock,
     workspace,
@@ -637,7 +721,7 @@ async function currentFacts(root) {
       (name) => json(join(root, worker, name + '.json')),
     ),
     json(join(root, 'apps/web/app/dsh-upstream/upstream.json')),
-    readFile(join(root, webPatch), 'utf8').then(yamlEntries),
+    readFile(join(root, webPatch), 'utf8'),
     readFile(join(root, upgradePatchPath), 'utf8').then(yamlEntries),
     readFile(join(root, 'pnpm-lock.yaml'), 'utf8').then(parse),
     readFile(join(root, 'pnpm-workspace.yaml'), 'utf8').then(parse),
@@ -647,6 +731,13 @@ async function currentFacts(root) {
     collectPrivateDshImports(root),
   ]);
   const { installed, candidate } = distributionFacts(distribution);
+  const patch = yamlEntries(patchSource);
+  const outboundApprovals = compatibility.approvedOutboundObservations ?? [];
+  if (
+    !Array.isArray(outboundApprovals) ||
+    !outboundApprovals.every(outboundObservation)
+  )
+    throw new Error('Invalid installed outbound observation approvals');
   const principalOutput = await optional(
     json(
       join(
@@ -693,13 +784,7 @@ async function currentFacts(root) {
       ),
     ),
   );
-  const missingBundles = new Set();
-  const bundleDigests = {};
-  const profiles = await composeProfiles(packages, patch, root, {
-    installed: true,
-    missing: missingBundles,
-    digests: bundleDigests,
-  });
+  const composition = await composeProfiles(packages, patch, root);
   const artifacts = {
     worker: { version: upstream.version, sha256: upstream.sourceArchiveSha256 },
     'web-client': { version: manifests[web]?.engines?.dsh },
@@ -773,12 +858,12 @@ async function currentFacts(root) {
     lockInventory,
     workspaceDependencies,
     packages: packages.map(({ meta }) => meta),
-    profiles,
+    ...composition,
     patch,
+    patchSha256: sha256(patchSource),
     upgradePatch,
+    outboundApprovals,
     missingPrivateTargets,
-    missingBundles,
-    bundleDigests,
     runtime: {
       endpoints: await collectPageEndpoints(
         join(root, 'node_modules/.pnpm'),
@@ -807,19 +892,25 @@ async function currentFacts(root) {
   };
 }
 
-function patchChecks(patch, requiredIds) {
+function patchChecks(patch, targets) {
   const states = new Map();
   for (const { id, name, disabled, insert } of patch)
-    if (id && !insert && disabled !== undefined)
-      states.set(id, disabled === true && name === undefined);
+    if (
+      targets.has(id) &&
+      !insert &&
+      disabled !== undefined &&
+      (!name || !targets.get(id) || name === targets.get(id))
+    )
+      states.set(id, disabled === true);
   return Object.fromEntries(
-    requiredIds.map((id) => [id, states.get(id) === true]),
+    [...targets.keys()].sort().map((id) => [id, states.get(id) === true]),
   );
 }
 
 function hasProfileEvidence(profile, name) {
   if (
     profile?.evidence !== 'isolated-runtime' ||
+    profile.plugins.some(({ state }) => state === 'conditional') ||
     !profile.plugins.some(
       ({ id, state }) => id === 'agent' && state !== 'disabled',
     )
@@ -859,8 +950,14 @@ const closedMethods = new Set([
   'openInApp',
 ]);
 const closedLogMethods = new Set(['export', 'upload', 'download', 'settings']);
+const closedCommands = new Set([
+  'export',
+  'session-log-download',
+  'plan',
+  'compact',
+]);
 
-function legacyCapability(profile, kind, id, inventory) {
+function legacyCapability(goalAllowed, kind, id, inventory) {
   if (kind === 'rpc' || kind === 'internalRequests') {
     const [namespace, method] = id.split('/');
     const declarations = inventory.get(id) ?? [
@@ -873,60 +970,200 @@ function legacyCapability(profile, kind, id, inventory) {
         (entry.namespace === 'sessionLog' &&
           closedLogMethods.has(entry.method)) ||
         sensitivePageUpgradeCapability(entry) === 'plugin-management' ||
-        (profile === 'web-client' &&
+        (!goalAllowed &&
           (entry.namespace === 'goals' || entry.service === 'goals') &&
-          sensitivePageUpgradeCapability(entry) === 'platform-settings'),
+          entry.method !== 'get'),
     );
   }
   const command = id.replace(/^\//, '');
-  return closedMethods.has(command) || command === 'session-log-download';
+  return (
+    closedMethods.has(command) ||
+    closedCommands.has(command) ||
+    (!goalAllowed && command === 'goal')
+  );
+}
+
+function deniedPluginSurface(row) {
+  return surfaces(row.id, row.package).find((surface) =>
+    deniedSurfaces.includes(surface),
+  );
+}
+
+function requiredTargets(plugins, matches) {
+  const presets = presetPaths(plugins);
+  const targets = plugins.filter(
+    (row) => matches(row) && !containingPreset(pluginPath(row), presets),
+  );
+  return new Map(
+    targets
+      .filter(
+        (row) =>
+          !targets.some((parent) =>
+            pluginPath(row).startsWith(pluginPath(parent) + '/'),
+          ),
+      )
+      .map((row) => [row.id, row.package]),
+  );
+}
+
+function accountGoalPlugin(name, profile, row) {
+  return (
+    accountProfiles.includes(name) &&
+    profile?.accountGoalEnabled === true &&
+    pluginPath(row) === row.id &&
+    managedGoalRows.includes(row.id) &&
+    row.package === '@deepseek-ai/dsh-' + row.id
+  );
+}
+
+function checkProfileInventory(profiles, source, blocks) {
+  for (const [profile, evidence] of entries(profiles)) {
+    for (const message of evidence.warnings ?? [])
+      blocks.push({ code: 'cordis-compose-warning', profile, source, message });
+    for (const rows of pluginConflicts(evidence.plugins))
+      blocks.push({
+        code: 'duplicate-plugin-id',
+        profile,
+        source,
+        plugins: rows.map((row) => ({
+          id: safeProfileLabel(row.id),
+          path: safeProfileLabel(pluginPath(row)),
+          package: safeProfileLabel(row.package),
+        })),
+      });
+  }
+}
+
+// The configured inventory describes the available entries. Launch and
+// platform predicates may further disable an entry. Account launches add
+// local AllRice services and can explicitly re-enable their two Goal rows.
+function reconcileProfile(name, configured, runtime, source, blocks) {
+  if (!configured || runtime?.evidence !== 'isolated-runtime') return;
+  const key = (row) =>
+    JSON.stringify([
+      profileIdentity(pluginPath(row)),
+      row.id,
+      profileIdentity(row.package),
+    ]);
+  const expected = new Map(configured.plugins.map((row) => [key(row), row]));
+  const observed = new Map(runtime.plugins.map((row) => [key(row), row]));
+  const mismatch = (row, reason) =>
+    blocks.push({
+      code: 'profile-composition-mismatch',
+      profile: name,
+      source,
+      id: safeProfileLabel(row.id),
+      path: safeProfileLabel(pluginPath(row)),
+      package: safeProfileLabel(row.package),
+      reason,
+    });
+  for (const [identity, row] of expected)
+    if (row.state !== 'disabled' && !observed.has(identity))
+      mismatch(row, 'missing-runtime-entry');
+  for (const [identity, row] of observed) {
+    if (row.state === 'disabled') continue;
+    const configuredRow = expected.get(identity);
+    if (!configuredRow) {
+      const launchService =
+        name !== 'upstream-default' &&
+        row.id.startsWith('allrice-') &&
+        /^local-path-sha256:[a-f0-9]{64}$/.test(profileIdentity(row.package));
+      if (!launchService) mismatch(row, 'unexpected-runtime-entry');
+    } else if (
+      configuredRow.state === 'disabled' &&
+      !accountGoalPlugin(name, runtime, row)
+    )
+      mismatch(row, 'disabled-entry-active');
+  }
 }
 
 function pluginChecks(baseline, current, blocks, reviews, supplied) {
-  const patch = patchChecks(current.patch, originalDisabled);
-  const installedPatch = patchChecks(baseline.patch, originalDisabled);
-  const candidateOverlay = patchChecks(baseline.upgradePatch, upgradeDisabled);
+  const defaults = baseline.profiles['upstream-default']?.plugins ?? [];
+  const installedNames = new Map(
+    defaults.map(({ id, package: pkg }) => [id, pkg]),
+  );
+  const originals = new Set(
+    originalDisabled.map((id) => installedNames.get(id)).filter(Boolean),
+  );
+  const legacyTarget = (row) =>
+    originalDisabled.includes(row.id) || originals.has(row.package);
+  const installedPatch = patchChecks(
+    baseline.patch,
+    new Map(originalDisabled.map((id) => [id, installedNames.get(id)])),
+  );
+  const candidateOverlay = patchChecks(
+    baseline.upgradePatch,
+    new Map(upgradeDisabled.map((id) => [id, undefined])),
+  );
   for (const [id, disabled] of entries(candidateOverlay))
     if (!disabled)
       blocks.push({ code: 'required-upgrade-disable-missing', id });
+  for (const [id, disabled] of entries(installedPatch))
+    if (!disabled)
+      blocks.push({ code: 'installed-plugin-disable-missing', id });
+
+  const composed = current.composed ?? baseline.profiles;
+  const upstream = composed['upstream-default']?.plugins ?? [];
+  const patch = supplied
+    ? patchChecks(current.patch, requiredTargets(upstream, legacyTarget))
+    : installedPatch;
+  const candidateDisables = supplied
+    ? patchChecks(
+        current.patch,
+        requiredTargets(
+          upstream,
+          (row) => upgradeDisabled.includes(row.id) || deniedPluginSurface(row),
+        ),
+      )
+    : {};
   for (const [id, disabled] of entries(patch))
-    if (!disabled || !installedPatch[id])
-      blocks.push({ code: 'required-plugin-disable-missing', id });
-  const originals = new Set(
-    (baseline.profiles['upstream-default']?.plugins ?? [])
-      .filter(({ id }) => originalDisabled.includes(id))
-      .map((row) => row.package),
-  );
-  const composed = current.composed ?? current.profiles;
+    if (!disabled) blocks.push({ code: 'required-plugin-disable-missing', id });
+  for (const [id, disabled] of entries(candidateDisables))
+    if (!disabled)
+      blocks.push({ code: 'candidate-upgrade-disable-missing', id });
   const upstreamDefaults = [
-    ...(composed['upstream-default']?.plugins ?? []),
-    ...(current.profiles['upstream-default']?.plugins ?? []),
-  ]
-    .filter(
-      ({ state, id, package: pkg }) =>
-        state !== 'disabled' &&
-        surfaces(id, pkg).some((x) => deniedSurfaces.includes(x)),
-    )
-    .map(({ id, package: pkg }) => ({
-      id: profileIdentity(id),
-      package: profileIdentity(pkg),
-    }));
-  const inventory = new Map();
-  for (const endpoint of addedPageEndpoints(
-    [],
-    unique([
-      ...baseline.runtime.endpoints,
-      ...(current.runtime?.endpoints ?? []),
-    ]),
-  )) {
-    const list = inventory.get(endpoint.endpoint) ?? [];
-    list.push(endpoint);
-    inventory.set(endpoint.endpoint, list);
+    ...new Map(
+      [...upstream, ...(current.profiles['upstream-default']?.plugins ?? [])]
+        .filter((row) => row.state !== 'disabled' && deniedPluginSurface(row))
+        .map((row) => [
+          JSON.stringify([row.id, row.package]),
+          {
+            id: safeProfileLabel(row.id),
+            package: safeProfileLabel(row.package),
+          },
+        ]),
+    ).values(),
+  ];
+  checkProfileInventory(baseline.profiles, 'installed', blocks);
+  if (supplied) {
+    checkProfileInventory(composed, 'configured', blocks);
+    checkProfileInventory(
+      current.reference?.profiles ?? {},
+      'reference',
+      blocks,
+    );
+    checkProfileInventory(current.profiles, 'candidate', blocks);
   }
+  const key = (row) =>
+    JSON.stringify([pluginPath(row), row.package, row.state]);
+  const inventory = Map.groupBy(
+    addedPageEndpoints(
+      [],
+      unique([
+        ...baseline.runtime.endpoints,
+        ...(current.runtime?.endpoints ?? []),
+      ]),
+    ),
+    (endpoint) => endpoint.endpoint,
+  );
   for (const name of profileNames) {
     const actual = current.profiles[name];
     const reference = current.reference?.profiles?.[name];
+    const configured = composed[name];
+    const installed = baseline.profiles[name];
     if (supplied) {
+      reconcileProfile(name, installed, reference, 'reference', blocks);
+      reconcileProfile(name, configured, actual, 'candidate', blocks);
       if (!hasProfileEvidence(reference, name))
         blocks.push({
           code: 'missing-reference-profile-evidence',
@@ -985,74 +1222,76 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
         blocks.push({ code: 'effective-tools-missing', profile: name });
     }
     if (name === 'upstream-default') continue;
-    const configured = composed[name];
-    const previous = new Set(
-      (reference?.plugins ?? baseline.profiles[name]?.plugins ?? []).map(
-        ({ id, package: pkg, state }) => `${id}:${pkg}:${state}`,
-      ),
-    );
-    const checked = new Set();
-    for (const { id, path, package: pkg, state } of [
-      ...(configured?.plugins ?? []),
-      ...(actual?.plugins ?? []),
+    const goalAllowed =
+      accountProfiles.includes(name) &&
+      actual?.accountGoalEnabled === true &&
+      reference?.accountGoalEnabled === true;
+    for (const [source, profile, priorProfile] of [
+      ['configured', configured, installed],
+      ...(supplied
+        ? [
+            ['reference', reference, null],
+            ['candidate', actual, reference],
+          ]
+        : []),
     ]) {
-      const key = `${path ?? id}:${pkg}:${state}`;
-      if (state === 'disabled' || checked.has(key)) continue;
-      checked.add(key);
-      const denied = surfaces(id, pkg).find((surface) =>
-        deniedSurfaces.includes(surface),
-      );
-      const accountGoal =
-        accountProfiles.includes(name) &&
-        actual?.accountGoalEnabled === true &&
-        reference?.accountGoalEnabled === true &&
-        (path ?? id) === id &&
-        managedGoalRows.includes(id) &&
-        pkg === '@deepseek-ai/dsh-' + id &&
-        previous.has(`${id}:${pkg}:${state}`);
-      const legacy =
-        webProfiles.includes(name) &&
-        (originalDisabled.includes(id) || originals.has(pkg)) &&
-        !accountGoal;
-      if (denied || legacy)
-        blocks.push({
-          code: denied ? 'unauthorized-plugin' : 'legacy-plugin-reopened',
+      const prior = new Set((priorProfile?.plugins ?? []).map(key));
+      for (const row of profile?.plugins ?? []) {
+        if (row.state === 'disabled') continue;
+        const denied = deniedPluginSurface(row);
+        const legacy =
+          webProfiles.includes(name) &&
+          legacyTarget(row) &&
+          !(
+            source !== 'configured' &&
+            goalAllowed &&
+            accountGoalPlugin(name, profile, row)
+          );
+        const detail = {
           profile: name,
-          id: profileIdentity(id),
-          package: profileIdentity(pkg),
-          surface: denied,
-        });
-      else if (supplied && !previous.has(`${id}:${pkg}:${state}`))
-        reviews.push({
-          code: 'new-profile-plugin',
-          profile: name,
-          id: profileIdentity(id),
-          package: profileIdentity(pkg),
-        });
-    }
-    for (const kind of capabilityKeys.filter((key) => key !== 'promptSha256'))
-      for (const entry of actual?.capabilities?.[kind] ?? []) {
-        const id = typeof entry === 'string' ? entry : entry.name;
-        const denied = surfaces(id).find((surface) =>
-          deniedSurfaces.includes(surface),
-        );
-        if (
-          denied ||
-          (webProfiles.includes(name) &&
-            legacyCapability(name, kind, id, inventory))
-        )
+          source,
+          id: safeProfileLabel(row.id),
+          package: safeProfileLabel(row.package),
+        };
+        if (denied || legacy)
+          blocks.push({
+            code: denied ? 'unauthorized-plugin' : 'legacy-plugin-reopened',
+            ...detail,
+            surface: denied,
+          });
+        else if (supplied && priorProfile && !prior.has(key(row)))
+          reviews.push({ code: 'new-profile-plugin', ...detail });
+      }
+      for (const kind of capabilityKeys.filter((key) => key !== 'promptSha256'))
+        for (const entry of profile?.capabilities?.[kind] ?? []) {
+          const id = typeof entry === 'string' ? entry : entry.name;
+          const denied = surfaces(id).find((surface) =>
+            deniedSurfaces.includes(surface),
+          );
+          if (!denied && !legacyCapability(goalAllowed, kind, id, inventory))
+            continue;
           blocks.push({
             code: denied
               ? 'unauthorized-capability'
               : 'legacy-capability-reopened',
             profile: name,
+            source,
             kind,
             id: profileIdentity(id),
             surface: denied,
           });
-      }
+        }
+    }
   }
-  return { requiredDisables: patch, candidateOverlay, upstreamDefaults };
+  return {
+    installedDisables: installedPatch,
+    requiredDisables: patch,
+    candidateDisables,
+    candidateOverlay,
+    installedPatchSha256: baseline.patchSha256,
+    candidatePatch: supplied ? current.patchEvidence : null,
+    upstreamDefaults,
+  };
 }
 
 function observedOutbound(outbound) {
@@ -1085,13 +1324,32 @@ function observedOutbound(outbound) {
   };
 }
 
+function matchesOutbound(row, prior) {
+  return (
+    prior.profile === row.profile &&
+    prior.surface === row.surface &&
+    prior.id === row.id &&
+    prior.purpose === row.purpose &&
+    prior.state === row.state &&
+    isDeepStrictEqual(prior.conditions, row.conditions) &&
+    row.destinations.length > 0 &&
+    !row.destinations.includes('unknown') &&
+    ['destinations', 'fields'].every((key) =>
+      row[key].every((value) => prior[key].includes(value)),
+    )
+  );
+}
+
 function outboundChecks(baseline, current, blocks, supplied) {
   const before = configuredOutbound(baseline.profiles);
   const after = configuredOutbound(current.composed ?? current.profiles);
   const changes = delta(before, after);
   const reference = observedOutbound(current.reference?.outbound);
   const observed = observedOutbound(current.outbound);
-  const watched = [...deniedSurfaces, 'feedback', 'log-upload', 'telemetry'];
+  const watched = [...deniedSurfaces, ...privateOutboundSurfaces];
+  const approvals = observedOutbound({
+    observations: baseline.outboundApprovals,
+  }).observations;
   if (supplied) {
     const modelProfiles = new Set([
       'worker',
@@ -1134,12 +1392,10 @@ function outboundChecks(baseline, current, blocks, supplied) {
       ),
     };
     for (const [id, row] of entries(differences)) {
-      const previous = before[id];
       if (
         row.profile !== 'upstream-default' &&
         row.state !== 'disabled' &&
-        row.surfaces.some((surface) => watched.includes(surface)) &&
-        (current.composed || !previous || previous.state !== row.state)
+        row.surfaces.some((surface) => watched.includes(surface))
       )
         blocks.push({
           code: 'changed-sensitive-outbound-config',
@@ -1148,34 +1404,35 @@ function outboundChecks(baseline, current, blocks, supplied) {
         });
     }
   }
-  for (const row of observed?.observations ?? []) {
-    const { profile, id, state, surface, purpose } = row;
-    if (profile === 'upstream-default' || state === 'disabled') continue;
-    const prior = reference?.observations.find(
-      (item) =>
-        item.profile === profile &&
-        item.surface === surface &&
-        item.id === id &&
-        item.purpose === purpose &&
-        item.state !== 'disabled',
-    );
-    if (
-      deniedSurfaces.includes(surface) ||
-      !prior ||
-      row.state !== prior.state ||
-      !isDeepStrictEqual(row.conditions, prior.conditions) ||
-      !row.destinations.length ||
-      row.destinations.includes('unknown') ||
-      ['destinations', 'fields'].some((key) =>
-        row[key].some((value) => !prior[key].includes(value)),
+  for (const [source, proof] of [
+    ['reference', reference],
+    ['candidate', observed],
+  ]) {
+    for (const row of proof?.observations ?? []) {
+      const { profile, id, state, surface, purpose } = row;
+      if (profile === 'upstream-default' || state === 'disabled') continue;
+      const labels = new Set([surface, ...surfaces(id, purpose)]);
+      const denied = deniedSurfaces.some((key) => labels.has(key));
+      const sensitive = privateOutboundSurfaces.some((key) => labels.has(key));
+      const approved = approvals.some((prior) => matchesOutbound(row, prior));
+      const prior = reference?.observations.some((item) =>
+        matchesOutbound(row, item),
+      );
+      if (
+        denied ||
+        (sensitive && !approved) ||
+        (source === 'reference' &&
+          before[`${profile}:${id}`]?.state === 'disabled') ||
+        (source === 'candidate' && !prior && !approved)
       )
-    )
-      blocks.push({
-        code: 'unapproved-outbound-surface',
-        profile,
-        id,
-        surface,
-      });
+        blocks.push({
+          code: 'unapproved-outbound-surface',
+          source,
+          profile,
+          id,
+          surface,
+        });
+    }
   }
   const observedById = (proof) =>
     Object.fromEntries(
@@ -1377,6 +1634,22 @@ const labels = (list) =>
   Array.isArray(list) &&
   list.every((value) => typeof value === 'string' && label(value));
 
+const validWebTemplate = (names) =>
+  Array.isArray(names) &&
+  names.every((name) => packageName.test(name) && isDsh(name)) &&
+  names.length === new Set(names).size &&
+  webBundles.every((name) => names.includes(name));
+
+const outboundObservation = (row) =>
+  profileNames.includes(row?.profile) &&
+  metadataNames([row.id, row.purpose]) &&
+  monitored.includes(row.surface) &&
+  ['enabled', 'disabled', 'conditional'].includes(row.state) &&
+  metadataNames(row.fields) &&
+  metadataNames(row.conditions) &&
+  Array.isArray(row.destinations) &&
+  row.destinations.every((value) => typeof value === 'string');
+
 function validateSnapshot(snapshot) {
   const require = (ok, section) => {
     if (!ok) throw new Error(`Invalid candidate snapshot ${section}`);
@@ -1407,6 +1680,19 @@ function validateSnapshot(snapshot) {
       entries(snapshot.bundlePatchSha256).every(
         ([key, value]) => label(key) && digest.test(value),
       ), 'bundle patch digests');
+  if (snapshot.bundlePatches !== undefined)
+    require(object(snapshot.bundlePatches) &&
+      entries(snapshot.bundlePatches).every(
+        ([key, value]) => label(key) && typeof value === 'string',
+      ), 'bundle patch bytes');
+  if (snapshot.webTemplateBundles !== undefined)
+    require(validWebTemplate(
+      snapshot.webTemplateBundles,
+    ), 'Web template bundles');
+  if (snapshot.cordisPatch !== undefined)
+    require(typeof snapshot.cordisPatch === 'string', 'Cordis patch bytes');
+  if (snapshot.cordisPatchSha256 !== undefined)
+    require(digest.test(snapshot.cordisPatchSha256), 'Cordis patch digest');
   if (snapshot.profiles !== undefined) {
     require(object(snapshot.profiles), 'profiles');
     for (const [profile, value] of entries(snapshot.profiles)) {
@@ -1419,9 +1705,7 @@ function validateSnapshot(snapshot) {
             label(row.package) &&
             ['enabled', 'disabled', 'conditional'].includes(row.state) &&
             (row.path === undefined || label(row.path)),
-        ) &&
-        new Set(value.plugins.map((row) => row.path ?? row.id)).size ===
-          value.plugins.length, 'profile plugin rows');
+        ), 'profile plugin rows');
       require(value.accountGoalEnabled === undefined ||
         typeof value.accountGoalEnabled ===
           'boolean', 'profile launch context');
@@ -1462,17 +1746,7 @@ function validateSnapshot(snapshot) {
           ),
       ) &&
       Array.isArray(outbound.observations) &&
-      outbound.observations.every(
-        (row) =>
-          profileNames.includes(row?.profile) &&
-          metadataNames([row.id, row.purpose]) &&
-          monitored.includes(row.surface) &&
-          ['enabled', 'disabled', 'conditional'].includes(row.state) &&
-          metadataNames(row.fields) &&
-          metadataNames(row.conditions) &&
-          Array.isArray(row.destinations) &&
-          row.destinations.every((value) => typeof value === 'string'),
-      ), 'outbound metadata');
+      outbound.observations.every(outboundObservation), 'outbound metadata');
     require(new Set(
       outbound.observations.map(
         ({ profile, surface, id, purpose }) =>
@@ -1644,26 +1918,56 @@ async function candidateFacts(path, baseline, root) {
   );
   const version =
     snapshot?.version ?? (versionsFound.length === 1 ? versionsFound[0] : null);
-  const patch = directory
-    ? ((await optional(
-        readFile(join(directory, 'cordis.patch.yml'), 'utf8'),
-      ).then((text) => text && yamlEntries(text))) ?? baseline.patch)
-    : baseline.patch;
   const issues = [];
-  const missingBundles = new Set();
-  const diskBundleDigests = {};
-  const composed = packages.length
-    ? await composeProfiles(packages, patch, root, {
-        missing: missingBundles,
-        digests: diskBundleDigests,
-      })
-    : undefined;
-  for (const path of missingBundles)
-    issues.push({ code: 'candidate-bundle-layer-missing', path });
+  const pluginIssues = [];
   const candidatePackages = manifests.length
     ? manifests
     : (snapshot?.packages ?? []);
-  for (const name of webBundles) {
+  const diskPatch = directory
+    ? await optional(readFile(join(directory, 'cordis.patch.yml'), 'utf8'))
+    : undefined;
+  const patchSource = diskPatch ?? snapshot?.cordisPatch;
+  const patchSha256 = patchSource ? sha256(patchSource) : null;
+  const patch = patchSource ? yamlEntries(patchSource) : [];
+  const patchEvidence = {
+    sha256: patchSha256,
+    runtimeSha256: snapshot?.cordisPatchSha256 ?? null,
+  };
+  if (!patchSha256)
+    pluginIssues.push({ code: 'missing-candidate-cordis-patch' });
+  if (
+    (snapshot && patchEvidence.runtimeSha256 !== patchSha256) ||
+    (diskPatch !== undefined &&
+      snapshot?.cordisPatch !== undefined &&
+      diskPatch !== snapshot.cordisPatch)
+  )
+    pluginIssues.push({ code: 'candidate-cordis-patch-digest-mismatch' });
+
+  const diskTemplate = await candidateWebTemplate(packages);
+  const template = diskTemplate ?? snapshot?.webTemplateBundles;
+  if (!validWebTemplate(template))
+    issues.push({ code: 'candidate-web-template-missing' });
+  if (
+    diskTemplate &&
+    snapshot &&
+    !isDeepStrictEqual(diskTemplate, snapshot.webTemplateBundles)
+  )
+    issues.push({ code: 'candidate-web-template-mismatch' });
+  const composition = await composeProfiles(
+    manifests.length ? packages : candidatePackages.map((meta) => ({ meta })),
+    patch,
+    root,
+    {
+      webTemplateBundles: validWebTemplate(template) ? template : [],
+      bundlePatches: snapshot?.bundlePatches,
+    },
+  );
+  for (const path of composition.missingBundles)
+    issues.push({ code: 'candidate-bundle-layer-missing', path });
+  for (const name of unique([
+    ...webBundles,
+    ...composition.webTemplateBundles,
+  ])) {
     const bundle = candidatePackages.find((pkg) => pkg.name === name);
     if (!bundle) continue;
     const paths = bundlePaths(bundle);
@@ -1673,21 +1977,30 @@ async function candidateFacts(path, baseline, root) {
     }
     for (const path of paths) {
       const key = name + '/' + path.slice(2);
-      const disk = diskBundleDigests[key];
+      const composed = composition.bundleDigests[key];
       const observed = snapshot?.bundlePatchSha256?.[key];
-      if (!disk && !observed)
+      const embedded = snapshot?.bundlePatches?.[key];
+      if (!composed || (snapshot && !observed))
         issues.push({ code: 'candidate-bundle-evidence-missing', path: key });
-      else if (disk && observed && disk !== observed)
+      else if (
+        (observed && composed !== observed) ||
+        (embedded !== undefined && composed !== sha256(embedded))
+      )
         issues.push({ code: 'candidate-bundle-digest-mismatch', path: key });
     }
   }
-  const profiles = snapshot?.profiles ?? composed ?? {};
   const runtime = runtimeEvidence(snapshot?.runtime);
   const reference = snapshot?.reference;
   if (
     reference &&
     (reference.version !== baseline.version ||
-      reference.distributionCommit !== baseline.installed.commit)
+      reference.distributionCommit !== baseline.installed.commit ||
+      reference.cordisPatchSha256 !== baseline.patchSha256 ||
+      !isDeepStrictEqual(reference.bundlePatchSha256, baseline.bundleDigests) ||
+      !isDeepStrictEqual(
+        reference.webTemplateBundles,
+        baseline.webTemplateBundles,
+      ))
   )
     issues.push({ code: 'reference-distribution-mismatch' });
   candidateDependencies(candidatePackages, version, issues);
@@ -1725,13 +2038,17 @@ async function candidateFacts(path, baseline, root) {
   return {
     version,
     packages: candidatePackages,
-    profiles,
-    composed,
+    profiles: snapshot?.profiles ?? {},
+    composed: composition.profiles,
     patch,
+    patchEvidence,
+    pluginIssues,
     issues,
     bundleDigests: {
       observed: snapshot?.bundlePatchSha256 ?? {},
-      disk: diskBundleDigests,
+      disk: composition.diskBundleDigests,
+      composed: composition.bundleDigests,
+      webTemplateBundles: composition.webTemplateBundles,
     },
     outbound: snapshot?.outbound,
     reference,
@@ -1748,7 +2065,7 @@ export async function runPrecheck({ root = repo, candidate, out } = {}) {
     : baseline;
   const supplied = Boolean(candidate);
   const distributionBlocks = [...(current.issues ?? [])];
-  const pluginBlocks = [],
+  const pluginBlocks = [...(current.pluginIssues ?? [])],
     outboundBlocks = [],
     runtimeBlocks = [];
   const pluginReviews = [],
@@ -1784,8 +2101,8 @@ export async function runPrecheck({ root = repo, candidate, out } = {}) {
     ...detail,
   });
   const installedComposition = profileView(baseline.profiles);
-  const profilesBefore = current.reference
-    ? profileView(current.reference.profiles ?? {})
+  const profilesBefore = supplied
+    ? profileView(current.reference?.profiles ?? {})
     : installedComposition;
   const profilesAfter = profileView(current.profiles);
   const checks = pluginChecks(
@@ -1816,6 +2133,7 @@ export async function runPrecheck({ root = repo, candidate, out } = {}) {
       workspaceDependencies: baseline.workspaceDependencies,
       bundlePatches: {
         installed: baseline.bundleDigests,
+        installedWebTemplateBundles: baseline.webTemplateBundles,
         candidate: supplied ? current.bundleDigests : null,
       },
       packages: { before, after, ...delta(before, after) },

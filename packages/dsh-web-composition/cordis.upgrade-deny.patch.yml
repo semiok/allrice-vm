@@ -1,6 +1,6 @@
-# MET-309 candidate overlay. Apply after the existing AllRice patch when
-# the candidate Web bundle contributes these rows. Cordis rc.2 warns on
-# missing patch targets, so its installed profile uses cordis.patch.yml.
+# MET-309 candidate overlay. Select rows present in the candidate Web bundles,
+# append them after the AllRice patch, and precheck the merged file. The rc.2
+# profile uses cordis.patch.yml alone.
 - id: ui-cua
   disabled: true
 - id: cua-runtime
@@ -10,4 +10,10 @@
 - id: ui-device-info
   disabled: true
 - id: remote-connection
+  disabled: true
+- id: shared-texture
+  name: '@deepseek-ai/dsh-shared-texture'
+  disabled: true
+- id: authentication-token
+  name: '@deepseek-ai/dsh-host-authentication-token'
   disabled: true

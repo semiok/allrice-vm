@@ -11,6 +11,7 @@ import {
 } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
+import { parse, parseDocument, stringify } from 'yaml';
 import { runPrecheck } from './dsh-upgrade-precheck.mjs';
 
 const root = resolve(import.meta.dirname, '..');
@@ -29,9 +30,35 @@ let tmp;
 let baseline;
 let snapshot;
 let patch;
+let installedPatch;
 
 const fixture = (name) => join(tmp, name);
 const writeJson = (path, value) => writeFile(path, JSON.stringify(value));
+const checksum = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const copy = (value) => JSON.parse(JSON.stringify(value));
+const composition = 'packages/dsh-web-composition';
+const webBundle = '@deepseek-ai/dsh-web-app';
+const candidateDisables = {
+  'ui-cua': '@deepseek-ai/dsh-cua',
+  'cua-runtime': '@deepseek-ai/dsh-cua/runtime-group',
+  'device-hub': '@deepseek-ai/dsh-device-hub',
+  'ui-device-info': '@deepseek-ai/dsh-client-ui-device-info',
+  'remote-connection': '@deepseek-ai/dsh-remote-connection',
+  'shared-texture': '@deepseek-ai/dsh-shared-texture',
+  'authentication-token': '@deepseek-ai/dsh-host-authentication-token',
+};
+const webProfiles = ['guest', 'ordinary-employee', 'web-client', 'person-vm'];
+
+const bundleDigests = (patches) =>
+  Object.fromEntries(
+    Object.entries(patches).map(([key, bytes]) => [key, checksum(bytes)]),
+  );
+
+function bindPatch(candidate, text) {
+  candidate.cordisPatch = text;
+  candidate.cordisPatchSha256 = checksum(text);
+}
+
 function cli(...args) {
   return spawnSync(process.execPath, [script, ...args], {
     cwd: root,
@@ -43,14 +70,16 @@ beforeAll(async () => {
   await mkdir(repoLocal, { recursive: true });
   tmp = await mkdtemp(join(repoLocal, 'dsh-precheck-test-'));
   baseline = await runPrecheck();
-  patch = await readFile(
-    join(root, 'packages/dsh-web-composition/cordis.patch.yml'),
+  installedPatch = await readFile(
+    join(root, composition, 'cordis.patch.yml'),
     'utf8',
   );
-  patch += await readFile(
-    join(root, 'packages/dsh-web-composition/cordis.upgrade-deny.patch.yml'),
-    'utf8',
-  );
+  patch =
+    installedPatch +
+    (await readFile(
+      join(root, composition, 'cordis.upgrade-deny.patch.yml'),
+      'utf8',
+    ));
   const profileInventory = baseline['plugin-profile-diff'].profiles.before;
   const contract = baseline['runtime-contract-diff'];
   const outbound = baseline['outbound-surface-diff'];
@@ -69,7 +98,10 @@ beforeAll(async () => {
         evidence: 'isolated-runtime',
         contextSha256: sha,
         ...(accountProfiles.includes(key) && { accountGoalEnabled: false }),
-        plugins: Object.values(profile.plugins),
+        plugins: Object.values(profile.plugins).map((row) => ({
+          ...row,
+          state: row.state === 'conditional' ? 'disabled' : row.state,
+        })),
         emptyCapabilities: ['shortcuts', 'mcpProviders', 'internalRequests'],
         capabilities: {
           tools: [{ name: 'ask_user', schemaSha256: sha }],
@@ -110,36 +142,70 @@ beforeAll(async () => {
       conditions: ['authorizedTurn'],
     })),
   };
-  const { installed } = baseline['distribution-diff'];
+  const { installed, bundlePatches: installedBundles } =
+    baseline['distribution-diff'];
+  const native = createRequire(
+    createRequire(join(root, composition, 'package.json')).resolve(
+      '@deepseek-ai/dsh/package.json',
+    ),
+  );
+  const packages = [];
+  const bundlePatches = {};
+  for (const name of installedBundles.installedWebTemplateBundles) {
+    const manifest = native.resolve(name + '/package.json');
+    const paths = [native(manifest).dsh.bundle.patch].flat();
+    packages.push({
+      name,
+      version: rc3,
+      dsh: { bundle: { patch: paths } },
+    });
+    for (const path of paths)
+      bundlePatches[name + '/' + path.slice(2)] = await readFile(
+        join(dirname(manifest), path),
+        'utf8',
+      );
+  }
+  packages[0].dependencies = { '@deepseek-ai/dsh-cua': rc3 };
+  packages[1].dsh.bundle.patch.push('./cua.patch.yml');
+  packages.push({ name: '@deepseek-ai/dsh-cua', version: rc3 });
+  const deniedRows = Object.entries(candidateDisables).map(([id, pkg]) => ({
+    id,
+    name: pkg,
+  }));
+  bundlePatches[webBundle + '/cua.patch.yml'] =
+    stringify([{ insert: deniedRows }]) +
+    "- id: ui-cua\n  disabled: !!js \"process.platform !== 'darwin' && process.platform !== 'win32'\"\n";
+  const referenceProfiles = copy(profiles);
+  for (const profile of ['upstream-default', ...webProfiles])
+    profiles[profile].plugins.push(
+      ...deniedRows.map(({ id, name: pkg }) => ({
+        id,
+        path: id,
+        package: pkg,
+        state:
+          profile === 'upstream-default' && id !== 'ui-cua'
+            ? 'enabled'
+            : 'disabled',
+      })),
+    );
   snapshot = {
     schemaVersion: 1,
     version: rc3,
-    packages: [
-      {
-        name: '@deepseek-ai/dsh-base',
-        version: rc3,
-        dependencies: { '@deepseek-ai/dsh-cua': rc3 },
-        dsh: { bundle: { patch: './cordis.patch.yml' } },
-      },
-      {
-        name: '@deepseek-ai/dsh-web-app',
-        version: rc3,
-        dsh: { bundle: { patch: './cordis.patch.yml' } },
-      },
-      { name: '@deepseek-ai/dsh-cua', version: rc3 },
-    ],
-    bundlePatchSha256: {
-      '@deepseek-ai/dsh-base/cordis.patch.yml': sha,
-      '@deepseek-ai/dsh-web-app/cordis.patch.yml': sha,
-    },
+    packages,
+    webTemplateBundles: installedBundles.installedWebTemplateBundles,
+    bundlePatches,
+    bundlePatchSha256: bundleDigests(bundlePatches),
     profiles,
     outbound: observed,
     reference: {
       schemaVersion: 1,
       version: installed.version,
       distributionCommit: installed.commit,
-      profiles: JSON.parse(JSON.stringify(profiles)),
-      outbound: JSON.parse(JSON.stringify(observed)),
+      cordisPatchSha256: checksum(installedPatch),
+      webTemplateBundles: installedBundles.installedWebTemplateBundles,
+      bundlePatchSha256: installedBundles.installed,
+      profiles: referenceProfiles,
+      outbound: copy(observed),
     },
     runtime: {
       endpoints: contract.endpoints.before,
@@ -167,6 +233,7 @@ beforeAll(async () => {
       assets: contract.privateAssets.before,
     },
   };
+  bindPatch(snapshot, patch);
 }, 30_000);
 
 afterAll(async () => {
@@ -174,7 +241,7 @@ afterAll(async () => {
 });
 
 async function useSnapshot(edit, file) {
-  const input = JSON.parse(JSON.stringify(snapshot));
+  const input = copy(snapshot);
   edit(input);
   const path = fixture(file);
   await writeJson(path, input);
@@ -209,30 +276,55 @@ it('reports the pinned current installation with four deterministic JSON files',
       Boolean,
     ),
   ).toBe(true);
+  const require = createRequire(join(root, composition, 'package.json'));
+  const overlay = 'cordis.upgrade-deny.patch.yml';
+  expect(require('./package.json').files).toContain(overlay);
+  expect(require.resolve('@allrice/dsh-web-composition/' + overlay)).toBe(
+    join(root, composition, overlay),
+  );
 }, 30_000);
 
-it('reports upstream CUA defaults when the managed profiles suppress both the UI and runtime group', async () => {
-  const reports = await useSnapshot((candidate) => {
-    candidate.profiles['upstream-default'].plugins.push(
-      { id: 'ui-cua', package: '@deepseek-ai/dsh-cua', state: 'enabled' },
-      {
-        id: 'cua-runtime',
-        package: '@deepseek-ai/dsh-cua/runtime-group',
-        state: 'enabled',
-      },
-    );
-  }, 'closed.json');
-  expect(reports['plugin-profile-diff'].upstreamDefaults).toEqual(
+it('accepts a snapshot only when its actual merged patch disables candidate defaults', async () => {
+  const closed = await useSnapshot(() => {}, 'closed.json');
+  expect(closed['plugin-profile-diff'].upstreamDefaults).toEqual(
     expect.arrayContaining([expect.objectContaining({ id: 'ui-cua' })]),
   );
-  expect(reports['plugin-profile-diff'].findings).toEqual([]);
-  expect(Object.values(reports).flatMap(({ findings }) => findings)).toEqual(
-    [],
+  expect(Object.values(closed).flatMap(({ findings }) => findings)).toEqual([]);
+  expect(closed['plugin-profile-diff'].candidatePatch).toEqual({
+    sha256: checksum(patch),
+    runtimeSha256: checksum(patch),
+  });
+});
+
+it('requires explicit candidate disables even when a platform resolves the runtime row to disabled', async () => {
+  const linuxOnly = await useSnapshot((candidate) => {
+    bindPatch(candidate, installedPatch);
+  }, 'linux-runtime-no-deny-overlay.json');
+  expect(linuxOnly['plugin-profile-diff'].findings).toEqual(
+    expect.arrayContaining([
+      ...Object.keys(candidateDisables).map((id) => ({
+        code: 'candidate-upgrade-disable-missing',
+        id,
+      })),
+      expect.objectContaining({
+        code: 'unauthorized-plugin',
+        id: 'ui-cua',
+        source: 'configured',
+      }),
+    ]),
   );
-  expect(
-    reports['distribution-diff'].packages.changed['@deepseek-ai/dsh-base']
-      .after[0].dependencies,
-  ).toEqual({ '@deepseek-ai/dsh-cua': rc3 });
+});
+
+it('rejects a candidate patch digest without the bytes of the applied patch', async () => {
+  const absent = await useSnapshot((candidate) => {
+    delete candidate.cordisPatch;
+  }, 'digest-without-applied-patch.json');
+  expect(absent['plugin-profile-diff'].findings).toEqual(
+    expect.arrayContaining([
+      { code: 'missing-candidate-cordis-patch' },
+      { code: 'candidate-cordis-patch-digest-mismatch' },
+    ]),
+  );
 });
 
 it('blocks enabled aliases, conditional cloud audio, remote pairing, and direct capability reopens', async () => {
@@ -249,8 +341,13 @@ it('blocks enabled aliases, conditional cloud audio, remote pairing, and direct 
         state: 'conditional',
       },
       {
-        id: 'device-hub',
-        package: '@deepseek-ai/dsh-device-hub',
+        id: 'frame-bridge',
+        package: '@deepseek-ai/dsh-shared-texture',
+        state: 'enabled',
+      },
+      {
+        id: 'token-service',
+        package: '@deepseek-ai/dsh-host-authentication-token',
         state: 'enabled',
       },
       {
@@ -259,12 +356,28 @@ it('blocks enabled aliases, conditional cloud audio, remote pairing, and direct 
         state: 'enabled',
       },
     );
+    candidate.profiles.guest.plugins.find(
+      ({ id }) => id === 'device-hub',
+    ).state = 'enabled';
+    candidate.profiles.guest.capabilities.commands.push(
+      '/export',
+      '/plan',
+      '/compact',
+      '/goal',
+    );
+    candidate.profiles.guest.capabilities.rpc.push('goals/create', 'goals/get');
+    candidate.profiles.worker.capabilities.rpc.push('goals/delete');
     candidate.profiles['web-client'].capabilities.rpc.push(
       'cua/list',
       'sessionLog/upload',
       'sessionFeedback/record',
       'messageFeedback/put',
       'pluginManager/installBundle',
+      '/export',
+      '/plan',
+      '/compact',
+      '/goal',
+      'goals/delete',
       'pluginManager/listPlugins',
       'goals/create',
       'goals/get',
@@ -305,6 +418,16 @@ it('blocks enabled aliases, conditional cloud audio, remote pairing, and direct 
         surface: 'remote-pairing',
       }),
       expect.objectContaining({
+        code: 'unauthorized-plugin',
+        id: 'frame-bridge',
+        surface: 'computer-use',
+      }),
+      expect.objectContaining({
+        code: 'unauthorized-plugin',
+        id: 'token-service',
+        surface: 'remote-pairing',
+      }),
+      expect.objectContaining({
         code: 'legacy-plugin-reopened',
         id: 'renamed-feedback',
       }),
@@ -328,19 +451,45 @@ it('uses native bundle order and group disabling on manifest directories without
   const dir = fixture('packages');
   const base = join(dir, 'base');
   const web = join(dir, 'web');
+  const boot = join(dir, 'boot');
+  const desktop = join(dir, 'desktop');
+  const desktopBundle = '@deepseek-ai/dsh-web-desktop-layer';
   await Promise.all([
     mkdir(base, { recursive: true }),
     mkdir(web, { recursive: true }),
+    mkdir(boot, { recursive: true }),
+    mkdir(desktop, { recursive: true }),
   ]);
   await writeJson(join(base, 'package.json'), {
     name: '@deepseek-ai/dsh-base',
     version: rc3,
+    dsh: { bundle: { patch: './cordis.patch.yml' } },
   });
+  await writeFile(join(base, 'cordis.patch.yml'), '[]');
   await writeJson(join(web, 'package.json'), {
     name: '@deepseek-ai/dsh-web-app',
     version: rc3,
     main: './boom.js',
-    dsh: { bundle: { patch: ['./cordis.patch.yml', './cua.patch.yml'] } },
+    dsh: { bundle: { patch: './cordis.patch.yml' } },
+  });
+  await writeJson(join(boot, 'package.json'), {
+    name: '@deepseek-ai/dsh-app-boot',
+    version: rc3,
+    main: './boot.js',
+  });
+  await writeFile(
+    join(boot, 'boot.js'),
+    `
+    throw Error("Candidate boot code was executed");
+    const PROFILE_TEMPLATES = {
+      web: { bundles: ['@deepseek-ai/dsh-base', '${webBundle}', '${desktopBundle}'] },
+    };
+  `,
+  );
+  await writeJson(join(desktop, 'package.json'), {
+    name: desktopBundle,
+    version: rc3,
+    dsh: { bundle: { patch: './cua.patch.yml' } },
   });
   await writeFile(
     join(web, 'boom.js'),
@@ -363,7 +512,7 @@ it('uses native bundle order and group disabling on manifest directories without
 `,
   );
   await writeFile(
-    join(web, 'cua.patch.yml'),
+    join(desktop, 'cua.patch.yml'),
     `- insert:
     - id: ui-cua
       name: '@deepseek-ai/dsh-cua'
@@ -377,7 +526,18 @@ it('uses native bundle order and group disabling on manifest directories without
   );
   await writeFile(
     join(dir, 'cordis.patch.yml'),
-    patch + '\n- id: ui-plugin-manager\n  disabled: false\n',
+    stringify([
+      ...parse(patch).filter(({ id }) =>
+        ['ui-cua', 'cua-runtime'].includes(id),
+      ),
+      { id: 'ui-plugin-manager', disabled: false },
+      {
+        id: 'ui-plugin-manager',
+        name: '@deepseek-ai/dsh-wrong-name',
+        disabled: true,
+      },
+      { id: 'missing-target', disabled: true },
+    ]),
   );
   const out = fixture('partial');
   const result = cli('--candidate', dir, '--out', out);
@@ -387,7 +547,7 @@ it('uses native bundle order and group disabling on manifest directories without
     await readFile(join(out, 'plugin-profile-diff.json'), 'utf8'),
   );
   expect(
-    report.profiles.after['upstream-default'].plugins[
+    report.candidateComposition['upstream-default'].plugins[
       'cua-runtime/native-screen'
     ].state,
   ).toBe('enabled');
@@ -395,9 +555,21 @@ it('uses native bundle order and group disabling on manifest directories without
     report.candidateComposition.guest.plugins['cua-runtime/native-screen']
       .state,
   ).toBe('disabled');
+  for (const profile of ['allrice-restricted', 'technical-employee', 'worker'])
+    expect(report.candidateComposition[profile].evidence).toBe('cordis-config');
   expect(report.findings).toEqual(
     expect.arrayContaining([
       { code: 'required-plugin-disable-missing', id: 'ui-plugin-manager' },
+      expect.objectContaining({
+        code: 'cordis-compose-warning',
+        message: expect.stringContaining(
+          'name mismatch for "ui-plugin-manager"',
+        ),
+      }),
+      expect.objectContaining({
+        code: 'cordis-compose-warning',
+        message: 'patch: entry "missing-target" not found',
+      }),
       expect.objectContaining({
         code: 'legacy-plugin-reopened',
         id: 'ui-plugin-manager',
@@ -415,6 +587,138 @@ it('uses native bundle order and group disabling on manifest directories without
         profile: 'guest',
       }),
     ]),
+  );
+});
+
+async function writeCandidateDirectory(dir, candidate) {
+  const directories = new Map();
+  for (const pkg of candidate.packages) {
+    const folder = join(dir, pkg.name.split('/')[1]);
+    directories.set(pkg.name, folder);
+    await mkdir(folder, { recursive: true });
+    await writeJson(join(folder, 'package.json'), pkg);
+  }
+  for (const [key, bytes] of Object.entries(candidate.bundlePatches)) {
+    const [, owner, path] = /^(@[^/]+\/[^/]+)\/(.+)$/.exec(key);
+    const file = join(directories.get(owner), path);
+    await mkdir(dirname(file), { recursive: true });
+    await writeFile(file, bytes);
+  }
+  await writeFile(join(dir, 'cordis.patch.yml'), candidate.cordisPatch);
+  await writeJson(join(dir, 'precheck-snapshot.json'), candidate);
+}
+
+it('accepts removed rc.4 legacy ids and reconciles disk composition with isolated profiles', async () => {
+  const candidate = copy(snapshot);
+  const rc4 = '0.3.0-rc.4';
+  candidate.version = rc4;
+  for (const pkg of candidate.packages) pkg.version = rc4;
+  candidate.packages[0].dependencies['@deepseek-ai/dsh-cua'] = rc4;
+  for (const entry of Object.values(candidate.runtime.artifacts))
+    entry.version = rc4;
+  for (const entry of candidate.runtime.ledger) entry.upstreamVersion = rc4;
+  candidate.runtime.compatibility.sessionFormat = `dsh-session-jsonl-v4@${rc4}`;
+
+  const retired = ['ui-settings-plugins', 'ui-settings-plugin-inventory'];
+  const key = webBundle + '/cordis.patch.yml';
+  const nativePatch = parseDocument(candidate.bundlePatches[key]);
+  for (const layer of nativePatch.contents.items) {
+    const insert = layer.get('insert');
+    if (insert)
+      insert.items = insert.items.filter(
+        (row) => !retired.includes(row.get('id')),
+      );
+  }
+  candidate.bundlePatches[key] = nativePatch.toString();
+  candidate.bundlePatchSha256 = bundleDigests(candidate.bundlePatches);
+  bindPatch(
+    candidate,
+    stringify(parse(patch).filter(({ id }) => !retired.includes(id))),
+  );
+  for (const profile of Object.values(candidate.profiles))
+    profile.plugins = profile.plugins.filter(({ id }) => !retired.includes(id));
+  const dir = fixture('rc4-directory');
+  await writeCandidateDirectory(dir, candidate);
+  const accepted = await runPrecheck({ candidate: dir });
+  expect(Object.values(accepted).flatMap(({ findings }) => findings)).toEqual(
+    [],
+  );
+  const pluginReport = accepted['plugin-profile-diff'];
+  for (const id of retired)
+    expect(pluginReport.requiredDisables).not.toHaveProperty(id);
+  expect(pluginReport.reviews).toEqual([]);
+
+  candidate.cordisPatchSha256 = checksum(installedPatch);
+  candidate.profiles.guest.plugins = candidate.profiles.guest.plugins.filter(
+    ({ id }) => id !== 'agent-loop',
+  );
+  const removed = pluginReport.candidateComposition.guest.plugins['agent-loop'];
+  expect(removed?.state).toBe('enabled');
+  candidate.reference.profiles.worker.plugins.push({
+    id: 'unrecorded-adapter',
+    package: '@deepseek-ai/dsh-unrecorded-adapter',
+    state: 'enabled',
+  });
+  await writeJson(join(dir, 'precheck-snapshot.json'), candidate);
+  const mismatch = await runPrecheck({ candidate: dir });
+  expect(mismatch['plugin-profile-diff'].findings).toEqual(
+    expect.arrayContaining([
+      { code: 'candidate-cordis-patch-digest-mismatch' },
+      expect.objectContaining({
+        code: 'profile-composition-mismatch',
+        profile: 'guest',
+        source: 'candidate',
+        id: 'agent-loop',
+        reason: 'missing-runtime-entry',
+      }),
+      expect.objectContaining({
+        code: 'profile-composition-mismatch',
+        profile: 'worker',
+        source: 'reference',
+        id: 'unrecorded-adapter',
+        reason: 'unexpected-runtime-entry',
+      }),
+    ]),
+  );
+}, 15_000);
+
+it('reports duplicate snapshot and Cordis ids as structured blocking findings', async () => {
+  const input = copy(snapshot);
+  const agent = input.profiles.guest.plugins.find(({ id }) => id === 'agent');
+  input.profiles.guest.plugins.push({
+    ...agent,
+    package: '@deepseek-ai/dsh-shadow',
+  });
+  const key = webBundle + '/cua.patch.yml';
+  input.bundlePatches[key] +=
+    "- insert:\n    - id: agent-team\n      name: '@deepseek-ai/dsh-agent-team'\n";
+  input.bundlePatchSha256 = bundleDigests(input.bundlePatches);
+  const file = fixture('plugin-conflict.json');
+  const out = fixture('plugin-conflict-reports');
+  await writeJson(file, input);
+  const result = cli('--candidate', file, '--out', out);
+  expect(result.status, result.stderr).toBe(1);
+  expect(await readdir(out)).toHaveLength(4);
+  const report = JSON.parse(
+    await readFile(join(out, 'plugin-profile-diff.json'), 'utf8'),
+  );
+  expect(report.findings).toEqual(
+    expect.arrayContaining(
+      [
+        ['configured', 'agent-team'],
+        ['candidate', 'agent'],
+      ].map(([source, id]) =>
+        expect.objectContaining({
+          code: 'duplicate-plugin-id',
+          source,
+          profile: 'guest',
+          plugins: [
+            expect.objectContaining({ id }),
+            expect.objectContaining({ id }),
+          ],
+        }),
+      ),
+    ),
   );
 });
 
@@ -518,18 +822,21 @@ it('blocks newly observed telemetry destinations and emits no credentials, query
       },
       {
         code: 'unapproved-outbound-surface',
+        source: 'candidate',
         profile: 'worker',
         id: 'llm-deepseek',
         surface: 'model-requests',
       },
       {
         code: 'unapproved-outbound-surface',
+        source: 'candidate',
         profile: 'technical-employee',
         id: 'llm-deepseek',
         surface: 'model-requests',
       },
       {
         code: 'unapproved-outbound-surface',
+        source: 'candidate',
         profile: 'guest',
         id: 'new-collector',
         surface: 'telemetry',
@@ -547,7 +854,41 @@ it('blocks newly observed telemetry destinations and emits no credentials, query
     expect(json).not.toContain(secret);
 });
 
-it('compares the same account Goal launch context and rejects missing effective capability evidence', async () => {
+it('blocks sensitive outbound receipts on both sides of a matching self-reported pair', async () => {
+  const sensitive = ['feedback', 'log-upload', 'telemetry'];
+  const reports = await useSnapshot((candidate) => {
+    for (const proof of [candidate.reference.outbound, candidate.outbound]) {
+      for (const surface of sensitive) {
+        proof.coverage.guest[surface] = 'observed';
+        proof.observations.push({
+          profile: 'guest',
+          id: 'collector',
+          surface,
+          purpose: 'diagnostics',
+          state: 'enabled',
+          fields: ['sessionId'],
+          destinations: ['https://diagnostics.example'],
+          conditions: ['onStart'],
+        });
+      }
+    }
+  }, 'matching-private-outbound.json');
+  const report = reports['outbound-surface-diff'];
+  expect(report.observed.changed).toEqual({});
+  expect(report.findings).toEqual(
+    ['reference', 'candidate'].flatMap((source) =>
+      sensitive.map((surface) => ({
+        code: 'unapproved-outbound-surface',
+        source,
+        profile: 'guest',
+        id: 'collector',
+        surface,
+      })),
+    ),
+  );
+});
+
+it('accepts Goal capabilities in the same explicitly enabled account launch context', async () => {
   const same = await useSnapshot((candidate) => {
     for (const profile of [
       candidate.profiles.guest,
@@ -558,10 +899,13 @@ it('compares the same account Goal launch context and rejects missing effective 
         if (['command-goal', 'goal-round-driver'].includes(plugin.id))
           plugin.state = 'enabled';
       profile.capabilities.commands.push('goal');
+      profile.capabilities.rpc.push('goals/create', 'goals/get');
     }
   }, 'account-goal.json');
   expect(same['plugin-profile-diff'].findings).toEqual([]);
+});
 
+it('requires the Goal driver and positive prompt evidence from isolation', async () => {
   const missingDriver = await useSnapshot((candidate) => {
     for (const profile of [
       candidate.profiles.guest,
@@ -595,6 +939,9 @@ it('compares the same account Goal launch context and rejects missing effective 
       { code: 'missing-reference-profile-evidence', profile: 'worker' },
     ]),
   );
+});
+
+it('rejects a changed Goal launch context and incomplete profile evidence', async () => {
   const broken = await useSnapshot((candidate) => {
     candidate.profiles.guest.accountGoalEnabled = true;
     candidate.profiles.guest.plugins.find(
