@@ -19,6 +19,7 @@ import {
 } from './dsh-page-endpoint-inventory.mjs';
 import { source as guestImage } from './person-vm-image/verify.mjs';
 import {
+  aliasTarget,
   readImporterManifests,
   verifyDshSingleGeneration,
 } from './verify-dsh-single-generation.mjs';
@@ -349,7 +350,13 @@ function profileRows(
     // the stock Goal entries. CUA and any other nested contributions stay visible.
     const selected =
       managed && preset
-        ? children.filter(({ name }) => !presetGoalPackages.has(name))
+        ? children
+            .filter(({ name }) => !presetGoalPackages.has(name))
+            .map((entry) =>
+              entry.name === '@deepseek-ai/dsh-skill-filesystem'
+                ? { ...entry, disabled: true }
+                : entry,
+            )
         : children;
     return [row, ...profileRows(selected, state, path, managed)];
   });
@@ -421,6 +428,15 @@ function outboundConfig(config, prefix = '') {
   };
 }
 
+function profileIdentity(value) {
+  if (
+    typeof value === 'string' &&
+    /(?:^[/\\]|(?:^|\/)[a-z][a-z\d.+-]*:[/\\])/i.test(value)
+  )
+    return `local-path-sha256:${sha256(value)}`;
+  return value;
+}
+
 function configuredOutbound(profiles) {
   return sorted(
     Object.fromEntries(
@@ -431,7 +447,7 @@ function configuredOutbound(profiles) {
           if (!labels.length && !config.destinations.length) return [];
           return [
             [
-              `${profile}:${row.path}`,
+              `${profile}:${profileIdentity(row.path)}`,
               {
                 profile,
                 state: row.state,
@@ -450,11 +466,13 @@ function capabilityView(capabilities) {
   if (!capabilities) return null;
   return {
     tools: capabilities.tools.map(({ name, schemaSha256 }) => ({
-      name,
+      name: profileIdentity(name),
       schemaSha256,
     })),
     ...Object.fromEntries(
-      capabilityKeys.slice(1).map((key) => [key, capabilities[key]]),
+      capabilityKeys
+        .slice(1)
+        .map((key) => [key, capabilities[key].map(profileIdentity)]),
     ),
   };
 }
@@ -472,15 +490,17 @@ function profileView(rows) {
           Object.fromEntries(
             profile.plugins.map(
               ({ id, path, package: pkg, state, conditionSha256, inject }) => [
-                path ?? id,
+                profileIdentity(path ?? id),
                 {
-                  id,
-                  path,
-                  package: pkg,
+                  id: profileIdentity(id),
+                  path: profileIdentity(path),
+                  package: profileIdentity(pkg),
                   state,
                   ...(profile.evidence !== 'isolated-runtime' && {
                     conditionSha256,
-                    inject,
+                    inject: Array.isArray(inject)
+                      ? inject.map(profileIdentity)
+                      : undefined,
                   }),
                 },
               ],
@@ -824,6 +844,7 @@ function hasProfileEvidence(profile, name) {
   // These surfaces are known to exist on the native default and released Web profiles.
   return (
     capabilities.tools.length > 0 &&
+    capabilities.promptSha256.length > 0 &&
     (!(name === 'upstream-default' || webProfiles.includes(name)) ||
       (capabilities.rpc.includes('session/list') &&
         capabilities.rpc.includes('commands/list')))
@@ -839,7 +860,7 @@ const closedMethods = new Set([
 ]);
 const closedLogMethods = new Set(['export', 'upload', 'download', 'settings']);
 
-function legacyCapability(kind, id, inventory) {
+function legacyCapability(profile, kind, id, inventory) {
   if (kind === 'rpc' || kind === 'internalRequests') {
     const [namespace, method] = id.split('/');
     const declarations = inventory.get(id) ?? [
@@ -851,7 +872,10 @@ function legacyCapability(kind, id, inventory) {
         closedMethods.has(entry.service) ||
         (entry.namespace === 'sessionLog' &&
           closedLogMethods.has(entry.method)) ||
-        sensitivePageUpgradeCapability(entry) === 'plugin-management',
+        sensitivePageUpgradeCapability(entry) === 'plugin-management' ||
+        (profile === 'web-client' &&
+          (entry.namespace === 'goals' || entry.service === 'goals') &&
+          sensitivePageUpgradeCapability(entry) === 'platform-settings'),
     );
   }
   const command = id.replace(/^\//, '');
@@ -883,7 +907,10 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
         state !== 'disabled' &&
         surfaces(id, pkg).some((x) => deniedSurfaces.includes(x)),
     )
-    .map(({ id, package: pkg }) => ({ id, package: pkg }));
+    .map(({ id, package: pkg }) => ({
+      id: profileIdentity(id),
+      package: profileIdentity(pkg),
+    }));
   const inventory = new Map();
   for (const endpoint of addedPageEndpoints(
     [],
@@ -915,6 +942,30 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
         actual?.accountGoalEnabled !== reference?.accountGoalEnabled
       )
         blocks.push({ code: 'profile-launch-context-mismatch', profile: name });
+      if (accountProfiles.includes(name)) {
+        for (const [source, profile] of [
+          ['reference', reference],
+          ['candidate', actual],
+        ]) {
+          if (profile?.accountGoalEnabled !== true) continue;
+          for (const id of managedGoalRows)
+            if (
+              !profile.plugins.some(
+                (entry) =>
+                  entry.id === id &&
+                  (entry.path ?? id) === id &&
+                  entry.package === '@deepseek-ai/dsh-' + id &&
+                  entry.state === 'enabled',
+              )
+            )
+              blocks.push({
+                code: 'account-goal-runtime-mismatch',
+                profile: name,
+                source,
+                id,
+              });
+        }
+      }
       if (reference?.contextSha256 !== actual?.contextSha256)
         blocks.push({
           code: 'profile-runtime-context-mismatch',
@@ -967,16 +1018,16 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
         blocks.push({
           code: denied ? 'unauthorized-plugin' : 'legacy-plugin-reopened',
           profile: name,
-          id,
-          package: pkg,
+          id: profileIdentity(id),
+          package: profileIdentity(pkg),
           surface: denied,
         });
       else if (supplied && !previous.has(`${id}:${pkg}:${state}`))
         reviews.push({
           code: 'new-profile-plugin',
           profile: name,
-          id,
-          package: pkg,
+          id: profileIdentity(id),
+          package: profileIdentity(pkg),
         });
     }
     for (const kind of capabilityKeys.filter((key) => key !== 'promptSha256'))
@@ -987,7 +1038,8 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
         );
         if (
           denied ||
-          (webProfiles.includes(name) && legacyCapability(kind, id, inventory))
+          (webProfiles.includes(name) &&
+            legacyCapability(name, kind, id, inventory))
         )
           blocks.push({
             code: denied
@@ -995,7 +1047,7 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
               : 'legacy-capability-reopened',
             profile: name,
             kind,
-            id,
+            id: profileIdentity(id),
             surface: denied,
           });
       }
@@ -1110,9 +1162,11 @@ function outboundChecks(baseline, current, blocks, supplied) {
     if (
       deniedSurfaces.includes(surface) ||
       !prior ||
+      row.state !== prior.state ||
+      !isDeepStrictEqual(row.conditions, prior.conditions) ||
       !row.destinations.length ||
       row.destinations.includes('unknown') ||
-      ['destinations', 'fields', 'conditions'].some((key) =>
+      ['destinations', 'fields'].some((key) =>
         row[key].some((value) => !prior[key].includes(value)),
       )
     )
@@ -1544,6 +1598,16 @@ function candidateDependencies(packages, version, issues) {
       });
     for (const section of packageSections)
       for (const [dependency, range] of entries(pkg[section])) {
+        const aliased = aliasTarget(range);
+        if (isDsh(aliased ?? '')) {
+          issues.push({
+            code: 'candidate-dsh-dependency-alias',
+            package: pkg.name,
+            dependency: aliased,
+            section,
+          });
+          continue;
+        }
         if (!isDsh(dependency)) continue;
         if (!semver.satisfies(version, range, { includePrerelease: true }))
           issues.push({
@@ -1650,7 +1714,7 @@ async function candidateFacts(path, baseline, root) {
           {
             ...file,
             ...proof,
-            sha256: proof?.sha256 ?? file.sha256,
+            sha256: proof?.sha256 ?? null,
             ...(installed && { diskSha256: file.sha256 }),
           },
         ];

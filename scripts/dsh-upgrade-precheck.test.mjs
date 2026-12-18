@@ -1,5 +1,6 @@
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import { createRequire } from 'node:module';
 import {
   mkdir,
   mkdtemp,
@@ -8,7 +9,7 @@ import {
   rm,
   writeFile,
 } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { afterAll, beforeAll, expect, it } from 'vitest';
 import { runPrecheck } from './dsh-upgrade-precheck.mjs';
 
@@ -265,6 +266,8 @@ it('blocks enabled aliases, conditional cloud audio, remote pairing, and direct 
       'messageFeedback/put',
       'pluginManager/installBundle',
       'pluginManager/listPlugins',
+      'goals/create',
+      'goals/get',
     );
     candidate.profiles['ordinary-employee'].capabilities.tools.push({
       name: 'cua_run_code',
@@ -281,6 +284,8 @@ it('blocks enabled aliases, conditional cloud audio, remote pairing, and direct 
       'pluginManager/installBundle',
     ]),
   );
+  expect(blockedCalls).toContain('goals/create');
+  expect(blockedCalls).not.toContain('goals/get');
   expect(blockedCalls).not.toContain('pluginManager/listPlugins');
   expect(reports['plugin-profile-diff'].findings).toEqual(
     expect.arrayContaining([
@@ -420,6 +425,15 @@ it('rejects mixed DSH versions, unowned private interfaces, inconsistent assets 
     candidate.packages[1].peerDependencies = {
       '@deepseek-ai/dsh-agent': '0.2.1-rc.2',
     };
+    for (const section of [
+      'dependencies',
+      'optionalDependencies',
+      'peerDependencies',
+    ]) {
+      candidate.packages[1][section] ??= {};
+      candidate.packages[1][section]['legacy-session'] =
+        'npm:@deepseek-ai/dsh-session@0.2.1-rc.2';
+    }
     candidate.runtime.assets[Object.keys(candidate.runtime.assets)[0]].sha256 =
       'f'.repeat(64);
     candidate.runtime.artifacts.guest.nodeVersion = '22.23.4';
@@ -445,6 +459,11 @@ it('rejects mixed DSH versions, unowned private interfaces, inconsistent assets 
       expect.objectContaining({ code: 'candidate-dependency-missing' }),
     ]),
   );
+  expect(
+    reports['distribution-diff'].findings
+      .filter(({ code }) => code === 'candidate-dsh-dependency-alias')
+      .map(({ section }) => section),
+  ).toEqual(['dependencies', 'optionalDependencies', 'peerDependencies']);
   const runtime = reports['runtime-contract-diff'];
   expect(runtime.findings).toEqual(
     expect.arrayContaining([
@@ -481,6 +500,11 @@ it('blocks newly observed telemetry destinations and emits no credentials, query
     );
     model.fields.push('rawAttachment');
     model.conditions.push('onStart');
+    const prior = candidate.reference.outbound.observations.find(
+      ({ profile }) => profile === 'technical-employee',
+    );
+    prior.state = 'conditional';
+    prior.conditions.push('userConsent');
     delete candidate.outbound.coverage.worker;
   }, 'outbound.json');
   const report = reports['outbound-surface-diff'];
@@ -495,6 +519,12 @@ it('blocks newly observed telemetry destinations and emits no credentials, query
       {
         code: 'unapproved-outbound-surface',
         profile: 'worker',
+        id: 'llm-deepseek',
+        surface: 'model-requests',
+      },
+      {
+        code: 'unapproved-outbound-surface',
+        profile: 'technical-employee',
         id: 'llm-deepseek',
         surface: 'model-requests',
       },
@@ -532,6 +562,39 @@ it('compares the same account Goal launch context and rejects missing effective 
   }, 'account-goal.json');
   expect(same['plugin-profile-diff'].findings).toEqual([]);
 
+  const missingDriver = await useSnapshot((candidate) => {
+    for (const profile of [
+      candidate.profiles.guest,
+      candidate.reference.profiles.guest,
+    ]) {
+      profile.accountGoalEnabled = true;
+      for (const plugin of profile.plugins)
+        if (['command-goal', 'goal-round-driver'].includes(plugin.id))
+          plugin.state = 'enabled';
+    }
+    candidate.profiles.guest.plugins.find(
+      ({ id, path }) => id === 'goal-round-driver' && id === path,
+    ).state = 'disabled';
+    for (const profile of [
+      candidate.profiles.worker,
+      candidate.reference.profiles.worker,
+    ]) {
+      profile.capabilities.promptSha256 = [];
+      profile.emptyCapabilities.push('promptSha256');
+    }
+  }, 'missing-account-driver-and-prompt.json');
+  expect(missingDriver['plugin-profile-diff'].findings).toEqual(
+    expect.arrayContaining([
+      {
+        code: 'account-goal-runtime-mismatch',
+        profile: 'guest',
+        source: 'candidate',
+        id: 'goal-round-driver',
+      },
+      { code: 'missing-effective-profile-evidence', profile: 'worker' },
+      { code: 'missing-reference-profile-evidence', profile: 'worker' },
+    ]),
+  );
   const broken = await useSnapshot((candidate) => {
     candidate.profiles.guest.accountGoalEnabled = true;
     candidate.profiles.guest.plugins.find(
@@ -566,7 +629,9 @@ it('keeps disk and isolated asset digests independently and accounts for added p
   await mkdir(join(pkg, 'lib'), { recursive: true });
   const name = '@deepseek-ai/dsh-client-ui-sidebar-documentpreview';
   await writeJson(join(pkg, 'package.json'), { name, version: rc3 });
-  const bytes = 'package fixture';
+  const require = createRequire(join(root, 'apps/web/package.json'));
+  const installed = dirname(require.resolve(name + '/package.json'));
+  const bytes = await readFile(join(installed, 'lib/client.pdf.js'));
   const wanted = createHash('sha256').update(bytes).digest('hex');
   await writeFile(join(pkg, 'lib/client.pdf.js'), bytes);
   const copy = JSON.parse(JSON.stringify(snapshot));
@@ -596,10 +661,30 @@ it('keeps disk and isolated asset digests independently and accounts for added p
       { code: 'new-private-asset', asset: name + '/lib/client.extra.js' },
     ]),
   );
+  delete copy.runtime.assets[key];
+  await writeJson(join(dir, 'precheck-snapshot.json'), copy);
+  const { 'runtime-contract-diff': omitted } = await runPrecheck({
+    candidate: dir,
+  });
+  expect(omitted.privateAssets.after[key]).toMatchObject({
+    diskSha256: wanted,
+    sha256: null,
+  });
+  expect(omitted.findings).toContainEqual({
+    code: 'private-asset-mismatch',
+    asset: key,
+  });
 });
 
 it('does not emit dependency credentials or accept file paths as observation labels', async () => {
   const reports = await useSnapshot((candidate) => {
+    candidate.profiles.guest.plugins.push({
+      id: 'local-host',
+      path: 'preset/file:///Users/example/private-workspace/account-guest-control.js',
+      package:
+        'file:///Users/example/private-workspace/account-guest-control.js',
+      state: 'enabled',
+    });
     candidate.packages[1].dependencies = {
       example:
         'git+https://sample-user:sample-password@repo.example/secret-path?token=secret-token',
@@ -607,6 +692,8 @@ it('does not emit dependency credentials or accept file paths as observation lab
   }, 'package-secrets.json');
   const result = JSON.stringify(reports);
   expect(result).toContain('redacted-sha256:');
+  expect(result).toContain('local-path-sha256:');
+  expect(result).not.toContain('private-workspace');
   for (const secret of [
     'sample-user',
     'sample-password',
