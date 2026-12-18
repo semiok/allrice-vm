@@ -1703,12 +1703,15 @@ suite(
         await skill.waitFor();
         expect(await skeleton.count()).toBe(0);
 
-        const [subagentRead, brand] = await Promise.all([
+        const [subagentRead] = await Promise.all([
           replyFor('GET', '/subagent-plugin'),
-          replyFor('GET', '/modules'),
           sections.getByRole('tab', { name: /^应用插件/ }).click(),
         ]);
-        expect([subagentRead.status(), brand.status()]).toEqual([200, 200]);
+        expect(subagentRead.status()).toBe(200);
+        expect(
+          await shelf.getByText('品牌自媒体', { exact: true }).count(),
+        ).toBe(0);
+        expect(await shelf.getByText(/暂时无法读取.*插件/).count()).toBe(0);
         const subagent = shelf.getByRole('article', {
           name: '子智能体',
           exact: true,
@@ -1760,7 +1763,7 @@ suite(
           }),
         );
         expect(counts('POST', 'subagent-plugin')).toBe(1);
-        expect(counts('GET', 'modules')).toBe(1);
+        expect(counts('GET', 'modules')).toBe(0);
         expect(counts('GET', 'subagent-plugin') - beforeToggle).toBe(1);
         await dialog.getByRole('button', { name: '关闭', exact: true }).click();
         await close.click();
