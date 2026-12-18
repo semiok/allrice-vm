@@ -214,7 +214,8 @@ integration('route usage unknown cost and completeness (real PG)', () => {
     };
     await complete(f, unknown);
     await Promise.all([complete(f, unknown), complete(f, unknown)]);
-    const after = await persisted(decision.id);
+    const ledger = await database.db<{ id: string }[]>`
+      select id from allrice_model_usage_ledger where route_decision_id=${decision.id}`;
     const quota = await getOrganizationModelQuota(
       f.task.scope.organizationId,
       database.db,
@@ -226,11 +227,16 @@ integration('route usage unknown cost and completeness (real PG)', () => {
           count: Math.max(
             0,
             quota.usedRuns - 1,
-            Number(after.ledger.id !== first.ledger.id),
+            ledger.length - 1,
+            Number(
+              ledger.length > 0 &&
+                !ledger.some(({ id }) => id === first.ledger.id),
+            ),
           ),
         },
       },
     });
+    const after = await persisted(decision.id);
     expect(after.ledger.id).toBe(first.ledger.id);
     expect(after.decision.cost_cents).toBeNull();
     expect(after.ledger.cost_cents).toBeNull();

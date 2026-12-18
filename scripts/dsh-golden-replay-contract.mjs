@@ -18,10 +18,9 @@ const names = (check) =>
   check.cases?.map((value) => check.testName.replace('%s', () => value)) ?? [
     check.testName,
   ];
-const pattern = (name) => name.split('%s').map(escape).join('.+');
 
 export function selectedTestPattern(checks) {
-  return `(?:^| )(?:${checks.flatMap(names).map(pattern).join('|')})$`;
+  return `(?:^| )(?:${checks.flatMap(names).map(escape).join('|')})$`;
 }
 
 /** Shared by the static distribution check and the runner. Contract entries
@@ -32,6 +31,7 @@ export async function readReplayContract(root, compatibility, legacyIds = []) {
   const checks = new Map();
   const sources = new Map();
   const configurationByFile = new Map();
+  const selectedByTest = new Map();
   const realRoot = await realpath(root);
   const corpora = (
     await readdir(resolve(realRoot, corpusRoot), { withFileTypes: true })
@@ -92,6 +92,12 @@ export async function readReplayContract(root, compatibility, legacyIds = []) {
         Object.hasOwn(corpusSuites, corpus),
         `invalid replay corpus for ${id}`,
       );
+    for (const name of names(check)) {
+      const key = JSON.stringify([testFile, name]);
+      const selection = selectedByTest.get(key) ?? [];
+      selection.push(id);
+      selectedByTest.set(key, selection);
+    }
     checks.set(id, {
       ...check,
       suites:
@@ -105,13 +111,23 @@ export async function readReplayContract(root, compatibility, legacyIds = []) {
   }
   for (const id of legacyIds)
     assert.ok(checks.has(id), `golden replay is missing ${id}`);
+  const aliases = [...selectedByTest.values()]
+    .filter((ids) => ids.length > 1)
+    .map((ids) => ids.sort())
+    .sort();
+  assert.deepEqual(
+    aliases,
+    minimum.aliases,
+    'unexpected golden replay evidence alias',
+  );
   for (const [id, required] of Object.entries(minimum.checks)) {
     const check = checks.get(id);
     assert.ok(check, `golden replay is missing reviewed check ${id}`);
     const { cases: requiredCases, ...identity } = required;
-    assert.ok(
-      (requiredCases ?? []).every((item) => check.cases?.includes(item)),
-      `reviewed cases missing for ${id}`,
+    assert.deepEqual(
+      check.cases,
+      requiredCases,
+      `reviewed cases changed for ${id}`,
     );
     assert.deepEqual(
       { ...check, id: undefined, cases: undefined, suites: undefined },
@@ -165,9 +181,8 @@ export function evaluateReplay(root, contract, reports) {
     );
     const file = files.length === 1 ? files[0] : undefined;
     const expected = names(check).map((name) => {
-      const match = new RegExp(`^${pattern(name)}$`);
-      const tests = (file?.assertionResults ?? []).filter((test) =>
-        match.test(test.title),
+      const tests = (file?.assertionResults ?? []).filter(
+        (test) => test.title === name,
       );
       return {
         name,

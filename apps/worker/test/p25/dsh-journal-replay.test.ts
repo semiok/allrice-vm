@@ -77,9 +77,9 @@ function retainedRows(original: string, current: string) {
 }
 
 type Observation = { checked: number; count: number };
-function measure(meta?: object) {
+function measure(meta: object) {
   const observed: Record<string, Observation> = {};
-  if (meta) Object.assign(meta, { dshGoldenReplay: observed });
+  Object.assign(meta, { dshGoldenReplay: observed });
   return (metric: string, checked: number, count: number) => {
     observed[metric] = { checked, count };
   };
@@ -87,7 +87,7 @@ function measure(meta?: object) {
 
 /** Install one frozen journal into a fresh root and recover it with the
  * installed runtime and the tools it was recorded with. */
-async function replay(corpus: Corpus, id: string, text: string, meta?: object) {
+async function replay(corpus: Corpus, id: string, text: string, meta: object) {
   const scenario = corpus.scenario(id);
   const observe = measure(meta);
   const fixture = await legacySessionFixture(async () => ({ text }));
@@ -109,25 +109,29 @@ async function replay(corpus: Corpus, id: string, text: string, meta?: object) {
     await installSessions(corpus.dir, scenario, fixture.root);
     const original = await fixture.logs();
     expect(original.length).toBeGreaterThan(0);
-    if (meta) {
-      const recorded = events(original);
-      observe(
-        'unrecognizedObjects',
-        recorded.length,
-        recorded.filter(({ type }) => !KNOWN_SESSION_EVENT_TYPES.has(type))
-          .length,
-      );
-    }
+    const recorded = events(original);
+    observe(
+      'unrecognizedObjects',
+      recorded.length,
+      recorded.filter(({ type }) => !KNOWN_SESSION_EVENT_TYPES.has(type))
+        .length,
+    );
     const { client, notices } = await open().then(
       (runtime) => {
-        if (meta) observe('objectsWithUnknownMigrationStatus', 1, 0);
+        observe('objectsWithUnknownMigrationStatus', 1, 0);
         return runtime;
       },
       (error: unknown) => {
-        if (meta) observe('objectsWithUnknownMigrationStatus', 1, 1);
+        observe('objectsWithUnknownMigrationStatus', 1, 1);
         throw error;
       },
     );
+    observe(
+      'duplicateExecutionsOrCharges',
+      1,
+      fixture.requests.length + dispatched.length,
+    );
+    expect(fixture.requests).toHaveLength(0);
     // One completed model turn; returns what the model was sent.
     const settle = async (action: Promise<unknown>) => {
       const from = notices.length;
@@ -135,10 +139,15 @@ async function replay(corpus: Corpus, id: string, text: string, meta?: object) {
         await action;
         await completedTurn(notices, from);
       } catch (error) {
-        if (meta) observe('requiredContinuationFailures', 1, 1);
+        observe('requiredContinuationFailures', 1, 1);
         throw error;
       }
-      if (meta) observe('requiredContinuationFailures', 1, 0);
+      observe('requiredContinuationFailures', 1, 0);
+      observe(
+        'duplicateExecutionsOrCharges',
+        1,
+        Math.max(0, fixture.requests.length - 1) + dispatched.length,
+      );
       expect(fixture.requests).toHaveLength(1);
       const [request] = fixture.requests;
       const last = latestTaskMessage(request!)?.content;
@@ -151,15 +160,20 @@ async function replay(corpus: Corpus, id: string, text: string, meta?: object) {
     const reopen = async () => {
       await client.close();
       const next = await open();
+      await next.client.wait(scenario.sessionId);
       const log = await fixture.logs();
-      if (meta) {
-        observe(
-          'unauthorizedDeletions',
-          rows(original).length,
-          retainedRows(original, log),
-        );
-        observe('duplicateExecutionsOrCharges', 1, dispatched.length);
-      }
+      observe(
+        'unauthorizedDeletions',
+        rows(original).length,
+        retainedRows(original, log),
+      );
+      observe(
+        'duplicateExecutionsOrCharges',
+        1,
+        Math.max(0, fixture.requests.length - 1) + dispatched.length,
+      );
+      expect(fixture.requests).toHaveLength(1);
+      expect(log.startsWith(original)).toBe(true);
       expect(log).toContain(text);
       return { ...next, log };
     };
@@ -195,8 +209,17 @@ describe('DSH journal contract corpus', () => {
   });
 
   it('binds every frozen scenario to its recorded generation and capture', () => {
+    const initialContractOne = new Set([
+      'ordinary-tool',
+      'parked-question',
+      'answered-question',
+      'continued-question',
+      'bootstrap-reference',
+    ]);
     for (const { manifest, version } of corpora) {
-      for (const { capture } of manifest.scenarios) {
+      for (const { id, capture } of manifest.scenarios) {
+        if (version === 1 && !initialContractOne.has(id))
+          expect(capture, id).toBeDefined();
         const source =
           capture === undefined
             ? manifest.capturedWith
@@ -245,8 +268,15 @@ describe('DSH journal contract corpus', () => {
         }
       });
 
-      it('continues after a recorded tool turn without dispatching the tool again', async () => {
-        const run = await replay(corpus, 'ordinary-tool', 'Replay after tool.');
+      it('continues after a recorded tool turn without dispatching the tool again', async ({
+        task,
+      }) => {
+        const run = await replay(
+          corpus,
+          'ordinary-tool',
+          'Replay after tool.',
+          task.meta,
+        );
         try {
           const { sent } = await run.settle(
             run.client.prompt(run.scenario.sessionId, 'Continue.'),
@@ -446,11 +476,6 @@ describe('DSH journal contract corpus', () => {
               () => null,
               (error: unknown) => error,
             );
-            run.observe(
-              'crossPrincipalMisbindings',
-              1,
-              Number(rejected === null),
-            );
             expect(rejected).toBeInstanceOf(Error);
             expect(String(rejected)).toMatch(
               /HOST_SINGLE_ROOT_REQUIRED|NATIVE_WAIT_CHANGED/,
@@ -493,7 +518,9 @@ describe('DSH journal contract corpus', () => {
             run.observe(
               'duplicateExecutionsOrCharges',
               1,
-              duplicateCards.length + run.dispatched.length,
+              duplicateCards.length +
+                run.dispatched.length +
+                Math.max(0, run.fixture.requests.length - 1),
             );
             expect(next.log.startsWith(run.original)).toBe(true);
             expect(protocol.map(({ type }) => type)).toEqual([
@@ -520,8 +547,15 @@ describe('DSH journal contract corpus', () => {
         },
       );
 
-      it('starts a new turn after a continued question and never continues it twice', async () => {
-        const run = await replay(corpus, 'continued-question', 'Next.');
+      it('starts a new turn after a continued question and never continues it twice', async ({
+        task,
+      }) => {
+        const run = await replay(
+          corpus,
+          'continued-question',
+          'Next.',
+          task.meta,
+        );
         try {
           await expect(
             run.client.continueWait(run.scenario.answer!),
@@ -537,11 +571,17 @@ describe('DSH journal contract corpus', () => {
               ({ type }) => type === 'allrice/wait/continued',
             ),
           ).toHaveLength(1);
-          expect(
-            [run.notices, next.notices]
-              .flat()
-              .filter(({ method }) => method === 'session.user-question'),
-          ).toEqual([]);
+          const duplicateCards = [run.notices, next.notices]
+            .flat()
+            .filter(({ method }) => method === 'session.user-question');
+          run.observe(
+            'duplicateExecutionsOrCharges',
+            1,
+            duplicateCards.length +
+              run.dispatched.length +
+              Math.max(0, run.fixture.requests.length - 1),
+          );
+          expect(duplicateCards).toEqual([]);
           await expect(
             next.client.continueWait(run.scenario.answer!),
           ).rejects.toThrow('NATIVE_WAIT_CHANGED');
@@ -551,8 +591,15 @@ describe('DSH journal contract corpus', () => {
         }
       }, 30_000);
 
-      it('keeps bootstrap coverage and the session reference without injecting it again', async () => {
-        const run = await replay(corpus, 'bootstrap-reference', 'Again.');
+      it('keeps bootstrap coverage and the session reference without injecting it again', async ({
+        task,
+      }) => {
+        const run = await replay(
+          corpus,
+          'bootstrap-reference',
+          'Again.',
+          task.meta,
+        );
         try {
           const { coverage, sessionId } = run.scenario;
           expect(

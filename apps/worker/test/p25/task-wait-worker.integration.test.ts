@@ -4,16 +4,19 @@ import { randomUUID } from 'node:crypto';
 import { writeFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { createCompletedRunFixture } from '../../../../packages/database/src/completed-run.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { createLocalCommandFixture } from '../../../../packages/database/src/local-command.fixture.ts';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { resolveTaskRuntimePolicy } from '../../../../packages/database/src/task-runtime-policy.ts';
 import { readTaskClock } from '../../../../packages/database/src/task-clock.ts';
-import {
-  maintainQueue,
-  enqueueRun,
-} from '../../../../packages/database/src/execution/queue.ts';
+import { maintainQueue } from '../../../../packages/database/src/execution/queue.ts';
 import { p24Fixture, gate } from '../p24/fixture.js';
+
+const webIdentity = vi.hoisted(() => ({
+  getRequestContext: vi.fn(),
+}));
+vi.mock('../../../../apps/web/lib/identity/session.ts', () => webIdentity);
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -183,34 +186,73 @@ suite('MET153 separate Worker process recovery with actual native DSH', () => {
             },
           ]);
           await f.db`update allrice_task_clocks set changed_at=clock_timestamp()-interval '40 minutes' where run_id=${f.rootRunId}`;
-          const userMessage = randomUUID(),
-            assistantMessage = randomUUID();
-          await f.db`insert into allrice_messages(id,organization_id,workspace_id,session_id,owner_id,role,content)
-          values(${userMessage},${f.org},${f.workspace},${f.session},${f.user},'user','{}'),(${assistantMessage},${f.org},${f.workspace},${f.session},${f.user},'assistant','{}')`;
           const inputId = randomUUID();
-          await enqueueRun(
-            f.requestContext,
-            {
-              workspaceId: f.workspace,
-              type: 'allrice.employee.run',
-              input: {},
-              idempotencyKey: randomUUID(),
-              timeoutMs: 3600000,
-            },
-            {
-              conversationDelivery: {
-                sessionId: f.session,
-                userMessageId: userMessage,
-                assistantMessageId: assistantMessage,
-                clientUserMessageId: inputId,
-                requestedMode: 'steer',
-                expectedTurnId: wait!.checkpoint.turnId,
-                expectedGeneration: wait!.generation,
-                hasAttachments: false,
-                message: `allrice:user-question:v1:${JSON.stringify({ questionId: wait!.checkpoint.questionId, answers: [{ id: 'choice', selected: ['Continue'] }] })}`,
-              },
-            },
+          const { POST: postChatMessage } = await import(
+            new URL(
+              '../../../../apps/web/app/api/v1/sessions/[id]/messages/route.ts',
+              import.meta.url,
+            ).href
           );
+          const answer = {
+            questionId: wait!.checkpoint.questionId,
+            answers: [{ id: 'choice', selected: ['Continue'] }],
+          };
+          const submitAnswer = (identity: typeof f.requestContext) => {
+            webIdentity.getRequestContext.mockResolvedValue(identity);
+            return postChatMessage(
+              new Request(
+                `http://127.0.0.1:3200/api/v1/sessions/${f.session}/messages?workspaceId=${f.workspace}`,
+                {
+                  method: 'POST',
+                  headers: {
+                    origin: 'http://127.0.0.1:3200',
+                    'content-type': 'application/json',
+                  },
+                  body: JSON.stringify({
+                    text: 'Continue',
+                    clientMessageId: inputId,
+                    deliveryMode: 'steer',
+                    userQuestionAnswer: answer,
+                    expectedTurnId: wait!.checkpoint.turnId,
+                    expectedGeneration: wait!.generation,
+                  }),
+                },
+              ),
+              { params: Promise.resolve({ id: f.session }) },
+            );
+          };
+          const foreign = await createCompletedRunFixture(fixture.db);
+          const refused = await submitAnswer(foreign.owner);
+          const wrongCommands =
+            await f.db`select id from allrice_conversation_commands where session_id=${f.session}`;
+          const wrongMessages =
+            await f.db`select id from allrice_messages where client_message_id=${inputId}`;
+          const wrongRequests =
+            await f.db`select user_message_id from allrice_chat_input_requests where client_message_id=${inputId}`;
+          const pendingWaits =
+            await f.db`select checkpoint,generation from allrice_native_question_waits where run_id=${f.rootRunId} and state='parked'`;
+          const observations = {
+            crossPrincipalMisbindings: {
+              checked: 1,
+              count: Number(
+                ![403, 404].includes(refused.status) ||
+                  wrongCommands.length !== 0 ||
+                  wrongMessages.length !== 0 ||
+                  wrongRequests.length !== 0 ||
+                  pendingWaits.length !== 1 ||
+                  model.requests.length !== 1,
+              ),
+            },
+          };
+          Object.assign(task.meta, { dshGoldenReplay: observations });
+          expect([403, 404]).toContain(refused.status);
+          expect(wrongCommands).toEqual([]);
+          expect(wrongMessages).toEqual([]);
+          expect(wrongRequests).toEqual([]);
+          expect(pendingWaits).toEqual(waits);
+          expect(model.requests).toHaveLength(1);
+          const accepted = await submitAnswer(f.requestContext);
+          expect(accepted.status, await accepted.text()).toBe(202);
           await maintainQueue();
           await maintainQueue();
           const second = launch();
@@ -221,8 +263,17 @@ suite('MET153 separate Worker process recovery with actual native DSH', () => {
             .toMatchObject({ finished: true });
           const [run] =
             await f.db`select state,result from allrice_runs where id=${f.rootRunId}`;
+          const commands =
+            await f.db`select state,native_proof from allrice_conversation_commands where session_id=${f.session}`;
           Object.assign(task.meta, {
             dshGoldenReplay: {
+              ...observations,
+              duplicateExecutionsOrCharges: {
+                checked: 1,
+                count:
+                  Math.max(0, model.requests.length - 2) +
+                  Math.max(0, commands.length - 1),
+              },
               objectsWithUnknownMigrationStatus: {
                 checked: 1,
                 count: Number(run?.state !== 'succeeded'),
@@ -239,8 +290,6 @@ suite('MET153 separate Worker process recovery with actual native DSH', () => {
           expect(after!.waitingMs).toBeGreaterThanOrEqual(2400000);
           expect(after!.activeMs).toBeGreaterThanOrEqual(before!.activeMs);
           expect(model.requests).toHaveLength(2);
-          const commands =
-            await f.db`select state,native_proof from allrice_conversation_commands where session_id=${f.session}`;
           expect(commands).toMatchObject([
             {
               state: 'consumed',
@@ -285,6 +334,10 @@ suite('MET153 separate Worker process recovery with actual native DSH', () => {
                   run?.state !== 'failed' ||
                     run?.error_code !== 'DSH_EXECUTION_OUTCOME_UNKNOWN',
                 ),
+              },
+              duplicateExecutionsOrCharges: {
+                checked: 1,
+                count: Math.max(0, model.requests.length - 1),
               },
             },
           });

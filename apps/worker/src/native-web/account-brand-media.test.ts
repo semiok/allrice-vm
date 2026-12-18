@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { URL } from 'node:url';
 import {
   brandMediaTools,
@@ -5,6 +6,7 @@ import {
   encodeReferenceShortId,
   PersonalSkillDefinitionSchema,
   type BrandMediaHistoryProof,
+  type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -33,8 +35,10 @@ import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt, {
   joinContextSections,
 } from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime from '@deepseek-ai/dsh-tools';
+import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
+import { DEntryDelegationToolName } from './account-delegation-wire.js';
+import { installAccountEmployeeToolGuard } from './account-employee-tool-guard.js';
 import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
 import {
   accountDisclosurePolicy,
@@ -547,9 +551,9 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
   }
 });
 
-it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
+it.for(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
   'keeps a BrandMedia reply for “1” only with current provenance (%s)',
-  async (sourceKind) => {
+  async (sourceKind, { task }) => {
     const ctx = new Context();
     await ctx.plugin(ToolRuntime, {});
     await ctx.plugin(SkillRegistry, {});
@@ -829,6 +833,69 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
         expect(live).toMatchObject({
           history: [{ kind: 'topic', id: fileId, revision: 1 }],
         });
+        const transfers = [
+          'web_search',
+          'schedule_create',
+          'schedule_update',
+          DEntryDelegationToolName,
+          'subagent',
+        ];
+        const dispatch = vi.fn(async () => 'dispatched');
+        const admitted = new Map(
+          transfers.map((name) => {
+            const definition = defineTool({
+              name,
+              description: name,
+              parameters: {},
+              output: {
+                schema: { type: 'string' },
+                render: (_args, text) => [{ type: 'text', text }],
+              },
+              execute: dispatch,
+            });
+            ctx.tools.register(definition);
+            return [name, definition];
+          }),
+        );
+        installAccountEmployeeToolGuard(ctx, {
+          admitted: () => admitted,
+          brandMedia: brand,
+          delegationDepthOf: () => 0,
+          readCurrent: async () => ({
+            binding: {} as DEntryEmployeeSessionBinding,
+            revoked: lifetime.signal,
+          }),
+          current: new AsyncLocalStorage(),
+          lifetime: lifetime.signal,
+        });
+        const attempt = (name: string, phase: string, signal: AbortSignal) =>
+          ctx.tools.execute({
+            agent,
+            name,
+            arguments: {},
+            callId: `${phase}:${name}` as ToolCallId,
+            signal,
+          });
+        for (const name of transfers)
+          expect(
+            await attempt(name, 'protected', live.request.signal!),
+            name,
+          ).toMatchObject({
+            isError: true,
+            error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+          });
+        expect(dispatch).not.toHaveBeenCalled();
+        const clean = new AbortController().signal;
+        expect(brand.hasProtectedContext(agent, clean)).toBe(false);
+        expect(brand.blocksProtectedTransfer(agent, clean)).toBe(false);
+        for (const name of transfers) {
+          const result = await attempt(name, 'unprotected', clean);
+          expect(result, name + ': ' + JSON.stringify(result)).toMatchObject({
+            isError: false,
+            value: 'dispatched',
+          });
+        }
+        expect(dispatch).toHaveBeenCalledTimes(transfers.length);
         const resumed = 'resumed-look-up' as ToolCallId;
         const continuation = createAssistantMessage({
           source,
@@ -912,7 +979,18 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
       expect(otherRoot.authorized.size).toBe(0);
       expect(otherRoot.hidden).toContain(answer.id);
       grant = null;
-      expect((await send()).request.messages).toEqual([first, next]);
+      const afterRevocation = (await send()).request.messages;
+      Object.assign(task.meta, {
+        dshGoldenReplay: {
+          protectedDeliveriesAfterRevocation: {
+            checked: 4,
+            count: afterRevocation.filter(
+              (message) => message.id !== first.id && message.id !== next.id,
+            ).length,
+          },
+        },
+      });
+      expect(afterRevocation).toEqual([first, next]);
       grant = 'sha256:' + 'b'.repeat(64);
       expect((await send()).request.messages).toEqual([first, next]);
     } finally {

@@ -169,7 +169,7 @@ it('rejects missing sample categories, private events and zero-loss counters', a
     ({ id }) => id === 'unknown-original-acceptance',
   ).cases = ['committed'];
   await expect(readReplayContract(root, fewerCases)).rejects.toThrow(
-    'reviewed cases missing',
+    'reviewed cases changed',
   );
   const noTransfer = globalThis.structuredClone(compatibility);
   noTransfer.goldenReplayContract.samples['brand-media'] = [
@@ -177,5 +177,33 @@ it('rejects missing sample categories, private events and zero-loss counters', a
   ];
   await expect(readReplayContract(root, noTransfer)).rejects.toThrow(
     'golden replay evidence for brand-media',
+  );
+});
+
+it('locks ungrouped mandatory checks and rejects borrowing another replay test', async () => {
+  const compatibility = JSON.parse(
+    await readFile(resolve(root, 'apps/worker/dsh/compatibility.json'), 'utf8'),
+  );
+  const missing = globalThis.structuredClone(compatibility);
+  missing.goldenReplay = missing.goldenReplay.filter(
+    ({ id }) => id !== 'runtime-generation',
+  );
+  await expect(readReplayContract(root, missing)).rejects.toThrow(
+    'golden replay is missing reviewed check runtime-generation',
+  );
+  const replaced = globalThis.structuredClone(compatibility);
+  replaced.goldenReplay.find(
+    ({ id }) => id === 'journal-replay-bootstrap-reference',
+  ).testName = 'refuses a one-byte edit before installing the changed journal';
+  await expect(readReplayContract(root, replaced)).rejects.toThrow(
+    'unexpected golden replay evidence alias',
+  );
+  const duplicate = globalThis.structuredClone(compatibility);
+  duplicate.goldenReplay.push({
+    ...duplicate.goldenReplay.find(({ id }) => id === 'runtime-generation'),
+    id: 'unreviewed-copy',
+  });
+  await expect(readReplayContract(root, duplicate)).rejects.toThrow(
+    'unexpected golden replay evidence alias',
   );
 });

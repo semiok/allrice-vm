@@ -315,6 +315,7 @@ try {
 const manifest = {
   capturedWith: {
     allriceCommit: git('rev-parse', 'HEAD'),
+    allriceTree: git('rev-parse', 'HEAD^{tree}'),
     // Anything not yet committed when this corpus was written.
     uncommitted: git(
       'status',

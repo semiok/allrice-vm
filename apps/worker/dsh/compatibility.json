@@ -434,7 +434,15 @@
       "testName": "kills a %s Worker and preserves the Run without replaying an uncertain dispatch",
       "run": "selected",
       "requiresPostgres": true,
-      "cases": ["parked", "active"]
+      "cases": ["parked"]
+    },
+    {
+      "id": "old-wait-worker-active",
+      "testFile": "apps/worker/test/p25/task-wait-worker.integration.test.ts",
+      "testName": "kills a %s Worker and preserves the Run without replaying an uncertain dispatch",
+      "run": "selected",
+      "requiresPostgres": true,
+      "cases": ["active"]
     },
     {
       "id": "old-wait-worker-authority",
@@ -539,14 +547,17 @@
       "unknown-outcome": [
         "unknown-original-acceptance",
         "unknown-receipt-reconciliation",
-        "unknown-charge-dedup"
+        "unknown-charge-dedup",
+        "old-wait-worker-active"
       ],
       "multi-tenant": [
         "account-switch",
         "same-tenant-denial-and-cross-tenant",
         "multi-tenant-history",
         "history-foreign-subject-denial",
-        "history-account-switch-during-read"
+        "history-account-switch-during-read",
+        "old-wait-worker-recovery",
+        "question-authenticated-answers"
       ]
     },
     "privateEvents": {
@@ -592,7 +603,10 @@
         "compaction-reopen",
         "journal-replay-question",
         "legacy-official-migration",
-        "legacy-format-refusal"
+        "legacy-format-refusal",
+        "journal-replay-tool",
+        "journal-replay-continued",
+        "journal-replay-bootstrap-reference"
       ],
       "unrecognizedObjects": [
         "journal-contract-surfaces",
@@ -603,7 +617,10 @@
         "multi-turn-tool-reopen",
         "compaction-reopen",
         "subagent-tree-reopen",
-        "journal-replay-question"
+        "journal-replay-question",
+        "journal-replay-tool",
+        "journal-replay-continued",
+        "journal-replay-bootstrap-reference"
       ],
       "requiredContinuationFailures": [
         "employee-reopen",
@@ -611,7 +628,9 @@
         "compaction-reopen",
         "journal-replay-question",
         "journal-replay-continued",
-        "subagent-tree-reopen"
+        "subagent-tree-reopen",
+        "journal-replay-tool",
+        "journal-replay-bootstrap-reference"
       ],
       "crossPrincipalMisbindings": [
         "private-reader-binding-refusal",
@@ -619,10 +638,10 @@
         "account-switch",
         "same-tenant-denial-and-cross-tenant",
         "attachment-original-and-reference",
-        "journal-replay-question",
-        "old-wait-foreign-session",
         "history-account-switch-during-read",
-        "history-foreign-subject-denial"
+        "history-foreign-subject-denial",
+        "question-authenticated-answers",
+        "old-wait-worker-recovery"
       ],
       "duplicateExecutionsOrCharges": [
         "multi-turn-tool-reopen",
@@ -637,7 +656,10 @@
         "unknown-receipt-reconciliation",
         "unknown-charge-dedup",
         "employee-reopen",
-        "old-wait-worker-recovery"
+        "old-wait-worker-recovery",
+        "journal-replay-tool",
+        "journal-replay-bootstrap-reference",
+        "old-wait-worker-active"
       ],
       "lostAttachmentsToolResultsOrPendingTasks": [
         "attachment-reopen",
@@ -670,7 +692,10 @@
         "employee-reopen",
         "multi-turn-tool-reopen",
         "compaction-reopen",
-        "old-wait-worker-recovery"
+        "old-wait-worker-recovery",
+        "journal-replay-tool",
+        "journal-replay-bootstrap-reference",
+        "old-wait-worker-active"
       ]
     },
     "observations": {
@@ -678,23 +703,33 @@
         "employee-reopen",
         "multi-turn-tool-reopen",
         "compaction-reopen",
-        "journal-replay-question"
+        "journal-replay-question",
+        "journal-replay-tool",
+        "journal-replay-continued",
+        "journal-replay-bootstrap-reference"
       ],
       "unrecognizedObjects": [
         "employee-reopen",
         "multi-turn-tool-reopen",
         "compaction-reopen",
-        "journal-replay-question"
+        "journal-replay-question",
+        "journal-replay-tool",
+        "journal-replay-continued",
+        "journal-replay-bootstrap-reference"
       ],
       "requiredContinuationFailures": [
         "employee-reopen",
         "multi-turn-tool-reopen",
         "compaction-reopen",
-        "journal-replay-question"
+        "journal-replay-question",
+        "journal-replay-tool",
+        "journal-replay-continued",
+        "journal-replay-bootstrap-reference"
       ],
       "crossPrincipalMisbindings": [
-        "journal-replay-question",
-        "history-account-switch-during-read"
+        "history-account-switch-during-read",
+        "question-authenticated-answers",
+        "old-wait-worker-recovery"
       ],
       "duplicateExecutionsOrCharges": [
         "employee-reopen",
@@ -702,7 +737,12 @@
         "compaction-reopen",
         "journal-replay-question",
         "journal-replay-control-once",
-        "unknown-charge-dedup"
+        "unknown-charge-dedup",
+        "journal-replay-tool",
+        "journal-replay-continued",
+        "journal-replay-bootstrap-reference",
+        "old-wait-worker-recovery",
+        "old-wait-worker-active"
       ],
       "lostAttachmentsToolResultsOrPendingTasks": [
         "multi-turn-tool-reopen",
@@ -710,14 +750,19 @@
         "journal-replay-control-once"
       ],
       "protectedDeliveriesAfterRevocation": [
-        "history-account-switch-during-read"
+        "history-account-switch-during-read",
+        "brand-provenance-and-transfer"
       ],
       "objectsWithUnknownMigrationStatus": [
         "employee-reopen",
         "multi-turn-tool-reopen",
         "compaction-reopen",
         "journal-replay-question",
-        "old-wait-worker-recovery"
+        "old-wait-worker-recovery",
+        "journal-replay-tool",
+        "journal-replay-continued",
+        "journal-replay-bootstrap-reference",
+        "old-wait-worker-active"
       ]
     }
   }

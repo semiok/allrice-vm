@@ -160,6 +160,7 @@ suite(
      * No copied claim/pin SQL, native runtime producer or physical VM is used. */
     async function setup(
       rootState: 'bound' | 'missing' | 'claim-only' = 'bound',
+      historyText = '关机后读历史，不继续旧执行',
     ) {
       const f = await createRunAuthorityFixture(fixture.db, {
         configure: false,
@@ -299,7 +300,7 @@ suite(
             seq: 1,
             time: 1,
             role: 'user',
-            text: '关机后读历史，不继续旧执行',
+            text: historyText,
             interrupted: false,
           },
           {
@@ -590,8 +591,10 @@ suite(
     it('joins the previous account history read and refuses its bytes after switching logins', async ({
       task,
     }) => {
-      const previous = await setup();
-      const current = await setup();
+      const previousText = '旧账号合成历史内容';
+      const currentText = '当前账号合成历史内容';
+      const previous = await setup('bound', previousText);
+      const current = await setup('bound', currentText);
       const entered = gate();
       const release = gate();
       const read = previous.store.read.bind(previous.store);
@@ -614,9 +617,12 @@ suite(
         await revokeSession(previous.login.token);
         await revocation;
         trace.token = current.login.token;
+        const currentRequest = current.request();
+        const currentUrl = new URL(currentRequest.url);
+        currentUrl.searchParams.set('limit', '100');
         const currentResponse = await createDEntryHistoryRouteHandlers(
           current.ports,
-        ).history(current.request());
+        ).history(new Request(currentUrl, { headers: currentRequest.headers }));
         const currentPage = await currentResponse.json();
         const denied = await previousHistory.history(previous.request());
         const deniedText = await denied.text();
@@ -627,15 +633,19 @@ suite(
           Number(
             status === 200 ||
               text.includes(previous.digest) ||
-              text.includes('关机后读历史，不继续旧执行'),
+              text.includes(previousText),
           );
+        const currentBody = JSON.stringify(currentPage);
+        const wrongCurrentHistory =
+          currentPage.snapshotDigest !== current.digest ||
+          currentBody.includes(previousText) ||
+          !currentBody.includes(currentText);
         Object.assign(task.meta, {
           dshGoldenReplay: {
             crossPrincipalMisbindings: {
               checked: 2,
               count:
-                leaks(denied.status, deniedText) +
-                Number(currentPage.snapshotDigest !== current.digest),
+                leaks(denied.status, deniedText) + Number(wrongCurrentHistory),
             },
             protectedDeliveriesAfterRevocation: {
               checked: 1,
@@ -646,6 +656,7 @@ suite(
         expect(currentResponse.status).toBe(200);
         expect(currentPage.snapshotDigest).toBe(current.digest);
         expect(currentPage.snapshotDigest).not.toBe(previous.digest);
+        expect(wrongCurrentHistory).toBe(false);
         expect(denied.status).toBe(403);
         expect(oldResponse.status).toBe(403);
         expect(
