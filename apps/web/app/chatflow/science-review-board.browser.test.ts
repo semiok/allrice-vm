@@ -1854,6 +1854,92 @@ integration(
       },
     );
 
+    it('keeps hidden science idle and discards old login and revoked workspace responses', async () => {
+      const packs = await listMeIndustryPacks(
+        memberUser.context,
+        memberUser.workspaceId,
+        {},
+        fixture.db,
+      );
+      const enabled = {
+        ...packs,
+        packs: packs.packs.map((pack) => ({
+          ...pack,
+          employees: pack.employees.map((employee) => ({
+            ...employee,
+            enabled: true,
+          })),
+        })),
+      };
+      const page = await browser.newPage();
+      const oldRead = deferred<string>();
+      const releaseOld = deferred<void>();
+      const oldFinished = deferred<void>();
+      const revokedRead = deferred<void>();
+      const releaseRevoked = deferred<void>();
+      const revokedFinished = deferred<void>();
+      const logins: string[] = [];
+      const bundleReads: string[] = [];
+      page.on('request', (request) => {
+        if (new URL(request.url()).pathname.includes('/science/bundles'))
+          bundleReads.push(request.url());
+      });
+      try {
+        await page.route('**/api/v1/me/industry-packs?*', async (route) => {
+          const login = route.request().headers()[
+            'x-allrice-expected-session-id'
+          ];
+          logins.push(login ?? '');
+          if (logins.length === 1) {
+            oldRead.resolve(login ?? '');
+            await releaseOld.promise;
+            await route.fulfill({ json: enabled }).catch(() => {});
+            oldFinished.resolve();
+          } else if (logins.length === 2) {
+            await route.fulfill({ json: packs });
+          } else {
+            revokedRead.resolve();
+            await releaseRevoked.promise;
+            await route.fulfill({ json: enabled }).catch(() => {});
+            revokedFinished.resolve();
+          }
+        });
+        await page.goto(`${origin}/?pack-authority`);
+        const change = page.getByRole('button', { name: '变更科研能力' });
+        await change.click();
+        expect(logins).toEqual([]);
+        const toggle = page.getByRole('button', { name: '切换侧栏' });
+        await toggle.click();
+        const oldLogin = await oldRead.promise;
+        expect(oldLogin).not.toBe('');
+        await page.getByRole('button', { name: '切换测试登录' }).click();
+        const disabled = page.getByText('当前员工未启用材料科研能力包');
+        await disabled.waitFor();
+        expect(logins).toHaveLength(2);
+        expect(logins[1]).not.toBe(oldLogin);
+        releaseOld.resolve();
+        await oldFinished.promise;
+        expect(await disabled.isVisible()).toBe(true);
+        await change.click();
+        await revokedRead.promise;
+        await page.getByRole('button', { name: '撤销测试工作区' }).click();
+        releaseRevoked.resolve();
+        await revokedFinished.promise;
+        const denied = page.getByRole('alert').getByText(/确认你仍有权访问/);
+        await denied.waitFor();
+        expect(await disabled.count()).toBe(0);
+        await toggle.click();
+        await toggle.click();
+        await denied.waitFor();
+        expect(logins).toHaveLength(3);
+        expect(bundleReads).toEqual([]);
+      } finally {
+        releaseOld.resolve();
+        releaseRevoked.resolve();
+        await page.close();
+      }
+    });
+
     it('keeps the last pack state on refresh and clears it on access loss', async () => {
       const packs = await listMeIndustryPacks(
         memberUser.context,

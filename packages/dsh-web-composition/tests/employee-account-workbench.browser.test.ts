@@ -10540,10 +10540,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const requests = await page.context().newCDPSession(page);
           await requests.send('Network.enable');
           const packInitiators: string[] = [];
+          const brandRequests: string[] = [];
+          const reviewRequests: string[] = [];
           requests.on('Network.requestWillBeSent', ({ request, initiator }) => {
+            const path = new URL(request.url).pathname;
+            if (path.includes('/brand-media')) brandRequests.push(path);
+            if (path.includes('/science/')) reviewRequests.push(path);
             if (
               request.method === 'GET' &&
-              new URL(request.url).pathname === '/api/v1/me/industry-packs'
+              path === '/api/v1/me/industry-packs'
             )
               packInitiators.push(JSON.stringify(initiator));
           });
@@ -10590,6 +10595,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const warmAutomationStart = performance.now();
             await openAutomations();
             await automationEmpty.waitFor();
+            // Disabling a pack may invalidate its cache while a different
+            // native panel is open. It must not start a science or Brand read.
+            await page.evaluate(() =>
+              window.dispatchEvent(new Event('allrice:industry-pack-changed')),
+            );
             const warmAutomationMs = performance.now() - warmAutomationStart;
             await waitForAccountFixture(
               'background schedule refresh',
@@ -10607,6 +10617,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(samples.length).toBeGreaterThan(2);
             for (const sample of samples) expect(sample).toEqual(baseline);
             expect(packInitiators).toEqual([]);
+            expect(brandRequests).toEqual([]);
+            expect(reviewRequests).toEqual([]);
             console.info('Automation catalog Chromium evidence', {
               coldAutomationMs,
               warmAutomationMs,
@@ -10649,6 +10661,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await page.unroute(teamRpcUrl, holdSchedules);
           }
           await backToSaved();
+          const onReviewRequest = (request: PlaywrightRequest) => {
+            const path = new URL(request.url()).pathname;
+            if (path.includes('/science/') || path.includes('/browser-control'))
+              reviewRequests.push(path);
+          };
+          page.on('request', onReviewRequest);
+          try {
+            const detail = await openDetails('产品策划');
+            await detail
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+            await detail.waitFor({ state: 'hidden' });
+            expect(reviewRequests).toEqual([]);
+          } finally {
+            page.off('request', onReviewRequest);
+          }
 
           // Exercise the roster cardinalities through the Native manager.
           // The fixture only filters a genuine, authorized empty catalog.

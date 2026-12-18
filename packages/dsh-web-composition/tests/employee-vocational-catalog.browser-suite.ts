@@ -495,7 +495,7 @@ export function registerVocationalCatalogTests() {
           };
           const peer = uuid(7);
           await page.addInitScript(
-            ({ target, peer, loginSessionId }) => {
+            ({ target, peer, loginSessionId, accountId }) => {
               window.__a6Sockets = [];
               const NativeSocket = window.WebSocket;
               window.WebSocket = class extends NativeSocket {
@@ -566,6 +566,7 @@ export function registerVocationalCatalogTests() {
                   vmId: target.vmId,
                 },
                 loginSessionId,
+                accountId,
                 signal: lifetime.signal,
                 initial: target,
                 sidebar: { createEmployee() {}, openEmployeeSettings() {} },
@@ -588,7 +589,7 @@ export function registerVocationalCatalogTests() {
                 },
               };
             },
-            { target, peer, loginSessionId: uuid(8) },
+            { target, peer, loginSessionId: uuid(8), accountId: uuid(9) },
           );
 
           const source = z

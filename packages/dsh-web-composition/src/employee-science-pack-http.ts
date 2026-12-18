@@ -76,6 +76,7 @@ let boundQueryHub: EmployeeWorkbenchQueryHub | null = null;
 export function bindSciencePackQueryHub(
   hub: EmployeeWorkbenchQueryHub | null,
 ): () => void {
+  if (boundQueryHub !== hub) switchIndustryPackScope(null);
   boundQueryHub = hub;
   if (!hub) {
     switchIndustryPackScope(null);
@@ -95,8 +96,10 @@ export function bindSciencePackQueryHub(
         onIndustryPackChanged,
       );
     }
-    if (boundQueryHub === hub) boundQueryHub = null;
-    switchIndustryPackScope(null);
+    if (boundQueryHub === hub) {
+      boundQueryHub = null;
+      switchIndustryPackScope(null);
+    }
   };
   if (signal.aborted) {
     onAbort();

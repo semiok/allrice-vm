@@ -1547,22 +1547,41 @@ describe('account browser directory', () => {
 it('rejects an owned child Job catalog in the account mux before acquiring a Guest scope', async () => {
   const childId = 'owned-child';
   const source = { ...root, preset: { agentPreset: 'employee-v1' } };
+  const host = {
+    organizationId: root.organizationId,
+    personId: root.personId,
+    vmId: root.vmId,
+    instanceId: 'child-job-vm-instance',
+    leaseEpoch: 1,
+    generation: 'child-job-host',
+  };
   const acquirePrincipal = vi.fn();
   const stop = new AbortController();
   const openNative =
     vi.fn<Parameters<typeof createProductionAccountCarrier>[0]>();
   openNative.mockResolvedValue({
-    host: root,
+    host,
     revoked: stop.signal,
     assertCurrent: vi.fn(async () => {}),
     owner: { acquirePrincipal },
   } as unknown as Awaited<ReturnType<typeof openNative>>);
   const open = createProductionAccountCarrier(openNative);
   const input = {
+    host,
+    jobId: 'child-catalog-job',
     initial: root,
     workspaceId: root.workspaceId,
     signal: stop.signal,
-  } as Parameters<typeof open>[0];
+    context: {
+      requestId: 'child-job-request',
+      sessionId: 'child-job-login',
+      actor: { type: 'user', id: root.personId },
+      organizationId: root.organizationId,
+      workspaceId: root.workspaceId,
+      memberships: [],
+      authenticatedAt: new Date().toISOString(),
+    },
+  } satisfies Parameters<typeof open>[0];
   vi.spyOn(profile, 'readWorkerEmployeeWebSeal').mockResolvedValue({
     directory: 'sealed-fixture',
   } as Awaited<ReturnType<typeof profile.readWorkerEmployeeWebSeal>>);

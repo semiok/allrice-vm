@@ -76,6 +76,7 @@ import {
   firstWriteSource,
   guestFollowFrameSource,
   guestReferenceSource,
+  guestInputOriginSource,
   guestScheduleMutationSource,
   guestSource,
   guestTracePath,
@@ -667,6 +668,7 @@ describe('B0 anchors against the built workspace', () => {
     'apps/worker/dist/native-web/account-host/document.js',
     'apps/worker/dist/native-web/account-host/reverse-envelope.js',
     'apps/worker/dist/native-web/production-account-carrier.js',
+    'apps/worker/dist/native-web/account-carrier/session-reads.js',
     'apps/worker/dist/native-web/owner.js',
     'apps/worker/dist/native-web/account-runtime.js',
     'apps/worker/dist/person-vm/host-lifecycle/account-upgrade-read.js',
@@ -913,13 +915,13 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
         source: readFileSync(launcher, 'utf8'),
       })).source;
       expect(staged).toContain('.guestAccountFile)');
-      expect(staged).toContain('.guestReferenceSource(ownerSource)');
+      expect(staged).toContain('.guestOwnerFile)');
       const adapter = readFileSync(
         new URL('packages/model-gateway/dist/dsh-provider.js', checkout),
         'utf8',
       );
       const owner = readFileSync(
-        new URL('apps/worker/dist/guest-native-web-owner.mjs', checkout),
+        new URL('apps/worker/dist/native-model-request.mjs', checkout),
         'utf8',
       );
       const control = readFileSync(
@@ -936,9 +938,16 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
       checkModule(stagedAdapter);
       const stagedOwner = guestReferenceSource(owner, runId);
       expect(stagedOwner).toContain(
-        "'llm',\n          'systemPrompt',\n          'connection',",
+        "'llm',\n      'systemPrompt',\n      'connection',",
       );
       checkModule(stagedOwner);
+      const origins = readFileSync(
+        new URL('apps/worker/dist/native-input-origin.mjs', checkout),
+        'utf8',
+      );
+      const stagedOrigins = guestInputOriginSource(origins);
+      expect(stagedOrigins).toContain('bench42Turn(id)');
+      checkModule(stagedOrigins);
       const observedControl = guestTurnControlSource(control, runId);
       checkModule(observedControl);
       expect(observedControl).toContain('observeSync("select.start");');

@@ -3827,13 +3827,26 @@ declare module '@deepseek-ai/cordis' {
 
 export function bindEmployeeScienceReviewBoard(
   ctx: Context,
-  workbench: EmployeeAccountWorkbenchPort,
+  workbench: Pick<
+    EmployeeAccountWorkbenchPort,
+    'signal' | 'loginSessionId' | 'subscribeDirectory'
+  > & {
+    getDirectory?(): Pick<
+      NonNullable<ReturnType<EmployeeAccountWorkbenchPort['getDirectory']>>,
+      'workspace'
+    > | null;
+    queryReadAuthority?(): AbortSignal | undefined;
+    isVisible?(): boolean;
+  },
   selection: EmployeeAccountSelection,
 ) {
   const lifetime = new AbortController();
   const active = AbortSignal.any([workbench.signal, lifetime.signal]);
   const editors = new Map<SessionIdOf, InputDockActions>();
   const packListeners = new Set<() => void>();
+  const visibleReaders = new Set<{ view: EmployeeAccountActiveRoot }>();
+  const isReadingView = (view: EmployeeAccountActiveRoot | null) =>
+    view !== null && [...visibleReaders].some((reader) => reader.view === view);
   let packVersion = 0;
   let readAuthority: AbortSignal | undefined;
   // One request per five-part authorization scope. Changing threads within
@@ -3855,6 +3868,7 @@ export function bindEmployeeScienceReviewBoard(
     const view = selection.getSnapshot();
     if (
       !view ||
+      workbench.isVisible?.() === false ||
       view.signal.aborted ||
       active.aborted ||
       view.root.target.nativeSessionId !== sessionId
@@ -3918,6 +3932,8 @@ export function bindEmployeeScienceReviewBoard(
     }
     if (
       !pScope ||
+      !isReadingView(view) ||
+      workbench.isVisible?.() === false ||
       packController ||
       (!refresh && peekCachedIndustryPacks(pScope))
     ) {
@@ -3974,6 +3990,7 @@ export function bindEmployeeScienceReviewBoard(
   ) {
     if (
       view &&
+      isReadingView(view) &&
       packRead === 'failed' &&
       !readAuthority?.aborted &&
       activeViewForSession(sessionId) === view
@@ -4011,17 +4028,20 @@ export function bindEmployeeScienceReviewBoard(
     const cached =
       fresh ?? (packScope && peekCachedIndustryPacks(packScope, true));
     useEffect(() => {
-      if (
-        active &&
-        view &&
-        !fresh &&
-        !packController &&
-        !packRead &&
-        activeViewForSession(sessionId) === view
-      ) {
-        syncScope('open');
-      }
-    }, [active, sessionId, selected]);
+      if (!active || !view || activeViewForSession(sessionId) !== view) return;
+      const reader = { view };
+      visibleReaders.add(reader);
+      queueMicrotask(() => {
+        if (visibleReaders.has(reader) && !packRead) syncScope('open');
+      });
+      return () => {
+        visibleReaders.delete(reader);
+        if (!isReadingView(selection.getSnapshot())) {
+          packController?.abort();
+          packController = undefined;
+        }
+      };
+    }, [active, sessionId, selected, view]);
     if (!view) return { view, status: 'loading' };
     if (!cached)
       return {
@@ -4255,6 +4275,7 @@ export function bindEmployeeScienceReviewBoard(
         offPackChanges();
         readAuthority?.removeEventListener('abort', onAuthorityAbort);
         editors.clear();
+        visibleReaders.clear();
         lifetime.abort();
         active.removeEventListener('abort', onAuthorityAbort);
       });

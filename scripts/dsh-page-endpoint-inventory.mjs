@@ -1,3 +1,4 @@
+import { dEntryEndpointMetadata } from '../packages/contracts/src/d-entry-endpoint-metadata.ts';
 import { readFile, readdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { join, resolve } from 'node:path';
@@ -94,6 +95,28 @@ export function addedSensitivePageEndpoints(previous, current) {
   });
 }
 
+/** Check the pinned build's codecs without treating their presence as a grant. */
+export function checkWorkbenchEndpointMetadata(rows) {
+  const available = new Set(
+    rows.map((row) => {
+      const [pkg, endpoint, , mode] = row.split('\t');
+      return [pkg, endpoint, mode].join('\t');
+    }),
+  );
+  for (const [endpoint, description] of Object.entries(
+    dEntryEndpointMetadata,
+  )) {
+    if (description.package === null) continue;
+    if (
+      !available.has(
+        [description.package, endpoint, description.mode].join('\t'),
+      )
+    ) {
+      throw new Error(`Missing or changed DSH codec for ${endpoint}`);
+    }
+  }
+}
+
 if (
   process.argv[1] &&
   import.meta.url === pathToFileURL(process.argv[1]).href
@@ -111,6 +134,7 @@ if (
     );
   const virtualStore = resolve(args[0] ?? join(root, 'node_modules/.pnpm'));
   const rows = await collectPageEndpoints(virtualStore, installed.version);
+  checkWorkbenchEndpointMetadata(rows);
   if (mode === 'snapshot') {
     console.log(
       `# ${installed.version} ${installed.commit}\n${rows.join('\n')}`,

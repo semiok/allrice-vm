@@ -4,7 +4,7 @@ import { execFile } from 'node:child_process';
 import { EventEmitter } from 'node:events';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { createServer } from 'node:http';
-import { copyFile, mkdtemp, rm } from 'node:fs/promises';
+import { copyFile, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execPath } from 'node:process';
@@ -37,6 +37,7 @@ import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import TokenMeter from '@deepseek-ai/dsh-token-meter';
 import Tools, { defineTool } from '@deepseek-ai/dsh-tools';
 import { nativeEventView } from '../src/harness/dsh/event-projector.ts';
+import { readNativeOwnerModules } from '../src/native-web/account-guest-artifacts.ts';
 import { nativeInboxFacts } from '../src/native-web/account-capabilities/native-proof.ts';
 import { createGuestTurnContext } from '../src/native-web/account-capabilities/turn-context.ts';
 import {
@@ -105,28 +106,33 @@ it('keeps original export evidence when a later native turn reuses the call ID',
   expect(observed.priorUnconfirmedWorkspaceExportCalls).toHaveLength(101);
 });
 
-it('loads the owner from a relocated Guest directory without ancestor dependencies', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'allrice-native-owner-'));
-  try {
-    const owner = join(directory, 'owner.mjs');
-    await copyFile(
-      new URL('./allrice-native-web-owner.mjs', import.meta.url),
-      owner,
-    );
-    await Promise.all(
-      [
-        'allrice-native-run-journal.mjs',
-        'allrice-native-delivery-capture.mjs',
-        'allrice-native-schedule-snapshot.mjs',
-      ].map((name) =>
-        copyFile(new URL('./' + name, import.meta.url), join(directory, name)),
-      ),
-    );
-    await promisify(execFile)(execPath, [owner]);
-  } finally {
-    await rm(directory, { recursive: true, force: true });
-  }
-});
+it.each(['source', 'built'])(
+  'loads the %s owner from a relocated Guest directory without ancestor dependencies',
+  async (kind) => {
+    const directory = await mkdtemp(join(tmpdir(), 'allrice-native-owner-'));
+    try {
+      const owner = join(directory, 'owner.mjs');
+      const built = kind === 'built';
+      await copyFile(
+        new URL(
+          built
+            ? '../dist/guest-native-web-owner.mjs'
+            : './allrice-native-web-owner.mjs',
+          import.meta.url,
+        ),
+        owner,
+      );
+      await Promise.all(
+        (await readNativeOwnerModules(directory, built)).map((file) =>
+          writeFile(file.path, file.contents, { mode: file.mode }),
+        ),
+      );
+      await promisify(execFile)(execPath, [owner]);
+    } finally {
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+);
 
 const promptRoot = { id: 'root', header: {} };
 const principal = { kind: 'allrice-d-entry', scopeId: randomUUID() };

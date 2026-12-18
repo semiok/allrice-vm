@@ -1,3 +1,7 @@
+import {
+  dEntryEndpointMetadata,
+  type DEntryDescribedEndpoint,
+} from '@allrice/contracts';
 import { z } from 'zod';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import {
@@ -33,7 +37,7 @@ const effects = {
   'session/cancel': 'write',
   'session/rename': 'write',
   'session/selectModel': 'write',
-} as const;
+} as const satisfies Partial<Record<DEntryDescribedEndpoint, 'read' | 'write'>>;
 type Endpoint = keyof typeof effects;
 const payloadSchema = z
   .object({ args: z.record(z.string(), z.unknown()) })
@@ -70,8 +74,10 @@ export function parseDEntryNativeInvocation(
   if (!Object.hasOwn(effects, endpoint)) return deny();
   const key = endpoint as Endpoint;
   const descriptor = TYPERT_REMOTE.methods[key];
+  const mode = dEntryEndpointMetadata[key].mode;
   if (
-    (descriptor.mode === 'stream') !== (carrier === 'mux') ||
+    (descriptor.mode ?? 'unary') !== mode ||
+    (mode === 'stream') !== (carrier === 'mux') ||
     descriptor.uplink
   )
     return deny();

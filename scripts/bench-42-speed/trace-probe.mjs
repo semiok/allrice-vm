@@ -774,6 +774,21 @@ function egressSource(source) {
   return source.slice(0, start) + handler + source.slice(end);
 }
 
+function accountDirectorySource(source) {
+  const directoryRead =
+    /withDatabaseShortRead\(\s*signal,\s*async \(tx, active\) => \{\s*await native\.assertCurrent\(context, active, tx\);[\s\S]*?\},\s*getDatabase\(\),\s*\{\s*repeatableRead: true,?\s*\},?\s*\)/u.exec(
+      source,
+    )?.[0];
+  if (!directoryRead)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED account-directory-snapshot');
+  return replaceObservation(
+    source,
+    directoryRead,
+    `${use}.withReadCaller("current-document", "directory", "snapshot", () => ${directoryRead})`,
+    'account-directory-snapshot',
+  );
+}
+
 function accountMuxSource(source) {
   const start = 'const joined = (async () => {';
   const close =
@@ -789,18 +804,6 @@ function accountMuxSource(source) {
       use +
       '.logicalDocument(input.context.requestId, () => openNativeDocument(input));',
     'account-document-open',
-  );
-  const directoryRead =
-    /withDatabaseShortRead\(\s*signal,\s*async \(tx, active\) => \{\s*await native\.assertCurrent\(context, active, tx\);[\s\S]*?\},\s*getDatabase\(\),\s*\{\s*repeatableRead: true,?\s*\},?\s*\)/u.exec(
-      source,
-    )?.[0];
-  if (!directoryRead)
-    throw Error('BENCH_TRACE_ANCHOR_CHANGED account-directory-snapshot');
-  source = replaceObservation(
-    source,
-    directoryRead,
-    `${use}.withReadCaller("current-document", "directory", "snapshot", () => ${directoryRead})`,
-    'account-directory-snapshot',
   );
   source = replaceObservation(
     source,
@@ -1454,15 +1457,8 @@ function bench42Guest(reference, managedSelection) {
   );
 }
 
-export function guestReferenceSource(source, runId) {
-  const path = guestTracePath(runId);
-  source = replaceObservation(
-    source,
-    "          'llm',\n          'connection',",
-    "          'llm',\n          'systemPrompt',\n          'connection',",
-    'guest-phase-system-prompt-provider',
-  );
-  source = replaceObservation(
+export function guestInputOriginSource(source) {
+  const instrumented = replaceObservation(
     source,
     '    toolTurn,\n    automationInput(id) {',
     `    toolTurn,
@@ -1481,10 +1477,27 @@ export function guestReferenceSource(source, runId) {
     automationInput(id) {`,
     'guest-turn-claim',
   );
+  return (
+    `import { createHash as bench42TurnHash } from 'node:crypto';
+function bench42ReferenceKey(value) {
+  return bench42TurnHash('sha256').update(value).digest('hex').slice(0, 24);
+}
+` + instrumented
+  );
+}
+
+export function guestReferenceSource(source, runId) {
+  const path = guestTracePath(runId);
   source = replaceObservation(
     source,
-    '              delegations.toolTurn,',
-    '              delegations.toolTurn,\n              delegations.bench42Turn,',
+    "      'llm',\n      'connection',",
+    "      'llm',\n      'systemPrompt',\n      'connection',",
+    'guest-phase-system-prompt-provider',
+  );
+  source = replaceObservation(
+    source,
+    '          delegations.toolTurn,',
+    '          delegations.toolTurn,\n          delegations.bench42Turn,',
     'guest-turn-claim-bridge',
   );
   source = replaceObservation(
@@ -2716,7 +2729,12 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
     ...logical,
     firstWriteCause: failures.firstWriteCause,
     hashIdentity: key,
-    guestReferenceSource: (source) => guestReferenceSource(source, runId),
+    guestOwnerFile: (file) =>
+      file.path.endsWith('/native-model-request.mjs')
+        ? { ...file, contents: guestReferenceSource(file.contents, runId) }
+        : file.path.endsWith('/native-input-origin.mjs')
+          ? { ...file, contents: guestInputOriginSource(file.contents) }
+          : file,
     guestFollowFrameSource: (source) => guestFollowFrameSource(source, runId),
     trackFollowClaim(signal, frame, stream) {
       followClaims.set(signal, {
@@ -3508,6 +3526,8 @@ export function workerTraceHooks(checkout, probe) {
   const a4Runtime = worker + 'native-web/account-task-runtime.js';
   const a4Dispatch = worker + 'native-web/employee-task-queue.js';
   const accountMux = worker + 'native-web/production-account-carrier.js';
+  const accountDirectory =
+    worker + 'native-web/account-carrier/session-reads.js';
   const accountDocument = worker + 'd-entry/account-workbench-http.js';
   const documentOwner = worker + 'd-entry/account-workbench-owner.js';
   const nativeDocument = worker + 'native-web/account-host/document.js';
@@ -3576,6 +3596,7 @@ export function workerTraceHooks(checkout, probe) {
           a4Runtime,
           a4Dispatch,
           accountMux,
+          accountDirectory,
           accountDocument,
           documentOwner,
           nativeDocument,
@@ -3619,6 +3640,8 @@ export function workerTraceHooks(checkout, probe) {
         );
       } else if (url === accountMux)
         source = followClaimSource(accountMuxSource(source));
+      else if (url === accountDirectory)
+        source = accountDirectorySource(source);
       else if (url === accountDocument) {
         source = workerPublicationSource(accountDocumentSource(source));
         source = readCaller(
@@ -3808,8 +3831,8 @@ export function workerTraceHooks(checkout, probe) {
           );
       } else if (url === launch) {
         const anchor = '...modelFiles,';
-        const ownerFile =
-          '{ path: plugin, contents: ownerSource, mode: 0o600 },';
+        const ownerModules =
+          'await readNativeOwnerModules(directory, Boolean(modelAdapter))';
         source = replaceObservation(
           source,
           anchor,
@@ -3818,10 +3841,8 @@ export function workerTraceHooks(checkout, probe) {
         );
         source = replaceObservation(
           source,
-          ownerFile,
-          '{ path: plugin, contents: modelAdapter ? ' +
-            use +
-            '.guestReferenceSource(ownerSource) : ownerSource, mode: 0o600 },',
+          ownerModules,
+          '(' + ownerModules + ').map(' + use + '.guestOwnerFile)',
           'guest-reference-staging',
         );
         source = replaceObservation(

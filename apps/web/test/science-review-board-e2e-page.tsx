@@ -217,11 +217,21 @@ function ScienceReviewBoardE2EApp() {
 // Only the DSH slot host and tab visibility are simulated here.
 function bindPackPane(
   actions: false | 'pending' | 'formal' | 'ordinary' = false,
+  authorityScenario?: {
+    loginSessionId: string;
+    visible: boolean;
+    replace(): void;
+    own(dispose: () => void): void;
+  },
 ) {
   const bootstrap = readBootstrap();
   const sessionId = 'science-pane';
   const directoryListeners = new Set<() => void>();
-  const { signal } = new AbortController();
+  const lifetime = new AbortController();
+  const { signal } = lifetime;
+  const loginSessionId =
+    authorityScenario?.loginSessionId ?? bootstrap.loginSessionId;
+  const disposers: Array<() => void> = [];
   const view = {
     signal,
     root: {
@@ -239,7 +249,7 @@ function bindPackPane(
   let openResource: (id: string) => void = () => {};
   const documentQueries = createWorkbenchQueryDocument(
     {
-      documentGeneration: bootstrap.loginSessionId,
+      documentGeneration: loginSessionId,
       organizationId: bootstrap.organizationId,
       personId: bootstrap.viewerId,
     },
@@ -299,7 +309,11 @@ function bindPackPane(
       },
     },
     inject: (_: string[], fn: (ctx: unknown) => void) => fn(native),
-    effect: (fn: () => void) => fn(),
+    effect: (fn: () => void | (() => void)) => {
+      const dispose = fn();
+      if (authorityScenario && typeof dispose === 'function')
+        disposers.push(dispose);
+    },
     sidebarRightTabs: { register: () => () => {} },
     slots: {
       inject: (_: string, fn: () => void) => fn(),
@@ -313,7 +327,7 @@ function bindPackPane(
     native as never,
     {
       signal,
-      loginSessionId: bootstrap.loginSessionId,
+      loginSessionId,
       subscribeDirectory: (listener: () => void) => {
         directoryListeners.add(listener);
         return () => directoryListeners.delete(listener);
@@ -321,6 +335,11 @@ function bindPackPane(
     } as never,
     { getSnapshot: () => view, subscribe: () => () => {} } as never,
   );
+  authorityScenario?.own(() => {
+    lifetime.abort();
+    for (const dispose of disposers.reverse()) dispose();
+    documentQueries.dispose();
+  });
   if (actions) {
     const state = {
       scopeKey: 'browser-test',
@@ -433,10 +452,29 @@ function bindPackPane(
     };
   }
   return function PackPane() {
-    const [visible, setVisible] = useState(true);
+    const [visible, setVisible] = useState(authorityScenario?.visible ?? true);
     return (
       <>
         <Button onClick={() => setVisible(!visible)}>切换侧栏</Button>
+        {authorityScenario && (
+          <>
+            <Button onClick={authorityScenario.replace}>切换测试登录</Button>
+            <Button
+              onClick={() =>
+                documentQueries.denyScope('workspace', view.root.target)
+              }
+            >
+              撤销测试工作区
+            </Button>
+            <Button
+              onClick={() =>
+                window.dispatchEvent(new Event('allrice:industry-pack-changed'))
+              }
+            >
+              变更科研能力
+            </Button>
+          </>
+        )}
         <Pane
           sessionId={sessionId}
           useTabInfo={() => ({
@@ -452,7 +490,24 @@ function bindPackPane(
 }
 
 const mount = document.getElementById('root');
-if (mount) {
+if (mount && location.search === '?pack-authority') {
+  const screen = createRoot(mount);
+  const originalLogin = readBootstrap().loginSessionId;
+  let dispose: (() => void) | undefined;
+  function render(loginSessionId: string, visible: boolean) {
+    dispose?.();
+    const Pane = bindPackPane(false, {
+      loginSessionId,
+      visible,
+      replace: () => render(crypto.randomUUID(), true),
+      own(close) {
+        dispose = close;
+      },
+    });
+    screen.render(<Pane />);
+  }
+  render(originalLogin, false);
+} else if (mount) {
   const App =
     location.search === '?pack-slot'
       ? bindPackPane()

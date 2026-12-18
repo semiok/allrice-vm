@@ -495,8 +495,11 @@ describe('materials-project-proxy', () => {
 
     // 1. Default non-science session registers ZERO tools (S2 tool stability).
     const defaultTools: unknown[] = [];
+    const promptHook = vi.fn();
+    const materialsFetch = vi.fn();
     const defaultGuest = observeScienceProxyCalls(
       {
+        on: promptHook,
         tools: {
           register: (tool: unknown) => {
             defaultTools.push(tool);
@@ -507,9 +510,24 @@ describe('materials-project-proxy', () => {
       adapterId,
       new AbortController().signal,
       () => null,
-      { origin: 'http://127.0.0.1:43210', capability, enabled: false },
+      {
+        origin: 'http://127.0.0.1:43210',
+        capability,
+        enabled: false,
+        fetch: materialsFetch,
+      },
     );
     expect(defaultTools).toHaveLength(0);
+    await expect(
+      defaultGuest.call({
+        sessionId,
+        callId: 'disabled',
+        endpoint: 'materials/summary',
+      }),
+    ).rejects.toThrow('Materials Project host proxy is unavailable');
+    expect(defaultGuest.definition).toBeUndefined();
+    expect(promptHook).not.toHaveBeenCalled();
+    expect(materialsFetch).not.toHaveBeenCalled();
     defaultGuest.dispose();
 
     // 2. Materials-science session registers `materials_project_query` and

@@ -1,3 +1,4 @@
+import { nativeOwnerModules } from './account-guest-artifacts.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { getEventListeners } from 'node:events';
 import { readFile } from 'node:fs/promises';
@@ -1736,7 +1737,18 @@ it('实际employee receipt派生独立HOME/共享workdir；真实public owner逐
   );
   expect(plan.initialize).toBe(f.memory.initialize);
   expect(plan.launcher).toBe(f.memory.launcher);
-  expect(plan.files).toHaveLength(1 + 7 * f.web.receipt.endpoints.length);
+  expect(plan.files).toHaveLength(
+    1 + (4 + nativeOwnerModules.length) * f.web.receipt.endpoints.length,
+  );
+  for (const { employeeInstanceId } of f.web.receipt.endpoints)
+    expect(plan.files.map(({ path }) => path)).toEqual(
+      expect.arrayContaining(
+        nativeOwnerModules.map(
+          (name) =>
+            `/work/.allrice/employees/${employeeInstanceId}/dsh/native-web/${name}`,
+        ),
+      ),
+    );
   const deliveryCapture = await readFile(
     new URL('../../dsh/allrice-native-delivery-capture.mjs', import.meta.url),
     'utf8',

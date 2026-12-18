@@ -1,5 +1,9 @@
 import { z } from 'zod';
-import { DEntryIdentitySchema, UuidSchema } from '@allrice/contracts';
+import {
+  DEntryIdentitySchema,
+  UuidSchema,
+  type dEntryScopedUnaryEndpoints,
+} from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { DEntryIdentity } from '@allrice/contracts';
 import type { RemoteAccessBaseline } from '@deepseek-ai/dsh-api-remote-access';
@@ -121,17 +125,7 @@ export type OutputOf<M> = M extends { result: TypertRemoteValue<infer O> }
   : never;
 type NativeMethods = typeof Native.methods;
 type AccessMethods = typeof Access.methods;
-export type NativeUnary =
-  | 'session/list'
-  | 'session/attachment'
-  | 'session/page'
-  | 'session/projections'
-  | 'skills/list'
-  | 'session/prompt'
-  | 'session/updateQueue'
-  | 'session/cancel'
-  | 'session/rename'
-  | 'session/selectModel';
+export type NativeUnary = (typeof dEntryScopedUnaryEndpoints)[number];
 type Calls<K extends keyof NativeMethods> = {
   [E in K]: Readonly<{
     scopeId: string;

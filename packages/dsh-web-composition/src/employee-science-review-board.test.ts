@@ -923,26 +923,12 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
 
       expect(renderPane()).toContain('data-slot="science-review-board"');
 
+      // A static render has no committed pane. A directory notification
+      // keeps its cached projection and performs no speculative read.
       packResponse = 'failed';
       directoryListener!();
       expect(renderPane()).toContain('data-slot="science-review-board"');
-      expect(packReads).toBe(2);
-      expect(renderPane()).toContain('data-slot="science-review-board"');
-      expect(renderPane()).not.toContain('正在加载科研评审板…');
-
-      packResponse = 'disabled';
-      directoryListener!();
-      expect(renderPane()).toContain('data-slot="science-review-board"');
-      await vi.waitFor(() =>
-        expect(renderPane()).toContain('当前员工未启用材料科研能力包'),
-      );
-      expect(sharedScienceReviewBoardCache.getScopeKey()).toBeNull();
-      packResponse = 'enabled';
-      directoryListener!();
-      await vi.waitFor(() =>
-        expect(renderPane()).toContain('data-slot="science-review-board"'),
-      );
-      expect(packReads).toBe(4);
+      expect(packReads).toBe(1);
 
       // Trigger read-authority abort -> BOTH caches clear immediately!
       authority.abort();
@@ -963,7 +949,7 @@ describe('createScienceReviewBoardCache scope isolation & access-loss clearing (
       // Directory change callback also refreshes cleanly
       expect(directoryListener).toBeTypeOf('function');
       directoryListener?.();
-      expect(packReads).toBe(4);
+      expect(packReads).toBe(1);
       for (const dispose of cleanups) dispose();
       switchIndustryPackScope(null);
       sharedScienceReviewBoardCache.switchScope(null);

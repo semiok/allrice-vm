@@ -81,6 +81,10 @@ export interface EmployeeSidebarPort {
   subscribe: (listener: () => void) => () => void;
   createEmployee: (() => void) | PersonalCreation;
   openArchive?: () => void;
+  inspectEmployee?(target: {
+    workspaceId: string;
+    employeeInstanceId: string;
+  }): () => void;
   vocationalSkillsPanel?: Parameters<Context['layout']['selectPanel']>[0];
   prefetchVocationalSkills?: () => void;
   EmployeePlugins?: ComponentType<{
@@ -203,6 +207,15 @@ export function EmployeeSidebar({
         }
       : undefined,
   );
+  const inspectedEmployeeId = management?.inspectedEmployeeId;
+  const workspaceId = workspace?.workspaceId;
+  useLayoutEffect(() => {
+    if (workspaceId && inspectedEmployeeId)
+      return port.inspectEmployee?.({
+        workspaceId,
+        employeeInstanceId: inspectedEmployeeId,
+      });
+  }, [port.inspectEmployee, workspaceId, inspectedEmployeeId]);
   const panelMenuTriggerRef = useRef<HTMLButtonElement>(null);
   const openedFromPanelMenu = useRef(false);
   const mobileHidden = compact && collapsed;
