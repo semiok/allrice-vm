@@ -1124,7 +1124,6 @@ export function createDEntryNativeGateway({
                 if (
                   delivered.peer !== publicationPeer ||
                   proof.owner?.accountId !== accountSelectors.accountId ||
-                  proof.modelDisclosure !== undefined ||
                   proof.organizationId !== accountSelectors.organizationId ||
                   proof.workspaceId !== accountSelectors.workspaceId ||
                   proof.accountKind !== accountKind ||
@@ -1141,6 +1140,7 @@ export function createDEntryNativeGateway({
                   if (
                     (terminal.type !== 'end' && terminal.type !== 'error') ||
                     proof.sources.length ||
+                    proof.modelDisclosure ||
                     proof.delegation ||
                     proof.delegationTeam
                   )
@@ -1200,8 +1200,9 @@ export function createDEntryNativeGateway({
                 let deadline = Infinity;
                 let pinnedStreamId;
                 let activity;
-                let modelDisclosure;
+                let modelDisclosure = proof.modelDisclosure;
                 if (delivered.pin !== undefined) {
+                  if (modelDisclosure) throw Error('D_ENTRY_PUBLICATION_SCOPE');
                   if (delivered.pin.modelDisclosure !== undefined) {
                     if (batchFrames || values.length !== 1)
                       throw Error('D_ENTRY_PUBLICATION_SCOPE');
@@ -1303,6 +1304,16 @@ export function createDEntryNativeGateway({
                   ? parseRemoteStreamServerMessage(values[0])
                   : undefined;
                 if (item && item.type !== 'item')
+                  throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                if (
+                  proof.modelDisclosure &&
+                  (values.length !== 1 ||
+                    modelDisclosure.todos === undefined ||
+                    item?.value?.type !== 'projection' ||
+                    item.value.key !== 'todos' ||
+                    item.value.sessionId !==
+                      modelDisclosure.sourceNativeSessionId)
+                )
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
                 const enqueue = (modelVisibility) => {
                   publicationSignal.throwIfAborted();

@@ -365,31 +365,32 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
       write([true, false]);
     },
   );
+  const proof = {
+    personId,
+    organizationId,
+    workspaceId,
+    loginSessionId: randomUUID(),
+    owner: {
+      accountId,
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      generation: randomUUID(),
+      leaseEpoch: 1,
+      jobId: 'fixture',
+    },
+    sources: [
+      {
+        employeeInstanceId,
+        threadId: randomUUID(),
+        nativeSessionId: disclosure.sourceNativeSessionId,
+      },
+    ],
+  };
   const received = once(browser, 'message');
   peer.send(
     JSON.stringify({
       peer: publicationPeer,
-      proof: {
-        personId,
-        organizationId,
-        workspaceId,
-        loginSessionId: randomUUID(),
-        owner: {
-          accountId,
-          vmId: randomUUID(),
-          instanceId: randomUUID(),
-          generation: randomUUID(),
-          leaseEpoch: 1,
-          jobId: 'fixture',
-        },
-        sources: [
-          {
-            employeeInstanceId,
-            threadId: randomUUID(),
-            nativeSessionId: disclosure.sourceNativeSessionId,
-          },
-        ],
-      },
+      proof,
       frame: JSON.stringify({
         type: 'item',
         streamId,
@@ -419,6 +420,45 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
       ],
     },
   });
+  const todos = {
+    sourceNativeSessionId: disclosure.sourceNativeSessionId,
+    proofs: [disclosure.proofs[1]],
+    todos: 0,
+  };
+  for (const current of [false, true]) {
+    const projection = {
+      type: 'projection',
+      sessionId: disclosure.sourceNativeSessionId,
+      key: 'todos',
+      seq: 9,
+      value: [{ content: 'withdrawn Team todo', status: 'pending' }],
+    };
+    f.publishAccount.mockImplementationOnce(
+      async (scope, _token, signal, write) => {
+        expect(scope.modelDisclosure).toEqual(todos);
+        signal.throwIfAborted();
+        write([current]);
+      },
+    );
+    const received = once(browser, 'message');
+    peer.send(
+      JSON.stringify({
+        peer: publicationPeer,
+        proof: { ...proof, modelDisclosure: todos },
+        frame: JSON.stringify({
+          type: 'item',
+          streamId: 'control',
+          value: projection,
+        }),
+      }),
+    );
+    const [bytes] = await received;
+    expect(JSON.parse(String(bytes))).toEqual({
+      type: 'item',
+      streamId: 'control',
+      value: { ...projection, value: current ? projection.value : null },
+    });
+  }
 });
 
 it('uses the Guest-measured work once and retires only the expired or denied follow stream', async () => {

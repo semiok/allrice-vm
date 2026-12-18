@@ -699,6 +699,7 @@ export interface DEntryAccountDocument {
       publish?: (write: () => void) => Promise<void>,
       sources?: DEntryAccountPublicationSource[],
       streamId?: string,
+      modelDisclosure?: DEntryModelDisclosure,
     ): Promise<void>;
     sendBatch?(
       frames: readonly string[],
@@ -2607,7 +2608,8 @@ export function createDEntryAccountWorkbenchHandlers(
             });
             if (capture.modelDisclosure) {
               if (
-                rpc.endpoint !== 'session/page' ||
+                (rpc.endpoint !== 'session/page' &&
+                  rpc.endpoint !== 'session/projections') ||
                 contentType !== 'application/json' ||
                 !reply.ok
               )
@@ -3267,6 +3269,7 @@ export function createDEntryAccountWorkbenchHandlers(
           activity?: true;
           directory?: true;
           followTerminal?: true;
+          modelDisclosure?: DEntryModelDisclosure;
         },
       ) {
         const proof: DEntryAccountPublication = {
@@ -3281,6 +3284,9 @@ export function createDEntryAccountWorkbenchHandlers(
           ...(delegation?.delegation && { delegation: delegation.delegation }),
           ...(delegation?.delegationTeam && {
             delegationTeam: delegation.delegationTeam,
+          }),
+          ...(options?.modelDisclosure && {
+            modelDisclosure: options.modelDisclosure,
           }),
         };
         let sent: Promise<void> | undefined;
@@ -3451,7 +3457,7 @@ export function createDEntryAccountWorkbenchHandlers(
           ) =>
             publishDEntryAccountSocketOutput(
               publishAccountOutput,
-              publication,
+              { ...publication, modelDisclosure: undefined },
               claimToken,
               signal,
               write,
@@ -3820,6 +3826,7 @@ export function createDEntryAccountWorkbenchHandlers(
             publish,
             sources,
             streamId,
+            modelDisclosure,
           ) {
             using deliveryLink = caller
               ? createLinkedAbortSignal([active, caller])
@@ -3827,9 +3834,17 @@ export function createDEntryAccountWorkbenchHandlers(
             const delivery = deliveryLink?.signal ?? active;
             if (publicationPeer) {
               if (!sources || publish || assertObserved) throw denied();
-              await publishFrame(frame, delivery, sources, streamId);
+              await publishFrame(
+                frame,
+                delivery,
+                sources,
+                streamId,
+                undefined,
+                modelDisclosure ? { modelDisclosure } : undefined,
+              );
               return;
             }
+            if (modelDisclosure) throw denied();
             if (!assertObserved)
               await currentOrClose(delivery, { observe: true });
             if (frame.startsWith(accountFramePrefix)) throw denied();

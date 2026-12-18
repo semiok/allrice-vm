@@ -26,6 +26,7 @@ import {
   sameDEntryIdentity,
   type DEntryAccountDirectory,
   type DEntryIdentity,
+  type DEntryModelDisclosure,
   UuidSchema,
   type RequestContext,
 } from '@allrice/contracts';
@@ -509,6 +510,24 @@ export function projectAccountCatalog(
   const hasSession = (id: unknown) =>
     typeof id === 'string' && allowedSessions.has(id);
   const frame = jsonObject.parse(value);
+  function catalogProjections(projection: JsonValue) {
+    const block = jsonObject.parse(projection);
+    const values = jsonObject.parse(block.values);
+    if (!Object.hasOwn(values, 'todos')) return projection;
+    // A catalog cut spans several roots. Todo text arrives with the exact
+    // session's follow or sequenced projection and its source proof.
+    return {
+      ...block,
+      values: Object.fromEntries(
+        Object.entries(values).filter(([key]) => key !== 'todos'),
+      ),
+    };
+  }
+  function catalogRow(row: Record<string, JsonValue>) {
+    return row.projections
+      ? { ...row, projections: catalogProjections(row.projections) }
+      : row;
+  }
   if (
     endpoint === '$events' &&
     frame.type === 'emit' &&
@@ -527,7 +546,8 @@ export function projectAccountCatalog(
             hasSession(item.sessionId) ||
             (typeof item.sessionId === 'string' &&
               delegationSessions?.has(item.sessionId)),
-        ),
+        )
+        .map(catalogRow),
     };
   }
   if (endpoint === 'session/control') {
@@ -553,7 +573,8 @@ export function projectAccountCatalog(
         projections: Object.fromEntries(
           Object.entries(jsonObject.parse(projections))
             .filter(([id]) => hasSession(id))
-            .map(([id, projection]) => {
+            .map(([id, raw]) => {
+              const projection = catalogProjections(raw);
               if (!usesManagedModel?.(id)) return [id, projection];
               const snapshot = jsonObject.parse(projection);
               const values = jsonObject.parse(snapshot.values);
@@ -675,7 +696,16 @@ export function projectAccountCatalog(
     }
     if (frame.event === 'schedule/changed')
       return frame.args.length === 0 ? scheduleChanged : undefined;
-    return hasSession(catalogEventSession(frame)) ? frame : undefined;
+    if (!hasSession(catalogEventSession(frame))) return;
+    if (frame.event === 'api-session/added' && frame.args[0])
+      return {
+        ...frame,
+        args: [
+          catalogRow(jsonObject.parse(frame.args[0])),
+          ...frame.args.slice(1),
+        ],
+      };
+    return frame;
   }
   throw denied();
 }
@@ -3682,7 +3712,8 @@ export function createProductionAccountCarrier(
                     await recheckInvocation(context, checked, active);
                   if (result.modelDisclosure !== undefined) {
                     if (
-                      method !== 'session/page' ||
+                      (method !== 'session/page' &&
+                        method !== 'session/projections') ||
                       !checked ||
                       result.attachments.length
                     )
@@ -4166,6 +4197,7 @@ export function createProductionAccountCarrier(
                   publish?: (write: () => void) => Promise<void>,
                   sources = source,
                   terminal?: true,
+                  modelDisclosure?: DEntryModelDisclosure,
                 ) => {
                   if (value.type !== 'item') {
                     if (terminalStarted) return Promise.resolve();
@@ -4182,6 +4214,7 @@ export function createProductionAccountCarrier(
                           socket.sendBatch &&
                           !assertObserved &&
                           !publish &&
+                          !modelDisclosure &&
                           sources.length > 0
                         ? socket.sendBatch(
                             [serialized],
@@ -4196,6 +4229,7 @@ export function createProductionAccountCarrier(
                             publish,
                             socket.publication ? sources : undefined,
                             value.type === 'item' ? streamId : undefined,
+                            modelDisclosure,
                           );
                   return delivery.catch((error: unknown) => {
                     if (!browserCancel.signal.aborted) throw error;
@@ -5651,6 +5685,13 @@ export function createProductionAccountCarrier(
                           }
                           active.throwIfAborted();
                           if (value !== undefined) {
+                            const modelDisclosure =
+                              'modelDisclosure' in item &&
+                              item.modelDisclosure !== undefined
+                                ? DEntryModelDisclosureSchema.parse(
+                                    item.modelDisclosure,
+                                  )
+                                : undefined;
                             let modelBaseline = false;
                             if (
                               endpoint === 'session/control' &&
@@ -5788,6 +5829,8 @@ export function createProductionAccountCarrier(
                                   undefined,
                                   undefined,
                                   sources,
+                                  undefined,
+                                  modelDisclosure,
                                 );
                               }
                             }

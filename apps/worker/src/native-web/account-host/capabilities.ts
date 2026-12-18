@@ -1258,10 +1258,11 @@ export function createAccountHostCapabilityHandler(
         request,
         history,
       } = body.args;
-      const publish = (receipt: unknown) => {
+      const publish = (receipt: unknown, assertCurrent?: () => void) => {
         active.throwIfAborted();
         if (response.destroyed || response.writableEnded) throw denied();
         const bytes = JSON.stringify(receipt);
+        assertCurrent?.();
         response.writeHead(200, { 'content-type': 'application/json' });
         response.end(bytes);
       };

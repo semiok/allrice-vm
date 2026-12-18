@@ -1165,7 +1165,8 @@ export async function controlAccountWorkbench(
             !('endpoint' in fields) ||
             (receiptKind === 'catalog'
               ? !isAccountCatalog(fields.endpoint)
-              : fields.endpoint !== 'session/page' ||
+              : (fields.endpoint !== 'session/page' &&
+                  fields.endpoint !== 'session/projections') ||
                 !hasDEntryAccountHttpPublication())
           )
             throw new DataAccessError('authorization_denied');

@@ -48,6 +48,7 @@ import {
   type DEntryIdentity,
   type DEntryMemberCancelRecord,
   type DEntryModelDisclosure,
+  type DEntryModelFollowCursor,
 } from '@allrice/contracts';
 import {
   issueSchema,
@@ -481,7 +482,11 @@ type FollowOffer = {
   claimed: Promise<void>;
   resolve(): void;
 };
-type PublishedFollow = { root: SessionId; offer?: FollowOffer };
+type PublishedFollow = {
+  root: SessionId;
+  offer?: FollowOffer;
+  disclosureCursor: DEntryModelFollowCursor;
+};
 const accountFollowCatalogMaxAgeMs = 950;
 type FollowCatalogSample = {
   items: readonly SessionSummary[];
@@ -1053,10 +1058,12 @@ class Scope implements Projection {
         this.archivedFollow(follow.chain)
       )
         throw followDenied();
+      const disclosureCursor = { ...publication.disclosureCursor };
       const history = await this.host.readModelDisclosure(
         [...follow.chain.keys()][0]!,
         offer.value,
         active,
+        disclosureCursor,
       );
       active.throwIfAborted();
       if (
@@ -1066,6 +1073,7 @@ class Scope implements Projection {
       )
         throw followDenied();
       const deadline = this.host.holdFollowPublication(follow.chain.keys());
+      publication.disclosureCursor = disclosureCursor;
       publication.offer = undefined;
       offer.resolve();
       return { deadline, value: offer.value, history };
@@ -1126,7 +1134,7 @@ class Scope implements Projection {
         )
           throw followDenied();
         const publication: PublishedFollow | undefined = publish
-          ? { root: item.sessionId }
+          ? { root: item.sessionId, disclosureCursor: {} }
           : undefined;
         const follow = {
           chain,
@@ -1400,6 +1408,7 @@ class PrincipalService extends TypertRemoteService {
     id: SessionId,
     value: JsonValue,
     signal: AbortSignal,
+    cursor?: DEntryModelFollowCursor,
   ): Promise<JsonValue | undefined> {
     const guest = this.hostContext.get('allriceAccountGuestReady') as
       | {
@@ -1407,10 +1416,16 @@ class PrincipalService extends TypertRemoteService {
             id: SessionId,
             value: JsonValue,
             signal: AbortSignal,
+            cursor?: DEntryModelFollowCursor,
           ): Promise<DEntryModelDisclosure | undefined>;
         }
       | undefined;
-    const history = await guest?.readModelDisclosure?.(id, value, signal);
+    const history = await guest?.readModelDisclosure?.(
+      id,
+      value,
+      signal,
+      cursor,
+    );
     return history && z.json().parse(JSON.parse(JSON.stringify(history)));
   }
   withArchiveAuthority<T>(
@@ -2438,6 +2453,20 @@ class PrincipalService extends TypertRemoteService {
           );
           active.throwIfAborted();
         }
+        if (endpoint === 'session/projections' && encoded.value != null) {
+          const {
+            request: { sessionId },
+          } = Native.methods[endpoint]
+            .input({ strict: true })
+            .create()
+            .parse(args);
+          modelDisclosure = await this.readModelDisclosure(
+            sessionId,
+            encoded.value,
+            active,
+          );
+          active.throwIfAborted();
+        }
         return {
           kind: 'page',
           endpoint,
@@ -2837,10 +2866,26 @@ class PrincipalService extends TypertRemoteService {
             throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
           const item = pageDownlink(pageMethod.endpoint, value);
           const publication = followWatch?.offer(item);
+          const control =
+            pageMethod.endpoint === 'session/control'
+              ? object.parse(item)
+              : undefined;
+          const modelDisclosure =
+            control?.type === 'projection' &&
+            control.key === 'todos' &&
+            typeof control.sessionId === 'string'
+              ? await this.readModelDisclosure(
+                  control.sessionId as SessionId,
+                  item,
+                  active,
+                )
+              : undefined;
+          active.throwIfAborted();
           yield {
             type: 'page-item',
             scopeId: scope.issue.scopeId,
             value: publication?.value ?? item,
+            ...(modelDisclosure && { modelDisclosure }),
           };
           if (publication?.claimed) {
             try {

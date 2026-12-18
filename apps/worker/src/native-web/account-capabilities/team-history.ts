@@ -189,6 +189,11 @@ export function accountTeamResultMeta(
   };
 }
 
+export function accountTeamResultSource(meta: ToolResult['meta']) {
+  const source = isRecord(meta) ? meta[teamMetaKey] : undefined;
+  return { source, claims: readClaims(source) };
+}
+
 function readClaims(value: unknown): AccountHistoryClaims | undefined {
   if (!value || typeof value !== 'object') return;
   const fields = value as Record<string, unknown>;

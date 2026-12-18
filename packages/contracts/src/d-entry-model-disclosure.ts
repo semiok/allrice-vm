@@ -16,19 +16,28 @@ export const DEntryModelDisclosureSchema = z
     proofs: z.array(DEntryModelDisclosureProofSchema).min(1),
     frame: z.int().nonnegative().optional(),
     assistantStream: z.int().nonnegative().optional(),
+    todos: z.int().nonnegative().optional(),
     records: z
       .array(z.tuple([z.int().nonnegative(), z.int().nonnegative()]))
       .optional(),
   })
   .refine(
-    ({ proofs, frame, assistantStream, records }) =>
+    ({ proofs, frame, assistantStream, todos, records }) =>
       (frame === undefined || frame < proofs.length) &&
       (assistantStream === undefined || assistantStream < proofs.length) &&
+      (todos === undefined || todos < proofs.length) &&
       (records === undefined ||
         records.every(([, index]) => index < proofs.length)),
   );
 
 export type DEntryModelDisclosure = z.infer<typeof DEntryModelDisclosureSchema>;
+export type DEntryModelLiveOpening = {
+  attemptId: string;
+  startedAfterSeq: number;
+  turn: number;
+  step: number;
+};
+export type DEntryModelFollowCursor = { attempt?: DEntryModelLiveOpening };
 
 const wireRecord = z.looseObject({
   event: z.looseObject({ seq: z.int().nonnegative() }),
@@ -42,6 +51,10 @@ const wireHistory = z.looseObject({
   assistantStream: z
     .looseObject({ activeAttempt: wireAttempt.optional() })
     .optional(),
+  projections: z
+    .looseObject({ values: z.looseObject({ todos: z.json().optional() }) })
+    .optional(),
+  values: z.looseObject({ todos: z.json().optional() }).optional(),
 });
 const wireLive = z.looseObject({
   frame: z.looseObject({ type: z.enum(['start', 'chunk', 'end']) }),
@@ -94,15 +107,27 @@ export function projectDEntryModelHistory(
   const dropStream =
     history.assistantStream !== undefined &&
     !visibility[history.assistantStream];
-  if (!denied.size && !dropStream) return value;
+  const dropTodos = history.todos !== undefined && !visibility[history.todos];
+  if (!denied.size && !dropStream && !dropTodos) return value;
   const page = wireHistory.parse(value);
   if (
     (denied.size && !page.records) ||
     (dropStream && !page.assistantStream?.activeAttempt)
   )
     throw Error('Missing native history positions');
+  if (dropTodos && page.type === 'projection' && page.key === 'todos')
+    return { ...page, value: null };
   return {
     ...page,
+    ...(dropTodos &&
+      page.projections && {
+        projections: {
+          ...page.projections,
+          values: { ...page.projections.values, todos: null },
+        },
+      }),
+    ...(dropTodos &&
+      page.values && { values: { ...page.values, todos: null } }),
     ...(denied.size && {
       records: page.records!.map((record) =>
         denied.has(record.event.seq) ? omitEvent(record) : record,

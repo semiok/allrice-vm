@@ -113,7 +113,7 @@ export function withAccountTeamDelegationAuthority<T>(
     requireGrant: (
       tx: Parameters<Parameters<typeof withDEntryBusinessAuthority>[2]>[1],
       binding: DEntryEmployeeSessionBinding,
-    ) => Promise<void>,
+    ) => Promise<() => void>,
   ) => Promise<T>,
 ) {
   const { host, id, callId, messageId, grantEpoch, preferenceRevision } = input;
@@ -151,6 +151,7 @@ export function withAccountTeamDelegationAuthority<T>(
     );
     assertCurrent();
     signal.throwIfAborted();
+    return assertCurrent;
   };
   return getDatabase()
     .begin(async (tx) => {
@@ -824,7 +825,7 @@ export function runAccountTeamDelegation(
     };
     enqueue: ReturnType<typeof createAccountTaskRuntime>['enqueueDelegation'];
     rosterVerified?(subjects: readonly string[]): void;
-    publishRoster?(reply: TeamRosterReply): void;
+    publishRoster?(reply: TeamRosterReply, assertCurrent: () => void): void;
     jobId?: string;
   },
 ) {
@@ -852,7 +853,7 @@ export function runAccountTeamDelegation(
             host,
             issuer.proof,
           );
-          await requireGrant(tx, current.binding);
+          const assertCurrent = await requireGrant(tx, current.binding);
           // Issuer validation pins the account and login. The batch
           // locks each colleague's writable seat and projects the live name.
           const candidates = roster.filter(
@@ -872,9 +873,10 @@ export function runAccountTeamDelegation(
               : [];
           });
           signal.throwIfAborted();
-          ports.rosterVerified?.(colleagues.map(({ id }) => id));
+          assertCurrent();
           const reply = { colleagues };
-          ports.publishRoster?.(reply);
+          ports.publishRoster?.(reply, assertCurrent);
+          ports.rosterVerified?.(colleagues.map(({ id }) => id));
           return reply;
         });
       }
@@ -995,7 +997,7 @@ export function createAccountHostDelegate(
     request: z.infer<typeof DEntryDelegationToolInputSchema>,
     signal: AbortSignal,
     history?: AccountTeamToolHistory,
-    publishRoster?: (reply: TeamRosterReply) => void,
+    publishRoster?: (reply: TeamRosterReply, assertCurrent: () => void) => void,
   ) {
     const { host, guest, owner, job } = entry;
     if (entries.get(host.personId) !== entry || !guest || !owner || !job)
@@ -1018,12 +1020,12 @@ export function createAccountHostDelegate(
         rosterVerified: (subjects) =>
           noteAccountTeamRosterVerified(entry, id, grantEpoch, subjects),
         publishRoster: publishRoster
-          ? (reply) => {
+          ? (reply, assertCurrent) => {
               signal.throwIfAborted();
               entry.stop.signal.throwIfAborted();
               if (entries.get(host.personId) !== entry || entry.job !== job)
                 throw denied();
-              publishRoster(reply);
+              publishRoster(reply, assertCurrent);
             }
           : undefined,
         receiver: enrollEmployee && {

@@ -3185,6 +3185,13 @@ export function createProductionNativeModelExecution(
                     );
                     authorization.throwIfAborted();
                     issued = true;
+                    const liveDisclosureLoginIds =
+                      accountAdmission?.liveDisclosureLoginIds;
+                    if (liveDisclosureLoginIds)
+                      response.setHeader(
+                        'x-allrice-live-disclosure-logins',
+                        JSON.stringify(liveDisclosureLoginIds),
+                      );
                     response.writeHead(200, {
                       'content-type': 'application/json',
                       'cache-control': 'no-store',

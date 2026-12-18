@@ -419,6 +419,15 @@ export async function lockDEntryModelDisclosure(
     ({ teamGrantEpoch, unconfirmed }) =>
       !unconfirmed && (!teamGrantEpoch || teamGrantEpoch === epoch),
   );
+  const liveIds = [
+    ...new Set(applicable.flatMap(({ liveLoginIds }) => liveLoginIds ?? [])),
+  ].filter((id) => id !== loginSessionId);
+  const liveDeadlines = await readDEntryLoginDispatchDeadlines(
+    tx,
+    host.personId,
+    liveIds,
+  );
+  liveDeadlines.set(loginSessionId, loginDeadline);
   const subjects = applicable.flatMap(
     ({ teamHistorySubjects }) => teamHistorySubjects ?? [],
   );
@@ -451,12 +460,16 @@ export async function lockDEntryModelDisclosure(
   );
 
   return () => {
+    const now = performance.now();
     const loginCurrent =
       team?.currentLoginDeadline === undefined ||
-      performance.now() < team.currentLoginDeadline;
+      now < team.currentLoginDeadline;
     return disclosure.proofs.map(
       (proof) =>
         applicable.includes(proof) &&
+        (proof.liveLoginIds ?? []).every(
+          (id) => now < (liveDeadlines.get(id) ?? -Infinity),
+        ) &&
         (!proof.teamGrantEpoch || loginCurrent) &&
         (proof.teamHistorySubjects ?? []).every(
           (id) => currentSubjects.has(id) && !team?.frozenSubjects.has(id),

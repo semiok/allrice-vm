@@ -4737,11 +4737,15 @@ export function applyNativeWebOwner(
               }
               const { reference } = await response.json();
               active.throwIfAborted();
+              const liveLogins = response.headers.get(
+                'x-allrice-live-disclosure-logins',
+              );
               account?.recordModelDisclosure?.(
                 selection.sessionId,
                 selection,
                 purpose ?? 'assistant',
-                opening?.id,
+                opening || undefined,
+                liveLogins === null ? undefined : JSON.parse(liveLogins),
               );
               return { reference, recipient: owned.recipient, release };
             } catch (error) {

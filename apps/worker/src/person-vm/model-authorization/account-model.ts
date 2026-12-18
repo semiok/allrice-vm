@@ -2169,6 +2169,10 @@ export function createProductionAccountModel(
       identity,
       context,
       loginSessionId: task.loginSessionId ?? undefined,
+      liveDisclosureLoginIds:
+        protectTeamHistory && context.sessionId && steerLoginSessionIds.length
+          ? [context.sessionId, ...steerLoginSessionIds]
+          : undefined,
       offerModelRoute: pinnedModel?.route,
       vocationalSource: task.loginSessionId
         ? {

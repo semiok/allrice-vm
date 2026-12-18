@@ -7,6 +7,7 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import { RemoteError, remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol';
 import * as PrincipalHost from '@allrice/d-entry-principal/host';
 import { TYPERT_REMOTE } from '@allrice/d-entry-principal/remote';
+import type { DEntryModelFollowCursor } from '@allrice/contracts';
 import type { DEntryScopeIssue } from '../src/types.js';
 import {
   hostFixture,
@@ -467,7 +468,25 @@ it('holds an ordinary native follow frame across a queued archive writer', async
     ],
     records: [[1, 0]],
   };
-  const readModelDisclosure = vi.fn(async () => disclosure);
+  const readModelDisclosure = vi.fn(
+    async (
+      _id: string,
+      _value: unknown,
+      _signal: AbortSignal,
+      cursor?: DEntryModelFollowCursor,
+    ) => {
+      if (cursor) {
+        expect(cursor.attempt).toBeUndefined();
+        cursor.attempt = {
+          attemptId: 'fixture',
+          startedAfterSeq: 1,
+          turn: 1,
+          step: 1,
+        };
+      }
+      return disclosure;
+    },
+  );
   fixture.host.provide('allriceAccountGuestReady', { readModelDisclosure });
   expect(
     await TYPERT_REMOTE.methods['allricePrincipal/invokeScoped'].invoke(
@@ -491,6 +510,7 @@ it('holds an ordinary native follow frame across a queued archive writer', async
     root,
     expect.objectContaining({ records: expect.any(Array) }),
     expect.any(AbortSignal),
+    undefined,
   );
   const handle = TYPERT_REMOTE.methods['allricePrincipal/streamScoped'].invoke(
     fixture.node.remote,
@@ -534,6 +554,13 @@ it('holds an ordinary native follow frame across a queued archive writer', async
       },
     );
   expect(await claim(randomUUID())).toMatchObject({ ok: false });
+  vi.spyOn(
+    fixture.host.allricePrincipal,
+    'holdFollowPublication',
+  ).mockImplementationOnce(() => {
+    throw Error('Interrupted publication claim');
+  });
+  expect(await claim(proposal.allriceFollowFrame)).toMatchObject({ ok: false });
   const receipt = await claim(proposal.allriceFollowFrame);
   expect(receipt).toMatchObject({
     ok: true,
@@ -546,6 +573,12 @@ it('holds an ordinary native follow frame across a queued archive writer', async
       },
     },
   });
+  expect(readModelDisclosure).toHaveBeenLastCalledWith(
+    root,
+    expect.objectContaining({ type: 'snapshot' }),
+    expect.any(AbortSignal),
+    { attempt: { attemptId: 'fixture', startedAfterSeq: 1, turn: 1, step: 1 } },
+  );
   const writer = fixture.host.workspaceRegistry.archiveSession(root, {
     stopActivity: true,
   });

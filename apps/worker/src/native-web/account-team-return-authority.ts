@@ -362,7 +362,8 @@ async function boundHistoryTransaction(
   // A4 still needs the recipient and quota locks after authorization. Keep
   // the remaining transaction inside the original logins' database time.
   // PostgreSQL 17 arms a replacement timer only after the old one is off.
-  const [pinned] = await tx`
+  const started = performance.now();
+  const [pinned] = await tx<{ remaining_ms: number }[]>`
     with previous as materialized (
       select nullif(setting::int, 0) as ms from pg_settings where name='transaction_timeout'
     ), reset as materialized (
@@ -380,9 +381,11 @@ async function boundHistoryTransaction(
       ) as ms
       from expiry cross join reset where reset.cleared='0'
     )
-    select set_config('transaction_timeout', remaining.ms::int::text, true)
+    select remaining.ms::float8 as remaining_ms,
+      set_config('transaction_timeout', remaining.ms::int::text, true)
     from remaining where remaining.ms>=1`;
   if (!pinned) return deny();
+  return started + pinned.remaining_ms;
 }
 
 export async function lockAccountTeamHistory(
@@ -450,12 +453,20 @@ export async function lockAccountTeamHistory(
   // Retry temporary freezes while publishing confirmed exclusions from other runs.
   if (frozenSubject || frozen.size) throw new DEntryA2WriteFrozenError();
   if (rejected) return deny();
+  let transactionDeadline: number | undefined;
   if (transactionLoginId) {
     historyLogins.add(transactionLoginId);
-    await boundHistoryTransaction(tx, [...historyLogins], host.personId, deny);
+    transactionDeadline = await boundHistoryTransaction(
+      tx,
+      [...historyLogins],
+      host.personId,
+      deny,
+    );
   }
   return () => {
     const now = performance.now();
+    if (transactionDeadline !== undefined && now >= transactionDeadline)
+      return deny();
     if (currentLoginDeadline !== undefined && now >= currentLoginDeadline)
       return deny();
     for (const { runId, deadline } of deadlines)

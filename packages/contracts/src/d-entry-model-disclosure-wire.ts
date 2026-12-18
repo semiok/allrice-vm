@@ -17,6 +17,7 @@ export function dEntryModelDisclosureProofSchema(z: typeof Zod) {
         )
         .optional(),
       returnFileProofIds: z.array(z.uuid()).optional(),
+      liveLoginIds: z.array(z.uuid()).min(1).optional(),
     })
     .refine(({ teamGrantEpoch, teamHistorySubjects, teamHistoryReturns }) =>
       Boolean(
