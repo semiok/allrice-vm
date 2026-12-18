@@ -446,13 +446,15 @@ export function useVocationalIndustryPacks({
   refresh: number;
   canManage: boolean;
 }) {
-  const revision = useSyncExternalStore(
-    cache.subscribe,
-    cache.industryRevision,
+  const subscribe = useCallback(
+    (listener: () => void) => cache.subscribeIndustry(scope, listener),
+    [cache, scope],
   );
-  const refreshRevision = useSyncExternalStore(
-    cache.subscribe,
-    cache.industryRefreshRevision,
+  const revision = useSyncExternalStore(subscribe, () =>
+    cache.industryRevision(scope),
+  );
+  const refreshRevision = useSyncExternalStore(subscribe, () =>
+    cache.industryRefreshRevision(scope),
   );
   const [view, setView] = useState<{
     revision: number;
@@ -472,10 +474,10 @@ export function useVocationalIndustryPacks({
   useEffect(() => {
     const read = new AbortController();
     const signal = AbortSignal.any([read.signal, scopeSignal]);
-    const revision = cache.industryRevision();
+    const revision = cache.industryRevision(scope);
     const superseded = () =>
       signal.aborted ||
-      cache.industryRefreshRevision() !== refreshRevision ||
+      cache.industryRefreshRevision(scope) !== refreshRevision ||
       cache.blocked(scope);
     setView((previous) =>
       previous.revision === revision && previous.failed
@@ -484,8 +486,8 @@ export function useVocationalIndustryPacks({
     );
     void cache
       .loadIndustryPacks(scope, signal, async (active) => {
-        // The panel owns this cache. A read must bypass the separate mention
-        // cache, and must not publish an observation back to its own producer.
+        // The panel records accepted reads with their producing request. The
+        // separate mention and guide reads publish through the shared observer.
         const response = await readScopedIndustryPacks(scope, active, {
           bypassCache: true,
           publish: false,
@@ -494,7 +496,7 @@ export function useVocationalIndustryPacks({
       })
       .then(
         (packs) => {
-          if (!superseded() && cache.industryRevision() === revision)
+          if (!superseded() && cache.industryRevision(scope) === revision)
             setView({ revision, packs });
         },
         (error) => {
@@ -503,7 +505,7 @@ export function useVocationalIndustryPacks({
             panelReadRetryable(error) ||
             (error instanceof DOMException && error.name === 'AbortError');
           if (!retryable) invalidateIndustryPackCache();
-          const failedRevision = cache.industryRevision();
+          const failedRevision = cache.industryRevision(scope);
           setView((previous) => ({
             revision: failedRevision,
             packs:
@@ -539,7 +541,7 @@ export function useVocationalIndustryPacks({
       if (
         !canManage ||
         !target?.canManage ||
-        cache.industryRevision() !== revision
+        cache.industryRevision(scope) !== revision
       )
         return false;
       setSaving(true);
@@ -566,7 +568,7 @@ export function useVocationalIndustryPacks({
           } else if (status === 409 || status === 403 || status === 404) {
             // A refusal makes the previous package or employee projection stale.
             invalidateIndustryPackCache();
-            if (cache.industryRevision() === revision)
+            if (cache.industryRevision(scope) === revision)
               cache.invalidate('industry-packs');
           }
         }

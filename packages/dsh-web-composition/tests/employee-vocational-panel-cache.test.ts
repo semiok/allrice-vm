@@ -708,9 +708,10 @@ it.each([403, 404, 200])(
     const stop = observeIndustryPackReads((context, packs) =>
       cache.observeIndustryPacks(context, packs),
     );
+    const stopView = cache.subscribeIndustry(s, () => {});
     try {
       await cache.loadIndustryPacks(s, signal, async () => payload.packs);
-      const revision = cache.industryRevision();
+      const revision = cache.industryRevision(s);
       expect(cache.hasFresh(s, 'industry-packs')).toBe(true);
       vi.stubGlobal(
         'fetch',
@@ -723,24 +724,111 @@ it.each([403, 404, 200])(
         await expect(observed).resolves.toHaveProperty('packs', []);
       else await expect(observed).rejects.toMatchObject({ status });
       expect(cache.get(s, 'industry-packs')).toBeUndefined();
-      expect(cache.industryRevision()).toBeGreaterThan(revision);
+      expect(cache.industryRevision(s)).toBeGreaterThan(revision);
     } finally {
+      stopView();
       stop();
+    }
+  },
+);
+
+it.each(['fresh', 'in flight'])(
+  'retires the first thread (%s) when the second thread confirms industry withdrawal',
+  async (firstRead) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const first = {
+      ...openingScope,
+      organizationId: '00000000-0000-4000-8000-000000000201',
+      workspaceId: '00000000-0000-4000-8000-000000000202',
+      personId: '00000000-0000-4000-8000-000000000203',
+      threadId: 'first-thread',
+    };
+    const second = { ...first, threadId: 'second-thread' };
+    const otherWorkspace = {
+      ...first,
+      workspaceId: '00000000-0000-4000-8000-000000000204',
+    };
+    const { hub, controller } = createTestQueryHub(first);
+    const cache = new VocationalPanelCache({ queryHub: hub });
+    const payload = sciencePackPayload(first, [first.employeeInstanceId]);
+    const opened = Promise.withResolvers<AbortSignal>();
+    const late = Promise.withResolvers<typeof payload.packs>();
+    const stopFirst = cache.subscribeIndustry(first, () => {});
+    const stopSecond = cache.subscribeIndustry(second, () => {});
+    const reader = vi.fn(async (active: AbortSignal) => {
+      const response = await readScopedIndustryPacks(second, active, {
+        bypassCache: true,
+        publish: false,
+      });
+      return response.packs;
+    });
+    const fetcher = vi.fn(async () => Response.json({ ...payload, packs: [] }));
+    vi.stubGlobal('fetch', fetcher);
+    try {
+      await cache.loadIndustryPacks(first, signal, async () => payload.packs);
+      await cache.loadIndustryPacks(
+        otherWorkspace,
+        signal,
+        async () => payload.packs,
+      );
+      let discarded: Promise<void> | undefined;
+      let slowSignal: AbortSignal | undefined;
+      if (firstRead === 'in flight') {
+        vi.setSystemTime(Date.now() + cache.freshMs + 1);
+        const pending = cache.loadIndustryPacks(first, signal, (active) => {
+          opened.resolve(active);
+          return late.promise;
+        });
+        discarded = expect(pending).rejects.toMatchObject({
+          name: 'AbortError',
+        });
+        slowSignal = await opened.promise;
+      } else {
+        expect(cache.hasFresh(first, 'industry-packs')).toBe(true);
+      }
+      expect(cache.get(first, 'industry-packs')).toEqual(payload.packs);
+      const firstRevision = cache.industryRevision(first);
+      const secondRefresh = cache.industryRefreshRevision(second);
+
+      await expect(
+        cache.loadIndustryPacks(second, signal, reader),
+      ).resolves.toEqual([]);
+      if (slowSignal) expect(slowSignal.aborted).toBe(true);
+      expect(cache.industryRevision(first)).toBeGreaterThan(firstRevision);
+      expect(cache.get(first, 'industry-packs')).toBeUndefined();
+      expect(cache.industryRefreshRevision(second)).toBe(secondRefresh);
+      expect(cache.get(second, 'industry-packs')).toEqual([]);
+      expect(cache.get(otherWorkspace, 'industry-packs')).toEqual(
+        payload.packs,
+      );
+
+      late.resolve(payload.packs);
+      await discarded;
+      expect(cache.get(first, 'industry-packs')).toBeUndefined();
+      await expect(
+        cache.loadIndustryPacks(second, signal, reader),
+      ).resolves.toEqual([]);
+      expect(fetcher).toHaveBeenCalledOnce();
+    } finally {
+      late.resolve(payload.packs);
+      stopFirst();
+      stopSecond();
+      controller.abort();
     }
   },
 );
 
 it('purges an industry 404 without triggering another automatic read', async () => {
   const cache = new VocationalPanelCache();
-  const revision = cache.industryRevision();
-  const refresh = cache.industryRefreshRevision();
+  const revision = cache.industryRevision(openingScope);
+  const refresh = cache.industryRefreshRevision(openingScope);
   await expect(
     cache.loadIndustryPacks(openingScope, signal, async () => {
       throw new VocationalSkillRequestError(404);
     }),
   ).rejects.toMatchObject({ status: 404 });
-  expect(cache.industryRevision()).toBeGreaterThan(revision);
-  expect(cache.industryRefreshRevision()).toBe(refresh);
+  expect(cache.industryRevision(openingScope)).toBeGreaterThan(revision);
+  expect(cache.industryRefreshRevision(openingScope)).toBe(refresh);
   expect(cache.get(openingScope, 'industry-packs')).toBeUndefined();
 });
 

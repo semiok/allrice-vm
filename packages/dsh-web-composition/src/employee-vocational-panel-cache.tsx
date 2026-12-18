@@ -109,6 +109,15 @@ type PanelRead = PanelReadAddress & {
   crossEmployee: boolean;
 };
 
+type PanelReadOptions<T> = {
+  revalidate?: true;
+  variant?: string;
+  store?: false;
+  roster?: readonly string[];
+  project?: (value: T) => { value: T; roster: readonly string[] };
+  observe?: (value: T, producer: PanelRead) => void;
+};
+
 function waitForRead<T>(result: Promise<T>, signal: AbortSignal) {
   signal.throwIfAborted();
   let stop: () => void;
@@ -143,6 +152,7 @@ export class VocationalPanelCache {
   #revision = 0;
   #skillRevision = 0;
   #industryRefresh = 0;
+  #industryViews = new Map<string, { subscribers: number; revision: number }>();
   #loginLost = false;
   #resetEpoch = 0;
   #resourceEpochs = new Map<VocationalPanelRead, number>();
@@ -180,15 +190,7 @@ export class VocationalPanelCache {
           let purged = false;
           for (const [key, entry] of this.#entries) {
             if (this.#documentDenied(entry)) {
-              this.#entries.delete(key);
-              const queryScope = hub.peekEmployeeScope(
-                entry.workspaceId,
-                entry.employeeInstanceId,
-                'vocational',
-              );
-              if (queryScope && !queryScope.signal.aborted)
-                void queryScope.evict(key).catch(() => {});
-              this.#trackedScopes.get(entry.employee)?.keys.delete(key);
+              this.#evictEntry(key, entry);
               purged = true;
             }
           }
@@ -439,27 +441,52 @@ export class VocationalPanelCache {
           ],
         };
       },
+      observe: (packs, producer) =>
+        this.#observeIndustryPacks(scope, packs, producer),
     });
   }
 
-  industryRevision = () =>
-    this.#resetEpoch + (this.#resourceEpochs.get('industry-packs') ?? 0);
+  subscribeIndustry = (scope: VocationalSkillScope, listener: () => void) => {
+    const key = scopeKey(scope);
+    const view = this.#industryViews.get(key) ?? {
+      subscribers: 0,
+      revision: 0,
+    };
+    view.subscribers++;
+    this.#industryViews.set(key, view);
+    const unsubscribe = this.subscribe(listener);
+    return () => {
+      unsubscribe();
+      if (--view.subscribers === 0) this.#industryViews.delete(key);
+    };
+  };
 
-  industryRefreshRevision = () => this.#industryRefresh;
+  industryRevision = (scope: VocationalSkillScope) =>
+    this.#resetEpoch +
+    (this.#resourceEpochs.get('industry-packs') ?? 0) +
+    (this.#industryViews.get(scopeKey(scope))?.revision ?? 0);
+
+  industryRefreshRevision = (scope: VocationalSkillScope) =>
+    this.#industryRefresh +
+    (this.#industryViews.get(scopeKey(scope))?.revision ?? 0);
 
   observeIndustryPacks(
     scope: VocationalSkillScope,
     current: readonly MeIndustryPackView[] | undefined,
   ) {
-    const key = workspaceKey(scope);
+    this.#observeIndustryPacks(scope, current);
+  }
+
+  #observeIndustryPacks(
+    scope: VocationalSkillScope,
+    current: readonly MeIndustryPackView[] | undefined,
+    producer?: PanelRead,
+  ) {
+    const workspace = workspaceKey(scope);
     const matches = (entry: PanelReadAddress) =>
-      entry.resource === 'industry-packs' && entry.workspace === key;
-    const pending = [...this.#requests].some(
-      (request) => !request.controller.signal.aborted && matches(request),
-    );
+      entry.resource === 'industry-packs' && entry.workspace === workspace;
     const next = new Map(current?.map((pack) => [pack.packId, pack]));
-    const superseded = [...this.#entries.values()].some((entry) => {
-      if (!matches(entry)) return false;
+    const isSuperseded = (entry: PanelReadAddress & { value: unknown }) => {
       if (!current) return true;
       const previous = entry.value as readonly MeIndustryPackView[];
       return previous.some((pack) => {
@@ -483,8 +510,45 @@ export class VocationalPanelCache {
           );
         });
       });
-    });
-    if (pending || superseded) this.invalidate('industry-packs');
+    };
+    const retired = new Set<string>();
+    // The endpoint describes the workspace, including entries keyed by
+    // other threads or employees. Leave the accepted producer in place.
+    for (const [key, entry] of this.#entries) {
+      if (key === producer?.key || !matches(entry) || !isSuperseded(entry))
+        continue;
+      this.#evictEntry(key, entry);
+      retired.add(entry.scope);
+    }
+    for (const request of this.#requests) {
+      if (
+        request === producer ||
+        request.controller.signal.aborted ||
+        !matches(request)
+      )
+        continue;
+      request.controller.abort();
+      retired.add(request.scope);
+    }
+    for (const key of retired) {
+      const view = this.#industryViews.get(key);
+      if (view) view.revision++;
+    }
+    if (retired.size) {
+      for (const listener of this.#listeners) listener();
+    }
+  }
+
+  #evictEntry(key: string, entry: PanelReadAddress) {
+    this.#entries.delete(key);
+    this.#trackedScopes.get(entry.employee)?.keys.delete(key);
+    const queryScope = this.#queryHub?.peekEmployeeScope(
+      entry.workspaceId,
+      entry.employeeInstanceId,
+      'vocational',
+    );
+    if (queryScope && !queryScope.signal.aborted)
+      void queryScope.evict(key).catch(() => {});
   }
 
   async verifyOpening(scope: VocationalSkillScope, lifetime: AbortSignal) {
@@ -716,13 +780,7 @@ export class VocationalPanelCache {
     resource: VocationalPanelRead,
     signal: AbortSignal,
     read: (signal: AbortSignal) => Promise<T>,
-    options?: {
-      revalidate?: true;
-      variant?: string;
-      store?: false;
-      roster?: readonly string[];
-      project?: (value: T) => { value: T; roster: readonly string[] };
-    },
+    options?: PanelReadOptions<T>,
   ): Promise<T> {
     signal.throwIfAborted();
     if (
@@ -773,10 +831,7 @@ export class VocationalPanelCache {
     scope: VocationalSkillScope,
     request: PanelRead,
     read: (signal: AbortSignal) => Promise<T>,
-    options?: {
-      store?: false;
-      project?: (value: T) => { value: T; roster: readonly string[] };
-    },
+    options?: PanelReadOptions<T>,
   ) {
     const { key, resource, employee, controller } = request;
     const capturedResetEpoch = this.#resetEpoch;
@@ -831,20 +886,11 @@ export class VocationalPanelCache {
           const oldest = this.#entries.entries().next().value;
           if (oldest) {
             const [oldestKey, oldestEntry] = oldest;
-            this.#entries.delete(oldestKey);
-            const oldestTracked = this.#trackedScopes.get(oldestEntry.employee);
-            oldestTracked?.keys.delete(oldestKey);
-            const oldestScope = this.#queryHub?.peekEmployeeScope(
-              oldestEntry.workspaceId,
-              oldestEntry.employeeInstanceId,
-              'vocational',
-            );
-            if (oldestScope && !oldestScope.signal.aborted) {
-              void oldestScope.evict(oldestKey).catch(() => {});
-            }
+            this.#evictEntry(oldestKey, oldestEntry);
           }
         }
       }
+      options?.observe?.(value, request);
       return value;
     } catch (error) {
       if (!controller.signal.aborted) {
