@@ -65,10 +65,11 @@ import {
 import {
   checkDshGenerationCompatibility,
   DshDistributionGenerationSchema,
+  nativeSessionStorageNamespace,
   nativeRootDigest,
 } from './conversation/current-execution-binding.ts';
 
-export { checkDshGenerationCompatibility };
+export { checkDshGenerationCompatibility, nativeSessionStorageNamespace };
 export { readSealedPersonVmReleaseStorage } from './service-build-identity.ts';
 
 const originalDEntryDistribution = 'dsh-0.2.1-rc.2-687f282';
@@ -510,13 +511,26 @@ export async function inspectDEntryNativeSessions(
     ...(hasTaskQueue
       ? [
           tx`
-      select vm_id,organization_id,person_id,native_session_id,
-        jsonb_build_object('kind',case when input ? 'steeredInto' then 'steer' else 'queue' end,
-          'id',native_message_id,'cursor',native_cursor,
-          'source',source,'requestId',request_id,
-          'scopeId',case when input ? 'steeredInto' then native_attempt_id::text
-            else input->>'nativeDispatchScopeId' end) as fact
-      from allrice_d_entry_task_queue where native_message_id is not null and source<>'goal'
+      select q.vm_id,q.organization_id,q.person_id,q.native_session_id,
+        jsonb_build_object('kind',case when q.input ? 'steeredInto' then 'steer' else 'queue' end,
+          'id',q.native_message_id,'cursor',q.native_cursor,
+          'source',q.source,'requestId',q.request_id,
+          'scopeId',case when q.input ? 'steeredInto'
+            or (q.source='prompt' and q.native_operation='dispatch') then q.native_attempt_id::text
+            when q.source='delegation' then q.input->>'nativeDispatchScopeId' end,
+          'targetMessageId',case when q.input->'steeredInto' @> jsonb_build_object(
+            'messageId',q.native_message_id,'cursor',q.native_cursor)
+            then target.native_message_id end) as fact
+      from allrice_d_entry_task_queue q
+      left join allrice_d_entry_task_queue target
+        on target.id=case when pg_input_is_valid(q.input#>>'{steeredInto,taskId}','uuid')
+          then (q.input#>>'{steeredInto,taskId}')::uuid end
+        and target.id<>q.id and target.source='prompt'
+        and target.organization_id=q.organization_id and target.person_id=q.person_id
+        and target.workspace_id=q.workspace_id and target.employee_instance_id=q.employee_instance_id
+        and target.thread_id=q.thread_id and target.vm_id=q.vm_id
+        and target.native_session_id=q.native_session_id
+      where q.native_message_id is not null and q.source<>'goal'
       union all
       select q.vm_id,q.organization_id,q.person_id,q.native_session_id,
         jsonb_build_object('kind','goal','executionId',q.id,'round',r.value) as fact

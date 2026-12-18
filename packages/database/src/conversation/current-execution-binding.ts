@@ -1,3 +1,4 @@
+import { posix } from 'node:path';
 import { z } from 'zod';
 import type postgres from 'postgres';
 import {
@@ -28,6 +29,25 @@ export const DshDistributionGenerationSchema = z
   .string()
   .max(240)
   .regex(/^dsh-\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?-[a-f0-9]{7}$/);
+
+export function nativeSessionStorageNamespace(
+  root: string,
+  scope: {
+    organizationId: string;
+    workspaceId: string;
+    ownerId: string;
+    storageContextKey: string;
+  },
+) {
+  return posix.resolve(
+    root,
+    scope.organizationId,
+    scope.workspaceId,
+    scope.ownerId,
+    scope.storageContextKey,
+    'sessions',
+  );
+}
 
 const continuationReviewSchema = z.strictObject({
   birthGeneration: DshDistributionGenerationSchema,

@@ -9,6 +9,7 @@ import {
   lstat,
   open,
   readlink,
+  realpath,
   symlink,
   unlink,
   writeFile,
@@ -191,6 +192,112 @@ const CANONICAL_SOCKET_HASH_BYTES = 12;
 const DARWIN_SOCKET_PATH_CAPACITY = 104;
 const VM_ID_PATH_BYTES = 36; // Host-generated canonical UUID, kept in full.
 const GUEST_WORK_DIRECTORY = '/work';
+
+function personVmSandboxName(vmId: string, webUpgrade = false) {
+  return 'allrice-' + vmId + (webUpgrade ? '-web' : '');
+}
+
+// Microsandbox v0.7.16 chooses the managed flat root through this journal.
+// Only the single ordinary raw disk created by the production provider is
+// eligible here. A different layout or unresolved rollover needs its own proof.
+type LegacyFlatRoot = {
+  schema?: unknown;
+  volume_id?: unknown;
+  layout?: unknown;
+  device_id?: unknown;
+  published_generation?: unknown;
+  layers?: {
+    layer_id?: unknown;
+    path?: unknown;
+    format?: unknown;
+    integrity_root?: unknown;
+  }[];
+};
+
+/** Read only the owned legacy sandbox's flat filesystem on the caller's
+ * verified offline mount. The journal does not authorize arbitrary paths. */
+export async function readRetainedLegacyPersonVmRootDisk(
+  mount: string,
+  originalMount: string,
+  scope: Pick<PersonVmBinding, 'vmId' | 'personId' | 'organizationId'>,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const native = join(mount, 'microsandbox');
+  if ((await realpath(native)) !== native)
+    throw new PersonVmAccountAttestationFailed();
+  const upgrade = await readWebUpgrade(native, scope);
+  if (upgrade === 'pending') throw new PersonVmAccountAttestationFailed();
+  const sandbox = personVmSandboxName(
+    UuidSchema.parse(scope.vmId),
+    upgrade === 'complete',
+  );
+  const relative = join('microsandbox', 'sandboxes', sandbox);
+  const root = join(mount, relative, 'rootfs.raw');
+  const statePath = join(mount, relative, 'root-disk.json');
+  if (
+    (await realpath(root)) !== root ||
+    (await realpath(statePath)) !== statePath
+  )
+    throw new PersonVmAccountAttestationFailed();
+  const fd = await open(
+    statePath,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const [state, raw, volume] = await Promise.all([
+      fd.stat(),
+      lstat(root),
+      lstat(mount),
+    ]);
+    const owner = process.getuid?.();
+    if (
+      owner === undefined ||
+      [state, raw].some(
+        (file) =>
+          !file.isFile() ||
+          file.uid !== owner ||
+          file.dev !== volume.dev ||
+          file.nlink !== 1 ||
+          (file.mode & 0o022) !== 0,
+      ) ||
+      (state.mode & 0o7777) !== 0o600 ||
+      state.size > 64 * 1024
+    )
+      throw new PersonVmAccountAttestationFailed();
+    const value: LegacyFlatRoot | null = JSON.parse(
+      await fd.readFile({ signal, encoding: 'utf8' }),
+    );
+    const layer =
+      Array.isArray(value?.layers) && value.layers.length === 1
+        ? value.layers[0]
+        : null;
+    if (
+      !value ||
+      Object.keys(value).length !== 6 ||
+      value.schema !== 'microsandbox.runtime-root-disk/1' ||
+      typeof value.volume_id !== 'string' ||
+      !/^vol_[a-f0-9]{32}$/.test(value.volume_id) ||
+      value.layout !== 'flat-root' ||
+      value.device_id !== 'vda' ||
+      typeof value.published_generation !== 'number' ||
+      !Number.isSafeInteger(value.published_generation) ||
+      value.published_generation < 0 ||
+      !layer ||
+      Object.keys(layer).length !== 4 ||
+      typeof layer.layer_id !== 'string' ||
+      !/^layer_[a-f0-9]{32}$/.test(layer.layer_id) ||
+      layer.format !== 'raw' ||
+      layer.integrity_root !== null ||
+      layer.path !== join(originalMount, relative, 'rootfs.raw')
+    )
+      throw new PersonVmAccountAttestationFailed();
+    return root;
+  } finally {
+    await fd.close();
+  }
+}
+
 type NativePaths = {
   home: string;
   config: string;
@@ -588,10 +695,10 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     });
   }
   private legacyName(binding: PersonVmBinding) {
-    return `allrice-${binding.vmId}`;
+    return personVmSandboxName(binding.vmId);
   }
   private name(binding: PersonVmBinding, paths = this.homes.get(binding.vmId)) {
-    return this.legacyName(binding) + (paths?.upgrade ? '-web' : '');
+    return personVmSandboxName(binding.vmId, Boolean(paths?.upgrade));
   }
   private async command(
     binding: PersonVmBinding,

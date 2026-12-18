@@ -21,6 +21,7 @@ import { readContentPrincipal } from './content-maintenance.ts';
 import { readCurrentPersonVmWakeEmployee } from './capabilities/person-vm-scheduled-wake.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
 import { joinCallerSave } from './business-runtime/caller-transaction.ts';
+import { nativeRootDigest } from './conversation/native-identity-digest.ts';
 import {
   assertDEntryNativeDistribution,
   dEntryChildBirthArtifact,
@@ -285,62 +286,103 @@ export async function claimDEntryEmployeeSessionRoot(
   return claim?.operationId ?? null;
 }
 
-export function claimDEntryDelegatedEmployeeSessionRoot(
+/** Commit the fixed claim and its Guest authorization together. A resumed
+ * caller can reuse that exact authorization even if the first COMMIT or
+ * Guest reply was lost. An older unproven claim is never promoted here. */
+export async function claimDEntryDelegatedEmployeeSessionRoot(
   tx: TransactionSql,
   target: DEntryEmployeeSessionTarget,
   snapshot: DEntryEmployeePresetSnapshot,
   operationId: string,
+  birth: DEntryNativeBirthArtifact,
 ) {
-  return claimEmployeeSessionRoot(tx, target, snapshot, operationId);
+  const claim = await claimEmployeeSessionRoot(
+    tx,
+    target,
+    snapshot,
+    operationId,
+  );
+  if (!claim) return null;
+  const metadata = delegatedBirthMetadata(
+    target,
+    operationId,
+    claim.snapshot,
+    birth,
+  );
+  if (!claim.fresh) {
+    await requireDelegatedGuest(tx, target, metadata);
+    return claim;
+  }
+  await tx`insert into allrice_audit_events
+    (id,organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,metadata)
+    values (${delegatedBirthAuditId(target, operationId)},${target.organizationId},${target.workspaceId},${target.personId},
+      'd_entry_root.dispatch','chat_session',${target.threadId},'recorded','verified_guest_create',${tx.json(metadata)})`;
+  return claim;
 }
 
-/** Before the fixed-ID native RPC leaves this process, retain its exact Guest
- * target under the original claim. Only the native placement ACK can turn this
- * dispatch evidence into an immutable session birth. */
-export async function verifyDEntryDelegatedBirthDispatch(
-  tx: TransactionSql,
+function delegatedBirthAuditId(
   target: DEntryEmployeeSessionTarget,
-  proof: {
-    operationId: string;
-    agentPreset: string;
-    birth: DEntryNativeBirthArtifact;
-    firstDispatch: boolean;
-  },
+  operationId: string,
 ) {
-  const { operationId, agentPreset, firstDispatch } = proof;
-  const [claim] = await tx`select c.operation_id
-    from allrice_d_entry_employee_root_claims c
-    join allrice_d_entry_employee_presets p on p.id=c.preset_id
-    where c.thread_id=${target.threadId} and c.vm_id=${target.vmId}
-      and c.native_workspace_id=${target.nativeWorkspaceId}
-      and c.operation_id=${operationId} and p.id=${agentPreset}
-      and p.organization_id=${target.organizationId} and p.workspace_id=${target.workspaceId}
-      and p.person_id=${target.personId} and p.employee_instance_id=${target.employeeInstanceId}
-    for share of c,p`;
-  if (!claim) return deny();
-  const metadata = tx.json({
-    ...DEntryNativeBirthArtifactSchema.parse(proof.birth),
+  // The immutable claim is unique per thread and VM. Address the fact by PK
+  // so retries under the Host writer never scan the tenant's audit history.
+  const digest = nativeRootDigest([
+    'd_entry_root.dispatch',
+    target.threadId,
+    target.vmId,
+    operationId,
+  ]).slice(7);
+  return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-8${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
+}
+
+function delegatedBirthMetadata(
+  target: DEntryEmployeeSessionTarget,
+  operationId: string,
+  snapshot: DEntryEmployeePresetSnapshot,
+  birth: DEntryNativeBirthArtifact,
+) {
+  return {
+    ...DEntryNativeBirthArtifactSchema.parse(birth),
     operationId,
     nativeSessionId: operationId,
     vmId: target.vmId,
     nativeWorkspaceId: target.nativeWorkspaceId,
     employeeInstanceId: target.employeeInstanceId,
-    agentPreset,
-  });
-  if (!firstDispatch) {
-    const [dispatch] = await tx`select 1 from allrice_audit_events
-      where organization_id=${target.organizationId} and workspace_id=${target.workspaceId}
+    agentPreset: snapshot.agentPreset,
+  };
+}
+
+async function requireDelegatedGuest(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  metadata: ReturnType<typeof delegatedBirthMetadata>,
+) {
+  const [dispatch] = await tx`select 1 from allrice_audit_events
+      where id=${delegatedBirthAuditId(target, metadata.operationId)}
+        and organization_id=${target.organizationId} and workspace_id=${target.workspaceId}
         and actor_id=${target.personId} and resource_type='chat_session'
         and resource_id=${target.threadId} and action='d_entry_root.dispatch'
-        and reason='verified_guest_create' and decision='recorded' and metadata=${metadata}
+        and reason='verified_guest_create' and decision='recorded' and metadata=${tx.json(metadata)}
       limit 1`;
-    if (!dispatch) throw Error('DSH_NATIVE_D_ENTRY_BIRTH_EVIDENCE_MISSING');
-    return;
-  }
-  await tx`insert into allrice_audit_events
-    (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,metadata)
-    values (${target.organizationId},${target.workspaceId},${target.personId},
-      'd_entry_root.dispatch','chat_session',${target.threadId},'recorded','verified_guest_create',${metadata})`;
+  if (!dispatch) throw Error('DSH_NATIVE_D_ENTRY_BIRTH_EVIDENCE_MISSING');
+}
+
+/** Read the fixed preset of a previous attempt before native preparation.
+ * A first attempt leaves no durable claim until its final authority check. */
+export async function readDEntryDelegatedEmployeeSessionRootClaim(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  operationId: string,
+  birth: DEntryNativeBirthArtifact,
+) {
+  const claim = await findDelegatedRootClaim(tx, target, operationId);
+  if (claim)
+    await requireDelegatedGuest(
+      tx,
+      target,
+      delegatedBirthMetadata(target, operationId, claim.snapshot, birth),
+    );
+  return claim;
 }
 
 async function claimEmployeeSessionRoot(
@@ -447,6 +489,14 @@ async function claimEmployeeSessionRoot(
     on conflict do nothing returning thread_id`;
   if (claim) return { operationId, fresh: true, snapshot };
   if (!delegatedOperationId) return null;
+  return findDelegatedRootClaim(tx, target, operationId);
+}
+
+async function findDelegatedRootClaim(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  operationId: string,
+) {
   // Delegated opens reuse only an unpinned claim whose operation_id matches
   // the delegated threadId on the same active non-purged VM. Ordinary claims
   // (including pre-0283 rows) never auto-retry and fail closed without deletion.
@@ -465,6 +515,10 @@ async function claimEmployeeSessionRoot(
       and c.vm_id=${target.vmId} and c.native_workspace_id=${target.nativeWorkspaceId}
       and p.organization_id=${target.organizationId} and p.workspace_id=${target.workspaceId}
       and p.person_id=${target.personId} and p.employee_instance_id=${target.employeeInstanceId}
+      and not exists (
+        select 1 from allrice_d_entry_employee_sessions s
+        where s.thread_id=c.thread_id and s.vm_id=c.vm_id and s.parent_native_session_id is null
+      )
       and exists (
         select 1 from person_virtual_machines vm
         where vm.person_id=${target.personId}

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  DSH_INSTALLED_DISTRIBUTION,
   dEntryEmployeeAgentPresetId,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
@@ -746,30 +747,58 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       // operationId, while stale V1 delegated calls and wrong operationIds return null.
       const delayedTargetV2 = { ...delayedThreadV1, vmId: hostV2.vmId };
       const delegatedOp = randomUUID();
-      const firstDelegated = await db.begin((tx) =>
-        claimDEntryDelegatedEmployeeSessionRoot(
-          tx,
-          delayedTargetV2,
-          snapshot,
-          delegatedOp,
-        ),
-      );
-      expect(firstDelegated).toMatchObject({
-        operationId: delegatedOp,
-        fresh: true,
-      });
-      const replayDelegated = await db.begin((tx) =>
-        claimDEntryDelegatedEmployeeSessionRoot(
-          tx,
-          delayedTargetV2,
-          snapshot,
-          delegatedOp,
-        ),
-      );
+      const birth = {
+        birthGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+        artifactId: 'sha256:' + 'b'.repeat(64),
+      };
+      const claimDelegated = () =>
+        db.begin((tx) =>
+          claimDEntryDelegatedEmployeeSessionRoot(
+            tx,
+            delayedTargetV2,
+            snapshot,
+            delegatedOp,
+            birth,
+          ),
+        );
+      // Force failure of the audit INSERT inside the transaction, after the
+      // original claim SQL ran. Rollback must leave neither half committed.
+      await db`create function reject_guest_audit_for_test() returns trigger language plpgsql as $$
+        begin
+          if new.action='d_entry_root.dispatch' then
+            raise exception 'forced Guest audit rollback';
+          end if;
+          return new;
+        end $$`;
+      await db`create trigger reject_guest_audit_for_test before insert on allrice_audit_events
+        for each row execute function reject_guest_audit_for_test()`;
+      try {
+        await expect(claimDelegated()).rejects.toThrow(
+          'forced Guest audit rollback',
+        );
+        expect(
+          await db`select 1 from allrice_d_entry_employee_root_claims
+          where thread_id=${delayedTargetV2.threadId} and vm_id=${delayedTargetV2.vmId}`,
+        ).toHaveLength(0);
+      } finally {
+        await db`drop trigger reject_guest_audit_for_test on allrice_audit_events`;
+        await db`drop function reject_guest_audit_for_test()`;
+      }
+      // Simulate a caller disappearing after COMMIT, before receiving a plan.
+      await expect(
+        claimDelegated().then(() => {
+          throw Error('claim ACK lost');
+        }),
+      ).rejects.toThrow('claim ACK lost');
+      const replayDelegated = await claimDelegated();
       expect(replayDelegated).toMatchObject({
         operationId: delegatedOp,
         fresh: false,
       });
+      expect(
+        await db`select metadata->>'artifactId' as artifact_id from allrice_audit_events
+        where resource_id=${delayedTargetV2.threadId} and action='d_entry_root.dispatch'`,
+      ).toEqual([{ artifact_id: birth.artifactId }]);
       await expect(
         db.begin((tx) =>
           claimDEntryDelegatedEmployeeSessionRoot(
@@ -777,6 +806,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             delayedTargetV2,
             snapshot,
             randomUUID(),
+            birth,
           ),
         ),
       ).resolves.toBeNull();
@@ -787,6 +817,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             delayedThreadV1,
             snapshot,
             delegatedOp,
+            birth,
           ),
         ),
       ).resolves.toBeNull();

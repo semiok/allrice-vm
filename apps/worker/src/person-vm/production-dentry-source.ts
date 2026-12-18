@@ -516,18 +516,27 @@ export function installProductionDEntrySource(input: {
           let pin: ReturnType<typeof ensureDEntryNativeRoot> | undefined;
           return {
             run(running) {
-              pin = ensureDEntryNativeRoot(context, selection, identity, {
-                operationId,
-                host,
-                signal: running,
-                async create(creating) {
-                  await assertCurrent(creating);
-                  const result = await native.run(creating);
-                  if (!result.ok) throw result.error;
-                  await assertCurrent(creating);
-                  return { nativeSessionId: result.value.sessionId, host };
-                },
-              });
+              pin = (async () => {
+                const birthArtifact =
+                  await owner.readGuestBirthArtifact?.(running);
+                return ensureDEntryNativeRoot(context, selection, identity, {
+                  operationId,
+                  host,
+                  birthArtifact,
+                  signal: running,
+                  async create(creating) {
+                    await assertCurrent(creating);
+                    const result = await native.run(creating);
+                    if (!result.ok) throw result.error;
+                    await assertCurrent(creating);
+                    return {
+                      nativeSessionId: result.value.sessionId,
+                      host,
+                      birthArtifact,
+                    };
+                  },
+                });
+              })();
               return pin;
             },
             async close() {

@@ -703,8 +703,20 @@ export async function readSealedPersonVmReleaseStorage(
         keyRoot: z.string(),
         capacityGiB: z.int().positive(),
       }),
+      memory: z
+        .object({
+          policy: z.object({ physicalBytes: z.unknown().optional() }),
+        })
+        .optional(),
       native: z.object({
         image: z.string(),
+        accountLaunch: z
+          .object({
+            artifactRoot: z.string(),
+            probeSha256: z.string(),
+            industryVm: z.unknown().optional(),
+          })
+          .optional(),
         readonlyDshDirectory: z.object({
           descriptorPath: z.string(),
           hostDirectory: z.string(),

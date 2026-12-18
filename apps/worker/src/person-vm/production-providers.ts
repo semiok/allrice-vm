@@ -7,7 +7,6 @@ import {
   MicrosandboxPersonVm,
   PersonVmError,
   PERSON_VM_CAPACITY_OVERHEAD_MIB,
-  checkedPersonVmLaunchProfile,
   createAccountWorkDiskProvisioner,
   createReadonlyVolumeResolver,
   type PersonVmWorkDiskOwner,
@@ -17,8 +16,7 @@ import { readVerifiedProductionPersonVmInputs } from './production-artifacts.js'
 import { createProductionEgressInstallation } from './production-egress.js';
 import { ProductionHostConfigurationUnavailable } from './production-config.js';
 import {
-  createLaunchProfileResolver,
-  sealedIndustryLaunchPolicy,
+  createProductionLaunchProfiles,
   selectLaunchImageCache,
 } from './production-launch-profile.js';
 
@@ -45,27 +43,18 @@ export async function createProductionPersonVmProviders(
     native: nativeConfiguration,
     lifecycle,
   } = loaded.configuration;
-  const platformLaunch = checkedPersonVmLaunchProfile({
-    imageRef: nativeConfiguration.image,
-    imageDigest: nativeConfiguration.image.slice(
-      nativeConfiguration.image.lastIndexOf('@') + 1,
-    ),
-    platform: 'linux/arm64',
-    memoryMiB: loaded.platform.memoryMiB,
-    readOnlyVolumes: [],
-  });
-  const platformResolver = createLaunchProfileResolver({
-    platform: platformLaunch,
-  });
   const industryVm = nativeConfiguration.accountLaunch?.industryVm;
   if (industryVm && !account)
     throw new ProductionHostConfigurationUnavailable();
-  const industry =
-    industryVm && sealedIndustryLaunchPolicy(platformLaunch, industryVm);
-  const resolveLaunchProfile = (organizationId: string, industryId?: string) =>
-    industry
-      ? industry.resolve(organizationId)
-      : platformResolver(organizationId, industryId);
+  const {
+    platform: platformLaunch,
+    industry,
+    resolve: resolveLaunchProfile,
+  } = createProductionLaunchProfiles(
+    nativeConfiguration.image,
+    loaded.platform.memoryMiB,
+    industryVm,
+  );
   const maximum = industry?.maximumMemoryMiB ?? platformLaunch.memoryMiB;
   if (
     maximum > PLATFORM_PERSON_VM_MEMORY_MAX_MIB &&

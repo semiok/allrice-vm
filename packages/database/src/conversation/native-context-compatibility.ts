@@ -1,7 +1,10 @@
 import { posix } from 'node:path';
 import { z } from 'zod';
 import { getDatabase } from '../core/client.ts';
-import { checkDshGenerationCompatibility } from './current-execution-binding.ts';
+import {
+  checkDshGenerationCompatibility,
+  nativeSessionStorageNamespace,
+} from './current-execution-binding.ts';
 import {
   NativeRootOriginSchema,
   nativeRootDigest,
@@ -27,7 +30,11 @@ const SessionStateSchema = z.enum(['reserved', 'initializing', 'ready']);
 /** Read one release inventory snapshot. D-entry origins are inventoried
  * independently of the older chat-origin/pin columns. */
 export async function inspectNativeContextCompatibility(
-  input: { generation: string; storageRoots: readonly string[] },
+  input: {
+    generation: string;
+    storageRoots: readonly string[];
+    employeePreviewRoot?: string;
+  },
   sql = getDatabase(),
 ) {
   return sql.begin('isolation level repeatable read read only', async (tx) => {
@@ -101,7 +108,7 @@ export async function inspectNativeContextCompatibility(
         context_id: string;
         storage_key: string;
         storage_namespace: string;
-        scope_suffix: string;
+        scope: Parameters<typeof nativeSessionStorageNamespace>[1];
         artifact_matches: boolean;
       }[]
     >`
@@ -109,7 +116,8 @@ export async function inspectNativeContextCompatibility(
         coalesce(c.native_root_origin, t.native_root_origin, p.native_root_origin) as origin,
         b.binding_basis as basis,b.root_origin_digest as origin_digest,b.context_kind,b.context_id,
         b.storage_context_key as storage_key,b.storage_namespace,
-        '/'||b.organization_id||'/'||b.workspace_id||'/'||b.owner_id||'/'||b.storage_context_key||'/sessions' as scope_suffix,
+        jsonb_build_object('organizationId',b.organization_id,'workspaceId',b.workspace_id,
+          'ownerId',b.owner_id,'storageContextKey',b.storage_context_key) as scope,
         b.artifact_id=b.artifact_manifest_digest as artifact_matches
       from allrice_native_session_bindings b
       left join allrice_chat_sessions c on b.context_kind='chat' and c.id=b.context_id
@@ -136,9 +144,10 @@ export async function inspectNativeContextCompatibility(
       !!schema?.account,
       !!schema?.legacy_root,
     );
-    const roots = input.storageRoots.map(
-      (root) => root.replace(/\/+$/, '') + '/',
-    );
+    const roots = [
+      ...input.storageRoots,
+      ...(input.employeePreviewRoot ? [input.employeePreviewRoot] : []),
+    ].map((root) => root.replace(/\/+$/, '') + '/');
     const [moved] = await tx<{ n: number }[]>`
       select count(*)::int as n from allrice_native_session_bindings b
       where not exists (select 1 from unnest(${tx.array(roots)}::text[]) r(root)
@@ -210,10 +219,21 @@ export async function inspectNativeContextCompatibility(
           return true;
         if (pin.basis === 'approved_compatibility_reader') return false;
         const origin = NativeRootOriginSchema.safeParse(pin.origin);
+        const expectedNamespace = (root: string) =>
+          nativeSessionStorageNamespace(root, pin.scope);
+        const inRuntime = input.storageRoots.some(
+          (root) => expectedNamespace(root) === pin.storage_namespace,
+        );
+        const inPreview =
+          input.employeePreviewRoot &&
+          pin.context_kind === 'platform_employee_test' &&
+          pin.context_id === pin.storage_key &&
+          expectedNamespace(
+            posix.resolve(input.employeePreviewRoot, pin.context_id),
+          ) === pin.storage_namespace;
         return (
           pin.basis !== 'business_root_origin' ||
-          posix.normalize(pin.storage_namespace) !== pin.storage_namespace ||
-          !pin.storage_namespace.endsWith(pin.scope_suffix) ||
+          (!inRuntime && !inPreview) ||
           !origin.success ||
           origin.data.contextKind !== pin.context_kind ||
           origin.data.contextId !== pin.context_id ||

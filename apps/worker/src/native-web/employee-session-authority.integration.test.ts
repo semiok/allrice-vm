@@ -156,7 +156,10 @@ function gate() {
 }
 
 function nativeFixture(
-  runtimeArtifact?: EmployeeSessionNativePort['runtimeArtifact'],
+  runtimeArtifact: EmployeeSessionNativePort['runtimeArtifact'] = {
+    runtimeGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+    artifactId: 'sha256:' + 'b'.repeat(64),
+  },
 ) {
   const sessions = new Map<
     string,
@@ -581,10 +584,6 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       const delegated = await thread(employeeB, targetB.nativeWorkspaceId);
       const beforeDelegation = n.sessions.size;
       const operationId = delegated.threadId;
-      n.create.mockImplementationOnce(async (request) => {
-        await allocate(request);
-        throw Error('native delegation create ACK lost');
-      });
       const openDelegation = () =>
         n.authority.open(
           context,
@@ -594,6 +593,23 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
           undefined,
           operationId,
         );
+      n.preset.mockRejectedValueOnce(
+        Error('interrupted before Guest dispatch'),
+      );
+      await expect(openDelegation()).rejects.toThrow(
+        'interrupted before Guest dispatch',
+      );
+      expect(n.sessions.size).toBe(beforeDelegation);
+      expect(
+        await db`select c.operation_id from allrice_d_entry_employee_root_claims c
+          join allrice_audit_events a on a.resource_id=c.thread_id
+          where c.thread_id=${delegated.threadId} and a.action='d_entry_root.dispatch'`,
+      ).toEqual([]);
+
+      n.create.mockImplementationOnce(async (request) => {
+        await allocate(request);
+        throw Error('native delegation create ACK lost');
+      });
       await expect(openDelegation()).rejects.toThrow(
         'native delegation create ACK lost',
       );

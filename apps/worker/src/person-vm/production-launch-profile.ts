@@ -25,6 +25,27 @@ type LaunchProfilePolicy = Readonly<{
   industries?: ReadonlyMap<string, PersonVmLaunchProfile>;
 }>;
 
+export function createProductionLaunchProfiles(
+  image: string,
+  memoryMiB: number,
+  industryVm?: SealedIndustryVmPolicy,
+) {
+  const platform = checkedPersonVmLaunchProfile({
+    imageRef: image,
+    imageDigest: image.slice(image.lastIndexOf('@') + 1),
+    platform: 'linux/arm64',
+    memoryMiB,
+    readOnlyVolumes: [],
+  });
+  const industry =
+    industryVm && sealedIndustryLaunchPolicy(platform, industryVm);
+  return {
+    platform,
+    industry,
+    resolve: industry?.resolve ?? createLaunchProfileResolver({ platform }),
+  };
+}
+
 /** Only Host configuration populates the policy. An industry ID does not
  * authorize lookup of another organization's configuration or artifacts. */
 export function createLaunchProfileResolver(policy: LaunchProfilePolicy) {

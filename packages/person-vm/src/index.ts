@@ -85,6 +85,7 @@ export {
 } from './postgres-short-read.ts';
 export {
   MicrosandboxPersonVm,
+  readRetainedLegacyPersonVmRootDisk,
   type PersonVmNativePort,
 } from './microsandbox.ts';
 export { isMicrosandboxGuestIpv4 } from './microsandbox-bootstrap.ts';
@@ -132,6 +133,7 @@ export {
   industryVolumeGuestMount,
   ACCOUNT_WORK_DISK_NAME,
   createReadonlyVolumeResolver,
+  readPersonVmWorkDiskFile,
   issuePersonVmWorkDisk,
   type PersonVmLaunchProfile,
   type PersonVmWorkDiskReceipt,

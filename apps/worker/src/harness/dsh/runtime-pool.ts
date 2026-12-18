@@ -16,6 +16,7 @@ import {
 import {
   checkDshGenerationCompatibility,
   nativeRootDigest,
+  nativeSessionStorageNamespace,
   type NativeSessionDescriptor,
   type NativeRootOrigin,
   type NativeSessionPin,
@@ -531,14 +532,13 @@ export class DshRuntimePool {
     // One storage root per deployment (part of the journal contract); it is
     // never selected by an artifact ID.
     const storageRoot = this.runtimeRoot;
-    const expectedNamespace = resolve(
-      storageRoot,
+    const scope = {
       organizationId,
       workspaceId,
       ownerId,
       storageContextKey,
-      'sessions',
-    );
+    };
+    const expectedNamespace = nativeSessionStorageNamespace(storageRoot, scope);
     if (!expectedNamespace.startsWith(`${storageRoot}${sep}`))
       throw new HandlerError(
         'DSH_TENANT_CONTEXT_INVALID',
@@ -552,14 +552,9 @@ export class DshRuntimePool {
           pin.contextKind === 'platform_employee_test' &&
           pin.contextId === storageContextKey &&
           pin.storageNamespace ===
-            resolve(
-              employeePreviewStorageRoot(),
-              storageContextKey,
-              organizationId,
-              workspaceId,
-              ownerId,
-              storageContextKey,
-              'sessions',
+            nativeSessionStorageNamespace(
+              resolve(employeePreviewStorageRoot(), storageContextKey),
+              scope,
             )
         )) ||
         pin.storageContextKey !== storageContextKey ||

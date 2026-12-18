@@ -36,6 +36,15 @@ function platformSetting(field: 'memoryMiB' | 'idleMs', value: unknown) {
   return fallback;
 }
 
+export function productionPlatformMemoryMiB(physicalBytes: unknown) {
+  return platformSetting(
+    'memoryMiB',
+    typeof physicalBytes === 'number'
+      ? physicalBytes / bytesPerMiB
+      : physicalBytes,
+  );
+}
+
 const checksum = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const bareHash = PersonVmArtifactDigestSchema;
 const industryVm = z
@@ -243,11 +252,7 @@ const configuration = z
               .unknown()
               .optional()
               .transform(
-                (value) =>
-                  platformSetting(
-                    'memoryMiB',
-                    typeof value === 'number' ? value / bytesPerMiB : value,
-                  ) * bytesPerMiB,
+                (value) => productionPlatformMemoryMiB(value) * bytesPerMiB,
               ),
             swapBytes: positive,
             dshLowBytes: bytes,
@@ -377,6 +382,9 @@ const configuration = z
 
 export type ProductionHostConfiguration = z.infer<typeof configuration>;
 export type SealedIndustryVmPolicy = z.infer<typeof industryVm>;
+export function parseSealedIndustryLaunch(value: unknown) {
+  return industryVm.optional().parse(value);
+}
 export class ProductionHostConfigurationUnavailable extends Error {
   constructor() {
     super('PERSON_VM_HOST_CONFIGURATION_UNAVAILABLE');

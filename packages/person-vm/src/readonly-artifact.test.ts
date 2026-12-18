@@ -23,6 +23,7 @@ import {
   checkedReadonlyDshDirectory,
   checkedReadonlyDshRuntimeDisk,
   createReadonlyDshDiskVerifier,
+  createReadonlyVolumeResolver,
   createRetainedGuestArtifactVerifier,
   hashCommandMemoryControlFiles,
   readonlyArtifactReference,
@@ -31,6 +32,7 @@ import {
   verifyReadonlyDshDirectory,
   type ReadonlyDshDirectory,
   type ReadonlyDshRuntimeDisk,
+  type PersonVmLaunchProfile,
 } from './readonly-artifact.ts';
 
 const image =
@@ -118,15 +120,16 @@ it('verifies the launch-sealed Guest and rejects a different artifact with the s
   const running = await fixture();
   const home = join(running.root, 'existing-vm');
   await mkdir(home);
+  const binding = {
+    vmId: randomUUID(),
+    personId: randomUUID(),
+    organizationId: randomUUID(),
+    instanceId: randomUUID(),
+    leaseEpoch: 1,
+  };
   await readonlyArtifactReference(
     home,
-    {
-      vmId: randomUUID(),
-      personId: randomUUID(),
-      organizationId: randomUUID(),
-      instanceId: randomUUID(),
-      leaseEpoch: 1,
-    },
+    binding,
     running.c,
     true,
     signal(),
@@ -138,6 +141,7 @@ it('verifies the launch-sealed Guest and rejects a different artifact with the s
   await expect(
     createRetainedGuestArtifactVerifier({ directory: running.c, image })(
       reference,
+      binding,
       signal(),
     ),
   ).resolves.toMatchObject({
@@ -148,10 +152,126 @@ it('verifies the launch-sealed Guest and rejects a different artifact with the s
   await expect(
     createRetainedGuestArtifactVerifier({ directory: next.c, image })(
       reference,
+      binding,
       signal(),
     ),
   ).rejects.toBeInstanceOf(PersonVmAccountAttestationFailed);
 });
+
+it('verifies the original account launch against the candidate probe, tenant profile and work disk', async () => {
+  const running = await fixture();
+  const home = join(running.root, 'account-vm');
+  const artifactRoot = join(running.root, 'launch-volumes');
+  await mkdir(home);
+  const publish = async (id: string, payload: string) => {
+    const digest = sha(payload);
+    const path = join(artifactRoot, id, digest);
+    await mkdir(path, { recursive: true });
+    await writeFile(join(path, 'volume.ext4'), payload, { mode: 0o444 });
+    return digest;
+  };
+  const probeSha256 = await publish('.mount-probe', 'approved launch probe');
+  const otherProbe = await publish('.mount-probe', 'changed launch probe');
+  const volumeDigest = await publish(
+    'industry',
+    'approved organization volume',
+  );
+  const binding = {
+    vmId: randomUUID(),
+    personId: randomUUID(),
+    organizationId: randomUUID(),
+    instanceId: randomUUID(),
+    leaseEpoch: 1,
+  };
+  const profile: PersonVmLaunchProfile = {
+    imageRef: image,
+    imageDigest: image.slice(image.lastIndexOf('@') + 1),
+    platform: 'linux/arm64',
+    memoryMiB: 4096,
+    readOnlyVolumes: [
+      {
+        artifactId: 'industry',
+        digest: volumeDigest,
+        kind: 'disk',
+        format: 'raw',
+        fsType: 'ext4',
+        mode: 'ro',
+        guestMount: '/mnt/industry',
+      },
+    ],
+  };
+  const work = {
+    hostPath: join(home, 'work-4.1.ext4'),
+    device: '13',
+    inode: '99',
+    accountImage: { device: '12', inode: '123' },
+    accountImageReceipt: {
+      volumeUuid: randomUUID(),
+      inode: '123',
+      legacyDevice: '12',
+    },
+  };
+  const resolver = createReadonlyVolumeResolver(artifactRoot, probeSha256);
+  await readonlyArtifactReference(
+    home,
+    binding,
+    running.c,
+    true,
+    signal(),
+    running.c.sealedManifestSha256,
+    undefined,
+    undefined,
+    undefined,
+    { ...(await resolver(profile, signal())), workDisk: work },
+  );
+  const reference = JSON.parse(
+    await readFile(join(home, 'allrice-readonly-dsh.json'), 'utf8'),
+  );
+  function verify(probe: string, launchProfile = profile) {
+    return createRetainedGuestArtifactVerifier({
+      directory: running.c,
+      image,
+      launch: {
+        artifactRoot,
+        probeSha256: probe,
+        resolveProfile(organizationId) {
+          expect(organizationId).toBe(binding.organizationId);
+          return launchProfile;
+        },
+      },
+    });
+  }
+  const storage = {
+    reference: {
+      hostPath: work.hostPath,
+      inode: work.inode,
+      accountImage: {
+        volumeUuid: work.accountImageReceipt.volumeUuid,
+        inode: '123',
+      },
+    },
+    legacyDevice: work.accountImageReceipt.legacyDevice,
+  };
+  await expect(
+    verify(probeSha256)(reference, binding, signal(), storage),
+  ).resolves.toMatchObject({ dshVersion: '0.2.1-rc.2' });
+  for (const candidate of [
+    verify(otherProbe),
+    verify(probeSha256, { ...profile, readOnlyVolumes: [] }),
+    verify(probeSha256, { ...profile, memoryMiB: 8192 }),
+  ]) {
+    await expect(
+      candidate(reference, binding, signal(), storage),
+    ).rejects.toBeInstanceOf(PersonVmAccountAttestationFailed);
+  }
+  await expect(
+    verify(probeSha256)(reference, binding, signal(), {
+      ...storage,
+      reference: { ...storage.reference, inode: '100' },
+    }),
+  ).rejects.toBeInstanceOf(PersonVmAccountAttestationFailed);
+});
+
 function inspection(c: ReadonlyDshDirectory) {
   const config = {
     mounts: [

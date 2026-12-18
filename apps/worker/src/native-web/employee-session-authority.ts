@@ -17,15 +17,14 @@ import {
   claimDEntryEmployeeSessionRoot,
   DataAccessError,
   DEntrySavedThreadUnavailable,
-  getDatabase,
   pinDEntryEmployeeSession,
   readCurrentWorkspaceWriteContext,
   readDEntryAccountRootBirth,
+  readDEntryDelegatedEmployeeSessionRootClaim,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   readLockedPersonVmEmployeeInstructions,
   releaseUnsentDEntryEmployeeSessionRoot,
-  verifyDEntryDelegatedBirthDispatch,
   withDEntryEmployeeSessionAuthority,
   type DEntryAccountHostStore,
   type DEntryNativeBirthArtifact,
@@ -186,6 +185,15 @@ export function createEmployeeSessionAuthority(
         (delegatedOperationId && delegatedOperationId !== target.threadId)
       )
         return deny();
+      const runtime = native.runtimeArtifact;
+      const birthArtifact = runtime && {
+        birthGeneration: runtime.runtimeGeneration,
+        artifactId: runtime.artifactId,
+      };
+      const delegated =
+        delegatedOperationId && birthArtifact
+          ? { operationId: delegatedOperationId, birth: birthArtifact }
+          : undefined;
       const plan = await withAuthority(
         context,
         host,
@@ -228,29 +236,25 @@ export function createEmployeeSessionAuthority(
             ),
             instructions: renderEmployeeInstructions(profile),
           };
-          const claim = delegatedOperationId
-            ? await claimDEntryDelegatedEmployeeSessionRoot(
+          if (delegatedOperationId && !delegated)
+            throw Error('DSH_NATIVE_D_ENTRY_BIRTH_EVIDENCE_MISSING');
+          const prior = delegated
+            ? await readDEntryDelegatedEmployeeSessionRootClaim(
                 tx,
                 target,
-                snapshot,
-                delegatedOperationId,
+                delegated.operationId,
+                delegated.birth,
               )
-            : {
-                operationId: await claimDEntryEmployeeSessionRoot(
-                  tx,
-                  target,
-                  snapshot,
-                ),
-                fresh: true,
-                snapshot,
-              };
-          if (!claim?.operationId) return deny();
+            : null;
+          const operationId =
+            delegated?.operationId ??
+            (await claimDEntryEmployeeSessionRoot(tx, target, snapshot));
+          if (!operationId) return deny();
           return {
             kind: 'create',
             currentPreset: snapshot,
-            snapshot: claim.snapshot,
-            operationId: claim.operationId,
-            fresh: claim.fresh,
+            snapshot: prior?.snapshot ?? snapshot,
+            operationId,
           } as const;
         },
       );
@@ -301,16 +305,9 @@ export function createEmployeeSessionAuthority(
       // A previously authorized delivery keeps its birth preset and fixed
       // native ID even if the original create's outcome was unconfirmed.
       // Dispatch and pin still require the current employee and login.
-      const { snapshot, operationId, fresh, currentPreset } = plan;
+      const { snapshot, operationId, currentPreset } = plan;
       let dispatched = false;
-      let dispatchEvidenceAttempted = false;
       let birth: DEntryNativeBirthArtifact | undefined;
-      const runtime = native.runtimeArtifact;
-      const birthArtifact = runtime && {
-        birthGeneration: runtime.runtimeGeneration,
-        artifactId: runtime.artifactId,
-      };
-      let verifiedDelegatedDispatch = false;
       const create = runtime
         ? createDEntryEmployeeSessionGate({
             ...native,
@@ -318,7 +315,7 @@ export function createEmployeeSessionAuthority(
               const reply = await native.create(args);
               if (
                 ('freshBirth' in reply && reply.freshBirth === true) ||
-                (verifiedDelegatedDispatch && reply.sessionId === operationId)
+                (delegatedOperationId && reply.sessionId === operationId)
               )
                 birth = birthArtifact;
               return reply;
@@ -338,19 +335,18 @@ export function createEmployeeSessionAuthority(
               signal,
               async (tx, current) => {
                 assertRevision(currentPreset, current);
-                if (birthArtifact && delegatedOperationId) {
-                  dispatchEvidenceAttempted = true;
-                  await verifyDEntryDelegatedBirthDispatch(tx, target, {
-                    operationId,
-                    agentPreset: snapshot.agentPreset,
-                    birth: birthArtifact,
-                    firstDispatch: fresh,
-                  });
+                if (delegated) {
+                  const claim = await claimDEntryDelegatedEmployeeSessionRoot(
+                    tx,
+                    target,
+                    snapshot,
+                    delegated.operationId,
+                    delegated.birth,
+                  );
+                  if (claim?.snapshot.agentPreset !== snapshot.agentPreset)
+                    return deny();
                 }
               },
-            );
-            verifiedDelegatedDispatch = Boolean(
-              birthArtifact && delegatedOperationId,
             );
           },
           () => {
@@ -360,25 +356,9 @@ export function createEmployeeSessionAuthority(
           mode === 'workbench' ? true : undefined,
         )
         .catch(async (error: unknown) => {
-          // A lost audit transaction ACK may leave a durable Guest proof.
-          // Keep its claim so a second artifact cannot reuse the operation.
-          if (!dispatched && !dispatchEvidenceAttempted && fresh) {
-            if (delegatedOperationId && accountHost) {
-              await getDatabase().begin(async (tx) => {
-                await assertDEntryAccountHostWriter(
-                  tx,
-                  accountHost,
-                  requireCutover,
-                );
-                await releaseUnsentDEntryEmployeeSessionRoot(
-                  target,
-                  operationId,
-                  tx,
-                );
-              });
-            } else {
-              await releaseUnsentDEntryEmployeeSessionRoot(target, operationId);
-            }
+          // A committed fixed claim survives so the original Guest can retry.
+          if (!dispatched && !delegatedOperationId) {
+            await releaseUnsentDEntryEmployeeSessionRoot(target, operationId);
           }
           throw error;
         });

@@ -5,6 +5,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import {
+  chmod,
+  lstat,
   mkdir,
   mkdtemp,
   readFile,
@@ -23,6 +25,8 @@ import {
   NATIVE_JOURNAL_CONTRACT,
   dEntryEmployeeAgentPresetId,
 } from '@allrice/contracts';
+import { dEntryReleasePolicyKey } from '../../../../packages/database/src/d-entry-release-policy.ts';
+import { requireDEntryNativeIdentity } from '../../../../packages/database/src/d-entry.ts';
 import { Context } from '@deepseek-ai/cordis';
 import { GoalId } from '@deepseek-ai/dsh-goal';
 import * as persistence from '@deepseek-ai/dsh-session-persistence-jsonl';
@@ -35,6 +39,7 @@ import {
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import { descriptorOf } from '@deepseek-ai/dsh-storage-domain';
 import { workspaceDomainSpec } from '@deepseek-ai/dsh-workspace';
+import { ApfsPersonVmDisk, FilePersonVmKeyStore } from '@allrice/person-vm';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import {
   runtimeTaskFixture,
@@ -53,6 +58,7 @@ import {
   createSession,
 } from '../../../../packages/database/src/identity.ts';
 import { createEmployeeInstance } from '../../../../packages/database/src/employees/employee-instances.ts';
+import { ensureGeneralEmployeeInstance } from '../../../../packages/database/src/employees/employee-instances.ts';
 import { createChatSession } from '../../../../packages/database/src/workspace/service.ts';
 import {
   claimDEntryEmployeeSessionRoot,
@@ -62,11 +68,15 @@ import {
 import { readDEntryNativeRetentionManifest } from '../../../../packages/database/src/d-entry-native-root.ts';
 import { nativeRootDigest } from '../../../../packages/database/src/conversation/current-execution-binding.ts';
 import * as NativeArtifact from '../../src/harness/dsh-native-artifact.js';
+import { currentDEntryNativeDataPort } from '../../src/d-entry/native-data.js';
+import type { ResolvedDEntryNativeOwner } from '../../src/d-entry/native-owner.js';
+import { installProductionDEntrySource } from '../../src/person-vm/production-dentry-source.js';
 import {
   checkNativeReleaseCandidate,
   dEntrySourceImageIdentity,
   digestDEntryNativeStorage,
   extractDEntryJournalTree,
+  verifyActualVmStorage,
 } from '../../src/harness/dsh-native-release-check.js';
 
 const olderBirth = vi.hoisted(() => 'dsh-0.2.1-rc.2-687f282');
@@ -120,7 +130,7 @@ it.skipIf(!existsSync(debugfs) || !existsSync(mke2fs))(
       await writeFile(workspace, '{"version":1}');
       await writeFile(log, '{"record":"approved"}\n');
       const expected = await digestDEntryNativeStorage(sessions, workspace);
-      async function createAndRead(name: string) {
+      async function createAndRead(name: string, needsRecovery = false) {
         const disk = join(root, name + '.ext4');
         const output = join(root, name + '-extract');
         await mkdir(output);
@@ -134,6 +144,8 @@ it.skipIf(!existsSync(debugfs) || !existsSync(mke2fs))(
           disk,
           '4096',
         ]);
+        if (needsRecovery)
+          execFileSync(debugfs, ['-w', '-R', 'feature needs_recovery', disk]);
         return extractDEntryJournalTree(
           disk,
           home,
@@ -144,12 +156,174 @@ it.skipIf(!existsSync(debugfs) || !existsSync(mke2fs))(
         );
       }
       expect(await createAndRead('approved')).toBe(expected);
+      await expect(createAndRead('dirty', true)).rejects.toThrow(
+        'vm_work_disk_needs_recovery',
+      );
       await writeFile(log, '{"record":"substitute"}\n');
       expect(await createAndRead('substitute')).not.toBe(expected);
     } finally {
       await rm(root, { recursive: true, force: true });
     }
   },
+);
+
+it.skipIf(
+  process.platform !== 'darwin' || !existsSync(debugfs) || !existsSync(mke2fs),
+)(
+  'reads legacy and account ext4 journals from the actual encrypted APFS backing after detach',
+  async () => {
+    const root = await realpath(
+      await mkdtemp(join(tmpdir(), 'allrice-retained-physical-')),
+    );
+    const id = {
+      vmId: randomUUID(),
+      personId: randomUUID(),
+      organizationId: randomUUID(),
+    };
+    const ref = { vmId: id.vmId, tier: 'warm' as const };
+    const employeeInstanceId = randomUUID();
+    const diskRoot = join(root, 'disks');
+    const disks = new ApfsPersonVmDisk({
+      root: diskRoot,
+      keys: new FilePersonVmKeyStore(join(root, 'keys')),
+      capacityGiB: 1,
+    });
+    const signal = AbortSignal.timeout(90_000);
+    try {
+      await disks.create(ref, signal);
+      const originalMount = await disks.attach(ref, signal);
+      const volume = await disks.inspectMount(ref, signal);
+      if (volume.state !== 'attached' || !volume.imageReceipt)
+        throw Error('Missing fixture disk custody');
+      const legacyRelative = join(
+        'microsandbox',
+        'sandboxes',
+        'allrice-' + id.vmId,
+      );
+      const legacyRoot = join(originalMount, legacyRelative, 'rootfs.raw');
+      await mkdir(join(legacyRoot, '..'), { recursive: true, mode: 0o700 });
+      const journalState = join(
+        originalMount,
+        legacyRelative,
+        'root-disk.json',
+      );
+      const state = {
+        schema: 'microsandbox.runtime-root-disk/1',
+        volume_id: 'vol_' + '1'.repeat(32),
+        layout: 'flat-root',
+        device_id: 'vda',
+        published_generation: 0,
+        layers: [
+          {
+            layer_id: 'layer_' + '2'.repeat(32),
+            path: legacyRoot,
+            format: 'raw',
+            integrity_root: null,
+          },
+        ],
+      };
+      await writeFile(journalState, JSON.stringify(state), { mode: 0o600 });
+      const reference = JSON.stringify({
+        version: 2,
+        vmId: id.vmId,
+        personId: id.personId,
+      });
+      await writeFile(
+        join(originalMount, 'microsandbox/allrice-readonly-dsh.json'),
+        reference,
+        { mode: 0o600 },
+      );
+
+      async function makeDisk(path: string, home: string, account: boolean) {
+        const payload = join(root, account ? 'account' : 'legacy');
+        const sessions = join(payload, home, 'sessions');
+        await mkdir(join(sessions, 'fixture'), { recursive: true });
+        await writeFile(
+          join(sessions, 'fixture/session.v3.jsonl'),
+          '{"retained":true}\n',
+        );
+        const workspace = account
+          ? join(payload, home, 'storages/workspace.json')
+          : undefined;
+        if (workspace) {
+          await mkdir(join(workspace, '..'), { recursive: true });
+          await writeFile(workspace, '{}');
+        }
+        execFileSync(mke2fs, [
+          '-q',
+          '-F',
+          '-t',
+          'ext4',
+          '-d',
+          payload,
+          path,
+          '4096',
+        ]);
+        await chmod(path, 0o600);
+        return digestDEntryNativeStorage(sessions, workspace);
+      }
+      const accountPath = join(originalMount, 'work-4.1.ext4');
+      const legacyDigest = await makeDisk(
+        legacyRoot,
+        '/work/.allrice/employees/' + employeeInstanceId + '/dsh',
+        false,
+      );
+      const accountDigest = await makeDisk(
+        accountPath,
+        '/.allrice-host-private/dsh',
+        true,
+      );
+      const work = {
+        hostPath: accountPath,
+        inode: String((await lstat(accountPath, { bigint: true })).ino),
+        accountImage: {
+          volumeUuid: volume.imageReceipt.volumeUuid,
+          inode: volume.imageReceipt.inode,
+        },
+      };
+      const sourcePath = join(diskRoot, 'warm', id.vmId + '.sparseimage');
+      async function check(lane: 'legacy' | 'account') {
+        return verifyActualVmStorage(
+          disks,
+          {
+            ...id,
+            sourceImage: await dEntrySourceImageIdentity(sourcePath),
+            referenceDigest: digest(reference),
+            nativeStorageDigests: {
+              [id.vmId + '/account']: accountDigest,
+              [id.vmId + '/employee/' + employeeInstanceId]: legacyDigest,
+            },
+          },
+          { lane, vmId: id.vmId, employeeInstanceId },
+          ref.tier,
+          originalMount,
+          lane === 'account' ? work : undefined,
+          signal,
+          debugfs,
+        );
+      }
+      await disks.detach(ref, signal);
+      await expect(check('legacy')).resolves.toBeUndefined();
+      await expect(check('account')).resolves.toMatchObject({
+        reference: work,
+      });
+      expect((await disks.inspectMount(ref, signal)).state).toBe('absent');
+
+      await disks.attach(ref, signal);
+      await chmod(accountPath, 0o644);
+      await writeFile(journalState, JSON.stringify({ ...state, layers: [] }));
+      await disks.detach(ref, signal);
+      await expect(check('account')).rejects.toThrow('vm_work_disk_identity');
+      await expect(check('legacy')).rejects.toThrow('vm_work_disk_layout');
+      expect((await disks.inspectMount(ref, signal)).state).toBe('absent');
+    } finally {
+      const cleanup = AbortSignal.timeout(20_000);
+      await disks.detach(ref, cleanup);
+      await disks.verifyOffline(ref, cleanup);
+      await rm(root, { recursive: true, force: true });
+    }
+  },
+  120_000,
 );
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -344,6 +518,142 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
       await fixture.db`update allrice_chat_sessions set archived_at=now() where id=${chat}`;
       expect((await check()).contexts.incompatibleChats).toBe(0);
     });
+
+    it.skipIf(throughMigration !== undefined)(
+      'binds an unpinned legacy editor through the production source under the Worker birth gate',
+      async () => {
+        const editorFixture = await createRuntimeFixtureDatabase({
+          ownSchemaOnly: true,
+        });
+        const { db } = editorFixture;
+        vi.mocked(client.getDatabase).mockReturnValue(db);
+        try {
+          const f = await createRunAuthorityFixture(db, {
+            configure: false,
+            executionGeneration: '4.0',
+          });
+          const login = await createSession(f.user);
+          const context = (await authenticateSession(login.token, {
+            organizationId: f.org,
+            workspaceId: f.workspace,
+          }))!;
+          await db.begin((tx) =>
+            ensureGeneralEmployeeInstance(tx, f.assignment),
+          );
+          await db`insert into allrice_settings(scope_type,key,value)
+          values ('system',${dEntryReleasePolicyKey},${db.json({
+            revision: randomUUID(),
+            defaultGeneration: '3.x',
+            selections: [{ organizationId: f.org, personId: f.user }],
+          })}) on conflict(scope_type,scope_id,key) do update set value=excluded.value`;
+          const selection = {
+            workspaceId: f.workspace,
+            employeeInstanceId: f.assignment,
+            threadId: f.session,
+          };
+          const identity = await requireDEntryNativeIdentity(
+            context,
+            selection,
+          );
+          const binding = {
+            organizationId: f.org,
+            personId: f.user,
+            vmId: randomUUID(),
+            instanceId: randomUUID(),
+            leaseEpoch: 1,
+          };
+          await db`insert into person_virtual_machines
+          (person_id,organization_id,vm_id,phase,disk_tier,native_created,instance_id,lease_epoch,egress_receipt)
+          values (${f.user},${f.org},${binding.vmId},'running','warm',true,${binding.instanceId},1,'{}')`;
+          const endpoint = {
+            workspaceId: f.workspace,
+            employeeInstanceId: f.assignment,
+            employeeRevision: identity.employeeRevision,
+            employeeVersionId: identity.employeeVersionId,
+            guestPort: 34000,
+            hostPort: 34010,
+          };
+          const signal = AbortSignal.timeout(10_000);
+          const nativeSessionId = randomUUID();
+          const native = vi.fn(async () => ({
+            ok: true,
+            value: { sessionId: nativeSessionId },
+          }));
+          const proof = {
+            birthGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+            artifactId: digest('legacy running Guest'),
+          };
+          const owner: ResolvedDEntryNativeOwner = {
+            receipt: {
+              binding,
+              rosterDigest: digest('legacy roster'),
+              endpoints: [endpoint],
+            },
+            endpoint,
+            bindingRef: randomUUID(),
+            revoked: signal,
+            assertCurrent: vi.fn(async () => {}),
+            readSessions: vi.fn(),
+            acquirePrincipal: vi.fn(),
+            controlReady: () => true,
+            readGuestBirthArtifact: vi.fn(async () => proof),
+          };
+          type Input = Parameters<typeof installProductionDEntrySource>[0];
+          const source = installProductionDEntrySource({
+            startup: {
+              catalog: () => ({ ...owner, owner: { createRootFor: native } }),
+              ensureVerifiedEditor: async () => signal,
+              assertVerifiedEditor: () => signal,
+              assertAuthenticatedGroup: () => signal,
+              installStartingEditorProof: () => () => {},
+            } as unknown as Input['startup'],
+            admission: {
+              participant: () => ({ participant: 'entry' }),
+              admit: async () => ({ binding, disposition: 'queued', signal }),
+              activate: (async (_permit, action, caller) =>
+                action(caller)) satisfies Input['admission']['activate'],
+              finish: async () => {},
+            } as unknown as Input['admission'],
+            lifetime: signal,
+            resolveSendRoute: vi.fn(),
+          });
+          const previousRole = process.env.ALLRICE_SERVICE_ROLE;
+          vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
+          try {
+            const prepare = currentDEntryNativeDataPort()!.prepareEditorRoot!;
+            const open = {
+              context,
+              identity,
+              assertCurrent: async () => {},
+              signal,
+            };
+            await expect(
+              prepare({
+                ...open,
+                owner: { ...owner, readGuestBirthArtifact: undefined },
+              }),
+            ).rejects.toThrow('DSH_NATIVE_D_ENTRY_CONTEXT_INCOMPATIBLE');
+            expect(native).not.toHaveBeenCalled();
+            await expect(prepare({ ...open, owner })).resolves.toMatchObject({
+              vmId: binding.vmId,
+              rootNativeSessionId: nativeSessionId,
+            });
+            expect(native).toHaveBeenCalledOnce();
+            expect(
+              await db`select d_entry_native_root->'birthArtifact' as birth
+            from allrice_chat_sessions where id=${f.session}`,
+            ).toEqual([{ birth: proof }]);
+          } finally {
+            vi.stubEnv('ALLRICE_SERVICE_ROLE', previousRole);
+            await source.close();
+          }
+        } finally {
+          vi.mocked(client.getDatabase).mockReturnValue(fixture.db);
+          await editorFixture.close();
+        }
+      },
+      30_000,
+    );
 
     it.skipIf(throughMigration !== undefined)(
       'validates exact 0262 root and child journals from VM storage, with fenced historical births',
@@ -542,6 +852,8 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           }
         };
         await writeWorkspace(false);
+        const promptScope = randomUUID();
+        const promptRequest = randomUUID();
         const message = createUserMessage({
           content: [
             {
@@ -549,7 +861,11 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
               text: 'This was durably admitted under the older artifact.',
             },
           ],
-          source: { kind: 'user', rpcId: randomUUID() as never },
+          source: {
+            kind: 'user',
+            rpcId: promptRequest,
+            principal: { kind: 'allrice-d-entry', scopeId: promptScope },
+          } as Parameters<typeof createUserMessage>[0]['source'],
         });
         const ctx = new Context();
         try {
@@ -823,6 +1139,94 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             'native_history_goal_receipt',
           );
           await db`delete from allrice_d_entry_task_queue where id=${goal}`;
+          const ordinary = randomUUID();
+          await db`insert into allrice_d_entry_task_queue
+            (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+             thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state,
+             native_attempt_id,native_operation,native_instance_id,native_epoch,native_generation,native_receipt_id,native_message_id,native_cursor)
+            values (${ordinary},302,302,${f.user},${f.org},${f.workspace},${employee.id},${thread.id},${vmId},
+              ${root.nativeSessionId},'prompt',${promptRequest},${context.sessionId},
+              '{}','succeeded',${promptScope},'dispatch',${instanceId},1,${hostGeneration},${message.id},${message.id},0)`;
+          expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
+            2,
+          );
+          await db`update allrice_d_entry_task_queue set native_cursor=1 where id=${ordinary}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_receipt',
+          );
+          await db`update allrice_d_entry_task_queue set native_cursor=0,native_attempt_id=${randomUUID()}
+            where id=${ordinary}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_receipt',
+          );
+          await db`update allrice_d_entry_task_queue set native_attempt_id=${promptScope} where id=${ordinary}`;
+
+          const steerRequest = randomUUID();
+          const steerMessage = (steerTargetMessageId: string) =>
+            createUserMessage({
+              content: [{ type: 'text', text: 'An admitted steer.' }],
+              source: {
+                kind: 'user',
+                rpcId: steerRequest,
+                principal: {
+                  kind: 'allrice-d-entry',
+                  scopeId: attemptId,
+                  steerTargetMessageId,
+                },
+              } as Parameters<typeof createUserMessage>[0]['source'],
+            });
+          const rightTarget = steerMessage(message.id);
+          const wrongTarget = steerMessage(randomUUID());
+          const steering = new Context();
+          try {
+            await steering.plugin(persistence, { root: readerRoot }).await();
+            const journal = steering.get(
+              'sessionPersistence',
+            ) as SessionPersistence;
+            await using writer = await journal.open(
+              SessionId(root.nativeSessionId),
+              'write',
+            );
+            await writer.append(
+              [rightTarget, wrongTarget].map((input, index) => ({
+                type: 'agent/inbox/spliced' as const,
+                seq: SessionSeq(4 + index),
+                time: Date.now(),
+                data: {
+                  target: 'next-step' as const,
+                  start: index,
+                  inserted: [input],
+                },
+              })),
+            );
+            await writer.flush();
+          } finally {
+            await steering.fiber.dispose();
+          }
+          storageDigest = await digestDEntryNativeStorage(
+            readerRoot,
+            workspacePath,
+          );
+          const steeredInto = (cursor: number, id: string) =>
+            db.json({
+              steeredInto: { messageId: id, cursor, taskId: ordinary },
+            });
+          await db`insert into allrice_d_entry_task_queue
+            (id,position,dispatch_position,person_id,organization_id,workspace_id,employee_instance_id,
+             thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state,
+             native_attempt_id,native_operation,native_instance_id,native_epoch,native_generation,native_receipt_id,native_message_id,native_cursor)
+            values (${steer},303,303,${f.user},${f.org},${f.workspace},${employee.id},${thread.id},${vmId},
+              ${root.nativeSessionId},'prompt',${steerRequest},${context.sessionId},${steeredInto(4, rightTarget.id)},
+              'succeeded',${attemptId},'dispatch',${instanceId},1,${hostGeneration},${rightTarget.id},${rightTarget.id},4)`;
+          expect((await inspect(nativeRootDigest(child))).dEntry.verified).toBe(
+            2,
+          );
+          await db`update allrice_d_entry_task_queue set input=${steeredInto(5, wrongTarget.id)},
+            native_cursor=5,native_message_id=${wrongTarget.id} where id=${steer}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_steer_receipt',
+          );
+          await db`delete from allrice_d_entry_task_queue where id in (${steer},${ordinary})`;
           await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
           await writeWorkspace(true);
           await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
@@ -913,7 +1317,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             await writer.append([
               {
                 type: 'turn/start',
-                seq: SessionSeq(4),
+                seq: SessionSeq(6),
                 time: Date.now(),
                 data: { turn: 2 },
               },
