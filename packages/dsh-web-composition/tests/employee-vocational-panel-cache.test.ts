@@ -12,8 +12,12 @@ import {
   bindSciencePackQueryHub,
   industryPackChangedEvent,
   invalidateIndustryPackCache,
+  observeIndustryPackReads,
   peekCachedIndustryPacks,
   readScopedIndustryPacks,
+  readVocationalIndustryPacks,
+  sciencePackScopeKey,
+  subscribeIndustryPackChanges,
   switchIndustryPackScope,
   updateMeIndustryPackEmployees,
 } from '../src/employee-science-pack-http';
@@ -22,7 +26,10 @@ import {
   panelReadRetryable,
   vocationalPluginVariant,
 } from '../src/employee-vocational-panel-cache';
-import { VocationalSkillRequestError } from '../src/employee-vocational-skills-http';
+import {
+  type VocationalCatalog,
+  VocationalSkillRequestError,
+} from '../src/employee-vocational-skills-http';
 
 const scope = {
   organizationId: 'organization',
@@ -33,6 +40,184 @@ const scope = {
   threadId: 'thread',
 };
 const signal = new AbortController().signal;
+
+const openingScope = {
+  ...scope,
+  employeeInstanceId: '00000000-0000-4000-8000-000000000100',
+};
+
+function openingCatalog(canInstall: boolean) {
+  return Response.json({
+    employee: {
+      instanceId: openingScope.employeeInstanceId,
+      canInstall,
+      personalSkills: [],
+      platformSkills: [],
+    },
+    library: [],
+    official: [],
+  });
+}
+
+it('uses HEAD for a fresh reopen and one current-cookie GET for a stale reopen', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const cache = new VocationalPanelCache();
+  const revalidate = Promise.withResolvers<Response>();
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(openingCatalog(true))
+    .mockResolvedValueOnce(new Response(null, { status: 204 }))
+    .mockReturnValueOnce(revalidate.promise);
+  vi.stubGlobal('fetch', fetcher);
+
+  try {
+    await cache.verifyOpening(openingScope, signal);
+    await cache.verifyOpening(openingScope, signal);
+    for (const resource of [
+      'brand-media',
+      'team-task',
+      'subagent',
+      'industry-packs',
+    ] as const)
+      await cache.load(
+        openingScope,
+        resource,
+        signal,
+        async () => 'old writable projection',
+      );
+
+    vi.setSystemTime(Date.now() + cache.freshMs + 1);
+    let verified = false;
+    const opening = cache.verifyOpening(openingScope, signal).then(() => {
+      verified = true;
+    });
+    await vi.waitFor(() => expect(fetcher).toHaveBeenCalledTimes(3));
+    expect(verified).toBe(false);
+    expect(fetcher.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(
+      ['GET', 'HEAD', 'GET'],
+    );
+    for (const [, init] of fetcher.mock.calls) {
+      expect(init).toMatchObject({
+        cache: 'no-store',
+        credentials: 'same-origin',
+        headers: {
+          'x-allrice-expected-viewer-id': openingScope.personId,
+          'x-allrice-expected-session-id': openingScope.loginSessionId,
+        },
+      });
+    }
+
+    revalidate.resolve(openingCatalog(false));
+    await opening;
+    expect(cache.get(openingScope, 'skills')).toMatchObject({
+      canManage: false,
+      canManageModules: false,
+    });
+    for (const resource of [
+      'brand-media',
+      'team-task',
+      'subagent',
+      'industry-packs',
+    ] as const)
+      expect(cache.get(openingScope, resource)).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it('uses an uncached GET when there is no expected login for the opening', async () => {
+  const cache = new VocationalPanelCache();
+  const withoutLogin = { ...openingScope, loginSessionId: undefined };
+  const fetcher = vi.fn<typeof fetch>(async () => openingCatalog(true));
+  vi.stubGlobal('fetch', fetcher);
+  await cache.verifyOpening(withoutLogin, signal);
+  expect(fetcher).not.toHaveBeenCalled();
+  await cache.loadCatalog(withoutLogin, signal);
+  await cache.loadCatalog(withoutLogin, signal);
+  expect(fetcher.mock.calls).toHaveLength(2);
+  for (const [, init] of fetcher.mock.calls) {
+    expect(init?.method ?? 'GET').toBe('GET');
+    expect(
+      new Headers(init?.headers).has('x-allrice-expected-session-id'),
+    ).toBe(false);
+  }
+  expect(cache.hasReads(withoutLogin)).toBe(false);
+  expect(cache.get(withoutLogin, 'skills')).toBeUndefined();
+});
+
+it('requires its own HEAD when a catalog prefetch is already pending and drops it on 401', async () => {
+  const cache = new VocationalPanelCache();
+  const oldCatalog = Promise.withResolvers<string>();
+  const prefetch = cache.load(
+    openingScope,
+    'skills',
+    signal,
+    () => oldCatalog.promise,
+  );
+  const discarded = expect(prefetch).rejects.toMatchObject({
+    name: 'AbortError',
+  });
+  await cache.load(
+    openingScope,
+    'industry-packs',
+    signal,
+    async () => 'old industry',
+  );
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValue(new Response(null, { status: 401 }));
+  vi.stubGlobal('fetch', fetcher);
+
+  await expect(cache.verifyOpening(openingScope, signal)).rejects.toMatchObject(
+    { status: 401 },
+  );
+  expect(fetcher).toHaveBeenCalledExactlyOnceWith(
+    expect.any(String),
+    expect.objectContaining({
+      method: 'HEAD',
+    }),
+  );
+  oldCatalog.resolve('prefetched under the previous Cookie');
+  await discarded;
+  expect(cache.blocked(openingScope)).toBe(true);
+  expect(cache.get(openingScope, 'skills')).toBeUndefined();
+  expect(cache.get(openingScope, 'industry-packs')).toBeUndefined();
+});
+
+it('clears the retained login when the expired opening GET is rejected', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const cache = new VocationalPanelCache();
+  const fetcher = vi
+    .fn<typeof fetch>()
+    .mockResolvedValueOnce(openingCatalog(true))
+    .mockResolvedValueOnce(
+      new Response(null, {
+        status: 403,
+        headers: {
+          'x-allrice-panel-access-loss': 'login',
+        },
+      }),
+    );
+  vi.stubGlobal('fetch', fetcher);
+
+  try {
+    await cache.verifyOpening(openingScope, signal);
+    vi.setSystemTime(Date.now() + cache.freshMs + 1);
+    await expect(
+      cache.verifyOpening(openingScope, signal),
+    ).rejects.toMatchObject({
+      status: 403,
+      panelAccessLoss: 'login',
+    });
+    expect(fetcher.mock.calls.map(([, init]) => init?.method ?? 'GET')).toEqual(
+      ['GET', 'GET'],
+    );
+    expect(cache.blocked(openingScope)).toBe(true);
+    expect(cache.get(openingScope, 'skills')).toBeUndefined();
+  } finally {
+    vi.useRealTimers();
+  }
+});
 
 it('retains only projections for the exact login, tenant, workspace, employee, thread and category', async () => {
   const cache = new VocationalPanelCache();
@@ -449,6 +634,540 @@ function sciencePackPayload(
     ],
   };
 }
+
+it('retires skill and industry projections when a different employee is denied', async () => {
+  const s = { ...openingScope };
+  const colleague = '00000000-0000-4000-8000-000000000102';
+  const { hub, controller, document } = createTestQueryHub(s);
+  const cache = new VocationalPanelCache({ queryHub: hub });
+  const response = await openingCatalog(true).json();
+  const membership = {
+    id: '00000000-0000-4000-8000-000000000103',
+    instanceId: colleague,
+    workspaceId: '00000000-0000-4000-8000-000000000104',
+    enabled: true,
+    epoch: 1,
+    label: 'Colleague',
+  };
+  s.workspaceId = membership.workspaceId;
+  const catalogFetch = () =>
+    Response.json({
+      ...response,
+      official: [
+        {
+          id: '00000000-0000-4000-8000-000000000105',
+          name: 'scope-test',
+          title: 'Scope test',
+          shortDescription: 'An enabled skill',
+          details: {
+            whatItDoes: 'Test content',
+            howToUse: ['One', 'Two', 'Three'],
+            exampleTasks: ['One', 'Two', 'Three'],
+          },
+          tier: 'builtin',
+          version: '1.0.0',
+          category: 'Test',
+          tags: ['Scope'],
+          state: 'builtin',
+          revision: 0,
+          enabledEmployeeIds: [s.employeeInstanceId, colleague],
+        },
+      ],
+    });
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async () => catalogFetch()),
+  );
+  const packs = sciencePackPayload(s, [s.employeeInstanceId, colleague]).packs;
+  try {
+    const catalog = await cache.loadCatalog(s, signal);
+    expect(catalog.official[0]?.enabledEmployeeIds).toContain(colleague);
+    await cache.loadIndustryPacks(s, signal, async () => packs);
+    const alternateThread = { ...s, threadId: 'pending-thread' };
+    const opened = Promise.withResolvers<void>();
+    const old = Promise.withResolvers<VocationalCatalog>();
+    const pending = cache.loadCatalog(alternateThread, signal, () => {
+      opened.resolve();
+      return old.promise;
+    });
+    await opened.promise;
+    const discarded = expect(pending).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    document.denyScope('employee', {
+      workspaceId: s.workspaceId,
+      employeeInstanceId: colleague,
+    });
+    expect(cache.blocked(s)).toBe(false);
+    expect(cache.get(s, 'skills')).toBeUndefined();
+    expect(cache.get(s, 'industry-packs')).toBeUndefined();
+    old.resolve(catalog);
+    await discarded;
+    expect(cache.get(alternateThread, 'skills')).toBeUndefined();
+    expect(
+      (await cache.loadCatalog(s, signal)).official[0]?.enabledEmployeeIds,
+    ).toEqual([s.employeeInstanceId]);
+    expect(
+      (
+        await cache.loadIndustryPacks(s, signal, async () => packs)
+      )[0]?.employees.map(({ instanceId }) => instanceId),
+    ).toEqual([s.employeeInstanceId]);
+  } finally {
+    controller.abort();
+  }
+});
+
+it.each([403, 404, 200])(
+  'retires a retained vocational industry view after a separate read confirms absence (%s)',
+  async (status) => {
+    const s = {
+      ...openingScope,
+      organizationId: '00000000-0000-4000-8000-000000000201',
+      workspaceId: '00000000-0000-4000-8000-000000000202',
+      personId: '00000000-0000-4000-8000-000000000203',
+    };
+    const cache = new VocationalPanelCache({ freshMs: 300_000 });
+    const payload = sciencePackPayload(s, [s.employeeInstanceId]);
+    const stop = observeIndustryPackReads((context, packs) =>
+      cache.observeIndustryPacks(context, packs),
+    );
+    const stopView = cache.subscribeIndustry(s, () => {});
+    try {
+      await cache.loadIndustryPacks(s, signal, async () => payload.packs);
+      const revision = cache.industryRevision(s);
+      expect(cache.hasFresh(s, 'industry-packs')).toBe(true);
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => Response.json({ ...payload, packs: [] }, { status })),
+      );
+      const observed = readScopedIndustryPacks(s, signal, {
+        bypassCache: true,
+      });
+      if (status === 200)
+        await expect(observed).resolves.toHaveProperty('packs', []);
+      else await expect(observed).rejects.toMatchObject({ status });
+      expect(cache.get(s, 'industry-packs')).toBeUndefined();
+      expect(cache.industryRevision(s)).toBeGreaterThan(revision);
+    } finally {
+      stopView();
+      stop();
+    }
+  },
+);
+
+it.each([
+  { volumeHealth: 'degraded_missing_disk' as const },
+  { releaseDigest: `sha256:${'b'.repeat(64)}` },
+])(
+  'retires retained industry packs when external metadata changes (%j)',
+  async (change) => {
+    const cache = new VocationalPanelCache();
+    const packs = sciencePackPayload(openingScope, [
+      openingScope.employeeInstanceId,
+    ]).packs;
+    await cache.loadIndustryPacks(openingScope, signal, async () => packs);
+    cache.observeIndustryPacks(
+      openingScope,
+      packs.map((pack) => ({ ...pack, ...change })),
+    );
+    expect(cache.getIndustryPacks(openingScope)).toBeUndefined();
+  },
+);
+
+it('keeps an authenticated vocational read when the mention scope changes', async () => {
+  const s = {
+    ...openingScope,
+    organizationId: '00000000-0000-4000-8000-000000000201',
+    workspaceId: '00000000-0000-4000-8000-000000000202',
+    personId: '00000000-0000-4000-8000-000000000203',
+  };
+  const payload = sciencePackPayload(s, [s.employeeInstanceId]);
+  const pending = Promise.withResolvers<Response>();
+  const fetcher = vi.fn(() => pending.promise);
+  vi.stubGlobal('fetch', fetcher);
+  const read = readVocationalIndustryPacks(s, signal);
+  expect(fetcher).toHaveBeenCalledOnce();
+  switchIndustryPackScope(null);
+  pending.resolve(Response.json(payload));
+  await expect(read).resolves.toEqual(payload.packs);
+});
+
+it('evicts a withdrawn mention mirror while another employee is still prefetching', async () => {
+  const first = {
+    ...openingScope,
+    organizationId: '00000000-0000-4000-8000-000000000201',
+    workspaceId: '00000000-0000-4000-8000-000000000202',
+    personId: '00000000-0000-4000-8000-000000000203',
+  };
+  const second = {
+    ...first,
+    employeeInstanceId: '00000000-0000-4000-8000-000000000204',
+  };
+  const { hub, controller } = createTestQueryHub(first);
+  const stop = bindSciencePackQueryHub(hub);
+  const payload = sciencePackPayload(first, [
+    first.employeeInstanceId,
+    second.employeeInstanceId,
+  ]);
+  const current = payload.packs.map((pack) => ({
+    ...pack,
+    employees: pack.employees.map((employee) =>
+      employee.instanceId === first.employeeInstanceId
+        ? { ...employee, enabled: false, optedOut: true, bindingRevision: 2 }
+        : employee,
+    ),
+  }));
+  const late = Promise.withResolvers<Response>();
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(payload))
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(Response.json({ ...payload, packs: current })),
+  );
+  try {
+    await readScopedIndustryPacks(first, signal);
+    const queryScope = hub.openWorkspaceScope(
+      first.workspaceId,
+      'industry-packs',
+    );
+    expect(queryScope?.getData('industry-packs')).toMatchObject({
+      scope: sciencePackScopeKey(first),
+    });
+    const prefetch = readScopedIndustryPacks(second, signal);
+    const discarded = expect(prefetch).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await expect(readVocationalIndustryPacks(second, signal)).resolves.toEqual(
+      current,
+    );
+    expect(queryScope?.getData('industry-packs')).toBeUndefined();
+    switchIndustryPackScope(sciencePackScopeKey(first));
+    expect(peekCachedIndustryPacks(first, true)).toBeUndefined();
+    late.resolve(Response.json(payload));
+    await discarded;
+  } finally {
+    late.resolve(Response.json(payload));
+    stop();
+    controller.abort();
+  }
+});
+
+it('keeps the later employee revocation when an earlier enable receipt is released', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const s = {
+    ...openingScope,
+    organizationId: '00000000-0000-4000-8000-000000000201',
+    workspaceId: '00000000-0000-4000-8000-000000000202',
+    personId: '00000000-0000-4000-8000-000000000203',
+  };
+  const colleague = '00000000-0000-4000-8000-000000000204';
+  const { packs, ...identity } = sciencePackPayload(s, [
+    s.employeeInstanceId,
+    colleague,
+  ]);
+  const pack = packs[0]!;
+  const enabled = { ...pack.employees[0]!, bindingRevision: 2 };
+  const revoked = {
+    ...enabled,
+    enabled: false,
+    optedOut: true,
+    bindingRevision: 3,
+  };
+  const receipt = {
+    ...identity,
+    packId: pack.packId,
+    revision: pack.revision,
+    employees: [enabled, pack.employees[1]!],
+  };
+  const late = Promise.withResolvers<Response>();
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(() => late.promise),
+  );
+  const cache = new VocationalPanelCache();
+  await cache.loadIndustryPacks(s, signal, async () => packs);
+  const viewRevision = cache.industryRevision(s);
+  const written = updateMeIndustryPackEmployees(
+    s,
+    pack.packId,
+    { employeeIds: [s.employeeInstanceId], enabled: true },
+    signal,
+    {
+      source: cache,
+      apply: (result) =>
+        cache.confirmIndustryEmployees(s, viewRevision, result),
+    },
+  );
+  vi.setSystemTime(Date.now() + cache.freshMs + 1);
+  await cache.loadIndustryPacks(s, signal, async () => [
+    { ...pack, employees: [revoked] },
+  ]);
+  expect(cache.industryRevision(s)).toBe(viewRevision);
+  late.resolve(Response.json(receipt));
+  await written;
+  expect(cache.getIndustryPacks(s)?.[0]?.employees).toEqual([revoked]);
+});
+
+it('publishes the committed industry receipt in the source thread while evicting older siblings', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const win = new EventTarget();
+  vi.stubGlobal('window', win);
+  const home = {
+    ...openingScope,
+    organizationId: '00000000-0000-4000-8000-000000000201',
+    workspaceId: '00000000-0000-4000-8000-000000000202',
+    personId: '00000000-0000-4000-8000-000000000203',
+  };
+  const other = { ...home, threadId: 'other-thread' };
+  const cache = new VocationalPanelCache();
+  const { packs, ...identity } = sciencePackPayload(home, [
+    home.employeeInstanceId,
+  ]);
+  const prior = packs[0]!;
+  const receipt = {
+    ...identity,
+    packId: prior.packId,
+    revision: prior.revision,
+    employees: prior.employees.map((employee) => ({
+      ...employee,
+      enabled: false,
+      optedOut: true,
+      bindingRevision: 2,
+    })),
+  };
+  const reader = async () => packs;
+  const pending = Promise.withResolvers<typeof packs>();
+  const snapshots: (boolean | undefined)[] = [];
+  const stopView = cache.subscribeIndustry(home, () => {
+    snapshots.push(cache.getIndustryPacks(home)?.[0]?.employees[0]?.enabled);
+  });
+  const stop = subscribeIndustryPackChanges((source) => {
+    if (source !== cache) cache.invalidate('industry-packs');
+  });
+  try {
+    await cache.loadIndustryPacks(home, signal, reader);
+    await cache.loadIndustryPacks(other, signal, reader);
+    vi.setSystemTime(Date.now() + cache.freshMs + 1);
+    const started = Promise.withResolvers<void>();
+    const staleRead = cache.loadIndustryPacks(other, signal, () => {
+      started.resolve();
+      return pending.promise;
+    });
+    const discarded = expect(staleRead).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await started.promise;
+    snapshots.length = 0;
+    const revision = cache.industryRevision(home);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json(receipt)),
+    );
+    await updateMeIndustryPackEmployees(
+      home,
+      receipt.packId,
+      { employeeIds: [home.employeeInstanceId], enabled: false },
+      signal,
+      {
+        source: cache,
+        apply: (value) => cache.confirmIndustryEmployees(home, revision, value),
+      },
+    );
+    expect(snapshots).toEqual([false]);
+    expect(cache.getIndustryPacks(other)).toBeUndefined();
+    expect(cache.hasFresh(home, 'industry-packs')).toBe(false);
+    pending.resolve(packs);
+    await discarded;
+    expect(cache.getIndustryPacks(other)).toBeUndefined();
+
+    await expect(
+      cache.loadIndustryPacks(home, signal, async () => {
+        throw new DOMException('Another read saw the opt-out', 'AbortError');
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(cache.getIndustryPacks(home)?.[0]?.employees).toEqual(
+      receipt.employees,
+    );
+    const checked = vi.fn(async () => [
+      { ...prior, employees: receipt.employees },
+    ]);
+    await cache.loadIndustryPacks(home, signal, checked);
+    expect(checked).toHaveBeenCalledOnce();
+    expect(snapshots).toEqual([false, false]);
+    win.dispatchEvent(
+      new CustomEvent(industryPackChangedEvent, { detail: { source: cache } }),
+    );
+    expect(cache.getIndustryPacks(home)).toBeUndefined();
+    expect(cache.confirmIndustryEmployees(home, revision, receipt)).toBe(false);
+  } finally {
+    pending.resolve(packs);
+    stopView();
+    stop();
+  }
+});
+
+it.each(['fresh', 'in flight'])(
+  'retires the first thread (%s) when the second thread confirms industry withdrawal',
+  async (firstRead) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const first = {
+      ...openingScope,
+      organizationId: '00000000-0000-4000-8000-000000000201',
+      workspaceId: '00000000-0000-4000-8000-000000000202',
+      personId: '00000000-0000-4000-8000-000000000203',
+      threadId: 'first-thread',
+    };
+    const second = { ...first, threadId: 'second-thread' };
+    const otherWorkspace = {
+      ...first,
+      workspaceId: '00000000-0000-4000-8000-000000000204',
+    };
+    const { hub, controller } = createTestQueryHub(first);
+    const cache = new VocationalPanelCache({ queryHub: hub });
+    const payload = sciencePackPayload(first, [first.employeeInstanceId]);
+    const opened = Promise.withResolvers<AbortSignal>();
+    const late = Promise.withResolvers<typeof payload.packs>();
+    const stopFirst = cache.subscribeIndustry(first, () => {});
+    const stopSecond = cache.subscribeIndustry(second, () => {});
+    const reader = vi.fn((active: AbortSignal) =>
+      readVocationalIndustryPacks(second, active),
+    );
+    const fetcher = vi.fn(async () => Response.json({ ...payload, packs: [] }));
+    vi.stubGlobal('fetch', fetcher);
+    try {
+      await cache.loadIndustryPacks(first, signal, async () => payload.packs);
+      await cache.loadIndustryPacks(
+        otherWorkspace,
+        signal,
+        async () => payload.packs,
+      );
+      let discarded: Promise<void> | undefined;
+      let slowSignal: AbortSignal | undefined;
+      if (firstRead === 'in flight') {
+        vi.setSystemTime(Date.now() + cache.freshMs + 1);
+        const pending = cache.loadIndustryPacks(first, signal, (active) => {
+          opened.resolve(active);
+          return late.promise;
+        });
+        discarded = expect(pending).rejects.toMatchObject({
+          name: 'AbortError',
+        });
+        slowSignal = await opened.promise;
+      } else {
+        expect(cache.hasFresh(first, 'industry-packs')).toBe(true);
+      }
+      expect(cache.get(first, 'industry-packs')).toEqual(payload.packs);
+      const firstRevision = cache.industryRevision(first);
+      const secondRefresh = cache.industryRefreshRevision(second);
+
+      await expect(
+        cache.loadIndustryPacks(second, signal, reader),
+      ).resolves.toEqual([]);
+      if (slowSignal) expect(slowSignal.aborted).toBe(true);
+      expect(cache.industryRevision(first)).toBeGreaterThan(firstRevision);
+      expect(cache.get(first, 'industry-packs')).toBeUndefined();
+      expect(cache.industryRefreshRevision(second)).toBe(secondRefresh);
+      expect(cache.get(second, 'industry-packs')).toEqual([]);
+      expect(cache.get(otherWorkspace, 'industry-packs')).toEqual(
+        payload.packs,
+      );
+
+      late.resolve(payload.packs);
+      await discarded;
+      expect(cache.get(first, 'industry-packs')).toBeUndefined();
+      await expect(
+        cache.loadIndustryPacks(second, signal, reader),
+      ).resolves.toEqual([]);
+      expect(fetcher).toHaveBeenCalledOnce();
+    } finally {
+      late.resolve(payload.packs);
+      stopFirst();
+      stopSecond();
+      controller.abort();
+    }
+  },
+);
+
+it.each(['withdrawal response', 'earlier cache write'])(
+  'retires the mounted industry projection when %s evicts it at capacity',
+  async (eviction) => {
+    vi.useFakeTimers({ toFake: ['Date'] });
+    const first = { ...openingScope, threadId: 'first-thread' };
+    const second = { ...openingScope, threadId: 'second-thread' };
+    const { hub, controller } = createTestQueryHub(first);
+    const cache = new VocationalPanelCache({ queryHub: hub });
+    const packs = sciencePackPayload(first, [first.employeeInstanceId]).packs;
+    const opened = Promise.withResolvers<void>();
+    const withdrawal = Promise.withResolvers<readonly []>();
+    let stopFirst: (() => void) | undefined;
+    try {
+      const mountedPacks = await cache.loadIndustryPacks(
+        first,
+        signal,
+        async () => packs,
+      );
+      for (let index = 0; index < 47; index++) {
+        await cache.load(
+          { ...first, threadId: 'filler-' + index },
+          'skills',
+          signal,
+          async () => index,
+        );
+      }
+      const confirmation = cache.loadIndustryPacks(second, signal, () => {
+        opened.resolve();
+        return withdrawal.promise;
+      });
+      await opened.promise;
+      const seen: boolean[] = [];
+      stopFirst = cache.subscribeIndustry(first, () => {
+        seen.push(cache.retainsIndustryPacks(first, mountedPacks));
+      });
+      expect(cache.hasFresh(first, 'industry-packs')).toBe(true);
+      expect(cache.retainsIndustryPacks(first, mountedPacks)).toBe(true);
+      const refresh = cache.industryRefreshRevision(first);
+      const secondRefresh = cache.industryRefreshRevision(second);
+      if (eviction === 'earlier cache write') {
+        await cache.load(
+          { ...first, threadId: 'more-skills' },
+          'skills',
+          signal,
+          async () => 'unrelated data',
+        );
+        expect(cache.retainsIndustryPacks(first, mountedPacks)).toBe(false);
+      }
+      withdrawal.resolve([]);
+      await expect(confirmation).resolves.toEqual([]);
+      expect(cache.industryRefreshRevision(first)).toBeGreaterThan(refresh);
+      expect(cache.retainsIndustryPacks(first, mountedPacks)).toBe(false);
+      expect(seen.length).toBeGreaterThan(0);
+      expect(seen).not.toContain(true);
+      expect(cache.get(first, 'industry-packs')).toBeUndefined();
+      expect(cache.get(second, 'industry-packs')).toEqual([]);
+      expect(cache.industryRefreshRevision(second)).toBe(secondRefresh);
+    } finally {
+      stopFirst?.();
+      withdrawal.resolve([]);
+      controller.abort();
+    }
+  },
+);
+
+it('purges an industry 404 without triggering another automatic read', async () => {
+  const cache = new VocationalPanelCache();
+  const revision = cache.industryRevision(openingScope);
+  const refresh = cache.industryRefreshRevision(openingScope);
+  await expect(
+    cache.loadIndustryPacks(openingScope, signal, async () => {
+      throw new VocationalSkillRequestError(404);
+    }),
+  ).rejects.toMatchObject({ status: 404 });
+  expect(cache.industryRevision(openingScope)).toBeGreaterThan(revision);
+  expect(cache.industryRefreshRevision(openingScope)).toBe(refresh);
+  expect(cache.get(openingScope, 'industry-packs')).toBeUndefined();
+});
 
 it('shares 5-minute freshMs reuse with live readOnly invalidation and cross-module 403 eviction across VocationalPanelCache and science-pack HTTP (CARBON-REVIEW Mandatory Test #2)', async () => {
   const orgId = '00000000-0000-4000-8000-000000000101';

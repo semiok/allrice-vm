@@ -42,6 +42,7 @@ import {
   employeeSkillAuthorRef,
   EmployeeAuthoredSkillConfirmResultSchema,
   OfficialSkillViewSchema,
+  vocationalManagedTools,
   decodeEmployeeFileMention,
   encodeEmployeeFileMention,
   encodeReferenceShortId,
@@ -57,6 +58,7 @@ import {
   createDEntryAuthorityFeed,
   createEmployeeInstance,
   ensureDEntryNativeRoot,
+  getVocationalSkillPanelCatalog,
   pinDEntryEmployeeSession,
   readDEntryAccountDirectory,
   readDEntryEmployeeDirectory,
@@ -638,6 +640,158 @@ suite(
       return id;
     }
 
+    async function openVocationalCutover() {
+      const [cutover] = await f.db<{ id: string }[]>`
+        insert into allrice_settings(scope_type,key,value)
+        values('system','d_entry_account_cutover',${f.db.json({
+          cutoverId: randomUUID(),
+          fence: randomUUID(),
+          plan: 'a'.repeat(64),
+          generation: '1',
+          state: 'new-open',
+          activation: 'b'.repeat(64),
+        })}) returning id`;
+      return () => f.db`delete from allrice_settings where id=${cutover!.id}`;
+    }
+
+    it('bounds the vocational catalog snapshot with 0, 1, 8 and 50 other employees and bindings', async () => {
+      const { context, selection, versionId } = await person();
+      const {
+        organizationId,
+        actor: { id: ownerId },
+      } = context;
+      const { workspaceId, employeeInstanceId: anchor } = selection;
+      const signal = new AbortController().signal;
+      const siblings = Array.from({ length: 50 }, () => randomUUID());
+      const installationId = randomUUID(),
+        skillVersion = randomUUID();
+      const closeCutover = await openVocationalCutover();
+      try {
+        let previous = 0;
+        let collisionName = '';
+        for (const size of [0, 1, 8, 50]) {
+          const added = siblings.slice(previous, size);
+          if (added.length) {
+            await f.db.begin(async (tx) => {
+              await tx`insert into allrice_employee_instances
+                (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id,creation_request_id,creation_input)
+                select id,${organizationId},${workspaceId},${ownerId},${anchor},'custom',${versionId},gen_random_uuid(),'{}'::jsonb
+                from unnest(${tx.array(added)}::uuid[]) as ids(id)`;
+              await tx`insert into allrice_personal_skill_bindings
+                (organization_id,workspace_id,owner_id,instance_id,installation_id,enabled)
+                select ${organizationId},${workspaceId},${ownerId},id,${installationId},true
+                from unnest(${tx.array(added)}::uuid[]) as ids(id)`;
+            });
+          }
+          const queries: string[] = [];
+          const connections = new Set<number>();
+          const debug = f.db.options.debug;
+          f.db.options.debug = (connection, sql) => {
+            connections.add(connection);
+            queries.push(sql.replaceAll(/\s+/g, ' ').trim());
+          };
+          const started = performance.now();
+          const catalog = await getVocationalSkillPanelCatalog(
+            context,
+            anchor,
+            vocationalManagedTools,
+            signal,
+          ).finally(() => {
+            f.db.options.debug = debug;
+          });
+          const principalReads = queries.filter((query) =>
+            query.startsWith(
+              'select d.id as department_id,coalesce(p.content_maintenance_level',
+            ),
+          ).length;
+          console.info(
+            'VOCATIONAL_CATALOG_SNAPSHOT',
+            JSON.stringify({
+              otherEmployees: size,
+              bindings: size,
+              queries: queries.length,
+              principalReads,
+              connections: connections.size,
+              elapsedMs: Math.round((performance.now() - started) * 10) / 10,
+            }),
+          );
+          expect(principalReads).toBe(1);
+          expect(queries.length).toBeLessThanOrEqual(16);
+          expect(connections.size).toBe(1);
+          expect(queries.filter((query) => /^begin\b/i.test(query))).toEqual([
+            'begin isolation level repeatable read read only',
+          ]);
+          expect(
+            queries.some((query) =>
+              /\bfor (share|update|no key update)\b/i.test(query),
+            ),
+          ).toBe(false);
+          expect(catalog.employee).toMatchObject({
+            instanceId: anchor,
+            canInstall: true,
+            personalSkills: [],
+          });
+
+          const builtins = catalog.official.filter(
+            ({ state }) => state === 'builtin',
+          );
+          expect(builtins.length).toBeGreaterThan(1);
+          if (size === 0) {
+            expect(catalog.library).toEqual([]);
+            collisionName = builtins[0]!.name;
+            const originalText = 'Catalog query budget fixture';
+            const checksum =
+              'sha256:' +
+              createHash('sha256').update(originalText).digest('hex');
+            const definition = {
+              name: collisionName,
+              description: originalText,
+              content: originalText,
+              checksum,
+              invocation: { modelInvocable: true, userInvocable: true },
+            };
+            await f.db.begin(async (tx) => {
+              await tx`insert into allrice_personal_skill_installations
+                (id,organization_id,owner_id,name,state,current_version_id)
+                values(${installationId},${organizationId},${ownerId},${collisionName},'installed',${skillVersion})`;
+              await tx`insert into allrice_personal_skill_versions
+                (id,organization_id,owner_id,installation_id,version,source,original_text,definition,definition_checksum)
+                values(${skillVersion},${organizationId},${ownerId},${installationId},1,${tx.json(
+                  {
+                    kind: 'attachment',
+                    objectId: randomUUID(),
+                    fileName: 'SKILL.md',
+                    originalChecksum: checksum,
+                    byteLength: Buffer.byteLength(originalText),
+                  },
+                )},${originalText},${tx.json(definition)},${runtimePolicyDigest(definition)})`;
+            });
+          } else {
+            expect(catalog.library).toHaveLength(1);
+            expect(catalog.library[0]!.name).toBe(collisionName);
+            expect(
+              catalog.library[0]!.bindings.map(
+                ({ instanceId }) => instanceId,
+              ).sort(),
+            ).toEqual(siblings.slice(0, size).sort());
+          }
+          expect(
+            builtins.find(({ name }) => name === collisionName)
+              ?.enabledEmployeeIds,
+          ).toEqual([anchor]);
+          expect(
+            builtins
+              .find(({ name }) => name !== collisionName)!
+              .enabledEmployeeIds.slice()
+              .sort(),
+          ).toEqual([anchor, ...siblings.slice(0, size)].sort());
+          previous = size;
+        }
+      } finally {
+        await closeCutover();
+      }
+    });
+
     it('measures the real skill and plugin panel reads and writes', async () => {
       const owner = await person();
       await release(owner);
@@ -753,6 +907,7 @@ suite(
         handle: Parameters<typeof measure>[2],
         shouldExpire: (query: string) => boolean,
         init?: RequestInit,
+        expectedStatus = 401,
       ) {
         const host = 'allrice-snow.bplabs.xyz';
         const origin = 'https://' + host;
@@ -805,7 +960,7 @@ suite(
               expired,
               `the signed Cookie for ${route} expired at the database boundary, HTTP ${response.status}: ${body}`,
             ).toBe(true);
-            expect(response.status).toBe(401);
+            expect(response.status).toBe(expectedStatus);
             return body;
           } finally {
             clock.mockRestore();
@@ -883,16 +1038,7 @@ suite(
       expect(
         await measure('general-skills', panel + '/skills', readEmployeeSkills),
       ).toHaveProperty('instanceId', panelEmployeeInstanceId);
-      const [cutover] = await f.db<{ id: string }[]>`
-        insert into allrice_settings(scope_type,key,value)
-        values('system','d_entry_account_cutover',${f.db.json({
-          cutoverId: randomUUID(),
-          fence: randomUUID(),
-          plan: 'a'.repeat(64),
-          generation: '1',
-          state: 'new-open',
-          activation: 'b'.repeat(64),
-        })}) returning id`;
+      const closeCutover = await openVocationalCutover();
       try {
         const path = panel + '/vocational-skills';
         const catalog = await measure(
@@ -904,6 +1050,53 @@ suite(
           'employee.instanceId',
           panelEmployeeInstanceId,
         );
+        const expiredPortal = await expirePortalDuring(
+          path,
+          readVocationalSkills,
+          (sql) => /select i\.\*,v\.version,v\.source,v\.definition/.test(sql),
+          undefined,
+          403, // The final read gate classifies a lost login as access loss.
+        );
+        const expiredLogin = await readDuringConcurrentChange(
+          path,
+          readVocationalSkills,
+          1,
+          (loginId) => f.db`update allrice_sessions
+            set expires_at=clock_timestamp() where id=${loginId}`,
+        );
+        expect(expiredLogin.status).toBe(403);
+        expect(expiredLogin.headers.get('x-allrice-panel-access-loss')).toBe(
+          'login',
+        );
+        for (const deniedCatalog of [
+          JSON.parse(expiredPortal),
+          await expiredLogin.json(),
+        ]) {
+          expect(deniedCatalog).not.toHaveProperty('employee');
+          expect(deniedCatalog).not.toHaveProperty('library');
+          expect(deniedCatalog).not.toHaveProperty('official');
+        }
+        const setRole = (role: 'admin' | 'viewer') =>
+          f.db`update allrice_memberships set role=${role}
+            where organization_id=${owner.context.organizationId}
+              and user_id=${owner.context.actor.id} and active`;
+        try {
+          const downgraded = await readDuringConcurrentChange(
+            path,
+            readVocationalSkills,
+            1,
+            () => setRole('viewer'),
+          );
+          expect(downgraded.status).toBe(200);
+          expect(await downgraded.json()).toMatchObject({
+            employee: {
+              instanceId: panelEmployeeInstanceId,
+              canInstall: false,
+            },
+          });
+        } finally {
+          await setRole('admin');
+        }
         const skill = OfficialSkillViewSchema.array()
           .parse(catalog.official)
           .find(({ state }) => state === 'uninstalled');
@@ -957,7 +1150,7 @@ suite(
           official: { state: 'uninstalled', revision: 4 },
         });
       } finally {
-        await f.db`delete from allrice_settings where id=${cutover!.id}`;
+        await closeCutover();
       }
       for (const [plugin, read, change] of [
         ['team-task', readTeamTaskPlugin, changeTeamTaskPlugin],
@@ -1306,15 +1499,29 @@ suite(
       otherToken: string,
     ) {
       const requests: { method: string; route: string }[] = [];
-      let resume!: () => void;
-      const resumed = new Promise<void>((resolve) => {
-        resume = resolve;
-      });
-      let requestHeld!: () => void;
-      const held = new Promise<void>((resolve) => {
-        requestHeld = resolve;
-      });
-      let holdCatalog = false;
+      let catalogGate:
+        | { entered(): void; released: Promise<void>; release(): void }
+        | undefined;
+      const holdCatalog = () => {
+        let markEntered!: () => void;
+        let resolveRelease!: () => void;
+        const entered = new Promise<void>((resolve) => {
+          markEntered = resolve;
+        });
+        const released = new Promise<void>((resolve) => {
+          resolveRelease = resolve;
+        });
+        const gate = {
+          entered: markEntered,
+          released,
+          release() {
+            if (catalogGate === gate) catalogGate = undefined;
+            resolveRelease();
+          },
+        };
+        catalogGate = gate;
+        return { entered, release: gate.release };
+      };
       let checkingNewLogin = false;
       let newLoginChecked!: () => void;
       let releaseNewLogin!: () => void;
@@ -1361,9 +1568,9 @@ suite(
             await releasedNewLogin;
           }
         }
-        if (holdCatalog && method === 'GET' && route === 'vocational-skills') {
-          requestHeld();
-          await resumed;
+        if (catalogGate && method === 'GET' && route === 'vocational-skills') {
+          catalogGate.entered();
+          await catalogGate.released;
         }
         await browserRoute.fulfill({ response: reply });
       });
@@ -1394,13 +1601,25 @@ suite(
         const queries: string[] = [];
         const debug = f.db.options.debug;
         f.db.options.debug = (_connection, sql) => queries.push(sql);
+        const skeleton = shelf.getByRole('status', {
+          name: '正在读取职业技能',
+        });
+        const cold = holdCatalog();
         try {
-          const [catalogRead] = await Promise.all([
-            replyFor('GET', '/vocational-skills'),
-            open(),
+          const catalogRead = replyFor('GET', '/vocational-skills');
+          await open();
+          await Promise.race([
+            cold.entered,
+            catalogRead.then(() => {
+              throw Error('The cold catalog response was not held');
+            }),
           ]);
-          expect(catalogRead.status()).toBe(200);
+          await skeleton.waitFor();
+          expect(await shelf.getByRole('article').count()).toBe(0);
+          cold.release();
+          expect((await catalogRead).status()).toBe(200);
         } finally {
+          cold.release();
           f.db.options.debug = debug;
         }
         const inventoryReads = queries.filter((sql) =>
@@ -1451,35 +1670,33 @@ suite(
         await close.click();
         await shelf.waitFor({ state: 'hidden' });
         await page.clock.setFixedTime(mark + 300_500);
-        holdCatalog = true;
+        const expired = holdCatalog();
         const revalidated = replyFor('GET', '/vocational-skills');
-        const reopened = replyFor('HEAD', '/vocational-skills');
         await open();
-        expect((await reopened).status()).toBe(204);
         await Promise.race([
-          held,
+          expired.entered,
           revalidated.then(() => {
-            throw Error('The catalog response was not held');
+            throw Error('The expired catalog response was not held');
           }),
         ]);
-        await skill.waitFor();
-        const warm = await skill.isVisible();
+        await skeleton.waitFor();
+        expect(await shelf.getByRole('article').count()).toBe(0);
         console.info(
           'EMPLOYEE_PANEL_BROWSER',
           JSON.stringify({
             phase: 'reopen-pending',
-            cachedContentVisible: warm,
+            cachedContentVisible: await skill.isVisible(),
             catalog: counts('GET', 'vocational-skills'),
             accessChecks: counts('HEAD', 'vocational-skills'),
           }),
         );
-        expect(warm).toBe(true);
+        expect(await skill.isVisible()).toBe(false);
         expect(counts('GET', 'vocational-skills')).toBe(2);
-        expect(counts('HEAD', 'vocational-skills')).toBe(1);
-        holdCatalog = false;
-        resume();
+        expect(counts('HEAD', 'vocational-skills')).toBe(0);
+        expired.release();
         expect((await revalidated).status()).toBe(200);
         await skill.waitFor();
+        expect(await skeleton.count()).toBe(0);
 
         const [team, subagentRead, brand] = await Promise.all([
           replyFor('GET', '/team-task-plugin'),
@@ -1574,6 +1791,7 @@ suite(
           const denied = replyFor('HEAD', '/vocational-skills');
           await open();
           await checkedNewLogin;
+          await skeleton.waitFor();
           expect(await shelf.getByRole('article').count()).toBe(0);
           releaseNewLogin();
           const reply = await denied;
@@ -1599,7 +1817,7 @@ suite(
           await replaceCookie(originalToken);
         }
       } finally {
-        resume();
+        catalogGate?.release();
         await page.clock.setFixedTime(Date.now());
         await page.unroute(shelfRoutes);
       }

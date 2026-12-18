@@ -210,7 +210,23 @@ export async function readVocationalSkills(
       vocationalManagedTools,
       request.signal,
     );
-    await scope.current();
+    const { context: current } = await scope.current();
+    // Reuse membership from the delivery-time Cookie read. A role downgrade
+    // cannot carry the earlier snapshot's writable projection into the UI.
+    const writable = current.memberships.some(
+      (membership) =>
+        membership.active &&
+        membership.userId === current.actor.id &&
+        membership.organizationId === current.organizationId &&
+        (membership.workspaceId === null ||
+          membership.workspaceId === current.workspaceId) &&
+        (membership.role === 'admin' || membership.role === 'member'),
+    );
+    if (!writable && data.employee.canInstall) {
+      data.employee.canInstall = false;
+      for (const skill of data.employee.personalSkills)
+        skill.canUninstall = false;
+    }
     return Response.json(data, { headers: workbenchFileHeaders });
   } catch (error) {
     return skillWriteError(error, 'read');

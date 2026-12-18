@@ -1,4 +1,9 @@
-import { Badge, Button, StatusNotice } from '@allrice/ui/workbench';
+import {
+  Badge,
+  Button,
+  CapabilityGrid,
+  StatusNotice,
+} from '@allrice/ui/workbench';
 import {
   IconAgentPresetOutlineRegular,
   IconChecklistOutlineRegular,
@@ -17,12 +22,12 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react';
 import {
   invalidateIndustryPackCache,
-  readScopedIndustryPacks,
-  subscribeIndustryPackChanges,
+  readVocationalIndustryPacks,
   updateMeIndustryPackEmployees,
 } from './employee-science-pack-http';
 import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
@@ -426,83 +431,114 @@ function mapPackToVocationalPackage(
   };
 }
 
+const noIndustryPacks: readonly MeIndustryPackView[] = [];
+
 export function useVocationalIndustryPacks({
   scope,
   scopeSignal,
   cache,
   refresh,
+  canManage,
 }: {
   scope: VocationalSkillScope;
   scopeSignal: AbortSignal;
   cache: VocationalPanelCache;
   refresh: number;
+  canManage: boolean;
 }) {
-  const [rawPacks, setRawPacks] = useState<readonly MeIndustryPackView[]>(
-    () =>
-      cache.get<readonly MeIndustryPackView[]>(scope, 'industry-packs') ?? [],
+  const subscribe = useCallback(
+    (listener: () => void) => cache.subscribeIndustry(scope, listener),
+    [cache, scope],
   );
-  const [loaded, setLoaded] = useState(
-    () => cache.get(scope, 'industry-packs') !== undefined,
+  const revision = useSyncExternalStore(subscribe, () =>
+    cache.industryRevision(scope),
   );
-  const [failed, setFailed] = useState<'retry' | 'error'>();
+  const refreshRevision = useSyncExternalStore(subscribe, () =>
+    cache.industryRefreshRevision(scope),
+  );
+  // Keep mounted controls on the confirmed cache value through revalidation.
+  // Eviction removes their snapshot without waiting for a React state update.
+  const cachedPacks = useSyncExternalStore(subscribe, () =>
+    cache.getIndustryPacks(scope),
+  );
+  const [view, setView] = useState<{
+    scope: VocationalSkillScope;
+    revision: number;
+    packs?: readonly MeIndustryPackView[];
+    failed?: 'retry' | 'error';
+  }>();
+  const current =
+    view?.scope === scope && view.revision === revision ? view : undefined;
+  const packs = scope.loginSessionId ? cachedPacks : current?.packs;
+  const rawPacks = packs ?? noIndustryPacks;
+  const failed = current?.failed;
   const [saving, setSaving] = useState(false);
-  const [reloadTick, setReloadTick] = useState(0);
-
-  useEffect(() => {
-    return subscribeIndustryPackChanges(() => {
-      cache.invalidate('industry-packs');
-      setReloadTick((value) => value + 1);
-    }, scopeSignal);
-  }, [cache, scopeSignal]);
 
   useEffect(() => {
     const read = new AbortController();
     const signal = AbortSignal.any([read.signal, scopeSignal]);
-    setFailed(undefined);
+    const revision = cache.industryRevision(scope);
+    const superseded = () =>
+      signal.aborted ||
+      cache.industryRefreshRevision(scope) !== refreshRevision ||
+      cache.blocked(scope);
+    setView((previous) =>
+      previous?.scope === scope &&
+      previous.revision === revision &&
+      previous.failed
+        ? { ...previous, failed: undefined }
+        : previous,
+    );
     void cache
-      .load(
-        scope,
-        'industry-packs',
-        signal,
-        async (active) => {
-          // VocationalPanelCache owns panel caching/invalidation; always bypass
-          // the separate 30s mention-scoped cache here so cache.reset() or
-          // cache.invalidate() always reads fresh server state.
-          const response = await readScopedIndustryPacks(scope, active, {
-            bypassCache: true,
-          });
-          return response.packs;
-        },
-        refresh > 0 || reloadTick > 0 ? { revalidate: true } : undefined,
+      .loadIndustryPacks(scope, signal, (active) =>
+        readVocationalIndustryPacks(scope, active),
       )
       .then(
-        (next) => {
-          if (signal.aborted) return;
-          setRawPacks(next);
-          setLoaded(true);
-          setFailed(undefined);
+        (packs) => {
+          if (!superseded() && cache.industryRevision(scope) === revision)
+            setView(
+              scope.loginSessionId ? undefined : { scope, revision, packs },
+            );
         },
         (error) => {
-          if (signal.aborted || cache.blocked(scope)) return;
-          if (error instanceof DOMException && error.name === 'AbortError') {
-            setLoaded(true);
-            setFailed('retry');
-            return;
-          }
-          if (!panelReadRetryable(error)) {
-            setRawPacks([]);
-            invalidateIndustryPackCache();
-          }
-          setLoaded(true);
-          setFailed(panelReadRetryable(error) ? 'retry' : 'error');
+          if (superseded()) return;
+          const retryable =
+            panelReadRetryable(error) ||
+            (error instanceof DOMException && error.name === 'AbortError');
+          if (!retryable) invalidateIndustryPackCache();
+          const failedRevision = cache.industryRevision(scope);
+          setView((previous) => ({
+            scope,
+            revision: failedRevision,
+            packs:
+              retryable &&
+              previous?.scope === scope &&
+              previous.revision === failedRevision
+                ? previous.packs
+                : undefined,
+            failed: retryable ? 'retry' : 'error',
+          }));
         },
       );
     return () => read.abort();
-  }, [cache, scope, scopeSignal, refresh, reloadTick]);
+  }, [cache, scope, scopeSignal, refresh, refreshRevision]);
 
   const packages = useMemo(
-    () => rawPacks.map(mapPackToVocationalPackage),
-    [rawPacks],
+    () =>
+      rawPacks.map((pack) =>
+        mapPackToVocationalPackage({
+          ...pack,
+          canManage: canManage && pack.canManage,
+        }),
+      ),
+    [canManage, rawPacks],
+  );
+  const projectionCurrent = useCallback(
+    () =>
+      !scopeSignal.aborted &&
+      cache.industryRevision(scope) === revision &&
+      (!scope.loginSessionId || cache.retainsIndustryPacks(scope, rawPacks)),
+    [cache, rawPacks, revision, scope, scopeSignal],
   );
 
   const setEmployees = useCallback(
@@ -513,10 +549,16 @@ export function useVocationalIndustryPacks({
       receipt?: EmployeeBindingReceipt,
     ): Promise<boolean> => {
       const target = rawPacks.find((pack) => pack.packId === packageId);
-      if (!target || !employeeIds.length) return false;
+      if (
+        !employeeIds.length ||
+        !canManage ||
+        !target?.canManage ||
+        !projectionCurrent()
+      )
+        return false;
       setSaving(true);
       try {
-        const result = await updateMeIndustryPackEmployees(
+        await updateMeIndustryPackEmployees(
           scope,
           target.packId,
           {
@@ -525,21 +567,15 @@ export function useVocationalIndustryPacks({
             expectedRevision: target.revision,
           },
           scopeSignal,
+          {
+            source: cache,
+            apply: (result) =>
+              !scopeSignal.aborted &&
+              cache.confirmIndustryEmployees(scope, revision, result),
+          },
         );
         if (scopeSignal.aborted) return false;
-        setRawPacks((previous) =>
-          previous.map((pack) =>
-            pack.packId === result.packId
-              ? {
-                  ...pack,
-                  revision: result.revision,
-                  employees: result.employees,
-                }
-              : pack,
-          ),
-        );
         for (const id of employeeIds) receipt?.(id);
-        cache.invalidate('industry-packs');
         return true;
       } catch (error) {
         if (!scopeSignal.aborted) {
@@ -548,12 +584,10 @@ export function useVocationalIndustryPacks({
           if (accessLoss !== undefined || status === 401 || status === 410) {
             cache.readFailed(scope, 'industry-packs', error);
           } else if (status === 409 || status === 403 || status === 404) {
-            // Company disabled the pack (409 PACK_NOT_ENABLED), revision changed (409),
-            // or targeted employee changed: refresh industry packs cleanly without
-            // locking unrelated Vocational Center tabs.
+            // A refusal makes the previous package or employee projection stale.
             invalidateIndustryPackCache();
-            cache.invalidate('industry-packs');
-            setReloadTick((value) => value + 1);
+            if (cache.industryRevision(scope) === revision)
+              cache.invalidate('industry-packs');
           }
         }
         return false;
@@ -561,21 +595,29 @@ export function useVocationalIndustryPacks({
         if (!scopeSignal.aborted) setSaving(false);
       }
     },
-    [cache, rawPacks, scope, scopeSignal],
+    [
+      cache,
+      canManage,
+      projectionCurrent,
+      rawPacks,
+      revision,
+      scope,
+      scopeSignal,
+    ],
   );
 
   const retry = useCallback(() => {
     invalidateIndustryPackCache();
     cache.invalidate('industry-packs');
-    setReloadTick((value) => value + 1);
   }, [cache]);
 
   return {
     packages,
-    loading: !loaded && !failed,
+    loading: packs === undefined && !failed,
     failed,
     saving,
     retry,
+    projectionCurrent,
     setEmployees,
   };
 }
@@ -601,6 +643,51 @@ function memberIcon(kind: IndustryMemberKind) {
   return <IconSkillOutlineRegular size={16} />;
 }
 
+export function VocationalCatalogSkeleton({ label }: { label: string }) {
+  return (
+    <div
+      role="status"
+      aria-label={label}
+      aria-busy="true"
+      data-slot="vocational-catalog-skeleton"
+    >
+      <div aria-hidden="true" className={css.directory}>
+        <div className={css.skeletonFilters}>
+          {[0, 1, 2, 3].map((row) => (
+            <div key={row} className={css.skeletonFilter}>
+              <span />
+              <span />
+            </div>
+          ))}
+        </div>
+        <div className={css.categoryContent}>
+          <div className={css.groupHeading}>
+            <span className={css.skeletonHeading} />
+          </div>
+          <CapabilityGrid className={css.catalogGrid}>
+            {[0, 1, 2].map((card) => (
+              <span key={card} className={css.skeletonCard}>
+                <span className={css.skeletonCardRow}>
+                  <span className={css.skeletonIcon} />
+                  <span className={css.skeletonTitle} />
+                </span>
+                <span className={css.skeletonDescription}>
+                  <span />
+                  <span />
+                </span>
+                <span className={css.skeletonCardRow}>
+                  <span className={css.skeletonMeta} />
+                  <span className={css.skeletonAction} />
+                </span>
+              </span>
+            ))}
+          </CapabilityGrid>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 export function EmployeeVocationalIndustry({
   packages,
   initialPackId,
@@ -611,6 +698,7 @@ export function EmployeeVocationalIndustry({
   saving,
   onRetry,
   stageDraft,
+  projectionCurrent,
   setEmployees,
 }: {
   packages: readonly VocationalIndustryPackage[];
@@ -622,6 +710,7 @@ export function EmployeeVocationalIndustry({
   saving?: boolean;
   onRetry?(): void;
   stageDraft?(text: string): boolean;
+  projectionCurrent?(): boolean;
   setEmployees?(
     packageId: string,
     employeeIds: readonly string[],
@@ -640,13 +729,8 @@ export function EmployeeVocationalIndustry({
   const [saveFailed, setSaveFailed] = useState<string>();
   const opener = useRef<HTMLElement | null>(null);
 
-  if (loading && !packages.length) {
-    return (
-      <p role="status" className={css.empty}>
-        正在读取行业解决方案…
-      </p>
-    );
-  }
+  if (loading && !packages.length)
+    return <VocationalCatalogSkeleton label="正在读取行业解决方案" />;
   if (failed && !packages.length) {
     return (
       <div className={css.empty}>
@@ -683,7 +767,13 @@ export function EmployeeVocationalIndustry({
   }
 
   function applyDraft(text: string) {
-    if (draftUnavailable || !selectedPack || !detail) return;
+    if (
+      draftUnavailable ||
+      !selectedPack ||
+      !detail ||
+      projectionCurrent?.() === false
+    )
+      return;
     const prompt = industryDraftPrompt(selectedPack, detail, text);
     if (stageDraft?.(prompt)) {
       setDraftNotice(undefined);

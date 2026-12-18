@@ -15,6 +15,7 @@ import {
 } from './employee-vocational-skills-http';
 
 export const industryPackChangedEvent = 'allrice:industry-pack-changed';
+const industryPackChangeOrigins = new WeakMap<Event, object>();
 
 export type SciencePackClientScope = Readonly<{
   organizationId: string;
@@ -23,6 +24,25 @@ export type SciencePackClientScope = Readonly<{
   employeeInstanceId: string;
   loginSessionId?: string;
 }>;
+
+type IndustryPackReadObserver = (
+  scope: SciencePackClientScope,
+  packs: readonly MeIndustryPackView[] | undefined,
+) => void;
+
+const industryPackReadObservers = new Set<IndustryPackReadObserver>();
+
+export function observeIndustryPackReads(observer: IndustryPackReadObserver) {
+  industryPackReadObservers.add(observer);
+  return () => industryPackReadObservers.delete(observer);
+}
+
+function publishIndustryPackRead(
+  scope: SciencePackClientScope,
+  packs?: readonly MeIndustryPackView[],
+) {
+  for (const observer of industryPackReadObservers) observer(scope, packs);
+}
 
 export type SciencePackScopeKey =
   `${string}:${string}:${string}:${string}:${string}`;
@@ -266,6 +286,7 @@ export async function readIndustryPackCatalog(
   scope: SciencePackClientScope,
   signal: AbortSignal,
   assertCurrent = () => signal.throwIfAborted(),
+  publish = true,
 ): Promise<MeIndustryPacksResponse> {
   assertCurrent();
   const query = new URLSearchParams({ workspaceId: scope.workspaceId });
@@ -281,6 +302,7 @@ export async function readIndustryPackCatalog(
     response.headers.get('x-allrice-panel-access-loss') !== null
   ) {
     recordScopeAccessLoss(scope, response);
+    if (publish) publishIndustryPackRead(scope);
     throw vocationalRequestError(response);
   }
   if (!response.ok) throw vocationalRequestError(response);
@@ -296,7 +318,58 @@ export async function readIndustryPackCatalog(
     });
     throw new VocationalSkillRequestError(403, 'workspace');
   }
+  if (publish) publishIndustryPackRead(scope, parsed.packs);
   return parsed;
+}
+
+/** The vocational panel owns its scope and in-flight reads. */
+export async function readVocationalIndustryPacks(
+  scope: SciencePackClientScope,
+  signal: AbortSignal,
+): Promise<readonly MeIndustryPackView[]> {
+  const mentionWorkspace = sciencePackScopeKey({
+    ...scope,
+    employeeInstanceId: '',
+  });
+  try {
+    const { packs } = await readIndustryPackCatalog(
+      scope,
+      signal,
+      undefined,
+      false,
+    );
+    signal.throwIfAborted();
+    const queryScope = openIndustryPackQueryScope(scope);
+    const mirrored = queryScope?.signal.aborted
+      ? undefined
+      : queryScope?.getData<CachedEntry>('industry-packs');
+    const current = currentScope ? cachedEntries.get(currentScope) : undefined;
+    const retired = (key: SciencePackScopeKey | null | undefined) =>
+      key?.startsWith(mentionWorkspace) === true &&
+      !findEnabledSciencePack(packs, key.slice(mentionWorkspace.length));
+    if (
+      (inflight.size > 0 && retired(currentScope)) ||
+      [current, mirrored].some(
+        (entry) =>
+          entry &&
+          retired(entry.scope) &&
+          findEnabledSciencePack(
+            entry.value.packs,
+            entry.scope.slice(mentionWorkspace.length),
+          ),
+      )
+    )
+      invalidateIndustryPackCache();
+    return packs;
+  } catch (error) {
+    if (
+      currentScope?.startsWith(mentionWorkspace) &&
+      error instanceof VocationalSkillRequestError &&
+      ([401, 403, 404].includes(error.status) || error.panelAccessLoss)
+    )
+      invalidateIndustryPackCache();
+    throw error;
+  }
 }
 
 /**
@@ -306,7 +379,10 @@ export async function readIndustryPackCatalog(
 export async function readScopedIndustryPacks(
   scope: SciencePackClientScope,
   signal: AbortSignal,
-  options?: { bypassCache?: boolean; authorizationAttempt?: AbortSignal },
+  options?: {
+    bypassCache?: boolean;
+    authorizationAttempt?: AbortSignal;
+  },
 ): Promise<MeIndustryPacksResponse> {
   signal.throwIfAborted();
   const key = sciencePackScopeKey(scope);
@@ -421,6 +497,10 @@ export async function updateMeIndustryPackEmployees(
     expectedRevision?: number;
   },
   signal: AbortSignal,
+  confirmation?: {
+    source: object;
+    apply(result: UpdateIndustryPackEmployeesResponse): boolean;
+  },
 ): Promise<UpdateIndustryPackEmployeesResponse> {
   signal.throwIfAborted();
   // Bump writeEpoch immediately so any in-flight slow GET started before this
@@ -455,7 +535,12 @@ export async function updateMeIndustryPackEmployees(
   ) {
     recordScopeAccessLoss(scope, response);
     switchIndustryPackScope(null);
+    publishIndustryPackRead(scope);
     throw vocationalRequestError(response);
+  }
+  if (response.status === 409) {
+    invalidateIndustryPackCache();
+    publishIndustryPackRead(scope);
   }
   if (!response.ok) throw vocationalRequestError(response);
   const parsed = UpdateIndustryPackEmployeesResponseSchema.parse(
@@ -473,31 +558,49 @@ export async function updateMeIndustryPackEmployees(
     throw new VocationalSkillRequestError(403, 'workspace');
   }
   invalidateIndustryPackCache();
-  notifyIndustryPackChanged({
-    organizationId: scope.organizationId,
-    workspaceId: scope.workspaceId,
-    personId: scope.personId,
-    packId,
-  });
+  let source: object | undefined;
+  try {
+    if (confirmation?.apply(parsed)) source = confirmation.source;
+  } finally {
+    notifyIndustryPackChanged(
+      {
+        organizationId: scope.organizationId,
+        workspaceId: scope.workspaceId,
+        personId: scope.personId,
+        packId,
+      },
+      source,
+    );
+  }
   return parsed;
 }
 
-export function notifyIndustryPackChanged(detail: {
-  organizationId: string;
-  workspaceId: string;
-  personId: string;
-  packId: IndustryPackId;
-}) {
+export function notifyIndustryPackChanged(
+  detail: {
+    organizationId: string;
+    workspaceId: string;
+    personId: string;
+    packId: IndustryPackId;
+  },
+  source?: object,
+) {
   if (typeof window === 'undefined') return;
-  window.dispatchEvent(new CustomEvent(industryPackChangedEvent, { detail }));
+  const event = new CustomEvent(industryPackChangedEvent, { detail });
+  if (source) industryPackChangeOrigins.set(event, source);
+  try {
+    window.dispatchEvent(event);
+  } finally {
+    industryPackChangeOrigins.delete(event);
+  }
 }
 
 export function subscribeIndustryPackChanges(
-  listener: () => void,
+  listener: (source?: object) => void,
   signal?: AbortSignal,
 ) {
   if (typeof window === 'undefined') return () => undefined;
-  const handler = () => listener();
+  const handler = (event: Event) =>
+    listener(industryPackChangeOrigins.get(event));
   window.addEventListener(industryPackChangedEvent, handler, { signal });
   return () => window.removeEventListener(industryPackChangedEvent, handler);
 }
