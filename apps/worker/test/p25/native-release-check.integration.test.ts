@@ -1160,6 +1160,17 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
             'native_history_receipt',
           );
           await db`update allrice_d_entry_task_queue set native_attempt_id=${promptScope} where id=${ordinary}`;
+          await db`update allrice_d_entry_task_queue set workspace_id=${randomUUID()}
+            where id=${ordinary}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_scope',
+          );
+          await db`update allrice_d_entry_task_queue set workspace_id=${f.workspace},organization_id=${randomUUID()}
+            where id=${ordinary}`;
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'native_history_scope',
+          );
+          await db`update allrice_d_entry_task_queue set organization_id=${f.org} where id=${ordinary}`;
 
           const steerRequest = randomUUID();
           const steerMessage = (steerTargetMessageId: string) =>

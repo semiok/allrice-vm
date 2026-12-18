@@ -84,10 +84,22 @@ type DEntrySession =
 
 const receiptId = z.string().min(1);
 const receiptCursor = z.int().nonnegative();
+const receiptOwner = z.object({ organizationId: z.uuid(), personId: z.uuid() });
+const queueOwner = receiptOwner.extend({
+  workspaceId: z.uuid(),
+  employeeInstanceId: z.uuid(),
+  threadId: z.uuid(),
+});
 const receiptSchema = z.discriminatedUnion('kind', [
-  z.object({ kind: z.literal('fence'), id: receiptId, cursor: receiptCursor }),
+  z.object({
+    kind: z.literal('fence'),
+    id: receiptId,
+    cursor: receiptCursor,
+    owner: receiptOwner,
+  }),
   z.object({
     kind: z.literal('queue'),
+    owner: queueOwner,
     id: receiptId,
     cursor: receiptCursor,
     source: z.enum(['prompt', 'schedule', 'delegation']),
@@ -96,6 +108,7 @@ const receiptSchema = z.discriminatedUnion('kind', [
   }),
   z.object({
     kind: z.literal('steer'),
+    owner: queueOwner,
     id: receiptId,
     cursor: receiptCursor,
     requestId: receiptId,
@@ -104,6 +117,7 @@ const receiptSchema = z.discriminatedUnion('kind', [
   }),
   z.object({
     kind: z.literal('goal'),
+    owner: queueOwner,
     executionId: z.uuid(),
     round: DEntryGoalRoundReceiptSchema,
   }),
@@ -117,6 +131,19 @@ function checkNativeReceipts(
   if (!session.receipts.length) return;
   const parsed = z.array(receiptSchema).safeParse(session.receipts);
   if (!parsed.success) throw Error('native_history_receipt');
+  if (
+    parsed.data.some(
+      ({ owner }) =>
+        owner.organizationId !== session.organizationId ||
+        owner.personId !== session.personId ||
+        ('workspaceId' in owner &&
+          (session.parentNativeSessionId !== null ||
+            owner.workspaceId !== session.workspaceId ||
+            owner.employeeInstanceId !== session.employeeInstanceId ||
+            owner.threadId !== session.threadId)),
+    )
+  )
+    throw Error('native_history_scope');
   const goals = new Map<string, number>();
   const own = events.slice(inheritedEventCount);
   for (const fact of parsed.data) {

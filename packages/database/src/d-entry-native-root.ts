@@ -499,21 +499,25 @@ export async function inspectDEntryNativeSessions(
   hasExecutionFences: boolean,
   hasTaskQueue: boolean,
 ) {
+  const queueOwner = tx`jsonb_build_object('organizationId',q.organization_id,'personId',q.person_id,
+    'workspaceId',q.workspace_id,'employeeInstanceId',q.employee_instance_id,'threadId',q.thread_id)`;
   const accepted = [
     ...(hasExecutionFences
       ? [
           tx`
-      select vm_id,organization_id,person_id,native_session_id,
-        jsonb_build_object('kind','fence','id',message_id,'cursor',greatest(cursor,recovery_cursor)) as fact
+      select vm_id,native_session_id,
+        jsonb_build_object('kind','fence','id',message_id,'cursor',greatest(cursor,recovery_cursor),
+          'owner',jsonb_build_object('organizationId',organization_id,'personId',person_id)) as fact
       from allrice_d_entry_account_execution_fences where message_id is not null`,
         ]
       : []),
     ...(hasTaskQueue
       ? [
           tx`
-      select q.vm_id,q.organization_id,q.person_id,q.native_session_id,
+      select q.vm_id,q.native_session_id,
         jsonb_build_object('kind',case when q.input ? 'steeredInto' then 'steer' else 'queue' end,
           'id',q.native_message_id,'cursor',q.native_cursor,
+          'owner',${queueOwner},
           'source',q.source,'requestId',q.request_id,
           'scopeId',case when q.input ? 'steeredInto'
             or (q.source='prompt' and q.native_operation='dispatch') then q.native_attempt_id::text
@@ -532,8 +536,8 @@ export async function inspectDEntryNativeSessions(
         and target.native_session_id=q.native_session_id
       where q.native_message_id is not null and q.source<>'goal'
       union all
-      select q.vm_id,q.organization_id,q.person_id,q.native_session_id,
-        jsonb_build_object('kind','goal','executionId',q.id,'round',r.value) as fact
+      select q.vm_id,q.native_session_id,
+        jsonb_build_object('kind','goal','executionId',q.id,'round',r.value,'owner',${queueOwner}) as fact
       from allrice_d_entry_task_queue q
       cross join lateral jsonb_array_elements(case
         when jsonb_typeof(q.input#>'{goal,rounds}')='array' then q.input#>'{goal,rounds}'
@@ -544,11 +548,10 @@ export async function inspectDEntryNativeSessions(
   ];
   const receipts = accepted.length
     ? tx`left join (
-    select vm_id,organization_id,person_id,native_session_id,jsonb_agg(fact order by fact) as receipts
+    select vm_id,native_session_id,jsonb_agg(fact order by fact) as receipts
     from (${accepted[0]!}${accepted[1] ? tx` union all ${accepted[1]}` : tx``}) accepted
-    group by vm_id,organization_id,person_id,native_session_id
-  ) f on f.vm_id=n.vm_id and f.organization_id=n.organization_id and f.person_id=n.person_id
-    and f.native_session_id=n.native_session_id`
+    group by vm_id,native_session_id
+  ) f on f.vm_id=n.vm_id and f.native_session_id=n.native_session_id`
     : tx``;
   const rows = await tx<
     (DEntryEmployeeOriginRow & {
