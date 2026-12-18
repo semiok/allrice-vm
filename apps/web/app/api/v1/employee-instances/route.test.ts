@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { RequestContext } from '@allrice/contracts';
+import type * as Database from '@allrice/database';
 import { beforeEach, expect, it, vi } from 'vitest';
 import { GET } from './route';
 
@@ -8,7 +9,7 @@ vi.mock('../../../../lib/identity/session', () => ({
   getRequestContext: ports.context,
 }));
 vi.mock('@allrice/database', async (original) => ({
-  ...(await original<typeof import('@allrice/database')>()),
+  ...(await original<typeof Database>()),
   listHistoricalEmployeeInstances: ports.history,
 }));
 

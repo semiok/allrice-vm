@@ -182,6 +182,7 @@ type SessionListRead = {
   filter: string | null;
   login?: string;
 };
+type HeldReply = () => Promise<ReturnType<typeof json> | undefined>;
 function extraSessions(n: number, count: number) {
   return Array.from({ length: count }, (_, index) => ({
     ...session(n),
@@ -353,12 +354,14 @@ suite('U1 employee archive lifecycle', () => {
       blockedWrites: [] as string[],
       errors: [] as string[],
       historyReads: [] as string[],
+      heldHistory: undefined as Promise<void> | undefined,
       failWrite: false,
       restoreQuotaFull: false,
       dropReceipt: false,
       failReadback: false,
       heldWrite: options.holdWrite ? writeGate.promise : null,
       selectedReads: 0,
+      employeeReply: undefined as HeldReply | undefined,
       sessionTitles: new Map<string, string>(),
       sessionArchived: options.sessionArchived ?? false,
       failArchivedSessions: options.failArchivedSessions ?? false,
@@ -371,6 +374,7 @@ suite('U1 employee archive lifecycle', () => {
           ) => Promise<ReturnType<typeof json> | undefined>)
         | undefined,
       sessionWrites: [] as unknown[],
+      sessionWriteReply: undefined as HeldReply | undefined,
       unsupported: [] as string[],
     };
     const flowName = '流程哥';
@@ -582,6 +586,8 @@ suite('U1 employee archive lifecycle', () => {
                 ),
           );
         state.selectedReads++;
+        const reply = await state.employeeReply?.();
+        if (reply) return route.fulfill(reply);
         if (state.failReadback)
           return route.fulfill(
             json({ error: { message: '读取暂不可用。' } }, 503),
@@ -590,6 +596,7 @@ suite('U1 employee archive lifecycle', () => {
       }
       if (path === '/api/v1/employee-instances' && request.method() === 'GET') {
         state.historyReads.push(url.searchParams.get('beforeId') ?? 'first');
+        await state.heldHistory;
         const first = options.paginate && !url.searchParams.has('beforeId');
         const instances = first
           ? [state.instances[0]!]
@@ -730,6 +737,8 @@ suite('U1 employee archive lifecycle', () => {
         expect(url.searchParams.get('entry')).toBe('4.0');
         expect(url.searchParams.get('employeeInstanceId')).toBe(id(17));
         state.sessionWrites.push(body);
+        const reply = await state.sessionWriteReply?.();
+        if (reply) return route.fulfill(reply);
         if (body && typeof body === 'object' && 'archived' in body) {
           state.sessionArchived = body.archived === true;
           return route.fulfill(json({ session: currentSession(17) }));
@@ -797,12 +806,20 @@ suite('U1 employee archive lifecycle', () => {
         .click();
       return page.getByRole('dialog', { name: '已归档', exact: true });
     };
+    const restoreSession = async (dialog: Locator) => {
+      await dialog.getByRole('tab', { name: '对话', exact: true }).click();
+      const row = dialog.locator(`[data-row-key="session:${id(1)}"]`);
+      await row.hover();
+      await row.locator('button[aria-label]').last().click();
+      await page.getByText('恢复对话', { exact: true }).click();
+    };
     return {
       page,
       state,
       openDetails,
       begin,
       openArchive,
+      restoreSession,
       releaseWrite: writeGate.release,
       close: async () => {
         writeGate.release();
@@ -1472,6 +1489,245 @@ suite('U1 employee archive lifecycle', () => {
       expect(await dialog.getByRole('tree').count()).toBe(0);
       expect(f.state.sessionReads).toHaveLength(2);
     } finally {
+      await f.close();
+    }
+  });
+
+  it.each([false, true])(
+    'keeps scoped pagination contiguous when focus overlaps a third page (head changed: %s)',
+    async (headChanged) => {
+      const f = await fixture({ archived: true, sessionPageSize: 5 });
+      const thirdPage = gate();
+      try {
+        f.state.extraSessions = extraSessions(17, 14);
+        const dialog = await f.openArchive();
+        await dialog
+          .getByRole('button', { name: '查看对话', exact: true })
+          .click();
+        const second = dialog.getByText('员工 17 的归档会话 7', {
+          exact: true,
+        });
+        const third = dialog.getByText('员工 17 的归档会话 12', {
+          exact: true,
+        });
+        const more = dialog.getByRole('button', {
+          name: /展开其余|展开更多会话/,
+        });
+        await more.click();
+        await second.waitFor();
+        f.state.sessionReply = async ({ cursor }) => {
+          if (cursor === '10') await thirdPage.promise;
+          return undefined;
+        };
+        await more.click();
+        await expect.poll(() => f.state.sessionReads.at(-1)?.cursor).toBe('10');
+        if (headChanged)
+          f.state.extraSessions.unshift({
+            ...extraSessions(17, 1)[0]!,
+            id: id(8000),
+            title: '新归档的对话',
+          });
+        const settled = (cursor: string | null) =>
+          f.page.waitForResponse((response) => {
+            const url = new URL(response.url());
+            return (
+              url.pathname === '/api/v1/sessions' &&
+              url.searchParams.get('cursor') === cursor
+            );
+          });
+        const refresh = settled(null);
+        await f.page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await (await refresh).finished();
+        if (headChanged)
+          await dialog.getByText('新归档的对话', { exact: true }).waitFor();
+        const older = settled('10');
+        thirdPage.release();
+        await (await older).finished();
+        if (headChanged) {
+          await f.page.evaluate(
+            () =>
+              new Promise<void>((done) =>
+                requestAnimationFrame(() =>
+                  requestAnimationFrame(() => done()),
+                ),
+              ),
+          );
+          expect(await third.count()).toBe(0);
+          await more.click();
+          await expect
+            .poll(() => f.state.sessionReads.at(-1)?.cursor)
+            .toBe('5');
+        } else {
+          await third.waitFor();
+        }
+        await second.waitFor();
+        expect(
+          f.state.sessionReads.filter((read) => !read.cursor),
+        ).toHaveLength(2);
+      } finally {
+        thirdPage.release();
+        await f.close();
+      }
+    },
+  );
+
+  it.each([403, 404])(
+    'aborts employee history when the restore read is denied with %i',
+    async (status) => {
+      const f = await fixture({ archived: true });
+      const stale = gate();
+      const target = gate();
+      try {
+        const dialog = await f.openArchive();
+        const restore = dialog.getByRole('button', {
+          name: '恢复员工',
+          exact: true,
+        });
+        await restore.waitFor();
+        f.state.employeeReply = async () => {
+          await target.promise;
+          return json({}, status);
+        };
+        await restore.click();
+        await expect.poll(() => f.state.selectedReads).toBe(1);
+        f.state.heldHistory = stale.promise;
+        await f.page.evaluate(() => window.dispatchEvent(new Event('focus')));
+        await expect.poll(() => f.state.historyReads.length).toBe(2);
+        const aborted = f.page.waitForEvent('requestfailed', {
+          predicate: (request) =>
+            new URL(request.url()).pathname === '/api/v1/employee-instances',
+          timeout: 4000,
+        });
+        target.release();
+        await dialog.getByRole('alert').waitFor();
+        expect((await aborted).failure()?.errorText).toContain('ERR_ABORTED');
+        stale.release();
+        expect(await restore.count()).toBe(0);
+        expect(
+          await dialog
+            .getByRole('heading', { name: '流程哥', exact: true })
+            .count(),
+        ).toBe(0);
+        expect(f.state.writes).toEqual([]);
+      } finally {
+        target.release();
+        stale.release();
+        await f.close();
+      }
+    },
+  );
+
+  it.each([200, 403, 404])(
+    'fences a pending restore response (%i) across closing and reopening the archive',
+    async (status) => {
+      const f = await fixture({ sessionArchived: true });
+      const write = gate();
+      const stale = gate();
+      try {
+        let dialog = await f.openArchive();
+        f.state.sessionWriteReply = async () => {
+          await write.promise;
+          return status === 200 ? undefined : json({}, status);
+        };
+        await f.restoreSession(dialog);
+        await expect.poll(() => f.state.sessionWrites.length).toBe(1);
+        await dialog
+          .getByRole('button', { name: '关闭归档', exact: true })
+          .click();
+        await dialog.waitFor({ state: 'hidden' });
+        dialog = await f.openArchive();
+        expect(
+          await dialog
+            .getByRole('tab', { name: '员工', exact: true })
+            .getAttribute('aria-selected'),
+        ).toBe('true');
+        const patch = f.page.waitForResponse(
+          (response) =>
+            response.request().method() === 'PATCH' &&
+            new URL(response.url()).pathname === `/api/v1/sessions/${id(1)}`,
+        );
+        if (status === 200) {
+          write.release();
+          await (await patch).finished();
+          await f.page.evaluate(
+            () =>
+              new Promise<void>((done) =>
+                requestAnimationFrame(() =>
+                  requestAnimationFrame(() => done()),
+                ),
+              ),
+          );
+          expect(f.state.sessionReads).toHaveLength(1);
+        } else {
+          f.state.sessionReply = async () => {
+            await stale.promise;
+            return undefined;
+          };
+          await dialog.getByRole('tab', { name: '对话', exact: true }).click();
+          await expect.poll(() => f.state.sessionReads.length).toBe(2);
+          const aborted = f.page.waitForEvent('requestfailed', {
+            predicate: (request) =>
+              new URL(request.url()).pathname === '/api/v1/sessions',
+            timeout: 4000,
+          });
+          write.release();
+          expect((await patch).status()).toBe(status);
+          await dialog.getByRole('alert').waitFor();
+          expect((await aborted).failure()?.errorText).toContain('ERR_ABORTED');
+          stale.release();
+          expect(await dialog.getByRole('tree').count()).toBe(0);
+        }
+      } finally {
+        write.release();
+        stale.release();
+        await f.close();
+      }
+    },
+  );
+
+  it('lets the employee-specific tab read finish when the previous tab write succeeds', async () => {
+    const f = await fixture({ archived: true, sessionArchived: true });
+    const write = gate();
+    const next = gate();
+    try {
+      const dialog = await f.openArchive();
+      f.state.sessionWriteReply = async () => {
+        await write.promise;
+        return undefined;
+      };
+      await f.restoreSession(dialog);
+      await expect.poll(() => f.state.sessionWrites.length).toBe(1);
+      await dialog.getByRole('tab', { name: '员工', exact: true }).click();
+      f.state.sessionReply = async () => {
+        await next.promise;
+        return undefined;
+      };
+      await dialog
+        .getByRole('button', { name: '查看对话', exact: true })
+        .click();
+      await expect.poll(() => f.state.sessionReads.length).toBe(2);
+      const patch = f.page.waitForResponse(
+        (response) =>
+          response.request().method() === 'PATCH' &&
+          new URL(response.url()).pathname === `/api/v1/sessions/${id(1)}`,
+      );
+      write.release();
+      await (await patch).finished();
+      await f.page.evaluate(
+        () =>
+          new Promise<void>((done) =>
+            requestAnimationFrame(() => requestAnimationFrame(() => done())),
+          ),
+      );
+      next.release();
+      await dialog.getByText('保留的员工旧对话', { exact: true }).waitFor();
+      expect(f.state.sessionReads).toEqual([
+        { employeeId: null, cursor: null, filter: 'only' },
+        { employeeId: id(17), cursor: null, filter: 'true' },
+      ]);
+    } finally {
+      write.release();
+      next.release();
       await f.close();
     }
   });

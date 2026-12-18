@@ -1,6 +1,7 @@
 'use client';
 
 import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
+import { requestFailureMessage } from '../../lib/chatflow/request-failure';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   EmployeeInstanceLifecycleInputSchema,
@@ -11,7 +12,7 @@ import {
   type EmployeeInstance,
 } from '@allrice/contracts';
 import type { Workspace } from './chatflow-types';
-import { readJson } from './chatflow-utils';
+import { readJson, requireChatflowSignIn } from './chatflow-utils';
 
 type LifecycleInput = ReturnType<
   typeof EmployeeInstanceLifecycleInputSchema.parse
@@ -37,6 +38,12 @@ class InstanceReadError extends Error {
       cause instanceof Error ? cause.message : '归档列表读取失败，请重试。',
     );
   }
+}
+
+function accessDenied(cause: unknown) {
+  return (
+    cause instanceof InstanceReadError && [401, 403, 404].includes(cause.status)
+  );
 }
 
 // Only the HTTP envelope is unpacked here. Domain fields always pass through
@@ -155,7 +162,32 @@ export function useEmployeeArchive({
   const [mutation, setMutation] = useState<Mutation>();
   const write = useRef<AbortController | null>(null);
   const historyRead = useRef<AbortController | null>(null);
+  const previewRead = useRef<AbortController | null>(null);
   const requests = useRef(new Map<string, LifecycleInput>());
+
+  const revokeReads = useCallback(
+    (error: string) => {
+      historyRead.current?.abort();
+      historyRead.current = null;
+      previewRead.current?.abort();
+      previewRead.current = null;
+      setPage({ scope, instances: [], loading: false, denied: true, error });
+      setSelected(undefined);
+    },
+    [scope],
+  );
+
+  const requireReadAccess = useCallback(
+    (response: Response, onAuthenticationRequired?: () => void) => {
+      if (![401, 403, 404].includes(response.status)) return;
+      const message = requestFailureMessage({ status: response.status });
+      revokeReads(message);
+      if (response.status === 401)
+        (onAuthenticationRequired ?? requireChatflowSignIn)();
+      throw new InstanceReadError(response.status, new Error(message));
+    },
+    [revokeReads],
+  );
 
   const validate = useCallback(
     (value: unknown, id?: string) => {
@@ -181,6 +213,7 @@ export function useEmployeeArchive({
       signal.throwIfAborted();
       if (currentScope.current !== scope)
         throw new DOMException('Employee scope changed', 'AbortError');
+      requireReadAccess(response, ports.onAuthenticationRequired);
       try {
         return validate(
           field(
@@ -195,7 +228,7 @@ export function useEmployeeArchive({
         throw new InstanceReadError(response.status, cause);
       }
     },
-    [workspaceId, validate, scope],
+    [workspaceId, validate, scope, requireReadAccess],
   );
   const remember = useCallback(
     (instance: EmployeeInstance) => {
@@ -288,6 +321,8 @@ export function useEmployeeArchive({
               },
             );
             if (currentScope.current !== scope) controller.abort();
+            controller.signal.throwIfAborted();
+            requireReadAccess(response, ports.onAuthenticationRequired);
             return response;
           },
           validate,
@@ -320,25 +355,15 @@ export function useEmployeeArchive({
           : old,
       );
     })()
-      .catch((cause: unknown) => {
-        if (!controller.signal.aborted && currentScope.current === scope)
-          setPage((old) => ({
-            scope,
-            instances:
-              old?.scope === scope &&
-              !(
-                cause instanceof InstanceReadError &&
-                [401, 403, 404].includes(cause.status)
-              )
-                ? old.instances
-                : [],
-            loading: false,
-            error: '归档列表读取失败，请重试。',
-            denied:
-              (cause instanceof InstanceReadError &&
-                [401, 403, 404].includes(cause.status)) ||
-              (old?.scope === scope && old.denied),
-          }));
+      .catch(() => {
+        if (controller.signal.aborted || currentScope.current !== scope) return;
+        setPage((old) => ({
+          scope,
+          instances: old?.scope === scope ? old.instances : [],
+          loading: false,
+          error: '归档列表读取失败，请重试。',
+          denied: old?.scope === scope && old.denied,
+        }));
       })
       .finally(() => {
         if (historyRead.current === controller) historyRead.current = null;
@@ -355,11 +380,13 @@ export function useEmployeeArchive({
     scope,
     revision,
     validate,
+    requireReadAccess,
   ]);
 
   useEffect(() => {
     if (!selectedInstanceId || !ownerId) return;
     const controller = new AbortController();
+    previewRead.current = controller;
     void readInstance(selectedInstanceId, controller.signal)
       .then((instance) => {
         if (!controller.signal.aborted && currentScope.current === scope) {
@@ -374,22 +401,24 @@ export function useEmployeeArchive({
         }
       })
       .catch((cause: unknown) => {
-        if (!controller.signal.aborted && currentScope.current === scope)
-          setSelected((old) =>
-            old?.key === selectedKey &&
-            old.instance &&
-            (!(cause instanceof InstanceReadError) || cause.status >= 500)
-              ? old
-              : {
-                  key: selectedKey,
-                  error:
-                    cause instanceof Error
-                      ? cause.message
-                      : '归档列表读取失败，请重试。',
-                },
-          );
+        if (controller.signal.aborted || currentScope.current !== scope) return;
+        const error =
+          cause instanceof Error ? cause.message : '归档列表读取失败，请重试。';
+        setSelected((old) =>
+          old?.key === selectedKey &&
+          old.instance &&
+          (!(cause instanceof InstanceReadError) || cause.status >= 500)
+            ? old
+            : { key: selectedKey, error },
+        );
+      })
+      .finally(() => {
+        if (previewRead.current === controller) previewRead.current = null;
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (previewRead.current === controller) previewRead.current = null;
+    };
   }, [
     selectedInstanceId,
     ownerId,
@@ -472,6 +501,12 @@ export function useEmployeeArchive({
       );
       knownFailure = response.status >= 400 && response.status < 500;
       denied = [401, 403, 404].includes(response.status);
+      if (
+        denied &&
+        !controller.signal.aborted &&
+        currentScope.current === scope
+      )
+        revokeReads('归档列表读取失败，请重试。');
       if (operation === 'restore') {
         const conflict =
           response.status === 409
@@ -512,40 +547,17 @@ export function useEmployeeArchive({
       if (controller.signal.aborted || currentScope.current !== scope)
         return false;
       let current: EmployeeInstance | undefined;
-      let readDenied =
-        cause instanceof InstanceReadError &&
-        [401, 403, 404].includes(cause.status);
+      let readDenied = accessDenied(cause);
       if (!readDenied) {
         try {
           current = await readInstance(instanceId, controller.signal);
         } catch (readError) {
-          readDenied =
-            readError instanceof InstanceReadError &&
-            [401, 403, 404].includes(readError.status);
+          readDenied = accessDenied(readError);
         }
       }
       if (controller.signal.aborted || currentScope.current !== scope)
         return false;
       if (current) remember(current);
-      if (readDenied) {
-        setPage((old) => ({
-          scope,
-          instances: [],
-          loading: false,
-          denied: old?.scope === scope && old.denied,
-          error:
-            cause instanceof Error
-              ? cause.message
-              : '归档列表读取失败，请重试。',
-        }));
-        setSelected({
-          key: selectedKey,
-          error:
-            cause instanceof Error
-              ? cause.message
-              : '归档列表读取失败，请重试。',
-        });
-      }
       if (
         current &&
         Boolean(current.archivedAt) === (operation === 'archive')
@@ -651,7 +663,9 @@ export function useEmployeeArchive({
     error: page?.scope === scope ? page.error : undefined,
     selectedInstance: scopeDenied ? undefined : selectedRead?.instance,
     selectedError: scopeDenied ? page?.error : selectedRead?.error,
-    selectedPending: Boolean(selectedInstanceId && !selectedRead),
+    selectedPending: Boolean(
+      selectedInstanceId && !selectedRead && !scopeDenied,
+    ),
     mutation: mutation?.scope === scope ? mutation : undefined,
     reload,
     archive: (target: EmployeeDetailsProfile) => mutate('archive', target),
