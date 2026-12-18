@@ -43,7 +43,7 @@ function resolved(name, value) {
 }
 
 /** The package an npm alias (`npm:@scope/name@range`) installs, if any. */
-function aliasTarget(value) {
+export function aliasTarget(value) {
   const text = String(value);
   return text.startsWith('npm:') ? reference(text.slice(4)).name : null;
 }

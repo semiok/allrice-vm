@@ -1,0 +1,19 @@
+# MET-309 candidate overlay. Select rows present in the candidate Web bundles,
+# append them after the AllRice patch, and precheck the merged file. The rc.2
+# profile uses cordis.patch.yml alone.
+- id: ui-cua
+  disabled: true
+- id: cua-runtime
+  disabled: true
+- id: device-hub
+  disabled: true
+- id: ui-device-info
+  disabled: true
+- id: remote-connection
+  disabled: true
+- id: shared-texture
+  name: '@deepseek-ai/dsh-shared-texture'
+  disabled: true
+- id: authentication-token
+  name: '@deepseek-ai/dsh-host-authentication-token'
+  disabled: true

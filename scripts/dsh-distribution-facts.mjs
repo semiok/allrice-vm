@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readFile, readdir } from 'node:fs/promises';
+import { join, relative, resolve } from 'node:path';
 
 /** One installed composition. */
 export function distributionFacts(distribution) {
@@ -57,4 +59,42 @@ export function renderDistributionFacts(distribution) {
     value('DSH_UPGRADE_CANDIDATE', facts.candidate),
     '',
   ].join('\n\n');
+}
+
+// Private DSH subpaths are exceptions to the public-seam rule. Every one that
+// production code imports is listed with its owner, and nothing listed is stale.
+// Module specifiers come from the TypeScript pre-processor, which sees static
+// and dynamic imports, re-exports and require() but not comments or strings.
+const privateSubpath =
+  /^@deepseek-ai\/dsh(?:-[a-z0-9-]+)?\/(?:internal|lib|src|dist)(?:\/|$)/;
+async function* productionSources(directory) {
+  for (const entry of await readdir(directory, { withFileTypes: true })) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) {
+      if (
+        !['node_modules', 'dist', '.next', 'test', 'fixtures'].includes(
+          entry.name,
+        )
+      )
+        yield* productionSources(path);
+    } else if (
+      /\.(?:[cm]?js|[cm]?ts|[jt]sx)$/.test(entry.name) &&
+      !/\.(?:test|spec)\./.test(entry.name)
+    )
+      yield path;
+  }
+}
+export async function collectPrivateDshImports(root) {
+  const { default: ts } = await import('typescript');
+  const importedPrivate = new Map();
+  for (const top of ['apps', 'packages', 'scripts'])
+    for await (const file of productionSources(resolve(root, top)))
+      for (const { fileName } of ts.preProcessFile(
+        await readFile(file, 'utf8'),
+        true,
+        true,
+      ).importedFiles)
+        if (privateSubpath.test(fileName))
+          importedPrivate.set(`${fileName} ${relative(root, file)}`, fileName);
+  return importedPrivate;
 }

@@ -12,10 +12,6 @@
     "packages/client/ui-layout/src/client/AppFrame.module.css",
     "packages/client/ui-sidebar/src/client/SidebarRoot.module.css",
     "packages/client/ui-conversation/src/client/skeleton/ConversationRoot.module.css",
-    "packages/client/ui-conversation/src/client/queue/QueueDock.module.css",
-    "packages/client/ui-primitives/src/icons/index.tsx (six QueueDock glyphs and Think glyph)",
-    "packages/client/ui-primitives/src/DisclosureRow.tsx",
-    "packages/client/ui-primitives/src/DisclosureRow.module.css",
     "packages/client/ui-conversation/src/client/chat/ReasoningRow.module.css"
   ],
   "adaptations": [
@@ -30,12 +26,6 @@
       "target": "apps/web/app/chatflow/dsh-upstream/settings/SettingsRoot.tsx",
       "reuse": "Keep the native settings Modal, navigation buttons, focus trap and restoration.",
       "productChanges": "The existing host-added mobile section dropdown uses shared SelectField, like all ordinary host selects. Native rc.2 exposes no general Select; browser options, values and keyboard behavior remain native."
-    },
-    {
-      "source": "packages/client/ui-conversation/src/client/queue/QueueDock.tsx",
-      "target": "apps/web/app/chatflow/queued-messages-dock.tsx",
-      "reuse": "Native single-row / collapsed count list, awaited actions, unmodified QueueDock CSS and six native icons",
-      "productChanges": "PostgreSQL authoritative inbox instead of local runtime store; edit returns text and attachments to composer; tenant-scoped remove/steer; no browser scheduler"
     },
     {
       "source": "packages/client/ui-primitives/src/DisclosureRow.tsx; packages/client/ui-primitives/src/TextShimmer.tsx; packages/client/ui-tool/src/client/tool/components/ToolRow.tsx",
@@ -139,19 +129,6 @@
           "patchSha256": "63a57856ae12f8abfe31d78d498c43a60731959df85c9d7a7a9ac44d8e5a421e"
         }
       ],
-      "excerpts": [
-        {
-          "source": "packages/client/ui-workspace/src/client/rows/WorkspaceBrowser.tsx",
-          "symbol": "collapsedSessionRows",
-          "target": "apps/web/app/chatflow/dsh-upstream/workspace/collapsed-session-rows.ts",
-          "sha256": "0e434ce035e0d75a97af98e892e739a4669eb149bf4be370628ba1f4ee963795",
-          "upstreamSymbolSha256": "4dd0c1e2b5492535a3701fb3e5b56942544d3a4c55814968ba99b0636bc3ce7a",
-          "requiredDeclaration": "const COLLAPSED_SESSION_LIMIT = 5",
-          "commit": "46a7f68b0922371ce7144b668b90e377d8e799f4",
-          "version": "0.1.7-rc.1",
-          "reason": "The fixed rc.2 replaces this helper with different watermark/attention behavior. Preserve AllRice five normal sessions plus running rows; do not silently change pagination semantics."
-        }
-      ],
       "packages": [
         {
           "name": "@deepseek-ai/dsh-client-ui-primitives",
@@ -180,7 +157,11 @@
             "Switch",
             "MarkdownText",
             "MarkdownDelegateProvider",
-            "DisclosureRow"
+            "DisclosureRow",
+            "StateDot",
+            "IconChecklistOutlineRegular",
+            "IconChevronDownOutlineRegular",
+            "IconChevronUpOutlineRegular"
           ],
           "resolvedDependencies": [
             {
@@ -638,12 +619,6 @@
           "sha256": "4c9c9834166fdde444659d4bd311d07b080ce087d229064536fc665ec199dd52"
         },
         {
-          "source": "packages/client/ui-sidebar-documentpreview/src/client/code/CodeBody.module.css",
-          "target": "apps/web/app/chatflow/dsh-upstream/document/code/CodeBody.module.css",
-          "upstreamSha256": "009e8dcf43a3aa9add6788b1774624a0f717f657d1ae0c8a86170219eea20fc8",
-          "sha256": "009e8dcf43a3aa9add6788b1774624a0f717f657d1ae0c8a86170219eea20fc8"
-        },
-        {
           "source": "packages/client/ui-sidebar-documentpreview/src/client/excel/locales.ts",
           "target": "apps/web/app/chatflow/dsh-upstream/document/excel/locales.ts",
           "upstreamSha256": "f0a4c6e82e24161885fb8150c866a6ae1e5d5f43cbe73ca514aa9a821784a40d",
@@ -658,14 +633,6 @@
           "sha256": "05b0c1b03eaf9aa035a20491c75dc83fa568f3a33a42228016097172f68651f0",
           "patch": "scripts/dsh-ui-patches/preview-image-locales.ts.patch",
           "patchSha256": "08d8c8dc26a2342ca2f41fe09dd1e388402ba74e39fafe79c8652e740a2b3a91"
-        },
-        {
-          "source": "packages/client/ui-sidebar-documentpreview/src/client/html/locales.ts",
-          "target": "apps/web/app/chatflow/dsh-upstream/document/html/locales.ts",
-          "upstreamSha256": "d528547e8aa3aa17256f19e3ee17a98a86597b5eb1385e374d053696f77da28c",
-          "sha256": "628853e57a58dc353003750bb39937d5a5edb190b159b395d5ed99945908cea3",
-          "patch": "scripts/dsh-ui-patches/preview-html-locales.ts.patch",
-          "patchSha256": "084fbf40e9e54ca2a1a3e379630a8018178a1149741805dc679c1e30f844bc44"
         },
         {
           "source": "packages/client/ui-sidebar-documentpreview/src/client/image/ImageBody.tsx",
@@ -891,135 +858,6 @@
       ]
     },
     {
-      "id": "native-task-plan",
-      "version": "0.2.1-rc.2",
-      "commit": "687f282e8625c6b8d11ff58211a90524be2e4317",
-      "license": "MIT",
-      "integration": "native-source-with-recorded-adapter-patches",
-      "files": [
-        {
-          "source": "packages/client/ui-conversation/src/client/skeleton/TodoPanel.tsx",
-          "target": "apps/web/app/chatflow/dsh-upstream/todo/TodoPanel.tsx",
-          "upstreamSha256": "8be70f4479c1984ca7e58ea089d0121b42855bb8dc5f16b05b2e643c4bbe3d55",
-          "sha256": "b10a6f484184ca3987829a662823bd5a9f495f82575aa795b2d3547ad49d3177",
-          "patch": "scripts/dsh-ui-patches/TodoPanel.tsx.patch",
-          "patchSha256": "47b042eafaf058c64d089b4664e5638f7a093fa78c77a5d69e787ea10a5fa8a4"
-        },
-        {
-          "source": "packages/client/ui-conversation/src/client/skeleton/TodoPanel.module.css",
-          "target": "apps/web/app/chatflow/dsh-upstream/todo/TodoPanel.module.css",
-          "upstreamSha256": "4177256462b4cde12c43eabc6433216bf2747cefcf911a93b4d1f1a2568011cc",
-          "sha256": "4177256462b4cde12c43eabc6433216bf2747cefcf911a93b4d1f1a2568011cc"
-        }
-      ],
-      "packages": [
-        {
-          "name": "@deepseek-ai/dsh-client-ui-primitives",
-          "version": "0.2.1-rc.2",
-          "exports": [
-            "StateDot",
-            "IconChecklistOutlineRegular",
-            "IconChevronDownOutlineRegular",
-            "IconChevronUpOutlineRegular"
-          ],
-          "resolvedDependencies": [
-            {
-              "name": "@deepseek-ai/dsh-client-store",
-              "version": "0.2.1-rc.2"
-            },
-            {
-              "name": "@deepseek-ai/dsh-util-code-language",
-              "version": "0.2.1-rc.2"
-            },
-            {
-              "name": "@deepseek-ai/dsh-util-workspace-path",
-              "version": "0.2.1-rc.2"
-            },
-            {
-              "name": "@shikijs/langs",
-              "version": "4.3.1"
-            },
-            {
-              "name": "anser",
-              "version": "2.3.5"
-            },
-            {
-              "name": "clsx",
-              "version": "2.1.1"
-            },
-            {
-              "name": "diff",
-              "version": "9.0.0"
-            },
-            {
-              "name": "katex",
-              "version": "0.16.47"
-            },
-            {
-              "name": "mdast-util-from-markdown",
-              "version": "2.0.3"
-            },
-            {
-              "name": "mdast-util-gfm",
-              "version": "3.1.0"
-            },
-            {
-              "name": "mdast-util-math",
-              "version": "3.0.0"
-            },
-            {
-              "name": "micromark-core-commonmark",
-              "version": "2.0.3"
-            },
-            {
-              "name": "micromark-extension-gfm",
-              "version": "3.0.0"
-            },
-            {
-              "name": "micromark-extension-math",
-              "version": "3.1.0"
-            },
-            {
-              "name": "micromark-factory-space",
-              "version": "2.0.1"
-            },
-            {
-              "name": "micromark-util-character",
-              "version": "2.1.1"
-            },
-            {
-              "name": "micromark-util-classify-character",
-              "version": "2.0.1"
-            },
-            {
-              "name": "micromark-util-sanitize-uri",
-              "version": "2.0.1"
-            },
-            {
-              "name": "micromark-util-symbol",
-              "version": "2.0.1"
-            },
-            {
-              "name": "react",
-              "version": "19.2.0"
-            },
-            {
-              "name": "react-dom",
-              "version": "19.2.0"
-            },
-            {
-              "name": "shiki",
-              "version": "4.3.1"
-            },
-            {
-              "name": "simple-icons",
-              "version": "16.31.0"
-            }
-          ]
-        }
-      ]
-    },
-    {
       "id": "session-archive",
       "version": "0.2.1-rc.2",
       "commit": "687f282e8625c6b8d11ff58211a90524be2e4317",
@@ -1104,16 +942,6 @@
           "sha256": "9aad636abc275b823557383f265f92ac3909e9141152a26472c5ddb4b33c33ef",
           "patch": "scripts/dsh-ui-patches/message-image-historical-images.ts.patch",
           "patchSha256": "7d9cfb8198ed57b9de95b8876cbd18dc16aa5a652c0ca29af959bdbe06928b7c"
-        }
-      ],
-      "excerpts": [
-        {
-          "source": "packages/client/ui-conversation/src/client/service.ts",
-          "symbol": "nextPaint",
-          "target": "apps/web/app/chatflow/dsh-upstream/images/next-paint.ts",
-          "sha256": "9618e945bd79fc11f3a87ff02aceb64f4a8114d5ed2ceb5607ae839cfc432e93",
-          "upstreamSymbolSha256": "74446ea321c8ae5afbe3f2bb74cedd286eee00cb969e756223aec07a2e649682",
-          "requiredDeclaration": "function nextPaint(): Promise<void>"
         }
       ]
     },

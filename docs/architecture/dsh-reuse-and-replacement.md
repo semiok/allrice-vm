@@ -218,7 +218,7 @@ Run `851fafd3` 一次成功、无工具失败，仅返回示例文字和图表�
 
 2026-09-27，继续使用已启用的原生 `todo_write`（引擎 `0.1.5-rc.3`），补齐 `todo/write` 的公开步骤名称与状态到既有持久化 Run 事件。前端复用固定 UI `0.1.7-rc.1` 的 `TodoPanel`、原样 CSS、官方 `StateDot` 和图标，在输入框上方默认显示；不新增模型调用、轮询接口、执行器或权限开关。
 
-发布包未单独导出面板，因此沿用源码同步账本。适配仅替换宿主类型/翻译入口、移除依赖 DSH Host 的 dock 注册，并让 Allrice 等待或结束时停止未完成步骤的动画。折叠、计数、行布局与滚动沿用原生实现；`scripts/dsh-ui-patches/TodoPanel.tsx.patch` 可重放，来源与校验记录在 UI `upstream.json`。
+当时从上游同步了面板与样式，通过源码账本记录宿主类型、翻译和动画适配。MET-309 U0 核实 4.0 由原生工作台消费任务清单，旧 ChatFlow 面板、CSS 与对应补丁均无消费者，已从源码及 UI 账本退场。历史实现和补丁可从 `127ba3304` 读取。
 
 任务清单沿用原生整表替换语义，包括清空；选取当前会话最新一轮的有效事件，不从其他会话或旧任务推断计划。同一任务恢复后尚未更新清单时保留原快照；新尝试写入后，旧尝试的迟到事件不能覆盖它。刷新/重连读取既有授权事件接口；旧事件只有计数时不虚构步骤。暂停、失败和结束不会把未完成项伪装成成功；清单是员工公开维护的计划，交付仍以文件与执行结果为准。
 
@@ -340,9 +340,11 @@ Allrice 只把原生组件的会话 Store / updateQueue 换接现有 PostgreSQL 
 
 替换旧“发送方式”下拉框和排队 assistant 占位。原生上游使用行内编辑，Allrice 为文件附件改为取回完整输入框；服务端对已领取消息拒绝编辑/撤回，并在撤回已释放队首时唤醒下一条。数据库隔离集成与浏览器验收覆盖队列持久化、FIFO、编辑附件、撤回、原生引导和会话切换。
 
+MET-309 U0 核实旧 ChatFlow QueueDock 适配器、专用 CSS、本地 `DisclosureRow` 和仅供旧壳使用的 `QueueIcons` 均无消费者后卸载。4.0 继续使用原生队列、可靠接收凭据与原生历史读取。
+
 ### 会话思考与执行状态折叠（2026-09-24）
 
-固定 WebUI `0.1.1-rc.2` / `b150a551b8d465e31e418e1b2eaf5e79bbb7d28e`。先复核原生 `ReasoningRow`、`DisclosureRow`、`ToolCallTree`：直接引入 `DisclosureRow` 组件、未修改的两份 CSS 与 Think 图标，复用鼠标/键盘折叠和运行中扫光动效。导入路径及字符串类名连接仅做本仓适配，来源记录于 WebUI `upstream.json`。
+该轮按 WebUI `0.1.1-rc.2` / `b150a551b8d465e31e418e1b2eaf5e79bbb7d28e` 复用原生折叠和运行中扫光。当前 `work-process.tsx` 与 `work-process-step.tsx` 从 `@deepseek-ai/dsh-client-ui-primitives` 公共导出消费 `DisclosureRow`，现用的 `ReasoningRow.module.css` 仍由 WebUI `upstream.json` 登记。
 
 Allrice 的公开事件不含原生推理正文，因此不伪造 ReasoningRow 的正文内容；原生 ToolCallTree 按单次调用组织，没有 Allrice 点分工具名或跨调用统计。只补中文工具分组、调用次数及服务端耗时接线。工具累计时间明确为累计值，缺少起止事件不补零。同一 call ID 的原生/标准回执只计一次；失败原因、未确认结果和真正的子助手保留在折叠过程，需审批的操作面板继续直接显示。
 
