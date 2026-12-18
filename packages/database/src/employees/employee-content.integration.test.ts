@@ -5260,7 +5260,6 @@ suite(
             starts[1]! - starts[0]!,
             queries.length - starts[1]!,
           ];
-          console.info('EMPLOYEE_DETAIL_SNAPSHOT_SQL', { total, perSnapshot });
           for (const count of perSnapshot)
             expect(count).toBeLessThanOrEqual(14);
           expect(details.content).toEqual(scalar);

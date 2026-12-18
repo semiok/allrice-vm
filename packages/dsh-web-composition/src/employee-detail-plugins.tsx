@@ -239,6 +239,7 @@ export function bindEmployeeDetailPlugins(
   readTeamMode?: EmployeeAccountWorkbenchPort['antCollab'],
 ) {
   const plugins = teamDock ? [brand, team] : [brand];
+  const queryDocument = ctx.get('allriceWorkbenchQueries')?.document;
   const watchedDirectories = new WeakSet<WorkbenchQueryScope>();
   function watchDirectory(cache: WorkbenchQueryScope, scope: EmployeeScope) {
     const signal = AbortSignal.any([lifetime, cache.signal]);
@@ -545,18 +546,21 @@ export function bindEmployeeDetailPlugins(
       } catch (cause) {
         if (!signal.aborted && cause instanceof VocationalSkillRequestError) {
           const loss = cause.panelAccessLoss;
-          const queryDocument = ctx.get('allriceWorkbenchQueries')?.document;
           if (cause.status === 401 || loss === 'login') {
+            queryDocument?.denyScope('login');
             directoryScope.denyLogin();
           } else if (
-            queryDocument &&
-            (loss === 'workspace' || loss === 'employee')
+            loss === 'workspace' ||
+            loss === 'employee' ||
+            [403, 404].includes(cause.status)
           ) {
-            queryDocument.denyScope(loss, scope);
-          } else if ([403, 404].includes(cause.status)) {
-            // Retire the data and the write epoch for both related directory
-            // reads. A slower sibling response must not fill the denied domain.
-            directoryScope.clearResourceData(directoryResource);
+            // A directory disclosure denial without a higher-level marker
+            // still retires the targeted employee and its sibling reads.
+            queryDocument?.denyScope(
+              loss === 'workspace' ? 'workspace' : 'employee',
+              scope,
+            );
+            if (!inheritedScope || !queryDocument) directoryScope.denyLogin();
           }
         }
         throw cause;
@@ -736,10 +740,9 @@ export function bindEmployeeDetailPlugins(
               );
               lease.throwIfAborted();
               if (!grant) {
-                directoryScope.clearKeyData(
-                  directoryResource,
-                  ...directoryKey(scope, brand),
-                );
+                void directoryScope
+                  .evict(directoryResource, ...directoryKey(scope, brand))
+                  .catch(() => {});
                 return false;
               }
               await readBrandMediaOpening(

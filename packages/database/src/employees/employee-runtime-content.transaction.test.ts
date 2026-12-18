@@ -135,8 +135,26 @@ function reader(
     ) => unknown
   >((parts, ...parameters) => {
     if (!('raw' in parts)) return { identifiers: parts };
-    const text = parts.join('?').replace(/\s+/g, ' ').trim();
-    if (!text || text.startsWith("a.active and e.status='active'"))
+    const text = parts
+      .map((part, index) => {
+        if (index === 0) return part;
+        const parameter = parameters[index - 1];
+        const fragment =
+          parameter && typeof parameter === 'object' && 'fragment' in parameter
+            ? parameter.fragment
+            : '?';
+        return `${fragment}${part}`;
+      })
+      .join('')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (
+      !text ||
+      text.startsWith("a.active and e.status='active'") ||
+      text.startsWith(
+        'from allrice_employee_instances i join allrice_employee_assignments a',
+      )
+    )
       return { fragment: text };
     statements.push(text);
     if (options.failure && text.includes(options.failure.includes)) {

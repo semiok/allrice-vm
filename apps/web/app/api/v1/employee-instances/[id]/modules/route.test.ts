@@ -9,6 +9,7 @@ const ports = vi.hoisted(() => ({
   context: vi.fn(),
   admit: vi.fn(),
   list: vi.fn(),
+  principal: vi.fn(),
   application: vi.fn(),
 }));
 vi.mock('../../../../../../lib/identity/session', () => ({
@@ -19,6 +20,7 @@ vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
   assertEmployeeInstanceModuleReadAccess: ports.admit,
   listEmployeeInstanceModules: ports.list,
+  readContentPrincipal: ports.principal,
   readApplicationBuiltinModules: ports.application,
 }));
 import { GET } from './route';
@@ -66,6 +68,13 @@ beforeEach(() => {
   ports.context.mockResolvedValue(context);
   ports.admit.mockResolvedValue(undefined);
   ports.list.mockResolvedValue(legacy);
+  ports.principal.mockResolvedValue({
+    userId: context.actor.id,
+    organizationId: context.organizationId,
+    departmentId: null,
+    maintenanceLevel: 'personal',
+    writable: true,
+  });
   ports.application.mockResolvedValue(application);
 });
 afterEach(() => vi.restoreAllMocks());
@@ -85,8 +94,8 @@ describe('current employee module management application source', () => {
     const scope = { workspaceId: context.workspaceId, instanceId };
     expect(ports.admit).toHaveBeenCalledExactlyOnceWith(context, scope);
     expect(ports.list).toHaveBeenCalledExactlyOnceWith(context, scope);
-    // Browser flags do not alter application policy, create old bindings or
-    // fabricate B/config/native owners; the unchanged owner reads still guard.
+    // A qualified admission precedes policy loading. The binding is projected
+    // only after verifying current access again.
     expect(ports.admit.mock.invocationCallOrder[0]).toBeLessThan(
       ports.application.mock.invocationCallOrder[0]!,
     );
@@ -113,10 +122,28 @@ describe('current employee module management application source', () => {
             ? 404
             : 403,
       );
+      expect(response.headers.get('x-allrice-panel-access-loss')).toBe(
+        code === 'authentication_required' ? 'login' : 'employee',
+      );
       expect(ports.application).not.toHaveBeenCalled();
       expect(ports.list).not.toHaveBeenCalled();
     },
   );
+
+  it('qualifies the selected workspace of a tenant-wide login on a member denial', async () => {
+    ports.context.mockResolvedValueOnce({ ...context, workspaceId: null });
+    ports.admit.mockRejectedValueOnce(
+      new DataAccessError('authorization_denied'),
+    );
+    ports.principal.mockResolvedValueOnce(null);
+    const response = await GET(request(), route());
+    expect(response.status).toBe(403);
+    expect(response.headers.get('x-allrice-panel-access-loss')).toBe(
+      'workspace',
+    );
+    expect(ports.principal).toHaveBeenCalledExactlyOnceWith(context, undefined);
+    expect(ports.application).not.toHaveBeenCalled();
+  });
 
   it.each(['x-allrice-expected-session-id', 'x-allrice-expected-viewer-id'])(
     'rejects a directory request pinned to a different %s before reading modules',
@@ -140,6 +167,9 @@ describe('current employee module management application source', () => {
     });
     const response = await GET(request(), route());
     expect(response.status).toBe(403);
+    expect(response.headers.get('x-allrice-panel-access-loss')).toBe(
+      'employee',
+    );
     expect(await response.json()).not.toHaveProperty('applicationModules');
     expect(ports.admit).toHaveBeenCalledTimes(1);
     expect(ports.list).toHaveBeenCalledTimes(1);
