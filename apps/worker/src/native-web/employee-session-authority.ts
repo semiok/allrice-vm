@@ -327,7 +327,6 @@ export function createEmployeeSessionAuthority(
       let dispatched = false;
       let freshDelegatedClaim = false;
       let writeAttempted = false;
-      let sendAuthorizationFailed = false;
       let birth: DEntryNativeBirthArtifact | undefined;
       const create = runtime
         ? createDEntryEmployeeSessionGate({
@@ -335,30 +334,25 @@ export function createEmployeeSessionAuthority(
             async create(args) {
               const reply =
                 delegated && createAuthorized
-                  ? await createAuthorized(args, signal, async (write) => {
-                      try {
-                        await withAuthority(
-                          context,
-                          host,
-                          target,
-                          signal,
-                          async (tx, current, active) => {
-                            assertRevision(currentPreset, current);
-                            const assertSenderCurrent =
-                              await delegated.lockSender(tx, active);
-                            assertSenderCurrent();
-                            active.throwIfAborted();
-                            // The connected transport hands off bytes here. The
-                            // native reply is joined after this transaction ends.
-                            writeAttempted = true;
-                            write();
-                          },
-                        );
-                      } catch (error) {
-                        sendAuthorizationFailed = true;
-                        throw error;
-                      }
-                    })
+                  ? await createAuthorized(args, signal, (write) =>
+                      withAuthority(
+                        context,
+                        host,
+                        target,
+                        signal,
+                        async (tx, current, active) => {
+                          assertRevision(currentPreset, current);
+                          const assertSenderCurrent =
+                            await delegated.lockSender(tx, active);
+                          assertSenderCurrent();
+                          active.throwIfAborted();
+                          // The connected transport hands off bytes here. The
+                          // native reply is joined after this transaction ends.
+                          writeAttempted = true;
+                          write();
+                        },
+                      ),
+                    )
                   : await native.create(args);
               if (
                 ('freshBirth' in reply && reply.freshBirth === true) ||
@@ -410,12 +404,10 @@ export function createEmployeeSessionAuthority(
           mode === 'workbench' ? true : undefined,
         )
         .catch(async (error: unknown) => {
-          if (
-            delegated &&
-            freshDelegatedClaim &&
-            sendAuthorizationFailed &&
-            !writeAttempted
-          ) {
+          // The authorized port can send only through the handoff above.
+          // An acknowledged first Claim can settle even if preparation or
+          // authority fails before the port enters that callback.
+          if (delegated && freshDelegatedClaim && !writeAttempted) {
             await recordUnsentDEntryDelegatedEmployeeSessionRoot(
               target,
               operationId,

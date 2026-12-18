@@ -91,7 +91,6 @@ import {
   type PlatformVmDeletionRequest,
   type PlatformVmDeletionResult,
 } from '@allrice/person-vm';
-import { totalmem } from 'node:os';
 import type { VmStartupMemoryWait } from '../memory-gate.js';
 import { installAssignedDEntryNativeRuntime } from '../business-runtime/native-prewarm.js';
 import {
@@ -156,6 +155,7 @@ import {
 } from './production-upgrade-fence.js';
 import { createProductionPersonVmProviders } from './production-providers.js';
 import { ProductionHostConfigurationUnavailable } from './production-config.js';
+import { assertProductionHostMemoryCapacity } from './production-launch-profile.js';
 import { ProductionPersonVmArtifactsUnavailable } from './production-artifacts.js';
 import {
   createProductionScheduledWake,
@@ -927,8 +927,7 @@ export function createProductionPersonVmHost(input: {
         },
       );
       const budget = providers.configuration.lifecycle.hostVmBudgetMiB;
-      if (budget !== undefined && budget * 1024 ** 2 > totalmem())
-        throw new PersonVmError('PROVIDER_FAILED');
+      assertProductionHostMemoryCapacity(budget);
       const diskRoot = providers.configuration.disk.root;
       const accountDisk = providers.disk;
       const Store = input.account

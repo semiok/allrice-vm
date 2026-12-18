@@ -669,7 +669,7 @@ async function readSealedPersonVmHostFile(
  * Host parser. Only that CLI can access these private inputs. */
 export async function readSealedPersonVmReleaseStorage<T>(
   release: { root: string; sourceSha: string; sourceTree: string },
-  parse: (value: unknown) => T,
+  parse: (value: unknown, employeePortSlots: number) => T,
   signal?: AbortSignal,
 ) {
   signal?.throwIfAborted();
@@ -697,7 +697,7 @@ export async function readSealedPersonVmReleaseStorage<T>(
     entrypoint,
   );
   if (!sealed) throw Error('DEV_BUILD_IDENTITY_INVALID');
-  return parse(sealed.configuration);
+  return parse(sealed.configuration, sealed.employeePortSlots);
 }
 
 /** The verified Worker entrypoint is the only consumer of private Host fields. */

@@ -1,7 +1,9 @@
+import { totalmem } from 'node:os';
 import { PLATFORM_PERSON_VM_MEMORY_MAX_MIB } from '@allrice/contracts';
 import {
   checkedPersonVmLaunchProfile,
   PERSON_VM_CAPACITY_OVERHEAD_MIB,
+  PersonVmError,
   industryVolumeGuestMount,
   type PersonVmLaunchProfile,
   type PublicImageCache,
@@ -36,6 +38,11 @@ export function assertProductionLaunchMemoryBudget(
     (hostVmBudgetMiB ?? 0) < maximumMemoryMiB + PERSON_VM_CAPACITY_OVERHEAD_MIB
   )
     throw new ProductionHostConfigurationUnavailable();
+}
+
+export function assertProductionHostMemoryCapacity(hostVmBudgetMiB?: number) {
+  if (hostVmBudgetMiB !== undefined && hostVmBudgetMiB * 1024 ** 2 > totalmem())
+    throw new PersonVmError('PROVIDER_FAILED');
 }
 
 export function createProductionLaunchProfiles(

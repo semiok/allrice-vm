@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { tmpdir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import {
@@ -20,7 +20,10 @@ import { productionInputsFixture } from './production-inputs.fixture.js';
 import { createProductionEgressInstallation } from './production-egress.js';
 import { createProductionEmployeeRuntime } from './production-employee-runtime.js';
 import { verifyProductionPersonVmExecutables } from './production-artifacts.js';
-import { assertProductionLaunchMemoryBudget } from './production-launch-profile.js';
+import {
+  assertProductionHostMemoryCapacity,
+  assertProductionLaunchMemoryBudget,
+} from './production-launch-profile.js';
 
 const source = vi.hoisted<{
   build: ReturnType<typeof vi.fn>;
@@ -254,6 +257,30 @@ describe('private production Host configuration', () => {
     expect(() => assertProductionLaunchMemoryBudget(8192, 8704)).not.toThrow();
   });
 
+  it('rejects the same sealed VM budget above physical capacity at launch and release', async () => {
+    const original = value();
+    const hostVmBudgetMiB = Math.max(
+      4608,
+      Math.floor(totalmem() / 1024 ** 2) + 1,
+    );
+    const config = {
+      ...original,
+      lifecycle: { ...original.lifecycle, hostVmBudgetMiB },
+    };
+    await seal({ ...config, employeePortSlots: 5 });
+    const candidate = parseProductionHostConfiguration(config, 5);
+    const running = await readProductionHostConfiguration(signal());
+    expect(running.configuration.lifecycle).toEqual(
+      candidate.configuration.lifecycle,
+    );
+    for (const source of [candidate, running])
+      expect(() =>
+        assertProductionHostMemoryCapacity(
+          source.configuration.lifecycle.hostVmBudgetMiB,
+        ),
+      ).toThrow('PROVIDER_FAILED');
+  });
+
   it.each([1, 20])('uses the sealed employee pool width %s', async (width) => {
     const original = value();
     await seal({ ...original, employeePortSlots: width });
@@ -308,11 +335,12 @@ describe('private production Host configuration', () => {
     'rejects invalid employee runtime settings in the verified lifecycle seal (%j)',
     async (settings) => {
       const original = value();
-      await seal({
+      const config = {
         ...original,
-        employeePortSlots: 5,
         lifecycle: { ...original.lifecycle, ...settings },
-      });
+      };
+      await seal({ ...config, employeePortSlots: 5 });
+      expect(() => parseProductionHostConfiguration(config, 5)).toThrow();
       await expect(
         readProductionHostConfiguration(signal()),
       ).rejects.toBeInstanceOf(ProductionHostConfigurationUnavailable);
@@ -389,7 +417,7 @@ describe('private production Host configuration', () => {
       const sealedValue = JSON.parse(
         await fs.readFile(join(root, '.local/person-vm-host.json'), 'utf8'),
       ) as unknown;
-      expect(() => parseProductionHostConfiguration(sealedValue)).toThrow();
+      expect(() => parseProductionHostConfiguration(sealedValue, 20)).toThrow();
       await expect(
         readProductionHostConfiguration(signal()),
       ).rejects.toBeInstanceOf(ProductionHostConfigurationUnavailable);
@@ -1079,7 +1107,7 @@ describe('private production Host configuration', () => {
       },
     };
     const valid = value();
-    await seal({
+    const sealed = {
       ...valid,
       native: {
         ...valid.native,
@@ -1088,34 +1116,35 @@ describe('private production Host configuration', () => {
           industryVm: validIndustryVm,
         },
       },
-    });
+    };
+    await seal(sealed);
     const parsed = await readProductionHostConfiguration(signal());
     expect(parsed.configuration.native.accountLaunch?.industryVm).toEqual(
       validIndustryVm,
     );
     expect(
-      parseProductionHostConfiguration({
-        ...valid,
-        native: {
-          ...valid.native,
-          accountLaunch: { ...baseAccountLaunch, industryVm: validIndustryVm },
-        },
-      }).native.accountLaunch,
+      parseProductionHostConfiguration(
+        sealed,
+        parsed.platform.employeePortSlots,
+      ).configuration.native.accountLaunch,
     ).toEqual(parsed.configuration.native.accountLaunch);
     expect(() =>
-      parseProductionHostConfiguration({
-        ...valid,
-        native: {
-          ...valid.native,
-          accountLaunch: {
-            ...baseAccountLaunch,
-            workTemplate: {
-              ...baseAccountLaunch.workTemplate,
-              path: join(root, 'other/empty-work.ext4'),
+      parseProductionHostConfiguration(
+        {
+          ...valid,
+          native: {
+            ...valid.native,
+            accountLaunch: {
+              ...baseAccountLaunch,
+              workTemplate: {
+                ...baseAccountLaunch.workTemplate,
+                path: join(root, 'other/empty-work.ext4'),
+              },
             },
           },
         },
-      }),
+        parsed.platform.employeePortSlots,
+      ),
     ).toThrow();
 
     const invalidCases = [

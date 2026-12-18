@@ -382,8 +382,18 @@ const configuration = z
 
 export type ProductionHostConfiguration = z.infer<typeof configuration>;
 export type SealedIndustryVmPolicy = z.infer<typeof industryVm>;
-export function parseProductionHostConfiguration(value: unknown) {
-  return configuration.parse(value);
+export function parseProductionHostConfiguration(
+  value: unknown,
+  employeePortSlots: number,
+) {
+  const parsed = configuration.parse(value);
+  return {
+    configuration: parsed,
+    employeeRuntimeSettings: resolveProductionEmployeeRuntimeSettings(
+      parsed.lifecycle,
+      employeePortSlots,
+    ),
+  };
 }
 export class ProductionHostConfigurationUnavailable extends Error {
   constructor() {
@@ -406,17 +416,18 @@ export async function readProductionHostConfiguration(signal: AbortSignal) {
   try {
     const sealed = await readSealedPersonVmHostConfiguration(build, signal);
     if (!sealed) unavailable();
-    const value = parseProductionHostConfiguration(sealed.configuration);
+    const { configuration: value, employeeRuntimeSettings } =
+      parseProductionHostConfiguration(
+        sealed.configuration,
+        sealed.employeePortSlots,
+      );
     const defaults = readPlatformPersonVmConfiguration();
     signal.throwIfAborted();
     const memoryMiB = value.memory.policy.physicalBytes / bytesPerMiB;
     const idleMs = value.lifecycle.idleMs ?? platformDefaults.idleMs;
     return Object.freeze({
       configuration: value,
-      employeeRuntimeSettings: resolveProductionEmployeeRuntimeSettings(
-        value.lifecycle,
-        sealed.employeePortSlots,
-      ),
+      employeeRuntimeSettings,
       platform:
         memoryMiB === defaults.memoryMiB &&
         idleMs === defaults.idleMs &&

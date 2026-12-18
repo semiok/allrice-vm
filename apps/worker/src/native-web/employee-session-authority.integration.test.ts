@@ -30,6 +30,7 @@ import { dEntryHttpProblem } from '../d-entry/http.js';
 import {
   createEmployeeSessionAuthority,
   NativePromptReprepare,
+  type EmployeeInboxTransaction,
   type EmployeeSessionNativePort,
 } from './employee-session-authority.js';
 import { createNativeEmployeeSessionPort } from './employee-session-native.js';
@@ -1078,8 +1079,68 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         return target;
       };
 
-      for (const competingRecovery of [false, true]) {
+      const unresolved = async (threadId: string) =>
+        (
+          await db.begin((tx) => inspectUnconfirmedDEntryRoots(tx, true, false))
+        ).some(({ thread_id }) => thread_id === threadId);
+
+      for (const commitAcknowledged of [true, false]) {
+        const target = await makeThread('Interrupted first Claim');
+        const cancelled = new AbortController();
+        const error = Error('Interrupted first Claim');
+        const begin = db.begin.bind(db);
+        const observeBegin = vi.spyOn(db, 'begin');
+        const createAuthorized = vi.fn(n.port.createAuthorized!);
+        const authority = createEmployeeSessionAuthority({
+          ...n.port,
+          async ensurePreset(...args) {
+            await n.port.ensurePreset(...args);
+            // The next transaction is the Gate's Claim. Interpose after
+            // real PostgreSQL commits and before the Gate can call create.
+            observeBegin.mockImplementationOnce((async (
+              work: (tx: EmployeeInboxTransaction) => Promise<unknown>,
+            ) => {
+              const result = await begin(work);
+              if (!commitAcknowledged) throw error;
+              cancelled.abort(error);
+              return result;
+            }) as typeof db.begin);
+          },
+          createAuthorized,
+        });
+        try {
+          await expect(
+            authority.open(
+              context,
+              host,
+              target,
+              cancelled.signal,
+              undefined,
+              delegatedRoot(target.threadId),
+            ),
+          ).rejects.toBe(error);
+        } finally {
+          observeBegin.mockRestore();
+        }
+        expect(createAuthorized).not.toHaveBeenCalled();
+        expect(
+          await db`select action from allrice_audit_events
+          where resource_id=${target.threadId} and action in ('d_entry_root.dispatch','d_entry_root.unsent')
+          order by action`,
+        ).toEqual([
+          { action: 'd_entry_root.dispatch' },
+          ...(commitAcknowledged ? [{ action: 'd_entry_root.unsent' }] : []),
+        ]);
+        expect(await unresolved(target.threadId)).toBe(!commitAcknowledged);
+      }
+
+      for (const { stage, competingRecovery } of [
+        { stage: 'send authorization', competingRecovery: false },
+        { stage: 'Owner preflight', competingRecovery: false },
+        { stage: 'Owner preflight', competingRecovery: true },
+      ]) {
         const target = await makeThread('Unsent fixed root');
+        const error = Error(`Fixture ${stage} rejected the request`);
         const firstPrepared = gate();
         const rejectFirst = gate();
         const retryPrepared = gate();
@@ -1090,6 +1151,7 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
           async createAuthorized(args, active, authorizeSend) {
             firstPrepared.resolve();
             await rejectFirst.promise;
+            if (stage === 'Owner preflight') throw error;
             return creation.call(this, args, active, authorizeSend);
           },
         });
@@ -1109,16 +1171,10 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         const firstAttempt = open(first, {
           operationId: target.threadId,
           lockSender: async () => () => {
-            if (revoked) throw Error('fixture sender revoked');
+            if (revoked) throw error;
           },
         });
         let recovery: ReturnType<typeof open> | undefined;
-        const unresolved = async () =>
-          (
-            await db.begin((tx) =>
-              inspectUnconfirmedDEntryRoots(tx, true, false),
-            )
-          ).some(({ thread_id }) => thread_id === target.threadId);
         const createsBefore = n.create.mock.calls.length;
         try {
           await Promise.race([firstPrepared.promise, firstAttempt]);
@@ -1128,20 +1184,20 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
           }
           revoked = true;
           rejectFirst.resolve();
-          await expect(firstAttempt).rejects.toThrow('fixture sender revoked');
+          await expect(firstAttempt).rejects.toBe(error);
           expect(n.create.mock.calls.length).toBe(createsBefore);
-          expect(await unresolved()).toBe(competingRecovery);
+          expect(await unresolved(target.threadId)).toBe(competingRecovery);
           if (!recovery) {
             recovery = open(retry);
             await Promise.race([retryPrepared.promise, recovery]);
-            expect(await unresolved()).toBe(true);
+            expect(await unresolved(target.threadId)).toBe(true);
           }
           allowRetry.resolve();
           await expect(recovery).resolves.toMatchObject({
             nativeSessionId: target.threadId,
           });
           expect(n.create.mock.calls.length).toBe(createsBefore + 1);
-          expect(await unresolved()).toBe(false);
+          expect(await unresolved(target.threadId)).toBe(false);
         } finally {
           rejectFirst.resolve();
           allowRetry.resolve();

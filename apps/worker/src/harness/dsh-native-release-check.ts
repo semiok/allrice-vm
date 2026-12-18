@@ -42,6 +42,7 @@ import {
   ACCOUNT_WORK_DISK_NAME,
   ApfsPersonVmDisk,
   FilePersonVmKeyStore,
+  PersonVmError,
   assertLaunchImagePlatform,
   checkedPublicImageCache,
   createAccountWorkDiskProvisioner,
@@ -53,6 +54,7 @@ import {
 import { parseProductionHostConfiguration } from '../person-vm/production-config.js';
 import { verifyProductionPersonVmExecutables } from '../person-vm/production-artifacts.js';
 import {
+  assertProductionHostMemoryCapacity,
   assertProductionLaunchMemoryBudget,
   createProductionLaunchProfiles,
 } from '../person-vm/production-launch-profile.js';
@@ -1132,17 +1134,19 @@ async function readCandidateVm(artifactId: string, release: ReleaseSource) {
   const approved = currentDshNativeControlArtifact();
   if (approved.artifactId !== artifactId || approved.root !== release.root)
     throw Error('vm_candidate_artifact');
-  const { disk, native, memory, lifecycle, egress } =
-    await readSealedPersonVmReleaseStorage(
-      release,
-      parseProductionHostConfiguration,
-    ).catch((error: unknown) => {
-      throw Error(
-        error instanceof z.ZodError
-          ? 'vm_candidate_host_configuration'
-          : 'vm_candidate_build_identity',
-      );
-    });
+  const {
+    configuration: { disk, native, memory, lifecycle, egress },
+  } = await readSealedPersonVmReleaseStorage(
+    release,
+    parseProductionHostConfiguration,
+  ).catch((error: unknown) => {
+    throw Error(
+      error instanceof z.ZodError || error instanceof PersonVmError
+        ? 'vm_candidate_host_configuration'
+        : 'vm_candidate_build_identity',
+      { cause: error },
+    );
+  });
   if (!egress || (disk.preprovision?.enabled && process.platform !== 'darwin'))
     throw Error('vm_candidate_host_configuration');
   await access(releaseExt4Reader, constants.X_OK).catch(() => {
@@ -1160,6 +1164,7 @@ async function readCandidateVm(artifactId: string, release: ReleaseSource) {
       profiles.industry?.maximumMemoryMiB ?? profiles.platform.memoryMiB,
       lifecycle.hostVmBudgetMiB,
     );
+    assertProductionHostMemoryCapacity(lifecycle.hostVmBudgetMiB);
   } catch {
     throw Error('vm_candidate_memory_budget');
   }
