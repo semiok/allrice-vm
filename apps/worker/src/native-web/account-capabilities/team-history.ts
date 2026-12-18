@@ -295,7 +295,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
-function hasStreamedText(stream: readonly AssistantStreamRecord[]) {
+export function hasStreamedText(stream: readonly AssistantStreamRecord[]) {
   return stream.some(
     (event) =>
       (event.type === 'text-chunks' && event.texts.some(Boolean)) ||

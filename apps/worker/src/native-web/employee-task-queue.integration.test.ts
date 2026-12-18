@@ -19877,15 +19877,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           anchor: step.seq,
           sources: [authorizedSkill],
         });
-        history.record(
-          legacyChild.id,
-          {
+        appendPluginRecord(legacyChild, 'plugin:allrice/model-disclosure', {
+          kind: 'assistant',
+          anchor: step.seq,
+          attemptId: randomUUID(),
+          startedAfterSeq: step.seq,
+          proof: {
             teamGrantEpoch: grant,
             teamHistorySubjects: [f.c!.employeeInstanceId],
           },
-          'assistant',
-          { id: randomUUID(), cursor: step.seq },
-        );
+        });
         const say = (text: string, turn: number) =>
           legacyChild.append(
             'assistant/message',
@@ -20555,7 +20556,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       session.append('turn/start', { turn: 1 });
       session.append('step/start', { turn: 1, step: 1 });
       say(1);
-      await execute(1, 'lookup', { query: 'Earlier ordinary argument' });
+      for (let i = 0; i < 5; i++)
+        await execute(1, 'lookup', { query: 'Earlier ordinary argument' });
+      expect(
+        session
+          .snapshotEvents()
+          .some(
+            (event) =>
+              pluginRecordOf(event)?.type ===
+              'plugin:allrice/repeat-reminder-source',
+          ),
+      ).toBe(false);
       session.append('step/end', { turn: 1, step: 1 });
       const restorePresentation = agent.ctx.tools.presentAs('ptc');
       const protectedStep = session.append('step/start', { turn: 1, step: 2 });
@@ -21022,6 +21033,315 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await ctx.fiber.dispose();
     }
   }, 60_000);
+
+  it.for(['revoked', 'rotated'] as const)(
+    'keeps fresh parent and child output after pure Team relay authority is %s',
+    async (mode, test) => {
+      const f = await setup({
+        thirdEmployee: 'Queue C',
+        crossWorkspaceColleague: true,
+      });
+      await openModelGate(test);
+      const { signal } = test;
+      const identity = await requireEmployeePanelsAccess(
+        f.context,
+        {
+          workspaceId: f.a.workspaceId,
+          employeeInstanceId: f.a.employeeInstanceId,
+        },
+        isolated.db,
+      );
+      const configure = (
+        operation: 'install' | 'uninstall',
+        revision: number,
+      ) =>
+        changeTeamTaskPlugin(
+          f.context,
+          identity,
+          operation === 'install'
+            ? { operation, revision, employeeIds: [f.a.employeeInstanceId] }
+            : { operation, revision },
+          signal,
+          isolated.db,
+        );
+      const currentGrant = () =>
+        isolated.db.begin((tx) => readTeamTaskPluginGrant(tx, f.a));
+      const installed = await configure('install', 0);
+      const oldEpoch = await currentGrant();
+      if (!oldEpoch) throw Error('Missing initial Team epoch');
+      const ctx = new Context();
+      const model = { provider: 'deepseek', model: 'fixture' };
+      const text = (value: string) => [{ type: 'text' as const, text: value }];
+      try {
+        await ctx.plugin(AgentRegistry);
+        await ctx.plugin(SessionStore);
+        await ctx.plugin(SessionProjectionRegistry);
+        ctx.provide('tokenMeter', { estimateMessage: () => 1 });
+        const pruner = new ToolResultPruner(ctx, {
+          thresholdChars: 160,
+          headChars: 64,
+          tailChars: 25,
+        });
+        const oldToolText = 'Old Team tool result';
+        const require = createRequire(import.meta.url);
+        const web = createRequire(require.resolve('@deepseek-ai/dsh-web-app'));
+        await ctx.plugin(
+          await import(web.resolve('@deepseek-ai/dsh-session-turn-outline')),
+        );
+        const history = installModelDisclosureHistory(ctx, z, {
+          appendPluginRecord,
+          pluginRecordOf,
+        });
+        const parent = ctx.sessions.create(SessionId(f.a.nativeSessionId), {});
+        const child = ctx.sessions.create(SessionId(randomUUID()), {
+          meta: { parentSession: parent.id, origin: 'subagent' },
+        });
+        const oldSelection = {
+          teamGrantEpoch: oldEpoch,
+          teamHistorySubjects: [f.b.employeeInstanceId],
+        };
+        function queueRelay(
+          session: typeof parent,
+          message: UserMessage,
+          teamEpoch?: string,
+          modelDisclosure:
+            DEntryModelDisclosure['proofs'][number] | null = null,
+        ) {
+          const splice = session.append('agent/inbox/spliced', {
+            target: 'next-turn',
+            start: 0,
+            removedCount: 0,
+            inserted: [message],
+          });
+          appendPluginRecord(session, accountHistoryRecord, {
+            phase: 'relay',
+            anchor: splice.seq,
+            messageId: message.id,
+            claims: {
+              subagentEpoch: randomUUID(),
+              ...(teamEpoch && { teamEpoch }),
+            },
+            modelDisclosure,
+          });
+        }
+        function start(
+          session: typeof parent,
+          turn: number,
+          message: UserMessage,
+        ) {
+          session.append('turn/start', { turn });
+          const step = session.append('step/start', { turn, step: 1 });
+          session.append('user/message', message, { surfaceOp: 'append' });
+          return step;
+        }
+        function finish(
+          session: typeof parent,
+          turn: number,
+          value: string,
+          longResult?: string,
+        ) {
+          const tool = longResult && {
+            type: 'tool-call' as const,
+            id: ToolCallId(randomUUID()),
+            name: 'ordinary_tool',
+            arguments: '{}',
+          };
+          session.append(
+            'assistant/message',
+            {
+              turn,
+              step: 1,
+              stream: [],
+              message: createAssistantMessage({
+                source: model,
+                content: tool ? [...text(value), tool] : text(value),
+              }),
+            },
+            { surfaceOp: 'append' },
+          );
+          let result;
+          if (tool && longResult) {
+            const call = session.append('tool/call', {
+              turn,
+              step: 1,
+              callId: tool.id,
+              name: tool.name,
+              arguments: tool.arguments,
+            });
+            result = session.append(
+              'tool/result',
+              {
+                turn,
+                step: 1,
+                message: createToolResultMessage({
+                  callId: tool.id,
+                  isError: false,
+                  content: text(longResult),
+                }),
+              },
+              { surfaceOp: 'append', sourceEventSeqs: [call.seq] },
+            );
+          }
+          session.append('step/end', { turn, step: 1 });
+          session.append('turn/end', { turn, reason: { kind: 'completed' } });
+          return result;
+        }
+        const settledMessage = (value: string) =>
+          createUserMessage({
+            source: {
+              kind: 'subagent-settled',
+              form: 'notice',
+              summary: value,
+              senderSessionId: child.id,
+            },
+            content: text(value),
+          });
+        const human = (value: string) =>
+          createUserMessage({
+            source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
+            content: text(value),
+          });
+        const oldChild = createUserMessage({
+          source: { kind: 'user' },
+          content: text('Old child input'),
+        });
+        let originalTool: SessionSeq | undefined;
+        for (const [session, message] of [
+          [child, oldChild],
+          [parent, settledMessage('Old settlement')],
+        ] as const) {
+          queueRelay(session, message, oldEpoch, oldSelection);
+          const step = start(session, 1, message);
+          history.record(session.id, oldSelection, 'assistant', {
+            id: randomUUID(),
+            cursor: step.seq,
+          });
+          const result = finish(
+            session,
+            1,
+            'Old Team reply',
+            session === child
+              ? oldToolText + ' long content'.repeat(70)
+              : undefined,
+          );
+          if (result) originalTool = result.seq;
+        }
+        const removed = await configure('uninstall', installed.revision);
+        expect(await currentGrant()).toBeNull();
+        if (mode === 'rotated') await configure('install', removed.revision);
+        const epoch = await currentGrant();
+        expect(epoch).not.toBe(oldEpoch);
+        if (mode === 'rotated') expect(epoch).toEqual(expect.any(String));
+        const fresh = epoch
+          ? {
+              teamGrantEpoch: epoch,
+              teamHistorySubjects: [f.c!.employeeInstanceId],
+            }
+          : {};
+        for (const [session, answer] of [
+          [child, 'Fresh child reply'],
+          [parent, 'Fresh parent reply'],
+        ] as const) {
+          // A continuable child opens its activation before the native pre-step prune.
+          const outputStart = session.seq;
+          if (session === child) {
+            if (originalTool === undefined)
+              throw Error('Missing old tool result');
+            const { pruned } = pruner.pruneSession(session);
+            expect(pruned).toHaveLength(1);
+            expect(pruned[0]?.originalSeq).toBe(originalTool);
+            expect(pruned[0]?.replacementSeq).toBeGreaterThanOrEqual(
+              outputStart,
+            );
+            const replacement = child
+              .snapshotEvents()
+              .find((event) => event.seq === pruned[0]?.replacementSeq);
+            expect(JSON.stringify(replacement)).toContain(oldToolText);
+          }
+          const shadowed = session
+            .snapshotEvents()
+            .findLast((event) => event.type === 'assistant/message');
+          if (!shadowed) throw Error('Missing earlier assistant output');
+          const compactionId = CompactionId(randomUUID());
+          session.append('compaction/start', { turn: 2, compactionId });
+          history.record(session.id, fresh, 'compaction');
+          session.append('compaction/summary', {
+            ...model,
+            compactionId,
+            llmStreamCall: true,
+            summary: text('Fresh checkpoint'),
+            rawOutput: text('Fresh checkpoint'),
+            shadowedRange: { start: shadowed.seq, end: shadowed.seq },
+            shadowedSeqs: [shadowed.seq],
+            shadowedTokenCount: 1,
+          });
+          session.append('compaction/end', { turn: 2, compactionId });
+          const next = start(session, 2, human('Fresh request'));
+          history.record(session.id, fresh, 'assistant', {
+            id: randomUUID(),
+            cursor: next.seq,
+          });
+          finish(session, 2, answer);
+          if (session === child) {
+            const forwarding = history.relay(child, outputStart);
+            if (epoch) {
+              expect(forwarding).toMatchObject({
+                teamGrantEpoch: epoch,
+                returnFileProofIds: [],
+              });
+              expect(forwarding?.unconfirmed).toBeUndefined();
+            } else expect(forwarding).toBeUndefined();
+            const settled = settledMessage('Fresh continued settlement');
+            queueRelay(parent, settled, epoch ?? undefined, forwarding ?? null);
+            parent.append('user/message', settled, { surfaceOp: 'append' });
+          }
+          const frame = {
+            type: 'snapshot',
+            cursor: session.seq - 1,
+            records: session
+              .snapshotEvents()
+              .map((event) => ({ type: 'event', event })),
+            projections: ctx.sessionProjections.snapshot(session),
+          };
+          const proof = await history.read(session.id, frame, signal);
+          if (!proof) throw Error('Missing original Team proof');
+          const visible = await isolated.db.begin(async (tx) => {
+            const deadline =
+              await modelSelection.readDEntryLoginDispatchDeadline(
+                tx,
+                f.context,
+              );
+            const verdict = await lockDEntryModelDisclosure(
+              tx,
+              f.initial,
+              f.context.sessionId!,
+              {
+                nativeSessionId: parent.id,
+                workspaceId: f.a.workspaceId,
+                threadId: f.a.threadId,
+                employeeInstanceId: f.a.employeeInstanceId,
+              },
+              proof,
+              signal,
+              deadline,
+            );
+            return verdict();
+          });
+          const result = JSON.stringify(
+            projectDEntryModelHistory(frame, proof, visible),
+          );
+          expect(result).not.toContain('Old Team reply');
+          expect(result).not.toContain(oldToolText);
+          expect(result).toContain('Fresh checkpoint');
+          expect(result).toContain(answer);
+          if (session === parent)
+            expect(result).toContain('Fresh continued settlement');
+        }
+      } finally {
+        await ctx.fiber.dispose();
+      }
+    },
+  );
 
   it.for(['team return', 'file only', 'Team follow-up'] as const)(
     'withholds buffered %s frames from a second login after the dispatch login is revoked without steer',

@@ -2980,7 +2980,8 @@ class PrincipalService extends TypertRemoteService {
                   item,
                   active,
                 )
-              : pageMethod.endpoint === 'job/list'
+              : pageMethod.endpoint === 'job/list' &&
+                  this.hasModelDisclosureReader()
                 ? await this.readModelDisclosure(
                     z
                       .object({ sessionId: z.string() })

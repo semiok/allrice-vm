@@ -4702,6 +4702,12 @@ export function applyNativeWebOwner(
                       'Native managed stream selection exceeds limit',
                     );
                   owned.managed = { agent, invocation, opening };
+                  account?.recordModelDisclosure?.(
+                    selection.sessionId,
+                    selection,
+                    'assistant',
+                    opening,
+                  );
                   return {
                     managedSelection: request.toString('base64url'),
                     release,

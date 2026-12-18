@@ -12,7 +12,11 @@ import type {
   pluginRecordOf,
   Session,
 } from '@deepseek-ai/dsh-session';
-import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
+import type {
+  SessionEvent,
+  SessionId,
+  SessionLogOffset,
+} from '@deepseek-ai/dsh-session/types';
 import type {} from '@deepseek-ai/dsh-agent';
 import type {} from '@deepseek-ai/dsh-subagent';
 import type {} from '@deepseek-ai/dsh-tool-todo';
@@ -35,6 +39,7 @@ import {
   hasLoggedQuestionBatch,
   hasQuestionAnswers,
   hasQuestionBatch,
+  hasStreamedText,
   isTimedAskUserQuestionSchema,
   pendingQuestion,
   readAccountHistoryRecord,
@@ -54,6 +59,7 @@ function recordedProofSchema(z: typeof Zod) {
     liveLoginIds: z.array(z.uuid()).min(1).optional(),
     kind: z.enum(['assistant', 'compaction']),
     proof: dEntryModelDisclosureProofSchema(z),
+    relayInputsChecked: z.literal(true).optional(),
   });
 }
 type RecordedProof = Zod.infer<ReturnType<typeof recordedProofSchema>>;
@@ -201,6 +207,30 @@ function appendEvidence(
   if (!left?.length) return right;
   if (!right?.length || left === right) return left;
   return [...new Set([...left, ...right])];
+}
+
+function settlementOutputSequences(events: readonly SessionEvent[]) {
+  // The native settlement uses the last nonempty assistant message, or
+  // streamed text when no committed message is available.
+  const reply = events.findLast(
+    (event) =>
+      event.type === 'assistant/message' && event.data.message.content.length,
+  );
+  const sequences = reply ? [reply.seq] : [];
+  for (const event of events) {
+    const streamed =
+      !reply &&
+      (event.type === 'assistant/message' ||
+        event.type === 'assistant/attempt') &&
+      hasStreamedText(event.data.stream);
+    // Structured output is a separate field in the native settlement.
+    const structured =
+      (event.type === 'tool/call' ||
+        event.type === 'tool/ptc-dispatch-start') &&
+      event.data.name === 'structured_output';
+    if (streamed || structured) sequences.push(event.seq);
+  }
+  return sequences;
 }
 
 function historyIndex(
@@ -480,8 +510,8 @@ function historyIndex(
     get hasProtectedHistory() {
       return bySequence.size > 0;
     },
-    get hasProtectedChildInput() {
-      return Boolean(childInput?.evidence.length);
+    get hasProtectedRelayInput() {
+      return Boolean(childInput?.evidence.length || consumedRelays?.length);
     },
     liveLogins(seq: number) {
       return liveLoginsBySequence.get(seq)?.logins;
@@ -492,23 +522,18 @@ function historyIndex(
       const origin = reminderCalls.get(callId);
       if (origin && origin.rootCallId === rootCallId) return origin.seq;
     },
-    relay(outputStart?: number) {
+    relay(settlementSequences?: readonly number[]) {
       const sequences =
-        outputStart === undefined
-          ? lastAssistant === undefined
-            ? []
-            : [lastAssistant]
-          : [...bySequence.keys(), ...liveLoginsBySequence.keys()].filter(
-              (seq) => seq >= outputStart,
-            );
+        settlementSequences ??
+        (lastAssistant === undefined ? [] : [lastAssistant]);
       let proof =
-        outputStart === undefined
+        settlementSequences === undefined
           ? (resultProof ?? currentAttemptProof())
-          : childInput?.evidence;
+          : undefined;
       let logins =
-        outputStart === undefined
+        settlementSequences === undefined
           ? (resultLogins ?? attemptLogins)
-          : childInput?.liveLoginIds;
+          : undefined;
       for (const seq of sequences) {
         proof = appendEvidence(proof, bySequence.get(seq));
         logins = appendLogins(logins, liveLoginsBySequence.get(seq)?.logins);
@@ -611,6 +636,7 @@ function historyIndex(
           liveLoginIds,
           kind,
           proof,
+          relayInputsChecked,
         } = parsed.data;
         const evidence =
           proof.teamGrantEpoch ||
@@ -621,9 +647,11 @@ function historyIndex(
             ? [proof]
             : [];
         if (kind === 'compaction' && anchor === compaction) {
+          compactionCheckedRelays ||= relayInputsChecked === true;
           compactionProof = appendEvidence(compactionProof, evidence);
           compactionLogins = liveLoginIds;
         } else if (kind === 'assistant' && step && step.seq === anchor) {
+          attemptCheckedRelays ||= relayInputsChecked === true;
           attemptProof = appendEvidence(attemptProof, evidence);
           attemptLogins = liveLoginIds;
           rememberStepProof();
@@ -656,10 +684,10 @@ function historyIndex(
           ? [parsed.data]
           : parsed && unconfirmed;
         if (phase === 'compaction' && anchor === compaction) {
-          compactionCheckedRelays = relayInputsChecked === true;
+          compactionCheckedRelays ||= relayInputsChecked === true;
           compactionProof = appendEvidence(compactionProof, evidence);
         } else if (phase === 'assistant' && step && anchor === step.seq) {
-          attemptCheckedRelays = relayInputsChecked === true;
+          attemptCheckedRelays ||= relayInputsChecked === true;
           attemptProof = appendEvidence(attemptProof, evidence);
           rememberStepProof();
         }
@@ -1217,10 +1245,9 @@ export function installModelDisclosureHistory(
       const session = exec.agent.session;
       for (const message of decision.additionalContexts) {
         if (repeatedAccountTool(message) !== exec.name) continue;
-        const anchor = liveIndex(session).reminderCall(
-          exec.callId,
-          exec.rootCallId,
-        );
+        const index = liveIndex(session);
+        if (!index.hasProtectedHistory) return decision;
+        const anchor = index.reminderCall(exec.callId, exec.rootCallId);
         if (anchor === undefined) continue;
         native.appendPluginRecord(session, reminderDisclosureRecord, {
           messageId: message.id,
@@ -1235,8 +1262,15 @@ export function installModelDisclosureHistory(
   );
 
   return {
-    relay(session: Session, outputStart?: number) {
-      return liveIndex(session).relay(outputStart);
+    relay(input: Session, outputStart?: number) {
+      const session = original(input);
+      const settlementSequences =
+        outputStart === undefined
+          ? undefined
+          : settlementOutputSequences(
+              session.snapshotEvents(outputStart as SessionLogOffset),
+            );
+      return liveIndex(session).relay(settlementSequences);
     },
     record(
       id: SessionId,
@@ -1257,8 +1291,7 @@ export function installModelDisclosureHistory(
       if (
         kind === 'assistant' &&
         !selected &&
-        (!session?.header.parentSession ||
-          !liveIndex(session).hasProtectedChildInput)
+        (!session || !liveIndex(session).hasProtectedRelayInput)
       )
         return;
       if (
@@ -1290,6 +1323,8 @@ export function installModelDisclosureHistory(
       native.appendPluginRecord(session, modelDisclosureRecord, {
         anchor: anchor.seq,
         kind,
+        // Older model stamps could predate relay input checks.
+        relayInputsChecked: true,
         ...(opening && {
           attemptId: opening.id,
           startedAfterSeq: opening.cursor,

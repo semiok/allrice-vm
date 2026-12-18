@@ -836,17 +836,21 @@ function indexSkillHistory(
           !('rpcId' in source) &&
           initialChildMessage === undefined;
         if (childPrompt) initialChildMessage = message.id;
-        if (
-          childPrompt ||
-          relaySources.has(message.id) ||
-          source.kind === 'agent-message' ||
-          source.kind === 'subagent-settled'
-        ) {
+        const explicitRelay =
+          source.kind === 'agent-message' || source.kind === 'subagent-settled';
+        if (childPrompt || relaySources.has(message.id) || explicitRelay) {
           const sources = relaySources.get(message.id) ?? [
             unconfirmedRelaySource,
           ];
           for (const source of sources) consumedRelaySources.add(source);
-          attach(message.id, sources);
+          // Relay receipts attest to file provenance. Keep the existing Skill
+          // checks when an explicit native relay is replayed in a later turn.
+          const skillSources = explicitRelay
+            ? fallback().filter(
+                (source) => !requiresCurrentFileAuthority(source),
+              )
+            : noSources;
+          attach(message.id, mergeSources([sources, skillSources]));
           inboxAnchors.delete(message.id);
           relaySources.delete(message.id);
           break;
