@@ -35,7 +35,6 @@ import {
 } from '../../../apps/web/lib/d-entry/account-workbench-http';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
-  accountAntCollabStateSchema,
   accountDraftModelCatalogEndpoint,
   accountModelSelectionRevisionHeader,
   employeeColorPalette,
@@ -44,7 +43,6 @@ import {
   accountNativeProfileRestrictions,
   dEntryEmployeeAgentPresetId,
   dEntryNewSessionTitle,
-  readDEntryAdmittedTeamIntent,
 } from '@allrice/contracts';
 import type {
   DEntryPageInput,
@@ -175,44 +173,11 @@ import {
   employeePluginDirectoryChanged,
   employeePluginGrantChanged,
 } from '../src/employee-plugin-carrier-http';
-import {
-  DEntryAccountBrowserRevoked,
-  requireEmployeePanelsAccess,
-} from '@allrice/database';
-import {
-  changeTeamTaskPlugin,
-  readTeamTaskPlugin,
-  readTeamTaskPluginGrant,
-} from '@allrice/database/team-task-plugin';
+import { DEntryAccountBrowserRevoked } from '@allrice/database';
+import { readDEntryTeamAccess } from '@allrice/database/team-task-plugin';
 import { createFileArchive } from '@allrice/file-archives';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { setTimeout as delay } from 'node:timers/promises';
-
-async function selectDraftRange(editor: Locator, start: number, end: number) {
-  await editor.focus();
-  await editor.evaluate(
-    async (element, { start, end }) => {
-      const text = document
-        .createTreeWalker(element, NodeFilter.SHOW_TEXT)
-        .nextNode();
-      const selection = window.getSelection();
-      if (!text || !selection) throw Error('Missing native draft text node');
-      selection.setBaseAndExtent(text, start, text, end);
-      // The browser dispatches selectionchange on a subsequent frame.
-      await new Promise<void>((resolve) =>
-        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
-      );
-      if (
-        selection.anchorNode !== text ||
-        selection.anchorOffset !== start ||
-        selection.focusNode !== text ||
-        selection.focusOffset !== end
-      )
-        throw Error('Native draft range did not settle');
-    },
-    { start, end },
-  );
-}
 
 // Substitute only Next's request-local Cookie transport. The Web routes use
 // the real authentication adapter, opaque session token and PostgreSQL rows.
@@ -2029,7 +1994,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
           name: '应用插件筛选',
         });
         expect(await pluginFilters.getByRole('tab').allTextContents()).toEqual([
-          '已安装 1',
+          '已安装 2',
           '全部插件 3',
           '工作台面板 1',
           '对话能力 2',
@@ -3344,14 +3309,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 throw Error('Unexpected fixture asset read');
               },
             });
-          const antPreferences = new Map<
-            string,
-            { enabled: boolean; revision: number }
-          >();
-          const antEpochs = new Map<string, string>();
-          let failTeamRead = true;
           let holdTeamRenewal:
-            { until: Promise<void>; sessionId?: string } | undefined;
+            { until: Promise<void>; sessionId: string } | undefined;
           let holdVocationalCatalog: Promise<void> | undefined;
           const guideBrandStreamPath = `/api/v1/d-entry/panels/${employeeInstanceId}/brand-media/workspace/events`;
           let guideBrandStreamStatus: 200 | 503 | undefined;
@@ -3365,8 +3324,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             | undefined;
           function holdGuideDirectory(
             employeeId: string,
-            type:
-              'modules' | 'brand-installation' | 'team-task-plugin' = 'modules',
+            type: 'modules' | 'brand-installation' = 'modules',
           ) {
             const requested = Promise.withResolvers<void>();
             const response = Promise.withResolvers<
@@ -3399,7 +3357,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             connectionId,
             openAiSolHigh: () => offerOfficialApi,
           };
-          let failTeamWrite = false;
           try {
             assertOpen();
             carrierOpening = createProductionAccountCarrier(
@@ -3418,67 +3375,30 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     signal: AbortSignal,
                   ) => signal.throwIfAborted(),
                   task: runtime,
-                  async antCollab(
+                  async readTeamAccess(
                     _login: typeof context,
                     id: string,
-                    state:
-                      | {
-                          enabled: boolean;
-                          revision: number;
-                          grantEpoch: string;
-                        }
-                      | undefined,
                     signal: AbortSignal,
-                    readbackGrantEpoch?: string,
                   ) {
-                    signal.throwIfAborted();
-                    if (
-                      !state &&
-                      !readbackGrantEpoch &&
-                      holdTeamRenewal &&
-                      (!holdTeamRenewal.sessionId ||
-                        holdTeamRenewal.sessionId === id)
-                    )
+                    if (holdTeamRenewal?.sessionId === id)
                       await whileFixtureOpen(holdTeamRenewal.until);
                     signal.throwIfAborted();
-                    const root = directory.roots.find(
-                      (root) => root.nativeSessionId === id,
-                    );
-                    if (!root) throw Error('Unexpected collaboration root');
-                    const epoch = await db.begin((tx) =>
-                      readTeamTaskPluginGrant(tx, {
-                        organizationId,
-                        personId: viewerId,
-                        workspaceId: root.workspaceId,
-                        employeeInstanceId: root.employeeInstanceId,
-                      }),
-                    );
-                    const expected = state?.grantEpoch ?? readbackGrantEpoch;
-                    if (expected && expected !== epoch)
-                      throw new DataAccessError('authorization_denied');
-                    if (!epoch) throw Error('Team Task is unavailable');
-                    const rootId = root.nativeSessionId;
-                    const stored =
-                      antEpochs.get(rootId) === epoch
-                        ? antPreferences.get(rootId)
-                        : undefined;
-                    const current = stored ?? { enabled: false, revision: 0 };
-                    if (!state) {
-                      if (failTeamRead)
-                        throw Error('Team preference read failed');
-                      return { ...current, grantEpoch: epoch };
-                    }
-                    if (failTeamWrite)
-                      throw Error('Team preference write failed');
-                    if (current.revision !== state.revision)
-                      throw Error('Stale collaboration option');
-                    const next = {
-                      enabled: state.enabled,
-                      revision: state.revision + 1,
-                    };
-                    antPreferences.set(rootId, next);
-                    antEpochs.set(rootId, epoch);
-                    return { ...next, grantEpoch: epoch };
+                    return db.begin(async (tx) => {
+                      const origin = await readDEntryEmployeeSessionOrigin(
+                        { ...hostKey, nativeSessionId: id },
+                        tx,
+                      );
+                      if (
+                        !origin ||
+                        origin.binding.parentNativeSessionId !== null
+                      )
+                        throw new DataAccessError('authorization_denied');
+                      const { epoch } = await readDEntryTeamAccess(
+                        tx,
+                        origin.binding,
+                      );
+                      return { epoch };
+                    });
                   },
                   async listWorkspaceDirectory(
                     _login: typeof context,
@@ -4625,7 +4545,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             if (endpoint === 'session/create')
               details = Object.keys(request.payload.args.request);
-            if (endpoint === 'allrice-ant-collab/read' && status !== 200)
+            if (endpoint === 'allrice-delegation/access')
               details = { sessionId: request.payload.args.sessionId };
             const call: (typeof calls)[number] = {
               phase: requestPhase,
@@ -4668,6 +4588,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
             } else wireEnvelope = JSON.parse(bytes.toString('utf8'));
             const reply = recordReply.safeParse(wireEnvelope);
+            if (endpoint === 'allrice-delegation/access' && reply.success) {
+              call.details = {
+                sessionId: request.payload.args.sessionId,
+                epoch: z
+                  .object({ epoch: z.uuid().nullable() })
+                  .safeParse(reply.data.result.value).data?.epoch,
+              };
+            }
             if (endpoint === 'session/modelCatalog' && reply.success)
               browserModelCatalog = reply.data.result;
             if (!reply.success) call.wireFailure = 'bad-envelope';
@@ -5062,7 +4990,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const originalGuideCard = await guideCard.boundingBox();
           const otherId = directory.roots[1]!.employeeInstanceId;
           await page.evaluate(recordGuidePaints);
-          const otherEmployee = holdGuideDirectory(otherId, 'team-task-plugin');
           const otherModuleReply = page.waitForResponse((reply) => {
             const url = new URL(reply.url());
             return (
@@ -5072,35 +4999,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               url.searchParams.get('view') === 'vocational'
             );
           });
-          try {
-            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
-            await editor(roots[1]!).waitFor();
-            await otherEmployee.requested;
-            await otherModuleReply;
-            await guideCard.waitFor();
-            const updatedTeam = holdGuideDirectory(otherId, 'team-task-plugin');
-            try {
-              await page.evaluate(
-                (topic) => window.dispatchEvent(new Event(topic)),
-                `allrice.team-task-plugin:${organizationId}:${viewerId}`,
-              );
-              await updatedTeam.requested;
-              // A superseded directory claimed this employee had Team Tasks.
-              otherEmployee.release({
-                status: 200,
-                body: JSON.stringify({
-                  installed: true,
-                  enabledEmployeeIds: [otherId],
-                  revision: 1,
-                }),
-              });
-              await guideCard.waitFor();
-            } finally {
-              updatedTeam.release();
-            }
-          } finally {
-            otherEmployee.release();
-          }
+          await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
+          await editor(roots[1]!).waitFor();
+          await otherModuleReply;
           await guide.locator('[data-guide-pages="2"]').waitFor();
           const otherGuidePaints = (
             await collectGuidePaints(page, roots[1]!.nativeSessionId)
@@ -5272,29 +5173,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
             };
           }
-          async function expectNoTeamEntry() {
-            const dialog = await openDetails('产品策划');
-            await dialog.getByText('暂无可在此打开的应用插件。').waitFor();
-            expect(await detailEntry('产品策划', '团队任务').count()).toBe(0);
-            await closeDetails('产品策划');
-          }
-          async function expectThemeDefaults(
-            control: Locator,
-            properties: readonly string[],
-          ) {
-            expect(
-              await control.evaluate((element, tokens) => {
-                const actual = getComputedStyle(element);
-                const theme = getComputedStyle(document.body);
-                return tokens.every(
-                  (token) =>
-                    actual.getPropertyValue(token) ===
-                    theme.getPropertyValue(token),
-                );
-              }, properties),
-            ).toBe(true);
-          }
-          const teamShortcut = detailEntry('产品策划', '团队任务');
           const teamGuide = page.getByRole('dialog', {
             name: '团队任务',
             exact: true,
@@ -5302,11 +5180,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const composerTeam = page.getByRole('switch', {
             name: '当前会话的团队任务',
             exact: true,
-          });
-          const composerBehindTeamGuide = page.getByRole('switch', {
-            name: '当前会话的团队任务',
-            exact: true,
-            includeHidden: true,
           });
           async function openTeamGuide(employee = '产品策划') {
             await openDetails(employee);
@@ -5320,20 +5193,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await teamGuide.waitFor({ state: 'hidden' });
             await closeDetails(employee);
           }
-          async function toggleTeamFromGuide(employee = '产品策划') {
-            await openTeamGuide(employee);
-            await antToggle
-              .and(page.locator(':not([aria-disabled="true"])'))
-              .click();
-            await antToggle
-              .and(
-                page.locator(
-                  '[aria-checked="true"]:not([aria-disabled="true"])',
-                ),
-              )
-              .waitFor();
-            await closeTeamGuide(employee);
-          }
           const pluginEvidence =
             process.env.ALLRICE_RUN_PLUGIN_QUICK_DOCK_SCREENSHOTS === '1'
               ? await createBrowserArtifacts()
@@ -5344,10 +5203,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               pluginEvidence,
               browser.version(),
             );
-          const antToggle = teamGuide.getByRole('switch', {
-            name: '团队任务',
-            exact: true,
-          });
           await captureNewSessionGuide(page, browser.version(), 'double');
           await appsCard.click();
           await guide.getByRole('button', { name: /^品牌自媒体/ }).waitFor();
@@ -5489,7 +5344,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           if (await backToGuideHome.isVisible()) await backToGuideHome.click();
           await guideCard.waitFor();
           await noGlobalPlugins();
-          await expectNoTeamEntry();
           const persona = await openDetails('产品策划');
           await persona
             .getByRole('button', { name: '编辑员工', exact: true })
@@ -5570,238 +5424,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const nativeTeam = page.getByRole('button', {
             name: /智能体团队|Agent Team/,
           });
-          const composerTeamState = (enabled: boolean) =>
-            composerTeam.and(
-              page.locator(`[aria-checked="${enabled}"]:enabled`),
-            );
           const teamRpcUrl = origin + '/api/v1/d-entry/account/rpc';
-          const isTeamSave = (request: PlaywrightRequest) =>
-            request.url() === teamRpcUrl &&
-            request.method() === 'POST' &&
-            request.postDataJSON()?.endpoint === 'allrice-ant-collab/set';
-
-          const inFirstRoot = (request: PlaywrightRequest) =>
-            JSON.parse(request.postDataJSON().envelope).payload.args
-              .sessionId === roots[0]!.nativeSessionId;
-          const isTeamRead = (request: PlaywrightRequest) =>
-            request.url() === teamRpcUrl &&
-            request.method() === 'POST' &&
-            request.postDataJSON()?.endpoint === 'allrice-ant-collab/read' &&
-            inFirstRoot(request);
-          const isTeamReceiptRead = (request: PlaywrightRequest) =>
-            isTeamRead(request) &&
-            Boolean(
-              JSON.parse(request.postDataJSON().envelope).payload.args
-                .readbackGrantEpoch,
-            );
-          const pendingTeamReads = new Set<PlaywrightRequest>();
-          const trackTeamRead = (request: PlaywrightRequest) => {
-            if (isTeamRead(request)) pendingTeamReads.add(request);
-          };
-          const settleTeamRead = (request: PlaywrightRequest) => {
-            pendingTeamReads.delete(request);
-          };
-          page.on('request', trackTeamRead);
-          page.on('requestfinished', settleTeamRead);
-          page.on('requestfailed', settleTeamRead);
-
-          async function holdTeamRpc(
-            matches: (request: PlaywrightRequest) => boolean,
-            mode: 'before' | 'after' | 'lose-reply' | 404 | 503 = 'before',
-          ) {
-            const entered = Promise.withResolvers<PlaywrightRequest>();
-            void entered.promise.catch(() => {});
-            const release = Promise.withResolvers<void>();
-            let held = false;
-            const hold = async (route: Route) => {
-              if (held || !matches(route.request())) return route.fallback();
-              held = true;
-              try {
-                const reply =
-                  mode === 'before' || typeof mode === 'number'
-                    ? undefined
-                    : await route.fetch();
-                entered.resolve(route.request());
-                await release.promise;
-                if (mode === 'lose-reply') await route.abort();
-                else if (typeof mode === 'number')
-                  await route.fulfill({ status: mode, json: {} });
-                else if (reply) await route.fulfill({ response: reply });
-                else await route.fallback();
-              } catch (error) {
-                entered.reject(error);
-                await route.abort().catch(() => {});
-              }
-            };
-            await page.route(teamRpcUrl, hold);
-            return {
-              get entered() {
-                return waitForAccountFixture(
-                  'the intercepted Team RPC',
-                  whileFixtureOpen(entered.promise),
-                  7000,
-                );
-              },
-              release: release.resolve,
-              async dispose() {
-                release.resolve();
-                await page.unroute(teamRpcUrl, hold);
-              },
-            };
-          }
-
-          async function clickComposerAndWaitForSave(enabled: boolean) {
-            const response = page.waitForResponse((reply) =>
-              isTeamSave(reply.request()),
-            );
-            await composerTeam.click();
-            expect(await (await response).json()).toMatchObject({
-              result: { ok: true, value: { enabled } },
-            });
-            await composerTeamState(enabled).waitFor();
-          }
-
-          async function clickComposerFirstFrame(enabled: boolean) {
-            const frame = await composerTeam.evaluate((element) => {
-              const button = element as HTMLButtonElement;
-              const label = button.parentElement!;
-              const color = getComputedStyle(label).color;
-              const before = performance.now();
-              button.click();
-              return new Promise<{
-                checked: string | null;
-                disabled: boolean;
-                dimmed: boolean;
-                ms: number;
-              }>((resolve) =>
-                requestAnimationFrame(() =>
-                  resolve({
-                    checked: button.getAttribute('aria-checked'),
-                    disabled: button.disabled,
-                    dimmed:
-                      getComputedStyle(label).color !== color ||
-                      getComputedStyle(button).opacity !== '1',
-                    ms: performance.now() - before,
-                  }),
-                ),
+          const isRetiredTeamRequest = (request: PlaywrightRequest) =>
+            new URL(request.url()).pathname.endsWith('/team-task-plugin') ||
+            (request.url() === teamRpcUrl &&
+              request.method() === 'POST' &&
+              String(request.postDataJSON()?.endpoint).startsWith(
+                'allrice-ant-collab/',
+              ));
+          const retiredTeamRequests: string[] = [];
+          const teamAccessRoots: string[] = [];
+          page.on('request', (request) => {
+            if (isRetiredTeamRequest(request))
+              retiredTeamRequests.push(request.url());
+            if (request.url() !== teamRpcUrl || request.method() !== 'POST')
+              return;
+            const body = request.postDataJSON();
+            if (body?.endpoint === 'allrice-delegation/access')
+              teamAccessRoots.push(
+                JSON.parse(body.envelope).payload.args.sessionId,
               );
-            });
-            expect(frame).toMatchObject({
-              checked: String(enabled),
-              disabled: false,
-              dimmed: false,
-            });
-            return frame.ms;
-          }
-
-          async function verifyTeamComposerPalette() {
-            const colors = await composerTeam.evaluate((button) => {
-              const card = button.closest('[data-composer-card]')!;
-              const send = card.querySelector<HTMLButtonElement>(
-                'button[aria-label="发送消息"]',
-              )!;
-              const thumb = button.firstElementChild!;
-              const dark = document.body.hasAttribute('data-ds-dark-theme');
-              const canvas = new OffscreenCanvas(1, 1).getContext('2d')!;
-              const paint = (color: string, under = 'transparent') => {
-                canvas.clearRect(0, 0, 1, 1);
-                canvas.fillStyle = under;
-                canvas.fillRect(0, 0, 1, 1);
-                canvas.fillStyle = color;
-                canvas.fillRect(0, 0, 1, 1);
-                return [...canvas.getImageData(0, 0, 1, 1).data].slice(0, 3);
-              };
-              const sendStyle = getComputedStyle(send);
-              const opacity = Number(sendStyle.opacity);
-              const surfaceColor = getComputedStyle(card).backgroundColor;
-              const surface = paint(surfaceColor);
-              const mix = (color: string) =>
-                paint(color).map((channel, i) =>
-                  Math.round(channel * opacity + surface[i]! * (1 - opacity)),
-                );
-              const track = paint(
-                getComputedStyle(button).backgroundColor,
-                surfaceColor,
-              );
-              const checked = button.getAttribute('aria-checked') === 'true';
-              const thumbStyle = getComputedStyle(thumb);
-              const expectedThumb = dark
-                ? mix(sendStyle.color)
-                : paint(sendStyle.color);
-              const native = document.createElement('span');
-              native.style.boxShadow = 'var(--dsw-shadow-lv1)';
-              card.append(native);
-              const nativeShadow = getComputedStyle(native).boxShadow;
-              native.remove();
-              return {
-                dark,
-                track,
-                expectedTrack: checked ? mix(sendStyle.backgroundColor) : track,
-                thumb: paint(thumbStyle.backgroundColor),
-                expectedThumb,
-                shadow: thumbStyle.boxShadow,
-                nativeShadow,
-                border: thumbStyle.borderTopWidth,
-                outline: thumbStyle.outlineStyle,
-                sendDisabled: send.disabled,
-              };
-            });
-            expect(colors.sendDisabled).toBe(true);
-            for (const [actual, wanted] of [
-              [colors.track, colors.expectedTrack],
-              [colors.thumb, colors.expectedThumb],
-            ] as const)
-              actual.forEach((channel, i) =>
-                expect(Math.abs(channel - wanted[i]!)).toBeLessThanOrEqual(1),
-              );
-            expect(colors.thumb).not.toEqual(colors.track);
-            expect(colors).toMatchObject({ border: '0px', outline: 'none' });
-            expect(colors.shadow).toBe(colors.nativeShadow);
-            expect(colors.shadow).not.toBe('none');
-            if (pluginEvidence)
-              console.info('Team composer palette:', JSON.stringify(colors));
-          }
-
-          async function captureTeamComposer(
-            enabled: boolean,
-            pending = false,
-          ) {
-            await composerTeamState(enabled).waitFor();
-            await verifyTeamComposerPalette();
-            if (!pluginEvidence) return;
-            const viewport = page.viewportSize()!;
-            const dark = await page
-              .locator('body')
-              .evaluate((body) => body.hasAttribute('data-ds-dark-theme'));
-            const state = enabled ? 'on' : 'off';
-            try {
-              await page.mouse.move(5, 5);
-              for (const width of [1440, 390]) {
-                await page.setViewportSize({ width, height: 900 });
-                for (const theme of ['light', 'dark'] as const) {
-                  await page.emulateMedia({ colorScheme: theme });
-                  await page.waitForFunction(
-                    (isDark) =>
-                      document.body.hasAttribute('data-ds-dark-theme') ===
-                      isDark,
-                    theme === 'dark',
-                  );
-                  await composerTeamState(enabled).waitFor();
-                  await verifyTeamComposerPalette();
-                  await page.screenshot({
-                    path: join(
-                      pluginEvidence,
-                      `team-composer-${pending ? 'pending-' : ''}${state}-${width}-${theme}.png`,
-                    ),
-                    animations: 'disabled',
-                  });
-                }
-              }
-            } finally {
-              await page.setViewportSize(viewport);
-              await page.emulateMedia({ colorScheme: dark ? 'dark' : 'light' });
-            }
-          }
+          });
           const vocational = page.getByRole('region', { name: '职业技能' });
           const teamCard = vocational.getByRole('article', {
             name: '团队任务',
@@ -5816,11 +5459,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .click();
             await teamCard.waitFor();
           }
-          const teamDialog = page.getByRole('dialog');
-          try {
-            // The real Web route persists this in PostgreSQL. The managed
-            // Chromium profile never gets a Team toggle just by booting.
-            expect(await antToggle.count()).toBe(0);
+          {
             expect(await composerTeam.count()).toBe(0);
             await noGlobalPlugins();
             await openTeamCatalog();
@@ -6021,868 +5660,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .toBe(2);
             await closeSubagentDialog(subagentDetails);
             await teamCard
-              .getByRole('button', { name: '安装', exact: true })
-              .waitFor();
-            await teamCard
-              .getByRole('button', { name: '安装', exact: true })
-              .click();
-            await teamDialog
-              .getByRole('button', { name: '确认安装', exact: true })
-              .click();
-            await teamDialog.getByText('委派进度', { exact: true }).waitFor();
-            expect(antPreferences.size).toBe(0);
-            await teamDialog
-              .getByRole('button', { name: '关闭', exact: true })
-              .click();
-            await teamCard
-              .getByRole('button', { name: '已安装', exact: true })
-              .click();
-            await page.setViewportSize({ width: 390, height: 280 });
-            const saveTeamEmployees = teamDialog.getByRole('button', {
-              name: '保存',
-              exact: true,
-            });
-            await expect
-              .poll(async () => {
-                const footerButton = await saveTeamEmployees.boundingBox();
-                return (
-                  !!footerButton &&
-                  footerButton.y >= 0 &&
-                  footerButton.y + footerButton.height <= 280
-                );
-              })
-              .toBe(true);
-            await teamDialog
-              .getByRole('switch', { name: '产品策划', exact: true })
-              .click();
-            await saveTeamEmployees.click();
-            await teamDialog.getByText('委派进度', { exact: true }).waitFor();
-            await page.setViewportSize({ width: 1440, height: 900 });
-            const teamArtifacts =
-              process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR ??
-              (process.env.ALLRICE_RUN_TEAM_TASK_SCREENSHOTS === '1'
-                ? await createBrowserArtifacts()
-                : undefined);
-            if (teamArtifacts) {
-              console.info('Team Task screenshots: ' + teamArtifacts);
-              await mkdir(teamArtifacts, { recursive: true });
-              for (const width of [1440, 390]) {
-                await page.setViewportSize({ width, height: 900 });
-                for (const theme of ['light', 'dark'] as const) {
-                  await page.emulateMedia({ colorScheme: theme });
-                  await page.waitForFunction(
-                    (dark) =>
-                      document.body.hasAttribute('data-ds-dark-theme') === dark,
-                    theme === 'dark',
-                  );
-                  expect(
-                    await page.evaluate(
-                      () => document.documentElement.scrollWidth,
-                    ),
-                  ).toBe(width);
-                  await page.screenshot({
-                    path: join(
-                      teamArtifacts,
-                      `team-task-${width}-${theme}.png`,
-                    ),
-                    animations: 'disabled',
-                  });
-                }
-              }
-              await page.setViewportSize({ width: 1440, height: 900 });
-              await page.emulateMedia({ colorScheme: 'light' });
-            }
-            await teamDialog
-              .getByRole('button', { name: '去对话使用', exact: true })
-              .click();
-            await openTeamGuide();
-            await teamGuide
-              .getByText('对当前会话生效，随时可以在这里或输入框下方关闭。')
-              .waitFor();
-            const retry = teamGuide.getByRole('button', {
-              name: '重新读取团队任务',
-            });
-            await retry.waitFor();
-            expect(
-              calls.some(
-                ({ phase, method, status }) =>
-                  phase === 'first' &&
-                  method === 'allrice-ant-collab/read' &&
-                  status === 503,
-              ),
-            ).toBe(true);
-            await composerBehindTeamGuide
-              .and(page.locator(':disabled'))
-              .waitFor();
-            // Background renewal can start before the retry button receives
-            // the click. Park the first read after the actual user action.
-            let retryClicked = false;
-            await page.exposeFunction('markFixtureTeamRetryClick', () => {
-              retryClicked = true;
-            });
-            await teamGuide.evaluate((dialog) => {
-              dialog.addEventListener(
-                'click',
-                ({ target }) => {
-                  if (
-                    target instanceof Element &&
-                    target.closest('button')?.textContent?.trim() ===
-                      '重新读取团队任务'
-                  )
-                    void (
-                      window as Window & {
-                        markFixtureTeamRetryClick(): Promise<void>;
-                      }
-                    ).markFixtureTeamRetryClick();
-                },
-                { capture: true },
-              );
-            });
-            const pendingRetry = await holdTeamRpc(
-              (request) => retryClicked && isTeamRead(request),
-            );
-            try {
-              await retry.click();
-              await pendingRetry.entered;
-              const busyExample = teamGuide.getByRole('button', {
-                name: '开启并填入示例',
-              });
-              expect(await busyExample.getAttribute('aria-busy')).toBe('true');
-              expect(
-                await busyExample.evaluate((el) => el.matches(':disabled')),
-              ).toBe(true);
-              await page.keyboard.press('Shift+Tab');
-              await page.keyboard.press('Escape');
-              await teamGuide.waitFor({ state: 'hidden' });
-              await detailsFor('产品策划').waitFor();
-            } finally {
-              await pendingRetry.dispose();
-            }
-            await openTeamGuide();
-            await retry.waitFor();
-            // A background renewal can replace retry with the example action.
-            // Let the click finish before recovering the fixture reads.
-            await retry.click();
-            failTeamRead = false;
-            await antToggle
-              .and(page.locator(':not([aria-disabled="true"])'))
-              .waitFor();
-            expect(antPreferences.size).toBe(0);
-            await closeTeamGuide();
-            await appsCard.click();
-            await captureNewSessionGuide(page, browser.version(), 'team');
-            await guide.getByRole('button', { name: /^团队任务/ }).click();
-            const newSessionTeam = page.getByRole('dialog', {
-              name: '团队任务',
-              exact: true,
-            });
-            await newSessionTeam.getByText(/开启当前员工的团队任务/).waitFor();
-            await newSessionTeam
-              .getByRole('button', { name: '用这个示例' })
-              .click();
-            await expect
-              .poll(() => editor(roots[0]!).innerText())
-              .toContain('先看看有哪些同事');
-            expect(
-              calls.filter(({ method }) => method === 'session/prompt'),
-            ).toEqual([]);
-            await composerTeamState(false).waitFor();
-            await clearGuideDraft(editor(roots[0]!));
-            await guide
-              .getByRole('button', { name: '返回新会话', exact: true })
-              .click();
-            const guideEmployee = await requireEmployeePanelsAccess(
-              context,
-              { workspaceId, employeeInstanceId },
-              db,
-            );
-            const teamPluginTopic = `allrice.team-task-plugin:${organizationId}:${viewerId}`;
-            async function setGuideTeamGrant(enabled: boolean) {
-              const plugin = await readTeamTaskPlugin(
-                context,
-                guideEmployee,
-                db,
-              );
-              await changeTeamTaskPlugin(
-                context,
-                guideEmployee,
-                {
-                  operation: 'configure',
-                  revision: plugin.revision,
-                  employeeChanges: [
-                    { employeeId: employeeInstanceId, enabled },
-                  ],
-                },
-                active,
-                db,
-              );
-            }
-            async function restoreGuideTeamGrant() {
-              await setGuideTeamGrant(true);
-              await page.evaluate(
-                (topic) => window.dispatchEvent(new Event(topic)),
-                teamPluginTopic,
-              );
-              await appsCard.waitFor();
-              await openDetails('产品策划');
-              await teamShortcut.waitFor();
-              await closeDetails('产品策划');
-            }
-            await appsCard.click();
-            await guide.getByRole('button', { name: /^团队任务/ }).click();
-            const renewal = Promise.withResolvers<void>();
-            holdTeamRenewal = { until: renewal.promise };
-            try {
-              const isPluginRead = (url: URL) =>
-                url.pathname.endsWith('/team-task-plugin');
-              await page.route(
-                isPluginRead,
-                async (route) => {
-                  // Another client withdraws the real PostgreSQL grant just before
-                  // the example action reads it, with no local notification.
-                  await setGuideTeamGrant(false);
-                  await route.continue();
-                },
-                { times: 1 },
-              );
-              const [recheck] = await Promise.all([
-                page.waitForResponse((response) =>
-                  isPluginRead(new URL(response.url())),
-                ),
-                newSessionTeam
-                  .getByRole('button', { name: '用这个示例' })
-                  .click(),
-              ]);
-              expect(await recheck.json()).toMatchObject({
-                enabledEmployeeIds: [],
-              });
-              await newSessionTeam.waitFor({ state: 'hidden' });
-              expect(
-                await guide.getByRole('button', { name: /^团队任务/ }).count(),
-              ).toBe(0);
-              await backToGuideHome.click();
-              await appsCard.waitFor();
-              expect((await editor(roots[0]!).innerText()).trim()).toBe('');
-            } finally {
-              holdTeamRenewal = undefined;
-              renewal.resolve();
-            }
-            await restoreGuideTeamGrant();
-
-            await appsCard.click();
-            await editor(roots[0]!).focus();
-            await setGuideTeamGrant(false);
-            await guide
-              .getByRole('button', { name: /^团队任务/ })
-              .waitFor({ state: 'hidden' });
-            expect(
-              await editor(roots[0]!).evaluate(
-                (node) => node === document.activeElement,
-              ),
-            ).toBe(true);
-            await backToGuideHome.click();
-            await restoreGuideTeamGrant();
-
-            await openTeamGuide();
-            await antToggle
-              .and(page.locator(':not([aria-disabled="true"])'))
-              .waitFor();
-            expect(await antToggle.getAttribute('aria-checked')).toBe('false');
-            await composerBehindTeamGuide
-              .and(page.locator('[aria-checked="false"]:enabled'))
-              .waitFor();
-            await vi.waitFor(() => expect(antPreferences.size).toBe(0));
-            await teamGuide
-              .getByRole('button', { name: '开启并填入示例' })
-              .waitFor();
-            await expectThemeDefaults(
-              teamGuide.getByRole('button', { name: '开启并填入示例' }),
-              [
-                '--dsw-alias-button-primary-fill',
-                '--dsw-alias-label-primary-foreground',
-              ],
-            );
-            if (pluginEvidence)
-              await page.screenshot({
-                path: join(pluginEvidence, 'team-off.png'),
-                animations: 'disabled',
-              });
-            await antToggle.click();
-            await teamGuide
-              .getByRole('button', { name: '填入示例到对话' })
-              .waitFor();
-            expect(await antToggle.getAttribute('aria-checked')).toBe('true');
-            expect(
-              await antToggle.evaluate((element) => {
-                const probe = document.createElement('span');
-                probe.style.color = 'var(--dsw-alias-label-primary)';
-                document.body.append(probe);
-                try {
-                  return (
-                    getComputedStyle(
-                      element.querySelector(
-                        '[data-slot="workbench-switch-thumb"]',
-                      )!.parentElement!,
-                    ).backgroundColor === getComputedStyle(probe).color
-                  );
-                } finally {
-                  probe.remove();
-                }
-              }),
-            ).toBe(true);
-            await composerBehindTeamGuide
-              .and(page.locator('[aria-checked="true"]:enabled'))
-              .waitFor();
-            expect(
-              await composerBehindTeamGuide.evaluate(
-                (element) =>
-                  getComputedStyle(element).getPropertyValue(
-                    '--dsw-alias-brand-primary',
-                  ) ===
-                  getComputedStyle(document.body).getPropertyValue(
-                    '--dsw-alias-brand-primary',
-                  ),
-              ),
-            ).toBe(true);
-            if (pluginEvidence)
-              await page.screenshot({
-                path: join(pluginEvidence, 'team-on.png'),
-                animations: 'disabled',
-              });
-            await page.keyboard.press('Escape');
-            await teamGuide.waitFor({ state: 'hidden' });
-            await expect
-              .poll(() =>
-                teamShortcut.evaluate(
-                  (button) => button === document.activeElement,
-                ),
-              )
-              .toBe(true);
-            await closeDetails('产品策划');
-            await captureTeamComposer(true);
-            const draftBeforeHistory = await editor(roots[0]!).innerHTML();
-            await openTeamGuide();
-            const fillExample = teamGuide.getByRole('button', {
-              name: '填入示例到对话',
-            });
-            const preferencesBeforeHistory = new Map(antPreferences);
-            for (const action of [fillExample, antToggle]) {
-              const proof = holdGuideDirectory(
-                employeeInstanceId,
-                'team-task-plugin',
-              );
-              try {
-                await action.click();
-                await proof.requested;
-                await page.evaluate(() =>
-                  window.dispatchEvent(new PopStateEvent('popstate')),
-                );
-              } finally {
-                proof.release();
-              }
-              await expect.poll(() => fillExample.isEnabled()).toBe(true);
-              expect(await editor(roots[0]!).innerHTML()).toBe(
-                draftBeforeHistory,
-              );
-              expect(antPreferences).toEqual(preferencesBeforeHistory);
-            }
-            await closeTeamGuide();
-            if (pluginEvidence)
-              await page.screenshot({
-                path: join(pluginEvidence, 'team-composer-on.png'),
-                animations: 'disabled',
-              });
-            expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
-              enabled: true,
-              revision: 1,
-            });
-            const other = await requireEmployeePanelsAccess(
-              context,
-              {
-                workspaceId,
-                employeeInstanceId: pendingB.employeeInstanceId,
-              },
-              db,
-            );
-            const plugin = await readTeamTaskPlugin(context, other, db);
-            await changeTeamTaskPlugin(
-              context,
-              other,
-              {
-                operation: 'configure',
-                revision: plugin.revision,
-                employeeChanges: [
-                  { employeeId: other.employeeInstanceId, enabled: true },
-                ],
-              },
-              active,
-              db,
-            );
-            const rereadForOtherEmployee = await page.evaluate(
-              ({ topic, workspaceId, employeeId }) => {
-                const fetch = window.fetch;
-                let requested = false;
-                window.fetch = (input, init) => {
-                  if (String(input).includes('/team-task-plugin?'))
-                    requested = true;
-                  return fetch(input, init);
-                };
-                try {
-                  window.dispatchEvent(
-                    new CustomEvent(topic, {
-                      detail: { workspaceId, employees: [employeeId] },
-                    }),
-                  );
-                  return requested;
-                } finally {
-                  window.fetch = fetch;
-                }
-              },
-              {
-                topic: teamPluginTopic,
-                workspaceId,
-                employeeId: other.employeeInstanceId,
-              },
-            );
-            expect(rereadForOtherEmployee).toBe(false);
-            expect(await composerTeam.isVisible()).toBe(true);
-
-            try {
-              await page.evaluate((topic) => {
-                const testWindow = window as Window & {
-                  releaseTeamCheck?: () => void;
-                };
-                const previous = window.fetch;
-                const held = Promise.withResolvers<void>();
-                testWindow.releaseTeamCheck = () => {
-                  window.fetch = previous;
-                  held.resolve();
-                };
-                window.fetch = async (input, init) => {
-                  if (String(input).includes('/team-task-plugin?')) {
-                    document.body.dataset.teamCheckPending = 'true';
-                    await held.promise;
-                  }
-                  return previous(input, init);
-                };
-                const channel = new BroadcastChannel(topic);
-                channel.postMessage(null);
-                channel.close();
-              }, teamPluginTopic);
-              await page
-                .locator('body[data-team-check-pending="true"]')
-                .waitFor();
-              await composerTeam.waitFor({ state: 'hidden', timeout: 2_000 });
-              expect(await antToggle.count()).toBe(0);
-            } finally {
-              await page.evaluate(() => {
-                const testWindow = window as Window & {
-                  releaseTeamCheck?: () => void;
-                };
-                testWindow.releaseTeamCheck?.();
-                delete testWindow.releaseTeamCheck;
-                delete document.body.dataset.teamCheckPending;
-              });
-            }
-            await composerTeam.waitFor();
-            expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
-            const requestedWrites: { enabled: boolean; revision: number }[] =
-              [];
-            const recordTeamRequest = (request: PlaywrightRequest) => {
-              if (isTeamSave(request)) {
-                const { enabled, revision } = JSON.parse(
-                  request.postDataJSON().envelope,
-                ).payload.args.state;
-                requestedWrites.push({ enabled, revision });
-              }
-            };
-            page.on('request', recordTeamRequest);
-            try {
-              phase = 'team-composer-write-failed';
-              failTeamWrite = true;
-              const failing = await holdTeamRpc(isTeamSave);
-              try {
-                await clickComposerFirstFrame(false);
-                await failing.entered;
-                expect(
-                  antPreferences.get(roots[0]!.nativeSessionId)?.enabled,
-                ).toBe(true);
-                failing.release();
-                await page
-                  .getByText('暂时无法确认团队任务已关闭，请重试。')
-                  .waitFor();
-                await composerTeamState(true).waitFor();
-                expect(
-                  antPreferences.get(roots[0]!.nativeSessionId)?.enabled,
-                ).toBe(true);
-              } finally {
-                await failing.dispose();
-                failTeamWrite = false;
-              }
-              phase = 'first';
-              requestedWrites.length = 0;
-              const held = await holdTeamRpc(isTeamSave);
-              try {
-                const firstFrameMs = await clickComposerFirstFrame(false);
-                await held.entered;
-                await clickComposerFirstFrame(true);
-                await captureTeamComposer(true, true);
-                await clickComposerFirstFrame(false);
-                await captureTeamComposer(false, true);
-                expect(requestedWrites).toEqual([
-                  { enabled: false, revision: 1 },
-                ]);
-                expect(
-                  antPreferences.get(roots[0]!.nativeSessionId)?.enabled,
-                ).toBe(true);
-                console.info(
-                  'Team toggle optimistic first frame (ms):',
-                  firstFrameMs,
-                );
-                const saved = page.waitForResponse((reply) =>
-                  isTeamSave(reply.request()),
-                );
-                held.release();
-                expect(await (await saved).json()).toMatchObject({
-                  result: { ok: true, value: { enabled: false, revision: 2 } },
-                });
-              } finally {
-                await held.dispose();
-              }
-              requestedWrites.length = 0;
-              const alternating = await holdTeamRpc(
-                (request) => isTeamSave(request) && inFirstRoot(request),
-                'lose-reply',
-              );
-              let recovery: Awaited<ReturnType<typeof holdTeamRpc>> | undefined;
-              try {
-                await clickComposerFirstFrame(true);
-                await alternating.entered;
-                await clickComposerFirstFrame(false);
-                expect(requestedWrites).toEqual([
-                  { enabled: true, revision: 2 },
-                ]);
-                expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
-                  enabled: true,
-                  revision: 3,
-                });
-                // The held write prevents new renewals. Join the reads
-                // still in flight before delivering the lost write reply.
-                await vi.waitFor(() => expect(pendingTeamReads.size).toBe(0), {
-                  timeout: 7000,
-                });
-                recovery = await holdTeamRpc(isTeamReceiptRead, 503);
-                alternating.release();
-                const recoveryRequest = await recovery.entered;
-                await clickComposerFirstFrame(true);
-                await clickComposerFirstFrame(false);
-                const timeline: string[] = [];
-                const onReadback = (
-                  response: Awaited<ReturnType<Page['waitForResponse']>>,
-                ) => {
-                  if (
-                    isTeamReceiptRead(response.request()) &&
-                    response.status() === 200
-                  )
-                    timeline.push('readback');
-                };
-                const onFinalWrite = (request: PlaywrightRequest) => {
-                  if (isTeamSave(request) && inFirstRoot(request))
-                    timeline.push('write');
-                };
-                page.on('response', onReadback);
-                page.on('request', onFinalWrite);
-                try {
-                  const receipts = Promise.all([
-                    page.waitForResponse(
-                      (response) => response.request() === recoveryRequest,
-                    ),
-                    page.waitForResponse(
-                      (response) =>
-                        isTeamReceiptRead(response.request()) &&
-                        response.status() === 200,
-                    ),
-                    page.waitForResponse((response) => {
-                      const request = response.request();
-                      return isTeamSave(request) && inFirstRoot(request);
-                    }),
-                  ]);
-                  recovery.release();
-                  const [rejectedRead, readback, closed] = await receipts;
-                  expect(rejectedRead.status()).toBe(503);
-                  const restored = recordReply.parse(await readback.json());
-                  expect(restored).toMatchObject({
-                    result: { ok: true, value: { enabled: true, revision: 3 } },
-                  });
-                  expect(timeline.slice(0, 2)).toEqual(['readback', 'write']);
-                  expect(await closed.json()).toMatchObject({
-                    result: {
-                      ok: true,
-                      value: { enabled: false, revision: 4 },
-                    },
-                  });
-                  expect(requestedWrites).toEqual([
-                    { enabled: true, revision: 2 },
-                    { enabled: false, revision: 3 },
-                  ]);
-                } finally {
-                  page.off('response', onReadback);
-                  page.off('request', onFinalWrite);
-                }
-              } finally {
-                await alternating.dispose();
-                await recovery?.dispose();
-              }
-            } finally {
-              page.off('request', recordTeamRequest);
-              page.off('request', trackTeamRead);
-              page.off('requestfinished', settleTeamRead);
-              page.off('requestfailed', settleTeamRead);
-            }
-            await captureTeamComposer(false);
-            if (pluginEvidence)
-              await page.screenshot({
-                path: join(pluginEvidence, 'team-composer-off.png'),
-                animations: 'disabled',
-              });
-            await openTeamGuide();
-            expect(await antToggle.getAttribute('aria-checked')).toBe('false');
-            await closeTeamGuide();
-            expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual({
-              enabled: false,
-              revision: 4,
-            });
-            for (const action of ['switch', 'example'] as const) {
-              await openTeamGuide();
-              await antToggle
-                .and(page.locator(':not([aria-disabled="true"])'))
-                .waitFor();
-              const grantRequested = Promise.withResolvers<void>();
-              const releaseGrant = Promise.withResolvers<void>();
-              await page.route(
-                /\/team-task-plugin\?/,
-                async (route) => {
-                  grantRequested.resolve();
-                  await releaseGrant.promise;
-                  await route.continue();
-                },
-                { times: 1 },
-              );
-              try {
-                await (
-                  action === 'switch'
-                    ? antToggle
-                    : teamGuide.getByRole('button', { name: '开启并填入示例' })
-                ).click();
-                await whileFixtureOpen(grantRequested.promise);
-                await page.keyboard.press('Shift+Tab');
-                await page.keyboard.press('Escape');
-                await teamGuide.waitFor({ state: 'hidden' });
-                await detailsFor('产品策划').waitFor();
-              } finally {
-                releaseGrant.resolve();
-              }
-              await openTeamGuide();
-              await antToggle
-                .and(page.locator(':not([aria-disabled="true"])'))
-                .waitFor();
-              expect(await antToggle.getAttribute('aria-checked')).toBe(
-                'false',
-              );
-              await composerBehindTeamGuide
-                .and(page.locator('[aria-checked="false"]:enabled'))
-                .waitFor();
-              expect(
-                antPreferences.get(roots[0]!.nativeSessionId)?.revision,
-              ).toBe(4);
-              await page.keyboard.press('Escape');
-              await teamGuide.waitFor({ state: 'hidden' });
-              await closeDetails('产品策划');
-            }
-
-            // Start the example at the caret and keep the rest of the draft.
-            const draft = editor(roots[0]!);
-            await draft.fill('前后');
-            await selectDraftRange(draft, 1, 1);
-            // Another editable can receive focus before a sidebar action.
-            const otherEditor = page.getByRole('textbox', {
-              name: '其他编辑区',
-            });
-            await page.evaluate(() => {
-              const element = document.createElement('div');
-              element.contentEditable = 'true';
-              element.setAttribute('role', 'textbox');
-              element.setAttribute('aria-label', '其他编辑区');
-              element.textContent = '另一处编辑内容';
-              document.body.append(element);
-            });
-            try {
-              await selectDraftRange(otherEditor, 1, 1);
-              await openTeamGuide();
-            } finally {
-              await page
-                .getByRole('textbox', {
-                  name: '其他编辑区',
-                  includeHidden: true,
-                })
-                .evaluate((element) => element.remove());
-            }
-            const sends = calls.filter(
-              ({ method }) => method === 'session/prompt',
-            ).length;
-            await teamGuide
-              .getByRole('button', { name: '开启并填入示例' })
-              .click();
-            await teamGuide.waitFor({ state: 'hidden' });
-            await expect
-              .poll(() => draft.innerText())
-              .toMatch(/^前\s*先看看有哪些同事[\s\S]*后$/);
-            expect(
-              calls.filter(({ method }) => method === 'session/prompt'),
-            ).toHaveLength(sends);
-            await expect
-              .poll(() =>
-                draft.evaluate((element) => element === document.activeElement),
-              )
-              .toBe(true);
-            await draft.fill('');
-            await composerTeamState(true).waitFor();
-            await openTeamCatalog();
-            await teamCard
-              .getByRole('button', { name: '已安装', exact: true })
-              .click();
-            await teamDialog
-              .getByRole('switch', { name: '产品策划', exact: true })
-              .click();
-            await teamDialog
-              .getByRole('button', { name: '保存', exact: true })
-              .click();
-            await teamDialog.getByText('委派进度', { exact: true }).waitFor();
-            await teamDialog
-              .getByRole('button', { name: '关闭', exact: true })
-              .click();
-            await vocational
-              .getByRole('button', { name: '返回聊天', exact: true })
-              .click();
-            await expectNoTeamEntry();
-            await guide.getByRole('button', { name: /^使用指南/ }).waitFor();
-            await appsCard.waitFor({ state: 'visible' });
-            expect(await composerTeam.count()).toBe(0);
-            expect(await nativeTeam.count()).toBe(0);
-            expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
-              true,
-            );
-
-            await openTeamCatalog();
-            await teamCard
-              .getByRole('button', { name: '已安装', exact: true })
-              .click();
-            await teamDialog
-              .getByRole('switch', { name: '产品策划', exact: true })
-              .click();
-            await teamDialog
-              .getByRole('button', { name: '保存', exact: true })
-              .click();
-            await teamDialog
-              .getByRole('button', { name: '去对话使用', exact: true })
-              .click();
-            await openTeamGuide();
-            await antToggle
-              .and(page.locator(':not([aria-disabled="true"])'))
-              .waitFor();
-            expect(await antToggle.getAttribute('aria-checked')).toBe('false');
-            await antToggle.click();
-            await teamGuide
-              .getByRole('button', { name: '填入示例到对话' })
-              .waitFor();
-            await closeTeamGuide();
-            await composerTeam.waitFor();
-            await openTeamCatalog();
-            await teamCard
               .getByRole('button', { name: '查看团队任务详情', exact: true })
               .click();
-            await teamDialog
-              .getByRole('button', { name: '卸载', exact: true })
-              .click();
-            await page.evaluate((topic) => {
-              const previous = window.fetch;
-              const channel = new BroadcastChannel(topic);
-              channel.onmessage = () => {
-                document.body.dataset.teamUninstallNotified = 'true';
-                channel.close();
-              };
-              let lost = false;
-              window.fetch = async (input, init) => {
-                if (!String(input).includes('/team-task-plugin?'))
-                  return previous(input, init);
-                if (init?.method === 'POST') {
-                  const result = await previous(input, init);
-                  if (!result.ok) return result;
-                  lost = true;
-                  throw Error('Fixture lost the uninstall reply');
-                }
-                if (lost) {
-                  window.fetch = previous;
-                  document.body.dataset.teamReconciliationFailed = 'true';
-                  throw Error('Fixture briefly lost the network');
-                }
-                return previous(input, init);
-              };
-            }, teamPluginTopic);
-            await teamDialog
-              .getByRole('button', { name: '确认卸载', exact: true })
-              .click();
-            await page
-              .locator('body[data-team-reconciliation-failed="true"]')
-              .waitFor();
-            await teamDialog
-              .getByRole('alert')
-              .getByText('暂时无法确认操作结果，请重新读取。')
-              .waitFor();
+            await teamGuide.getByText('委派进度', { exact: true }).waitFor();
+            expect(await teamGuide.getByRole('switch').count()).toBe(0);
             expect(
-              await page
-                .locator('body[data-team-uninstall-notified="true"]')
+              await teamGuide
+                .getByRole('button', { name: /^(安装|卸载|保存)$/u })
                 .count(),
             ).toBe(0);
-            await teamDialog
+            await teamGuide
               .getByRole('button', { name: '关闭', exact: true })
               .click();
             await vocational
-              .getByRole('tab', { name: /^行业能力(?: \d+)?$/u })
-              .click();
-            await teamCard.waitFor({ state: 'hidden' });
-            await vocational
-              .getByRole('tab', { name: /^应用插件(?: \d+)?$/u })
-              .click();
-            await teamCard
-              .getByRole('button', { name: '安装', exact: true })
-              .waitFor();
-            await page
-              .locator('body[data-team-uninstall-notified="true"]')
-              .waitFor();
-            await vocational
               .getByRole('button', { name: '返回聊天', exact: true })
               .click();
-            await expectNoTeamEntry();
-            expect(await composerTeam.count()).toBe(0);
-            expect(await nativeTeam.count()).toBe(0);
-          } catch (cause) {
-            throw Error(
-              JSON.stringify({
-                calls: calls.filter(({ method }) =>
-                  method.startsWith('allrice-ant-collab/'),
-                ),
-                nativeTeamInProfile: state.bootstrap.profile.graph.entries.some(
-                  ({ id }) =>
-                    id === '@deepseek-ai/dsh-experimental-client-ui-agent-team',
-                ),
-                toggled: [...antPreferences.values()],
-                ui: await page.locator('body').ariaSnapshot(),
-                errors,
-                consoleErrors,
-              }),
-              { cause },
+
+            await openTeamGuide();
+            expect(await teamGuide.getByRole('switch').count()).toBe(0);
+            await teamGuide
+              .getByRole('button', { name: '填入示例到对话', exact: true })
+              .click();
+            await teamGuide.waitFor({ state: 'hidden' });
+            expect(await editor(roots[0]!).innerText()).toContain(
+              '先看看有哪些同事',
             );
+            await clearGuideDraft(editor(roots[0]!));
+            expect(await composerTeam.count()).toBe(0);
+            expect(retiredTeamRequests).toEqual([]);
           }
           await editor(roots[0]!).focus();
           await page.evaluate(() => window.__a6Observed!.openFiles());
@@ -7916,39 +6721,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
               await prepareSidebar();
               const brandShortcut = detailEntry('数据分析', '品牌自媒体');
-              const dockEmployee = await requireEmployeePanelsAccess(
-                context,
-                {
-                  workspaceId,
-                  employeeInstanceId: pendingB.employeeInstanceId,
-                },
-                db,
-              );
-              const teamForDock = await readTeamTaskPlugin(
-                context,
-                dockEmployee,
-                db,
-              );
-              const installedForDock = await changeTeamTaskPlugin(
-                context,
-                dockEmployee,
-                {
-                  operation: 'install',
-                  revision: teamForDock.revision,
-                  employeeIds: [dockEmployee.employeeInstanceId],
-                },
-                active,
-                db,
-              );
               // Stay on A while opening B's details and both B-only entries.
               await clickSidebarSession(/产品策划.*个工作/, threadId);
               await editor(roots[0]!).waitFor();
-              const aDetails = await openDetails('产品策划');
-              await aDetails.getByText('暂无可在此打开的应用插件。').waitFor();
+              await openDetails('产品策划');
               expect(await detailEntry('产品策划', '品牌自媒体').count()).toBe(
                 0,
               );
-              expect(await detailEntry('产品策划', '团队任务').count()).toBe(0);
+              expect(await detailEntry('产品策划', '团队任务').count()).toBe(1);
               await closeDetails('产品策划');
               await noGlobalPlugins();
               const bDetails = await openDetails('数据分析');
@@ -8125,7 +6905,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ).toBe('14px');
               expect((await bDetails.boundingBox())?.width).toBe(560);
               const detailFrame = await bDetails.elementHandle();
-              const teamPreferencesBefore = new Map(antPreferences);
               await bTeam.click();
               await teamGuide.waitFor();
               expect(
@@ -8150,13 +6929,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .count(),
               ).toBe(0);
               await detailFrame.dispose();
-              await antToggle
-                .and(page.locator(':not([aria-disabled="true"])'))
-                .waitFor();
+              expect(await teamGuide.getByRole('switch').count()).toBe(0);
               expect(new URL(page.url()).searchParams.get('threadId')).toBe(
                 pendingB.threadId,
               );
-              expect(antPreferences).toEqual(teamPreferencesBefore);
               await closeTeamGuide('数据分析');
               await clickSidebarSession(/产品策划.*个工作/, threadId);
               await editor(roots[0]!).waitFor();
@@ -8781,12 +7557,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                             ?.roots.find(
                               ({ target }) => target.threadId === id,
                             );
-                          if (!bound || !workbench?.antCollab)
+                          if (!bound || !workbench?.readTeamAccess)
                             throw Error('Missing account selection fixture');
                           return workbench
-                            .antCollab(
+                            .readTeamAccess(
                               bound.target,
-                              undefined,
                               new AbortController().signal,
                             )
                             .then(
@@ -8964,15 +7739,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 pendingB.threadId,
                 bootstrapBrand,
               );
-              const teamDirectory = (url: URL) =>
-                url.pathname ===
-                `/api/v1/d-entry/panels/${pendingB.employeeInstanceId}/team-task-plugin`;
-              const failTeamDirectory = (route: Route) =>
-                route.fulfill({ status: 503, json: {} });
-              await page.route(teamDirectory, failTeamDirectory);
               try {
                 const detail = await openDetails('数据分析');
-                await detail.getByText('暂时无法读取部分应用插件。').waitFor();
+                await detailEntry('数据分析', '品牌自媒体').waitFor();
                 const selected = page.waitForRequest(
                   (request) =>
                     request.method() === 'POST' &&
@@ -9048,7 +7817,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
               } finally {
                 await hotSelection.close();
-                await page.unroute(teamDirectory, failTeamDirectory);
               }
               await brandWorkspace.waitFor();
               await bDetails.waitFor({ state: 'hidden' });
@@ -9750,26 +8518,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .waitFor();
               await prepareSidebar();
 
-              // Removing B's grant while its dialog is open removes the Team
-              // entry and does not affect the independent BrandMedia grant.
-              await openDetails('数据分析');
-              await bTeam.waitFor();
-              const switchPhase = phase;
-              phase = 'team-plugin-revoked';
-              await changeTeamTaskPlugin(
-                context,
-                dockEmployee,
-                { operation: 'uninstall', revision: installedForDock.revision },
-                active,
-                db,
-              );
-              await page.evaluate((topic) => {
-                window.dispatchEvent(new CustomEvent(topic));
-              }, `allrice.team-task-plugin:${organizationId}:${viewerId}`);
-              await bTeam.waitFor({ state: 'hidden' });
-              phase = switchPhase;
-              await brandShortcut.waitFor();
-              await closeDetails('数据分析');
               const original = await draft.innerText();
               const before =
                 await db`select id from allrice_chat_sessions order by id`;
@@ -10298,27 +9046,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('button', { name: '关闭', exact: true })
                 .click();
 
-              const teamBefore = await readTeamTaskPlugin(
-                context,
-                dockEmployee,
-                db,
-              );
-              await changeTeamTaskPlugin(
-                context,
-                dockEmployee,
-                {
-                  operation: 'install',
-                  revision: teamBefore.revision,
-                  employeeIds: [dockEmployee.employeeInstanceId],
-                },
-                active,
-                db,
-              );
-              // The fixture writes directly to PG. Notify the open panel just
-              // as the client does after an acknowledged plugin change.
-              await page.evaluate((topic) => {
-                window.dispatchEvent(new CustomEvent(topic));
-              }, `allrice.team-task-plugin:${organizationId}:${viewerId}`);
               await typeTabs.getByRole('tab', { name: /^员工启停 /u }).click();
               const analystTab = employeeList.getByRole('tab', {
                 name: /^数据分析 /,
@@ -10342,27 +9069,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await groups('通用技能')
                 .getByText('文档共创', { exact: true })
                 .waitFor();
-              const teamEnabled = groups('应用插件').getByRole('switch', {
-                name: '数据分析 · 团队任务',
-                exact: true,
-              });
-              await expect
-                .poll(() => employeePanel.innerText())
-                .toMatch(/ · 插件 3/u);
-              await captureVocationalCatalog('employee-controls');
-              phase = 'team-plugin-revoked';
-              await teamEnabled.click();
+              expect(
+                await groups('应用插件')
+                  .getByRole('switch', {
+                    name: '数据分析 · 团队任务',
+                    exact: true,
+                  })
+                  .count(),
+              ).toBe(0);
               await expect
                 .poll(() => employeePanel.innerText())
                 .toMatch(/ · 插件 2/u);
-              expect(
-                (await readTeamTaskPlugin(context, dockEmployee, db))
-                  .enabledEmployeeIds,
-              ).toEqual([]);
-              await teamEnabled.click();
-              await expect
-                .poll(() => employeePanel.innerText())
-                .toMatch(/ · 插件 3/u);
+              await captureVocationalCatalog('employee-controls');
               const pluginGroupToggle = groups('应用插件').getByRole('button', {
                 name: /^应用插件 /,
               });
@@ -10384,33 +9102,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await typeTabs
                 .getByRole('tab', { name: '应用插件 3', exact: true })
                 .click();
-              await expectPluginCardLayout(catalog, [
-                '已安装',
-                '已安装',
-                '已安装',
-              ]);
+              await expectPluginCardLayout(catalog, ['已安装', '已安装']);
               await captureVocationalCatalog('plugins-enabled');
 
-              const teamAfter = await readTeamTaskPlugin(
-                context,
-                dockEmployee,
-                db,
-              );
-              await changeTeamTaskPlugin(
-                context,
-                dockEmployee,
-                { operation: 'uninstall', revision: teamAfter.revision },
-                active,
-                db,
-              );
-              await page.evaluate((topic) => {
-                window.dispatchEvent(new CustomEvent(topic));
-              }, `allrice.team-task-plugin:${organizationId}:${viewerId}`);
-              await catalog
-                .getByRole('article', { name: '团队任务', exact: true })
-                .getByRole('button', { name: '安装', exact: true })
-                .waitFor();
-              phase = switchPhase;
               await skillsTab.click();
               await brandTitle.click();
               expect(await brandToggle.getAttribute('aria-checked')).toBe(
@@ -10762,168 +9456,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               browser.version(),
             );
           await expectRenamedAccountSession(page, renamedTitle);
-          // The first employee proved uninstall. Prepare a fresh grant for
-          // the second employee before checking the reconnected header slot.
-          expect(await antToggle.count()).toBe(0);
-          await openTeamCatalog();
-          await teamCard
-            .getByRole('button', { name: '安装', exact: true })
-            .click();
-          await teamDialog
-            .getByRole('switch', { name: '数据分析', exact: true })
-            .click();
-          await teamDialog
-            .getByRole('button', { name: '确认安装', exact: true })
-            .click();
-          await teamDialog
-            .getByRole('button', { name: '去对话使用', exact: true })
-            .click();
-          await toggleTeamFromGuide('数据分析');
-          await composerTeamState(true).waitFor();
+          expect(await composerTeam.count()).toBe(0);
           await nativeTeam.waitFor();
-          const beforeClose = antPreferences.get(pendingB.nativeSessionId)!;
-          antPreferences.set(pendingB.nativeSessionId, {
-            enabled: false,
-            revision: beforeClose.revision + 1,
-          });
-          await composerTeamState(false).waitFor();
-          await nativeTeam.waitFor();
-          antPreferences.set(pendingB.nativeSessionId, {
-            enabled: true,
-            revision: beforeClose.revision + 2,
-          });
-          await composerTeamState(true).waitFor();
-          phase = 'team-plugin-revoked';
-          const employeeB = await requireEmployeePanelsAccess(
-            context,
-            {
-              workspaceId,
-              employeeInstanceId: pendingB.employeeInstanceId,
-            },
-            db,
-          );
-          const plugin = await readTeamTaskPlugin(context, employeeB, db);
-          const bDraft = editor(pendingB);
-          const priorDraft = await bDraft.innerText();
-          const prompts = () =>
-            calls.filter(({ method }) => method === 'session/prompt').length;
-          const priorPrompts = prompts();
-          await clickComposerAndWaitForSave(false);
-          const rpcUrl = origin + '/api/v1/d-entry/account/rpc';
-          for (const invalidate of ['disable-mode', 'revoke-grant'] as const) {
-            await composerTeamState(false).waitFor();
-            await openTeamGuide('数据分析');
-            await antToggle
-              .and(
-                page.locator(
-                  '[aria-checked="false"]:not([aria-disabled="true"])',
-                ),
-              )
-              .waitFor();
-            const committed = Promise.withResolvers<number>();
-            const enableCommitted = {
-              ...committed,
-              get promise() {
-                return whileFixtureOpen(committed.promise);
-              },
-            };
-            const releaseEnable = Promise.withResolvers<void>();
-            const releaseRenewal = Promise.withResolvers<void>();
-            if (invalidate === 'revoke-grant')
-              holdTeamRenewal = { until: releaseRenewal.promise };
-            const setEndpoint = 'allrice-ant-collab/set';
-            const holdTeamEnable = async (route: Route) => {
-              if (route.request().postDataJSON()?.endpoint !== setEndpoint)
-                return route.fallback();
-              try {
-                const reply = await route.fetch();
-                const result = recordReply.parse(await reply.json());
-                enableCommitted.resolve(result.result.ok ? reply.status() : 0);
-                await releaseEnable.promise;
-                await route.fulfill({ response: reply });
-              } catch (error) {
-                enableCommitted.reject(error);
-                await route.abort().catch(() => {});
-              }
-            };
-            await page.route(rpcUrl, holdTeamEnable);
-            try {
-              const delivered = page.waitForResponse(
-                (reply) =>
-                  reply.url() === rpcUrl &&
-                  reply.request().postDataJSON()?.endpoint === setEndpoint,
-              );
-              await teamGuide
-                .getByRole('button', { name: '开启并填入示例' })
-                .click();
-              expect(await enableCommitted.promise).toBe(200);
-              const stored = antPreferences.get(pendingB.nativeSessionId)!;
-              expect(stored.enabled).toBe(true);
-              // An independent client invalidates the result after the
-              // successful write but before Chromium receives its reply.
-              if (invalidate === 'disable-mode') {
-                antPreferences.set(pendingB.nativeSessionId, {
-                  enabled: false,
-                  revision: stored.revision + 1,
-                });
-              } else {
-                await changeTeamTaskPlugin(
-                  context,
-                  employeeB,
-                  {
-                    operation: 'configure',
-                    revision: plugin.revision,
-                    employeeChanges: [
-                      {
-                        employeeId: employeeB.employeeInstanceId,
-                        enabled: false,
-                      },
-                    ],
-                  },
-                  active,
-                  db,
-                );
-              }
-              const verifyAfterAck = holdGuideDirectory(
-                pendingB.employeeInstanceId,
-                'team-task-plugin',
-              );
-              try {
-                releaseEnable.resolve();
-                expect(await (await delivered).json()).toMatchObject({
-                  result: { ok: true, value: { enabled: true } },
-                });
-                await verifyAfterAck.requested;
-              } finally {
-                verifyAfterAck.release();
-              }
-              if (invalidate === 'disable-mode') {
-                await teamGuide
-                  .getByText('暂时无法填入示例，请回到对话后重试。')
-                  .waitFor();
-                await closeTeamGuide('数据分析');
-              } else {
-                await teamGuide.waitFor({ state: 'hidden' });
-                expect(await detailsFor('数据分析').isVisible()).toBe(true);
-              }
-              expect(await bDraft.innerText()).toBe(priorDraft);
-              expect(prompts()).toBe(priorPrompts);
-            } finally {
-              releaseEnable.resolve();
-              holdTeamRenewal = undefined;
-              releaseRenewal.resolve();
-              await page.unroute(rpcUrl, holdTeamEnable);
-            }
-          }
-          await composerTeam.waitFor({ state: 'hidden', timeout: 20_000 });
-          await closeDetails('数据分析');
-          await nativeTeam.waitFor({ state: 'hidden' });
-          await openDetails('数据分析');
-          await detailsFor('数据分析')
-            .getByText('暂无可在此打开的应用插件。')
-            .waitFor();
-          expect(await detailEntry('数据分析', '团队任务').count()).toBe(0);
-          await closeDetails('数据分析');
           expect(
             await db`select
               count(*) filter (where marker.resource_id is null and s.thread_id<>all(${fill}::uuid[]))::int as visible,
@@ -10939,25 +9473,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ) marker on true where s.person_id=${viewerId}`,
           ).toEqual([{ visible: 3, archived_fixture: 200, brand_media: 5 }]);
           expect(await guestSessions()).toEqual(originalGuestSessions);
-          const employeeA = await requireEmployeePanelsAccess(
-            context,
-            { workspaceId, employeeInstanceId },
-            db,
-          );
-          const team = await readTeamTaskPlugin(context, employeeA, db);
-          const enabledA = await changeTeamTaskPlugin(
-            context,
-            employeeA,
-            {
-              operation: 'configure',
-              revision: team.revision,
-              employeeChanges: [
-                { employeeId: employeeInstanceId, enabled: true },
-              ],
-            },
-            active,
-            db,
-          );
           // Exercise actual origin-storage denial in the top-level account
           // document. This does not model a particular browser extension.
           await page.addInitScript(() => {
@@ -10971,19 +9486,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 },
               });
           });
-          await changeTeamTaskPlugin(
-            context,
-            employeeB,
-            {
-              operation: 'configure',
-              revision: enabledA.revision,
-              employeeChanges: [
-                { employeeId: employeeB.employeeInstanceId, enabled: true },
-              ],
-            },
-            active,
-            db,
-          );
           phase = 'storage-denied';
           await page.reload();
           await editor(roots[1]!).waitFor();
@@ -10991,7 +9493,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(calls).toContainEqual(
               expect.objectContaining({
                 phase: 'storage-denied',
-                method: 'allrice-ant-collab/read',
+                method: 'allrice-delegation/access',
                 status: 200,
               }),
             ),
@@ -11001,8 +9503,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await clickSidebarSession(/产品策划.*个工作/, threadId);
           await editor(roots[0]!).waitFor();
           await guide.locator('[data-guide-pages="2"]').waitFor();
-          await composerTeamState(false).waitFor();
-          await clickComposerAndWaitForSave(true);
+          expect(await composerTeam.count()).toBe(0);
           // With origin storage disabled, keep A represented by a real
           // in-memory native draft during the cross-employee write test.
           const firstEmployeeDraft = '切换员工时保留的未发送输入';
@@ -11014,7 +9515,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (route.request().method() !== 'POST') return route.fallback();
             const { endpoint, envelope } = route.request().postDataJSON();
             if (
-              endpoint !== 'allrice-ant-collab/read' ||
+              endpoint !== 'allrice-delegation/access' ||
               JSON.parse(envelope).payload.args.sessionId !==
                 roots[0]!.nativeSessionId
             )
@@ -11029,389 +9530,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await oldReadStarted.promise;
             await page.evaluate(() => history.back());
             await editor(roots[1]!).waitFor();
-            await composerTeamState(false).waitFor();
+            expect(await composerTeam.count()).toBe(0);
           } finally {
             releaseOldRead.resolve();
             await page.unroute(accountRpcUrl, holdOldTeamRead);
-          }
-
-          phase = 'team-write-across-employees';
-          const teamRpcHeaders = {
-            'x-allrice-organization-id': organizationId,
-            'x-allrice-workspace-id': workspaceId,
-            'x-allrice-expected-viewer-id': viewerId,
-          };
-          const inSecondEmployee = (request: PlaywrightRequest) =>
-            JSON.parse(request.postDataJSON().envelope).payload.args
-              .sessionId === pendingB.nativeSessionId;
-          const isSecondEmployeeSave = (request: PlaywrightRequest) =>
-            isTeamSave(request) && inSecondEmployee(request);
-          const isSecondEmployeeRead = (request: PlaywrightRequest) =>
-            request.url() === teamRpcUrl &&
-            request.method() === 'POST' &&
-            request.postDataJSON()?.endpoint === 'allrice-ant-collab/read' &&
-            inSecondEmployee(request);
-          const announceSecondEmployeePreference = () =>
-            page.evaluate(
-              async ({ scope, nativeSessionId }) => {
-                const topic = `allrice.team-task-preference:${JSON.stringify(scope)}`;
-                const sender = new BroadcastChannel(topic);
-                const observer = new BroadcastChannel(topic);
-                try {
-                  const delivered = new Promise((resolve) =>
-                    observer.addEventListener('message', resolve, {
-                      once: true,
-                    }),
-                  );
-                  sender.postMessage(nativeSessionId);
-                  await delivered;
-                } finally {
-                  observer.close();
-                  sender.close();
-                }
-              },
-              {
-                scope: [organizationId, viewerId, workspaceId],
-                nativeSessionId: pendingB.nativeSessionId,
-              },
-            );
-          const issued = Promise.withResolvers<void>();
-          const sendB = Promise.withResolvers<void>();
-          const savedB = Promise.withResolvers<APIResponse>();
-          void savedB.promise.catch(() => {});
-          const acknowledgeB = Promise.withResolvers<void>();
-          const holdB = async (route: Route) => {
-            if (!isSecondEmployeeSave(route.request())) return route.fallback();
-            issued.resolve();
-            try {
-              await sendB.promise;
-              const response = await route.fetch();
-              savedB.resolve(response);
-              await acknowledgeB.promise;
-              await route.fulfill({ response });
-            } catch (error) {
-              savedB.reject(error);
-              await route.abort().catch(() => {});
-            }
-          };
-          await page.route(accountRpcUrl, holdB);
-          try {
-            if (!(await sessionRow(threadId).isVisible()))
-              await employeeHeader(/产品策划.*个工作/).click();
-            const transition = await composerTeam.evaluate(async (element) => {
-              const button = element as HTMLButtonElement;
-              const start = performance.now();
-              button.click();
-              await new Promise((resolve) => setTimeout(resolve, 12));
-              const checked = button.getAttribute('aria-checked');
-              const elapsedMs = performance.now() - start;
-              return { checked, elapsedMs };
-            });
-            expect(transition.checked).toBe('true');
-            console.info(
-              'Team toggle optimistic frame before switching (ms):',
-              transition.elapsedMs,
-            );
-            await waitForAccountFixture(
-              'the dispatched second employee write',
-              whileFixtureOpen(issued.promise),
-            );
-            await sessionRow(threadId).click();
-            await editor(roots[0]!).waitFor();
-            expect(await editor(roots[0]!).innerText()).toBe(
-              firstEmployeeDraft,
-            );
-            await composerTeamState(true).waitFor();
-            await clickComposerAndWaitForSave(false);
-            expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
-              false,
-            );
-            phase = 'team-retired-read';
-            const readEndpoint = 'allrice-ant-collab/read';
-            const retired = await page.request.post(accountRpcUrl, {
-              headers: teamRpcHeaders,
-              data: {
-                accountId: state.bootstrap.accountId,
-                endpoint: readEndpoint,
-                envelope: JSON.stringify({
-                  type: 'client-request',
-                  method: readEndpoint,
-                  rpcId: randomUUID(),
-                  payload: { args: { sessionId: pendingB.nativeSessionId } },
-                }),
-              },
-            });
-            expect(retired.status()).toBe(404);
-            phase = 'team-write-across-employees';
-            // B reaches the real Worker only after A has committed its own write.
-            sendB.resolve();
-            const saved = await whileFixtureOpen(savedB.promise);
-            expect(saved.status()).toBe(200);
-            expect(await saved.json()).toMatchObject({
-              result: { ok: true, value: { enabled: true, revision: 1 } },
-            });
-            expect(antPreferences.get(pendingB.nativeSessionId)).toEqual({
-              enabled: true,
-              revision: 1,
-            });
-            await announceSecondEmployeePreference();
-            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
-            await editor(roots[1]!).waitFor();
-            // The cross-tab notification removed B's cached view. Its own
-            // pending intent remains visible without the write receipt.
-            await composerTeamState(true).waitFor();
-            // Admit the read while B is focused, then hold its reply across
-            // the switch. The fixture already checks a retired dispatch above.
-            const freshGrant = await holdTeamRpc(isSecondEmployeeRead, 'after');
-            try {
-              const delivered = page.waitForResponse((response) =>
-                isSecondEmployeeSave(response.request()),
-              );
-              acknowledgeB.resolve();
-              expect((await delivered).status()).toBe(200);
-              await freshGrant.entered;
-              await composerTeamState(true).waitFor();
-              expect(await nativeTeam.count()).toBe(0);
-              const reversed = page.waitForResponse((response) =>
-                isSecondEmployeeSave(response.request()),
-              );
-              await clickComposerFirstFrame(false);
-              await clickSidebarSession(/产品策划.*个工作/, threadId);
-              await editor(roots[0]!).waitFor();
-              expect(await (await reversed).json()).toMatchObject({
-                result: { ok: true, value: { enabled: false, revision: 2 } },
-              });
-            } finally {
-              await freshGrant.dispose();
-            }
-          } finally {
-            sendB.resolve();
-            acknowledgeB.resolve();
-            await page.unroute(accountRpcUrl, holdB);
-          }
-
-          await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
-          await editor(roots[1]!).waitFor();
-          await composerTeamState(false).waitFor();
-          await clickComposerAndWaitForSave(true);
-          const beforeLoss = antPreferences.get(pendingB.nativeSessionId)!;
-          const lostReceipt = await holdTeamRpc(
-            isSecondEmployeeSave,
-            'lose-reply',
-          );
-          try {
-            await clickComposerFirstFrame(false);
-            const saved = await lostReceipt.entered;
-            expect(antPreferences.get(pendingB.nativeSessionId)).toEqual({
-              enabled: false,
-              revision: beforeLoss.revision + 1,
-            });
-            await clickComposerFirstFrame(true);
-            await clickSidebarSession(/产品策划.*个工作/, threadId);
-            await editor(roots[0]!).waitFor();
-            const [failed, readback, finalSave] = [
-              page.waitForEvent('requestfailed', {
-                predicate: (request) => request === saved,
-              }),
-              page.waitForResponse((response) => {
-                const request = response.request();
-                return (
-                  isSecondEmployeeRead(request) &&
-                  Boolean(
-                    JSON.parse(request.postDataJSON().envelope).payload.args
-                      .readbackGrantEpoch,
-                  )
-                );
-              }),
-              page.waitForResponse((response) =>
-                isSecondEmployeeSave(response.request()),
-              ),
-            ] as const;
-            lostReceipt.release();
-            await failed;
-            expect(await (await readback).json()).toMatchObject({
-              result: {
-                ok: true,
-                value: { enabled: false, revision: beforeLoss.revision + 1 },
-              },
-            });
-            expect(await (await finalSave).json()).toMatchObject({
-              result: {
-                ok: true,
-                value: { enabled: true, revision: beforeLoss.revision + 2 },
-              },
-            });
-            expect(await editor(roots[0]!).isVisible()).toBe(true);
-            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
-            await editor(roots[1]!).waitFor();
-            await composerTeamState(true).waitFor();
-            await nativeTeam.waitFor();
-            expect(
-              await page
-                .getByText('暂时无法确认团队任务已关闭，请重试。')
-                .count(),
-            ).toBe(0);
-          } finally {
-            await lostReceipt.dispose();
-          }
-
-          const delayedReceipt = await holdTeamRpc(
-            isSecondEmployeeSave,
-            'after',
-          );
-          try {
-            await clickComposerFirstFrame(false);
-            const request = await delayedReceipt.entered;
-            const put = request.postDataJSON();
-            const envelope = JSON.parse(put.envelope);
-            envelope.rpcId = randomUUID();
-            const newer = envelope.payload.args.state;
-            newer.enabled = true;
-            newer.revision++;
-            await clickSidebarSession(/产品策划.*个工作/, threadId);
-            await editor(roots[0]!).waitFor();
-            const otherTab = await page.request.post(accountRpcUrl, {
-              headers: teamRpcHeaders,
-              data: { ...put, envelope: JSON.stringify(envelope) },
-            });
-            expect(await otherTab.json()).toMatchObject({
-              result: {
-                ok: true,
-                value: { enabled: true, revision: newer.revision + 1 },
-              },
-            });
-            await announceSecondEmployeePreference();
-            const delivered = page.waitForResponse(
-              (reply) => reply.request() === request,
-            );
-            delayedReceipt.release();
-            expect(await (await delivered).finished()).toBeNull();
-            const currentGrant = await holdTeamRpc(
-              isSecondEmployeeRead,
-              'after',
-            );
-            try {
-              await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
-              await editor(roots[1]!).waitFor();
-              const oldRead = await currentGrant.entered;
-              expect(await composerTeam.count()).toBe(0);
-              envelope.rpcId = randomUUID();
-              newer.enabled = false;
-              newer.revision++;
-              const latest = await page.request.post(accountRpcUrl, {
-                headers: teamRpcHeaders,
-                data: { ...put, envelope: JSON.stringify(envelope) },
-              });
-              expect(await latest.json()).toMatchObject({
-                result: {
-                  ok: true,
-                  value: { enabled: false, revision: newer.revision + 1 },
-                },
-              });
-              await announceSecondEmployeePreference();
-              const fresh = await holdTeamRpc(isSecondEmployeeRead);
-              try {
-                const oldReply = page.waitForResponse(
-                  (reply) => reply.request() === oldRead,
-                );
-                currentGrant.release();
-                expect(await (await oldReply).finished()).toBeNull();
-                await fresh.entered;
-                expect(await composerTeam.count()).toBe(0);
-                fresh.release();
-                await composerTeamState(false).waitFor();
-              } finally {
-                await fresh.dispose();
-              }
-              await clickComposerAndWaitForSave(true);
-            } finally {
-              await currentGrant.dispose();
-            }
-          } finally {
-            await delayedReceipt.dispose();
-          }
-
-          const beforeRevoke = antPreferences.get(pendingB.nativeSessionId);
-          const revokedSave = await holdTeamRpc(isSecondEmployeeSave);
-          try {
-            await clickComposerFirstFrame(false);
-            const request = await revokedSave.entered;
-            const cancelled = page.waitForEvent('requestfailed', {
-              predicate: (failed) => failed === request,
-            });
-            void cancelled.catch(() => {});
-            await clickSidebarSession(/产品策划.*个工作/, threadId);
-            await editor(roots[0]!).waitFor();
-            await composerTeamState(false).waitFor();
-            expect(request.failure()).toBeNull();
-            const currentGrant = await readTeamTaskPlugin(
-              context,
-              employeeB,
-              db,
-            );
-            const withdrawn = await changeTeamTaskPlugin(
-              context,
-              employeeB,
-              {
-                operation: 'configure',
-                revision: currentGrant.revision,
-                employeeChanges: [
-                  { employeeId: employeeB.employeeInstanceId, enabled: false },
-                ],
-              },
-              active,
-              db,
-            );
-            await page.evaluate(
-              ({ topic, workspaceId, employee }) => {
-                window.dispatchEvent(
-                  new CustomEvent(topic, {
-                    detail: { workspaceId, employees: [employee] },
-                  }),
-                );
-              },
-              {
-                topic: `allrice.team-task-plugin:${organizationId}:${viewerId}`,
-                workspaceId,
-                employee: pendingB.employeeInstanceId,
-              },
-            );
-            await cancelled;
-            phase = 'team-revoked-write';
-            const rejected = await page.request.post(accountRpcUrl, {
-              data: request.postDataJSON(),
-              headers: teamRpcHeaders,
-            });
-            expect(rejected.status()).toBe(404);
-            phase = 'team-write-across-employees';
-            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
-            await editor(roots[1]!).waitFor();
-            await composerTeam.waitFor({ state: 'hidden' });
-            expect(antPreferences.get(pendingB.nativeSessionId)).toEqual(
-              beforeRevoke,
-            );
-            await changeTeamTaskPlugin(
-              context,
-              employeeB,
-              {
-                operation: 'configure',
-                revision: withdrawn.revision,
-                employeeChanges: [
-                  { employeeId: employeeB.employeeInstanceId, enabled: true },
-                ],
-              },
-              active,
-              db,
-            );
-            await clickSidebarSession(/产品策划.*个工作/, threadId);
-            await editor(roots[0]!).waitFor();
-            await composerTeamState(false).waitFor();
-            await clickComposerAndWaitForSave(true);
-            await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
-            await editor(roots[1]!).waitFor();
-            await composerTeamState(false).waitFor();
-          } finally {
-            await revokedSave.dispose();
           }
 
           // Seed an authorized empty session independently of automation. It
@@ -11570,7 +9692,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   typeof init?.body === 'string'
                 ) {
                   const { endpoint, envelope } = JSON.parse(init.body);
-                  if (endpoint === 'allrice-ant-collab/read') {
+                  if (endpoint === 'allrice-delegation/access') {
                     const nativeSessionId =
                       JSON.parse(envelope).payload.args.sessionId;
                     const afterCommit = nativeSessionId === committedSessionId;
@@ -11580,7 +9702,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       kind: 'read-response',
                       status: reply.status,
                     });
-                    // Measure the first successful read, before normal renewals.
+                    // Record the confirmed access read after selection commits.
                     if (afterCommit && reply.ok) window.fetch = original;
                     return reply;
                   }
@@ -11705,7 +9827,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               { key: widthPreference, previous: originalWidthPreference },
             );
             await page.setViewportSize(originalViewport);
-            // The sibling root's ON state must stay out of the first paint.
+            // A delayed grant may not render a control on the new root.
             await expect
               .poll(() =>
                 page.evaluate(
@@ -11716,7 +9838,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   created.nativeSessionId,
                 ),
               )
-              .toMatch(/^(false|null)$/);
+              .toBe('null');
             expect(await nativeTeam.count()).toBe(0);
             if (pluginEvidence)
               await page.screenshot({
@@ -11777,10 +9899,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             urlThreadId: created.threadId,
             outcome: 'committed',
           });
-          await openTeamGuide();
-          await antToggle
-            .and(page.locator(':not([aria-disabled="true"])'))
-            .waitFor();
+          // The native Hero has no Team header action. Verify the exact
+          // committed root's access result without opening an old preference.
+          await expect
+            .poll(() =>
+              calls.find(
+                ({ phase, method, details }) =>
+                  phase === 'saved-blank' &&
+                  method === 'allrice-delegation/access' &&
+                  (details as { sessionId?: string } | undefined)?.sessionId ===
+                    created.nativeSessionId,
+              ),
+            )
+            .toMatchObject({
+              status: 200,
+              wireOk: true,
+              details: {
+                sessionId: created.nativeSessionId,
+                epoch: expect.any(String),
+              },
+            });
+          expect(await composerTeam.count()).toBe(0);
           const selectionEvents = await page.evaluate(() => {
             const trace = window.__a6SlowSelection!;
             trace.restore();
@@ -11798,7 +9937,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             'A8 slow account selection:',
             JSON.stringify(selectionEvents),
           );
-          await closeTeamGuide();
           const expandComposerSidebar = async () => {
             const open = page.getByRole('button', {
               name: '展开侧边栏',
@@ -11828,14 +9966,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 (theme) => window.__a6Observed!.setTheme(theme),
                 mode,
               );
-            },
-            async nativeTeam(checked) {
-              await composerTeam.waitFor();
-              if (
-                (await composerTeam.getAttribute('aria-checked')) !==
-                String(checked)
-              )
-                await clickComposerAndWaitForSave(checked);
             },
           });
           // The local guide and input stay on the same column at a compact width.
@@ -11880,19 +10010,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await editor(created).textContent()).toBe(openingDraft);
           await clearGuideDraft(editor(created));
           await page.setViewportSize(originalViewport);
-          await composerTeamState(false).waitFor();
-          expect(antPreferences.get(roots[0]!.nativeSessionId)?.enabled).toBe(
-            true,
-          );
-          const priorPreference = antPreferences.get(created.nativeSessionId);
-          await clickComposerAndWaitForSave(true);
-          const savedCreatedPreference = {
-            enabled: true,
-            revision: (priorPreference?.revision ?? 0) + 1,
-          };
-          expect(antPreferences.get(created.nativeSessionId)).toEqual(
-            savedCreatedPreference,
-          );
+          expect(await composerTeam.count()).toBe(0);
           const [savedIntent, recheckIntent] = selections;
           const navigation = savedIntent?.navigation;
           expect(navigation).toEqual({
@@ -11943,24 +10061,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   phase === 'employee-mention' &&
                   method === 'sessionReferenceResolver/candidates' &&
                   status === 404
-                ) &&
-                !(
-                  method === 'allrice-ant-collab/read' &&
-                  ((phase === 'first' && status === 503) ||
-                    (phase === 'team-plugin-revoked' &&
-                      (status === 403 || status === 503)))
-                ) &&
-                !(
-                  phase === 'team-composer-write-failed' &&
-                  method === 'allrice-ant-collab/set' &&
-                  status === 503
-                ) &&
-                !(
-                  status === 404 &&
-                  ((phase === 'team-retired-read' &&
-                    method === 'allrice-ant-collab/read') ||
-                    (phase === 'team-revoked-write' &&
-                      method === 'allrice-ant-collab/set'))
                 ) &&
                 // The account queue already proved that the submission
                 // queued and cancelled. The concurrent native reply can
@@ -12023,31 +10123,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /选择模型，当前.*Codex OAuth.*High/,
           });
           await selectedModel.waitFor();
-          async function readFixtureTeamIntent(
-            binding: Awaited<ReturnType<typeof authorizeFixturePrompt>>,
-          ) {
-            const rootSessionId = binding.nativeSessionId;
-            const epoch = await db.begin((tx) =>
-              readTeamTaskPluginGrant(tx, binding),
-            );
-            const saved =
-              epoch && antEpochs.get(rootSessionId) === epoch
-                ? antPreferences.get(rootSessionId)
-                : undefined;
-            return epoch
-              ? {
-                  rootSessionId,
-                  enabled: saved?.enabled ?? false,
-                  preferenceRevision: saved?.revision ?? 0,
-                  grantEpoch: epoch,
-                }
-              : {
-                  rootSessionId,
-                  enabled: false as const,
-                  preferenceRevision: saved?.revision ?? 0,
-                };
-          }
-
           function startDraftPromptRuntime() {
             const accepted = new Map<
               string,
@@ -12058,7 +10133,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               lifetime: active,
               store: accountStore,
               authorizePrompt: authorizeFixturePrompt,
-              readTeamIntent: readFixtureTeamIntent,
               businessProof: {
                 assertSource: unexpected,
                 assertBuiltinModule: unexpected,
@@ -12120,10 +10194,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             return next;
           }
 
-          async function expectDraftTeamMode(
-            nativeSessionId: string,
-            enabled: boolean,
-          ) {
+          async function expectBuiltInDraftAdmission(nativeSessionId: string) {
             await expect
               .poll(async () => {
                 const rows = await db<{ input: Record<string, unknown> }[]>`
@@ -12131,13 +10202,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 where native_session_id=${nativeSessionId}
                   and employee_instance_id=${employeeInstanceId}
                   and login_session_id=${login.id}`;
-                return rows.map(
-                  ({ input }) =>
-                    readDEntryAdmittedTeamIntent(input, nativeSessionId)
-                      ?.enabled,
-                );
+                return rows.map(({ input }) => ({
+                  builtIn: input.builtInDelegation,
+                  legacy: input.admittedTeamIntent,
+                }));
               })
-              .toEqual([enabled]);
+              .toEqual([
+                {
+                  builtIn: expect.objectContaining({
+                    kind: 'built-in',
+                    binding: expect.objectContaining({ nativeSessionId }),
+                  }),
+                  legacy: undefined,
+                },
+              ]);
           }
           // A rejected submission keeps its original draft. An explicit plus
           // starts another conversation even if native history is still blank.
@@ -12597,8 +10675,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const localTeam = local.getByRole('switch', {
                 name: '当前会话的团队任务',
               });
-              await localTeam.waitFor();
-              expect(await localTeam.getAttribute('aria-checked')).toBe('true');
+              expect(await localTeam.count()).toBe(0);
               // A denied employee catalog stays disabled and leaves ordinary sending available.
               await local.getByText('模型不可用', { exact: true }).waitFor();
               await expect
@@ -12643,12 +10720,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 }
                 nativePrompts++;
                 expect(request.content).toEqual([{ type: 'text', text }]);
-                expect(
-                  antPreferences.get(recovered.nativeSessionId)?.enabled,
-                ).toBe(true);
-                expect(
-                  antPreferences.get(created.nativeSessionId)?.enabled,
-                ).toBe(true);
+                expect(body).not.toHaveProperty('draftTeam');
+                expect(retiredTeamRequests).toEqual([]);
+                expect(teamAccessRoots).not.toContain(
+                  recovered.nativeSessionId,
+                );
                 promptArrived.resolve(route);
                 await releasePrompt.promise;
                 const first = await route.fetch();
@@ -12731,23 +10807,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ).toBe(false);
                 expect(nativePrompts).toBe(1);
                 const prompt = heldPrompt.request().postDataJSON();
-                const prepared = accountAntCollabStateSchema.parse(
-                  prompt.draftTeam,
-                );
                 const { requestId } = JSON.parse(prompt.envelope).payload.args
                   .request;
                 const refused = await heldPrompt.fetch({
                   postData: {
                     ...prompt,
-                    draftTeam: { ...prepared, revision: prepared.revision + 1 },
+                    draftTeam: {
+                      enabled: true,
+                      revision: 0,
+                      grantEpoch: randomUUID(),
+                    },
                   },
                 });
-                expect(await refused.json()).toMatchObject({
-                  result: {
-                    ok: false,
-                    error: { message: 'ENTRY_PROMPT_NOT_ACCEPTED' },
-                  },
-                });
+                expect(refused.ok()).toBe(false);
                 expect(
                   await db`select id from allrice_d_entry_task_queue where request_id=${requestId}`,
                 ).toEqual([]);
@@ -12759,7 +10831,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   release: releaseTitle.promise,
                 };
                 releasePrompt.resolve();
-                await expectDraftTeamMode(recovered.nativeSessionId, true);
+                await expectBuiltInDraftAdmission(recovered.nativeSessionId);
                 await waitForThreadAddress(recovered.threadId);
                 await expect
                   .poll(() =>
@@ -12970,7 +11042,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             await editor(roots[0]!).waitFor();
             await page.waitForURL(earlierUrl.href);
-            await composerTeamState(true).waitFor();
+            expect(await composerTeam.count()).toBe(0);
             if (pluginEvidence)
               await page.screenshot({
                 path: join(pluginEvidence, 'team-employee-original-off.png'),
@@ -12991,92 +11063,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await page.unroute(selectUrl, holdSwitches);
             await panel.release();
             hostSelection.mockRestore();
-          }
-          await clickComposerAndWaitForSave(false);
-          const heldPreference = await holdTeamRpc(isTeamSave, 'after');
-          let holdRenewal = false;
-          const retiringView = await holdTeamRpc(
-            (request) =>
-              holdRenewal &&
-              request.method() === 'POST' &&
-              request.postDataJSON()?.endpoint === 'allrice-ant-collab/read' &&
-              JSON.parse(request.postDataJSON().envelope).payload.args
-                .sessionId === created.nativeSessionId,
-            404,
-          );
-          try {
-            await clickComposerFirstFrame(true);
-            const issuedOnOriginal = await heldPreference.entered;
-            const saved = antPreferences.get(roots[0]!.nativeSessionId)!;
-            expect(saved.enabled).toBe(true);
-            await navigateTo(createdUrl);
-            await createdEditor.waitFor();
-            await composerTeamState(true).waitFor();
-            holdRenewal = true;
-            heldPreference.release();
-            const retiringRead = await retiringView.entered;
-            const createdPreference = antPreferences.get(
-              created.nativeSessionId,
-            )!;
-            expect(createdPreference).toEqual(savedCreatedPreference);
-            // Same employee, active sibling and current revision. The
-            // original root's proof still cannot authorize this address.
-            const originalPut = issuedOnOriginal.postDataJSON();
-            const crossRoot = JSON.parse(originalPut.envelope);
-            crossRoot.rpcId = randomUUID();
-            crossRoot.payload.args.sessionId = created.nativeSessionId;
-            crossRoot.payload.args.state.revision = createdPreference.revision;
-            crossRoot.payload.args.state.enabled = false;
-            const refused = await page.request.post(accountRpcUrl, {
-              headers: teamRpcHeaders,
-              data: { ...originalPut, envelope: JSON.stringify(crossRoot) },
-            });
-            expect(refused.status()).toBe(404);
-            expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual(
-              saved,
-            );
-            const reversals = await holdTeamRpc(
-              (request) =>
-                isTeamSave(request) &&
-                JSON.parse(request.postDataJSON().envelope).payload.args
-                  .sessionId === created.nativeSessionId,
-            );
-            try {
-              await clickComposerFirstFrame(false);
-              const originalWrite = await reversals.entered;
-              const retired = page.waitForResponse(
-                (reply) => reply.request() === retiringRead,
-              );
-              retiringView.release();
-              const rejection = await retired;
-              expect(rejection.status()).toBe(404);
-              await rejection.finished();
-              // This reply predates a write on the same root. Keep the newer
-              // optimistic state until its own acknowledgement arrives.
-              await composerTeamState(false).waitFor();
-              expect(originalWrite.failure()).toBeNull();
-              const applied = page.waitForResponse(
-                (reply) => reply.request() === originalWrite,
-              );
-              reversals.release();
-              expect(await (await applied).json()).toMatchObject({
-                result: {
-                  ok: true,
-                  value: {
-                    enabled: false,
-                    revision: createdPreference.revision + 1,
-                  },
-                },
-              });
-              expect(antPreferences.get(roots[0]!.nativeSessionId)).toEqual(
-                saved,
-              );
-            } finally {
-              await reversals.dispose();
-            }
-          } finally {
-            await retiringView.dispose();
-            await heldPreference.dispose();
           }
           phase = 'model-refresh';
           await navigateTo(createdUrl);
@@ -13274,7 +11260,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
               return authorizeFixturePrompt(login, id);
             },
-            readTeamIntent: readFixtureTeamIntent,
             businessProof: {
               assertSource: unexpected,
               assertBuiltinModule: unexpected,
@@ -13459,11 +11444,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await navigateTo(next.href);
               await editor(root).waitFor();
               await waitForFocusedRoot(root);
-              // The new root's Team read settles after the transport opens
-              // the prompt admission gate for this selection.
-              await composerTeamState(false).waitFor();
-              if (label === 'D1' || label === 'D9')
-                await clickComposerAndWaitForSave(true);
               const result = await page.evaluate(
                 async ({ sessionId, label }) => {
                   const transport = (
@@ -13510,12 +11490,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ok: true,
                 value: { accepted: true },
               });
-              if (label === 'D9') await clickComposerAndWaitForSave(false);
             }
-            expect(
-              antPreferences.get(cohortRoots.get('D1')!.nativeSessionId)
-                ?.enabled,
-            ).toBe(true);
             const statuses = () => db<
               {
                 native_session_id: string;
@@ -13530,12 +11505,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(running).toHaveLength(13);
             for (const row of running) {
               expect(row.state).toBe('running');
-              const label = labelByRoot.get(row.native_session_id);
-              expect(
-                readDEntryAdmittedTeamIntent(row.input, row.native_session_id),
-              ).toMatchObject({
-                enabled: ['D1', 'D9'].includes(label!),
+              expect(row.input.builtInDelegation).toMatchObject({
+                kind: 'built-in',
+                binding: { nativeSessionId: row.native_session_id },
               });
+              expect(row.input).not.toHaveProperty('admittedTeamIntent');
             }
             await writeFile(join(fixtureFiles, 'release-met308'), '');
             await vi.waitFor(
@@ -13558,7 +11532,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const measureDistribution =
             process.env.ALLRICE_RUN_IDLE_OPEN_SAMPLES === '1';
           const warmRoots = [...cohortRoots.values()];
-          const teamReady = composerTeam.and(page.locator(':enabled'));
           const durations: number[] = [];
           for (const prior of measureDistribution
             ? warmRoots
@@ -13568,7 +11541,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await navigateTo(address.href);
             await waitForFocusedRoot(prior);
             await editor(prior).waitFor();
-            await teamReady.waitFor();
             const createdBeforeClick = explicitCreates.length;
             durations.push(
               await timeIdleNewSessionClick(
@@ -13590,15 +11562,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(p50).toBeLessThan(200);
             expect(p95).toBeLessThan(200);
           }
-          phase = 'draft-team-disabled';
+          phase = 'draft-model-revision';
           const offDraft = localSessionDraft(page);
           const offSwitch = offDraft.getByRole('switch', {
             name: '当前会话的团队任务',
           });
-          await offSwitch.waitFor();
-          expect(await offSwitch.getAttribute('aria-checked')).toBe('true');
-          await offSwitch.click();
-          expect(await offSwitch.getAttribute('aria-checked')).toBe('false');
+          expect(await offSwitch.count()).toBe(0);
           const offText = '请单独整理这份资料，保留每条记录的来源。';
           await offDraft.getByRole('textbox').fill(offText);
           const offModel = offDraft.getByLabel('选择模型', { exact: true });
@@ -13677,7 +11646,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(await offDraft.getByRole('textbox').inputValue()).toBe(
               offText,
             );
-            expect(await offSwitch.getAttribute('aria-checked')).toBe('false');
+            expect(await offSwitch.count()).toBe(0);
             expect(await offModel.innerText()).toMatch(/OpenAI API.*High/);
             expect(await savedEmployeeChoices()).toEqual(
               pickerBeforeExplicitSend,
@@ -13722,7 +11691,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(await offDraft.getByRole('textbox').inputValue()).toBe(
             offText,
           );
-          expect(await offSwitch.getAttribute('aria-checked')).toBe('false');
+          expect(await offSwitch.count()).toBe(0);
           await expect(
             readDEntryAccountModelSelection(offRoot, db),
           ).resolves.toMatchObject({
@@ -13737,7 +11706,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByRole('option', { name: /GPT-6\.2 Sol.*Codex OAuth/ })
             .click();
           await modelRetry.click();
-          await expectDraftTeamMode(offRoot.nativeSessionId, false);
+          await expectBuiltInDraftAdmission(offRoot.nativeSessionId);
           await waitForThreadAddress(offRoot.threadId);
           await sessionRow(offRoot.threadId).waitFor();
           await expect(
@@ -13754,9 +11723,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             .getByText(offText, { exact: true })
             .first()
             .waitFor();
-          expect(
-            antPreferences.get(offRoot.nativeSessionId)?.enabled ?? false,
-          ).toBe(false);
+          expect(retiredTeamRequests).toEqual([]);
           await page.unroute(teamRpcUrl, rejectStaleModel);
           await offRuntime.close();
           phase = 'draft-zero-history';
@@ -13837,6 +11804,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 JSON.parse(envelope).payload.args.employeeInstanceId === zero.id
               );
             });
+            void catalogReply.catch(() => {});
             await timeIdleNewSessionClick(page, zeroPlus);
             const newDraft = localSessionDraft(page);
             const skeleton = newDraft.getByRole('status', {
@@ -13854,10 +11822,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const catalogBox = newDraft.locator('[data-guide-catalog-state]');
             const placeholder = (await catalogBox.boundingBox())!;
             const picker = newDraft.getByLabel('选择模型', { exact: true });
-            await expect.poll(() => picker.isEnabled()).toBe(true);
-            expect(await picker.innerText()).toMatch(/GPT-6\.2 Sol.*High/);
             const admitted = await catalogReply;
             expect(admitted.ok()).toBe(true);
+            await expect.poll(() => picker.isEnabled()).toBe(true);
+            expect(await picker.innerText()).toMatch(/GPT-6\.2 Sol.*High/);
             const fields = admitted.request().postDataJSON();
             const envelope = JSON.parse(fields.envelope);
             expect(envelope.payload.args.employeeInstanceId).toBe(zero.id);
@@ -13900,45 +11868,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             industryReply.resolve();
             await page.unroute(packRoute, fillPack);
           }
-          // Open the actual default draft before the cold team grant returns.
-          // Its owner, editor and focus survive the late subscription result.
-          const zeroAccess = await requireEmployeePanelsAccess(
-            context,
-            { workspaceId, employeeInstanceId: zero.id },
-            db,
-          );
-          const zeroTeam = await readTeamTaskPlugin(context, zeroAccess, db);
-          await changeTeamTaskPlugin(
-            context,
-            zeroAccess,
-            {
-              operation: 'configure',
-              revision: zeroTeam.revision,
-              employeeChanges: [{ employeeId: zero.id, enabled: true }],
-            },
-            active,
-            db,
-          );
+          // A cold zero-history draft opens without any Team directory.
           const coldPage = await browser.newPage({
             viewport: originalViewport,
           });
-          const coldTeamRequested = Promise.withResolvers<void>();
-          const releaseColdTeam = Promise.withResolvers<void>();
           try {
             await coldPage
               .context()
               .addCookies(await page.context().cookies(origin));
-            await coldPage.route(
-              (url) =>
-                url.pathname ===
-                `/api/v1/d-entry/panels/${zero.id}/team-task-plugin`,
-              async (route) => {
-                if (route.request().method() !== 'GET') return route.fallback();
-                coldTeamRequested.resolve();
-                await releaseColdTeam.promise;
-                await route.continue();
-              },
-            );
+            const coldTeamRequests: string[] = [];
+            coldPage.on('request', (request) => {
+              if (isRetiredTeamRequest(request))
+                coldTeamRequests.push(request.url());
+            });
             const draftUrl = new URL(createdUrl);
             draftUrl.search = new URLSearchParams({
               workspaceId,
@@ -13954,23 +11896,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               name: '当前会话的团队任务',
             });
             await field.waitFor();
-            await waitForAccountFixture(
-              'cold draft team grant',
-              coldTeamRequested.promise,
-            );
             expect(await toggle.count()).toBe(0);
-            await field.fill('等待团队授权时写下的草稿');
+            await field.fill('新会话的未发送草稿');
             const element = await field.elementHandle();
-            releaseColdTeam.resolve();
-            await toggle.waitFor();
-            expect(await toggle.count()).toBe(1);
-            expect(await toggle.getAttribute('aria-checked')).toBe('true');
+            expect(coldTeamRequests).toEqual([]);
             expect(
               await element?.evaluate(
                 (node) => node === document.activeElement,
               ),
             ).toBe(true);
-            expect(await field.inputValue()).toBe('等待团队授权时写下的草稿');
+            expect(await field.inputValue()).toBe('新会话的未发送草稿');
             expect(
               await db`select id from allrice_chat_sessions where employee_instance_id=${zero.id}`,
             ).toEqual([]);
@@ -14013,37 +11948,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${replacement.id}`;
               }
               const brandPath = `/api/v1/employee-instances/${target}/modules`;
-              const teamPath = `/api/v1/d-entry/panels/${target}/team-task-plugin`;
               const readsDirectory = (url: URL) =>
-                url.pathname === teamPath ||
-                (url.pathname === brandPath && !url.searchParams.has('view'));
+                url.pathname === brandPath && !url.searchParams.has('view');
               const sawBrand = Promise.withResolvers<PlaywrightRequest>();
-              const sawTeam = Promise.withResolvers<PlaywrightRequest>();
               const releaseBrand = Promise.withResolvers<void>();
-              const releaseTeam = Promise.withResolvers<void>();
               const holdDirectory = async (route: Route) => {
                 const request = route.request();
-                if (new URL(request.url()).pathname === teamPath) {
-                  sawTeam.resolve(request);
-                  await releaseTeam.promise;
-                } else {
-                  sawBrand.resolve(request);
-                  await releaseBrand.promise;
-                  if (replacement) {
-                    const headers = new Headers(await request.allHeaders());
-                    headers.set(
-                      'cookie',
-                      `allrice_session=${replacement.token}`,
-                    );
-                    const reply = await fetch(request.url(), { headers });
-                    return route
-                      .fulfill({
-                        status: reply.status,
-                        headers: Object.fromEntries(reply.headers),
-                        body: Buffer.from(await reply.arrayBuffer()),
-                      })
-                      .catch(() => {});
-                  }
+                sawBrand.resolve(request);
+                await releaseBrand.promise;
+                if (replacement) {
+                  const headers = new Headers(await request.allHeaders());
+                  headers.set('cookie', `allrice_session=${replacement.token}`);
+                  const reply = await fetch(request.url(), { headers });
+                  return route
+                    .fulfill({
+                      status: reply.status,
+                      headers: Object.fromEntries(reply.headers),
+                      body: Buffer.from(await reply.arrayBuffer()),
+                    })
+                    .catch(() => {});
                 }
                 await route.fallback().catch(() => {});
               };
@@ -14059,21 +11982,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   'BrandMedia directory revalidation',
                   sawBrand.promise,
                 );
-                const sibling = await waitForAccountFixture(
-                  'sibling team directory request',
-                  sawTeam.promise,
-                );
                 expect(
                   brandRequest.headers()['x-allrice-expected-session-id'],
                 ).toBe(login.id);
                 const refused = coldPage.waitForResponse(
                   (reply) => reply.request() === brandRequest,
                 );
-                const cancelled = coldPage.waitForEvent('requestfailed', {
-                  predicate: (request) => request === sibling,
-                });
                 void refused.catch(() => {});
-                void cancelled.catch(() => {});
                 if (loss === 'employee') {
                   const [assignment] = await db<{ id: string }[]>`
                     update allrice_employee_assignments a set active=false
@@ -14093,11 +12008,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   loss,
                 );
                 await editor.waitFor({ state: 'hidden' });
-                releaseTeam.resolve();
-                await waitForAccountFixture(
-                  'revoked sibling directory cancellation',
-                  cancelled,
-                );
+                expect(coldTeamRequests).toEqual([]);
                 expect(
                   await coldPage.getByRole('dialog').getByText(loading).count(),
                 ).toBe(0);
@@ -14124,19 +12035,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 await denied.getByRole('button', close).click();
               } finally {
                 releaseBrand.resolve();
-                releaseTeam.resolve();
                 await coldPage.unroute(readsDirectory, holdDirectory);
                 if (withdrawnAssignment)
                   await db`update allrice_employee_assignments set active=true where id=${withdrawnAssignment}`;
               }
             }
           } finally {
-            releaseColdTeam.resolve();
             await coldPage.close();
           }
           await navigateTo(createdUrl);
           await createdEditor.waitFor();
-          await teamReady.waitFor();
           // Record the retired document's shield before the normal navigation.
           const retirementPrefix = 'A8 account retirement ';
           await page.evaluate((prefix) => {
@@ -14209,7 +12117,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             calls.filter(({ phase }) => phase !== 'team-retired-read'),
           ).not.toContainEqual(
             expect.objectContaining({
-              method: 'allrice-ant-collab/read',
+              method: 'allrice-delegation/access',
               status: 404,
             }),
           );

@@ -545,6 +545,7 @@ export function createAccountHostCapabilityHandler(
                     body.args.forExecution,
                     tx,
                     locked,
+                    body.args.withTeamAvailability,
                   )
                 : await readAccountGuestSubagentGrant(
                     origin.binding,

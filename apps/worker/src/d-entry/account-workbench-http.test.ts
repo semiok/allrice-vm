@@ -1246,7 +1246,7 @@ it.for(['document', 'guest-control', 'delivery'] as const)(
         return Response.json({ native: true });
       });
     const client = new AbortController();
-    const endpoint = 'allrice-ant-collab/read';
+    const endpoint = 'allrice-delegation/access';
     const read = f.post(
       'rpc',
       {
@@ -1281,7 +1281,7 @@ it.for(['document', 'guest-control', 'delivery'] as const)(
 it('classifies a frozen Team status read as temporarily unavailable', async (t) => {
   const f = await fixture(t);
   f.rpc.mockRejectedValueOnce(new DEntryA2WriteFrozenError());
-  const endpoint = 'allrice-ant-collab/read';
+  const endpoint = 'allrice-delegation/access';
   const response = await f.post('rpc', {
     endpoint,
     envelope: JSON.stringify({

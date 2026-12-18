@@ -11,6 +11,7 @@ import {
   createDEntryTaskQueue,
   databaseErrorCode,
   DataAccessError,
+  DEntryA2WriteFrozenError,
   DEntryAccountHostFenceError,
   dEntryTeamReturnRequestId,
   getDatabase,
@@ -24,7 +25,14 @@ import {
   type DEntryTaskHostWriter,
 } from '@allrice/database';
 import type { PendingAccountRecovery } from './account-pending-recovery.js';
-import type { DEntryTaskRecoveryAuthority } from './employee-task-queue.js';
+import {
+  NativePromptReprepare,
+  type EmployeeInboxTransaction,
+} from './employee-session-authority.js';
+import {
+  usesDelegationRecoveryCut,
+  type DEntryTaskRecoveryAuthority,
+} from './employee-task-queue.js';
 import { deferredPromptFact, waitForPromptFact } from './prompt-observation.js';
 import {
   assertAccountTeamReturn,
@@ -242,6 +250,8 @@ export async function readAccountRecoveryPrompt(
   if (prior.stage !== 'accepted' || prior.cursor === null || !prior.messageId)
     return null;
   signal.throwIfAborted();
+  // A succession of A3 adoptions can leave A4's original accepted dispatch
+  // intact. The adopted fence and original marked handoff must agree.
   const [original] = await getDatabase()<
     {
       request_id: string;
@@ -259,8 +269,22 @@ export async function readAccountRecoveryPrompt(
       and q.workspace_id=${binding.workspaceId} and q.thread_id=${binding.threadId}
       and q.employee_instance_id=${binding.employeeInstanceId}
       and q.native_session_id=${binding.nativeSessionId} and q.source in ('prompt','delegation')
-      and q.state='running' and q.claim_generation=${prior.generation}
-      and q.native_generation=${prior.generation} and q.native_operation='dispatch'
+      and q.claim_generation=${prior.generation} and q.native_operation='dispatch'
+      and (
+        (q.state='running' and q.native_generation=${prior.generation})
+        or (q.source='delegation' and q.state='recovering' and q.native_generation<>${prior.generation}
+          and (q.input ? 'teamReturnAuthorization' or q.input->>'teamReturnToLead'='true')
+          and exists (
+            select 1 from allrice_d_entry_account_execution_fences original
+            where original.person_id=q.person_id and original.organization_id=q.organization_id
+              and original.vm_id=q.vm_id and original.execution_id=q.id
+              and original.native_session_id=q.native_session_id and original.generation=q.native_generation
+              and original.stage='accepted' and original.recovery='resume-native'
+              and original.message_id=q.native_message_id and original.cursor=q.native_cursor
+              and original.recovery_cursor=q.native_cursor
+              and original.superseded_by=original.recovery_generation
+          ))
+      )
       and q.native_message_id=${prior.messageId} and q.native_cursor=${prior.cursor}
       and q.native_receipt_id=q.native_message_id and q.login_session_id is not null
       and not exists (select 1 from allrice_runs r where r.id=q.id)
@@ -309,6 +333,7 @@ export async function readAccountRecoveryDecision(
   const attempt = task.attempt;
   if (
     task.state !== 'recovering' ||
+    task.generation !== host.generation ||
     task.source === 'schedule' ||
     !attempt ||
     attempt.operation !== 'dispatch' ||
@@ -317,16 +342,83 @@ export async function readAccountRecoveryDecision(
     !attempt.messageId
   )
     return false;
+  // A3 only inherits the accepted stage after recording a resume-native
+  // decision. The current unsuperseded fence can carry that original cut.
   const [prior] = await getDatabase()`
-    select execution_id from allrice_d_entry_account_execution_fences
-    where person_id=${host.personId} and organization_id=${host.organizationId}
-      and vm_id=${host.vmId} and execution_id=${task.id}
-      and native_session_id=${task.nativeSessionId}
-      and generation=${attempt.generation} and stage='accepted'
-      and recovery='resume-native' and recovery_generation=${host.generation}
-      and superseded_by=${host.generation}
-      and message_id=${attempt.messageId} and recovery_cursor=${attempt.cursor}`;
+    select original.execution_id from allrice_d_entry_account_execution_fences original
+    where original.person_id=${host.personId} and original.organization_id=${host.organizationId}
+      and original.vm_id=${host.vmId} and original.execution_id=${task.id}
+      and original.native_session_id=${task.nativeSessionId}
+      and original.generation=${attempt.generation} and original.stage='accepted'
+      and original.recovery='resume-native' and original.superseded_by=original.recovery_generation
+      and original.message_id=${attempt.messageId} and original.recovery_cursor=${attempt.cursor}
+      and (original.superseded_by=${host.generation} or (
+        ${usesDelegationRecoveryCut(task) && attempt.receiptId === attempt.messageId}
+        and original.cursor=${attempt.cursor}
+        and exists (
+          select 1 from allrice_d_entry_account_execution_fences adopted
+          where adopted.person_id=original.person_id and adopted.organization_id=original.organization_id
+            and adopted.vm_id=original.vm_id and adopted.execution_id=original.execution_id
+            and adopted.native_session_id=original.native_session_id and adopted.generation=${host.generation}
+            and adopted.stage='accepted' and adopted.superseded_by is null
+            and adopted.message_id=original.message_id and adopted.cursor=original.recovery_cursor
+        )
+      ))`;
   return Boolean(prior);
+}
+
+export async function assertAccountRecoveryArm(
+  tx: EmployeeInboxTransaction,
+  host: DEntryAccountHostKey,
+  binding: DEntryEmployeeSessionBinding,
+  task: DEntryTaskClaim,
+  checkpoint: DEntryTaskCheckpoint,
+  operation: 'resume' | 'discard',
+) {
+  const { source } = checkpoint;
+  if (
+    task.attempt?.operation !== 'resume' ||
+    source.operation !== 'dispatch' ||
+    source.generation === host.generation ||
+    !source.messageId ||
+    source.receiptId !== source.messageId ||
+    source.cursor === null ||
+    (operation === 'discard' && !usesDelegationRecoveryCut(task))
+  )
+    throw denied();
+  const [arm] = await tx`
+    select q.id from allrice_d_entry_task_queue q
+    join allrice_d_entry_account_execution_fences f
+      on f.person_id=q.person_id and f.organization_id=q.organization_id
+      and f.execution_id=q.id and f.vm_id=q.vm_id
+      and f.native_session_id=q.native_session_id and f.generation=q.claim_generation
+    where q.id=${task.id} and q.person_id=${host.personId}
+      and q.organization_id=${host.organizationId} and q.vm_id=${host.vmId}
+      and q.claim_id=${task.claimId} and q.claim_generation=${host.generation}
+      and q.claim_instance_id=${host.instanceId} and q.claim_epoch=${host.leaseEpoch}
+      and q.native_attempt_id=${task.attempt.attemptId}
+      and q.native_session_id=${binding.nativeSessionId}
+      and q.workspace_id=${binding.workspaceId} and q.thread_id=${binding.threadId}
+      and q.employee_instance_id=${binding.employeeInstanceId}
+      and q.source=${task.source} and q.request_id=${task.requestId}
+      and q.native_operation='resume' and q.native_message_id is null
+      and q.checkpoint=${tx.json(checkpoint)}
+      and f.superseded_by is null and f.message_id=${source.messageId} and f.cursor=${source.cursor}
+      ${
+        operation === 'discard'
+          ? tx`and q.state in ('dispatching','recovering','uncertain')
+            and q.no_acceptance_retryable=false and q.no_acceptance_receipt=${checkpoint.checkpointId}
+            and f.stage in ('dispatching','effect-unknown')`
+          : tx`and q.state='dispatching' and f.stage='dispatching'`
+      }
+      and not exists (select 1 from allrice_runs r where r.id=q.id)
+      and not exists (
+        select 1 from allrice_model_gateway_calls g
+        where g.person_id=q.person_id and g.organization_id=q.organization_id
+          and g.binding->'execution'->>'runId'=q.id::text)
+    for share of q,f`;
+  if (!arm || (await hasUnsettledDEntryRootEffects(tx, binding)))
+    throw denied();
 }
 
 export function createAccountRecoveryAuthority(
@@ -390,37 +482,25 @@ export function createAccountRecoveryAuthority(
         },
         signal,
         async (_scope, tx, active) => {
-          const [arm] = await tx`
-            select q.id from allrice_d_entry_task_queue q
-            join allrice_d_entry_account_execution_fences f
-              on f.person_id=q.person_id and f.organization_id=q.organization_id
-              and f.execution_id=q.id and f.vm_id=q.vm_id
-              and f.native_session_id=q.native_session_id and f.generation=q.claim_generation
-            where q.id=${task.id} and q.person_id=${host.personId}
-              and q.organization_id=${host.organizationId} and q.vm_id=${host.vmId}
-              and q.claim_id=${task.claimId} and q.claim_generation=${host.generation}
-              and q.native_attempt_id=${task.attempt!.attemptId}
-              and q.native_session_id=${binding.nativeSessionId}
-              and q.state='dispatching' and q.native_operation='resume'
-              and q.native_message_id is null
-              and q.checkpoint->>'checkpointId'=${checkpoint.checkpointId}
-              and f.stage='dispatching' and f.superseded_by is null
-              and f.message_id=${source.messageId} and f.cursor=${source.cursor}
-              and not exists (select 1 from allrice_runs r where r.id=q.id)
-              and not exists (
-                select 1 from allrice_model_gateway_calls g
-                where g.person_id=q.person_id and g.organization_id=q.organization_id
-                  and g.binding->'execution'->>'runId'=q.id::text)
-            for share of q,f`;
-          if (!arm || (await hasUnsettledDEntryRootEffects(tx, binding)))
-            throw denied();
+          await assertAccountRecoveryArm(
+            tx,
+            host,
+            binding,
+            task,
+            checkpoint,
+            'resume',
+          );
           if (task.source === 'delegation')
             await assertDEntryMemberDelegationGrant(
               tx,
               binding,
               task.input,
               task.loginSessionId,
-            );
+            ).catch((error: unknown) => {
+              if (error instanceof DEntryA2WriteFrozenError)
+                throw new NativePromptReprepare(undefined, { cause: error });
+              throw error;
+            });
           await assertAccountTeamReturn(
             tx,
             host,

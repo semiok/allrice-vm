@@ -201,10 +201,11 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
         viewport: { width, height: width === 390 ? 844 : 900 },
         colorScheme: theme,
       });
-      const firstTeam = deferred();
+      const firstSubagent = deferred();
       const brandRead = deferred();
       const subagentRead = deferred();
       let teamReads = 0;
+      let subagentReads = 0;
       let writable = true;
       const installed = {
         installed: true,
@@ -230,14 +231,15 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
       await page.route('**/api/v1/me/industry-packs?*', (route) =>
         route.fulfill({ json: { packs: [] } }),
       );
-      await page.route('**/team-task-plugin?*', async (route) => {
-        if (++teamReads === 1) {
-          await firstTeam.promise;
-          return route.fulfill({ status: 503, json: {} });
-        }
-        return route.fulfill({ json: installed });
+      await page.route('**/team-task-plugin?*', (route) => {
+        teamReads++;
+        return route.fulfill({ status: 404 });
       });
       await page.route('**/subagent-plugin?*', async (route) => {
+        if (++subagentReads === 1) {
+          await firstSubagent.promise;
+          return route.fulfill({ status: 503, json: {} });
+        }
         await subagentRead.promise;
         return route.fulfill({ json: installed });
       });
@@ -265,30 +267,37 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
         const notice = page.getByText('正在读取插件状态…', { exact: true });
         const loading = page.locator('[data-slot="plugin-status-skeleton"]');
         await page.getByRole('tab', { name: /^应用插件/ }).click();
-        await expect.poll(() => loading.count()).toBe(3);
+        await expect.poll(() => loading.count()).toBe(2);
         expect(await notice.count()).toBe(0);
         expect(await page.getByText(/正在读取(安装|启用)状态/).count()).toBe(0);
         await page.screenshot({
           path: resolve(evidence, `plugin-loading-${width}-${theme}.png`),
           animations: 'disabled',
         });
-        firstTeam.resolve();
-        const team = page.getByRole('region', {
-          name: '团队任务状态',
+        const team = page.getByRole('article', {
+          name: '团队任务',
           exact: true,
         });
-        await team
-          .getByText('暂时无法读取团队任务状态。', { exact: true })
+        await team.getByText('已内置', { exact: true }).waitFor();
+        expect(await team.getByRole('button').count()).toBe(1);
+        firstSubagent.resolve();
+        const subagent = page.getByRole('region', {
+          name: '子智能体状态',
+          exact: true,
+        });
+        await subagent
+          .getByText('暂时无法读取子智能体状态。', { exact: true })
           .waitFor();
-        expect(await loading.count()).toBe(2);
+        expect(await loading.count()).toBe(1);
         expect(await notice.count()).toBe(0);
-        await team.getByRole('button', { name: '重试', exact: true }).click();
-        await team.waitFor({ state: 'hidden' });
-        expect(teamReads).toBe(2);
-        expect(await loading.count()).toBe(2);
-        expect(await notice.count()).toBe(0);
+        await subagent
+          .getByRole('button', { name: '重试', exact: true })
+          .click();
+        await expect.poll(() => subagentReads).toBe(2);
+        expect(teamReads).toBe(0);
         brandRead.resolve();
         subagentRead.resolve();
+        await subagent.waitFor({ state: 'hidden' });
         await expect.poll(() => loading.count()).toBe(0);
         await page
           .getByRole('heading', { name: '品牌自媒体', exact: true })
@@ -316,7 +325,7 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
         expect(await loading.count()).toBe(0);
         expect(await notice.count()).toBe(0);
       } finally {
-        firstTeam.resolve();
+        firstSubagent.resolve();
         brandRead.resolve();
         subagentRead.resolve();
         await page.close();

@@ -49,7 +49,7 @@ import {
 import { hashOpaqueToken } from './identity.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
 import { readEmployeeMaterialsSciencePackState } from './science-citation-gate.ts';
-import { readTeamTaskPluginGrant } from './team-task-plugin.ts';
+import { readDEntryTeamAccess } from './team-task-plugin.ts';
 import { lockDEntryModelDisclosure } from './d-entry-team-history.ts';
 
 export const accountPublicationHeader = 'x-allrice-account-publication';
@@ -1095,6 +1095,12 @@ export async function publishDEntryAccountOutput(
         await assertDEntryCutoverAdmission(tx, 'account', active);
       }
       let targets = sources;
+      let teamEvidence:
+        | Pick<
+            Awaited<ReturnType<typeof readDEntryDelegationTeamMembers>>,
+            'legacyEpochs' | 'hasPreProof'
+          >
+        | undefined;
       if (teamDelegation && owner) {
         const selected = sources[0]!;
         let leadNativeSessionId = delegationTeam?.leadNativeSessionId;
@@ -1163,26 +1169,36 @@ export async function publishDEntryAccountOutput(
             });
           if (targetThreadId && included.length)
             throw new DEntryAccountPublicationSourceDenied();
-          // Worker already has these roots from its board projection. The Web
-          // edge expands the compact receipt under the same publication transaction.
-          if (!included.length) {
-            const tasks = (
-              await readDEntryDelegationTeamMembers(
-                tx,
-                { vmId: owner.vmId, organizationId, personId },
-                teamLeadId,
-                {
-                  firstTaskId,
-                  ...(targetThreadId && { targetThreadId }),
-                },
-                () => active.throwIfAborted(),
-              )
-            ).filter(isTaskRoot);
-            if (
-              (targetThreadId && !tasks.length) ||
-              dEntryDelegationTeamDigest(tasks) !== digest
-            )
-              throw new DEntryAccountPublicationSourceDenied();
+          // Rebuild the lead's evidence at the edge, including for an
+          // already expanded roster. The later grant pin checks what it used.
+          const team =
+            !included.length || delegation === 'team-with-grant'
+              ? await readDEntryDelegationTeamMembers(
+                  tx,
+                  { vmId: owner.vmId, organizationId, personId },
+                  teamLeadId,
+                  {
+                    firstTaskId,
+                    ...(targetThreadId && { targetThreadId }),
+                    ...(delegation === 'team-with-grant' && {
+                      legacyLead: {
+                        employeeInstanceId: selected.employeeInstanceId,
+                        workspaceId,
+                      },
+                    }),
+                  },
+                  () => active.throwIfAborted(),
+                )
+              : undefined;
+          teamEvidence = team;
+          const tasks = team?.tasks.filter(isTaskRoot);
+          if (
+            (targetThreadId && !tasks?.length) ||
+            (tasks && dEntryDelegationTeamDigest(tasks) !== digest) ||
+            (included.length && dEntryDelegationTeamDigest(included) !== digest)
+          )
+            throw new DEntryAccountPublicationSourceDenied();
+          if (!included.length && tasks) {
             const uniqueTasks = new Map(
               tasks.map((task) => [task.threadId, task]),
             );
@@ -1206,8 +1222,7 @@ export async function publishDEntryAccountOutput(
                 }),
               ),
             ];
-          } else if (dEntryDelegationTeamDigest(included) !== digest)
-            throw new DEntryAccountPublicationSourceDenied();
+          }
         }
       }
       const workspaceIds = [
@@ -1330,20 +1345,29 @@ export async function publishDEntryAccountOutput(
         });
         if (!matches) throw new DEntryAccountPublicationSourceDenied();
       }
-      if (
-        delegation === 'team-with-grant' &&
-        !(await readTeamTaskPluginGrant(
+      if (delegation === 'team-with-grant') {
+        const selected = sources[0]!;
+        const access = await readDEntryTeamAccess(
           tx,
           {
             organizationId,
             personId,
             workspaceId,
-            employeeInstanceId: sources[0]!.employeeInstanceId,
+            vmId: owner!.vmId,
+            nativeSessionId: selected.nativeSessionId!,
+            employeeInstanceId: selected.employeeInstanceId,
           },
           true,
-        ))
-      )
-        throw new DEntryAccountPublicationSourceDenied();
+        );
+        if (
+          (!access.available && !access.history) ||
+          (teamEvidence?.hasPreProof && !access.legacy) ||
+          [...(teamEvidence?.legacyEpochs ?? [])].some(
+            (epoch) => epoch !== access.legacy,
+          )
+        )
+          throw new DEntryAccountPublicationSourceDenied();
+      }
       let checkModelDisclosure: (() => boolean[]) | undefined;
       if (scope.modelDisclosure) {
         const { sourceNativeSessionId } = scope.modelDisclosure;

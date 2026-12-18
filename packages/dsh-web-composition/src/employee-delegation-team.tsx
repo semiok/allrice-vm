@@ -25,7 +25,7 @@ import {
   type DEntryTaskQueueState,
   type EmployeeAccentColor,
 } from '@allrice/contracts';
-import type { EmployeeTeamTaskDock } from './employee-ant-collab';
+import type { EmployeeTeamTaskDock } from './employee-team-display';
 import type { EmployeeAccountActiveRoot } from './employee-account-workbench';
 import type { bindEmployeeDelegationSidebar } from './employee-delegation-sidebar';
 import { DelegationTaskActions } from './employee-delegation-card';

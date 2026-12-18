@@ -2,7 +2,9 @@
   "capabilities": [
     "packages/dsh-web-composition/src/employee-vocational-",
     "packages/dsh-web-composition/src/employee-brand-media-shelf",
-    "packages/dsh-web-composition/src/employee-team-task-plugin",
+    "packages/dsh-web-composition/src/employee-team-task-plugin-guide",
+    "packages/dsh-web-composition/src/employee-team-task-guide",
+    "packages/dsh-web-composition/src/employee-subagent-plugin",
     "packages/dsh-web-composition/src/employee-new-session-guide",
     "apps/web/app/chatflow/employee-capabilit",
     "apps/web/app/chatflow/employee-scene-dialog",

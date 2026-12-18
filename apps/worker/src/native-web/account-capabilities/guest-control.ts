@@ -522,7 +522,7 @@ export async function readAccountGuestSessionProjection<T>(
 async function readAccountGuestToolGrant(
   config: AccountGuestReverse,
   command: 'read-ant-collab-grant' | 'read-subagent-grant',
-  args: { id: string; forExecution?: true },
+  args: { id: string; forExecution?: true; withTeamAvailability?: true },
   caller: AbortSignal,
   firstTimeoutMs = accountToolGrantReadTimeoutMs,
 ) {
@@ -587,19 +587,20 @@ async function readAccountGuestToolGrant(
   }
 }
 
-export async function readAccountGuestTeamGrant(
+export async function readAccountGuestTeamGrantReceipt(
   config: AccountGuestReverse,
   lifetime: AbortSignal,
   id: string,
   caller: AbortSignal,
   z: typeof Zod,
   forExecution?: true,
+  withTeamAvailability?: true,
 ) {
   const active = AbortSignal.any([caller, lifetime]);
   const response = await readAccountGuestToolGrant(
     config,
     'read-ant-collab-grant',
-    { id, forExecution },
+    { id, forExecution, withTeamAvailability },
     active,
   );
   active.throwIfAborted();
@@ -607,13 +608,20 @@ export async function readAccountGuestTeamGrant(
     if (response.status === 403 || response.status === 404) return null;
     throw Error('ANT_COLLAB_ADMISSION_REFUSED');
   }
-  const { epoch, delegationActive } = z
+  return z
     .strictObject({
       epoch: z.uuid().nullable(),
       delegationActive: z.literal(true).optional(),
+      teamAvailable: z.boolean().optional(),
     })
     .parse(response.value);
-  return delegationActive ? undefined : epoch;
+}
+
+export async function readAccountGuestTeamGrant(
+  ...args: Parameters<typeof readAccountGuestTeamGrantReceipt>
+) {
+  const receipt = await readAccountGuestTeamGrantReceipt(...args);
+  return receipt?.delegationActive ? undefined : (receipt?.epoch ?? null);
 }
 
 export async function readAccountGuestSubagentGrant(
@@ -863,7 +871,7 @@ export function createAccountGuestDelegationTool(
   });
   return (
     grantEpoch: string,
-    revision: number | (() => number | undefined),
+    revision: number | (() => number | 'built-in' | undefined),
   ): ToolDefinition => ({
     name: DEntryDelegationToolName,
     description:
@@ -974,7 +982,7 @@ export function createAccountGuestDelegationTool(
             callId,
             messageId,
             grantEpoch,
-            preferenceRevision,
+            ...(preferenceRevision !== 'built-in' && { preferenceRevision }),
             request,
             ...(history &&
               (history.teamSubjects?.length ||

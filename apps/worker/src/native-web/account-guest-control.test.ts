@@ -1806,11 +1806,27 @@ it('acknowledges the original inbox splice before the model consumes it', () => 
   });
 });
 
-it('removes only the retained native input before waking the next turn', async () => {
+it.for(['prompt', 'delegation'] as const)(
+  'removes only the retained %s before waking the next turn',
+  { timeout: 20_000 },
+  (source) => verifyNativeRemoval(source),
+);
+
+async function verifyNativeRemoval(source: 'prompt' | 'delegation') {
   const root = await mkdtemp(join(tmpdir(), 'allrice-uncertain-inbox-'));
   const first = new Context();
   const successor = new Context();
   const nativeSessionId = SessionId(randomUUID());
+  const requestId =
+    source === 'delegation' ? 'd'.repeat(64) : original.requestId;
+  const retained = createUserMessage({
+    content: prompt.content,
+    source: {
+      kind: 'user',
+      rpcId: requestId as SessionRequestId,
+      principal: { kind: 'allrice-d-entry', scopeId: 'fixture-scope' },
+    },
+  });
   const signal = AbortSignal.timeout(8_000);
   const fetchModel = vi.spyOn(globalThis, 'fetch').mockImplementation(
     async () =>
@@ -1857,7 +1873,7 @@ it('removes only the retained native input before waking the next turn', async (
       meta: { cwd: root },
       agentOptions: { provider: 'fixture', model: 'model' },
     });
-    before.agent.send(prompt, 'next-turn', false);
+    before.agent.send(retained, 'next-turn', false);
     expect(await first.sessions.flush(before.agent.session)).toBe(true);
     await cp(originalDisk, retainedDisk, { recursive: true });
     await before.dispose();
@@ -1869,7 +1885,11 @@ it('removes only the retained native input before waking the next turn', async (
       nativeSessionId,
       signal,
     );
-    const acceptance = nativeInboxFacts(persisted, original);
+    const acceptance = nativeInboxFacts(persisted, {
+      messageId: retained.id,
+      requestId,
+      source,
+    });
     expect(acceptance?.terminal).toBeNull();
     if (!acceptance) throw Error('Missing persisted native acceptance');
     const current = await successor.agents.resume({
@@ -1886,13 +1906,21 @@ it('removes only the retained native input before waking the next turn', async (
       nativeOpen: false,
       listWorkSliceMs: 16,
     });
-    expect(agent.inbox.nextTurn.map(({ id }) => id)).toEqual([prompt.id]);
+    expect(agent.inbox.nextTurn.map(({ id }) => id)).toEqual([retained.id]);
     const target = {
       nativeSessionId,
-      requestId: original.requestId,
-      messageId: prompt.id,
+      requestId,
+      messageId: retained.id,
       cursor: acceptance.cursor,
     };
+    if (source === 'delegation') {
+      expect(
+        nativeDelegationReceipt(persisted, target, nativeSessionId),
+      ).toMatchObject({
+        claimed: false,
+        recoveryCut: { kind: 'pending' },
+      });
+    }
     const guest = {
       sessions: successor.sessions,
       sessionPersistence: successor.sessionPersistence,
@@ -1908,20 +1936,20 @@ it('removes only the retained native input before waking the next turn', async (
         mayRemove,
       );
     await expect(discard(randomUUID())).resolves.toBeNull();
-    await expect(discard(prompt.id, () => false)).resolves.toBeNull();
+    await expect(discard(retained.id, () => false)).resolves.toBeNull();
     const expiredBeforeRemove = vi
       .fn()
       .mockReturnValueOnce(true)
       .mockReturnValue(false);
-    await expect(discard(prompt.id, expiredBeforeRemove)).resolves.toBeNull();
+    await expect(discard(retained.id, expiredBeforeRemove)).resolves.toBeNull();
     expect(expiredBeforeRemove).toHaveBeenCalledTimes(2);
-    expect(agent.inbox.nextTurn.map(({ id }) => id)).toEqual([prompt.id]);
-    const removed = await discard(prompt.id);
+    expect(agent.inbox.nextTurn.map(({ id }) => id)).toEqual([retained.id]);
+    const removed = await discard(retained.id);
     expect(removed).toMatchObject({
-      messageId: prompt.id,
+      messageId: retained.id,
       cursor: acceptance.cursor,
     });
-    await expect(discard(prompt.id, () => false)).resolves.toEqual(removed);
+    await expect(discard(retained.id, () => false)).resolves.toEqual(removed);
     expect(agent.inbox.nextTurn).toHaveLength(0);
 
     const follow = createUserMessage({
@@ -1935,6 +1963,17 @@ it('removes only the retained native input before waking the next turn', async (
       nativeSessionId,
       signal,
     );
+    if (source === 'delegation') {
+      expect(
+        nativeDelegationReceipt(terminal, target, nativeSessionId),
+      ).toMatchObject({
+        claimed: false,
+        recoveryCut: {
+          kind: 'discarded',
+          checkpointId: removed?.checkpointId,
+        },
+      });
+    }
     expect(
       terminal.events.flatMap((event) =>
         event.type === 'user/message' ? [event.data.id] : [],
@@ -1954,7 +1993,7 @@ it('removes only the retained native input before waking the next turn', async (
     await first.fiber.dispose();
     await rm(root, { recursive: true, force: true });
   }
-}, 20_000);
+}
 
 it('settles an exact claimed team return whose native turn failed before appending the notice', () => {
   const claim: SessionEvent = {
@@ -2439,10 +2478,16 @@ it('finds one durable native input by its original delegation request without re
   ).toBeNull();
   const resumed = { requestId, messageId: input.id, cursor: 0 };
   const claimed = log([inserted, start, { ...used, data: input }]);
-  expect(nativeDelegationReceipt(claimed, resumed)).toMatchObject({
+  const claimedReceipt = nativeDelegationReceipt(
+    claimed,
+    resumed,
+    randomUUID(),
+  );
+  expect(claimedReceipt).toMatchObject({
     messageId: input.id,
     claimed: true,
   });
+  expect(claimedReceipt).not.toHaveProperty('recoveryCut');
   expect(
     nativeDelegationReceipt(claimed, { ...resumed, cursor: 1 }),
   ).toBeNull();

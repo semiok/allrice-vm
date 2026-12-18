@@ -628,22 +628,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           const instanceId = url.pathname.split('/').at(-2)!;
           return route.fulfill({ json: { modules: [brandEntry(instanceId)] } });
         });
-        await page.route(/\/(team-task|subagent)-plugin\?/, (route) => {
-          const enabled =
-            options.draftAppearance &&
-            route.request().url().includes('/team-task-plugin?');
-          return route.fulfill({
-            json: {
-              installed: Boolean(enabled),
-              revision: 1,
-              enabledEmployeeIds: enabled
-                ? scenario.bootstrap.directory.workspace.employees.map(
-                    (employee) => employee.instanceId,
-                  )
-                : [],
-            },
-          });
-        });
+        await page.route(/\/subagent-plugin\?/, (route) =>
+          route.fulfill({
+            json: { installed: false, revision: 1, enabledEmployeeIds: [] },
+          }),
+        );
         await page.route('**/api/v1/me/industry-packs?*', (route) =>
           route.fulfill({
             json: { organizationId, workspaceId, viewerId, packs: [] },
@@ -1062,7 +1051,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       },
     );
 
-    it('changes Send and Team Task to each draft employee accent without selecting a session', async () => {
+    it('changes Send to each draft employee accent without mounting a Team switch or selecting a session', async () => {
       const { page, calls } = await open(undefined, true, false, {
         draftAppearance: true,
       });
@@ -1084,23 +1073,13 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             })
             .click();
           await editor.fill('草稿主题色');
-          await toggle.waitFor();
+          expect(await toggle.count()).toBe(0);
           const expected = await send.evaluate((node, accent) => {
-            const fill = `color-mix(in srgb, ${accent} 54%, black)`;
-            const surface = getComputedStyle(node).getPropertyValue(
-              '--dsw-specific-input-major',
-            );
             const canvas = document.createElement('canvas');
             const painter = canvas.getContext('2d')!;
-            function rgb(value: string) {
-              painter.fillStyle = value;
-              painter.fillRect(0, 0, 1, 1);
-              return Array.from(painter.getImageData(0, 0, 1, 1).data);
-            }
-            return {
-              send: rgb(fill),
-              toggle: rgb(`color-mix(in srgb, ${fill} 40%, ${surface})`),
-            };
+            painter.fillStyle = `color-mix(in srgb, ${accent} 54%, black)`;
+            painter.fillRect(0, 0, 1, 1);
+            return Array.from(painter.getImageData(0, 0, 1, 1).data);
           }, employeeColorPalette[color].value);
           const applied = (control: ReturnType<Page['locator']>) =>
             control.evaluate((node) => {
@@ -1110,8 +1089,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               painter.fillRect(0, 0, 1, 1);
               return Array.from(painter.getImageData(0, 0, 1, 1).data);
             });
-          await expect.poll(() => applied(send)).toEqual(expected.send);
-          await expect.poll(() => applied(toggle)).toEqual(expected.toggle);
+          await expect.poll(() => applied(send)).toEqual(expected);
           expect(calls).toEqual([]);
         }
       } finally {

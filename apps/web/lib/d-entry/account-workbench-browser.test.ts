@@ -221,17 +221,7 @@ function fixture(
   const modelReads: string[] = [];
   const historyScopes: (string | undefined)[] = [];
   const frames: unknown[] = [];
-  const writes: {
-    sessionId: string;
-    signal: AbortSignal;
-    reply(): void;
-  }[] = [];
-  const state = {
-    enabled: false,
-    revision: 0,
-    grantEpoch: crypto.randomUUID(),
-    rootProof: 'A'.repeat(43),
-  };
+  const state = { epoch: crypto.randomUUID() };
   let latestDirectory = bootstrap.directory;
   const directoryAt = (
     revision: number,
@@ -385,28 +375,7 @@ function fixture(
         result: { ok: true, value: {} },
       });
     }
-    if (body.endpoint === 'allrice-ant-collab/set') {
-      expect(envelope.payload.args).toHaveProperty(
-        'rootProof',
-        state.rootProof,
-      );
-      expect(envelope.payload.args.state).not.toHaveProperty('rootProof');
-      return new Promise<Response>((resolve) => {
-        writes.push({
-          sessionId: envelope.payload.args.sessionId,
-          signal: init.signal!,
-          reply() {
-            resolve(
-              Response.json({
-                rpcId: envelope.rpcId,
-                result: { ok: true, value: { ...state, enabled: true } },
-              }),
-            );
-          },
-        });
-      });
-    }
-    expect(body.endpoint).toBe('allrice-ant-collab/read');
+    expect(body.endpoint).toBe('allrice-delegation/access');
     reads.push(envelope.payload.args.sessionId);
     readSignals.push(init.signal!);
     return Response.json({
@@ -509,15 +478,7 @@ function fixture(
         focused,
       }),
     retainTeamHistory: workbench.retainTeamHistory!,
-    writes,
     state,
-    enable: (target: typeof first, cancelBeforeDispatch?: AbortSignal) =>
-      workbench.antCollab!(
-        target,
-        { ...state, enabled: true },
-        new AbortController().signal,
-        cancelBeforeDispatch,
-      ),
     start: (signal: AbortSignal) => workbench.onSelectionStarted!(signal),
     create: (signal: AbortSignal) =>
       workbench.openThread(
@@ -578,7 +539,7 @@ function fixture(
     commit: (target: typeof first) =>
       workbench.onSelectionCommitted!(selection(target), false),
     read: (target: typeof first, signal = new AbortController().signal) =>
-      workbench.antCollab!(target, undefined, signal),
+      workbench.readTeamAccess!(target, signal),
   };
 }
 
@@ -1530,46 +1491,17 @@ describe('account workbench browser focus', () => {
     expect(reads).toEqual([]);
   });
 
-  it('cancels a dispatched read at navigation start and keeps the write caller signal', async () => {
-    const { first, start, read, readSignals, enable, writes } = fixture();
+  it('cancels exact-root Team access on navigation', async () => {
+    const { first, start, read, readSignals } = fixture();
     const stale = expect(read(first)).rejects.toMatchObject({
       name: 'AbortError',
     });
-    const write = enable(first, new AbortController().signal);
     expect(readSignals).toHaveLength(1);
-    expect(writes).toHaveLength(1);
     const navigation = new AbortController();
     start(navigation.signal);
     expect(readSignals[0]!.aborted).toBe(true);
-    expect(writes[0]!.signal.aborted).toBe(false);
-    writes[0]!.reply();
     await stale;
-    await expect(write).resolves.toMatchObject({ enabled: true });
     navigation.abort();
-  });
-
-  it('keeps a composer write on its original root through another selection and aborts it on removal', async () => {
-    const { first, next, pending, commit, enable, writes, publishDirectory } =
-      fixture();
-    commit(next);
-    const response = enable(first);
-    expect(writes[0]?.sessionId).toBe(first.nativeSessionId);
-    pending[0]!.acknowledge();
-    expect(writes[0]?.signal.aborted).toBe(false);
-    writes[0]!.reply();
-    await expect(response).resolves.toMatchObject({ enabled: true });
-
-    const revoked = expect(enable(first)).rejects.toMatchObject({
-      name: 'AbortError',
-    });
-    await publishDirectory([next]);
-    expect(writes[1]?.signal.aborted).toBe(true);
-    writes[1]!.reply();
-    await revoked;
-    await expect(enable(first)).rejects.toMatchObject({
-      name: 'NotAllowedError',
-    });
-    expect(writes).toHaveLength(2);
   });
 
   it('rejects a different thread or employee before joining pending focus', async () => {
@@ -2058,34 +1990,6 @@ describe('account workbench browser focus', () => {
     pending[0]!.acknowledge();
     await expect(catalog).resolves.toMatchObject({ status: 200 });
     expect(reads).toEqual([]);
-  });
-
-  it('cancels a guide write still waiting for native focus without cancelling the shared confirmation', async () => {
-    const { next, pending, writes, commit, enable } = fixture();
-    commit(next);
-    const guide = new AbortController();
-    const result = expect(enable(next, guide.signal)).rejects.toMatchObject({
-      name: 'AbortError',
-    });
-    guide.abort();
-    await result;
-    expect(pending[0]!.signal.aborted).toBe(false);
-    pending[0]!.acknowledge();
-    expect(writes).toEqual([]);
-  });
-
-  it('retains the authoritative response when the guide closes after dispatch', async () => {
-    const { next, pending, writes, commit, enable } = fixture();
-    commit(next);
-    const guide = new AbortController();
-    const enabled = enable(next, guide.signal);
-    pending[0]!.acknowledge();
-    await vi.waitFor(() => expect(writes).toHaveLength(1));
-    guide.abort();
-    expect(writes[0]!.sessionId).toBe(next.nativeSessionId);
-    expect(writes[0]!.signal.aborted).toBe(false);
-    writes[0]!.reply();
-    await expect(enabled).resolves.toMatchObject({ enabled: true });
   });
 
   it('does not dispatch a request after its focus is superseded', async () => {
@@ -4590,7 +4494,6 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     let settingsReadCount = 0;
     let modelReadCount = 0;
     let committedSettingsValue = 'old';
-    let committedModelValue = 'old-model';
 
     vi.stubGlobal('fetch', async (path: string, init: RequestInit) => {
       if (path.startsWith('/api/v1/d-entry/account/attachment?')) {
@@ -4610,16 +4513,6 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           });
         });
       }
-      if (body.endpoint === 'allrice-ant-collab/set') {
-        return new Promise<Response>((resolve) => {
-          pendingWrites.push({
-            resolve: (reply) => {
-              committedModelValue = 'new-model';
-              resolve(reply);
-            },
-          });
-        });
-      }
       if (body.endpoint === 'settings/describe') {
         settingsReadCount++;
         return serverOk(env.rpcId, {
@@ -4630,7 +4523,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       if (body.endpoint === 'session/modelCatalog') {
         modelReadCount++;
         return serverOk(env.rpcId, {
-          val: committedModelValue,
+          val: 'model',
           read: modelReadCount,
         });
       }
@@ -4679,37 +4572,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     });
     expect(settingsReadCount).toBe(2);
 
-    // 2. allrice-ant-collab/set in-flight blocks modelCatalog cache backfill and re-invalidates in finally.
-    const collabWrite = f.enable(f.first);
-    await vi.waitFor(() => expect(pendingWrites).toHaveLength(2));
-    const midModel = await f.transport.fetch('api/session/modelCatalog', {
-      method: 'POST',
-      body: rpcEnvelope('session/modelCatalog', 'mid-m', {}),
-    });
-    expect((await midModel.json()).result.value).toEqual({
-      val: 'old-model',
-      read: 1,
-    });
-    pendingWrites[1]!.resolve(
-      Response.json({
-        rpcId: 'ignored',
-        result: { ok: false },
-      }),
-    );
-    await expect(collabWrite).rejects.toBeDefined();
-    const postCollabModel = await f.transport.fetch(
-      'api/session/modelCatalog',
-      {
-        method: 'POST',
-        body: rpcEnvelope('session/modelCatalog', 'post-m', {}),
-      },
-    );
-    expect((await postCollabModel.json()).result.value).toEqual({
-      val: 'new-model',
-      read: 2,
-    });
-
-    // 3. uploadAttachment in-flight blocks cache backfill and re-invalidates in finally.
+    // 2. uploadAttachment in-flight blocks cache backfill and re-invalidates in finally.
     committedSettingsValue = 'after-upload';
     const upload = f.uploadAttachment!(
       accountAttachmentUploadPath + '?name=test.txt',
@@ -4718,7 +4581,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         body: new Blob(['hello']),
       },
     );
-    await vi.waitFor(() => expect(pendingWrites).toHaveLength(3));
+    await vi.waitFor(() => expect(pendingWrites).toHaveLength(2));
     const midUploadRead = await f.transport.fetch('api/settings/describe', {
       method: 'POST',
       body: rpcEnvelope('settings/describe', 'mid-up', {}),
@@ -4727,7 +4590,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       val: 'after-upload',
       read: 3,
     });
-    pendingWrites[2]!.resolve(new Response(null, { status: 200 }));
+    pendingWrites[1]!.resolve(new Response(null, { status: 200 }));
     await upload;
     const postUploadRead = await f.transport.fetch('api/settings/describe', {
       method: 'POST',

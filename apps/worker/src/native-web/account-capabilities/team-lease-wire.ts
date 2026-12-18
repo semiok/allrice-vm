@@ -30,7 +30,7 @@ export function accountTeamToolHistorySchema(z: typeof Zod) {
       .array(
         z.strictObject({
           runId: z.uuid(),
-          preferenceRevision: z.int().nonnegative(),
+          preferenceRevision: z.int().nonnegative().optional(),
           memberIds: z.array(z.uuid()),
         }),
       )
@@ -62,6 +62,7 @@ export type AccountToolLeaseFrame =
       binding: AccountToolLeaseBinding;
       expiresAt: number;
       team?: string | null;
+      teamAvailable?: boolean;
       subagent?: string | null;
       returnSubagent?: string | null;
       teamHistory?: AccountTeamHistoryExclusion;
@@ -91,6 +92,7 @@ export function accountToolLeaseFrameSchema(z: typeof Zod) {
       binding: accountToolLeaseRootSchema(z),
       expiresAt: z.number().nonnegative(),
       team: z.uuid().nullable().optional(),
+      teamAvailable: z.boolean().optional(),
       subagent: z.uuid().nullable().optional(),
       returnSubagent: z.uuid().nullable().optional(),
       teamHistory: z

@@ -31,10 +31,11 @@ import {
 } from './contract.ts';
 
 type TeamHistory = {
+  delegationOffered?: true;
   teamHistorySubjects?: readonly string[];
   teamHistoryReturns?: readonly {
     runId: string;
-    preferenceRevision: number;
+    preferenceRevision?: number;
     memberIds: readonly string[];
   }[];
 };
@@ -352,6 +353,9 @@ export class GatewayLlmAdapter extends LlmAdapter {
           model,
           sessionId,
           ...(team?.grantEpoch && { teamGrantEpoch: team.grantEpoch }),
+          ...(team?.delegationOffered && {
+            teamDelegationOffered: true as const,
+          }),
           ...(team?.teamHistorySubjects?.length && {
             teamHistorySubjects: team.teamHistorySubjects,
           }),

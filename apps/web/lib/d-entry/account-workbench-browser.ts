@@ -4,10 +4,10 @@ import {
   DEntryDelegationStatusesSchema,
   DEntryDelegationTeamSchema,
   dEntryDelegationStatusBatchLimit,
-  accountAntCollabViewStateSchema,
+  accountTeamAccessEndpoint,
+  accountTeamAccessSchema,
   accountDraftModelCatalogEndpoint,
   accountDraftModelCatalogResult,
-  type AccountAntCollabState,
   accountModelSelectionRevisionHeader,
   DEntryDraftModelSchema,
   type DEntryDraftModel,
@@ -1057,7 +1057,6 @@ export function createAccountWorkbenchBrowser(
     AccountWorkbenchRoot,
     {
       requestId: string;
-      draftTeam?: AccountAntCollabState;
       draftModel?: DEntryDraftModel;
     }
   >();
@@ -3804,9 +3803,9 @@ export function createAccountWorkbenchBrowser(
         ),
       });
     },
-    prepareDraftPrompt(root, requestId, draftTeam, draftModel) {
+    prepareDraftPrompt(root, requestId, draftModel) {
       localDraftRoots.add(root);
-      draftPrompts.set(root, { requestId, draftTeam, draftModel });
+      draftPrompts.set(root, { requestId, draftModel });
     },
     get accountId() {
       return accountId;
@@ -4229,108 +4228,65 @@ export function createAccountWorkbenchBrowser(
       return () => focusFailures.delete(listener);
     },
     isHostSelectionCurrent,
-    async antCollab(root, wanted, caller, beforeDispatch) {
-      const state =
-        wanted && 'enabled' in wanted
-          ? {
-              enabled: wanted.enabled,
-              revision: wanted.revision,
-              grantEpoch: wanted.grantEpoch,
-            }
-          : undefined;
-      const readbackGrantEpoch =
-        wanted && 'readbackGrantEpoch' in wanted
-          ? wanted.readbackGrantEpoch
-          : undefined;
-      const active = wanted
-        ? caller
-        : AbortSignal.any([caller, teamReads.signal]);
-      // The selected root still owns grant reads and guide admission.
-      if (!wanted || beforeDispatch) {
-        const admission = beforeDispatch
-          ? AbortSignal.any([active, beforeDispatch])
-          : active;
-        admission.throwIfAborted();
-        if (!sameSelection(root, catalogSelection))
-          throw Error('Session unavailable');
-        while (openingThread)
-          await waitForAcknowledgement(openingThread, admission);
-        admission.throwIfAborted();
-        const current = knownRoot(catalogSelection);
-        if (!current || !sameAccountWorkbenchRoot(root, current.target))
-          throw Error('Session unavailable');
-        if (catalogFocus || !isHostSelectionCurrent(root))
-          await waitForCatalogFocus(syncCatalogSelection(), admission);
-        admission.throwIfAborted();
-        if (
-          openingThread ||
-          !isHostSelectionCurrent(root) ||
-          !sameSelection(root, catalogSelection)
-        )
-          throw Error('Session unavailable');
-      }
-      // The composer's write and receipt readback use the original admitted
-      // root while another view is selected.
+    async readTeamAccess(root, caller) {
+      const active = AbortSignal.any([caller, teamReads.signal]);
+      active.throwIfAborted();
+      if (!sameSelection(root, catalogSelection))
+        throw Error('Session unavailable');
+      while (openingThread) await waitForAcknowledgement(openingThread, active);
       const rootOwner = knownRoot(root);
       if (!rootOwner || !sameAccountWorkbenchRoot(root, rootOwner.target))
-        throw new DOMException('Team employee unavailable', 'NotAllowedError');
+        throw new DOMException('Session unavailable', 'NotAllowedError');
+      if (catalogFocus || !isHostSelectionCurrent(root))
+        await waitForCatalogFocus(syncCatalogSelection(), active);
+      active.throwIfAborted();
+      if (
+        openingThread ||
+        !isHostSelectionCurrent(root) ||
+        knownRoot(catalogSelection) !== rootOwner
+      )
+        throw Error('Session unavailable');
       const owned = AbortSignal.any([active, rootOwner.signal]);
       const observedDelegations = delegationView;
-      const endpoint = state
-        ? 'allrice-ant-collab/set'
-        : 'allrice-ant-collab/read';
       const rpcId = crypto.randomUUID();
-      const dispatch = async () => {
-        const reply = await request(
-          'rpc',
-          {
-            endpoint,
-            envelope: JSON.stringify({
-              type: 'client-request',
-              method: endpoint,
-              rpcId,
-              payload: {
-                args: {
-                  sessionId: root.nativeSessionId,
-                  ...(state && { state }),
-                  ...(readbackGrantEpoch && { readbackGrantEpoch }),
-                  ...(wanted && { rootProof: wanted.rootProof }),
-                },
-              },
-            }),
-          },
-          owned,
-        );
-        if (reply.status === 403 || reply.status === 404) {
-          if (
-            observedDelegations === delegationView &&
-            knownRoot(catalogSelection) === rootOwner &&
-            teamGrantEpochs.delete(rootOwner)
-          )
-            invalidateDelegationReads();
-          throw new DOMException(
-            'Ant collaboration unavailable',
-            'NotAllowedError',
-          );
-        }
-        if (!reply.ok) throw Error('Ant collaboration unavailable');
-        const wire = await reply.json();
-        owned.throwIfAborted();
-        if (wire.rpcId !== rpcId || wire.result?.ok !== true)
-          throw Error('Ant collaboration unavailable');
-        const next = accountAntCollabViewStateSchema.parse(wire.result.value);
+      const reply = await request(
+        'rpc',
+        {
+          endpoint: accountTeamAccessEndpoint,
+          envelope: JSON.stringify({
+            type: 'client-request',
+            method: accountTeamAccessEndpoint,
+            rpcId,
+            payload: { args: { sessionId: root.nativeSessionId } },
+          }),
+        },
+        owned,
+      );
+      if (reply.status === 403 || reply.status === 404) {
         if (
           observedDelegations === delegationView &&
-          knownRoot(catalogSelection) === rootOwner
-        ) {
-          const previous = teamGrantEpochs.get(rootOwner);
-          teamGrantEpochs.set(rootOwner, next.grantEpoch);
-          if (previous && previous !== next.grantEpoch)
-            invalidateDelegationReads();
-        }
-        return next;
-      };
-      return state ? runMutatingWrite(dispatch) : dispatch();
+          knownRoot(catalogSelection) === rootOwner &&
+          teamGrantEpochs.delete(rootOwner)
+        )
+          invalidateDelegationReads();
+        throw new DOMException('Team unavailable', 'NotAllowedError');
+      }
+      if (!reply.ok) throw Error('Team unavailable');
+      const wire = await reply.json();
+      owned.throwIfAborted();
+      if (wire.rpcId !== rpcId || wire.result?.ok !== true)
+        throw Error('Team unavailable');
+      const access = accountTeamAccessSchema.parse(wire.result.value);
+      if (
+        observedDelegations === delegationView &&
+        knownRoot(catalogSelection) === rootOwner
+      ) {
+        const previous = teamGrantEpochs.get(rootOwner);
+        if (access.epoch) teamGrantEpochs.set(rootOwner, access.epoch);
+        else teamGrantEpochs.delete(rootOwner);
+        if (previous && previous !== access.epoch) invalidateDelegationReads();
+      }
+      return access;
     },
     onSelectionCommitted(selection, replace, options) {
       signal.throwIfAborted();
@@ -4655,8 +4611,6 @@ export function createAccountWorkbenchBrowser(
                   envelope,
                   ...(promptTiming?.id && { timingId: promptTiming.id }),
                   ...(promptReceipt && { promptReceipt }),
-                  ...(!promptReceipt &&
-                    draft?.draftTeam && { draftTeam: draft.draftTeam }),
                   ...(!promptReceipt &&
                     draft?.draftModel && { draftModel: draft.draftModel }),
                 },

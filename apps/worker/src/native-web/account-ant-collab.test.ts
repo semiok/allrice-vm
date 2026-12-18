@@ -11,6 +11,7 @@ import {
   DEntryDelegationToolName,
   employeeSkillAuthorRef,
   employeeSkillAuthorTool,
+  type BuiltInDelegationEvidence,
 } from '@allrice/contracts';
 import { createScope } from '@deepseek-ai/dsh-scope';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
@@ -290,6 +291,7 @@ function teamFixture(admittedTurns?: true) {
     const readGrant = vi.fn<
       (id: string, signal: AbortSignal) => Promise<string | null>
     >(async (id) => (id === b.id ? otherEpoch : epoch));
+    const teamAvailable = vi.fn(() => true);
     const service = createAccountAntCollab(
       owner,
       {
@@ -324,7 +326,13 @@ function teamFixture(admittedTurns?: true) {
         compareAndSet,
         reconcile,
       },
-      { assertExecution, readGrant, signal: generation.signal, admittedTurns },
+      {
+        assertExecution,
+        readGrant,
+        signal: generation.signal,
+        admittedTurns,
+        teamAvailable,
+      },
     );
     const signals = {
       spawn: {
@@ -347,6 +355,7 @@ function teamFixture(admittedTurns?: true) {
       sibling,
       assertExecution,
       readGrant,
+      teamAvailable,
       epoch,
       otherEpoch,
       finish,
@@ -607,6 +616,8 @@ describe('scoped native Ant Collaboration composition', () => {
         f.service.set(f.a.id, { enabled: false, revision: 1 }, f.epoch),
       ).rejects.toThrow();
       expect(f.service.permitsTurnTools(f.a, f.epoch)).toBe(true);
+      f.teamAvailable.mockReturnValueOnce(false);
+      expect(f.service.permitsTurnTools(f.a, f.epoch)).toBe(false);
       expect(root.aborted).toBe(false);
       expect(sibling.aborted).toBe(false);
       f.reconcile.mockImplementationOnce(async () => {
@@ -1378,7 +1389,10 @@ it('publishes native delegation and Skill authoring and revokes grants independe
 it('uses leases for ordinary prompts and reads fresh authority for native tool dispatch', () =>
   verifyNativeDelegationGrants(true));
 
-async function verifyNativeDelegationGrants(leased: boolean) {
+it('adds no Team tools, context, or model epoch for a sole employee through the native turn', () =>
+  verifyNativeDelegationGrants(true, true));
+
+async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
   const ctx = new Context();
   const path = await mkdtemp(
     join(tmpdir(), 'allrice-account-delegation-loop-'),
@@ -1458,6 +1472,8 @@ async function verifyNativeDelegationGrants(leased: boolean) {
     });
     await releaseToolContext;
     if (!toolContext) throw Error('Missing native scope for delegation tools');
+    let hasColleague = false;
+    let builtInEvidence: BuiltInDelegationEvidence | undefined;
     const readTeamGrant = vi.fn(
       async (rootId: string, _signal: AbortSignal, forExecution?: true) => {
         if (rootId !== id) return null;
@@ -1523,6 +1539,10 @@ async function verifyNativeDelegationGrants(leased: boolean) {
       },
       {
         signal: lifetime.signal,
+        ...(builtIn && {
+          admittedTurns: true as const,
+          teamAvailable: () => hasColleague,
+        }),
         readGrant: readTeamGrant,
       },
     );
@@ -1667,6 +1687,7 @@ async function verifyNativeDelegationGrants(leased: boolean) {
       admitted: () => new Map(),
       delegationDepthOf: (agent) => agent.session.header.delegationDepth ?? 0,
       antCollab: ant,
+      ...(builtIn && { preparedTeamIntent: () => builtInEvidence ?? null }),
       joinContextSections,
       readToolTurn: (sessionId) =>
         sessionId === scheduledModelRoot
@@ -1992,6 +2013,43 @@ async function verifyNativeDelegationGrants(leased: boolean) {
       );
     }
     try {
+      if (builtIn) {
+        builtInEvidence = {
+          kind: 'built-in',
+          taskId: randomUUID(),
+          requestId: randomUUID(),
+          loginSessionId: randomUUID(),
+          binding: {
+            ...draftBinding,
+            nativeSessionId: id,
+            parentNativeSessionId: null,
+          },
+        };
+        const soleEmployee = async () => {
+          await send(owner.agent, [employeeSkillAuthorTool]);
+          expect(referenceGrants?.teamGrantEpoch).toBeUndefined();
+          const outbound = JSON.stringify(calls.at(-1));
+          expect(outbound).not.toContain('List colleagues before delegating.');
+          expect(outbound).not.toContain(DEntryDelegationToolName);
+          expect(readTeamGrant).not.toHaveBeenCalled();
+        };
+        await soleEmployee();
+        hasColleague = true;
+        grant = epoch;
+        await ant.restoreFromLease(owner.agent, () => grant);
+        await send(owner.agent, [
+          DEntryDelegationToolName,
+          employeeSkillAuthorTool,
+        ]);
+        expect(referenceGrants?.teamGrantEpoch).toBe(epoch);
+        hasColleague = false;
+        grant = null;
+        await ant.restoreFromLease(owner.agent, () => grant);
+        // Use a new root to measure a turn that does not consume Team history.
+        await send(colleague.agent, []);
+        expect(referenceGrants?.teamGrantEpoch).toBeUndefined();
+        return;
+      }
       await expect(
         ant.set(id, { enabled: true, revision: 0 }, epoch),
       ).rejects.toThrow();
@@ -3098,7 +3156,19 @@ async function verifyNativeDelegationGrants(leased: boolean) {
   }
 }
 
-it('preserves same-epoch Team history and tools across lease renewal gaps, fails closed on total outage, and strips immediately on revocation', async () => {
+it(
+  'preserves same-epoch Team history and tools across lease renewal gaps, fails closed on total outage, and strips immediately on revocation',
+  () => verifyNativeTeamLeaseContinuity(false),
+  35_000,
+);
+
+it(
+  'confirms an empty built-in Team grant on cold startup and rechecks a tool after the model reply',
+  () => verifyNativeTeamLeaseContinuity(true),
+  55_000,
+);
+
+async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
   const path = await mkdtemp(join(tmpdir(), 'allrice-team-lease-jitter-'));
   const ctx = new Context();
   const lifetime = new AbortController();
@@ -3158,9 +3228,22 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
     await releaseToolContext;
     if (!toolContext) throw Error('Missing tool scope');
 
-    let liveMode: 'granted' | 'timeout' | 'revoked' = 'granted';
+    type LiveMode = 'granted' | 'timeout' | 'revoked';
+    let liveMode: LiveMode = 'granted';
+    let waitForReadback:
+      | {
+          entered: ReturnType<typeof deferred<void>>;
+          receipt: Promise<string | null>;
+        }
+      | undefined;
     const liveReads = vi.fn(async (rootId: string) => {
       if (rootId !== sessionId) return null;
+      if (waitForReadback) {
+        const held = waitForReadback;
+        waitForReadback = undefined;
+        held.entered.resolve();
+        return held.receipt;
+      }
       if (liveMode === 'timeout')
         throw new DOMException('live grant read timed out', 'TimeoutError');
       return liveMode === 'granted' ? epoch : null;
@@ -3203,7 +3286,26 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
         }),
       },
       store,
-      { signal: lifetime.signal, readGrant: liveReads },
+      {
+        signal: lifetime.signal,
+        ...(builtIn && {
+          admittedTurns: true as const,
+          teamAvailable: (agent: Agent, epoch: string) =>
+            toolLeases.teamAvailable(agent, epoch),
+          teamGrantAbsent: (agent: Agent) => toolLeases.teamGrantAbsent(agent),
+        }),
+        readGrant: (id, _signal, forExecution) =>
+          builtIn
+            ? toolLeases.readTeamGrant(
+                ctx.agents.get(id as SessionId),
+                async () => {
+                  const epoch = await liveReads(id);
+                  return { epoch, teamAvailable: epoch !== null };
+                },
+                forExecution,
+              )
+            : liveReads(id),
+      },
     );
 
     const encoder = new TextEncoder();
@@ -3223,74 +3325,88 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
             binding: leaseBinding,
             expiresAt: now + accountToolLeaseMs,
             team: teamValue,
+            teamAvailable: teamValue !== null,
             subagent: null,
             delegationActive: false,
           }) + '\n',
         ),
       );
     };
-    const toolLeases = createAccountToolLeases({
-      generation,
-      z,
-      lifetime: lifetime.signal,
-      matches: (agent, frameBinding) =>
-        agent.id === frameBinding.nativeSessionId,
-      teamChanged(agent) {
-        const grant = toolLeases.read(agent, 'team');
-        if (!grant) return;
-        const mounted = ant.mountGrant(agent);
-        if ((mounted?.epoch ?? null) === grant.epoch) return;
-        return ant.restoreFromLease(agent, () =>
-          toolLeases.read(agent, 'team') === grant ? grant.epoch : undefined,
-        );
-      },
-      async open(_id, signal) {
-        if (streamMode === 'outage') return new Response(null, { status: 503 });
-        if (streamMode === 'delay-reconnect') {
-          await new Promise<void>((resolve, reject) => {
-            const timer = setTimeout(resolve, 250);
-            signal.addEventListener(
-              'abort',
-              () => {
-                clearTimeout(timer);
-                reject(signal.reason);
-              },
-              { once: true },
-            );
+    const teamSnapshot = vi.fn();
+    const toolLeases: ReturnType<typeof createAccountToolLeases> =
+      createAccountToolLeases({
+        generation,
+        z,
+        lifetime: lifetime.signal,
+        matches: (agent, frameBinding) =>
+          agent.id === frameBinding.nativeSessionId,
+        teamChanged(agent) {
+          const grant = toolLeases.read(agent, 'team');
+          if (!grant) return;
+          teamSnapshot();
+          const mounted = ant.mountGrant(agent);
+          if ((mounted?.epoch ?? null) === grant.epoch) return;
+          return ant.restoreFromLease(agent, () =>
+            toolLeases.read(agent, 'team') === grant ? grant.epoch : undefined,
+          );
+        },
+        async open(_id, signal) {
+          if (streamMode === 'outage')
+            return new Response(null, { status: 503 });
+          if (streamMode === 'delay-reconnect') {
+            await new Promise<void>((resolve, reject) => {
+              const timer = setTimeout(resolve, 250);
+              signal.addEventListener(
+                'abort',
+                () => {
+                  clearTimeout(timer);
+                  reject(signal.reason);
+                },
+                { once: true },
+              );
+            });
+          }
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              currentController = controller;
+              sendFrame(controller, liveMode === 'revoked' ? null : epoch);
+              signal.addEventListener(
+                'abort',
+                () => {
+                  try {
+                    controller.error(signal.reason);
+                  } catch {
+                    // Stream controller may already be closed when torn down.
+                  }
+                },
+                { once: true },
+              );
+            },
           });
-        }
-        const stream = new ReadableStream<Uint8Array>({
-          start(controller) {
-            currentController = controller;
-            sendFrame(controller, liveMode === 'revoked' ? null : epoch);
-            signal.addEventListener(
-              'abort',
-              () => {
-                try {
-                  controller.error(signal.reason);
-                } catch {
-                  // Stream controller may already be closed when torn down.
-                }
-              },
-              { once: true },
-            );
-          },
-        });
-        return new Response(stream, {
-          status: 200,
-          headers: {
-            'content-type': accountToolLeaseContent,
-            [accountToolLeaseClock]: '10000',
-          },
-        });
-      },
-    });
+          return new Response(stream, {
+            status: 200,
+            headers: {
+              'content-type': accountToolLeaseContent,
+              [accountToolLeaseClock]: '10000',
+            },
+          });
+        },
+      });
 
     let waitForToolLeaseCalls = 0;
     const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
       admitted: () => new Map(),
       delegationDepthOf: () => 0,
       antCollab: ant,
+      ...(builtIn && {
+        preparedTeamIntent: () => ({
+          kind: 'built-in' as const,
+          taskId: randomUUID(),
+          requestId: randomUUID(),
+          loginSessionId: randomUUID(),
+          binding,
+        }),
+      }),
       joinContextSections,
       readToolTurn: () => 'human',
       appendAccountHistory: (session, record) => {
@@ -3313,6 +3429,29 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
     let nextTool:
       { id: ToolCallId; name: string; arguments: string } | undefined;
     let nextReply = 'ok';
+    let readAfterModel: LiveMode | undefined;
+    let referenceTeamEpoch: string | undefined;
+    ctx.on(
+      'tools/pre-execute',
+      async (exec, next) => {
+        if (
+          readAfterModel &&
+          exec.agent &&
+          exec.name === DEntryDelegationToolName
+        ) {
+          liveMode = readAfterModel;
+          readAfterModel = undefined;
+          streamMode = 'outage';
+          currentController?.close();
+          const agent = exec.agent;
+          await vi.waitFor(() =>
+            expect(toolLeases.read(agent, 'team')).toBeUndefined(),
+          );
+        }
+        return next();
+      },
+      { prepend: true },
+    );
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_url, init) => {
@@ -3368,7 +3507,10 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
         },
         lifetime: lifetime.signal,
         prepareTeamModelRequest,
-        resolveCallReference: async () => 'a'.repeat(43),
+        resolveCallReference: async (selection) => {
+          referenceTeamEpoch = selection.teamGrantEpoch;
+          return 'a'.repeat(43);
+        },
       }),
     );
 
@@ -3391,9 +3533,45 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
     };
 
     try {
-      await ant.set(sessionId, { enabled: true, revision: 0 }, epoch);
+      if (builtIn) {
+        streamMode = 'outage';
+        liveMode = 'revoked';
+        toolLeases.watch(agent);
+        await runTurn(
+          'Cold ordinary prompt without colleagues or Team history',
+        );
+        expect(liveReads).toHaveBeenCalledOnce();
+        expect(calls).toHaveLength(1);
+        expect(JSON.stringify(calls[0])).not.toContain(
+          DEntryDelegationToolName,
+        );
+        expect(JSON.stringify(calls[0])).not.toContain(
+          'List colleagues before delegating.',
+        );
+        expect(referenceTeamEpoch).toBeUndefined();
+        expect(ant.mountGrant(agent)).toBeUndefined();
+        calls.length = 0;
+        streamMode = 'open';
+        liveMode = 'granted';
+      } else await ant.set(sessionId, { enabled: true, revision: 0 }, epoch);
       toolLeases.watch(agent);
       await toolLeases.ready(agent, lifetime.signal);
+      if (builtIn) {
+        const mounted = ant.mountGrant(agent)!.definitions;
+        const entered = deferred();
+        const receipt = deferred<string | null>();
+        waitForReadback = { entered, receipt: receipt.promise };
+        const delayed = ant.liveGrant(agent, lifetime.signal);
+        await entered.promise;
+        const before = teamSnapshot.mock.calls.length;
+        sendFrame(currentController!, epoch);
+        await vi.waitFor(() =>
+          expect(teamSnapshot).toHaveBeenCalledTimes(before + 1),
+        );
+        receipt.resolve(null);
+        expect((await delayed)?.definitions).toBe(mounted);
+        expect(ant.mountGrant(agent)?.definitions).toBe(mounted);
+      }
 
       // Turn 1: Execute Team tool and produce Team-sourced assistant reply.
       nextTool = {
@@ -3408,6 +3586,7 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
       expect(calls[1]?.tools?.map(({ name }) => name)).toContain(
         DEntryDelegationToolName,
       );
+      const publishedSeq = builtIn ? session.seq : 0;
 
       // Turn 2: Lease stream disconnects and reconnects with delay (>250ms) ->
       // history & Team tools stay intact with ZERO tool-removal/addition churn.
@@ -3425,6 +3604,7 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
         .filter(
           (event) =>
             event.type === 'developer/message' &&
+            event.seq > publishedSeq &&
             event.data.message.source.kind === 'tool-registry',
         );
       expect(churnEvents).toEqual([]);
@@ -3488,7 +3668,6 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
       expect(calls.at(-1)?.tools?.map(({ name }) => name) ?? []).not.toContain(
         DEntryDelegationToolName,
       );
-
       // Turn 7 (P1 #2 regression): After Team is already revoked/unmounted, a
       // subsequent lease stream outage + liveGrant timeout does NOT permanently
       // block ordinary chat — revoked Team history stays stripped and chat runs.
@@ -3505,6 +3684,37 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
       expect(calls.at(-1)?.tools?.map(({ name }) => name) ?? []).not.toContain(
         DEntryDelegationToolName,
       );
+      if (builtIn) {
+        for (const status of ['granted', 'timeout', 'revoked'] as const) {
+          streamMode = 'open';
+          liveMode = 'granted';
+          toolLeases.watch(agent);
+          await toolLeases.ready(agent, lifetime.signal);
+          const sent = calls.length;
+          const id = ToolCallId(randomUUID());
+          nextTool = {
+            id,
+            name: DEntryDelegationToolName,
+            arguments: '{"operation":"list"}',
+          };
+          readAfterModel = status;
+          await runTurn('Recheck the offered Team tool after lease loss');
+          expect(calls[sent]?.tools?.map(({ name }) => name)).toContain(
+            DEntryDelegationToolName,
+          );
+          expect(
+            session
+              .snapshotEvents()
+              .find(
+                (event) =>
+                  event.type === 'tool/result' &&
+                  event.data.message.toolCallId === id,
+              ),
+          ).toMatchObject({
+            data: { message: { isError: status !== 'granted' } },
+          });
+        }
+      }
     } finally {
       await toolLeases.close();
       await ant.close();
@@ -3517,7 +3727,7 @@ it('preserves same-epoch Team history and tools across lease renewal gaps, fails
     await ctx.fiber.dispose();
     await rm(path, { recursive: true, force: true });
   }
-}, 35_000);
+}
 
 it('handles partial lease frames per capability, isolates concurrent coalesced waiter aborts, and rejects teamHistory exclusion drift at assertCurrent', async () => {
   const ctx = new Context();

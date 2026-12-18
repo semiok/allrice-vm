@@ -55,11 +55,11 @@ type Trace = {
   refreshDirectory(): void;
   refreshNativeCatalog(): Promise<void>;
   setTeamGrant(enabled: boolean): void;
-  failTeamPreference(): void;
+  failNextTeamAccess(): void;
   holdTeamGrant(nativeSessionId: string): void;
   teamGrantPending(nativeSessionId: string): boolean;
   releaseTeamGrant(): void;
-  preferenceFailures(): number;
+  teamAccessFailures(): number;
   rotateTeamGrant(): void;
   inspect(): {
     rootKnown: boolean;
@@ -237,14 +237,13 @@ async function accountBrowserBundle() {
           let directoryUpdates = 0;
           workbench.subscribeDirectory(() => directoryUpdates++);
           let granted = true;
-          let failPreference = false;
-          let preferenceFailures = 0;
+          let failAccess = false;
+          let teamAccessFailures = 0;
           const hold = () => ({ pending: false, ...Promise.withResolvers() });
           const initialRoot = bootstrap.directory.roots.find(({ threadId }) => threadId === bootstrap.initial.threadId);
           const grantHolds = new Map();
           if (holdInitialGrant && initialRoot) grantHolds.set(initialRoot.nativeSessionId, hold());
           let grantEpoch = bootstrap.accountId;
-          let teamState = { enabled: true, revision: 1 };
           window.__delegationNavigation = {
             target, workbench, events, directoryListeners, roster: board,
             trackHeader: holdInitialGrant && !teamLogin,
@@ -253,10 +252,9 @@ async function accountBrowserBundle() {
             directoryHasRoot(threadId) {
               return workbench.getDirectory()?.roots.some(({ target }) => target.threadId === threadId) ?? false;
             },
-            preferenceFailures: () => preferenceFailures,
-            failTeamPreference() {
-              failPreference = true;
-              window.dispatchEvent(new Event('focus'));
+            teamAccessFailures: () => teamAccessFailures,
+            failNextTeamAccess() {
+              failAccess = true;
             },
             setTeamGrant(enabled) {
               granted = enabled;
@@ -294,21 +292,20 @@ async function accountBrowserBundle() {
                 off();
               };
             },
-            antCollab: board ? async (root, wanted, signal) => {
+            readTeamAccess: board ? async (root, signal) => {
               const grantHold = grantHolds.get(root.nativeSessionId);
-              if (!wanted && grantHold) {
+              if (grantHold) {
                 grantHold.pending = true;
                 await grantHold.promise;
               }
               signal.throwIfAborted();
               if (!granted) throw new DOMException('Team plugin revoked', 'NotAllowedError');
-              if (!wanted && failPreference) {
-                failPreference = false;
-                preferenceFailures++;
-                throw Error('Temporary Team preference read failure');
+              if (failAccess) {
+                failAccess = false;
+                teamAccessFailures++;
+                throw Error('Temporary Team access read failure');
               }
-              if (wanted && 'enabled' in wanted) teamState = { enabled: wanted.enabled, revision: teamState.revision + 1 };
-              return { ...teamState, grantEpoch, rootProof: 'A'.repeat(43) };
+              return { epoch: grantEpoch };
             } : undefined,
             loginSessionId: teamLogin ? bootstrap.accountId : undefined,
             sidebar: { openEmployeeSettings() {} },
@@ -1560,6 +1557,21 @@ async function assertTeamRestored(
     const mobilePending = await siblingPositions();
     await capture('team-grant-pending-390-light');
     expect(reads.sources.length).toBe(readsBeforePreview);
+    const failureCount = await page.evaluate((id) => {
+      const trace = window.__delegationNavigation;
+      trace.failNextTeamAccess();
+      trace.holdTeamGrant(id);
+      return trace.teamAccessFailures();
+    }, first.nativeSessionId);
+    await page.waitForFunction(
+      (count) =>
+        window.__delegationNavigation.teamAccessFailures() === count + 1,
+      failureCount,
+    );
+    await waitForGrant();
+    expect(await preview.getAttribute('aria-hidden')).toBe('true');
+    expect(await trigger.count()).toBe(0);
+    expect(await siblingPositions()).toEqual(mobilePending);
     await releaseGrant();
     await trigger.waitFor();
     expect(await preview.count()).toBe(0);
@@ -1668,9 +1680,15 @@ async function assertTeamRestored(
   await back();
   await reply.waitFor();
 
-  await page.evaluate(() => window.__delegationNavigation.failTeamPreference());
+  const failureCount = await page.evaluate(() => {
+    const count = window.__delegationNavigation.teamAccessFailures();
+    window.__delegationNavigation.failNextTeamAccess();
+    window.dispatchEvent(new Event('focus'));
+    return count;
+  });
   await page.waitForFunction(
-    () => window.__delegationNavigation.preferenceFailures() === 1,
+    (count) => window.__delegationNavigation.teamAccessFailures() === count + 1,
+    failureCount,
   );
   expect(await reply.isVisible()).toBe(true);
   expect(await trigger.isVisible()).toBe(true);
@@ -1867,26 +1885,13 @@ async function assertTeamRestored(
   await back();
   await reply.waitFor();
 
-  // A write within the same grant must keep already-open history visible.
-  const teamSwitch = page.getByRole('switch', {
-    name: '当前会话的团队任务',
-    exact: true,
-  });
-  const beforeToggle = reads.sources.length;
-  const duringToggle = Promise.withResolvers<void>();
-  reads.hold = duringToggle.promise;
-  try {
-    await teamSwitch.click();
-    await expect
-      .poll(() => teamSwitch.getAttribute('aria-checked'))
-      .toBe('false');
-    expect(await reply.isVisible()).toBe(true);
-    expect(await retainCount()).toBe(1);
-    expect(reads.sources.length).toBe(beforeToggle);
-  } finally {
-    reads.hold = undefined;
-    duringToggle.resolve();
-  }
+  expect(
+    await page
+      .getByRole('switch', { name: '当前会话的团队任务', exact: true })
+      .count(),
+  ).toBe(0);
+  expect(await reply.isVisible()).toBe(true);
+  expect(await retainCount()).toBe(1);
 
   // A grant renewal also retires a still-pending restore from the same root.
   await away();
@@ -1985,13 +1990,25 @@ async function assertTeamRestored(
     (id) => window.__delegationNavigation.holdTeamGrant(id),
     first.nativeSessionId,
   );
+  const accessFailures = await page.evaluate(() =>
+    window.__delegationNavigation.teamAccessFailures(),
+  );
   try {
     await setGrant(true);
     await waitForGrant();
     await expectNoTrigger();
+    await page.evaluate(() =>
+      window.__delegationNavigation.failNextTeamAccess(),
+    );
   } finally {
     await releaseGrant();
   }
+  await page.waitForFunction(
+    (failures) =>
+      window.__delegationNavigation.teamAccessFailures() === failures + 1,
+    accessFailures,
+  );
+  await trigger.waitFor();
   await expect
     .poll(() => reads.sources.slice(before))
     .toEqual([first.threadId]);
@@ -2409,22 +2426,6 @@ suite(
                   );
                 }
                 if (roster) {
-                  await page.route('**/team-task-plugin?*', (route) => {
-                    const enabled =
-                      teamEnabled &&
-                      (!restoring ||
-                        otherRootGranted ||
-                        serverThread === first.threadId);
-                    return route.fulfill({
-                      json: {
-                        installed: enabled,
-                        revision: 1,
-                        enabledEmployeeIds: enabled
-                          ? [first.employeeInstanceId]
-                          : [],
-                      },
-                    });
-                  });
                   await page.route(
                     '**/api/v1/d-entry/account/status',
                     async (route) => {
@@ -2625,7 +2626,7 @@ suite(
                     const { rpcId, payload } = JSON.parse(envelope);
                     const status =
                       serverThread === target.threadId &&
-                      endpoint === 'allrice-ant-collab/read' &&
+                      endpoint === 'allrice-delegation/access' &&
                       payload.args.sessionId === target.nativeSessionId
                         ? 200
                         : 404;
@@ -2637,10 +2638,13 @@ suite(
                         result: {
                           ok: true,
                           value: {
-                            enabled: false,
-                            revision: 0,
-                            grantEpoch: randomUUID(),
-                            rootProof: 'A'.repeat(43),
+                            epoch:
+                              teamEnabled &&
+                              (!restoring ||
+                                otherRootGranted ||
+                                serverThread === first.threadId)
+                                ? first.threadId
+                                : null,
                           },
                         },
                       },

@@ -1838,7 +1838,7 @@ export function createDEntryAccountWorkbenchHandlers(
       const rpcMessage =
         rpc && clientRequestSchema.parse(JSON.parse(rpc.envelope));
       if (rpc && rpcMessage?.method !== rpc.endpoint) throw denied();
-      if (rpc?.endpoint === 'allrice-ant-collab/read')
+      if (rpc?.endpoint === 'allrice-delegation/access')
         teamRead = { began: performance.now(), phase: 'document' };
       // Join admitted session and appearance writes even if the browser leaves.
       using writeBudget =

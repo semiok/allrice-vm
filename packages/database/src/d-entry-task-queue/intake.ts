@@ -1,18 +1,22 @@
+import { randomUUID } from 'node:crypto';
 import { nativePromptAccepted } from '../d-entry-first-prompt.ts';
 import { dispatchReplayedKey, terminalTurnKey } from './types.ts';
 import { isDeepStrictEqual } from 'node:util';
 import type { TransactionSql } from 'postgres';
+import { z } from 'zod';
 import {
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
   D_ENTRY_DELEGATION_RESERVE_THRESHOLD,
   dEntryTaskModelSelectionKey,
   dEntryDraftModelKey,
   type DEntryDraftModel,
-  type AccountAntCollabState,
+  dEntryBuiltInDelegationKey,
+  readBuiltInDelegationEvidence,
   dEntryAdmittedTeamIntentKey,
   DEntryAdmittedTeamIntentSchema,
   type DEntryAdmittedTeamIntent,
   DEntryDelegationOriginSchema,
+  DEntryTeamReturnAuthorizationSchema,
   DEntryPromptReceiptSchema,
   DEntryPromptRequestIdSchema,
   DEntryTaskActiveLimitSchema,
@@ -78,17 +82,17 @@ export class DEntryDraftPromptConflict extends Error {
   }
 }
 type DraftAdmission = {
-  team?: AccountAntCollabState;
   model?: DEntryDraftModel;
-  replayOnly?: boolean;
 };
 
+const jsonValue = z.json();
 const ownerSkipKey = 'ownerSkipRequest';
 const reservedInputKeys = [
   ownerSkipKey,
   dEntryTaskModelSelectionKey,
   dEntryDraftModelKey,
   dEntryAdmittedTeamIntentKey,
+  dEntryBuiltInDelegationKey,
   steerAttemptKey,
   steeredIntoKey,
   admittedSteersKey,
@@ -491,7 +495,7 @@ export function createIntakeMethods(
       requestId: string,
     ) => Promise<string | null>,
     signal: AbortSignal,
-    teamReturnHost?: DEntryTaskHost,
+    teamReturn?: { host: DEntryTaskHost; builtInLeadId?: string },
     quotaLocked = false,
     guardFirstPrompt = false,
     admittedTeamIntent?: DEntryAdmittedTeamIntent,
@@ -504,7 +508,14 @@ export function createIntakeMethods(
   }> {
     signal.throwIfAborted();
     const input = DEntryTaskEnqueueSchema.parse(submitted);
-    if (reservedInputKeys.some((key) => key in input.input)) return deny();
+    if (
+      reservedInputKeys.some((key) => key in input.input) ||
+      (source === 'prompt' &&
+        ['delegation', 'teamReturnToLead', 'teamReturnAuthorization'].some(
+          (key) => key in input.input,
+        ))
+    )
+      return deny();
     return transaction(async (tx) => {
       if (options.requireCutover) {
         const { assertDEntryCutoverAdmission } =
@@ -537,10 +548,10 @@ export function createIntakeMethods(
             = ${accountBrandMediaRoot(tx)}
         for share of s,e`;
       if (!available) return deny();
-      if (teamReturnHost) {
+      if (teamReturn) {
         const { assertDEntryAccountHostWriter } =
           await import('../d-entry-account-host.ts');
-        await assertDEntryAccountHostWriter(tx, teamReturnHost, false, true);
+        await assertDEntryAccountHostWriter(tx, teamReturn.host, false, true);
       }
       const priorPrompt = async () => {
         const [prior] = await tx<
@@ -553,7 +564,7 @@ export function createIntakeMethods(
           select id,state,(vm_id=${binding.vmId}
             and native_session_id=${binding.nativeSessionId} and login_session_id=${login}
             and input - ${terminalTurnKey} - ${dispatchReplayedKey} - 'teamReturnDismissed'
-              - ${dEntryTaskModelSelectionKey} - ${dEntryAdmittedTeamIntentKey} - ${dEntryDraftModelKey}
+              - ${dEntryTaskModelSelectionKey} - ${dEntryAdmittedTeamIntentKey} - ${dEntryBuiltInDelegationKey} - ${dEntryDraftModelKey}
               - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey}
               = ${tx.json(input.input)}::jsonb) is true as same_request
           from allrice_d_entry_task_queue where person_id=${binding.personId}
@@ -564,9 +575,7 @@ export function createIntakeMethods(
         if (prior) return { id: prior.id, state: prior.state };
       };
       const stored =
-        source === 'prompt' && (!draft || draft.replayOnly)
-          ? await priorPrompt()
-          : undefined;
+        source === 'prompt' && !draft ? await priorPrompt() : undefined;
       if (stored) return stored;
       if (!quotaLocked) {
         await tx`insert into allrice_d_entry_task_quotas(person_id)
@@ -576,12 +585,33 @@ export function createIntakeMethods(
       // submissions in unrelated accounts from gaps in a global sequence.
       const nextPosition = await allocateQuotaPosition(tx, binding.personId);
       if (nextPosition === null) return deny();
+      if (teamReturn?.builtInLeadId) {
+        // Pin the Lead only after the VM, Host and account quota. A concurrent
+        // cancellation or dismissal follows the same Queue lock order.
+        const [lead] = await tx<
+          { id: string; requestId: string; input: Record<string, unknown> }[]
+        >`select id, request_id as "requestId", input from allrice_d_entry_task_queue
+          where id=${teamReturn.builtInLeadId} and source='prompt'
+            and person_id=${binding.personId} and organization_id=${binding.organizationId}
+            and workspace_id=${binding.workspaceId} and employee_instance_id=${binding.employeeInstanceId}
+            and thread_id=${binding.threadId} and native_session_id=${binding.nativeSessionId}
+            and vm_id=${binding.vmId} and login_session_id=${login}
+            and state in ('succeeded','failed') and native_message_id is not null
+            and input->>'teamReturnDismissed' is distinct from 'true' for share nowait`;
+        if (
+          !lead ||
+          !readBuiltInDelegationEvidence(lead.input, binding, {
+            ...lead,
+            loginSessionId: login,
+          })
+        )
+          return deny();
+      }
       if (draft) {
         // The quota row serializes submitters. A concurrent exact replay must
-        // see the original before any stale preference can cause a rejection.
+        // see the original before a stale model revision can cause a rejection.
         const stored = await priorPrompt();
         if (stored) return stored;
-        if (draft.replayOnly) throw new DEntryDraftPromptConflict();
       }
       if (guardFirstPrompt) {
         // The quota lock serializes simultaneous browser submissions to a
@@ -637,18 +667,27 @@ export function createIntakeMethods(
       }
 
       const admittedInput = { ...input.input };
+      const taskId = randomUUID();
       if (
-        draft?.team &&
-        (admittedTeamIntent?.enabled !== draft.team.enabled ||
-          admittedTeamIntent.grantEpoch !== draft.team.grantEpoch ||
-          admittedTeamIntent.preferenceRevision !== draft.team.revision)
-      )
-        throw new DEntryDraftPromptConflict();
+        source === 'prompt' &&
+        guardFirstPrompt &&
+        login &&
+        !admittedTeamIntent &&
+        !input.input.brandMediaAi
+      ) {
+        admittedInput[dEntryBuiltInDelegationKey] = {
+          kind: 'built-in',
+          taskId,
+          requestId: input.requestId,
+          loginSessionId: login,
+          binding,
+        };
+      }
       if (admittedTeamIntent) {
         const intent = DEntryAdmittedTeamIntentSchema.parse(admittedTeamIntent);
         if (
           (source !== 'prompt' &&
-            !(teamReturnHost && input.input.teamReturnToLead === true)) ||
+            !(teamReturn && input.input.teamReturnToLead === true)) ||
           intent.rootSessionId !== binding.nativeSessionId
         )
           return deny();
@@ -659,7 +698,6 @@ export function createIntakeMethods(
             (await readTeamTaskPluginGrant(tx, binding, true)) !==
             intent.grantEpoch
           ) {
-            if (draft?.team) throw new DEntryDraftPromptConflict();
             return deny();
           }
         }
@@ -690,9 +728,9 @@ export function createIntakeMethods(
         { id: string; state: DEntryTaskQueueState }[]
       >`
         insert into allrice_d_entry_task_queue
-          (person_id,position,dispatch_position,organization_id,workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,
+          (id,person_id,position,dispatch_position,organization_id,workspace_id,employee_instance_id,thread_id,vm_id,native_session_id,
            source,request_id,login_session_id,input,state)
-        values (${binding.personId},${nextPosition},${nextPosition},${binding.organizationId},${binding.workspaceId},
+        values (${taskId},${binding.personId},${nextPosition},${nextPosition},${binding.organizationId},${binding.workspaceId},
           ${binding.employeeInstanceId},${binding.threadId},${binding.vmId},${binding.nativeSessionId},
           ${source},${input.requestId},${login},${tx.json(admittedInput)},${queueTransitions.enqueue.to})
         on conflict (person_id,organization_id,source,request_id) do nothing
@@ -895,7 +933,7 @@ export function createIntakeMethods(
         {
           lockTeamTaskEmployee,
           readTeamTaskEmployeeVersion,
-          readTeamTaskPluginGrant,
+          matchesDEntryTeamAuthorization,
           TeamTaskPluginConflict,
         },
       ] = await Promise.all([
@@ -911,7 +949,10 @@ export function createIntakeMethods(
       // Verify the Guest preference strictly outside PostgreSQL and bind it to
       // the employee's in-process mutation seqlock before opening the tx.
       let mutationVersion: number | undefined;
-      if (!delivery.admittedTeamIntent) {
+      if (
+        delivery.authorization.kind !== 'built-in' &&
+        !delivery.admittedTeamIntent
+      ) {
         mutationVersion = readTeamTaskEmployeeVersion(employee);
         if ((mutationVersion & 1) !== 0) throw new TeamTaskPluginConflict();
         const checking = AbortSignal.any([signal, AbortSignal.timeout(500)]);
@@ -929,7 +970,7 @@ export function createIntakeMethods(
           requestId,
           input: {
             teamReturnToLead: true,
-            teamReturnAuthorization: delivery.authorization,
+            teamReturnAuthorization: jsonValue.parse(delivery.authorization),
             teamReturnMemberIds: [...disclosedMemberIds],
             delegation: {
               runId: delivery.runId,
@@ -981,7 +1022,12 @@ export function createIntakeMethods(
           const context = dEntryTeamReturnContext(host, current);
           if (
             !(await readContentPrincipal(context, tx, true))?.writable ||
-            (await readTeamTaskPluginGrant(tx, binding, true)) !== grantEpoch
+            !(await matchesDEntryTeamAuthorization(
+              tx,
+              binding,
+              current.authorization,
+              true,
+            ))
           )
             return deny();
           await assertDEntryA2WriteOpen(tx, binding);
@@ -996,7 +1042,12 @@ export function createIntakeMethods(
           return current.loginSessionId;
         },
         signal,
-        host,
+        {
+          host,
+          ...(delivery.authorization.kind === 'built-in' && {
+            builtInLeadId: delivery.runId,
+          }),
+        },
         false,
         false,
         delivery.admittedTeamIntent ?? undefined,
@@ -1439,8 +1490,14 @@ export function createIntakeMethods(
             return deny();
           // The task's recorded issuing Run must belong to the exact lead
           // root and login. A member or another private root cannot cancel it.
-          const [lead] = await tx<{ employee_instance_id: string }[]>`
-            select q.employee_instance_id from allrice_d_entry_task_queue q
+          const [lead] = await tx<
+            {
+              employee_instance_id: string;
+              input: Record<string, unknown>;
+              state: string;
+            }[]
+          >`
+            select q.employee_instance_id,q.input,q.state from allrice_d_entry_task_queue q
             where q.id=${origin.data.runId} and q.thread_id=${leadThread}
               and q.workspace_id=${leadWorkspace} and q.vm_id=${row.vm_id}
               and q.native_session_id=${origin.data.nativeSessionId}
@@ -1450,17 +1507,38 @@ export function createIntakeMethods(
               and ${visible(tx, context, true)} and ${currentQueueRoot(tx)}
             for share of q nowait`;
           if (!lead) return deny();
+          const authorization = DEntryTeamReturnAuthorizationSchema.safeParse(
+            row.input.teamReturnAuthorization,
+          );
           if (
-            !(await teamPlugin.readTeamTaskPluginGrant(
-              tx,
-              {
-                organizationId: context.organizationId,
-                personId: context.actor.id,
-                workspaceId: leadWorkspace,
-                employeeInstanceId: lead.employee_instance_id,
-              },
-              true,
-            ))
+            row.input.teamReturnAuthorization !== undefined &&
+            !authorization.success
+          )
+            return deny();
+          const employee = {
+            organizationId: context.organizationId,
+            personId: context.actor.id,
+            workspaceId: leadWorkspace,
+            employeeInstanceId: lead.employee_instance_id,
+          };
+          if (authorization.success) {
+            if (
+              !(await teamPlugin.matchesDEntryTeamAuthorization(
+                tx,
+                employee,
+                authorization.data,
+                true,
+              ))
+            )
+              return deny();
+            if (
+              authorization.data.kind === 'built-in' &&
+              (lead.state === 'cancelled' ||
+                !lead.input[dEntryBuiltInDelegationKey])
+            )
+              return deny();
+          } else if (
+            !(await teamPlugin.readTeamTaskPluginGrant(tx, employee, true))
           )
             return deny();
         } else if (row.source === 'delegation') return deny();

@@ -154,7 +154,7 @@ window.__ModuleLoader__.load({
           nextSelectionRpc(probeRpc = true, replaceNativeNavigation = false) {
             const selection = ctx.get('allriceEmployeeAccountSelection');
             const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
-            if (!selection || !port?.antCollab)
+            if (!selection || !port?.readTeamAccess)
               throw Error('Account selection fixture is missing');
             const previous = selection.getSnapshot()?.root.target.threadId;
             return new Promise((resolve) => {
@@ -178,7 +178,7 @@ window.__ModuleLoader__.load({
                   return;
                 }
                 // Start the production RPC inside the notification itself.
-                port.antCollab(target, undefined, current.signal).then(
+                port.readTeamAccess(target, current.signal).then(
                   () => resolve({ ...result, outcome: 'ok' }),
                   (error) => resolve({ ...result, outcome: String(error) }),
                 );

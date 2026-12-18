@@ -1,4 +1,4 @@
-import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
+import { readDEntryTeamAccess } from '@allrice/database/team-task-plugin';
 import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
 import {
   vocationalManagedTools,
@@ -117,6 +117,7 @@ export function readAccountGuestTeamGrant(
   forExecution?: true,
   transaction?: Parameters<typeof assertDEntryA2WriteOpen>[0],
   signal?: AbortSignal,
+  withTeamAvailability?: true,
 ) {
   if (session.parentNativeSessionId !== null) throw denied();
   const read = async (tx: Parameters<typeof assertDEntryA2WriteOpen>[0]) => {
@@ -125,12 +126,17 @@ export function readAccountGuestTeamGrant(
       session,
       transaction && { pinRoot: true, signal },
     );
-    // Keep the user's opt-in while the receiver is running a delegated turn.
+    // A receiving turn may still need to prove protected Team history.
     const blocked = forExecution && (await hasActiveDelegation(tx, session));
     signal?.throwIfAborted();
-    const epoch = await readTeamTaskPluginGrant(tx, session, !!transaction);
+    const { epoch, available } = await readDEntryTeamAccess(
+      tx,
+      session,
+      !!transaction,
+    );
     return {
       epoch,
+      ...(withTeamAvailability && { teamAvailable: available }),
       ...(epoch && blocked && { delegationActive: true as const }),
     };
   };

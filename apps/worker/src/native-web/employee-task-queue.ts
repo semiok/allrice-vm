@@ -13,8 +13,10 @@ import {
   assertDEntryTaskNativeAcceptance,
   DataAccessError,
   databaseErrorCode,
+  DEntryA2WriteFrozenError,
   DEntryAccountHostFenceError,
   DEntryAccountModelPolicyBusy,
+  DEntryDelegationIssuerRevoked,
   DEntryEmployeeVmUnavailableError,
   dispatchReplayedKey,
   EmployeeInstanceError,
@@ -77,9 +79,11 @@ export function accountTaskDatabaseUnavailable(error: unknown) {
 export function retryAccountPromptPreparation(
   error: unknown,
   attempt?: AbortSignal,
+  source?: DEntryTaskClaim['source'],
 ) {
   return (
     attempt?.aborted === true ||
+    (source === 'delegation' && error instanceof DEntryA2WriteFrozenError) ||
     (error instanceof DOMException && error.name === 'TimeoutError') ||
     error instanceof DEntryEmployeeVmUnavailableError ||
     error instanceof DEntryAccountHostFenceError ||
@@ -108,8 +112,18 @@ export type DEntryTaskInboxReceipt = Witness &
         kind: 'not-accepted';
         retryable: boolean;
         verifiedDispatch?: true;
+        localNoOffer?: true;
       }>
   );
+
+function noAcceptanceProof(
+  receipt: Extract<DEntryTaskInboxReceipt, { kind: 'not-accepted' }>,
+): DEntryTaskNoAcceptance {
+  return {
+    retryable: receipt.retryable,
+    receiptId: receipt.localNoOffer ? null : receipt.receiptId,
+  };
+}
 export type DEntryTaskTerminalReceipt = Witness &
   Readonly<{
     kind: DEntryTaskTerminalOutcome;
@@ -128,7 +142,7 @@ export type DEntryTaskRecoveryObservation =
   | DEntryTaskInboxReceipt
   | DEntryTaskTerminalReceipt
   | DelegationRecoveryReceipt
-  | (Witness & Readonly<{ kind: 'team-return-pending'; checkpointId: string }>)
+  | (Witness & Readonly<{ kind: 'delegation-pending'; checkpointId: string }>)
   | (Witness &
       Readonly<{
         kind: 'checkpoint';
@@ -137,6 +151,14 @@ export type DEntryTaskRecoveryObservation =
       }>)
   | Readonly<{ kind: 'unknown' }>
   | Readonly<{ kind: 'revoked' }>;
+
+export function usesDelegationRecoveryCut(task: DEntryTaskClaim) {
+  return (
+    task.source === 'delegation' &&
+    (task.input.teamReturnToLead === true ||
+      task.input.teamReturnAuthorization !== undefined)
+  );
+}
 
 // The scoped Guest RPC has joined. Its journal can now distinguish a
 // missing intake from one that was accepted before the reply was lost.
@@ -210,7 +232,7 @@ export interface DEntryTaskNativeInbox {
     transaction?: EmployeeInboxTransaction,
     authorizeSend?: AuthorizeNativeSend,
   ): Promise<DEntryTaskInboxReceipt>;
-  discardTeamReturn?(
+  discardRevokedDelegation?(
     task: DEntryTaskClaim,
     checkpoint: DEntryTaskCheckpoint,
     signal: AbortSignal,
@@ -461,7 +483,10 @@ export function createEmployeeTaskDispatcher(input: {
               elapsedMs: Math.round(performance.now() - started),
               ...accountControlDiagnostic(error, signal),
             });
-            if (!signal.aborted && retryAccountPromptPreparation(error))
+            if (
+              !signal.aborted &&
+              retryAccountPromptPreparation(error, undefined, task.source)
+            )
               return null;
             throw error;
           });
@@ -538,14 +563,19 @@ export function createEmployeeTaskDispatcher(input: {
     task: DEntryTaskClaim,
     proof: DEntryTaskNoAcceptance,
   ) {
-    return proof.receiptId && !proof.retryable
-      ? settleTerminal(task, 'failed', proof.receiptId)
-      : queue.unsent(
-          host,
-          task,
-          proof.retryable && task.input[dispatchReplayedKey] !== true,
-          proof.receiptId ?? undefined,
-        );
+    if (proof.receiptId && !proof.retryable)
+      return settleTerminal(task, 'failed', proof.receiptId);
+    // A local no-offer witness allows the reserved replay to reach the
+    // original Inbox once. The queue keeps the replay bit on that ticket.
+    const unusedOffer =
+      task.source === 'delegation' && proof.receiptId === null;
+    return queue.unsent(
+      host,
+      task,
+      proof.retryable &&
+        (task.input[dispatchReplayedKey] !== true || unusedOffer),
+      proof.receiptId ?? undefined,
+    );
   }
 
   async function settleTerminal(
@@ -611,10 +641,7 @@ export function createEmployeeTaskDispatcher(input: {
     task: DEntryTaskClaim,
     receipt: Extract<DEntryTaskInboxReceipt, { kind: 'not-accepted' }>,
   ) {
-    const proof = {
-      retryable: receipt.retryable,
-      receiptId: receipt.receiptId,
-    };
+    const proof = noAcceptanceProof(receipt);
     if (task.attempt?.operation === 'dispatch' || task.source === 'delegation')
       unoffered.set(task.id, { ticket: task, proof });
     if (await queue.noteNoAcceptance(host, task, proof))
@@ -730,10 +757,7 @@ export function createEmployeeTaskDispatcher(input: {
           if (armed.source === 'delegation' && result.kind === 'not-accepted')
             unoffered.set(armed.id, {
               ticket: armed,
-              proof: {
-                retryable: result.retryable,
-                receiptId: result.receiptId,
-              },
+              proof: noAcceptanceProof(result),
             });
           return result;
         },
@@ -794,38 +818,23 @@ export function createEmployeeTaskDispatcher(input: {
       if (
         !invoked &&
         checkpoint &&
-        armed.source === 'delegation' &&
-        teamReturn &&
-        error instanceof AccountTeamReturnRevoked &&
+        usesDelegationRecoveryCut(armed) &&
+        (teamReturn
+          ? error instanceof AccountTeamReturnRevoked
+          : error instanceof DEntryDelegationIssuerRevoked) &&
         !signal.aborted &&
-        nativeInbox.discardTeamReturn
+        nativeInbox.discardRevokedDelegation
       ) {
-        // This resume has made no native offer. Save that witness before
-        // attempting the separate removal so a failed read/remove can retry
-        // after a Worker restart from the same checkpoint.
+        // Record the permanent denial of this unoffered resume. A successor
+        // can retry removing the original item, never resume it on this proof.
         await disposeRejection(armed, {
           kind: 'not-accepted',
           executionId: armed.id,
           attemptId: armed.attempt!.attemptId,
           receiptId: checkpoint.checkpointId,
-          retryable: true,
+          retryable: false,
         });
-        const retired = await nativeInbox
-          .discardTeamReturn(armed, checkpoint, signal)
-          .catch((cause: unknown) => {
-            input.onUncertainDispatch?.(armed, cause);
-            return null;
-          });
-        if (retired) {
-          assertWitness(armed, retired);
-          assertDEntryTaskNativeAcceptance(retired.acceptance);
-          await settleTerminal(
-            armed,
-            retired.kind,
-            retired.receiptId,
-            retired.acceptance,
-          );
-        }
+        await discardRevokedDelegation(armed, checkpoint, signal);
         return true;
       }
       if (
@@ -896,6 +905,35 @@ export function createEmployeeTaskDispatcher(input: {
     throw error;
   }
 
+  async function discardRevokedDelegation(
+    task: DEntryTaskClaim,
+    checkpoint: DEntryTaskCheckpoint,
+    signal: AbortSignal,
+  ) {
+    const retired = await nativeInbox
+      .discardRevokedDelegation?.(task, checkpoint, signal)
+      .catch((cause: unknown) => {
+        input.onUncertainDispatch?.(task, cause);
+        return null;
+      });
+    if (!retired) return;
+    assertWitness(task, retired);
+    assertDEntryTaskNativeAcceptance(retired.acceptance);
+    if (
+      retired.kind !== 'failed' ||
+      retired.receiptId !== checkpoint.source.receiptId ||
+      retired.acceptance.messageId !== checkpoint.source.messageId ||
+      retired.acceptance.cursor !== checkpoint.source.cursor
+    )
+      throw Error('D_ENTRY_TASK_RECEIPT_MISMATCH');
+    await settleTerminal(
+      task,
+      retired.kind,
+      retired.receiptId,
+      retired.acceptance,
+    );
+  }
+
   async function recoverDelegation(
     task: DEntryTaskClaim,
     receipt: DelegationRecoveryReceipt,
@@ -944,7 +982,7 @@ export function createEmployeeTaskDispatcher(input: {
         proof?.retryable &&
         proof.receiptId &&
         task.checkpoint &&
-        task.input.teamReturnToLead !== true
+        !usesDelegationRecoveryCut(task)
       ) {
         await dispatch(task, signal, task.checkpoint, proof.receiptId);
         return;
@@ -957,17 +995,21 @@ export function createEmployeeTaskDispatcher(input: {
       }
       assertWitness(task, observed);
       switch (observed.kind) {
-        case 'team-return-pending': {
+        case 'delegation-pending': {
           const { attempt, checkpoint } = task;
           if (
-            task.source !== 'delegation' ||
-            task.input.teamReturnToLead !== true ||
+            !usesDelegationRecoveryCut(task) ||
             attempt?.operation !== 'resume' ||
             attempt.messageId !== null ||
             checkpoint?.checkpointId !== observed.checkpointId ||
             checkpoint.source.messageId !== observed.receiptId
           )
             throw Error('D_ENTRY_TASK_INVALID_CHECKPOINT');
+          if (proof?.retryable === false) {
+            if (proof.receiptId === checkpoint.checkpointId)
+              await discardRevokedDelegation(task, checkpoint, signal);
+            return;
+          }
           const unsent =
             proof?.retryable && proof.receiptId === checkpoint.checkpointId;
           // The published replacement has joined the predecessor. Only
@@ -1063,10 +1105,7 @@ export function createEmployeeTaskDispatcher(input: {
     observed: DEntryTaskRecoveryObservation,
     active: AbortSignal,
   ) {
-    if (
-      task.state === 'recovering' ||
-      observed.kind === 'team-return-pending'
-    ) {
+    if (task.state === 'recovering' || observed.kind === 'delegation-pending') {
       await reconcile(task, active, observed);
       return;
     }
@@ -1221,7 +1260,7 @@ export function createEmployeeTaskDispatcher(input: {
         if (check && check.next > performance.now()) return;
         const retryResume =
           (task.source === 'prompt' || task.source === 'delegation') &&
-          task.input.teamReturnToLead !== true &&
+          !usesDelegationRecoveryCut(task) &&
           task.attempt?.operation === 'resume' &&
           task.noAcceptance?.retryable &&
           task.checkpoint;

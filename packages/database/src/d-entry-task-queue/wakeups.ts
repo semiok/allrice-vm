@@ -1,4 +1,4 @@
-import type { TransactionSql } from 'postgres';
+import type { ISql, TransactionSql } from 'postgres';
 import { UuidSchema } from '@allrice/contracts';
 import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
 import { z } from 'zod';
@@ -178,7 +178,7 @@ export function subscribeDEntryTaskWakeups(
  * both under the same Person VM entry path as an authenticated page. */
 export function readDEntryBacklogWakeBatch(
   after: { personId: string; position: string } | null,
-  sql = getDatabase(),
+  sql: ISql = getDatabase(),
 ) {
   return sql<
     {
@@ -225,23 +225,47 @@ export function readDEntryBacklogWakeBatch(
             and (membership.workspace_id is null or membership.workspace_id=q.workspace_id))
         and ((q.state='queued' and q.eligible_at<=statement_timestamp())
           or q.state in ('reserved','dispatching','running','recovering','uncertain')
-          or (q.source='prompt' and q.state in ('succeeded','failed')
+          or (q.source='prompt' and (q.state='succeeded' or (q.state='failed' and exists (
+              select 1 from allrice_runs r where r.id=q.id and r.state='failed'
+                and r.owner_id=q.person_id and r.organization_id=q.organization_id
+                and r.workspace_id=q.workspace_id)))
             and q.native_message_id is not null
             and q.input->>'teamReturnDismissed' is distinct from 'true'
             and exists (select 1 from allrice_d_entry_task_queue member
-              join allrice_settings plugin on plugin.scope_type='user' and plugin.scope_id=q.person_id
-                and plugin.key=${'vocational.plugin.' + teamTaskPlugin.id + ':'} || q.organization_id::text
-                and plugin.value->>'installed'='true'
-                and plugin.value->'grants' @> jsonb_build_array(jsonb_build_object(
-                  'workspaceId',q.workspace_id,'employeeInstanceId',q.employee_instance_id,
-                  'epoch',member.input->'teamReturnAuthorization'->>'grantEpoch'))
               where member.person_id=q.person_id and member.organization_id=q.organization_id
                 and member.vm_id=q.vm_id and member.source='delegation'
+                and member.employee_instance_id<>q.employee_instance_id
                 and member.login_session_id=q.login_session_id
+                and member.state in ('succeeded','failed','cancelled')
                 and member.input->'delegation'->>'runId'=q.id::text
                 and member.input->'delegation'->>'nativeSessionId'=q.native_session_id
                 and member.input ? 'teamReturnAuthorization'
-                and member.input->>'teamReturnToLead' is distinct from 'true')
+                and member.input->>'teamReturnToLead' is distinct from 'true'
+                and (
+                  (member.input->'teamReturnAuthorization'->>'kind'='built-in'
+                    and not (q.input ? 'admittedTeamIntent')
+                    and q.input->'builtInDelegation' @> jsonb_build_object(
+                      'kind','built-in','taskId',q.id,'requestId',q.request_id,
+                      'loginSessionId',q.login_session_id,'binding',jsonb_build_object(
+                        'personId',q.person_id,'organizationId',q.organization_id,
+                        'workspaceId',q.workspace_id,'employeeInstanceId',q.employee_instance_id,
+                        'threadId',q.thread_id,'vmId',q.vm_id,
+                        'nativeSessionId',q.native_session_id,'parentNativeSessionId',null)))
+                  or (not (q.input ? 'builtInDelegation')
+                    and member.input->'teamReturnAuthorization'->>'kind' is distinct from 'built-in'
+                    and (not (q.input ? 'admittedTeamIntent') or (
+                      q.input->'admittedTeamIntent'->>'enabled'='true'
+                      and q.input->'admittedTeamIntent'->>'rootSessionId'=q.native_session_id
+                      and q.input->'admittedTeamIntent'->>'grantEpoch'=member.input->'teamReturnAuthorization'->>'grantEpoch'
+                      and q.input->'admittedTeamIntent'->>'preferenceRevision'=member.input->'teamReturnAuthorization'->>'preferenceRevision'))
+                    and exists (select 1 from allrice_settings plugin
+                      where plugin.scope_type='user' and plugin.scope_id=q.person_id
+                        and plugin.key=${'vocational.plugin.' + teamTaskPlugin.id + ':'} || q.organization_id::text
+                        and plugin.value->>'installed'='true'
+                        and plugin.value->'grants' @> jsonb_build_array(jsonb_build_object(
+                          'workspaceId',q.workspace_id,'employeeInstanceId',q.employee_instance_id,
+                          'epoch',member.input->'teamReturnAuthorization'->>'grantEpoch'))))
+                ))
             and not exists (select 1 from allrice_d_entry_task_queue delivered
               where delivered.person_id=q.person_id and delivered.organization_id=q.organization_id
                 and delivered.vm_id=q.vm_id and delivered.source='delegation'

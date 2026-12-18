@@ -248,7 +248,6 @@ it('keeps a cold draft on its skeleton until all card sources settle', () => {
   const appsReady = {
     ...emptyGuideCatalog,
     brandStatus: 'ready',
-    teamStatus: 'ready',
     subagentStatus: 'ready',
   } as const;
   expect(draftGuideCatalogState(appsReady)).toBe('loading');
@@ -264,7 +263,6 @@ it('keeps a cold draft on its skeleton until all card sources settle', () => {
   expect(
     draftGuideCatalogState({
       ...appsReady,
-      teamInstalled: true,
       industry: packs,
       industryStatus: 'ready',
     }),

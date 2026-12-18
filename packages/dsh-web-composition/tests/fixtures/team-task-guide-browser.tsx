@@ -11,7 +11,6 @@ import '@allrice/ui/tokens.css';
 function Fixture() {
   const [detail, setDetail] = useState(false);
   const [guide, setGuide] = useState(false);
-  const [enabled, setEnabled] = useState(false);
   const opener = useRef<HTMLButtonElement>(null);
   const back = useCallback(() => setGuide(false), []);
   const close = () => {
@@ -41,13 +40,9 @@ function Fixture() {
               opener={opener.current}
             >
               <EmployeeTeamTaskGuide
-                state={{ enabled, granted: true, busy: false }}
-                enabled={enabled}
                 working={false}
                 example="请数据分析核对这份报告。"
                 error=""
-                change={setEnabled}
-                retry={() => {}}
                 insert={back}
               />
             </EmployeeDetailsSubview>

@@ -47,10 +47,8 @@ import {
   readSubagentPlugin,
   readSubagentPluginGrant,
 } from '@allrice/database/subagent-plugin';
-import {
-  changeTeamTaskPlugin,
-  readTeamTaskPluginGrant,
-} from '@allrice/database/team-task-plugin';
+import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
+import { changeTeamTaskPlugin } from '../../../../packages/database/src/team-task-plugin.fixture.ts';
 import {
   installPrincipalSkillProvider,
   PrincipalSkillClient,
@@ -210,6 +208,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         workspaceId: workspace,
         requestId: randomUUID(),
         profile: { name: 'Native subagent employee' },
+      });
+      // The legacy fixture still exercises mixed Team and Subagent authority.
+      const colleague = await createEmployeeInstance(context, {
+        expectedOwnerId: user,
+        workspaceId: workspace,
+        requestId: randomUUID(),
+        profile: { name: 'Colleague for Team grant recovery' },
       });
       const thread = await createChatSession(
         context,
@@ -1611,10 +1616,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ),
       ).resolves.toMatchObject({ enabled: true });
       const initialView = await readSubagentPlugin(context, pluginScope);
-      expect(initialView).toEqual({
+      expect({
+        ...initialView,
+        enabledEmployeeIds: [...initialView.enabledEmployeeIds].sort(),
+      }).toEqual({
         installed: true,
         revision: 0,
-        enabledEmployeeIds: [employee.id],
+        enabledEmployeeIds: [employee.id, colleague.id].sort(),
       });
       const initial = await db.begin((tx) =>
         readSubagentPluginGrant(tx, root, true),

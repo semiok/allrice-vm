@@ -107,7 +107,8 @@ export const reverseRequest = z.discriminatedUnion('command', [
       callId: nativeId,
       messageId: nativeId,
       grantEpoch: z.uuid(),
-      preferenceRevision: z.int().nonnegative(),
+      // Existing admitted Queue occurrences may still carry their original revision.
+      preferenceRevision: z.int().nonnegative().optional(),
       request: DEntryDelegationToolInputSchema,
       history: accountTeamToolHistorySchema(z).optional(),
     }),
@@ -152,6 +153,7 @@ export const reverseRequest = z.discriminatedUnion('command', [
     args: z.strictObject({
       id: nativeId,
       forExecution: z.literal(true).optional(),
+      withTeamAvailability: z.literal(true).optional(),
     }),
   }),
   z.strictObject({

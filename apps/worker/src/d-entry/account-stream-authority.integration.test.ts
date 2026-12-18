@@ -21,10 +21,8 @@ import {
   createOwnedModelTransport,
   createPostgresModelGatewayStore,
 } from '@allrice/model-gateway';
-import {
-  changeTeamTaskPlugin,
-  readTeamTaskPluginGrant,
-} from '@allrice/database/team-task-plugin';
+import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
+import { changeTeamTaskPlugin } from '../../../../packages/database/src/team-task-plugin.fixture.ts';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';

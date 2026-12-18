@@ -1,1 +1,5 @@
-export { dEntryEmployeeSessionSchemas } from '@allrice/contracts';
+export {
+  dEntryEmployeeSessionSchemas,
+  legacyPreferenceEvidenceSchema,
+  builtInDelegationEvidenceSchema,
+} from '@allrice/contracts';

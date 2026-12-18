@@ -677,16 +677,7 @@ suite('production settings owner in the installed rc.2 workbench', () => {
       });
       await close.focus();
       await page.keyboard.press('Tab');
-      const toggle = guide.getByRole('switch', {
-        name: '团队任务',
-        exact: true,
-      });
-      expect(
-        await toggle.evaluate((element) => element === document.activeElement),
-      ).toBe(true);
-      await page.keyboard.press('Space');
-      expect(await toggle.getAttribute('aria-checked')).toBe('true');
-      await page.keyboard.press('Tab');
+      expect(await guide.getByRole('switch').count()).toBe(0);
       const insert = guide.getByRole('button', {
         name: '填入示例到对话',
         exact: true,

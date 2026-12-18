@@ -1,6 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { addAbortListener } from 'node:events';
-import type { DEntryAdmittedTeamIntent } from '@allrice/contracts';
+import type {
+  BuiltInDelegationEvidence,
+  DEntryAdmittedTeamIntent,
+} from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { TeamService } from '@deepseek-ai/dsh-experimental-agent-team';
@@ -56,12 +59,21 @@ export function openAccountAntCollabPreferences(
   });
 }
 
+type TeamGrantRead =
+  string | null | undefined | (() => string | null | undefined);
+
+function currentTeamGrant(read: TeamGrantRead) {
+  return typeof read === 'function' ? read() : read;
+}
+
 type ToolAuthority = Readonly<{
   readGrant(
     rootId: string,
     signal: AbortSignal,
     forExecution?: true,
-  ): Promise<string | null | undefined>;
+  ): Promise<TeamGrantRead>;
+  teamAvailable?(agent: Agent, epoch: string): boolean | undefined;
+  teamGrantAbsent?(agent: Agent): boolean;
   waitForPreviousGrant?(rootId: string, epoch: string): Promise<void>;
   assertExecution?(
     member: Agent,
@@ -131,6 +143,7 @@ export type AntCollabStore = {
 export function createAccountAntCollabPreferenceStore(
   ctx: Pick<Context, 'agents' | 'storageDomain' | 'workspaceRegistry'>,
   z: typeof Zod,
+  historicalOnly = false,
 ) {
   const open = () => openAccountAntCollabPreferences(ctx, z);
   type Domain = Awaited<ReturnType<typeof open>>;
@@ -279,6 +292,7 @@ export function createAccountAntCollabPreferenceStore(
       }),
     compareAndSet: (rootId, epoch, expected, wanted) =>
       update(async () => {
+        if (historicalOnly) throw unavailable();
         const opened = await currentDomain();
         if (
           unconfirmed.has(rootId) ||
@@ -519,7 +533,7 @@ type DelegationToolScope = {
   createScope: typeof createScope;
   delegationTool(
     epoch: string,
-    revision: number | (() => number | undefined),
+    revision: number | (() => number | 'built-in' | undefined),
   ): ToolDefinition;
 };
 
@@ -528,7 +542,7 @@ function attachDelegationTool(
   mode: DelegationToolScope,
   rootId: string,
   epoch: string,
-  revision: number | (() => number | undefined),
+  revision: number | (() => number | 'built-in' | undefined),
   caller: AbortSignal,
   isEnabled: () => boolean,
 ) {
@@ -654,7 +668,10 @@ export function createAccountAntCollab(
     string,
     { count: number; done: Promise<void>; finish(): void }
   >();
-  const admitted = new Map<string, DEntryAdmittedTeamIntent>();
+  const admitted = new Map<
+    string,
+    BuiltInDelegationEvidence | DEntryAdmittedTeamIntent
+  >();
   if (active.admittedTurns) {
     ctx.on(
       'session/event',
@@ -803,14 +820,13 @@ export function createAccountAntCollab(
     await draining.get(rootId)?.joined;
     await active.waitForPreviousGrant?.(rootId, epoch);
     signal.throwIfAborted();
-    const current = leasedEpoch
-      ? leasedEpoch()
-      : await active.readGrant(rootId, signal);
-    if (current !== epoch) throw unavailable();
+    const proof = leasedEpoch ?? (await active.readGrant(rootId, signal));
     signal.throwIfAborted();
+    if (currentTeamGrant(proof) !== epoch) throw unavailable();
     const revision = active.admittedTurns
       ? () => {
           const intent = admitted.get(rootId);
+          if (intent && 'kind' in intent) return 'built-in';
           return intent?.enabled && intent.grantEpoch === epoch
             ? intent.preferenceRevision
             : undefined;
@@ -847,7 +863,7 @@ export function createAccountAntCollab(
     try {
       await scope.ready;
       signal.throwIfAborted();
-      if (leasedEpoch && leasedEpoch() !== epoch) throw unavailable();
+      if (typeof proof === 'function' && proof() !== epoch) throw unavailable();
       const owner = { scope, epoch };
       mounted.set(rootId, owner);
       return owner;
@@ -894,10 +910,9 @@ export function createAccountAntCollab(
         await reconcile(rootId, expectedEpoch, signal);
         return;
       }
-      const grant = leasedEpoch
-        ? leasedEpoch()
-        : await presentGrant(rootId, signal);
+      const proof = leasedEpoch ?? (await presentGrant(rootId, signal));
       signal.throwIfAborted();
+      const grant = currentTeamGrant(proof);
       const owner = mounted.get(rootId);
       if (grant === undefined) return;
       if (owner && grant !== owner.epoch) await retire(rootId, owner)?.removed;
@@ -924,8 +939,9 @@ export function createAccountAntCollab(
     return serialize(rootId, async () => {
       const signal = AbortSignal.any([active.signal, caller]);
       signal.throwIfAborted();
-      const grant = await presentGrant(rootId, signal);
+      const proof = await presentGrant(rootId, signal);
       signal.throwIfAborted();
+      const grant = currentTeamGrant(proof);
       const owner = mounted.get(rootId);
       if (owner && grant !== undefined && owner.epoch !== grant)
         retire(rootId, owner);
@@ -1004,8 +1020,9 @@ export function createAccountAntCollab(
     const owner = mounted.get(root.id);
     if (owner) {
       const signal = AbortSignal.any([caller, active.signal]);
-      const grant = await presentGrant(root.id, signal, true);
+      const proof = await presentGrant(root.id, signal, true);
       signal.throwIfAborted();
+      const grant = currentTeamGrant(proof);
       if (grant === undefined) return;
       if (grant !== owner.epoch) retire(root.id, owner);
       else if (mounted.get(root.id) === owner) {
@@ -1024,8 +1041,9 @@ export function createAccountAntCollab(
     const owner = mounted.get(root.id);
     if (owner) {
       const signal = AbortSignal.any([caller, active.signal]);
-      const grant = await presentGrant(root.id, signal);
+      const proof = await presentGrant(root.id, signal);
       signal.throwIfAborted();
+      const grant = currentTeamGrant(proof);
       if (grant === undefined) return;
       if (grant !== owner.epoch) retire(root.id, owner);
       else if (mounted.get(root.id) === owner) {
@@ -1039,23 +1057,42 @@ export function createAccountAntCollab(
 
   return {
     read,
-    setTurnIntent(agent: Agent, intent: DEntryAdmittedTeamIntent | undefined) {
+    setTurnIntent(
+      agent: Agent,
+      intent: BuiltInDelegationEvidence | DEntryAdmittedTeamIntent | undefined,
+    ) {
       if (!active.admittedTurns) return;
       const root = rootOf(agent);
       if (!root || root !== agent) return;
-      if (intent?.rootSessionId === root.id) admitted.set(root.id, intent);
+      const id =
+        intent &&
+        ('kind' in intent
+          ? intent.binding.nativeSessionId
+          : intent.rootSessionId);
+      if (intent && id === root.id) admitted.set(root.id, intent);
       else admitted.delete(root.id);
     },
     permitsTurnTools(agent: Agent, epoch: string) {
       if (!active.admittedTurns) return true;
       const root = rootOf(agent);
       const intent = root && admitted.get(root.id);
-      return intent?.enabled === true && intent.grantEpoch === epoch;
+      return Boolean(
+        intent &&
+        ('kind' in intent || (intent.enabled && intent.grantEpoch === epoch)) &&
+        active.teamAvailable?.(agent, epoch) === true,
+      );
+    },
+    teamGrantAbsent(agent: Agent) {
+      return active.teamGrantAbsent?.(agent) === true;
     },
     readReturnPreference,
     checkReadyReturnPreference,
     pinWritePreference,
-    allowsReturnHistory(agent: Agent, epoch: string, revision: number) {
+    allowsReturnHistory(
+      agent: Agent,
+      epoch: string,
+      revision: number | undefined,
+    ) {
       const root = rootOf(agent);
       return (
         !!root &&
@@ -1064,6 +1101,7 @@ export function createAccountAntCollab(
           : !!store?.available() &&
             !isUnknown(root.id, epoch) &&
             !saving.has(root.id) &&
+            revision !== undefined &&
             matchesTeamReturnPreference(
               returnPreference(root.id, epoch),
               revision,

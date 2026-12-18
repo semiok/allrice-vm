@@ -1,7 +1,11 @@
 import { z } from 'zod';
 import { dEntryEmployeeSessionSchemas } from './d-entry-employee-session-wire.ts';
 
-export { dEntryEmployeeSessionSchemas } from './d-entry-employee-session-wire.ts';
+export {
+  dEntryEmployeeSessionSchemas,
+  legacyPreferenceEvidenceSchema,
+  builtInDelegationEvidenceSchema,
+} from './d-entry-employee-session-wire.ts';
 
 export const {
   workspace: DEntryEmployeeWorkspaceSchema,

@@ -806,7 +806,7 @@ function recordNewSessionClick(event: MouseEvent) {
 function watchRootEditable(
   signal: AbortSignal,
   nativeSessionId: string,
-  mark: (checkpoint: 'nativeMount' | 'editable' | 'teamEnabled') => void,
+  mark: (checkpoint: 'nativeMount' | 'editable') => void,
 ) {
   if (
     typeof document === 'undefined' ||
@@ -840,47 +840,24 @@ function watchRootEditable(
       'disabled',
     ],
   };
-  let editable = false;
-  let composer: HTMLElement | undefined;
-  let teamEnabled = false;
   function check() {
     if (signal.aborted) return;
-    const content =
-      composer ??
-      Array.from(
-        app.querySelectorAll<HTMLElement>(
-          '[data-conversation-content][data-conversation-session]',
-        ),
-      ).find(
-        (element) =>
-          element.dataset.conversationSession === nativeSessionId &&
-          !element.closest('[data-sidebar-right-panel]') &&
-          isElementVisiblyEditable(element),
-      );
+    const content = Array.from(
+      app.querySelectorAll<HTMLElement>(
+        '[data-conversation-content][data-conversation-session]',
+      ),
+    ).find(
+      (element) =>
+        element.dataset.conversationSession === nativeSessionId &&
+        !element.closest('[data-sidebar-right-panel]') &&
+        isElementVisiblyEditable(element),
+    );
     if (!content) return;
     mark('nativeMount');
-    if (!editable && isComposerEditableInApp(content)) {
-      editable = true;
+    if (isComposerEditableInApp(content)) {
       mark('editable');
-      // When Team is unavailable, subsequent mutations outside this
-      // conversation cannot change its readiness.
-      composer = content;
-      observer.disconnect();
-      observer.observe(content, observed);
+      stop();
     }
-    const control = content.querySelector(
-      '[role="switch"][aria-label="当前会话的团队任务"]',
-    );
-    if (
-      !teamEnabled &&
-      control &&
-      !control.matches(':disabled') &&
-      isElementVisiblyEditable(control)
-    ) {
-      teamEnabled = true;
-      mark('teamEnabled');
-    }
-    if (editable && teamEnabled) stop();
   }
   observer.observe(app, observed);
   signal.addEventListener('abort', stop, { once: true });

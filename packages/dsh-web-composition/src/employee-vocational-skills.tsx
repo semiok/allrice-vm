@@ -17,6 +17,7 @@ import {
   IconPlusOutlineRegular,
   IconSearchOutlineRegular,
   IconSkillOutlineRegular,
+  IconUsersOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   brandMediaRelease,
@@ -70,12 +71,11 @@ import {
 } from './employee-brand-media-shelf';
 import {
   loadManagedVocationalPlugin,
-  useManagedVocationalPlugins,
-} from './employee-team-task-plugin';
-import {
-  subagentPluginClient,
-  teamTaskPluginClient,
-} from './employee-team-task-plugin-http';
+  useSubagentVocationalPlugin,
+} from './employee-subagent-plugin';
+import { TeamTaskGuide } from './employee-team-task-plugin-guide';
+import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
+import { subagentPluginClient } from './employee-subagent-plugin-http';
 import { employeePluginDirectoryChanged } from './employee-plugin-carrier-http';
 import {
   observeIndustryPackReads,
@@ -146,7 +146,6 @@ type SelectedEmployeeState = {
 };
 type EmployeeGroupKey = 'skills' | 'plugins' | 'solutions';
 
-const managedPluginReads = ['team-task', 'subagent'] as const;
 const employeeRoster = (employees: readonly ShelfEmployee[]) =>
   employees.map(({ id }) => id).sort();
 
@@ -234,18 +233,12 @@ export function bindEmployeeVocationalSkills(
           workspaceId: workspace.workspaceId,
           employeeInstanceId: workbench.initial.employeeInstanceId,
         };
-        const stopTeam = teamTaskPluginClient.watch(
-          scope,
-          () => cache.invalidate('team-task'),
-          true,
-        );
         const stopSubagent = subagentPluginClient.watch(
           scope,
           () => cache.invalidate('subagent'),
           true,
         );
         stopWatchingCatalogue = () => {
-          stopTeam();
           stopSubagent();
         };
       }
@@ -538,14 +531,11 @@ export function bindEmployeeVocationalSkills(
           catalog.canManageModules,
         );
         const brand = !cache.hasFresh(scope, 'brand-media', variant);
-        // Both DSH plugin reads require a writable workspace principal.
-        const managed =
-          catalog.canManageModules && !inFlightPluginChanges.size
-            ? managedPluginReads.filter(
-                (resource) => !cache.hasFresh(scope, resource, variant),
-              )
-            : [];
-        if (!brand && !managed.length) return;
+        const subagent =
+          catalog.canManageModules &&
+          !inFlightPluginChanges.size &&
+          !cache.hasFresh(scope, 'subagent', variant);
+        if (!brand && !subagent) return;
         if (cached === catalog) await cache.checkAccess(scope, lifetime);
         lifetime.throwIfAborted();
         if (
@@ -561,16 +551,14 @@ export function bindEmployeeVocationalSkills(
             variant,
             lifetime,
           ).catch(() => {});
-        if (!inFlightPluginChanges.size)
-          for (const resource of managed)
-            void loadManagedVocationalPlugin(
-              cache,
-              scope,
-              resource,
-              roster,
-              variant,
-              lifetime,
-            ).catch(() => {});
+        if (subagent)
+          void loadManagedVocationalPlugin(
+            cache,
+            scope,
+            roster,
+            variant,
+            lifetime,
+          ).catch(() => {});
       })
       .catch(() => {});
   };
@@ -1042,7 +1030,7 @@ function VocationalView({
     open: (signal, launcher) =>
       openPlugin(brandMediaRelease.moduleId, signal, launcher),
   });
-  const managedPlugins = useManagedVocationalPlugins({
+  const subagent = useSubagentVocationalPlugin({
     scope,
     scopeSignal,
     cache,
@@ -1065,7 +1053,7 @@ function VocationalView({
   });
   const industryPackages = industry.packages;
   const plugins = independentVocationalEntries(
-    [brand, ...managedPlugins],
+    [brand, subagent],
     industryPackages,
     'plugins',
   );
@@ -1090,11 +1078,7 @@ function VocationalView({
           lastWritable.current !== undefined &&
           lastWritable.current !== next.canManageModules
         ) {
-          cache.invalidate(
-            'brand-media',
-            ...managedPluginReads,
-            'industry-packs',
-          );
+          cache.invalidate('brand-media', 'subagent', 'industry-packs');
           setPluginSelection(undefined);
         }
         lastWritable.current = next.canManageModules;
@@ -1516,7 +1500,7 @@ function VocationalView({
   );
   const counts: Record<Section, number | undefined> = {
     skills: catalog ? allSkills.length : undefined,
-    plugins: plugins.length,
+    plugins: plugins.length + 1,
     solutions: industryPackages.length,
     employees: employees.length,
   };
@@ -1727,10 +1711,37 @@ function VocationalView({
           {groupedDirectory(
             'plugins',
             '应用插件筛选',
-            plugins,
-            ({ installed }) => installed === true,
+            independentVocationalEntries(
+              [
+                brand,
+                { kind: 'built-in' as const, id: teamTaskPlugin.id },
+                subagent,
+              ],
+              industryPackages,
+              'plugins',
+            ),
+            (plugin) => plugin.kind === 'built-in' || plugin.installed === true,
             ({ kind }) => (kind === 'panel' ? '工作台面板' : '对话能力'),
-            cardForPlugin,
+            (plugin) =>
+              plugin.kind === 'built-in' ? (
+                <div className={css.pluginCard} key={plugin.id}>
+                  <EmployeeVocationalCatalogCard
+                    title={teamTaskPlugin.name}
+                    description={teamTaskPlugin.description}
+                    icon={<IconUsersOutlineRegular size={16} />}
+                    state="builtin"
+                    onDetails={(launcher) => {
+                      rememberDialogOpener(launcher);
+                      setPluginSelection({
+                        id: teamTaskPlugin.id,
+                        mode: 'details',
+                      });
+                    }}
+                  />
+                </div>
+              ) : (
+                cardForPlugin(plugin)
+              ),
           )}
         </>
       );
@@ -2211,10 +2222,7 @@ function VocationalView({
                 pluginVariant !== undefined &&
                 (!cache.hasFresh(scope, 'brand-media', pluginVariant) ||
                   (catalog?.canManageModules &&
-                    managedPluginReads.some(
-                      (resource) =>
-                        !cache.hasFresh(scope, resource, pluginVariant),
-                    )))
+                    !cache.hasFresh(scope, 'subagent', pluginVariant)))
               )
                 setPluginRead((read) => read + 1);
             }
@@ -2290,6 +2298,20 @@ function VocationalView({
         />
       )}
       {selection && !host?.layer && details()}
+      {pluginSelection?.id === teamTaskPlugin.id && !host?.layer && (
+        <EmployeeVocationalDialog
+          title={teamTaskPlugin.name}
+          description="内置对话能力"
+          pluginDetail
+          icon={<IconUsersOutlineRegular size={16} />}
+          onClose={closePlugin}
+          returnFocus={returnFocus}
+        >
+          <div className={css.pluginDetailGuide}>
+            <TeamTaskGuide />
+          </div>
+        </EmployeeVocationalDialog>
+      )}
       {selectedPlugin && pluginSelection && !host?.layer && (
         <EmployeeVocationalPluginDialog
           key={selectedPlugin.id}
@@ -2316,11 +2338,7 @@ function VocationalView({
       onSkillWriteStarted={invalidateSkills}
       onSkillWriteAuthorityLost={() => {
         lastWritable.current = false;
-        cache.invalidate(
-          'brand-media',
-          ...managedPluginReads,
-          'industry-packs',
-        );
+        cache.invalidate('brand-media', 'subagent', 'industry-packs');
         setPluginSelection(undefined);
         setCatalog(
           (current) =>

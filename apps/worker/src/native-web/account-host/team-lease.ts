@@ -12,7 +12,7 @@ import {
   withDEntryAccountReadPublication,
 } from '@allrice/database';
 import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
-import { readTeamTaskPluginGrant } from '@allrice/database/team-task-plugin';
+import { readDEntryTeamAccess } from '@allrice/database/team-task-plugin';
 import {
   accountToolLeaseClock,
   accountToolLeaseContent,
@@ -328,9 +328,10 @@ export async function streamAccountToolGrants(
                 return read(source);
               })
               .catch(optionalProjection);
-          const team = await project((read) =>
-            readTeamTaskPluginGrant(read, binding, true),
+          const access = await project((read) =>
+            readDEntryTeamAccess(read, binding, true),
           );
+          const team = access?.epoch;
           check();
           const subagent = delegationActive
             ? null
@@ -379,6 +380,7 @@ export async function streamAccountToolGrants(
             },
             expiresAt,
             team,
+            ...(access && { teamAvailable: access.available }),
             subagent,
             ...(returnSubagent !== undefined && { returnSubagent }),
             ...(team &&

@@ -1,20 +1,3 @@
-.teamHeader {
-  display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: var(--ar-space-3);
-}
-
-.teamSwitch {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  inline-size: 100%;
-  gap: var(--ar-space-3);
-  padding-block-end: var(--ar-space-2);
-  border-block-end: 1px solid var(--ar-border-subtle);
-}
-
 .teamContent blockquote {
   inline-size: 100%;
   box-sizing: border-box;

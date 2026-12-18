@@ -19,6 +19,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   DEntryAdmittedTeamIntent,
+  BuiltInDelegationEvidence,
   DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
@@ -1136,7 +1137,7 @@ function projectTeamModelRequest(
       notice: ActiveAccountTeamReturn['notice'];
       checkpoint: string;
     };
-    allowsReturnHistory: (revision: number) => boolean;
+    allowsReturnHistory: (revision: number | undefined) => boolean;
     omitTeamHistory: boolean;
     excludedTeamHistory?: AccountTeamHistoryExclusion;
   },
@@ -1348,7 +1349,7 @@ type AssemblyReads = {
   assemblyReadSignal?(context: ToolAssemblyContext): AbortSignal | undefined;
   preparedTeamIntent?(
     context: ToolAssemblyContext,
-  ): DEntryAdmittedTeamIntent | null | undefined;
+  ): BuiltInDelegationEvidence | DEntryAdmittedTeamIntent | null | undefined;
   preparedBrandMedia?(
     context: ToolAssemblyContext,
   ): AccountBrandMediaGrantReceipt | undefined;
@@ -1380,7 +1381,11 @@ export function installAccountEmployeeToolGuard(
       Partial<
         Pick<
           ReturnType<typeof createAccountAntCollab>,
-          'read' | 'returnGrant' | 'setTurnIntent' | 'permitsTurnTools'
+          | 'read'
+          | 'returnGrant'
+          | 'setTurnIntent'
+          | 'permitsTurnTools'
+          | 'teamGrantAbsent'
         >
       >;
     joinContextSections?: typeof joinContextSections;
@@ -1758,7 +1763,8 @@ export function installAccountEmployeeToolGuard(
       if (!ant) return { status: 'revoked' };
       try {
         if (ant.mountGrant(agent)) {
-          const fresh = await ant.liveGrant(agent, active);
+          const fresh =
+            (await ant.liveGrant(agent, active)) ?? leasedTeam(agent);
           active.throwIfAborted();
           if (fresh) {
             revokedTeamAgents.delete(agent);
@@ -1770,7 +1776,8 @@ export function installAccountEmployeeToolGuard(
           const rotated = await ant.restoreAfterReadFailure(agent, active);
           active.throwIfAborted();
           if (rotated) {
-            const nextGrant = await ant.liveGrant(agent, active);
+            const nextGrant =
+              (await ant.liveGrant(agent, active)) ?? leasedTeam(agent);
             active.throwIfAborted();
             if (nextGrant) {
               revokedTeamAgents.delete(agent);
@@ -1787,7 +1794,8 @@ export function installAccountEmployeeToolGuard(
           const restored = await ant.restoreAfterReadFailure(agent, active);
           active.throwIfAborted();
           if (restored) {
-            const fresh = await ant.liveGrant(agent, active);
+            const fresh =
+              (await ant.liveGrant(agent, active)) ?? leasedTeam(agent);
             active.throwIfAborted();
             if (fresh) {
               revokedTeamAgents.delete(agent);
@@ -1804,7 +1812,8 @@ export function installAccountEmployeeToolGuard(
         // enabled in this workspace's durable preference store; otherwise fail
         // closed so transient 503/timeout errors never silently strip history
         // or mounted tools.
-        if (revokedTeamAgents.has(agent)) return { status: 'revoked' };
+        if (revokedTeamAgents.has(agent) || ant.teamGrantAbsent?.(agent))
+          return { status: 'revoked' };
         const locallyDisabled = await teamLocallyDisabled(agent, historyEpochs);
         active.throwIfAborted();
         return locallyDisabled
@@ -2862,17 +2871,10 @@ export function installAccountEmployeeToolGuard(
         ))
     )
       return rejectBeforeDispatch();
+    const assembled = access.ant ? assemblies.get(previous) : undefined;
     if (access.ant) {
-      const mount = options.antCollab?.mountGrant(access.agent);
-      if (
-        options.antCollab?.permitsTurnTools &&
-        (!mount ||
-          !options.antCollab.permitsTurnTools(access.agent, mount.epoch))
-      )
-        return rejectBeforeDispatch();
       // The rc.2 loop hands this step's signal to its queued tool calls.
       // A later explicit opt-in must not authorize a prior model's tools.
-      const assembled = assemblies.get(previous);
       if (
         assembled?.agent !== access.agent ||
         assembled.definitions.get(exec.name) !== access.definition
@@ -2971,8 +2973,16 @@ export function installAccountEmployeeToolGuard(
             access.agent,
             readSignal,
           );
-          if (live?.get(exec.name) !== access.definition)
-            throw Error(unavailable);
+          if (
+            live?.get(exec.name) !== access.definition ||
+            (options.antCollab!.permitsTurnTools &&
+              (!assembled ||
+                !options.antCollab!.permitsTurnTools(
+                  access.agent,
+                  assembled.epoch,
+                )))
+          )
+            return rejectBeforeDispatch();
         }
         if (vocational) {
           options.brandMedia?.assertVocationalAllowed(access.agent, previous);
@@ -3035,7 +3045,7 @@ export function installAccountEmployeeToolGuard(
         failures?.noteOutcome(exec, result);
         return result;
       };
-      if (vocational || epoch || (access.ant && usesToolLease(access.agent))) {
+      if (vocational || epoch || access.ant) {
         // This capability check and dispatch share the read above. Supervision
         // and delivery still resolve a fresh binding.
         await assertCapability(AbortSignal.any([read, revoked]));
@@ -3434,6 +3444,12 @@ export function installAccountEmployeeToolGuard(
             : undefined;
       }
     }
+    if (
+      active &&
+      options.antCollab?.permitsTurnTools?.(active.agent, active.epoch) ===
+        false
+    )
+      active = undefined;
     if (active?.lease && nativeSubagent && !nativeSubagent.tools) {
       const fresh = await options.antCollab!.liveGrant(
         active.agent,
@@ -3833,7 +3849,7 @@ export function installAccountEmployeeToolGuard(
       activeReturn: currentTeamReturn?.claims,
       restoreNotice,
       excludedTeamHistory,
-      allowsReturnHistory(revision: number) {
+      allowsReturnHistory(revision: number | undefined) {
         return !!(
           team &&
           options.antCollab?.allowsReturnHistory(
@@ -4081,6 +4097,10 @@ export function installAccountEmployeeToolGuard(
               teamHistoryReturns: used.teamReturns,
             }),
           ...(proof && { grantEpoch: proof.epoch }),
+          ...(options.preparedTeamIntent &&
+            finalTeam?.some(
+              ({ name }) => name === DEntryDelegationToolName,
+            ) && { delegationOffered: true as const }),
           ...(revoked && { revoked }),
           ...((proof || admittedSubagentEpoch) && {
             async assertCurrent(signal: AbortSignal) {
@@ -4302,7 +4322,11 @@ export async function installAccountEmployeeTools(
       Partial<
         Pick<
           ReturnType<typeof createAccountAntCollab>,
-          'read' | 'returnGrant' | 'setTurnIntent' | 'permitsTurnTools'
+          | 'read'
+          | 'returnGrant'
+          | 'setTurnIntent'
+          | 'permitsTurnTools'
+          | 'teamGrantAbsent'
         >
       >;
   } & AssemblyReads,

@@ -5,9 +5,9 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export function GET(request: Request, input: PanelRoute) {
-  return employeeApplicationPluginResponse(request, input, 'subagent', false);
+  return employeeApplicationPluginResponse(request, input, false);
 }
 
 export function POST(request: Request, input: PanelRoute) {
-  return employeeApplicationPluginResponse(request, input, 'subagent', true);
+  return employeeApplicationPluginResponse(request, input, true);
 }

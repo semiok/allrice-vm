@@ -1,7 +1,7 @@
 import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
 import type { AccountTeamToolHistory } from '../account-capabilities/team-lease-wire.js';
 import {
-  readTeamTaskPluginGrant,
+  matchesDEntryTeamAuthorization,
   readTeamTaskEmployeeVersion,
   TeamTaskPluginConflict,
   lockTeamTaskEmployee,
@@ -9,10 +9,12 @@ import {
 import {
   DEntryDelegationOriginSchema,
   readDEntryAdmittedTeamIntent,
+  readBuiltInDelegationEvidence,
   DEntryDelegationStatusSchema,
   type DEntryDelegationToolInputSchema,
   DEntryTeamReturnAuthorizationSchema,
   type DEntryDelegationStatus,
+  type DEntryTeamReturnAuthorization,
   type DEntryAccountHostKey,
   type DEntryEmployeeSessionBinding,
   type DEntryIdentity,
@@ -24,6 +26,7 @@ import {
   assertDEntryA2WriteOpen,
   assertDEntryAccountHostWriter,
   dEntryDelegationDeliveryIds,
+  currentDEntryDelegationEvidence,
   dEntryTeamReturnContext,
   getDatabase,
   getEmployeeInstance,
@@ -65,13 +68,13 @@ export function lockAccountTeamDelegationSender(
   tx: EmployeeInboxTransaction,
   host: DEntryAccountHostKey,
   binding: DEntryEmployeeSessionBinding,
-  grantEpoch: string,
+  authorization: DEntryTeamReturnAuthorization,
   verifiedPreferenceVersion?: number,
 ) {
   return lockTeamDelegationGrant(
     tx,
     binding,
-    grantEpoch,
+    authorization,
     verifiedPreferenceVersion,
     () => assertDEntryAccountHostWriter(tx, host, true),
   );
@@ -80,13 +83,16 @@ export function lockAccountTeamDelegationSender(
 async function lockTeamDelegationGrant(
   tx: EmployeeInboxTransaction,
   binding: DEntryEmployeeSessionBinding,
-  grantEpoch: string,
+  authorization: DEntryTeamReturnAuthorization,
   verifiedPreferenceVersion?: number,
   lockHost?: () => Promise<unknown>,
 ) {
   // Hold the sender fence in the transaction that writes or sends the task.
   // A lost database connection rolls back both the fence and the write.
-  if (!(await lockTeamTaskEmployee(tx, binding)))
+  if (
+    authorization.kind !== 'built-in' &&
+    !(await lockTeamTaskEmployee(tx, binding))
+  )
     throw new TeamTaskPluginConflict();
   // Guest preference was verified outside PG against this monotonic seqlock
   // version. Any committed in-process Team toggle invalidates preferenceRevision.
@@ -97,15 +103,11 @@ async function lockTeamDelegationGrant(
   )
     throw denied();
   if (lockHost) await lockHost();
-  const sender = await readCurrentPersonVmWakeEmployee(
-    tx,
-    binding,
-    binding.employeeInstanceId,
-    'dispatch',
-  );
-  if (sender?.workspaceId !== binding.workspaceId) throw denied();
-  await assertDEntryA2WriteOpen(tx, binding);
-  if ((await readTeamTaskPluginGrant(tx, binding, true)) !== grantEpoch)
+  await assertDEntryA2WriteOpen(tx, binding, {
+    pinRoot: true,
+    publication: 'dispatch',
+  });
+  if (!(await matchesDEntryTeamAuthorization(tx, binding, authorization, true)))
     throw denied();
 }
 
@@ -122,7 +124,7 @@ export function withAccountTeamDelegationAuthority<T>(
     callId: string;
     messageId: string;
     grantEpoch: string;
-    preferenceRevision: number;
+    preferenceRevision?: number;
     history?: AccountTeamToolHistory;
   },
   signal: AbortSignal,
@@ -135,6 +137,11 @@ export function withAccountTeamDelegationAuthority<T>(
   ) => Promise<T>,
 ) {
   const { host, id, callId, messageId, grantEpoch, preferenceRevision } = input;
+  const authorization: DEntryTeamReturnAuthorization =
+    preferenceRevision === undefined
+      ? { kind: 'built-in', grantEpoch }
+      : { grantEpoch, preferenceRevision };
+
   const requireGrant = async (
     tx: EmployeeInboxTransaction,
     binding: DEntryEmployeeSessionBinding,
@@ -147,7 +154,7 @@ export function withAccountTeamDelegationAuthority<T>(
     await lockTeamDelegationGrant(
       tx,
       binding,
-      grantEpoch,
+      authorization,
       verifiedPreferenceVersion,
       pinnedHost
         ? undefined
@@ -182,9 +189,14 @@ export function withAccountTeamDelegationAuthority<T>(
       await tx`set local statement_timeout = '1500ms'`;
       await assertDEntryAccountHostWriter(tx, host, true);
       const [running] = await tx<
-        { id: string; input: Record<string, unknown> }[]
+        {
+          id: string;
+          requestId: string;
+          loginSessionId: string | null;
+          input: Record<string, unknown>;
+        }[]
       >`
-        select id,input from allrice_d_entry_task_queue
+        select id,input,request_id as "requestId",login_session_id as "loginSessionId" from allrice_d_entry_task_queue
         where person_id=${host.personId} and organization_id=${host.organizationId}
           and vm_id=${host.vmId} and native_session_id=${id} and source='prompt'
           and native_message_id=${messageId}
@@ -202,14 +214,19 @@ export function withAccountTeamDelegationAuthority<T>(
       const proof = { runId: running.id, nativeSessionId: id, callId };
       const current = await requireDEntryDelegationIssuer(tx, host, proof);
       const issuerLoginId = current.context.sessionId;
-      if (!issuerLoginId) throw denied();
+      if (!issuerLoginId || issuerLoginId !== running.loginSessionId)
+        throw denied();
+      const builtIn =
+        authorization.kind === 'built-in' &&
+        readBuiltInDelegationEvidence(running.input, current.binding, running);
+      if (authorization.kind === 'built-in' && !builtIn) throw denied();
       await requireGrant(tx, current.binding, issuerLoginId, undefined, {
         signal,
       });
-      return { ...current, proof, issuerLoginId, intent };
+      return { ...current, proof, issuerLoginId, intent, builtIn };
     })
     .then(async (issuer) => {
-      if (issuer.intent)
+      if (issuer.builtIn || issuer.intent)
         return issue(issuer, (tx, binding, pinnedHost) =>
           requireGrant(
             tx,
@@ -219,7 +236,7 @@ export function withAccountTeamDelegationAuthority<T>(
             pinnedHost,
           ),
         );
-      if (!readPreference) throw denied();
+      if (!readPreference || preferenceRevision === undefined) throw denied();
       // Legacy authority adapter for callers that already issued the original
       // delegation. The account Guest entry requires a Host-admitted intent.
       // Read the Guest preference strictly outside PostgreSQL so no PG tx or
@@ -295,6 +312,7 @@ export async function readAccountDelegationStatus(
         from allrice_d_entry_task_queue q
         where q.id=${id} and q.source='delegation' and q.vm_id=${host.vmId}
           and q.organization_id=${host.organizationId} and q.person_id=${host.personId}
+          and ${currentDEntryDelegationEvidence(tx, host)}
         ${forTeamReturn ? tx`` : tx`for share`}`;
     if (!row) throw denied();
     const proof = DEntryDelegationOriginSchema.parse(row.input.delegation);
@@ -463,9 +481,10 @@ export async function readAccountDelegationStatuses(
         }[]
       >`select id,state,workspace_id,employee_instance_id,thread_id,native_session_id,
           request_id,native_message_id,input->'delegation' as delegation
-        from allrice_d_entry_task_queue
+        from allrice_d_entry_task_queue q
         where id=any(${ids}::uuid[]) and source='delegation' and vm_id=${host.vmId}
-          and organization_id=${host.organizationId} and person_id=${host.personId}`;
+          and organization_id=${host.organizationId} and person_id=${host.personId}
+          and ${currentDEntryDelegationEvidence(tx, host)}`;
       if (!tasks.length) return [];
       const issuers = new Map(
         tasks.map((task) => [
@@ -697,6 +716,7 @@ export async function resolveAccountTeamReturn(
   const members = delivery.members.filter(
     ({ authorization: proof }) =>
       proof?.grantEpoch === authorization.grantEpoch &&
+      proof.kind === authorization.kind &&
       proof.preferenceRevision === authorization.preferenceRevision,
   );
   const ids = [
@@ -708,11 +728,15 @@ export async function resolveAccountTeamReturn(
     async (tx, active) => {
       await assertHost?.(active, tx);
       if (!(await readContentPrincipal(context, tx))?.writable) return null;
-      const grantEpoch = await readTeamTaskPluginGrant(tx, {
-        ...host,
-        ...delivery,
-      });
-      if (grantEpoch !== authorization.grantEpoch) return null;
+      if (
+        !(await matchesDEntryTeamAuthorization(
+          tx,
+          { ...host, ...delivery },
+          authorization,
+        ))
+      )
+        return null;
+      const grantEpoch = authorization.grantEpoch;
       const { allowedIds, frozenIds } =
         await readDEntryActiveDelegationSessions(tx, host, ids, active);
       if (frozenIds.length) throw new DEntryA2WriteFrozenError();
@@ -730,6 +754,7 @@ export async function resolveAccountTeamReturn(
   );
   const confirmPreference = async (checking: AbortSignal) => {
     checking.throwIfAborted();
+    if (authorization.kind === 'built-in') return true;
     const admitted = delivery.admittedTeamIntent;
     return admitted
       ? admitted.enabled &&
@@ -995,7 +1020,9 @@ export function runAccountTeamDelegation(
             delegation: issuer.proof,
             teamReturnAuthorization: {
               grantEpoch: input.grantEpoch,
-              preferenceRevision: input.preferenceRevision,
+              ...(input.preferenceRevision === undefined
+                ? { kind: 'built-in' as const }
+                : { preferenceRevision: input.preferenceRevision }),
             },
             request: {
               sessionId: root.nativeSessionId,
@@ -1008,14 +1035,11 @@ export function runAccountTeamDelegation(
         signal,
         async (tx, binding) => {
           await requireGrant(tx, binding);
-          const recipient = await readCurrentPersonVmWakeEmployee(
-            tx,
-            host,
-            root.employeeInstanceId,
-            'dispatch',
-          );
-          if (recipient?.workspaceId !== root.workspaceId) throw denied();
-          await assertDEntryA2WriteOpen(tx, root);
+          await assertDEntryA2WriteOpen(tx, root, {
+            pinRoot: true,
+            publication: 'dispatch',
+            signal,
+          });
         },
       );
       return { delegationId: task.id, state: task.state };
@@ -1033,7 +1057,7 @@ export function createAccountHostDelegate(
     callId: string,
     messageId: string,
     grantEpoch: string,
-    preferenceRevision: number,
+    preferenceRevision: number | undefined,
     request: z.infer<typeof DEntryDelegationToolInputSchema>,
     signal: AbortSignal,
     history?: AccountTeamToolHistory,

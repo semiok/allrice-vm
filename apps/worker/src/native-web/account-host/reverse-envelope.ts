@@ -344,13 +344,6 @@ export function createAccountHostReverseService(
             entry.stop.signal,
           ]);
           const checking = checkingLink.signal;
-          const lockedPreference =
-            body.command === 'read-ant-collab-grant' &&
-            !body.args.forExecution &&
-            entry.teamPreferenceWrites &&
-            [...entry.teamPreferenceWrites].some(
-              ({ rootId }) => rootId === body.args.id,
-            );
           const authorize = () =>
             awaitAccountAuthorityRead(
               checking,
@@ -365,9 +358,7 @@ export function createAccountHostReverseService(
                 !accountVmShortReadPoolBusy(error) &&
                 accountAuthorityTemporarilyUnavailable(error),
             );
-          return await (lockedPreference
-            ? PostgresPersonVmStore.withDedicatedReads(authorize)
-            : authorize());
+          return authorize();
         };
         const assertAttached = async (active: AbortSignal) => {
           active.throwIfAborted();

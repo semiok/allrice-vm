@@ -214,26 +214,11 @@ const inlineImagePrompt = z
   })
   .passthrough();
 
-export const accountAntCollabStateSchema = z.strictObject({
-  enabled: z.boolean(),
-  revision: z.int().nonnegative(),
-  grantEpoch: z.uuid(),
+export const accountTeamAccessEndpoint = 'allrice-delegation/access';
+export const accountTeamAccessSchema = z.strictObject({
+  epoch: z.uuid().nullable(),
 });
-export type AccountAntCollabState = z.infer<typeof accountAntCollabStateSchema>;
-
-export const accountAntCollabRootProofSchema = z.base64url().length(43);
-export const accountAntCollabViewStateSchema =
-  accountAntCollabStateSchema.extend({
-    rootProof: accountAntCollabRootProofSchema,
-  });
-export type AccountAntCollabViewState = z.infer<
-  typeof accountAntCollabViewStateSchema
->;
-
-export const accountAntCollabEndpointSchema = z.enum([
-  'allrice-ant-collab/read',
-  'allrice-ant-collab/set',
-]);
+export type AccountTeamAccess = z.infer<typeof accountTeamAccessSchema>;
 
 export const accountModelSelectionRevisionHeader =
   'x-allrice-model-selection-revision';
@@ -262,7 +247,7 @@ export type AccountDraftModelCatalog = z.infer<
 >;
 
 export const accountRpcEndpointSchema = z.union([
-  accountAntCollabEndpointSchema,
+  z.literal(accountTeamAccessEndpoint),
   z.literal(accountDraftModelCatalogEndpoint),
   DEntryPageUnarySchema,
 ]);
@@ -278,7 +263,6 @@ export const accountRpcSchema = z
     endpoint: accountRpcEndpointSchema,
     teamThreadId: UuidSchema.optional(),
     promptReceipt: z.strictObject({ taskId: UuidSchema.optional() }).optional(),
-    draftTeam: accountAntCollabStateSchema.optional(),
     draftModel: DEntryDraftModelSchema.optional(),
     envelope: z.string().max(accountPromptMaxEnvelopeBytes),
   })
@@ -287,8 +271,8 @@ export const accountRpcSchema = z
       promptReceipt === undefined || endpoint === 'session/prompt',
   )
   .refine(
-    ({ endpoint, promptReceipt, draftTeam, draftModel }) =>
-      (draftTeam === undefined && draftModel === undefined) ||
+    ({ endpoint, promptReceipt, draftModel }) =>
+      draftModel === undefined ||
       (endpoint === 'session/prompt' && !promptReceipt),
   )
   .refine(

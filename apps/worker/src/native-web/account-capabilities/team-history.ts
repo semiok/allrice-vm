@@ -36,7 +36,7 @@ export type AccountHistoryClaims = {
 
 export type TeamHistoryReturn = {
   runId: string;
-  preferenceRevision: number;
+  preferenceRevision?: number;
   memberIds: string[];
 };
 
@@ -212,8 +212,10 @@ function readClaims(value: unknown): AccountHistoryClaims | undefined {
     >;
     return (
       typeof runId === 'string' &&
-      typeof preferenceRevision === 'number' &&
-      Number.isSafeInteger(preferenceRevision) &&
+      (preferenceRevision === undefined ||
+        (typeof preferenceRevision === 'number' &&
+          Number.isSafeInteger(preferenceRevision) &&
+          preferenceRevision >= 0)) &&
       Array.isArray(memberIds) &&
       memberIds.every((id) => typeof id === 'string')
     );

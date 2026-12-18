@@ -5,6 +5,7 @@ import {
   DEntryTeamReturnAuthorizationSchema,
   EmployeeAccentColorSchema,
   readDEntryAdmittedTeamIntent,
+  readBuiltInDelegationEvidence,
   selectDEntryGeneration,
   type DEntryAccountDirectory,
   type DEntryAccountHostKey,
@@ -20,8 +21,15 @@ import type { DEntryAccountPublicationSource } from './d-entry-account-publicati
 import { readContentPrincipal } from './content-maintenance.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
-import { DEntryA2WriteFrozenError } from './d-entry-a2-write-revocation.ts';
-import { readTeamTaskPluginGrant } from './team-task-plugin.ts';
+import {
+  DEntryA2WriteFrozenError,
+  lockDEntryA2WriteScopes,
+} from './d-entry-a2-write-revocation.ts';
+import {
+  matchesDEntryTeamAuthorization,
+  readDEntryTeamAccess,
+  teamTaskPluginSettingKey,
+} from './team-task-plugin.ts';
 import {
   assertDEntryAccountHostWriter,
   withDEntryAccountReadPublication,
@@ -71,17 +79,26 @@ export async function assertDEntryMemberDelegationGrant(
   const [lead] = await tx<
     {
       input: Record<string, unknown>;
+      requestId: string;
+      state: DEntryTaskQueueState;
       workspaceId: string;
       employeeInstanceId: string;
+      employeeId: string;
     }[]
   >`
-    select q.input,q.workspace_id as "workspaceId",q.employee_instance_id as "employeeInstanceId"
+    select q.input,q.request_id as "requestId",q.state,q.workspace_id as "workspaceId",
+      q.employee_instance_id as "employeeInstanceId",a.employee_id as "employeeId"
     from allrice_d_entry_task_queue q
     join allrice_d_entry_employee_sessions s on s.vm_id=q.vm_id
       and s.native_session_id=q.native_session_id and s.thread_id=q.thread_id
       and s.person_id=q.person_id and s.organization_id=q.organization_id
       and s.workspace_id=q.workspace_id and s.employee_instance_id=q.employee_instance_id
       and s.parent_native_session_id is null
+    join allrice_chat_sessions thread on thread.id=q.thread_id
+      and thread.owner_id=q.person_id and thread.organization_id=q.organization_id
+      and thread.workspace_id=q.workspace_id and thread.employee_instance_id=q.employee_instance_id
+      and thread.archived_at is null and thread.visibility='private'
+      and thread.execution_generation='4.0'
     join allrice_employee_instances i on i.id=q.employee_instance_id
       and i.owner_id=q.person_id and i.organization_id=q.organization_id
       and i.workspace_id=q.workspace_id and i.archived_at is null
@@ -93,9 +110,16 @@ export async function assertDEntryMemberDelegationGrant(
     where q.id=${runId} and q.source='prompt'
       and q.person_id=${personId} and q.organization_id=${organizationId} and q.vm_id=${vmId}
       and q.native_session_id=${nativeSessionId} and q.login_session_id=${loginSessionId}
-    for share of q,s,i,a,e nowait`;
+    for share of q,s,thread,i,a,e nowait`;
   if (!lead) return deny();
   const { workspaceId, employeeInstanceId } = lead;
+  const deployments = await tx<{ active: boolean }[]>`
+    select d.active from allrice_platform_employee_tenant_assignments d
+    join allrice_employee_assignments a on a.employee_id=d.tenant_employee_id
+      and a.organization_id=d.organization_id and a.workspace_id=d.workspace_id
+    join allrice_employee_instances i on i.assignment_id=a.id
+    where i.id=${employeeInstanceId} order by d.id for share of d nowait`;
+  if (deployments.some(({ active }) => !active)) return deny();
   if (
     workspaceId !== recipient.workspaceId &&
     !(
@@ -112,20 +136,49 @@ export async function assertDEntryMemberDelegationGrant(
     )?.writable
   )
     return deny();
-  const intent = readDEntryAdmittedTeamIntent(lead.input, nativeSessionId);
+  // The revoker may have committed only a freeze before releasing its row
+  // locks. Pin its write scopes and recheck freezes on a fresh snapshot.
+  await lockDEntryA2WriteScopes(
+    tx,
+    { personId, organizationId, workspaceId, employeeInstanceId },
+    lead.employeeId,
+  );
+  const [frozen] = await tx`select 1 from allrice_employee_instances i
+    join allrice_employee_assignments a on a.id=i.assignment_id
+    where i.id=${employeeInstanceId} and not ${delegationA2Open(tx)}`;
+  if (frozen) throw new DEntryA2WriteFrozenError();
+  if (proof.data.kind === 'built-in') {
+    const origin = await readDEntryEmployeeSessionOrigin(
+      { personId, organizationId, vmId, nativeSessionId },
+      tx,
+    );
+    if (
+      !origin ||
+      lead.state === 'cancelled' ||
+      !readBuiltInDelegationEvidence(lead.input, origin.binding, {
+        id: runId,
+        requestId: lead.requestId,
+        loginSessionId,
+      })
+    )
+      return deny();
+  } else {
+    const intent = readDEntryAdmittedTeamIntent(lead.input, nativeSessionId);
+    if (
+      intent &&
+      (!intent.enabled ||
+        intent.grantEpoch !== proof.data.grantEpoch ||
+        intent.preferenceRevision !== proof.data.preferenceRevision)
+    )
+      return deny();
+  }
   if (
-    intent &&
-    (!intent.enabled ||
-      intent.grantEpoch !== proof.data.grantEpoch ||
-      intent.preferenceRevision !== proof.data.preferenceRevision)
-  )
-    return deny();
-  if (
-    (await readTeamTaskPluginGrant(
+    !(await matchesDEntryTeamAuthorization(
       tx,
       { personId, organizationId, workspaceId, employeeInstanceId },
+      proof.data,
       true,
-    )) !== proof.data.grantEpoch
+    ))
   )
     return deny();
 }
@@ -323,7 +376,7 @@ export type DEntryDelegationReadRoot = {
 };
 
 /** Uses the instance (i) and assignment (a) in the caller's authorized projection. */
-function delegationA2Open(tx: TransactionSql) {
+function delegationA2Open(tx: Sql | TransactionSql) {
   return tx`not exists (
     select from allrice_d_entry_a2_revocation_freezes f
     where f.organization_id=i.organization_id and (
@@ -768,6 +821,56 @@ export async function readDEntryActiveDelegationSessions(
   return { allowedIds, frozenIds };
 }
 
+/** The caller has already scoped q to the account. Leave pre-proof links on
+ * their original current-participant path. A recorded grant is never replaced
+ * by the built-in capability when interpreting a historical member. */
+export function currentDEntryDelegationEvidence(
+  tx: TransactionSql,
+  scope: Pick<DEntryAccountHostKey, 'organizationId' | 'personId'>,
+) {
+  return tx`(
+    not (q.input ? 'teamReturnAuthorization')
+    or exists (
+      select 1 from allrice_d_entry_task_queue issuer
+      where issuer.id=case when pg_input_is_valid(q.input->'delegation'->>'runId','uuid')
+        then (q.input->'delegation'->>'runId')::uuid end
+        and issuer.source='prompt' and issuer.person_id=q.person_id
+        and issuer.organization_id=q.organization_id and issuer.vm_id=q.vm_id
+        and issuer.login_session_id=q.login_session_id
+        and issuer.native_session_id=q.input->'delegation'->>'nativeSessionId'
+        and issuer.employee_instance_id<>q.employee_instance_id
+        and issuer.native_message_id is not null
+        and (
+          (q.input->'teamReturnAuthorization'->>'kind'='built-in'
+            and issuer.input->'builtInDelegation'->>'kind'='built-in'
+            and issuer.input->'builtInDelegation'->>'taskId'=issuer.id::text
+            and issuer.input->'builtInDelegation'->>'loginSessionId'=issuer.login_session_id::text
+            and issuer.input->'builtInDelegation'->>'requestId'=issuer.request_id
+            and issuer.input->'builtInDelegation'->'binding'->>'nativeSessionId'=issuer.native_session_id
+            and issuer.input->'builtInDelegation'->'binding'->>'threadId'=issuer.thread_id::text)
+          or (not (issuer.input ? 'builtInDelegation')
+            and q.input->'teamReturnAuthorization'->>'kind' is null
+            and (not (issuer.input ? 'admittedTeamIntent') or (
+              issuer.input->'admittedTeamIntent'->>'enabled'='true'
+              and issuer.input->'admittedTeamIntent'->>'rootSessionId'=issuer.native_session_id
+              and issuer.input->'admittedTeamIntent'->>'grantEpoch'=q.input->'teamReturnAuthorization'->>'grantEpoch'
+              and issuer.input->'admittedTeamIntent'->>'preferenceRevision'=q.input->'teamReturnAuthorization'->>'preferenceRevision'
+            ))
+            and exists (
+              select 1 from allrice_settings plugin where plugin.scope_type='user'
+                and plugin.scope_id=${scope.personId} and plugin.key=${teamTaskPluginSettingKey(scope)}
+                and plugin.value->>'installed'='true'
+                and plugin.value->'grants' @> jsonb_build_array(jsonb_build_object(
+                  'workspaceId',issuer.workspace_id, 'employeeInstanceId',issuer.employee_instance_id,
+                  'epoch',q.input->'teamReturnAuthorization'->>'grantEpoch'
+                ))
+            )
+          )
+        )
+    )
+  )`;
+}
+
 /** Verify in one O(1) query that a selected colleague root was genuinely
  * delegated from the claimed lead session within the same account Host. */
 export async function hasDEntryDelegationLink(
@@ -794,6 +897,7 @@ export async function hasDEntryDelegationLink(
       and q.organization_id=${scope.organizationId}
       and q.input->>'teamReturnToLead' is distinct from 'true'
       and q.input->'delegation'->>'nativeSessionId'=${leadNativeSessionId}
+      and ${currentDEntryDelegationEvidence(tx, scope)}
     limit 1`;
   return Boolean(row);
 }
@@ -832,9 +936,11 @@ export async function readDEntryDelegationTeamMembers(
     targetThreadId?: string | undefined;
     firstTaskId?: string;
     cancellationLoginId?: string | undefined;
+    legacyLead?: { workspaceId: string; employeeInstanceId: string };
   } = {},
   check?: () => void,
 ) {
+  const { legacyLead } = options;
   const query = tx<
     (ParticipantRow & {
       id: string;
@@ -842,8 +948,14 @@ export async function readDEntryDelegationTeamMembers(
       description: string;
       canCancel: boolean;
       origin: DEntryEmployeeOriginRow;
+      preProof: boolean;
+      legacyGrantEpoch: string | null;
     })[]
-  >`select q.id,q.state,${participantColumns(tx)},${participantOrigin(tx)} as origin,
+  >`select q.id,q.state,
+      not (q.input ? 'teamReturnAuthorization') as "preProof",
+      case when q.input->'teamReturnAuthorization'->>'kind' is null
+        then q.input->'teamReturnAuthorization'->>'grantEpoch' end as "legacyGrantEpoch",
+      ${participantColumns(tx)},${participantOrigin(tx)} as origin,
       ${
         options.cancellationLoginId
           ? tx`q.login_session_id=${options.cancellationLoginId}
@@ -872,6 +984,21 @@ export async function readDEntryDelegationTeamMembers(
     where q.person_id=${host.personId} and q.organization_id=${host.organizationId} and q.vm_id=${host.vmId}
       and q.source='delegation' and q.input->>'teamReturnToLead' is distinct from 'true'
       and q.input->'delegation'->>'nativeSessionId'=${leadNativeSessionId}
+      and ${currentDEntryDelegationEvidence(tx, host)}
+      ${
+        legacyLead
+          ? tx`and (q.input ? 'teamReturnAuthorization' or exists (
+              select 1 from allrice_settings plugin
+              where plugin.scope_type='user' and plugin.scope_id=${host.personId}
+                and plugin.key=${teamTaskPluginSettingKey(host)}
+                and plugin.value->>'installed'='true'
+                and plugin.value->'grants' @> jsonb_build_array(jsonb_build_object(
+                  'workspaceId',${legacyLead.workspaceId}::text,
+                  'employeeInstanceId',${legacyLead.employeeInstanceId}::text
+                ))
+            ))`
+          : tx``
+      }
       and ${currentParticipant(tx, host)} and coalesce(i.profile->>'name',v.name) is not null
       ${options.targetThreadId ? tx`and q.thread_id=${options.targetThreadId}` : tx``}
       ${
@@ -884,11 +1011,21 @@ export async function readDEntryDelegationTeamMembers(
       }
     order by q.position desc`;
   const tasks: DEntryDelegationTeam['tasks'] = [];
+  const legacyEpochs = new Set<string>();
+  let hasPreProof = false;
   const pages = options.targetThreadId ? [await query] : query.cursor(64);
   for await (const page of pages) {
     check?.();
-    for (const { canCancel, origin, ...row } of page) {
+    for (const {
+      canCancel,
+      origin,
+      preProof,
+      legacyGrantEpoch,
+      ...row
+    } of page) {
       if (!hasCompatibleDelegationOrigin(origin)) continue;
+      hasPreProof ||= preProof;
+      if (legacyGrantEpoch) legacyEpochs.add(legacyGrantEpoch);
       tasks.push({
         ...participantView(row),
         description: row.description.slice(0, 1000),
@@ -896,7 +1033,7 @@ export async function readDEntryDelegationTeamMembers(
       });
     }
   }
-  return tasks;
+  return { tasks, legacyEpochs, hasPreProof };
 }
 
 /** A task's model Run uses the queue id. Aggregate after the board has applied
@@ -1076,27 +1213,23 @@ export async function readDEntryDelegationTeam(
       );
       if (!principal?.writable) throw deny();
       const [delegated] = await tx<{ issuer: unknown }[]>`
-      select input->'delegation' as issuer from allrice_d_entry_task_queue
+      select input->'delegation' as issuer from allrice_d_entry_task_queue q
       where source='delegation' and thread_id=${selected.threadId}
         and native_session_id=${selected.nativeSessionId}
         and vm_id=${host.vmId} and person_id=${host.personId} and organization_id=${host.organizationId}
         and input->>'teamReturnToLead' is distinct from 'true'
+        and ${currentDEntryDelegationEvidence(tx, host)}
       order by position limit 1`;
-      // Published delegation roots retain a history link. The ordinary source
-      // root requires the employee's current application plugin grant.
-      if (
-        !delegated &&
-        !(await readTeamTaskPluginGrant(
-          tx,
-          {
-            ...selected,
-            organizationId: host.organizationId,
-            personId: host.personId,
-          },
-          read?.write !== undefined,
-        ))
-      )
-        throw deny();
+      // A receiving root retains its original link. A lead without a
+      // legacy grant can only present members admitted by the built-in path.
+      const access = delegated
+        ? undefined
+        : await readDEntryTeamAccess(
+            tx,
+            { ...host, ...selected },
+            Boolean(read?.write),
+          );
+      if (access && !access.available && !access.history) throw deny();
       const [upstream] = delegated
         ? await tx<
             Root[]
@@ -1128,13 +1261,14 @@ export async function readDEntryDelegationTeam(
       const lead = DEntryDelegationTeamSchema.shape.lead
         .strip()
         .parse(leadRootView);
-      const tasks = await readDEntryDelegationTeamMembers(
+      const { tasks } = await readDEntryDelegationTeamMembers(
         tx,
         host,
         lead.nativeSessionId,
         {
           targetThreadId: read?.targetThreadId,
           cancellationLoginId: delegated ? undefined : context.sessionId,
+          ...(!delegated && { legacyLead: selected }),
         },
         check,
       );

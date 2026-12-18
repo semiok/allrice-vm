@@ -119,7 +119,7 @@ window.__ModuleLoader__.load({
         off();
         events.push('committed');
         // Exercise #224 at the earliest actual publication of B's selection.
-        void workbench.antCollab(target, undefined, selected.signal).then(
+        void workbench.readTeamAccess(target, selected.signal).then(
           () => events.push('team:ok'),
           (error) => events.push(String(error)),
         );
