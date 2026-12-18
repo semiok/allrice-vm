@@ -184,12 +184,11 @@ export async function withResignCatalog<T>(
       status,active_config,network_slot,ephemeral,creation_state FROM sandbox`);
     const read = () => {
       const rows = readRows.all();
-      const selected = rows.find((row) => row.name === name);
-      const alternate = name.endsWith('-web')
-        ? name.slice(0, -4)
-        : name + '-web';
+      const [selected, duplicate] = rows.filter((row) => row.name === name);
+      const alternate = name.endsWith('-web') ? name.slice(0, -4) : null;
       if (
         !selected ||
+        duplicate ||
         typeof selected.id !== 'number' ||
         rows.some(
           (row) =>

@@ -252,8 +252,19 @@ stop_release_web() {
   WEB_STOPPED=1
 }
 
+wait_for_worker_bootout() { # plist release port
+  local i status
+  for i in $(seq 1 5); do
+    status=$(job_state "$WORKER_LABEL" "$1" "$2") || return 1
+    [ "$status" != gone ] || break
+    [ "$status" = loaded ] || return 1
+    sleep 1
+  done
+  [ "$status" = gone ] && port_closed "$3"
+}
+
 stop_release_worker() {
-  local plist rel port process boot receipt count target status i pid expire owner
+  local plist rel port process boot receipt count target pid expire owner
   local mode=${1:-release}
   plist=$(dev_plist worker) || return 1
   rel=$(release_of "$plist") || return 1
@@ -308,7 +319,7 @@ PYTHON
       [ "$(vm_upgrade_candidates)" = 0 ] && port_closed "$port" &&
         [ "$(job_state "$WORKER_LABEL" "$plist" "$rel")" = loaded ] || return 1
       "$M1_LAUNCHCTL" bootout "gui/$M1_UID/$WORKER_LABEL" || return 1
-      [ "$(job_state "$WORKER_LABEL" "$plist" "$rel")" = gone ] && port_closed "$port"
+      wait_for_worker_bootout "$plist" "$rel" "$port"
       return
     fi
     # Resume a previously acknowledged graceful shutdown that ended before
@@ -405,13 +416,7 @@ sys.exit(not (isinstance(keep, dict) and list(keep) == ["SuccessfulExit"] and ke
   fi
   RELEASE_STOP_ATTEMPTED=1; RELEASE_STOP_UNCONFIRMED=""
   "$M1_LAUNCHCTL" bootout "$target" || return 1
-  for i in $(seq 1 5); do
-    status=$(job_state "$WORKER_LABEL" "$plist" "$rel") || return 1
-    [ "$status" != gone ] || break
-    [ "$status" = loaded ] || return 1
-    sleep 1
-  done
-  [ "$status" = gone ] && port_closed "$port" || return 1
+  wait_for_worker_bootout "$plist" "$rel" "$port" || return 1
   say "Person VM drain consumed: $receipt"
   log_deploy kind person-vm-drain receipt "$receipt" log "$BLOG"
 }
@@ -687,15 +692,21 @@ print(op)' "$INFLIGHT/person-vm-resign.json" "$rel" "$prev") || return 1
   if [ "$restored_pair" = 0 ] &&
     { [ "$phase" = switching ] || [ "$mode" = release ] || [ "$managed" = 1 ]; }; then
     local art; art=$(penv "$INFLIGHT/worker.plist" ALLRICE_DSH_NATIVE_ARTIFACT_ID) || return 1
-    local capture="" capture_digest="" restored
+    local capture="" capture_digest="" restored recovery=restored allow_no_write=""
     if [ "$managed" = 1 ]; then
       park_plists || return 1
-      if ! restored=$(run_managed_resign rollback); then
+      if [ "$mode" = restore ] && [ "$phase" = resigning ]; then allow_no_write=yes; fi
+      if ! restored=$(run_managed_resign rollback "$allow_no_write"); then
         refuse_restore restore-person-vm-resign "$prev" "$restored"; return 1
       fi
-      read -r capture_digest capture <<<"$restored"
+      read -r recovery capture_digest capture <<<"$restored"
+      case "$recovery" in
+        restored) ;;
+        untouched) [ "$allow_no_write" = yes ] && [ -z "$capture" ] && [ -z "$capture_digest" ] || return 1 ;;
+        *) return 1 ;;
+      esac
     fi
-    if ! why=$(check_stopped_native "$rel" "$prev" "$art" "$capture" "$capture_digest"); then
+    if [ "$recovery" = "restored" ] && ! why=$(check_stopped_native "$rel" "$prev" "$art" "$capture" "$capture_digest"); then
       if [ -n "$capture" ]; then rm -f -- "$capture"; fi
       refuse_restore restore-native-retention "$prev" "$why"; return 1
     fi
@@ -859,8 +870,11 @@ finally:
 PYTHON
 }
 
-run_managed_resign() { # apply | rollback, after stop_both and while holding deploy lock
-  local action=$1 log=$BLOG target out rel sha art operation
+run_managed_resign() { # apply | rollback [allow no-write restore], under deploy lock
+  local action=$1 no_write=${2:-} log=$BLOG target out rel sha art operation cli_args=()
+  if [ "$action" = rollback ] && [ "$no_write" = yes ]; then
+    cli_args=(--allow-no-write-restore=yes)
+  fi
   if [ -z "$log" ]; then
     mkdir -p "$STATE/deploy-logs" || return 1
     log="$STATE/deploy-logs/recover-$(date +%Y%m%d-%H%M%S).log"
@@ -874,7 +888,7 @@ print(d["root"], d["sha"], d["artifactId"], d["operationId"], sep="\n")' "$INFLI
     port_closed "$(web_port)" && port_closed "$(worker_port)" || return 1
   if ! out=$(cd "$rel" && "$BIN/with-env" worker env ALLRICE_NATIVE_RETENTION_PHASE=stopped \
       ALLRICE_DSH_NATIVE_ARTIFACT_ID="$art" ALLRICE_DSH_CORDIS_CONFIG="$rel/apps/worker/dsh/allrice-restricted.cordis.yml" \
-      node scripts/dev-release/verify-native-retention.mjs --root="$rel" --release-sha="$sha" --resign="$action" 2>>"$log"); then
+      node scripts/dev-release/verify-native-retention.mjs --root="$rel" --release-sha="$sha" --resign="$action" ${cli_args[@]+"${cli_args[@]}"} 2>>"$log"); then
     echo "managed Person VM $action failed; evidence: $log"
     return 1
   fi
@@ -882,17 +896,23 @@ print(d["root"], d["sha"], d["artifactId"], d["operationId"], sep="\n")' "$INFLI
   tail -1 <<<"$out" | "$M1_PY" -c '
 import json,re,sys
 d=json.load(sys.stdin)
-assert d["phase"]=="stopped" and d["operationId"]==sys.argv[2]
+assert d["phase"]=="stopped" and d["operationId"]==sys.argv[2] and d["releaseSha"]==sys.argv[3]
 if sys.argv[1]=="apply":
-    assert d["verified"] is True and d["releaseSha"]==sys.argv[3]
+    assert d["verified"] is True
 else:
     assert d["rolledBack"] is True
     cap=d["capture"]
-    if cap:
+    assert type(d["writesAuthorized"]) is bool and type(d["rollbackReadOnly"]) is bool
+    if d["rollbackReadOnly"]:
+        assert sys.argv[4]=="yes" and d["writesAuthorized"] is False and cap is None and d["restoredVmCount"]==0
+        print("untouched")
+    elif cap:
         assert re.fullmatch("sha256:[a-f0-9]{64}",cap["sha256"])
         assert cap["path"].startswith("/") and cap["path"].endswith("/.resign-rollback-"+sys.argv[2]+".json")
-        print(cap["sha256"],cap["path"])
-' "$action" "$operation" "$sha" || return 1
+        print("restored",cap["sha256"],cap["path"])
+    else:
+        print("restored")
+' "$action" "$operation" "$sha" "$no_write" || return 1
   log_deploy kind person-vm-resign action "$action" operationId "$operation" sha "$sha" log "$log"
 }
 

@@ -166,8 +166,11 @@ async function setup() {
     async assertStopped() {
       if (!stopped) throw Error('writer open');
     },
+    async readNativeName() {
+      return nativeName;
+    },
     async readStorage() {
-      return { nativeName, storageDigest, workDigest };
+      return { storageDigest, workDigest };
     },
     original: {
       controlsHost: '',
@@ -344,4 +347,31 @@ it('rolls back an unchanged native journal after the guest updated other filesys
     status: 'original',
   });
   expect(await readFile(f.path)).toEqual(f.raw);
+});
+
+it('confirms an untouched original without comparing live journals to a pre-stop capture', async () => {
+  const f = await setup();
+  const request = {
+    ...f.request,
+    async readStorage(): Promise<never> {
+      throw Error('pre-stop capture is stale');
+    },
+  };
+  await expect(f.runner.inspectOriginal(request)).resolves.toMatchObject({
+    status: 'original',
+  });
+  await writeFile(f.backup + '.seal.tmp', 'interrupted');
+  await expect(f.runner.inspectOriginal(request)).rejects.toThrow(
+    'vm_resign_unexpected_receipt',
+  );
+  expect(f.writableMounts()).toBe(0);
+  expect(await readFile(f.path)).toEqual(f.raw);
+});
+
+it('rejects a non-UUID operation before reaching the mount adapter', async () => {
+  const f = await setup();
+  await expect(
+    f.runner.inspectOriginal({ ...f.request, operationId: '../other' }),
+  ).rejects.toThrow('vm_resign_operation_id');
+  expect(f.writableMounts()).toBe(0);
 });

@@ -22,10 +22,14 @@ for (const value of values) {
   options.set(match[1], match[2]);
 }
 const resign = options.get('resign');
+const noWriteRestore = options.get('allow-no-write-restore');
 const allowed = [
   'root',
   'release-sha',
   ...(resign ? ['resign'] : []),
+  ...(noWriteRestore === 'yes' && resign === 'rollback'
+    ? ['allow-no-write-restore']
+    : []),
   ...(resign === 'plan'
     ? ['previous-generation', 'previous-root', 'previous-sha']
     : []),
@@ -249,14 +253,23 @@ try {
     },
   };
   if (resign === 'rollback') {
+    const writesAuthorized = await readWritingCheckpoint(transaction);
+    const rollbackReadOnly =
+      !writesAuthorized &&
+      noWriteRestore === 'yes' &&
+      (await readFile(join(transaction.directory, 'state'), 'utf8')) ===
+        'resigning\n' + transaction.previousSha + '\n';
     const restored = await rollbackPersonVmReleaseResign({
       ...managed,
-      rollbackReadOnly: !(await readWritingCheckpoint(transaction)),
+      rollbackReadOnly,
     });
     console.log(
       JSON.stringify({
         phase,
         rolledBack: true,
+        writesAuthorized,
+        rollbackReadOnly,
+        releaseSha: sha,
         operationId: managed.operationId,
         restoredVmCount: restored.length,
         capture: await publishRestoredCapture(restored, managed.operationId),

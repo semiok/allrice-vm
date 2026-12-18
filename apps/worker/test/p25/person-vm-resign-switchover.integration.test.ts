@@ -14,6 +14,7 @@ import {
   realpath,
   rm,
   symlink,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -224,7 +225,7 @@ for (const lane of ['legacy', 'account'] as const) {
     'switches and rolls back the actual encrypted ' + lane + ' Person VM',
     {
       tags: ['platform:macos', 'manual:ALLRICE_MET309_EXT4_TOOLS', manual],
-      timeout: 480_000,
+      timeout: 720_000,
     },
     async () => {
       const dbFixture = await createRuntimeFixtureDatabase({
@@ -239,7 +240,7 @@ for (const lane of ['legacy', 'account'] as const) {
         await mkdtemp(join(root, 'inputs-')),
       );
       const sql = dbFixture.db;
-      const vmId = randomUUID();
+      const vmId = '0' + randomUUID().slice(1);
       const disk = { vmId, tier: 'warm' as const };
       const diskRoot = join(root, 'disks');
       const keyRoot = join(root, 'keys');
@@ -249,7 +250,7 @@ for (const lane of ['legacy', 'account'] as const) {
         keys: new FilePersonVmKeyStore(keyRoot),
         capacityGiB: 8,
       });
-      const signal = AbortSignal.timeout(450_000);
+      const signal = AbortSignal.timeout(690_000);
       const debugfs = join(ext4Tools!, 'debugfs/debugfs');
       const msb = join(nativeTools!, 'msb');
       const libkrunfw = join(nativeTools!, 'libkrunfw.5.dylib');
@@ -257,18 +258,25 @@ for (const lane of ['legacy', 'account'] as const) {
       const sandbox = 'allrice-' + vmId;
       let mount: string | undefined;
       let nativeMayBeRunning = false;
-      const run = async (args: string[], active = signal) =>
+      const runAt = async (
+        activeVm: string,
+        mounted: string,
+        args: string[],
+        active = signal,
+      ) =>
         (
           await exec(msb, args, {
             signal: active,
             env: {
-              HOME: join(mount!, 'host-home'),
+              HOME: join(mounted, 'host-home'),
               PATH: '/usr/bin:/bin:/usr/sbin:/sbin',
-              MSB_HOME: join(short, vmId),
-              MSB_CONFIG_PATH: join(mount!, 'msb-config.json'),
+              MSB_HOME: join(short, activeVm),
+              MSB_CONFIG_PATH: join(mounted, 'msb-config.json'),
             },
           })
         ).stdout;
+      const run = (args: string[], active = signal) =>
+        runAt(vmId, mount!, args, active);
       const createExt4 = async (path: string, payload: string) => {
         await exec(
           join(ext4Tools!, 'misc/mke2fs'),
@@ -369,19 +377,27 @@ for (const lane of ['legacy', 'account'] as const) {
             plan: 'a'.repeat(64),
           });
         } else {
+          await pinLegacy(binding, target, preset, nativeSessionId);
+        }
+        async function pinLegacy(
+          owner: typeof binding,
+          identity: typeof target,
+          version: typeof preset,
+          sessionId: string,
+        ) {
           const claim = {
             schemaVersion: 1,
             identity: {
-              organizationId: fixture.org,
-              personId: fixture.user,
-              workspaceId: fixture.workspace,
-              threadId: thread.id,
-              employeeInstanceId: employee.id,
-              employeeRevision: employee.revision,
-              employeeVersionId: employee.source.employeeVersionId,
+              organizationId: owner.organizationId,
+              personId: owner.personId,
+              workspaceId: identity.workspaceId,
+              threadId: identity.threadId,
+              employeeInstanceId: identity.employeeInstanceId,
+              employeeRevision: version.employeeRevision,
+              employeeVersionId: version.employeeVersionId,
             },
             host: {
-              binding,
+              binding: owner,
               bindingRef: 'retained-host',
               rosterDigest: 'retained-roster',
             },
@@ -390,9 +406,9 @@ for (const lane of ['legacy', 'account'] as const) {
             birthArtifact: birth,
           };
           await sql`update allrice_chat_sessions set d_entry_native_root_claim=${sql.json(claim)}
-            where id=${thread.id}`;
-          await sql`update allrice_chat_sessions set d_entry_native_root=${sql.json({ ...claim, nativeSessionId })}
-            where id=${thread.id}`;
+            where id=${identity.threadId}`;
+          await sql`update allrice_chat_sessions set d_entry_native_root=${sql.json({ ...claim, nativeSessionId: sessionId })}
+            where id=${identity.threadId}`;
         }
         const readBirth = () =>
           lane === 'account'
@@ -414,42 +430,55 @@ for (const lane of ['legacy', 'account'] as const) {
             : home.slice('/work/'.length),
         );
         const sessions = join(captured, 'sessions');
-        await mkdir(sessions, { recursive: true });
-        const ctx = new Context();
-        try {
-          await ctx.plugin(persistence, { root: sessions }).await();
-          const store = ctx.get('sessionPersistence') as SessionPersistence;
-          await using writer = await store.create({
-            id: SessionId(nativeSessionId),
-            cwd: target.cwd,
-            agentPreset: preset.agentPreset,
-            version: SESSION_FORMAT_VERSION,
-            createdAt: Date.now(),
-            isSeeded: false,
-          });
-          await writer.append([
-            {
-              type: 'agent/inbox/spliced',
-              data: {
-                target: 'next-turn',
-                start: 0,
-                inserted: [
-                  createUserMessage({
-                    content: [
-                      { type: 'text', text: 'Retained before the release' },
-                    ],
-                    source: { kind: 'user' },
-                  }),
-                ],
+        async function seedJournal(
+          directory: string,
+          id: string,
+          cwd: string,
+          agentPreset: string,
+        ) {
+          await mkdir(directory, { recursive: true });
+          const ctx = new Context();
+          try {
+            await ctx.plugin(persistence, { root: directory }).await();
+            const store = ctx.get('sessionPersistence') as SessionPersistence;
+            await using writer = await store.create({
+              id: SessionId(id),
+              cwd,
+              agentPreset,
+              version: SESSION_FORMAT_VERSION,
+              createdAt: Date.now(),
+              isSeeded: false,
+            });
+            await writer.append([
+              {
+                type: 'agent/inbox/spliced',
+                data: {
+                  target: 'next-turn',
+                  start: 0,
+                  inserted: [
+                    createUserMessage({
+                      content: [
+                        { type: 'text', text: 'Retained before the release' },
+                      ],
+                      source: { kind: 'user' },
+                    }),
+                  ],
+                },
+                seq: SessionSeq(0),
+                time: Date.now(),
               },
-              seq: SessionSeq(0),
-              time: Date.now(),
-            },
-          ]);
-          await writer.flush();
-        } finally {
-          await ctx.fiber.dispose();
+            ]);
+            await writer.flush();
+          } finally {
+            await ctx.fiber.dispose();
+          }
         }
+        await seedJournal(
+          sessions,
+          nativeSessionId,
+          target.cwd,
+          preset.agentPreset,
+        );
         const workspace =
           lane === 'account'
             ? join(captured, 'storages/workspace.json')
@@ -589,92 +618,100 @@ for (const lane of ['legacy', 'account'] as const) {
         await writeFile(join(mount, referenceRelative), oldBytes, {
           mode: 0o600,
         });
-        const mountFlags = retainedReadonlyMounts(
-          oldSeal,
-          controls.hostDirectory,
-        ).flatMap(({ type, host, guest, options }) =>
-          type === 'DiskImage'
-            ? [
-                '--mount-disk',
-                `${host}:${guest}:format=raw,fstype=ext4,${options.readonly ? 'ro' : 'rw'}${options.nodev ? ',nodev' : ''}${options.nosuid ? ',nosuid' : ''}`,
-              ]
-            : ['--mount-dir', `${host}:${guest}:ro`],
-        );
-        const cache = join(nativeTools!, 'cache');
-        if (
-          await lstat(cache).then(
-            (stat) => stat.isDirectory(),
-            (error: NodeJS.ErrnoException) => {
-              if (error.code === 'ENOENT') return false;
-              throw error;
-            },
-          )
+        async function createGuest(
+          owner: typeof binding,
+          mounted: string,
+          seal: unknown,
+          send: typeof run,
         ) {
-          await cp(cache, join(mount, 'microsandbox/cache'), {
-            recursive: true,
+          const mountFlags = retainedReadonlyMounts(
+            seal,
+            controls.hostDirectory,
+          ).flatMap(({ type, host, guest, options }) =>
+            type === 'DiskImage'
+              ? [
+                  '--mount-disk',
+                  `${host}:${guest}:format=raw,fstype=ext4,${options.readonly ? 'ro' : 'rw'}${options.nodev ? ',nodev' : ''}${options.nosuid ? ',nosuid' : ''}`,
+                ]
+              : ['--mount-dir', `${host}:${guest}:ro`],
+          );
+          const cache = join(nativeTools!, 'cache');
+          if (
+            await lstat(cache).then(
+              (stat) => stat.isDirectory(),
+              (error: NodeJS.ErrnoException) => {
+                if (error.code === 'ENOENT') return false;
+                throw error;
+              },
+            )
+          ) {
+            await cp(cache, join(mounted, 'microsandbox/cache'), {
+              recursive: true,
+            });
+          } else {
+            await send(['pull', image, '--materialize', 'flat', '--quiet']);
+          }
+          const socket = createServer();
+          await new Promise<void>((resolve, reject) => {
+            socket.once('error', reject);
+            socket.listen(0, '127.0.0.1', resolve);
           });
-        } else {
-          await run(['pull', image, '--materialize', 'flat', '--quiet']);
+          const address = socket.address();
+          if (!address || typeof address === 'string')
+            throw Error('no test port');
+          const hostPort = address.port;
+          await new Promise<void>((resolve, reject) =>
+            socket.close((error) => (error ? reject(error) : resolve())),
+          );
+          const guestPort = 45279;
+          const endpointPath = join(
+            mounted,
+            'microsandbox/allrice-native-web-endpoints.json',
+          );
+          const endpointBytes = JSON.stringify({
+            vmId: owner.vmId,
+            personId: owner.personId,
+            organizationId: owner.organizationId,
+            version: 2,
+            endpoints: [],
+            slots: [{ hostPort, guestPort }],
+            digest: digest(
+              JSON.stringify({
+                personId: owner.personId,
+                organizationId: owner.organizationId,
+                entries: [],
+              }),
+            ),
+          });
+          await writeFile(endpointPath, endpointBytes, { mode: 0o600 });
+          await send([
+            'create',
+            image,
+            '--name',
+            'allrice-' + owner.vmId,
+            '--memory',
+            memoryMiB + 'M',
+            '--max-memory',
+            memoryMiB + 'M',
+            '--cpus',
+            '2',
+            '--max-cpus',
+            '2',
+            '--root-disk',
+            'flat:2G,clone=auto',
+            '--pull',
+            'never',
+            '--net-default',
+            'deny',
+            '--net-rule',
+            'allow:ingress@127.0.0.1/32:tcp:' + guestPort,
+            '-p',
+            `127.0.0.1:${hostPort}:${guestPort}`,
+            ...mountFlags,
+          ]);
         }
-        const socket = createServer();
-        await new Promise<void>((resolve, reject) => {
-          socket.once('error', reject);
-          socket.listen(0, '127.0.0.1', resolve);
-        });
-        const address = socket.address();
-        if (!address || typeof address === 'string')
-          throw Error('no test port');
-        const hostPort = address.port;
-        await new Promise<void>((resolve, reject) =>
-          socket.close((error) => (error ? reject(error) : resolve())),
-        );
-        const guestPort = 45279;
-        const endpointPath = join(
-          mount,
-          'microsandbox/allrice-native-web-endpoints.json',
-        );
-        const endpointBytes = JSON.stringify({
-          vmId,
-          personId: binding.personId,
-          organizationId: binding.organizationId,
-          version: 2,
-          endpoints: [],
-          slots: [{ hostPort, guestPort }],
-          digest: digest(
-            JSON.stringify({
-              personId: binding.personId,
-              organizationId: binding.organizationId,
-              entries: [],
-            }),
-          ),
-        });
-        await writeFile(endpointPath, endpointBytes, { mode: 0o600 });
         nativeMayBeRunning = true;
-        await run([
-          'create',
-          image,
-          '--name',
-          sandbox,
-          '--memory',
-          memoryMiB + 'M',
-          '--max-memory',
-          memoryMiB + 'M',
-          '--cpus',
-          '2',
-          '--max-cpus',
-          '2',
-          '--root-disk',
-          'flat:2G,clone=auto',
-          '--pull',
-          'never',
-          '--net-default',
-          'deny',
-          '--net-rule',
-          'allow:ingress@127.0.0.1/32:tcp:' + guestPort,
-          '-p',
-          `127.0.0.1:${hostPort}:${guestPort}`,
-          ...mountFlags,
-        ]);
+        await createGuest(binding, mount, oldSeal, run);
         if (lane === 'legacy') {
           await run([
             'exec',
@@ -690,28 +727,48 @@ for (const lane of ['legacy', 'account'] as const) {
         await run(['exec', sandbox, '--workdir', '/', '--', 'sync']);
         await run(['stop', sandbox]);
         nativeMayBeRunning = false;
-        if (lane === 'legacy') {
-          const flat = join(
-            mount,
+        function legacyRaw(mounted: string, nativeName: string) {
+          return join(
+            mounted,
             'microsandbox/sandboxes',
-            sandbox,
+            nativeName,
             'rootfs.raw',
           );
-          async function importJournals(directory: string, guest: string) {
-            for (const entry of await readdir(directory, {
-              withFileTypes: true,
-            })) {
-              const from = join(directory, entry.name);
-              const to = join(guest, entry.name);
-              const command = entry.isDirectory()
-                ? 'mkdir ' + to
-                : 'write ' + from + ' ' + to;
-              await exec(debugfs, ['-w', '-R', command, flat], { signal });
-              if (entry.isDirectory()) await importJournals(from, to);
+        }
+        async function importJournals(
+          flat: string,
+          directory: string,
+          guest: string,
+          replace = false,
+        ) {
+          for (const entry of await readdir(directory, {
+            withFileTypes: true,
+          })) {
+            const from = join(directory, entry.name);
+            const to = join(guest, entry.name);
+            if (entry.isDirectory()) {
+              if (!replace)
+                await exec(debugfs, ['-w', '-R', 'mkdir ' + to, flat], {
+                  signal,
+                });
+              await importJournals(flat, from, to, replace);
+            } else {
+              if (replace)
+                await exec(debugfs, ['-w', '-R', 'rm ' + to, flat], { signal });
+              await exec(
+                debugfs,
+                ['-w', '-R', 'write ' + from + ' ' + to, flat],
+                { signal },
+              );
             }
           }
-          await importJournals(sessions, home + '/sessions');
         }
+        if (lane === 'legacy')
+          await importJournals(
+            legacyRaw(mount, sandbox),
+            sessions,
+            home + '/sessions',
+          );
         await expect(
           disks.withResignMount(disk, randomUUID(), true, signal, async () => {
             throw Error('occupied mount reached the write callback');
@@ -859,30 +916,6 @@ for (const lane of ['legacy', 'account'] as const) {
             ).rejects.toThrow('DSH_NATIVE_RESIGN_VM_LEASE_BUSY');
             await disks.verifyOffline(disk, signal);
           });
-          const late = await createRunAuthorityFixture(sql, {
-            configure: false,
-          });
-          await sql`update allrice_chat_sessions set archived_at=now() where id=${late.session}`;
-          const lateVm = randomUUID();
-          await sql`insert into person_virtual_machines
-            (vm_id,person_id,organization_id,phase,disk_tier,native_created,disk_retained)
-            values (${lateVm},${late.user},${late.org},'deleted','cold',true,true)`;
-          const missing =
-            'DSH_NATIVE_RESIGN_VM_CAPTURE_MISSING [' + lateVm + ']';
-          await expect(
-            planPersonVmReleaseResign(primary, options),
-          ).rejects.toThrow(missing);
-          await expect(
-            applyPersonVmReleaseResign(primary, options),
-          ).rejects.toThrow(missing);
-          await expect(
-            rollbackPersonVmReleaseResign({
-              ...options,
-              rollbackReadOnly: true,
-            }),
-          ).resolves.toEqual([]);
-          expect(await inspectSeal()).toEqual(oldBytes);
-          await sql`delete from person_virtual_machines where vm_id=${lateVm}`;
         }
 
         await sql`update person_virtual_machines set phase='running', egress_receipt='{}'::jsonb where vm_id=${vmId}`;
@@ -1029,6 +1062,384 @@ for (const lane of ['legacy', 'account'] as const) {
         expect(await inspectSeal()).toEqual(oldBytes);
         await bootAndRead(old);
         expect(await readBirth()).toEqual(storedBirth);
+        if (lane === 'legacy') {
+          const beforeStop = await capture();
+          const time = new Date(Date.now() - 60_000);
+          await utimes(source, time, time);
+          const stoppedOptions = {
+            ...options,
+            operationId: randomUUID(),
+            dEntryRetention: beforeStop.inventory,
+          };
+          await expect(
+            applyPersonVmReleaseResign(primary, stoppedOptions),
+          ).rejects.toThrow('vm_source_image_identity');
+          await expect(
+            rollbackPersonVmReleaseResign({
+              ...stoppedOptions,
+              rollbackReadOnly: true,
+              ext4Reader: join(root, 'reader-unavailable-during-recovery'),
+            }),
+          ).resolves.toEqual([]);
+          expect(await inspectSeal()).toEqual(oldBytes);
+
+          // The live append comes from the real writer. Only the sparseimage
+          // observation is refreshed below so that the stale journal is exposed.
+          const live = join(root, 'live-export');
+          await cp(sessions, live, { recursive: true });
+          const liveCtx = new Context();
+          try {
+            await liveCtx.plugin(persistence, { root: live }).await();
+            const store = liveCtx.get(
+              'sessionPersistence',
+            ) as SessionPersistence;
+            await using writer = await store.open(
+              SessionId(nativeSessionId),
+              'write',
+            );
+            await writer.append([
+              {
+                type: 'agent/inbox/spliced',
+                data: {
+                  target: 'next-turn',
+                  start: 1,
+                  inserted: [
+                    createUserMessage({
+                      content: [
+                        {
+                          type: 'text',
+                          text: 'Accepted after capture and before stop',
+                        },
+                      ],
+                      source: { kind: 'user' },
+                    }),
+                  ],
+                },
+                seq: SessionSeq(1),
+                time: Date.now(),
+              },
+            ]);
+            await writer.flush();
+          } finally {
+            await liveCtx.fiber.dispose();
+          }
+          mount = await disks.attach(disk, signal);
+          await importJournals(
+            legacyRaw(mount, sandbox),
+            live,
+            home + '/sessions',
+            true,
+          );
+          await disks.detach(disk, signal);
+          mount = undefined;
+          const observed = await capture();
+          const stale = {
+            ...options,
+            operationId: randomUUID(),
+            dEntryRetention: observed.inventory,
+          };
+          await expect(
+            applyPersonVmReleaseResign(primary, stale),
+          ).rejects.toThrow('vm_actual_storage_capture_digest');
+          await expect(
+            rollbackPersonVmReleaseResign({
+              ...stale,
+              rollbackReadOnly: true,
+            }),
+          ).resolves.toEqual([]);
+          expect(await inspectSeal()).toEqual(oldBytes);
+          await verifyActualVmStorage(
+            disks,
+            {
+              ...observed.snapshot,
+              nativeStorageDigests: {
+                [vmId + '/employee/' + employee.id]:
+                  await digestDEntryNativeStorage(live),
+              },
+            },
+            { lane, vmId, employeeInstanceId: employee.id },
+            disk.tier,
+            originalMount,
+            undefined,
+            { ...native, memoryMiB, restartMemoryEnabled: false },
+            signal,
+            debugfs,
+          );
+          expect(await readBirth()).toEqual(storedBirth);
+          await rm(sessions, { recursive: true, force: true });
+          await cp(live, sessions, { recursive: true });
+          nativeStorageDigests[vmId + '/employee/' + employee.id] =
+            await digestDEntryNativeStorage(sessions);
+
+          const first = await capture();
+          const late = await createRunAuthorityFixture(sql, {
+            configure: false,
+          });
+          await sql`update allrice_chat_sessions set archived_at=now() where id=${late.session}`;
+          const lateVm = 'ffffffff-ffff-4fff-8fff-fffffffffff0';
+          const lateBinding = {
+            vmId: lateVm,
+            organizationId: late.org,
+            personId: late.user,
+            instanceId: randomUUID(),
+            leaseEpoch: 1,
+          };
+          await sql`insert into person_virtual_machines
+            (vm_id,person_id,organization_id,phase,disk_tier,native_created,disk_retained)
+            values (${lateVm},${late.user},${late.org},'deleted','cold',true,true)`;
+          const lateOptions = {
+            ...options,
+            operationId: randomUUID(),
+            dEntryRetention: first.inventory,
+          };
+          const missing =
+            'DSH_NATIVE_RESIGN_VM_CAPTURE_MISSING [' + lateVm + ']';
+          await expect(
+            planPersonVmReleaseResign(primary, lateOptions),
+          ).rejects.toThrow(missing);
+          const lateLogin = await createSession(late.user);
+          const lateContext = (await authenticateSession(lateLogin.token, {
+            organizationId: late.org,
+            workspaceId: late.workspace,
+          }))!;
+          const lateEmployee = await createEmployeeInstance(lateContext, {
+            expectedOwnerId: late.user,
+            workspaceId: late.workspace,
+            requestId: randomUUID(),
+            profile: { name: 'Late VM retained Employee' },
+          });
+          const lateThread = await createChatSession(
+            lateContext,
+            {
+              workspaceId: late.workspace,
+              employeeInstanceId: lateEmployee.id,
+              title: 'Accepted before writer stop',
+            },
+            { executionGeneration: '4.0' },
+          );
+          const lateTarget = {
+            ...lateBinding,
+            workspaceId: late.workspace,
+            threadId: lateThread.id,
+            employeeInstanceId: lateEmployee.id,
+            nativeWorkspaceId: randomUUID(),
+            cwd: '/work/employees/' + lateEmployee.id,
+          };
+          const latePreset = {
+            agentPreset: dEntryEmployeeAgentPresetId(
+              lateEmployee.id,
+              lateEmployee.revision,
+              lateEmployee.source.employeeVersionId,
+            ),
+            employeeRevision: lateEmployee.revision,
+            employeeVersionId: lateEmployee.source.employeeVersionId,
+          };
+          const lateSessionId = randomUUID();
+          await sql`update person_virtual_machines set phase='stopped',disk_tier='warm',instance_id=${lateBinding.instanceId},lease_epoch=1 where vm_id=${lateVm}`;
+          await pinLegacy(lateBinding, lateTarget, latePreset, lateSessionId);
+          const readLateBirth =
+            () => sql`select d_entry_native_root->'birthArtifact' as birth_artifact,
+            d_entry_native_root->>'nativeSessionId' as session_id, xmin::text from allrice_chat_sessions
+            where id=${lateThread.id}`;
+          const storedLateBirth = await readLateBirth();
+          expect(storedLateBirth).toMatchObject([
+            { birth_artifact: birth, session_id: lateSessionId },
+          ]);
+          await expect(
+            applyPersonVmReleaseResign(primary, lateOptions),
+          ).rejects.toThrow(missing);
+          await expect(
+            rollbackPersonVmReleaseResign({
+              ...lateOptions,
+              rollbackReadOnly: true,
+            }),
+          ).resolves.toEqual([]);
+          expect(await inspectSeal()).toEqual(oldBytes);
+
+          const lateDisk = { vmId: lateVm, tier: 'warm' as const };
+          const lateSandbox = 'allrice-' + lateVm;
+          const lateHome =
+            '/work/.allrice/employees/' + lateEmployee.id + '/dsh';
+          const lateCapture = join(dirname(captureRoot), lateVm);
+          const lateSessions = join(lateCapture, lateHome.slice(1), 'sessions');
+          await seedJournal(
+            lateSessions,
+            lateSessionId,
+            lateTarget.cwd,
+            latePreset.agentPreset,
+          );
+          const lateSeal = { ...oldSeal, vmId: lateVm, personId: late.user };
+          const lateBytes = Buffer.from(
+            JSON.stringify(lateSeal, null, 2) + '\n',
+          );
+          const lateSealPath = join(lateCapture, referenceRelative);
+          await mkdir(dirname(lateSealPath), { recursive: true });
+          await writeFile(lateSealPath, lateBytes);
+          let lateMount: string | undefined;
+          let lateRunning = false;
+          const runLate = (args: string[], active = signal) =>
+            runAt(lateVm, lateMount!, args, active);
+          try {
+            await disks.create(lateDisk, signal);
+            lateMount = await disks.attach(lateDisk, signal);
+            await oldProvider.prepare(lateBinding, lateMount, signal);
+            await writeFile(join(lateMount, referenceRelative), lateBytes, {
+              mode: 0o600,
+            });
+            lateRunning = true;
+            await createGuest(lateBinding, lateMount, lateSeal, runLate);
+            await runLate([
+              'exec',
+              lateSandbox,
+              '--workdir',
+              '/',
+              '--',
+              'mkdir',
+              '-p',
+              lateHome + '/sessions',
+            ]);
+            await runLate([
+              'exec',
+              lateSandbox,
+              '--workdir',
+              '/',
+              '--',
+              'sync',
+            ]);
+            await runLate(['stop', lateSandbox]);
+            lateRunning = false;
+            await importJournals(
+              legacyRaw(lateMount, lateSandbox),
+              lateSessions,
+              lateHome + '/sessions',
+            );
+            await disks.detach(lateDisk, signal);
+            lateMount = undefined;
+            const lateSnapshot = {
+              vmId: lateVm,
+              personId: late.user,
+              organizationId: late.org,
+              referenceDigest: digest(lateBytes),
+              sourceImage: await dEntrySourceImageIdentity(
+                disks.poolFiles(lateDisk).image,
+              ),
+              nativeStorageDigests: {
+                [lateVm + '/employee/' + lateEmployee.id]:
+                  await digestDEntryNativeStorage(lateSessions),
+              },
+              recoveredBirths: [],
+            };
+            const batchManifest = JSON.stringify({
+              schemaVersion: 1,
+              vms: [first.snapshot, lateSnapshot],
+            });
+            await writeFile(manifestPath, batchManifest);
+            const batch = {
+              ...options,
+              operationId: randomUUID(),
+              dEntryRetention: readDEntryNativeRetentionManifest(
+                manifestPath,
+                digest(batchManifest),
+              ),
+            };
+            const inspectLateSeal = () =>
+              disks.withReleaseReadOnlyMount(lateDisk, signal, (mounted) =>
+                readFile(join(mounted, referenceRelative)),
+              );
+            const key = 'person-vm:' + late.user;
+            const blocker = await sql.reserve();
+            try {
+              await expect(
+                applyPersonVmReleaseResign(primary, {
+                  ...batch,
+                  async onPrepared() {
+                    await blocker`select pg_advisory_lock(hashtextextended(${key},0))`;
+                  },
+                }),
+              ).rejects.toThrow('DSH_NATIVE_RESIGN_VM_LEASE_BUSY');
+            } finally {
+              await blocker`select pg_advisory_unlock(hashtextextended(${key},0))`;
+              blocker.release();
+            }
+            expect(
+              JSON.parse((await inspectSeal()).toString()).artifactSha256,
+            ).toBe(next.artifactSha256);
+            expect(await inspectLateSeal()).toEqual(lateBytes);
+            await expect(
+              rollbackPersonVmReleaseResign(batch),
+            ).resolves.toMatchObject([
+              { vmId, referenceDigest: digest(oldBytes) },
+              { vmId: lateVm, referenceDigest: digest(lateBytes) },
+            ]);
+            expect(await inspectSeal()).toEqual(oldBytes);
+            expect(await inspectLateSeal()).toEqual(lateBytes);
+
+            const afterRollback = JSON.stringify({
+              schemaVersion: 1,
+              vms: [
+                {
+                  ...first.snapshot,
+                  sourceImage: await dEntrySourceImageIdentity(source),
+                },
+                {
+                  ...lateSnapshot,
+                  sourceImage: await dEntrySourceImageIdentity(
+                    disks.poolFiles(lateDisk).image,
+                  ),
+                },
+              ],
+            });
+            await writeFile(manifestPath, afterRollback);
+            const stoppedGate = {
+              ...batch,
+              operationId: randomUUID(),
+              dEntryRetention: readDEntryNativeRetentionManifest(
+                manifestPath,
+                digest(afterRollback),
+              ),
+            };
+            const staleExport = join(lateSessions, 'unexpected-export');
+            try {
+              await expect(
+                applyPersonVmReleaseResign(primary, {
+                  ...stoppedGate,
+                  async onPrepared() {
+                    // Perturb only the exported copy after preparation. Both real
+                    // volumes can switch before the final stopped check observes it.
+                    await writeFile(staleExport, 'different export');
+                  },
+                }),
+              ).rejects.toThrow('vm_storage_capture_digest');
+              expect(
+                JSON.parse((await inspectSeal()).toString()).artifactSha256,
+              ).toBe(next.artifactSha256);
+              expect(
+                JSON.parse((await inspectLateSeal()).toString()).artifactSha256,
+              ).toBe(next.artifactSha256);
+            } finally {
+              await rm(staleExport, { force: true });
+            }
+            await expect(
+              rollbackPersonVmReleaseResign(stoppedGate),
+            ).resolves.toMatchObject([
+              { vmId, referenceDigest: digest(oldBytes) },
+              { vmId: lateVm, referenceDigest: digest(lateBytes) },
+            ]);
+            expect(await inspectSeal()).toEqual(oldBytes);
+            expect(await inspectLateSeal()).toEqual(lateBytes);
+            expect(await readLateBirth()).toEqual(storedLateBirth);
+            await disks.verifyOffline(disk, signal);
+            await disks.verifyOffline(lateDisk, signal);
+          } finally {
+            const cleanup = AbortSignal.timeout(30_000);
+            try {
+              if (lateRunning) await runLate(['stop', lateSandbox], cleanup);
+            } finally {
+              await disks.detach(lateDisk, cleanup);
+              await disks.verifyOffline(lateDisk, cleanup);
+            }
+          }
+        }
         if (lane === 'account') {
           const captured = await capture();
           const fence = {

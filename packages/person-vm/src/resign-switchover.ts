@@ -52,13 +52,14 @@ export type PersonVmResignRequest = Readonly<{
   signal: AbortSignal;
   /** Held across the operation by the stopped release owner. */
   assertStopped(): Promise<void>;
-  /** Check the actual retained configuration, work disk and approved capture
-   * on this attachment. Return the stopped native name and storage hash. */
+  /** Select the stopped sandbox from its retained Host configuration. */
+  readNativeName(mount: string): Promise<string>;
+  /** Prove the actual work disk and approved native storage on this mount. */
   readStorage(
     mount: string,
     original: unknown,
     backing: MountedBacking,
-  ): Promise<{ nativeName: string; storageDigest: string; workDigest: string }>;
+  ): Promise<{ storageDigest: string; workDigest: string }>;
   original: { controlsHost: string; verify: VerifySeal };
   candidate?: {
     controlsHost: string;
@@ -175,11 +176,17 @@ export function createPersonVmResignSwitchover(
   disks: Pick<ApfsPersonVmDisk, 'withResignMount'>,
 ) {
   async function run(
-    action: 'prepare' | 'apply' | 'rollback' | 'inspect',
+    action: 'prepare' | 'apply' | 'rollback' | 'inspect' | 'inspectOriginal',
     input: PersonVmResignRequest,
     planned?: Receipt,
   ) {
     const { scope, operationId, signal, candidate } = input;
+    requireResign(
+      /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(
+        operationId,
+      ),
+      'operation_id',
+    );
     const disk = { vmId: scope.vmId, tier: input.tier };
     const writable = action === 'apply' || action === 'rollback';
     const guard = async () => {
@@ -220,6 +227,11 @@ export function createPersonVmResignSwitchover(
         );
         const staging = backup + '.tmp';
         const sealStage = backup + '.seal.tmp';
+        if (action === 'inspectOriginal')
+          requireResign(
+            !(await hasStaging(backup, staging, sealStage)),
+            'unexpected_receipt',
+          );
         const bytes = (await privateBytes(path, maxSeal, device, signal))!;
         const saved = await privateBytes(
           backup,
@@ -265,9 +277,7 @@ export function createPersonVmResignSwitchover(
           'vm_identity',
         );
         await input.original.verify(original, mount, custody);
-        const verifyStorage = () => input.readStorage(mount, original, custody);
-        const storage = await verifyStorage();
-        const { nativeName, storageDigest, workDigest } = storage;
+        const nativeName = await input.readNativeName(mount);
         requireResign(
           nativeName === 'allrice-' + scope.vmId ||
             nativeName === 'allrice-' + scope.vmId + '-web',
@@ -301,6 +311,12 @@ export function createPersonVmResignSwitchover(
             JSON.parse(currentMounts.config),
           );
 
+        if (action === 'inspectOriginal')
+          return { status: 'original' as const, digest: current.digest };
+
+        const verifyStorage = () => input.readStorage(mount, original, custody);
+        const storage = await verifyStorage();
+        const { storageDigest, workDigest } = storage;
         let intent = durable;
         if (candidate && (action === 'prepare' || action === 'apply')) {
           const replacement = await candidate.prepare(original, mount, custody);
@@ -348,6 +364,7 @@ export function createPersonVmResignSwitchover(
             await guard();
             await rm(staging, { force: true });
             await rm(sealStage, { force: true });
+            await syncDiskPoolDirectory(home);
           }
           return {
             status: 'original' as const,
@@ -463,5 +480,7 @@ export function createPersonVmResignSwitchover(
       return run('rollback', input);
     },
     inspect: (input: PersonVmResignRequest) => run('inspect', input),
+    inspectOriginal: (input: PersonVmResignRequest) =>
+      run('inspectOriginal', input),
   };
 }

@@ -1342,11 +1342,14 @@ function makeReleaseVmHost(
 async function readCandidateVm(
   host: CandidateVmHost,
   ext4Reader = releaseExt4Reader,
-  dshVersion?: string,
 ) {
   await access(ext4Reader, constants.X_OK).catch(() => {
     throw Error('vm_work_disk_reader_unavailable');
   });
+  return retainedVmHost(host);
+}
+
+function retainedVmHost(host: CandidateVmHost, dshVersion?: string) {
   const { native, platformMemory, lifecycle, profiles } = host;
   const { accountLaunch } = native;
   const launch = accountLaunch && {
@@ -1789,12 +1792,13 @@ async function readResignInventory(
   ]) {
     if (session.purged) continue;
     const group = groups.get(session.vmId);
+    if (!group && allowUncaptured && !inventory?.has(session.vmId)) continue;
     if (
       !group ||
       group.vm.personId !== session.personId ||
       group.vm.organizationId !== session.organizationId ||
       group.tier !== session.diskTier ||
-      !group.storages.has(storageKey(session))
+      (!allowUncaptured && !group.storages.has(storageKey(session)))
     )
       throw Error(
         'DSH_NATIVE_RESIGN_VM_CAPTURE_MISSING [' + session.vmId + ']',
@@ -1849,12 +1853,10 @@ async function runStoppedResign(
     if (!/\b0\.7\.16\b/.test(stdout))
       throw Error('DSH_NATIVE_RESIGN_MICROSANDBOX_VERSION');
   }
-  const candidate = await readCandidateVm(host, options.ext4Reader);
-  const originalHost = await readCandidateVm(
-    previous,
-    options.ext4Reader,
-    old.dshVersion,
-  );
+  const originalHost = retainedVmHost(previous, old.dshVersion);
+  const candidate = options.rollbackReadOnly
+    ? originalHost
+    : await readCandidateVm(host, options.ext4Reader);
   const groups =
     preparedGroups ??
     (await readResignInventory(
@@ -1866,7 +1868,7 @@ async function runStoppedResign(
   const operation = createPersonVmResignSwitchover(originalHost.disk);
   const transact = async (
     { vm, tier, scope, storages }: (typeof groups)[number],
-    step: 'prepare' | 'apply' | 'inspect' | 'rollback',
+    step: keyof typeof operation,
   ) => {
     const originalMount = join(originalHost.root, 'mounts', vm.vmId);
     const source = join(originalHost.root, tier, vm.vmId + '.sparseimage');
@@ -1945,14 +1947,7 @@ async function runStoppedResign(
         imageInode: vm.sourceImage.inode,
         signal,
         assertStopped,
-        async readStorage(mount, original, backing) {
-          // Apply requires the exact approved live observation. Recovery is
-          // tied to the original image inode and the on-volume receipt's
-          // stable volume UUID, which survive a host device renumbering.
-          if (action === 'apply' && backing.device !== vm.sourceImage.device)
-            throw Error('vm_work_disk_backing');
-          const work = readWork(original);
-          await measureAccount(original, mount, backing);
+        async readNativeName(mount) {
           const { paths } = await readRetainedMicrosandboxConfiguration(
             vm,
             mount,
@@ -1970,6 +1965,18 @@ async function runStoppedResign(
             );
           if (paths.upgrade === 'pending')
             throw Error('vm_retained_configuration');
+          return (
+            'allrice-' + vm.vmId + (paths.upgrade === 'complete' ? '-web' : '')
+          );
+        },
+        async readStorage(mount, original, backing) {
+          // Apply requires the exact approved live observation. Recovery is
+          // tied to the original image inode and the on-volume receipt's
+          // stable volume UUID, which survive a host device renumbering.
+          if (action === 'apply' && backing.device !== vm.sourceImage.device)
+            throw Error('vm_work_disk_backing');
+          const work = readWork(original);
+          await measureAccount(original, mount, backing);
           let workPath: string | undefined;
           for (const session of storages.values()) {
             const proof = await verifyMountedVmStorage(
@@ -1985,10 +1992,6 @@ async function runStoppedResign(
             workPath = proof.workPath;
           }
           return {
-            nativeName:
-              'allrice-' +
-              vm.vmId +
-              (paths.upgrade === 'complete' ? '-web' : ''),
             storageDigest: nativeRootDigest(vm.nativeStorageDigests),
             workDigest: await fileDigest(
               workPath ??
@@ -2050,28 +2053,28 @@ async function runStoppedResign(
       };
     });
   };
+  // Before write authorization the captures may be stale from ordinary
+  // activity. Prove original custody with no transaction files on disk.
+  if (options.rollbackReadOnly) {
+    for (const group of groups) await transact(group, 'inspectOriginal');
+    return {
+      refreshed: new Map(inventory),
+      references: new Map<string, Buffer>(),
+      rolledBack: [],
+      resignedVmCount: 0,
+    };
+  }
   // Prove the entire fleet before the first writable attachment.
   // Each mutation repeats the relevant checks under its physical lease.
-  for (const group of groups) {
-    const observed = await transact(
-      group,
-      action === 'apply' ? 'prepare' : 'inspect',
-    );
-    if (
-      options.rollbackReadOnly &&
-      (observed.status !== 'original' ||
-        observed.intent ||
-        observed.stagePending)
-    )
-      throw Error('DSH_NATIVE_RESIGN_UNEXPECTED_RECEIPT');
-  }
+  for (const group of groups)
+    await transact(group, action === 'apply' ? 'prepare' : 'inspect');
   await assertPreviousJournal();
   if (action === 'apply') await options.onPrepared?.();
   const refreshed = new Map(inventory);
   const references = new Map<string, Buffer>();
   const rolledBack = [];
   let resignedVmCount = 0;
-  for (const group of options.rollbackReadOnly ? [] : groups) {
+  for (const group of groups) {
     const result = await transact(group, action);
     const { vm } = group;
     if (action === 'rollback') {
