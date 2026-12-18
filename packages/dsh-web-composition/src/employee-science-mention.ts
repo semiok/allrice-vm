@@ -13,6 +13,7 @@ import {
   type ScienceMentionItemKind,
 } from '@allrice/contracts';
 import { z } from 'zod';
+import { sameAccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench-directory';
 import type {
   EmployeeAccountActiveRoot,
   EmployeeAccountSelection,
@@ -349,6 +350,7 @@ export function bindEmployeeScienceMention(
       !view ||
       workbench.isVisible?.() === false ||
       view.signal.aborted ||
+      view.root.signal.aborted ||
       active.aborted ||
       view.root.target.nativeSessionId !== sessionId
     )
@@ -403,6 +405,7 @@ export function bindEmployeeScienceMention(
       active,
       view.signal,
       signal,
+      view.root.signal,
       ...(authority ? [authority] : []),
     ]);
     try {
@@ -410,10 +413,14 @@ export function bindEmployeeScienceMention(
         bypassCache,
         ...(bypassCache && { authorizationAttempt: signal }),
       });
+      const current = activeViewForSession(view.root.target.nativeSessionId);
       if (
         attempt.aborted ||
-        workbench.isVisible?.() === false ||
-        selection.getSnapshot() !== view
+        !current ||
+        current.signal !== view.signal ||
+        current.root.signal !== view.root.signal ||
+        workbench.queryReadAuthority?.() !== authority ||
+        !sameAccountWorkbenchRoot(current.root.target, view.root.target)
       )
         return undefined;
       return findEnabledPackForEmployee(

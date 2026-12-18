@@ -2643,6 +2643,8 @@ function ScienceReviewBoardContent({
   const [editing, setComposerDraft] = useState<
     (ComposerDraftState & { versionId: string }) | null
   >(null);
+  const editingVersion = useRef<string | undefined>(undefined);
+  editingVersion.current = editing?.versionId;
   const [composerBusy, setComposerBusy] = useState(false);
   const [composerError, setComposerError] = useState<string | null>(null);
 
@@ -2817,7 +2819,7 @@ function ScienceReviewBoardContent({
       controller.signal,
       {
         ...(threadId ? { threadId } : {}),
-        versionId: requestedVersion,
+        versionId: editingVersion.current ?? requestedVersion,
         bypassCache: warm || reloadNonce > 0,
       },
     );
@@ -2893,10 +2895,6 @@ function ScienceReviewBoardContent({
   }, [sortedVersions, activeVersionId, latestVersion, requestedVersion]);
   const composerDraft =
     editing?.versionId === activeVersion?.versionId ? editing : null;
-  useEffect(() => {
-    if (editing && editing.versionId !== activeVersion?.versionId)
-      setComposerDraft(null);
-  }, [activeVersion?.versionId, editing]);
 
   const firstPeakId =
     activeVersion?.preview.characterization?.peaks[0]?.id ?? null;

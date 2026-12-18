@@ -48,7 +48,8 @@ import {
 } from './d-entry-skill-fence.ts';
 import { hashOpaqueToken } from './identity.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
-import { readEmployeeMaterialsSciencePackState } from './science-citation-gate.ts';
+import { readEmployeeMaterialsSciencePackAuthority } from './science-citation-gate.ts';
+import { ScienceReviewBoardError } from './science-review-board-error.ts';
 import { readDEntryTeamAccess } from './team-task-plugin.ts';
 import { lockDEntryModelDisclosure } from './d-entry-team-history.ts';
 
@@ -1247,7 +1248,7 @@ export async function publishDEntryAccountOutput(
         login.confirmedExpiredAt,
       );
       if (citation) {
-        const pack = await readEmployeeMaterialsSciencePackState(
+        const pack = await readEmployeeMaterialsSciencePackAuthority(
           {
             organizationId,
             workspaceId,
@@ -1258,7 +1259,13 @@ export async function publishDEntryAccountOutput(
           true,
           active,
         );
-        if (!pack.enabled) throw new DEntryAccountPublicationSourceDenied();
+        if (!pack.enabled) {
+          if (pack.reason === 'pack_not_enabled')
+            throw new ScienceReviewBoardError('pack_not_enabled');
+          if (pack.reason === 'authority_unavailable')
+            throw Error('SCIENCE_PACK_PUBLICATION_AUTHORITY_UNAVAILABLE');
+          throw new DEntryAccountPublicationSourceDenied();
+        }
       }
       await lockBrowserRelease(tx, scope, active);
       if (

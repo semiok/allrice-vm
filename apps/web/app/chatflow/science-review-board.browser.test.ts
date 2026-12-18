@@ -10,6 +10,7 @@ import {
   MATERIALS_SCIENCE_PACK_ID,
   MATERIALS_SCIENCE_PACK_VERSION,
   makeObjectKey,
+  scienceReviewPackDisabledHeader,
   type ScienceCitationRecheckEntry,
 } from '@allrice/contracts';
 import type {
@@ -48,6 +49,8 @@ import {
   setMeIndustryPackEmployees,
   setOrganizationIndustryPack,
 } from '../../../../packages/database/src/science-pack.ts';
+import { reauthorizeScienceBoard } from '../../../../packages/database/src/science-review-board.ts';
+import { ScienceReviewBoardError } from '../../../../packages/database/src/science-review-board-error.ts';
 import { createEmployeePanelsHandlers } from '../../lib/d-entry/employee-panels-http';
 import { employeePanelsDependencies } from '../../lib/d-entry/employee-panels-context';
 import { createScienceReviewBoardHandlers } from '../../lib/d-entry/science-review-board-http';
@@ -141,6 +144,7 @@ integration(
     let rasterObjectId: string;
     let rasterVersionId: string;
     let rasterReceiptId: string;
+    let figureV1Id: string;
     const rasterSeriesId = randomUUID();
     const figSeries = randomUUID();
     const reportStep = randomUUID();
@@ -610,6 +614,7 @@ integration(
           },
         },
       });
+      figureV1Id = figV1.versionId;
 
       await seedVersion({
         seriesId: figSeries,
@@ -1458,105 +1463,129 @@ integration(
       ]);
     });
 
-    it('sends zero DOI result bytes when the source session is archived before the HTTP handoff', async () => {
-      const bytes = JSON.stringify({ doi: declaredDoi, verdict: 'verified' });
-      const enteredPublication = deferred<void>();
-      const releasePublication = deferred<void>();
-      let pause = false;
-      let publicationFailure: unknown;
-      const publication = {
-        organizationId: memberUser.organizationId,
-        workspaceId: memberUser.workspaceId,
-        personId: memberUser.user.id,
-        loginSessionId: memberUser.context.sessionId!,
-        sources: [],
-        scienceCitation: {
-          employeeInstanceId: empEnabled.id,
-          versionId: rasterVersionId,
-          receiptId: rasterReceiptId,
-        },
-      };
-      const http = createServer((request, response) => {
-        void handleDEntryBrowserHttp(
-          request,
-          response,
-          () => {
-            bindDEntryAccountHttpPublication(publication);
-            response.writeHead(200, { 'content-type': 'application/json' });
-            response.end(bytes);
+    it.each(['item', 'employee', 'pack'] as const)(
+      'sends zero DOI result bytes for %s withdrawal before the HTTP handoff',
+      async (loss) => {
+        const bytes = JSON.stringify({ doi: declaredDoi, verdict: 'verified' });
+        const enteredPublication = deferred<void>();
+        const releasePublication = deferred<void>();
+        let pause = false;
+        let publicationFailure: unknown;
+        const publication = {
+          organizationId: memberUser.organizationId,
+          workspaceId: memberUser.workspaceId,
+          personId: memberUser.user.id,
+          loginSessionId: memberUser.context.sessionId!,
+          sources: [],
+          scienceCitation: {
+            employeeInstanceId: empEnabled.id,
+            versionId: rasterVersionId,
+            receiptId: rasterReceiptId,
           },
-          async (proof, token, signal, enqueue) => {
-            if (pause) {
-              enteredPublication.resolve();
-              await releasePublication.promise;
-            }
-            try {
-              await publishDEntryAccountOutput(
-                proof,
-                token,
-                signal,
-                enqueue,
-                fixture.db,
-              );
-            } catch (cause) {
-              publicationFailure = cause;
-              throw cause;
-            }
-          },
-        );
-      });
-      http.listen(0, '127.0.0.1');
-      await once(http, 'listening');
-      const address = http.address();
-      if (!address || typeof address === 'string')
-        throw new Error('Missing test HTTP port');
-      const recheck = (signal: AbortSignal) =>
-        fetch(
-          `http://127.0.0.1:${address.port}/api/v1/d-entry/employees/${empEnabled.id}/science/bundles/${rasterSeriesId}/recheck`,
-          {
-            method: 'POST',
-            headers: { cookie: 'allrice_session=' + memberUser.session.token },
-            signal,
-          },
-        );
-      let archived = false;
-      const stop = new AbortController();
-      try {
-        const signal = AbortSignal.any([
-          stop.signal,
-          AbortSignal.timeout(7000),
-        ]);
-        const allowed = await recheck(signal);
-        expect(allowed.status, String(publicationFailure)).toBe(200);
-        expect(await allowed.text()).toBe(bytes);
+        };
+        const http = createServer((request, response) => {
+          void handleDEntryBrowserHttp(
+            request,
+            response,
+            () => {
+              bindDEntryAccountHttpPublication(publication);
+              response.writeHead(200, { 'content-type': 'application/json' });
+              response.end(bytes);
+            },
+            async (proof, token, signal, enqueue) => {
+              if (pause) {
+                enteredPublication.resolve();
+                await releasePublication.promise;
+              }
+              try {
+                await publishDEntryAccountOutput(
+                  proof,
+                  token,
+                  signal,
+                  enqueue,
+                  fixture.db,
+                );
+              } catch (cause) {
+                publicationFailure = cause;
+                throw cause;
+              }
+            },
+          );
+        });
+        http.listen(0, '127.0.0.1');
+        await once(http, 'listening');
+        const address = http.address();
+        if (!address || typeof address === 'string')
+          throw new Error('Missing test HTTP port');
+        const recheck = (signal: AbortSignal) =>
+          fetch(
+            `http://127.0.0.1:${address.port}/api/v1/d-entry/employees/${empEnabled.id}/science/bundles/${rasterSeriesId}/recheck`,
+            {
+              method: 'POST',
+              headers: {
+                cookie: 'allrice_session=' + memberUser.session.token,
+              },
+              signal,
+            },
+          );
+        let restore: (() => Promise<unknown>) | undefined;
+        const stop = new AbortController();
+        try {
+          const signal = AbortSignal.any([
+            stop.signal,
+            AbortSignal.timeout(7000),
+          ]);
+          const allowed = await recheck(signal);
+          expect(allowed.status, String(publicationFailure)).toBe(200);
+          expect(await allowed.text()).toBe(bytes);
 
-        pause = true;
-        const pending = recheck(signal);
-        expect(
-          await Promise.race([
-            enteredPublication.promise.then(() => true),
-            pending.then(() => false),
-          ]),
-        ).toBe(true);
-        await fixture.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${threadId}`;
-        archived = true;
-        releasePublication.resolve();
-        const refused = await pending;
-        expect(refused.status).toBe(403);
-        expect(refused.headers.get('x-allrice-panel-access-loss')).toBe('item');
-        expect(publicationFailure).toBeInstanceOf(
-          DEntryAccountPublicationSourceDenied,
-        );
-        expect((await refused.arrayBuffer()).byteLength).toBe(0);
-      } finally {
-        stop.abort();
-        releasePublication.resolve();
-        if (archived)
-          await fixture.db`update allrice_chat_sessions set archived_at=null where id=${threadId}`;
-        http.closeAllConnections();
-        await new Promise<void>((resolve) => http.close(() => resolve()));
-      }
-    });
+          pause = true;
+          const pending = recheck(signal);
+          expect(
+            await Promise.race([
+              enteredPublication.promise.then(() => true),
+              pending.then(() => false),
+            ]),
+          ).toBe(true);
+          if (loss === 'item') {
+            await fixture.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${threadId}`;
+            restore = () =>
+              fixture.db`update allrice_chat_sessions set archived_at=null where id=${threadId}`;
+          } else if (loss === 'employee') {
+            await fixture.db`update allrice_employee_instances set archived_at=clock_timestamp() where id=${empEnabled.id}`;
+            restore = () =>
+              fixture.db`update allrice_employee_instances set archived_at=null where id=${empEnabled.id}`;
+          } else {
+            await fixture.db`update allrice_organization_industry_packs set enabled=false
+            where organization_id=${memberUser.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}`;
+            restore = () =>
+              fixture.db`update allrice_organization_industry_packs set enabled=true
+              where organization_id=${memberUser.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}`;
+          }
+          releasePublication.resolve();
+          const refused = await pending;
+          expect(refused.status).toBe(403);
+          expect(refused.headers.get('x-allrice-panel-access-loss')).toBe(
+            loss === 'item' ? 'item' : 'employee',
+          );
+          expect(refused.headers.get(scienceReviewPackDisabledHeader)).toBe(
+            loss === 'pack' ? '1' : null,
+          );
+          expect(publicationFailure).toBeInstanceOf(
+            loss === 'pack'
+              ? ScienceReviewBoardError
+              : DEntryAccountPublicationSourceDenied,
+          );
+          expect((await refused.arrayBuffer()).byteLength).toBe(0);
+        } finally {
+          stop.abort();
+          releasePublication.resolve();
+          await restore?.();
+          http.closeAllConnections();
+          await new Promise<void>((resolve) => http.close(() => resolve()));
+        }
+      },
+    );
 
     it('annotates a raster-only delivery and restores the last selection while revalidating', async () => {
       const page = await browser.newPage({
@@ -1949,6 +1978,7 @@ integration(
       );
       const page = await browser.newPage();
       const reads: string[] = [];
+      const revokedMemberships: string[] = [];
       page.on('request', (request) => {
         const { pathname } = new URL(request.url());
         if (
@@ -1958,6 +1988,8 @@ integration(
           reads.push(pathname);
       });
       try {
+        const now = Date.now();
+        await page.clock.setFixedTime(new Date(now));
         await page.context().addCookies([
           {
             name: 'fixture_session',
@@ -1970,6 +2002,10 @@ integration(
         );
         await page.goto(`${origin}/?pack-feature`);
         await page.getByRole('heading', { name: '科研评审板' }).waitFor();
+        await page
+          .getByRole('button', { name: /LiFePO4 倍率充放电曲线 · v2/ })
+          .click();
+        await page.getByRole('button', { name: 'v1', exact: true }).click();
         await page.getByRole('button', { name: '坐标表单' }).click();
         const form = page.getByRole('region', { name: '新建锚定批注表单' });
         await form
@@ -1993,18 +2029,55 @@ integration(
         await mentions.click();
         await page.getByText('科研提及：无', { exact: true }).waitFor();
         expect(reads).toEqual(beforeDialog);
+        await page.clock.setFixedTime(new Date(now + 21_000));
+        const reread = page.waitForResponse((response) =>
+          new URL(response.url()).pathname.endsWith(
+            '/science/bundles/' + figSeries,
+          ),
+        );
         await page.getByRole('button', { name: '关闭测试员工详情' }).click();
+        const resumed = await reread;
+        expect(resumed.ok()).toBe(true);
+        expect(new URL(resumed.url()).searchParams.get('versionId')).toBe(
+          figureV1Id,
+        );
         expect(await values()).toEqual(original);
         await mentions.click();
         await page.getByText('科研提及：材料科研', { exact: true }).waitFor();
 
-        await page.route('**/science/bundles?*', (route) =>
-          route.fulfill({
-            status: 403,
-            headers: { 'x-allrice-panel-access-loss': 'workspace' },
-            json: { error: { message: '工作区授权已收回' } },
-          }),
-        );
+        const handlers = createScienceReviewBoardHandlers({
+          memberContext: async () => memberUser.context,
+          async reauthorizeBoard(context, input, signal) {
+            const revoked = await fixture.db<{ id: string }[]>`
+              update allrice_memberships set active=false
+              where organization_id=${memberUser.organizationId}
+                and user_id=${memberUser.user.id}
+                and active
+              returning id`;
+            revokedMemberships.push(...revoked.map(({ id }) => id));
+            return reauthorizeScienceBoard(context, input, signal, fixture.db);
+          },
+        });
+        await page.route('**/science/bundles?*', async (route) => {
+          const request = route.request();
+          const denied = await handlers.listBundles(
+            new Request(request.url(), { headers: request.headers() }),
+            {
+              params: Promise.resolve({
+                panelEmployeeInstanceId: empEnabled.id,
+              }),
+            },
+          );
+          expect(denied.status).toBe(403);
+          expect(denied.headers.get('x-allrice-panel-access-loss')).toBe(
+            'workspace',
+          );
+          await route.fulfill({
+            status: denied.status,
+            headers: Object.fromEntries(denied.headers),
+            body: await denied.text(),
+          });
+        });
         const beforeRevocation = reads.filter((path) =>
           path.includes('/industry-packs'),
         );
@@ -2018,6 +2091,9 @@ integration(
         ).toEqual(beforeRevocation);
       } finally {
         await page.close();
+        if (revokedMemberships.length)
+          await fixture.db`update allrice_memberships set active=true
+            where id in ${fixture.db(revokedMemberships)}`;
       }
     });
 

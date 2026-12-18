@@ -11,6 +11,7 @@ import {
   AddScienceBundleAnnotationInputSchema,
   CreateScienceRevisionDraftInputSchema,
   DataAccessError,
+  EmployeeWorkspaceAccessLost,
   IdentityError,
   ListScienceBundlesQuerySchema,
   MarkScienceAnnotationAddressedInputSchema,
@@ -209,8 +210,15 @@ function extractTransientPgSqlState(error: unknown): string | undefined {
  *      503 + Retry-After: 1 (never 409) so contention cannot falsely kick users out.
  */
 export function mapScienceReviewBoardError(error: unknown): Response {
-  if (error instanceof EmployeePanelAccessLost) {
-    const status = error.code === 'not_found' ? 404 : 403;
+  if (
+    error instanceof EmployeePanelAccessLost ||
+    error instanceof EmployeeWorkspaceAccessLost
+  ) {
+    const access =
+      error instanceof EmployeeWorkspaceAccessLost
+        ? new EmployeePanelAccessLost('workspace')
+        : error;
+    const status = access.code === 'not_found' ? 404 : 403;
     const response = apiProblem({
       status,
       code: status === 404 ? 'RESOURCE_NOT_FOUND' : 'AUTHORIZATION_DENIED',
@@ -220,7 +228,7 @@ export function mapScienceReviewBoardError(error: unknown): Response {
           : '当前登录身份或工作区范围已变化，请刷新页面。',
       retryable: false,
     });
-    return applyHeaders(withEmployeePanelAccessLoss(response, error));
+    return applyHeaders(withEmployeePanelAccessLoss(response, access));
   }
 
   if (error instanceof IdentityError) {

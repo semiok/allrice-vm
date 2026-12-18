@@ -5,6 +5,7 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  EmployeeWorkspaceAccessLost,
   ScienceReviewBoardError,
   withDEntryAccountHttpPublication,
 } from '@allrice/database';
@@ -721,6 +722,16 @@ describe('science-review-board-http handlers', () => {
     const authWithPgCause = new DataAccessError('authorization_denied');
     Object.assign(authWithPgCause, { cause: { code: '40P01' } });
     expect(mapScienceReviewBoardError(authWithPgCause).status).toBe(403);
+    expect(
+      mapScienceReviewBoardError(authWithPgCause).headers.get(
+        'x-allrice-panel-access-loss',
+      ),
+    ).toBeNull();
+    expect(
+      mapScienceReviewBoardError(new EmployeeWorkspaceAccessLost()).headers.get(
+        'x-allrice-panel-access-loss',
+      ),
+    ).toBe('workspace');
 
     // Pack disabled returns 403 + x-allrice-panel-access-loss: employee
     const packOff = mapScienceReviewBoardError(
