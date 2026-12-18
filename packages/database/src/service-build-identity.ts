@@ -688,7 +688,19 @@ export async function readSealedPersonVmReleaseStorage<T>(
     mode: 'production',
     claimedSha: release.sourceSha,
   });
-  if (!build || build.sourceTree !== release.sourceTree)
+  if (!build) {
+    // A legacy release may lack a build seal and private Host input. An
+    // existing Host file still requires a verified candidate seal.
+    try {
+      await lstat(join(root, personVmConfig));
+    } catch (error) {
+      signal?.throwIfAborted();
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+    throw Error('DEV_BUILD_IDENTITY_INVALID');
+  }
+  if (build.sourceTree !== release.sourceTree)
     throw Error('DEV_BUILD_IDENTITY_INVALID');
   const sealed = await readSealedPersonVmHostFile(
     'worker',
@@ -696,8 +708,7 @@ export async function readSealedPersonVmReleaseStorage<T>(
     signal,
     entrypoint,
   );
-  if (!sealed) throw Error('DEV_BUILD_IDENTITY_INVALID');
-  return parse(sealed.configuration, sealed.employeePortSlots);
+  return sealed ? parse(sealed.configuration, sealed.employeePortSlots) : null;
 }
 
 /** The verified Worker entrypoint is the only consumer of private Host fields. */

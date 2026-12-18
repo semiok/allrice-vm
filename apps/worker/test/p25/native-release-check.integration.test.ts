@@ -15,8 +15,8 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { tmpdir, totalmem } from 'node:os';
+import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type * as ContractExports from '@allrice/contracts';
@@ -71,10 +71,12 @@ import {
 } from '../../../../packages/database/src/d-entry-employee-session.ts';
 import { readDEntryNativeRetentionManifest } from '../../../../packages/database/src/d-entry-native-root.ts';
 import { nativeRootDigest } from '../../../../packages/database/src/conversation/current-execution-binding.ts';
+import { prepareServiceBuildManifest } from '../../../../packages/database/src/service-build-identity.ts';
 import * as NativeArtifact from '../../src/harness/dsh-native-artifact.js';
 import { currentDEntryNativeDataPort } from '../../src/d-entry/native-data.js';
 import type { ResolvedDEntryNativeOwner } from '../../src/d-entry/native-owner.js';
 import { installProductionDEntrySource } from '../../src/person-vm/production-dentry-source.js';
+import { productionInputsFixture } from '../../src/person-vm/production-inputs.fixture.js';
 import {
   checkNativeReleaseCandidate,
   dEntrySourceImageIdentity,
@@ -384,6 +386,93 @@ const primary = {
   generation: DSH_INSTALLED_DISTRIBUTION.generation,
 };
 
+/** Supply an approved artifact identity without loading a DSH runtime. The
+ * candidate Worker and Host configuration still go through the real seal. */
+async function withCandidateBuild(
+  sql: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>['db'],
+  run: (fixture: {
+    check(): ReturnType<typeof checkNativeReleaseCandidate>;
+    seal(overrides?: Record<string, number>): Promise<void>;
+    clearSeal(): Promise<void>;
+  }) => Promise<void>,
+) {
+  const inputs = await productionInputsFixture();
+  const argv = process.argv;
+  const root = await realpath(inputs.root);
+  const release = {
+    root,
+    sourceSha: 'a'.repeat(40),
+    sourceTree: 'b'.repeat(40),
+  };
+  const wrapper = 'scripts/dev-release/verify-native-retention.mjs';
+  const manifestPath = join(root, '.local/dev-build-identity.json');
+  const configurationPath = join(root, '.local/person-vm-host.json');
+  const approved = vi
+    .spyOn(NativeArtifact, 'currentDshNativeControlArtifact')
+    .mockReturnValue({
+      ...primary,
+      root,
+      content: { schemaVersion: 2, files: [], packages: [] },
+    });
+  try {
+    await Promise.all(
+      [
+        '.local',
+        'packages',
+        'patches',
+        'apps/web/.next/server',
+        'apps/web/.next/static',
+        'apps/web/server',
+      ].map((path) => mkdir(join(root, path), { recursive: true })),
+    );
+    const files = {
+      [wrapper]: '',
+      'apps/web/.next/BUILD_ID': 'fixture',
+      'apps/web/server.mjs': '',
+      'apps/web/package.json': '{"name":"@allrice/web"}',
+      'apps/worker/dist/index.js': '',
+      'apps/worker/package.json': '{"name":"@allrice/worker"}',
+      'apps/worker/dsh/distribution.json': '{}',
+      'apps/worker/dsh/compatibility.json': '{}',
+      'apps/worker/dsh/patch-ledger.json': '{}',
+      'apps/worker/dsh/upstream.json': '{}',
+      'package.json': '{"name":"fixture"}',
+      'pnpm-lock.yaml': '',
+      'pnpm-workspace.yaml': '',
+    };
+    for (const [relative, text] of Object.entries(files)) {
+      const path = join(root, relative);
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, text);
+    }
+    process.argv = [argv[0]!, join(root, wrapper)];
+    await run({
+      check: () => checkNativeReleaseCandidate(primary, { sql, release }),
+      async seal(overrides) {
+        if (overrides) {
+          const { configuration } = inputs.loaded;
+          await writeFile(
+            configurationPath,
+            JSON.stringify({
+              ...configuration,
+              employeePortSlots: 5,
+              lifecycle: { ...configuration.lifecycle, ...overrides },
+            }),
+            { mode: 0o600 },
+          );
+        }
+        const manifest = await prepareServiceBuildManifest(release);
+        await writeFile(manifestPath, JSON.stringify(manifest));
+      },
+      clearSeal: () => rm(manifestPath),
+    });
+  } finally {
+    process.argv = argv;
+    approved.mockRestore();
+    await rm(inputs.root, { recursive: true, force: true });
+  }
+}
+
 suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
   'release candidate pre-stop check (checkpoint %s)',
   (throughMigration) => {
@@ -455,6 +544,43 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
         ],
       });
     });
+
+    it.skipIf(throughMigration !== undefined)(
+      'validates an optional sealed Host even with an empty D-entry inventory',
+      async () => {
+        await withCandidateBuild(
+          fixture.db,
+          async ({ check, seal, clearSeal }) => {
+            const empty = { sessions: [], incompatible: 0, verified: 0 };
+            // Legacy candidate with neither a private Host file nor a build seal.
+            expect((await check()).dEntry).toEqual(empty);
+            await seal();
+            expect((await check()).dEntry).toEqual(empty);
+            await seal({ employeeMaxRunning: 5 });
+            expect((await check()).dEntry).toEqual(empty);
+            await seal({ employeeMaxRunning: 6 });
+            await expect(check()).rejects.toThrow(
+              'vm_candidate_host_configuration',
+            );
+            await seal({ employeeIdleMs: 59_999 });
+            await expect(check()).rejects.toThrow(
+              'vm_candidate_host_configuration',
+            );
+            await seal({
+              hostVmBudgetMiB: Math.max(
+                4608,
+                Math.floor(totalmem() / 1024 ** 2) + 1,
+              ),
+            });
+            await expect(check()).rejects.toThrow('vm_candidate_memory_budget');
+            await clearSeal();
+            await expect(check()).rejects.toThrow(
+              'vm_candidate_build_identity',
+            );
+          },
+        );
+      },
+    );
 
     it('refuses a non-empty retired setting and another generation', async () => {
       vi.stubEnv('ALLRICE_DSH_RETAINED_1_ROOT', '/retired/root');
@@ -1926,6 +2052,23 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
             'vm_source_image_identity',
           );
+          await db.begin(async (tx) => {
+            await tx`update person_virtual_machines set phase='deleted',disk_retained=false where vm_id=${vmId}`;
+            await tx`insert into person_vm_audit (vm_id,person_id,organization_id,request_id,action,result,lease_epoch)
+              values (${vmId},${f.user},${f.org},${randomUUID()},'delete-disk','succeeded',0)`;
+          });
+          await withCandidateBuild(db, async ({ check, seal }) => {
+            await seal({ employeeMaxRunning: 5 });
+            const { dEntry } = await check();
+            expect(dEntry.sessions.map((entry) => entry.status)).toEqual([
+              'purged_vm',
+              'purged_vm',
+            ]);
+            await seal({ employeeMaxRunning: 6 });
+            await expect(check()).rejects.toThrow(
+              'vm_candidate_host_configuration',
+            );
+          });
         } finally {
           launch.mockRestore();
           await db`delete from allrice_d_entry_task_queue where thread_id=${thread.id} and vm_id=${vmId}`;

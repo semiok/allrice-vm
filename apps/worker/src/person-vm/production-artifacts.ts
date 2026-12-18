@@ -63,18 +63,14 @@ export async function verifyProductionPersonVmExecutables(
   }
 }
 
-export async function readVerifiedProductionPersonVmInputs(
+export async function verifyProductionPersonVmHostArtifacts(
+  native: ProductionHostConfiguration['native'],
   signal: AbortSignal,
 ) {
-  signal.throwIfAborted();
-  const loaded = await readProductionHostConfiguration(signal);
-  await verifyProductionPersonVmExecutables(
-    loaded.configuration.native,
-    signal,
-  );
+  await verifyProductionPersonVmExecutables(native, signal);
   try {
     await verifyReadonlyCommandMemoryDirectory(
-      loaded.configuration.native.readonlyCommandMemoryDirectory,
+      native.readonlyCommandMemoryDirectory,
       signal,
     );
   } catch {
@@ -82,5 +78,16 @@ export async function readVerifiedProductionPersonVmInputs(
     throw new ProductionPersonVmArtifactsUnavailable();
   }
   signal.throwIfAborted();
+}
+
+export async function readVerifiedProductionPersonVmInputs(
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const loaded = await readProductionHostConfiguration(signal);
+  await verifyProductionPersonVmHostArtifacts(
+    loaded.configuration.native,
+    signal,
+  );
   return loaded;
 }

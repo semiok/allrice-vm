@@ -52,7 +52,7 @@ import {
   readPersonVmWorkDiskFile,
 } from '@allrice/person-vm';
 import { parseProductionHostConfiguration } from '../person-vm/production-config.js';
-import { verifyProductionPersonVmExecutables } from '../person-vm/production-artifacts.js';
+import { verifyProductionPersonVmHostArtifacts } from '../person-vm/production-artifacts.js';
 import {
   assertProductionHostMemoryCapacity,
   assertProductionLaunchMemoryBudget,
@@ -953,7 +953,7 @@ async function checkDEntrySessions(
   sessions: DEntrySession[],
   inventory: SnapshotInventory,
   options: {
-    release?: ReleaseSource;
+    candidateHost: CandidateVmHost | null;
     phase?: 'pre-stop' | 'stopped';
     vmDiskRoot?: string;
   },
@@ -1053,11 +1053,8 @@ async function checkDEntrySessions(
         await closeReader();
         current = { storageKey: key };
         try {
-          if (options.release)
-            candidate ??= await readCandidateVm(
-              primary.artifactId,
-              options.release,
-            );
+          if (options.candidateHost)
+            candidate ??= await readCandidateVm(options.candidateHost);
           const root = candidate?.root ?? options.vmDiskRoot;
           if (!root) throw Error('vm_candidate_build_identity');
           current.snapshot = await checkVmSnapshot(
@@ -1129,14 +1126,15 @@ function releaseFailure(error: unknown, fallback: string) {
 }
 
 type ReleaseSource = Parameters<typeof readSealedPersonVmReleaseStorage>[0];
+type CandidateVmHost = NonNullable<
+  Awaited<ReturnType<typeof readCandidateVmHost>>
+>;
 
-async function readCandidateVm(artifactId: string, release: ReleaseSource) {
+async function readCandidateVmHost(artifactId: string, release: ReleaseSource) {
   const approved = currentDshNativeControlArtifact();
   if (approved.artifactId !== artifactId || approved.root !== release.root)
     throw Error('vm_candidate_artifact');
-  const {
-    configuration: { disk, native, memory, lifecycle, egress },
-  } = await readSealedPersonVmReleaseStorage(
+  const sealed = await readSealedPersonVmReleaseStorage(
     release,
     parseProductionHostConfiguration,
   ).catch((error: unknown) => {
@@ -1147,17 +1145,15 @@ async function readCandidateVm(artifactId: string, release: ReleaseSource) {
       { cause: error },
     );
   });
+  if (!sealed) return null;
+  const { disk, native, memory, lifecycle, egress } = sealed.configuration;
   if (!egress || (disk.preprovision?.enabled && process.platform !== 'darwin'))
     throw Error('vm_candidate_host_configuration');
-  await access(releaseExt4Reader, constants.X_OK).catch(() => {
-    throw Error('vm_work_disk_reader_unavailable');
-  });
-  const { accountLaunch } = native;
   const platformMemory = memory.policy.physicalBytes / 1024 ** 2;
   const profiles = createProductionLaunchProfiles(
     native.image,
     platformMemory,
-    accountLaunch?.industryVm,
+    native.accountLaunch?.industryVm,
   );
   try {
     assertProductionLaunchMemoryBudget(
@@ -1168,12 +1164,23 @@ async function readCandidateVm(artifactId: string, release: ReleaseSource) {
   } catch {
     throw Error('vm_candidate_memory_budget');
   }
-  await verifyProductionPersonVmExecutables(
+  await verifyProductionPersonVmHostArtifacts(
     native,
     AbortSignal.timeout(30_000),
   ).catch((error: unknown) => {
-    throw Error(releaseFailure(error, 'vm_candidate_host_artifact'));
+    throw Error(releaseFailure(error, 'vm_candidate_host_artifact'), {
+      cause: error,
+    });
   });
+  return { disk, native, lifecycle, platformMemory, profiles };
+}
+
+async function readCandidateVm(host: CandidateVmHost) {
+  const { disk, native, lifecycle, platformMemory, profiles } = host;
+  await access(releaseExt4Reader, constants.X_OK).catch(() => {
+    throw Error('vm_work_disk_reader_unavailable');
+  });
+  const { accountLaunch } = native;
   const launch = accountLaunch && {
     artifactRoot: accountLaunch.artifactRoot,
     probeSha256: accountLaunch.probeSha256,
@@ -1316,11 +1323,32 @@ export async function checkNativeReleaseCandidate(
       );
     }
   }
+  // The sealed Host will initialize even when there is no retained disk.
+  // Account for its startup separately from the per-session storage proof.
+  const candidateHost = options.release
+    ? await readCandidateVmHost(primary.artifactId, options.release).catch(
+        (error: unknown) => {
+          const status = releaseFailure(
+            error,
+            'vm_candidate_host_configuration',
+          );
+          throw Error(
+            `DSH_NATIVE_D_ENTRY_INCOMPATIBLE [${status}]\n` +
+              JSON.stringify({ candidateHost: { status } }),
+            { cause: error },
+          );
+        },
+      )
+    : null;
   const dEntry = await checkDEntrySessions(
     primary,
     [...contexts.dEntrySessions, ...contexts.dEntryLegacyRoots],
     options.dEntryRetention ?? dEntryNativeRetentionManifest,
-    options,
+    {
+      candidateHost,
+      phase: options.phase,
+      vmDiskRoot: options.release ? undefined : options.vmDiskRoot,
+    },
   );
   const unconfirmed = contexts.dEntryUnconfirmed;
   const orphanedReceipts = contexts.dEntryOrphanedReceipts;
