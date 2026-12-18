@@ -100,7 +100,8 @@ describe.skipIf(!browserExecutable)('native browser page carrier', () => {
             { name: 'allrice_session', value: sessionToken, url: f.origin },
           ]),
         );
-        const page = await phase('browser page', 6_000, context.newPage());
+        // The first renderer can start slowly on a cold hosted runner.
+        const page = await phase('browser page', 30_000, context.newPage());
         page.on('pageerror', (error) => pageErrors.push(error.name));
         page.on('response', (response) => {
           if (new URL(response.url()).origin === f.origin)

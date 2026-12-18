@@ -30,6 +30,7 @@ export interface CorpusFile {
 }
 export interface CorpusScenario {
   id: string;
+  capture?: string;
   sessionId: string;
   nativeTools: string[];
   files: CorpusFile[];
@@ -42,6 +43,10 @@ export interface CorpusScenario {
   };
   proof?: object;
   toolResult?: string;
+  toolResults?: string[];
+  title?: string;
+  history?: string[];
+  summary?: string;
   reply?: string;
   coverage?: BootstrapCoverageQuery;
 }

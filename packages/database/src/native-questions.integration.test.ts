@@ -837,7 +837,9 @@ suite('MET-210 PR4a chat boundaries and populated-schema upgrade', () => {
     },
   );
 
-  it('PR4 current-chat HTTP answer preserves long native IDs and rejects removed or revoked cards atomically', async () => {
+  it('PR4 current-chat HTTP answer preserves long native IDs and rejects removed or revoked cards atomically', async ({
+    task,
+  }) => {
     // Web uses Bundler resolution; do not include its sources in the database
     // package's NodeNext typecheck. Vitest still loads the actual route here.
     const { POST: postChatMessage } = await import(
@@ -875,7 +877,6 @@ suite('MET-210 PR4a chat boundaries and populated-schema upgrade', () => {
       threadId: turn.nativeSessionId,
       turnId,
     });
-    webIdentity.getRequestContext.mockResolvedValue(f.owner);
     const post = (clientMessageId: string) =>
       postChatMessage(
         new Request(
@@ -902,6 +903,34 @@ suite('MET-210 PR4a chat boundaries and populated-schema upgrade', () => {
         { params: Promise.resolve({ id: f.session.id }) },
       );
     const acceptedId = randomUUID();
+    const before = await rows(f.session.id);
+    webIdentity.getRequestContext.mockResolvedValue(f.neighbor);
+    const refused = await post(acceptedId);
+    const refusedMessages =
+      await isolated.db`select id from allrice_messages where client_message_id=${acceptedId}`;
+    const refusedInputs =
+      await isolated.db`select user_message_id from allrice_chat_input_requests where client_message_id=${acceptedId}`;
+    const refusedCommands =
+      await isolated.db`select id from allrice_conversation_commands where client_user_message_id=${acceptedId}`;
+    Object.assign(task.meta, {
+      dshGoldenReplay: {
+        crossPrincipalMisbindings: {
+          checked: 1,
+          count: Number(
+            ![403, 404].includes(refused.status) ||
+              refusedMessages.length !== 0 ||
+              refusedInputs.length !== 0 ||
+              refusedCommands.length !== 0,
+          ),
+        },
+      },
+    });
+    expect([403, 404]).toContain(refused.status);
+    expect(refusedMessages).toEqual([]);
+    expect(refusedInputs).toEqual([]);
+    expect(refusedCommands).toEqual([]);
+    expect(await rows(f.session.id)).toEqual(before);
+    webIdentity.getRequestContext.mockResolvedValue(f.owner);
     const accepted = await post(acceptedId);
     expect(accepted.status).toBe(202);
     expect(questionId.length).toBeGreaterThan(255);

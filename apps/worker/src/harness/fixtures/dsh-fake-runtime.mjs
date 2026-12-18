@@ -1,6 +1,7 @@
 import process from 'node:process';
 import { createInterface } from 'node:readline';
 import { setImmediate } from 'node:timers';
+import { DSH_INSTALLED_DISTRIBUTION } from '../../../../../packages/contracts/src/dsh-distribution.generated.ts';
 
 let seq = 0;
 let initializedProvider = '';
@@ -152,7 +153,7 @@ lines.on('line', (line) => {
     respond(frame.id, {
       serverInfo: {
         name: 'deepseek-harness-sdk-runtime',
-        version: `${process.env.DSH_DISTRIBUTION_VERSION ?? '0.2.1-rc.2'}-fake`,
+        version: `${process.env.DSH_DISTRIBUTION_VERSION ?? DSH_INSTALLED_DISTRIBUTION.version}-fake`,
       },
       capabilities: {
         employeeDocumentsSchemaVersion:

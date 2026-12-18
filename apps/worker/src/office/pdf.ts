@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto';
 import {
+  DSH_INSTALLED_DISTRIBUTION,
   OfficePdfExportSchema,
   type ExecutionLocation,
 } from '@allrice/contracts';
@@ -182,7 +183,7 @@ export async function generateOfficePdfExport(
       : [],
     nativeConversion: {
       status: 'converted' as const,
-      provider: '@deepseek-ai/dsh-office-to-pdf@0.2.1-rc.2',
+      provider: `@deepseek-ai/dsh-office-to-pdf@${DSH_INSTALLED_DISTRIBUTION.version}`,
       backend: 'platform-dsh-provider',
       sourceFormat: format,
       executionLocation: 'cloud' as const,

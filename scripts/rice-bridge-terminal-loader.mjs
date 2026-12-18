@@ -5,6 +5,7 @@ import { lstatSync, readFileSync, readdirSync, realpathSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { isSea } from 'node:sea';
+import { DSH_INSTALLED_DISTRIBUTION } from '../packages/contracts/src/dsh-distribution.generated.ts';
 
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const roots = new Set([
@@ -38,8 +39,9 @@ export function verifyTerminalRuntime(
       packages.size !== manifest.packages.length ||
       packages.get('@deepseek-ai/cordis') !== '4.0.5' ||
       packages.get('@deepseek-ai/dsh-api-terminal-controller') !==
-        '0.2.1-rc.2' ||
-      packages.get('@deepseek-ai/dsh-subprocess-local') !== '0.2.1-rc.2' ||
+        DSH_INSTALLED_DISTRIBUTION.version ||
+      packages.get('@deepseek-ai/dsh-subprocess-local') !==
+        DSH_INSTALLED_DISTRIBUTION.version ||
       packages.get('node-pty') !== '1.2.0-beta.15' ||
       packages.get('koffi') !== '3.1.1' ||
       packages.get(`@koromix/koffi-darwin-${host.architecture}`) !== '3.1.1'

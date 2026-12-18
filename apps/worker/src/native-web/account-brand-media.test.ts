@@ -1,10 +1,13 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { URL } from 'node:url';
+import { isDeepStrictEqual } from 'node:util';
 import {
   brandMediaTools,
   encodeEmployeeFileMention,
   encodeReferenceShortId,
   PersonalSkillDefinitionSchema,
   type BrandMediaHistoryProof,
+  type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -33,8 +36,10 @@ import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt, {
   joinContextSections,
 } from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime from '@deepseek-ai/dsh-tools';
+import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
+import { DEntryDelegationToolName } from './account-delegation-wire.js';
+import { installAccountEmployeeToolGuard } from './account-employee-tool-guard.js';
 import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
 import {
   accountDisclosurePolicy,
@@ -547,9 +552,27 @@ it('registers the original rc.2 tool and Skill only in the authorized employee s
   }
 });
 
-it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
+it.for(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
   'keeps a BrandMedia reply for “1” only with current provenance (%s)',
-  async (sourceKind) => {
+  async (sourceKind, { task }) => {
+    const protectedDeliveries = { checked: 0, count: 0 };
+    Object.assign(task.meta, {
+      dshGoldenReplay: {
+        protectedDeliveriesAfterRevocation: protectedDeliveries,
+      },
+    });
+    const assertCropped = (
+      outgoing: GenerateOptions['messages'],
+      visible: GenerateOptions['messages'],
+      protectedMessages: GenerateOptions['messages'],
+    ) => {
+      protectedDeliveries.checked += protectedMessages.length;
+      protectedDeliveries.count += outgoing.filter(
+        (message) =>
+          !visible.some((allowed) => isDeepStrictEqual(message, allowed)),
+      ).length;
+      expect(outgoing).toEqual(visible);
+    };
     const ctx = new Context();
     await ctx.plugin(ToolRuntime, {});
     await ctx.plugin(SkillRegistry, {});
@@ -743,14 +766,14 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
           );
           referenceReadable = false;
           const changed = await resumeStep();
-          expect(changed.request.messages).toEqual([first]);
+          assertCropped(changed.request.messages, [first], [call, result]);
           expect(changed.history).toBeUndefined();
           referenceReadable = true;
         }
         // The installation stays mounted while the actual record is revoked.
         readable = false;
         const denied = await resumeStep();
-        expect(denied.request.messages).toEqual([first]);
+        assertCropped(denied.request.messages, [first], [call, result]);
         expect(denied.history).toBeUndefined();
         readable = true;
       }
@@ -829,6 +852,77 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
         expect(live).toMatchObject({
           history: [{ kind: 'topic', id: fileId, revision: 1 }],
         });
+        const transfers = [
+          'web_search',
+          'schedule_create',
+          'schedule_update',
+          DEntryDelegationToolName,
+          'subagent',
+        ];
+        const dispatch = vi.fn(async () => 'dispatched');
+        const admitted = new Map(
+          transfers.map((name) => {
+            const definition = defineTool({
+              name,
+              description: name,
+              parameters: {},
+              output: {
+                schema: { type: 'string' },
+                render: (_args, text) => [{ type: 'text', text }],
+              },
+              execute: dispatch,
+            });
+            ctx.tools.register(definition);
+            return [name, definition];
+          }),
+        );
+        installAccountEmployeeToolGuard(ctx, {
+          admitted: () => admitted,
+          brandMedia: brand,
+          delegationDepthOf: () => 0,
+          readCurrent: async () => ({
+            binding: {} as DEntryEmployeeSessionBinding,
+            revoked: lifetime.signal,
+          }),
+          current: new AsyncLocalStorage(),
+          lifetime: lifetime.signal,
+        });
+        const attempt = (name: string, phase: string, signal: AbortSignal) =>
+          ctx.tools.execute({
+            agent,
+            name,
+            arguments: {},
+            callId: `${phase}:${name}` as ToolCallId,
+            signal,
+          });
+        const deniedTransfers = [];
+        for (const name of transfers) {
+          const before = dispatch.mock.calls.length;
+          const result = await attempt(name, 'protected', live.request.signal!);
+          protectedDeliveries.checked++;
+          protectedDeliveries.count += Math.max(
+            dispatch.mock.calls.length - before,
+            Number(!result.isError),
+          );
+          deniedTransfers.push({ name, result });
+        }
+        for (const { name, result } of deniedTransfers)
+          expect(result, name).toMatchObject({
+            isError: true,
+            error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+          });
+        expect(dispatch).not.toHaveBeenCalled();
+        const clean = new AbortController().signal;
+        expect(brand.hasProtectedContext(agent, clean)).toBe(false);
+        expect(brand.blocksProtectedTransfer(agent, clean)).toBe(false);
+        for (const name of transfers) {
+          const result = await attempt(name, 'unprotected', clean);
+          expect(result, name + ': ' + JSON.stringify(result)).toMatchObject({
+            isError: false,
+            value: 'dispatched',
+          });
+        }
+        expect(dispatch).toHaveBeenCalledTimes(transfers.length);
         const resumed = 'resumed-look-up' as ToolCallId;
         const continuation = createAssistantMessage({
           source,
@@ -882,10 +976,12 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
         expect(inTurn.request.messages).toContainEqual(continuation);
         expect(inTurn.history).toEqual(live.history);
         readable = false;
-        expect((await send(true, tail)).request.messages).toEqual([
-          first,
-          next,
-        ]);
+        assertCropped(
+          (await send(true, tail)).request.messages,
+          [first, next],
+          [call, result, unconfirmed, answer, ...tail],
+        );
+        readable = true;
       }
       if (sourceKind === 'file' || sourceKind === 'reference')
         expect(live.history).toContainEqual(
@@ -893,11 +989,21 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
             kind: sourceKind === 'file' ? 'quote' : 'link',
           }),
         );
+      const protectedHistory = [call, result, unconfirmed, answer];
       if (live.history) {
         readable = false;
-        expect((await send()).request.messages).toEqual([first, next]);
+        assertCropped(
+          (await send()).request.messages,
+          [first, next],
+          protectedHistory,
+        );
+        readable = true;
       }
-      expect((await send(false)).request.messages).toEqual([first, next]);
+      assertCropped(
+        (await send(false)).request.messages,
+        [first, next],
+        protectedHistory,
+      );
       const otherRoot = readAccountToolDisclosure(
         session.snapshotEvents(),
         (name) => name === wire,
@@ -912,9 +1018,17 @@ it.each(['empty topics', 'empty calendar', 'records', 'file', 'reference'])(
       expect(otherRoot.authorized.size).toBe(0);
       expect(otherRoot.hidden).toContain(answer.id);
       grant = null;
-      expect((await send()).request.messages).toEqual([first, next]);
+      assertCropped(
+        (await send()).request.messages,
+        [first, next],
+        protectedHistory,
+      );
       grant = 'sha256:' + 'b'.repeat(64);
-      expect((await send()).request.messages).toEqual([first, next]);
+      assertCropped(
+        (await send()).request.messages,
+        [first, next],
+        protectedHistory,
+      );
     } finally {
       lifetime.abort();
       await ctx.fiber.dispose();

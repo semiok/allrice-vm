@@ -720,6 +720,54 @@ async function privateAssets(packages, expected) {
   );
 }
 
+export function principalBuildVersion(source, installedVersion) {
+  const file = ts.createSourceFile(
+    'build.mjs',
+    source,
+    ts.ScriptTarget.Latest,
+    true,
+    ts.ScriptKind.JS,
+  );
+  const declarations = file.statements
+    .filter(
+      (statement) =>
+        ts.isVariableStatement(statement) &&
+        !!(statement.declarationList.flags & ts.NodeFlags.Const),
+    )
+    .flatMap((statement) => [...statement.declarationList.declarations])
+    .filter(({ name }) => ts.isIdentifier(name) && name.text === 'dshVersion');
+  if (declarations.length !== 1 || !declarations[0].initializer) return;
+  const initializer = declarations[0].initializer;
+  if (ts.isStringLiteral(initializer)) return initializer.text;
+  if (
+    ts.isPropertyAccessExpression(initializer) &&
+    ts.isIdentifier(initializer.expression) &&
+    initializer.expression.text === 'DSH_INSTALLED_DISTRIBUTION' &&
+    initializer.name.text === 'version' &&
+    file.statements.some((statement) => {
+      if (
+        !ts.isImportDeclaration(statement) ||
+        !ts.isStringLiteral(statement.moduleSpecifier) ||
+        statement.importClause?.isTypeOnly ||
+        statement.moduleSpecifier.text !== '@allrice/contracts'
+      )
+        return false;
+      const bindings = statement.importClause?.namedBindings;
+      return (
+        bindings &&
+        ts.isNamedImports(bindings) &&
+        bindings.elements.some(
+          ({ name, propertyName, isTypeOnly }) =>
+            !isTypeOnly &&
+            name.text === 'DSH_INSTALLED_DISTRIBUTION' &&
+            (!propertyName || propertyName.text === name.text),
+        )
+      );
+    })
+  )
+    return installedVersion;
+}
+
 async function currentFacts(root) {
   const [
     distribution,
@@ -809,7 +857,7 @@ async function currentFacts(root) {
     'web-client': { version: manifests[web]?.engines?.dsh },
     principal: {
       versions: [
-        /const dshVersion = '([^']+)'/.exec(principal)?.[1],
+        principalBuildVersion(principal, version),
         ...(principalOutput ? [principalOutput.dshVersion] : []),
       ],
     },

@@ -8,6 +8,7 @@ import {
   type SessionEvent,
 } from '@deepseek-ai/dsh-session';
 import {
+  DSH_INSTALLED_DISTRIBUTION,
   HostHistoryAttachmentSchema,
   HostHistoryBindingSchema,
   HostHistorySnapshotSchema,
@@ -225,7 +226,7 @@ export async function captureHostHistory(input: {
   // Fix this inspect cut before awaiting another owner. Entries and source
   // hashes must describe the same prefix, even if an attached source advances.
   const source = {
-    dshVersion: '0.2.1-rc.2',
+    dshVersion: DSH_INSTALLED_DISTRIBUTION.version,
     sessionFormatVersion: SESSION_FORMAT_VERSION,
     headerHash: hostHistoryDigest(inspection.meta),
     inheritedEventCount: inspection.inheritedEventCount,

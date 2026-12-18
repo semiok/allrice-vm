@@ -4,11 +4,32 @@
     "uncommitted": ["?? .KEEP"],
     "distributionVersion": "0.2.1-rc.2",
     "sessionFormat": 4,
-    "contract": { "current": 1, "readsFrom": 1 },
+    "contract": {
+      "current": 1,
+      "readsFrom": 1
+    },
     "nativeArtifactId": "sha256:e8c0d23b0214082e3269f39e3246c30d0c293a0f75847d54ea205a27e9ce20d8",
     "platform": "darwin-arm64 node v22.23.2",
     "model": "synthetic loopback HTTP; no provider credentials",
     "normalizedCwd": "/allrice/journal-fixture"
+  },
+  "additionalCaptures": {
+    "MET-309 U3-A": {
+      "allriceCommit": "e91dc891267d701af82c36e7ae1607315b6717cc",
+      "allriceTree": "ee1f17a753561d1687f732150e7615cd01375680",
+      "uncommitted": [],
+      "distributionVersion": "0.2.1-rc.2",
+      "distributionGeneration": "dsh-0.2.1-rc.2-687f282",
+      "sessionFormat": 4,
+      "contract": {
+        "current": 1,
+        "readsFrom": 1
+      },
+      "nativeArtifactId": "sha256:5b35548bdab8f9c8fc1c4807ea7cafe4e8579b8f265da1af4e00cf6646b266c1",
+      "platform": "darwin-arm64 node v22.23.2",
+      "model": "synthetic loopback HTTP; no provider credentials",
+      "normalizedCwd": "/allrice/journal-fixture"
+    }
   },
   "scenarios": [
     {
@@ -125,6 +146,55 @@
           "sha256": "3b017726f6dc8a69816dcf70502ec76669d2e25c89b0a6abe30a7e8a12a2f0cd"
         }
       ]
+    },
+    {
+      "id": "employee-conversation",
+      "sessionId": "dsh-00000000-0000-4000-8000-000000000012",
+      "nativeTools": [],
+      "title": "Record launch ticket AR-309.",
+      "history": [
+        "Record launch ticket AR-309.",
+        "The launch decision is recorded under AR-309."
+      ],
+      "files": [
+        {
+          "path": "employee-conversation/--allrice-journal-fixture--/dsh-00000000-0000-4000-8000-000000000012/session.v4.jsonl",
+          "sha256": "3ac8ffdea7bc8fb47c8deebc58e04a25d9812a2b0feb803c14c1f2ad4a3a1013"
+        }
+      ],
+      "capture": "MET-309 U3-A"
+    },
+    {
+      "id": "multi-turn-tool",
+      "sessionId": "dsh-00000000-0000-4000-8000-000000000012",
+      "nativeTools": ["workspace.session.search"],
+      "toolResults": ["AR-309 owner verified", "AR-309 deadline verified"],
+      "files": [
+        {
+          "path": "multi-turn-tool/--allrice-journal-fixture--/dsh-00000000-0000-4000-8000-000000000012/session.v4.jsonl",
+          "sha256": "3653e39f14617100f847f59a0712cebbe422cecda6851c60914548f9935fae6d"
+        }
+      ],
+      "capture": "MET-309 U3-A"
+    },
+    {
+      "id": "compacted-conversation",
+      "sessionId": "dsh-00000000-0000-4000-8000-000000000012",
+      "nativeTools": ["workspace.session.search"],
+      "summary": "Ticket AR-309 retains the launch owner and deadline.",
+      "history": [
+        "Record launch ticket AR-309.",
+        "The launch decision is recorded under AR-309.",
+        "AR-309 owner verified",
+        "AR-309 deadline verified"
+      ],
+      "files": [
+        {
+          "path": "compacted-conversation/--allrice-journal-fixture--/dsh-00000000-0000-4000-8000-000000000012/session.v4.jsonl",
+          "sha256": "fbad06b3a32a3c3b72de6f2bafc5ac8e7e8eb7dbb355ff0df31f859221893f58"
+        }
+      ],
+      "capture": "MET-309 U3-A"
     }
   ]
 }

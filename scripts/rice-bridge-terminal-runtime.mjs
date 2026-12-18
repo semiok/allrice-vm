@@ -15,6 +15,7 @@ import {
 import { createRequire } from 'node:module';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { DSH_INSTALLED_DISTRIBUTION } from '../packages/contracts/src/dsh-distribution.generated.ts';
 import { verifyTerminalRuntime } from './rice-bridge-terminal-loader.mjs';
 
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
@@ -69,7 +70,7 @@ export async function prepareTerminalRuntime(
     }
     if (
       metadata.name.startsWith('@deepseek-ai/dsh-') &&
-      metadata.version !== '0.2.1-rc.2'
+      metadata.version !== DSH_INSTALLED_DISTRIBUTION.version
     )
       throw Error('HUMAN_TERMINAL_DSH_VERSION_NOT_LOCKED');
     sources.set(metadata.name, {

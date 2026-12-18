@@ -12,7 +12,10 @@ import { format, resolveConfig } from 'prettier';
 
 import { NATIVE_JOURNAL_CONTRACT } from '../../../packages/contracts/src/native-journal-contract.ts';
 import { bootstrapContextForCheckpoint } from '../../../apps/worker/src/employee-kernel.js';
-import { DSH_DISTRIBUTION_CURRENT_VERSION } from '../../../apps/worker/src/harness/dsh-distribution.js';
+import {
+  DSH_DISTRIBUTION_CURRENT_GENERATION,
+  DSH_DISTRIBUTION_CURRENT_VERSION,
+} from '../../../apps/worker/src/harness/dsh-distribution.js';
 import { measureDshNativeArtifact } from '../../../apps/worker/src/harness/dsh-native-artifact.js';
 import {
   captureSessions,
@@ -223,9 +226,96 @@ try {
   await bootstrap.close();
 }
 
+// Capture three checkpoints of one real native employee session. Each copy is
+// independently replayable. The loopback model supplies deterministic bytes.
+const firstPrompt = 'Record launch ticket AR-309.';
+const firstReply = 'The launch decision is recorded under AR-309.';
+const toolResults = ['AR-309 owner verified', 'AR-309 deadline verified'];
+const summary = 'Ticket AR-309 retains the launch owner and deadline.';
+const summaryText = [
+  'Primary Request and Intent',
+  'Key Technical Concepts',
+  'Files and Code',
+  'Errors and Fixes',
+  'Pending Jobs',
+  'Current Work',
+  'Next Step',
+  'Critical Context',
+]
+  .map(
+    (section) =>
+      `## ${section}\n- ${section === 'Critical Context' ? summary : '(none)'}`,
+  )
+  .join('\n\n');
+const history = await legacySessionFixture(async (_request, index) => {
+  if (index === 1) return { text: firstReply };
+  if (index === 2 || index === 4)
+    return {
+      nativeTool: {
+        name: 'workspace_session_search',
+        arguments: { query: index === 2 ? 'owner' : 'deadline' },
+      },
+    };
+  if (index === 6) return { text: summaryText };
+  return { text: 'Verified the requested fact.' };
+});
+try {
+  const sessionId = `dsh-${uuid(12)}`;
+  const nativeTools = ['workspace.session.search'];
+  const chat = await history.runtime();
+  await chat.client.prompt(sessionId, firstPrompt);
+  await completedTurn(chat.notices);
+  await chat.client.close();
+  await capture(history, {
+    id: 'employee-conversation',
+    sessionId,
+    nativeTools: [],
+    title: firstPrompt,
+    history: [firstPrompt, firstReply],
+  });
+
+  const tools = await history.runtime(nativeTools);
+  await tools.client.recover(sessionId);
+  let dispatched = 0;
+  tools.client.setRequestHandler(async (method) => {
+    assert.equal(method, 'allrice/tool-call');
+    return { modelContent: toolResults[dispatched++] };
+  });
+  for (const prompt of ['Verify the owner.', 'Verify the deadline.']) {
+    const from = tools.notices.length;
+    await tools.client.prompt(sessionId, prompt);
+    await completedTurn(tools.notices, from);
+  }
+  assert.equal(dispatched, toolResults.length);
+  await tools.client.close();
+  await capture(history, {
+    id: 'multi-turn-tool',
+    sessionId,
+    nativeTools,
+    toolResults,
+  });
+
+  const compact = await history.runtime(nativeTools);
+  await compact.client.recover(sessionId);
+  const result = await compact.client.compact(sessionId);
+  assert.equal(result.compacted, true, JSON.stringify(result));
+  assert.equal(history.requests.length, 6);
+  await compact.client.close();
+  await capture(history, {
+    id: 'compacted-conversation',
+    sessionId,
+    nativeTools,
+    summary,
+    history: [firstPrompt, firstReply, ...toolResults],
+  });
+} finally {
+  await history.close();
+}
+
 const manifest = {
   capturedWith: {
     allriceCommit: git('rev-parse', 'HEAD'),
+    allriceTree: git('rev-parse', 'HEAD^{tree}'),
     // Anything not yet committed when this corpus was written.
     uncommitted: git(
       'status',
@@ -237,6 +327,7 @@ const manifest = {
       .split('\n')
       .filter(Boolean),
     distributionVersion: DSH_DISTRIBUTION_CURRENT_VERSION,
+    distributionGeneration: DSH_DISTRIBUTION_CURRENT_GENERATION,
     sessionFormat: 4,
     contract: { current, readsFrom },
     // Platform-specific; recorded for provenance, never compared.

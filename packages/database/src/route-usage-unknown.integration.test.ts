@@ -199,7 +199,9 @@ integration('route usage unknown cost and completeness (real PG)', () => {
     expect(() => assertQuotaAvailable(quota)).not.toThrow();
   });
 
-  it('known → null and repeated/concurrent retries update one durable ledger row, not duplicate runs or tokens', async () => {
+  it('known → null and repeated/concurrent retries update one durable ledger row, not duplicate runs or tokens', async ({
+    task,
+  }) => {
     const f = await fixture(),
       decision = await record(f);
     await complete(f, knownOutcome(decision.id));
@@ -212,14 +214,32 @@ integration('route usage unknown cost and completeness (real PG)', () => {
     };
     await complete(f, unknown);
     await Promise.all([complete(f, unknown), complete(f, unknown)]);
-    const after = await persisted(decision.id);
-    expect(after.ledger.id).toBe(first.ledger.id);
-    expect(after.decision.cost_cents).toBeNull();
-    expect(after.ledger.cost_cents).toBeNull();
+    const ledger = await database.db<{ id: string }[]>`
+      select id from allrice_model_usage_ledger where route_decision_id=${decision.id}`;
     const quota = await getOrganizationModelQuota(
       f.task.scope.organizationId,
       database.db,
     );
+    Object.assign(task.meta, {
+      dshGoldenReplay: {
+        duplicateExecutionsOrCharges: {
+          checked: 1,
+          count: Math.max(
+            0,
+            quota.usedRuns - 1,
+            ledger.length - 1,
+            Number(
+              ledger.length > 0 &&
+                !ledger.some(({ id }) => id === first.ledger.id),
+            ),
+          ),
+        },
+      },
+    });
+    const after = await persisted(decision.id);
+    expect(after.ledger.id).toBe(first.ledger.id);
+    expect(after.decision.cost_cents).toBeNull();
+    expect(after.ledger.cost_cents).toBeNull();
     expect(quota).toMatchObject({
       usedRuns: 1,
       usedTokens: 120,

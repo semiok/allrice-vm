@@ -613,9 +613,14 @@ async function loadRetainedRunBackend(cli, readonlyRoot) {
       throw Error('UNVERIFIED_DSH_READER');
     return location;
   };
-  const base = createRequire(
-    await resolveSealed(cliRequire, '@deepseek-ai/dsh-base/package.json'),
+  // The retained probe also runs as inline ESM. Its generation comes from
+  // the DSH release already verified and mounted by the Host.
+  const baseManifest = await resolveSealed(
+    cliRequire,
+    '@deepseek-ai/dsh-base/package.json',
   );
+  const { version } = JSON.parse(await readFile(baseManifest, 'utf8'));
+  const base = createRequire(baseManifest);
   const backendId = '@deepseek-ai/dsh-session-persistence-jsonl';
   const metadata = JSON.parse(
     await readFile(
@@ -623,7 +628,13 @@ async function loadRetainedRunBackend(cli, readonlyRoot) {
       'utf8',
     ),
   );
-  if (metadata.version !== '0.2.1-rc.2') throw Error('UNVERIFIED_DSH_READER');
+  if (
+    typeof version !== 'string' ||
+    !version ||
+    metadata.name !== backendId ||
+    metadata.version !== version
+  )
+    throw Error('UNVERIFIED_DSH_READER');
   const backendLocation = await resolveSealed(base, backendId);
   const cordisLocation = await resolveSealed(
     createRequire(backendLocation),

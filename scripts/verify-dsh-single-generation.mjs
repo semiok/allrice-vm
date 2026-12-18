@@ -243,7 +243,7 @@ export async function verifyDshSingleGeneration({
   if (problems.length)
     throw new Error(
       `DSH single generation: every @deepseek-ai/dsh package must be exactly ${version} ` +
-        '(apps/worker/dsh/upstream.json), declared under its own name, with no unregistered DSH patch. ' +
+        '(apps/worker/dsh/distribution.json), declared under its own name, with no unregistered DSH patch. ' +
         'An upgrade bumps all of them in one change; see docs/operations/dsh-upstream-governance.md.\n- ' +
         problems.join('\n- '),
     );

@@ -2,6 +2,7 @@ import { expect, it } from 'vitest';
 import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DSH_INSTALLED_DISTRIBUTION } from '../packages/contracts/src/dsh-distribution.generated.ts';
 import { sensitivePageCapability } from '../packages/d-entry-principal/src/page-capability-policy.ts';
 import {
   addedSensitivePageEndpoints,
@@ -18,7 +19,7 @@ it('reads public generated metadata for the pinned release while old store entri
   const store = await mkdtemp(join(tmpdir(), 'dsh-page-endpoints-'));
   try {
     const name = '@deepseek-ai/dsh-test';
-    const version = '0.2.1-rc.2';
+    const { version } = DSH_INSTALLED_DISTRIBUTION;
     const packageRoot = join(
       store,
       `@deepseek-ai+dsh-test@${version}_peer`,

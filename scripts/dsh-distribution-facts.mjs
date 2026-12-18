@@ -10,12 +10,22 @@ export function distributionFacts(distribution) {
     'DSH distribution schema must be v2',
   );
   const generations = distribution.generations;
+  const { upstream } = distribution;
+  assert.equal(
+    upstream?.license,
+    'MIT',
+    'approved DSH distribution must be MIT',
+  );
+  assert.match(upstream.repository, /^https:\/\/[^\s]+$/);
+  assert.match(upstream.wireServerName, /^[\w-]+$/);
   assert.ok(Array.isArray(generations) && generations.length > 0);
   const byId = new Map();
   for (const generation of generations) {
     assert.match(generation.generation, /^dsh-[a-z0-9.-]+$/);
     assert.match(generation.version, /^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/);
     assert.match(generation.commit, /^[a-f0-9]{40}$/);
+    if (generation.sourceTree != null)
+      assert.match(generation.sourceTree, /^[a-f0-9]{40}$/);
     assert.equal(
       generation.generation,
       `dsh-${generation.version}-${generation.commit.slice(0, 7)}`,
@@ -36,7 +46,9 @@ export function distributionFacts(distribution) {
   const installed = select('installedGeneration');
   const candidate = select('upgradeCandidateGeneration', false);
   assert.ok(
-    installed.frozenProfileAllowed && installed.sourceArchiveSha256,
+    installed.frozenProfileAllowed &&
+      installed.sourceArchiveSha256 &&
+      installed.sourceTree,
     'installed generation must be pinned and allowed',
   );
   assert.equal(
@@ -51,14 +63,36 @@ export function distributionFacts(distribution) {
 
 export function renderDistributionFacts(distribution) {
   const facts = distributionFacts(distribution);
-  const value = (name, data) =>
-    `export const ${name} = ${JSON.stringify(data, null, 2)} as const;`;
+  const value = (name, data) => {
+    if (data === null) return `export const ${name} = null;`;
+    // Keep the existing runtime contract shape. The source tree is provenance.
+    const runtime = { ...data };
+    delete runtime.sourceTree;
+    return `export const ${name} = ${JSON.stringify(runtime, null, 2)} as const;`;
+  };
   return [
     '// Generated from apps/worker/dsh/distribution.json; run pnpm dsh:generate.',
     value('DSH_INSTALLED_DISTRIBUTION', facts.installed),
-    value('DSH_UPGRADE_CANDIDATE', facts.candidate),
+    facts.candidate === facts.installed
+      ? 'export const DSH_UPGRADE_CANDIDATE = DSH_INSTALLED_DISTRIBUTION;'
+      : value('DSH_UPGRADE_CANDIDATE', facts.candidate),
     '',
   ].join('\n\n');
+}
+
+/** Preserve the existing upstream.json shape for artifact and U0 consumers. */
+export function upstreamProvenance(distribution) {
+  const { installed } = distributionFacts(distribution);
+  const { repository, license, wireServerName } = distribution.upstream;
+  return {
+    repository,
+    version: installed.version,
+    commit: installed.commit,
+    tree: installed.sourceTree,
+    license,
+    sourceArchiveSha256: installed.sourceArchiveSha256,
+    wireServerName,
+  };
 }
 
 // Private DSH subpaths are exceptions to the public-seam rule. Every one that

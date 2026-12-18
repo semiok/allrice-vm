@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import process from 'node:process';
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import { build } from 'esbuild';
 import {
   WorkspaceAnalyzer,
@@ -33,7 +34,7 @@ const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const manifest = JSON.parse(
   await readFile(resolve(root, 'package.json'), 'utf8'),
 );
-const dshVersion = '0.2.1-rc.2';
+const dshVersion = DSH_INSTALLED_DISTRIBUTION.version;
 
 // M3-05: rc.2's analyzer recognizes Remote identity from a registered
 // protocol source project. These are the exact published declaration bytes,
