@@ -11,10 +11,20 @@ export async function buildF0BrowserFixture() {
       contents: `
         import './packages/dsh-web-composition/src/employee-new-session-layout.css';
         import { createAccountWorkbenchBrowser } from './apps/web/lib/d-entry/account-workbench-browser';
-        window.installF0 = (bootstrap, prefix, loginSessionId, attested) => {
+        window.installF0 = (bootstrap, prefix, loginSessionId, attested, startupFailure) => {
           const { workbench, profileTransport, retire } = createAccountWorkbenchBrowser(
             bootstrap, loginSessionId, { root: '', bundles: [] }
           );
+          if (startupFailure) {
+            window.__f0Startup = {
+              id: bootstrap.directory.roots[0].nativeSessionId,
+              failure: startupFailure,
+              attempts: [],
+            };
+            // Reload provenance is verified separately in the browser port unit
+            // test. This profile exercises the native selection after admission.
+            workbench.restoringOpenedThread = true;
+          }
           window.__ALLRICE_ACCOUNT_WORKBENCH__ = workbench;
           // The installed rc.2 still uses its real native WS. Supply controlled
           // account projection frames to the production browser adapter.

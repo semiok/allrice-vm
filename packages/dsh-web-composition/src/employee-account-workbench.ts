@@ -94,7 +94,6 @@ import { readEmployeePluginGrant } from './employee-plugin-carrier-http';
 import { bindEmployeeAccountPanels } from './employee-account-panels';
 import {
   PendingNewSession,
-  readConversationColumn,
   UnavailableSavedSession,
 } from './employee-account-navigation-panels';
 import { bindEmployeeAutomations } from './employee-automations';
@@ -274,6 +273,8 @@ export interface EmployeeAccountWorkbenchPort {
   readonly principal: AccountWorkbenchPrincipal;
   readonly signal: AbortSignal;
   readonly initial: AccountStartupSelection;
+  readonly restoringOpenedThread?: boolean;
+  markSessionOpened?(root: AccountWorkbenchRoot): void;
   readonly sessionMuxBudget?: EmployeeSessionMuxBudget;
   readonly loginSessionId?: string;
   readonly firstPrompt?: AccountFirstPromptTracker;
@@ -545,7 +546,6 @@ export function bindEmployeeAccountWorkbench(
       let withdrawn = false;
       let expired: (DEntrySelectionInput & { threadId: string }) | null = null;
       let pendingFallbackPanel: MainPanelId | null = null;
-      let pendingColumn: ReturnType<typeof readConversationColumn>;
       let guideCatalog:
         ReturnType<typeof bindEmployeeNewSessionGuide> | undefined;
       const guideCatalogListeners = new Set<() => void>();
@@ -1187,7 +1187,6 @@ export function bindEmployeeAccountWorkbench(
             void recoverDraftReceipt(owner);
           return;
         }
-        const column = readConversationColumn();
         suspendDraft();
         request?.controller.abort();
         expired = retryView = null;
@@ -1210,7 +1209,6 @@ export function bindEmployeeAccountWorkbench(
           },
           employee.currentVersion.manifest.name,
           signal,
-          column,
         );
         const next = { view, stop, authority };
         draft = next;
@@ -1721,14 +1719,14 @@ export function bindEmployeeAccountWorkbench(
       function RetrySessionPanel() {
         const retry = useSyncExternalStore(subscribe, () => retryView);
         if (!retry || retry.root.signal.aborted)
-          return createElement(StatusNotice, null, '当前会话不可用。');
+          return createElement(StatusNotice, null, '当前会话不可用');
         return createElement(
           'div',
           null,
           createElement(
             StatusNotice,
             null,
-            error ?? '暂时无法打开会话。',
+            error ?? '暂时无法打开会话',
             ' ',
             createElement(
               Button,
@@ -1753,12 +1751,11 @@ export function bindEmployeeAccountWorkbench(
       const isPendingPanel = (panel: MainPanelId | null) =>
         panel === pendingWelcome;
       function PendingWelcomePanel() {
-        return createElement(PendingNewSession, { column: pendingColumn });
+        return createElement(PendingNewSession);
       }
       function SavedConversationPanel() {
         const target = useSyncExternalStore(subscribe, () => expired);
-        if (!target)
-          return createElement(StatusNotice, null, '当前会话不可用。');
+        if (!target) return createElement(StatusNotice, null, '当前会话不可用');
         return createElement(UnavailableSavedSession, {
           key: target.threadId,
           archive:
@@ -2048,6 +2045,7 @@ export function bindEmployeeAccountWorkbench(
       function observeNativeOpen(
         root: AccountWorkbenchRoot,
         signal: AbortSignal,
+        preparedRestore: boolean,
       ) {
         const id = root.target.nativeSessionId as Parameters<
           typeof native.sessions.binding
@@ -2081,8 +2079,11 @@ export function bindEmployeeAccountWorkbench(
               port.retainBlankView?.(root, signal, () => reusableBlank(root));
             measure?.('native-open');
             markAccountRootTiming(root.signal, 'historyOpen');
+            port.markSessionOpened?.(root);
           }
           if (current.openState !== 'error' || retried) return;
+          // The bounded pre-mount read already owns cold restore retries.
+          if (!ready && preparedRestore) return;
           if (!ready) port.retireBlankCreation?.(root);
           retried = true;
           timer = setTimeout(() => {
@@ -2140,6 +2141,7 @@ export function bindEmployeeAccountWorkbench(
         source: 'initial' | 'history' | 'user' | 'plugin' | 'restore',
         current: () => boolean,
         deferNavigation: boolean,
+        preparedRestore: boolean,
         authorized?: () => boolean,
         restoreAddress?: string,
         continuation?: {
@@ -2286,7 +2288,7 @@ export function bindEmployeeAccountWorkbench(
           committingSelection = false;
         }
         publish();
-        observeNativeOpen(root, signal);
+        observeNativeOpen(root, signal, preparedRestore);
         return 'committed';
       }
 
@@ -2420,6 +2422,22 @@ export function bindEmployeeAccountWorkbench(
         }
         const { admission, expectedRoot, restoreAddress, brandMedia } = options;
         const initial = source === 'initial';
+        const openingInitial =
+          initial && port.restoringOpenedThread && !create
+            ? rootFor(selection)
+            : undefined;
+        const awaitingFirstPrompt = () =>
+          port
+            .getDirectory()
+            ?.workspace.sessions.some(
+              (row) => row.id === selection.threadId && row.awaitingFirstPrompt,
+            );
+        const startupRoot =
+          openingInitial &&
+          !port.firstPrompt?.read(openingInitial) &&
+          !awaitingFirstPrompt()
+            ? openingInitial
+            : undefined;
         const preparingNew = create || options.created === true || !!localDraft;
         const order = ++selectionOrder;
         const replacedPreview = request?.preview && !request.signal.aborted;
@@ -2438,7 +2456,6 @@ export function bindEmployeeAccountWorkbench(
           preparingNew && source === 'user' && !localDraft
             ? pendingWelcome
             : null;
-        if (panel) pendingColumn = readConversationColumn();
         const shown = native.layout.panelInfo.getSnapshot().activePanelId;
         if (panel) {
           if (!isPendingPanel(shown)) pendingFallbackPanel = shown;
@@ -2505,6 +2522,22 @@ export function bindEmployeeAccountWorkbench(
           request?.controller === current &&
           !active.aborted &&
           !caller?.aborted;
+        const currentStartup = (root: AccountWorkbenchRoot) =>
+          root === startupRoot &&
+          !signal.aborted &&
+          currentIntent() &&
+          rootFor(root.target) === root &&
+          port.isHostSelectionCurrent?.(root.target) === true &&
+          !port.firstPrompt?.read(root) &&
+          !awaitingFirstPrompt();
+        const recheckMissingStartup = (root: AccountWorkbenchRoot) => {
+          if (!currentStartup(root) || !port.replaceNativeDocument)
+            return false;
+          // The document endpoint checks the exact thread before handing off
+          // to the entry's independently authorized draft fallback.
+          port.replaceNativeDocument(root.target);
+          return true;
+        };
         const cancel = () => {
           resolveCreation?.();
           if (committing) return;
@@ -2558,7 +2591,12 @@ export function bindEmployeeAccountWorkbench(
         if (signal.aborted) cancel();
         else signal.addEventListener('abort', cancel, { once: true });
         let preparation:
-          { root: AccountWorkbenchRoot; opened: boolean } | undefined;
+          | {
+              root: AccountWorkbenchRoot;
+              opened: boolean;
+              navigation?: AbortSignal;
+            }
+          | undefined;
         let catalogTimer: ReturnType<typeof setTimeout> | undefined;
         let stopCatalogWait: (() => void) | undefined;
         let admittedRoot: AccountWorkbenchRoot | undefined;
@@ -2584,69 +2622,91 @@ export function bindEmployeeAccountWorkbench(
             once: true,
             signal: scope,
           });
-          const deadline = new AbortController();
-          const timeout = setTimeout(
-            () =>
-              deadline.abort(
-                new DOMException(
-                  'Session preparation timed out',
-                  'TimeoutError',
-                ),
-              ),
-            6000,
-          );
-          const preparing = AbortSignal.any([scope, deadline.signal]);
-          let reference: SessionReference | undefined;
-          const release = () => {
-            const held = reference;
-            reference = undefined;
-            held?.release();
+          const superseded = () => {
+            if (!committing) current.abort();
           };
-          try {
-            markAccountRootTiming(root.signal, 'retainStart');
-            reference = native.sessions.retain(id, {
-              source: 'allriceAccountOpening',
-              signal: preparing,
-            });
-            scope.addEventListener('abort', release, { once: true });
-            scope.throwIfAborted();
-            const guide = guideCatalog?.prepare(root, scope);
-            // The guide's admitted source takes over after mount. Readiness
-            // of its network response is independent of native history.
-            void guide?.catch(() => {});
-            const binding = await reference.ready;
-            preparing.throwIfAborted();
-            const state = binding.session.getSnapshot();
-            if (state.removed || sessionHistoryDenied(state.openError))
-              throw new DOMException(
-                'Session history withdrawn',
-                'NotAllowedError',
-              );
-            if (state.openState !== 'open') {
-              const openError: unknown = state.openError;
+          opening.navigation?.addEventListener('abort', superseded, {
+            once: true,
+            signal: scope,
+          });
+          if (opening.navigation?.aborted) superseded();
+          if (scope.aborted) return;
+          for (let attempt = 0; ; attempt++) {
+            const deadline = new AbortController();
+            const timeout = setTimeout(
+              () =>
+                deadline.abort(
+                  new DOMException(
+                    'Session preparation timed out',
+                    'TimeoutError',
+                  ),
+                ),
+              6000,
+            );
+            const preparing = AbortSignal.any([scope, deadline.signal]);
+            let reference: SessionReference | undefined;
+            const release = () => {
+              const held = reference;
+              reference = undefined;
+              held?.release();
+            };
+            let reason: unknown;
+            try {
+              markAccountRootTiming(root.signal, 'retainStart');
+              reference = native.sessions.retain(id, {
+                source: 'allriceAccountOpening',
+                signal: preparing,
+              });
+              scope.addEventListener('abort', release, { once: true });
+              scope.throwIfAborted();
+              // Guide readiness is independent of native history.
+              if (attempt === 0)
+                void guideCatalog?.prepare(root, scope)?.catch(() => {});
+              const binding = await reference.ready;
+              preparing.throwIfAborted();
+              const state = binding.session.getSnapshot();
+              if (state.removed)
+                throw new DOMException(
+                  'Session history withdrawn',
+                  'NotAllowedError',
+                );
               if (
-                openError instanceof DOMException &&
-                openError.name === 'AbortError'
+                state.openState !== 'open' ||
+                sessionHistoryDenied(state.openError)
               )
-                throw openError;
-              throw new DOMException(
-                'Native history unavailable',
-                'TimeoutError',
-              );
+                throw state.openError ?? Error('Native history unavailable');
+              if (!currentIntent() || rootFor(root.target) !== root) return;
+              markAccountRootTiming(root.signal, 'historyOpen');
+              opening.opened = true;
+              resumeOpen?.();
+              return;
+            } catch (error) {
+              reason = error;
+            } finally {
+              clearTimeout(timeout);
+              if (!opening.opened || scope.aborted) {
+                scope.removeEventListener('abort', release);
+                release();
+              }
             }
-            if (!currentIntent() || rootFor(root.target) !== root) return;
-            markAccountRootTiming(root.signal, 'historyOpen');
-            opening.opened = true;
-            resumeOpen?.();
-          } catch (error) {
-            if (!scope.aborted)
-              failed(deadline.signal.aborted ? deadline.signal.reason : error);
-          } finally {
-            clearTimeout(timeout);
-            if (!opening.opened || scope.aborted) {
-              scope.removeEventListener('abort', release);
-              release();
-            }
+            if (scope.aborted) return;
+            if (
+              attempt === 0 &&
+              reason instanceof DOMException &&
+              reason.name === 'TimeoutError' &&
+              currentStartup(root)
+            )
+              continue;
+            if (
+              reason &&
+              typeof reason === 'object' &&
+              'code' in reason &&
+              reason.code === 'session/not-found' &&
+              recheckMissingStartup(root)
+            )
+              return;
+            failed(reason);
+            return;
           }
         }
 
@@ -2657,7 +2717,7 @@ export function bindEmployeeAccountWorkbench(
           if (
             workspaces.archivedSessionIds.some((id) => id === nativeSessionId)
           ) {
-            keepalive.withdraw(root);
+            if (!recheckMissingStartup(root)) keepalive.withdraw(root);
             return 'unavailable';
           }
           const member = workspaces.items.some(
@@ -2676,13 +2736,21 @@ export function bindEmployeeAccountWorkbench(
             port.replaceNativeDocument?.(root.target);
             return 'unavailable';
           }
-          const prepareNow = preparingNew && (!authorized || authorized());
+          const prepareNow =
+            (preparingNew || root === startupRoot) &&
+            (!authorized || authorized());
           if (prepareNow) {
             if (port.isHostSelectionCurrent?.(root.target) === false)
               return 'unavailable';
             if (!preparation) {
-              if (deferNavigation) native.layout.beginNavigation();
-              const opening = { root, opened: false };
+              const deferred = deferNavigation
+                ? native.layout.beginNavigation()
+                : undefined;
+              const opening = {
+                root,
+                opened: false,
+                navigation: root === startupRoot ? deferred : undefined,
+              };
               preparation = opening;
               void openBeforeMount(opening, id);
             }
@@ -2710,6 +2778,7 @@ export function bindEmployeeAccountWorkbench(
               source,
               currentIntent,
               deferNavigation,
+              root === startupRoot,
               authorized,
               restoreAddress,
               navigation && brandMedia
@@ -2821,8 +2890,9 @@ export function bindEmployeeAccountWorkbench(
           const recover =
             root &&
             !denied &&
-            reason instanceof DOMException &&
-            reason.name === 'TimeoutError' &&
+            (preparation?.root === root ||
+              (reason instanceof DOMException &&
+                reason.name === 'TimeoutError')) &&
             source !== 'plugin' &&
             rootFor(root.target) === root;
           if (!localDraft && !recover && (create || options.created) && root)
@@ -2856,7 +2926,7 @@ export function bindEmployeeAccountWorkbench(
             return;
           }
           if (!localDraft)
-            error = denied ? '当前会话不可用。' : '暂时无法打开会话。';
+            error = denied ? '当前会话不可用' : '暂时无法打开会话';
           if (recover && !localDraft) {
             const created = create || options.created;
             const next = {
@@ -3033,6 +3103,10 @@ export function bindEmployeeAccountWorkbench(
             source !== 'plugin' &&
             source !== 'restore'
           ) {
+            if (root === startupRoot) {
+              open(root);
+              return completion;
+            }
             const outcome = tryCommit(root);
             if (outcome !== 'pending') {
               if (outcome === 'unavailable') failed();

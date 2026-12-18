@@ -1,7 +1,9 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { brandMediaRelease } from '@allrice/contracts';
+import { brandMediaRelease, employeeColorPalette } from '@allrice/contracts';
+import { accountWorkbenchLoading } from '../../../apps/web/lib/d-entry/account-workbench-loading';
+import { expectWaitIllustration } from './account-presentation.browser-cases';
 import {
   chromium,
   type Browser,
@@ -63,13 +65,21 @@ declare global {
       withdrawModule(): void;
       theme(theme: 'light' | 'dark'): void;
     };
+    __f0Startup?: { id: string; failure: string; attempts: string[] };
     __f0ClickAt: number;
     __f0FeedbackAt?: number;
     __recordF0Retirement(retired: boolean): Promise<void>;
   }
 }
 
-function fixture(roots: readonly NativeRoot[], withFallback: boolean) {
+const draftEmployeeName = { a: '小蓝哥', b: '小明哥', c: '小红妹' };
+const draftEmployeeAccent = { a: 'indigo', b: undefined, c: 'coral' } as const;
+
+function fixture(
+  roots: readonly NativeRoot[],
+  withFallback: boolean,
+  draftAppearance = false,
+) {
   const organizationId = randomUUID();
   const viewerId = randomUUID();
   const workspaceId = randomUUID();
@@ -82,7 +92,12 @@ function fixture(roots: readonly NativeRoot[], withFallback: boolean) {
       isDefault: native.employee === 'a',
       currentVersion: {
         id: randomUUID(),
-        manifest: { name: name[native.employee] },
+        manifest: {
+          name: (draftAppearance ? draftEmployeeName : name)[native.employee],
+          ...(draftAppearance && {
+            appearance: { accentColor: draftEmployeeAccent[native.employee] },
+          }),
+        },
       },
       versions: [],
     };
@@ -292,18 +307,52 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         }),
       withFallback = false,
       attested = false,
+      options: {
+        coldDraft?: boolean;
+        preferredWidth?: number;
+        draftAppearance?: boolean;
+        startupFailure?: string;
+      } = {},
     ) {
       const page = await browser.newPage({
         storageState: storage,
         viewport: { width: 1440, height: 900 },
         reducedMotion: 'reduce',
       });
-      const scenario = fixture(records, withFallback);
+      const scenario = fixture(records, withFallback, options.draftAppearance);
+      if (options.coldDraft)
+        scenario.bootstrap.initial = {
+          mode: 'draft',
+          workspaceId: scenario.first.selection.workspaceId,
+          employeeInstanceId: scenario.first.selection.employeeInstanceId,
+        };
       const loginSessionId = randomUUID();
       const deniedThreads = new Set<string>();
+      let recheck: URL | undefined;
       try {
+        await page.addInitScript(
+          ({ styles, overlay, preferredWidth }) => {
+            if (preferredWidth !== undefined)
+              localStorage.setItem(
+                'dsh.conversation.contentWidth',
+                String(preferredWidth),
+              );
+            document.addEventListener(
+              'DOMContentLoaded',
+              () => {
+                document.head.insertAdjacentHTML('beforeend', styles);
+                document.body.insertAdjacentHTML('beforeend', overlay);
+              },
+              { once: true },
+            );
+          },
+          {
+            ...accountWorkbenchLoading,
+            preferredWidth: options.preferredWidth,
+          },
+        );
         await page.addInitScript({
-          content: `${bundle}\nwindow.installF0(${JSON.stringify(scenario.bootstrap)}, ${JSON.stringify(accountFramePrefix)}, ${JSON.stringify(loginSessionId)}, ${attested});`,
+          content: `${bundle}\nwindow.installF0(${JSON.stringify(scenario.bootstrap)}, ${JSON.stringify(accountFramePrefix)}, ${JSON.stringify(loginSessionId)}, ${attested}, ${JSON.stringify(options.startupFailure)});`,
         });
         const calls: Selection[] = [];
         const brandCalls: Selection[] = [];
@@ -465,22 +514,49 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           const instanceId = url.pathname.split('/').at(-2)!;
           return route.fulfill({ json: { modules: [brandEntry(instanceId)] } });
         });
-        await page.route(/\/(team-task|subagent)-plugin\?/, (route) =>
-          route.fulfill({
-            json: { installed: false, revision: 1, enabledEmployeeIds: [] },
-          }),
-        );
+        await page.route(/\/(team-task|subagent)-plugin\?/, (route) => {
+          const enabled =
+            options.draftAppearance &&
+            route.request().url().includes('/team-task-plugin?');
+          return route.fulfill({
+            json: {
+              installed: Boolean(enabled),
+              revision: 1,
+              enabledEmployeeIds: enabled
+                ? scenario.bootstrap.directory.workspace.employees.map(
+                    (employee) => employee.instanceId,
+                  )
+                : [],
+            },
+          });
+        });
         await page.route('**/api/v1/me/industry-packs?*', (route) =>
           route.fulfill({
             json: { organizationId, workspaceId, viewerId, packs: [] },
           }),
         );
         await page.route('**/api/v1/me/native-task-queue?*', readQueue);
+        if (options.startupFailure === 'session/not-found')
+          await page.route(
+            (url) =>
+              url.pathname === '/' &&
+              url.searchParams.get('threadId') ===
+                scenario.first.selection.threadId,
+            (route) => {
+              recheck = new URL(route.request().url());
+              // A no-content navigation leaves the retired document observable.
+              return route.fulfill({ status: 204 });
+            },
+          );
         await page.goto(host.origin);
-        await page.waitForFunction(
-          (threadId) => window.__f0?.selection().thread === threadId,
-          scenario.first.selection.threadId,
-        );
+        if (options.coldDraft) await localSessionDraft(page).waitFor();
+        else
+          await page.waitForFunction(
+            (threadId) =>
+              window.__f0 &&
+              (!threadId || window.__f0.selection().thread === threadId),
+            options.startupFailure ? null : scenario.first.selection.threadId,
+          );
         return {
           page,
           ...scenario,
@@ -488,6 +564,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           denyThread: (id: string) => deniedThreads.add(id),
           loginSessionId,
           brandCalls,
+          recheck: () => recheck,
           interceptSelect(handler: typeof select) {
             select = handler;
           },
@@ -497,6 +574,237 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         throw error;
       }
     }
+
+    it.each([
+      { failure: 'timeout-once', attempts: 2, result: 'open' },
+      { failure: 'timeout', attempts: 2, result: 'retry' },
+      { failure: 'gateway/internal', attempts: 1, result: 'retry' },
+      { failure: 'gateway/forbidden', attempts: 1, result: 'denied' },
+      { failure: 'session/not-found', attempts: 1, result: 'recheck' },
+    ])(
+      'handles $failure when restoring an admitted startup thread',
+      { timeout: 20_000 },
+      async ({ failure, attempts, result }) => {
+        const { page, calls, first, recheck } = await open(
+          undefined,
+          false,
+          false,
+          {
+            startupFailure: failure,
+          },
+        );
+        const editor = page.locator(
+          `[data-conversation-content][data-conversation-session="${first.root.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
+        );
+        try {
+          if (result === 'open') {
+            await editor.waitFor({ timeout: 7_000 });
+            expect(
+              await page.getByText('暂时无法打开会话', { exact: true }).count(),
+            ).toBe(0);
+          } else if (result === 'denied') {
+            await page
+              .getByText('当前会话不可用', { exact: true })
+              .waitFor({ timeout: 7_000 });
+            expect(await editor.count()).toBe(0);
+          } else if (result === 'retry') {
+            await page
+              .getByRole('button', { name: '重试', exact: true })
+              .waitFor({ timeout: 7_000 });
+            expect(await editor.count()).toBe(0);
+          } else {
+            await expect
+              .poll(() => recheck()?.searchParams.get('threadId'))
+              .toBe(first.root.threadId);
+            expect(Object.fromEntries(recheck()!.searchParams)).toEqual(
+              first.selection,
+            );
+            expect(
+              await page.evaluate(() => window.__f0Document.hasAuthority()),
+            ).toBe(false);
+            expect(await editor.count()).toBe(0);
+          }
+          expect(
+            await page.evaluate(() => window.__f0Startup?.attempts),
+          ).toEqual(
+            Array.from({ length: attempts }, () => first.root.nativeSessionId),
+          );
+          expect(calls).toEqual([]);
+        } finally {
+          await page.close();
+        }
+      },
+    );
+
+    it.each([undefined, 1400])(
+      'aligns a cold draft with the rc.2 composer through resize and sidebar drag (preferred width %s)',
+      { timeout: 40_000 },
+      async (preferredWidth) => {
+        const { page, first, calls } = await open(undefined, false, false, {
+          coldDraft: true,
+          preferredWidth,
+        });
+        const local = localSessionDraft(page);
+        const draftCard = local.locator('form');
+        const nativeCard = page.locator(
+          `[data-conversation-content][data-conversation-session="${first.root.nativeSessionId}"] [data-composer-card]`,
+        );
+        const horizontal = (card: ReturnType<Page['locator']>) =>
+          card.evaluate((node) => {
+            const { left, width, right } = node.getBoundingClientRect();
+            return { left, width, right };
+          });
+        const expectAligned = async (
+          actual: ReturnType<Page['locator']>,
+          expected: Awaited<ReturnType<typeof horizontal>>,
+        ) =>
+          expect
+            .poll(async () => {
+              const { left, width, right } = await horizontal(actual);
+              return Math.max(
+                Math.abs(left - expected.left),
+                Math.abs(width - expected.width),
+                Math.abs(right - expected.right),
+              );
+            })
+            .toBeLessThanOrEqual(1);
+        const setWidth = async (width: number) => {
+          await page.setViewportSize({ width, height: 860 });
+          if (width === 390)
+            await page
+              .getByRole('button', { name: '展开侧边栏', exact: true })
+              .waitFor();
+          else await page.locator('[data-side="sidebar"]').waitFor();
+        };
+        const resizeSidebar = async (delta: number) => {
+          const handle = page.locator('[data-side="sidebar"]');
+          const box = await handle.boundingBox();
+          if (!box) throw Error('Sidebar resize handle is unavailable');
+          const x = box.x + box.width / 2;
+          const y = box.y + box.height / 2;
+          const before = await page
+            .locator('#chat-sidebar')
+            .evaluate((node) => node.getBoundingClientRect().width);
+          await page.mouse.move(x, y);
+          await page.mouse.down();
+          await page.mouse.move(x + delta, y, { steps: 5 });
+          await page.mouse.up();
+          await expect
+            .poll(() =>
+              page
+                .locator('#chat-sidebar')
+                .evaluate((node) => node.getBoundingClientRect().width),
+            )
+            .toBeCloseTo(before + delta, 0);
+        };
+        try {
+          expect(await nativeCard.count()).toBe(0);
+          expect(
+            await local.getByRole('textbox').getAttribute('placeholder'),
+          ).toBe('发消息或创建任务, / 调用指令, @ 文件或对话');
+          expect(calls).toEqual([]);
+
+          await setWidth(1700);
+          const wide = await horizontal(draftCard);
+          await resizeSidebar(80);
+          const dragged = await horizontal(draftCard);
+          await setWidth(1100);
+          const compact = await horizontal(draftCard);
+          await setWidth(390);
+          const mobile = await horizontal(draftCard);
+
+          await setWidth(1700);
+          const sidebar = page.locator('#chat-sidebar');
+          const row = sidebar.locator(
+            `[data-row-key="session:${first.root.threadId}"]`,
+          );
+          if (!(await row.isVisible()))
+            await sidebar.getByText(name.a, { exact: true }).click();
+          await row.click();
+          await nativeCard.waitFor();
+          await expectAligned(nativeCard, dragged);
+          await resizeSidebar(-80);
+          await expectAligned(nativeCard, wide);
+          await resizeSidebar(80);
+          await setWidth(1100);
+          await expectAligned(nativeCard, compact);
+          await setWidth(390);
+          await expectAligned(nativeCard, mobile);
+
+          // Warm drafts also grow back from the persisted preference, even
+          // when the source conversation was clamped by a narrow column.
+          await setWidth(1100);
+          await sidebar
+            .getByRole('button', {
+              name: '和 ' + name.a + ' 开新会话',
+              exact: true,
+            })
+            .click();
+          await draftCard.waitFor();
+          await setWidth(1700);
+          await expectAligned(draftCard, dragged);
+        } finally {
+          await page.close();
+        }
+      },
+    );
+
+    it('changes Send and Team Task to each draft employee accent without selecting a session', async () => {
+      const { page, calls } = await open(undefined, true, false, {
+        draftAppearance: true,
+      });
+      try {
+        const draft = localSessionDraft(page);
+        const sidebar = page.locator('#chat-sidebar');
+        const editor = draft.getByRole('textbox');
+        const send = draft.getByRole('button', { name: '发送消息' });
+        const toggle = draft.getByRole('switch', {
+          name: '当前会话的团队任务',
+        });
+        const colors = ['blue', 'amber', 'coral', 'blue'] as const;
+        const names = ['小蓝哥', '小明哥', '小红妹', '小蓝哥'];
+        for (const [index, color] of colors.entries()) {
+          await sidebar
+            .getByRole('button', {
+              name: '和 ' + names[index] + ' 开新会话',
+              exact: true,
+            })
+            .click();
+          await editor.fill('草稿主题色');
+          await toggle.waitFor();
+          const expected = await send.evaluate((node, accent) => {
+            const fill = `color-mix(in srgb, ${accent} 54%, black)`;
+            const surface = getComputedStyle(node).getPropertyValue(
+              '--dsw-specific-input-major',
+            );
+            const canvas = document.createElement('canvas');
+            const painter = canvas.getContext('2d')!;
+            function rgb(value: string) {
+              painter.fillStyle = value;
+              painter.fillRect(0, 0, 1, 1);
+              return Array.from(painter.getImageData(0, 0, 1, 1).data);
+            }
+            return {
+              send: rgb(fill),
+              toggle: rgb(`color-mix(in srgb, ${fill} 40%, ${surface})`),
+            };
+          }, employeeColorPalette[color].value);
+          const applied = (control: ReturnType<Page['locator']>) =>
+            control.evaluate((node) => {
+              const canvas = document.createElement('canvas');
+              const painter = canvas.getContext('2d')!;
+              painter.fillStyle = getComputedStyle(node).backgroundColor;
+              painter.fillRect(0, 0, 1, 1);
+              return Array.from(painter.getImageData(0, 0, 1, 1).data);
+            });
+          await expect.poll(() => applied(send)).toEqual(expected.send);
+          await expect.poll(() => applied(toggle)).toEqual(expected.toggle);
+          expect(calls).toEqual([]);
+        }
+      } finally {
+        await page.close();
+      }
+    }, 30_000);
 
     it('retries a scoped task queue read in place without moving or clearing the rc.2 draft', async () => {
       const receipt = Promise.withResolvers<void>();
@@ -920,7 +1228,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(forwarded).toBe(0);
         await row(third.root.threadId).focus();
         releaseC.resolve();
-        await sidebar.getByText('当前会话不可用。', { exact: true }).waitFor();
+        await sidebar.getByText('当前会话不可用', { exact: true }).waitFor();
         await expect
           .poll(() =>
             editor.evaluate((element) => element === document.activeElement),
@@ -1047,7 +1355,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             .filter({ hasText: title.b })
             .click();
           await sidebar
-            .getByText('暂时无法打开会话。', { exact: true })
+            .getByText('暂时无法打开会话', { exact: true })
             .waitFor();
           await expect
             .poll(() => calls.slice(before).map(({ threadId }) => threadId))
@@ -1547,9 +1855,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             if (
               document
                 .getElementById('chat-sidebar')
-                ?.innerText.includes('暂时无法打开会话。')
+                ?.innerText.includes('暂时无法打开会话')
             )
-              found.push('暂时无法打开会话。');
+              found.push('暂时无法打开会话');
           });
           observer.observe(document.body, {
             childList: true,
@@ -1770,8 +2078,21 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         });
         started = await page.evaluate(() => performance.now());
         await page.evaluate(() => window.__f0Document.reconnect(1012));
-        const wait = page.getByRole('heading', { name: '正在启动工作空间…' });
+        const wait = page.getByRole('heading', {
+          name: '正在启动工作空间',
+          exact: true,
+        });
         await wait.waitFor();
+        await expectWaitIllustration(
+          page,
+          page
+            .getByRole('status')
+            .filter({
+              hasText: '准备好后会自动继续',
+            })
+            .locator('[data-entry-scene]'),
+          'workspace-start',
+        );
         for (const [index, gate] of gates.entries()) {
           await expect.poll(() => polls).toBe(index + 1);
           await page.clock.fastForward(8_200);
@@ -1796,7 +2117,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             `[data-conversation-session="${first.root.nativeSessionId}"] [data-composer-input][contenteditable="true"]`,
           )
           .waitFor();
-        expect(await page.getByText('暂时无法打开会话。').count()).toBe(0);
+        expect(await page.getByText('暂时无法打开会话').count()).toBe(0);
       } finally {
         gates.forEach((gate) => gate.resolve());
         await page.close();
@@ -1844,7 +2165,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           (snapshot) => window.__f0Document.publish(snapshot),
           { ...accepted, revision: 3, roots: [first.root, next.root] },
         );
-        await page.getByText('暂时无法打开会话。', { exact: true }).waitFor();
+        await page.getByText('暂时无法打开会话', { exact: true }).waitFor();
         expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
           first.root.threadId,
         );
@@ -1987,7 +2308,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await details.waitFor({ state: 'hidden' });
           denyThread(first.root.threadId);
           denyFocus.resolve();
-          await page.getByText('当前会话不可用。', { exact: true }).waitFor();
+          await page.getByText('当前会话不可用', { exact: true }).waitFor();
           await expect
             .poll(() =>
               page.evaluate(
@@ -2196,13 +2517,19 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                 'important' &&
               getComputedStyle(privateMount).display === 'none',
             );
+            const illustrated = Boolean(
+              shield?.querySelector(
+                '[role="status"] [data-entry-scene="reconnect"] svg[data-moving]',
+              ),
+            );
             window.__f0.releaseLate();
-            return { authority, aborted, concealed };
+            return { authority, aborted, concealed, illustrated };
           }, reason);
           expect(immediate).toEqual({
             authority: reason === 'module',
             aborted: 1,
             concealed: reason === 'revoked' || reason === 'sign-in',
+            illustrated: reason === 'revoked' || reason === 'sign-in',
           });
           await content.waitFor({ state: 'detached' });
           await expect

@@ -54,6 +54,40 @@ window.__ModuleLoader__.load({
           );
         },
       });
+      const startup = window.__f0Startup;
+      if (startup) {
+        const sessions = ctx.sessions;
+        const retain = sessions.retain;
+        sessions.retain = function (target, options) {
+          const reference = retain.call(this, target, options);
+          if (
+            target !== startup.id ||
+            options.source !== 'allriceAccountOpening'
+          )
+            return reference;
+          startup.attempts.push(target);
+          if (startup.failure === 'timeout-once' && startup.attempts.length > 1)
+            return reference;
+          const reason = startup.failure.startsWith('timeout')
+            ? new DOMException('Fixture history timeout', 'TimeoutError')
+            : { code: startup.failure };
+          return {
+            ready: reference.ready.then((binding) => ({
+              ...binding,
+              session: {
+                getSnapshot() {
+                  return {
+                    ...binding.session.getSnapshot(),
+                    openState: 'error',
+                    openError: reason,
+                  };
+                },
+              },
+            })),
+            release: () => reference.release(),
+          };
+        };
+      }
       ctx.effect(() => {
         window.__f0 = {
           openReadScope: () => carrier.open(moduleId),

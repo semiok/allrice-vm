@@ -7,6 +7,11 @@ import { GET, HEAD } from './route';
 import EmployeeNativeEntryPage from '../page';
 import { EmployeeAccountUnavailable } from '../employee-entry-status';
 import { EmployeeAccountEntry } from '../employee-entry-transition';
+import {
+  EntryIllustration,
+  type EntryScene,
+} from '../employee-entry-illustrations';
+import entryStyles from '../employee-entry-status.module.css';
 import { HEAD as bootstrapHead } from '../../../api/v1/d-entry/profile/bootstrap/route';
 import { GET as account, HEAD as accountHead } from '../account/route';
 import { GET as presentedHost } from '../api/present.host/route';
@@ -633,10 +638,14 @@ it('requires the current login scope and sealed assets before publishing the top
   expect(html).not.toMatch(/<body\b[^>]*\sdata-ds-dark-theme(?:[\s=>])/);
   expect(html).not.toContain('only for the native settings UI');
   expect(html).toContain(
-    '<div id="app" style="height:100%"></div><div id="allrice-workbench-loading" data-allrice-account-wait-surface><section role="status" data-allrice-account-wait',
+    '<div id="app" style="height:100%"></div><div id="allrice-workbench-loading" class="allrice-entry-status" data-allrice-account-wait-surface>',
   );
-  expect(html).toContain('<h1>正在加载工作台…</h1>');
-  expect(html).toContain('<p>准备好后会自动继续。</p>');
+  expect(html).toContain('<h1>正在加载工作台</h1><p>准备好后会自动打开</p>');
+  expect(html).toContain('<h1>正在重新连接</h1><p>连接恢复后会自动继续</p>');
+  expect(html).toContain('<h1>正在启动工作空间</h1><p>准备好后会自动继续</p>');
+  expect(html).not.toMatch(
+    /allrice-loading-spinner|data-allrice-account-wait-indicator/,
+  );
   expect(html).not.toMatch(/HARNESS|Loading plugins/);
   expect(html.split('</head>')[0]).toContain(accountWorkbenchLoading.styles);
   expect(html).toContain(
@@ -671,6 +680,40 @@ it('requires the current login scope and sealed assets before publishing the top
   expect(missing.headers.get('location')).toContain('openError=failed');
   expect(await missing.text()).toBe('');
 });
+
+it.each([
+  'workbench-load',
+  'reconnect',
+  'workspace-start',
+] satisfies EntryScene[])(
+  'paints the approved %s artwork in the raw document',
+  (scene) => {
+    const classNames = [
+      ...accountWorkbenchLoading.styles.matchAll(
+        /\.allrice-entry-([a-zA-Z][\w-]*)/g,
+      ),
+    ].map((match) => match[1]!);
+    const approvedClasses = new Map(
+      classNames.map((name) => [entryStyles[name], 'allrice-entry-' + name]),
+    );
+    const approved = renderToStaticMarkup(
+      <EntryIllustration scene={scene} moving />,
+      { identifierPrefix: 'account-' + scene + '-' },
+    )
+      .replaceAll('_account-' + scene + '-R_0_', 'allrice-account-' + scene)
+      .replace(/class="([^"]+)"/g, (_attribute, name: string) => {
+        const replacement = approvedClasses.get(name);
+        expect(replacement).toBeDefined();
+        return `class="${replacement}"`;
+      });
+    const html = accountWorkbenchLoading.overlay.replace(/>\s+</g, '><');
+    expect(html).toContain(approved);
+    expect(html).toContain('role="status" aria-atomic="true"');
+    expect(accountWorkbenchLoading.styles).toContain(
+      'prefers-reduced-motion: no-preference',
+    );
+  },
+);
 
 it('publishes a draft document without reading or pinning a native Session', async () => {
   requestAccount.mockImplementation(async (_input, operation) => {

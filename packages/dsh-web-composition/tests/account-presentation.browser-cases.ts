@@ -70,14 +70,22 @@ export async function chooseAccountAppearance(
 }
 
 function workbenchLoading(page: Page) {
-  return page.getByRole('status').filter({ hasText: '正在加载工作台…' });
+  return page.getByRole('status').filter({ hasText: '正在加载工作台' });
 }
 
-async function expectLoadingRing(page: Page, spinner: Locator) {
-  await spinner.waitFor();
-  expect(await spinner.getAttribute('width')).toBe('28');
+export async function expectWaitIllustration(
+  page: Page,
+  illustration: Locator,
+  scene: 'workbench-load' | 'reconnect' | 'workspace-start',
+) {
+  await illustration.waitFor();
+  expect(await illustration.getAttribute('data-entry-scene')).toBe(scene);
+  expect(await illustration.getAttribute('aria-hidden')).toBe('true');
+  const artwork = illustration.locator('svg[viewBox="40 0 520 200"]');
+  expect(await artwork.locator('[data-slot]').count()).toBe(3);
+  expect(await artwork.getAttribute('data-moving')).toBe('true');
   const durations = () =>
-    spinner.evaluate((element) =>
+    artwork.evaluate((element) =>
       element
         .getAnimations({ subtree: true })
         .map(({ effect }) => effect?.getTiming().duration),
@@ -87,39 +95,10 @@ async function expectLoadingRing(page: Page, spinner: Locator) {
   );
   if (reduced) {
     expect(await durations()).toEqual([]);
-    const still = await spinner
-      .locator('circle')
-      .last()
-      .evaluate((circle) => {
-        const style = getComputedStyle(circle);
-        const length = (circle as SVGCircleElement).getTotalLength();
-        return [
-          Number.parseFloat(style.strokeDasharray) / length,
-          Number.parseFloat(style.strokeDashoffset) / length,
-        ];
-      });
-    expect(still[0]).toBeCloseTo(0.3, 2);
-    expect(still[1]).toBeCloseTo(-0.05, 2);
     await page.emulateMedia({ reducedMotion: 'no-preference' });
   }
   try {
-    expect(await durations()).toEqual([1500, 1500]);
-    const arc = await spinner
-      .locator('circle')
-      .last()
-      .evaluate((element) => {
-        const circle = element as SVGCircleElement;
-        const effect = circle.getAnimations()[0]?.effect as KeyframeEffect;
-        const peak = effect.getKeyframes().find(({ offset }) => offset === 0.5);
-        return {
-          cap: getComputedStyle(circle).strokeLinecap,
-          peakFraction:
-            Number.parseFloat(String(peak?.strokeDasharray)) /
-            circle.getTotalLength(),
-        };
-      });
-    expect(arc.cap).toBe('round');
-    expect(arc.peakFraction).toBeCloseTo(0.4, 2);
+    expect(await durations()).toContain(2400);
   } finally {
     if (reduced) await page.emulateMedia({ reducedMotion: 'reduce' });
   }
@@ -133,13 +112,11 @@ async function expectAccountLoading(page: Page, theme: 'light' | 'dark') {
   );
   expect(
     await loading
-      .getByRole('heading', { name: '正在加载工作台…', exact: true })
+      .getByRole('heading', { name: '正在加载工作台', exact: true })
       .isVisible(),
   ).toBe(true);
   expect(
-    await loading
-      .getByText('准备好后会自动继续。', { exact: true })
-      .isVisible(),
+    await loading.getByText('准备好后会自动打开', { exact: true }).isVisible(),
   ).toBe(true);
   expect(
     await page.locator('#allrice-workbench-loading').evaluate((element) => ({
@@ -147,14 +124,12 @@ async function expectAccountLoading(page: Page, theme: 'light' | 'dark') {
       background: getComputedStyle(element).backgroundColor,
       title: getComputedStyle(element.querySelector('h1')!).color,
       caption: getComputedStyle(element.querySelector('p')!).color,
-      ring: getComputedStyle(element.querySelector('svg')!).stroke,
     })),
   ).toEqual({
     dark: theme === 'dark',
     background: theme === 'dark' ? 'rgb(21, 21, 23)' : 'rgb(255, 255, 255)',
     title: theme === 'dark' ? 'rgb(249, 250, 251)' : 'rgb(15, 17, 21)',
-    caption: theme === 'dark' ? 'rgb(207, 211, 214)' : 'rgb(97, 102, 107)',
-    ring: theme === 'dark' ? 'rgb(173, 178, 184)' : 'rgb(129, 133, 140)',
+    caption: theme === 'dark' ? 'rgb(207, 211, 214)' : 'rgb(94, 99, 104)',
   });
   const [title, caption] = await loading
     .locator('h1, p')
@@ -169,8 +144,19 @@ async function expectAccountLoading(page: Page, theme: 'light' | 'dark') {
         };
       }),
     );
-  expect(title).toMatchObject({ size: '20px', weight: '600', line: '28px' });
-  expect(caption).toMatchObject({ size: '14px', weight: '400', line: '22px' });
+  const compact = await page.evaluate(
+    () => matchMedia('(max-width: 600px)').matches,
+  );
+  expect(title).toMatchObject(
+    compact
+      ? { size: '20px', weight: '600', line: '28px' }
+      : { size: '24px', weight: '600', line: '32px' },
+  );
+  expect(caption).toMatchObject(
+    compact
+      ? { size: '14px', weight: '400', line: '22px' }
+      : { size: '15px', weight: '400', line: '26px' },
+  );
   expect(title!.family).toBe(caption!.family);
 }
 
@@ -190,12 +176,10 @@ async function openBeforeAccountEntry(
     await navigate();
     await expectAccountLoading(page, theme);
     expect(await page.locator('#app').innerHTML()).toBe('');
-    const spinner = workbenchLoading(page).locator(
-      'svg.allrice-loading-spinner',
-    );
-    await expectLoadingRing(page, spinner);
-    await spinner.evaluate((element) =>
-      element.setAttribute('data-first-paint-ring', ''),
+    const illustration = workbenchLoading(page).locator('[data-entry-scene]');
+    await expectWaitIllustration(page, illustration, 'workbench-load');
+    await illustration.evaluate((element) =>
+      element.setAttribute('data-first-paint-illustration', ''),
     );
   } finally {
     release.resolve();
@@ -213,13 +197,23 @@ async function expectAccountPluginLoading(
   expect(await boot.isVisible()).toBe(false);
   await expectAccountLoading(page, theme);
   const loading = workbenchLoading(page);
-  await expectLoadingRing(page, loading.locator('svg[data-first-paint-ring]'));
+  await expectWaitIllustration(
+    page,
+    loading.locator('[data-first-paint-illustration]'),
+    'workbench-load',
+  );
   if (!artifacts) return;
   const viewport = page.viewportSize();
   try {
     for (const width of [1440, 390]) {
       const height = 900;
       await page.setViewportSize({ width, height });
+      await expectAccountLoading(page, theme);
+      expect(
+        await loading
+          .locator('svg[viewBox]')
+          .evaluate((svg) => svg.getBoundingClientRect().width),
+      ).toBeLessThanOrEqual(Math.min(width, 520));
       expect(
         await page.locator('#allrice-workbench-loading').boundingBox(),
       ).toEqual({

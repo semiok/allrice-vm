@@ -332,6 +332,63 @@ const suite =
     ? describe
     : describe.skip;
 
+suite('Account document presentation', () => {
+  it('paints the approved waiting illustration before native hydration in light and dark', async () => {
+    const browser = await chromium.launch({
+      executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+    });
+    try {
+      const page = await browser.newPage({ reducedMotion: 'reduce' });
+      const origin = 'http://account-presentation.test';
+      const entry = '/managed/employee-account-entry.js';
+      const rpc = '/api/v1/d-entry/account/rpc';
+      await page.route(origin + '/**', (route) => {
+        const url = new URL(route.request().url());
+        if (url.pathname === rpc)
+          return route.fulfill({ json: { ready: true } });
+        if (url.pathname === entry)
+          return route.fulfill({
+            contentType: 'text/javascript',
+            body: `
+              const app = document.getElementById('app');
+              app.innerHTML = '<div data-dsh-boot>Loading plugins</div>';
+              await fetch('${rpc}', { method: 'POST', body: '{"endpoint":"settings/describe"}' });
+              app.innerHTML = '<textarea aria-label="会话输入框"></textarea>';
+            `,
+          });
+        const appearance =
+          url.searchParams.get('appearance') === 'dark' ? 'dark' : 'light';
+        const theme = accountWorkbenchAppearanceMarkup(
+          appearance,
+          'presentation-fixture',
+        );
+        return route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body: `<!doctype html><html lang="zh-CN"${theme.root}><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">${theme.head}${theme.canvas}${accountWorkbenchLoading.styles}</head><body${theme.body}>${theme.beforeApp}<div id="app"></div>${accountWorkbenchLoading.overlay}${accountWorkbenchEntryScript(entry)}</body></html>`,
+        });
+      });
+      const editor = page.getByRole('textbox', { name: '会话输入框' });
+      for (const width of [1440, 390]) {
+        await page.setViewportSize({ width, height: 844 });
+        for (const theme of ['light', 'dark'] as const) {
+          await expectAccountBootLoading(
+            page,
+            () =>
+              page.goto(origin + '/chatflow/4.0/account?appearance=' + theme, {
+                waitUntil: 'commit',
+              }),
+            editor,
+            theme,
+          );
+          expect(await editor.isEditable()).toBe(true);
+        }
+      }
+    } finally {
+      await browser.close();
+    }
+  }, 30_000);
+});
+
 suite('A6 account workbench with the stock rc.2 AppFrame', () => {
   it(
     'uses one native document and mux, switches real sessions and survives reconnect',
@@ -1243,14 +1300,14 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
           await page.evaluate(() => window.__a6RevokeEmployee('a'));
           await page
             .getByRole('status')
-            .filter({ hasText: '当前会话不可用。' })
+            .filter({ hasText: '当前会话不可用' })
             .waitFor();
           await editor(a.nativeSessionId).waitFor({ state: 'hidden' });
           await page.evaluate(() => window.__a6Observed!.openMain());
           await page.getByRole('button', { name: '返回原生对话' }).click();
           await page
             .getByRole('status')
-            .filter({ hasText: '当前会话不可用。' })
+            .filter({ hasText: '当前会话不可用' })
             .waitFor();
           await editor(a.nativeSessionId).waitFor({ state: 'hidden' });
           expect(await page.locator('iframe').count()).toBe(0);
@@ -8649,7 +8706,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         await back.click();
                       }
                       await page
-                        .getByText('当前会话不可用。', { exact: true })
+                        .getByText('当前会话不可用', { exact: true })
                         .waitFor();
                       if (invalidate === 'mismatch-before-commit') {
                         // Change the native root lifetime without starting a
@@ -8805,7 +8862,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         );
                       } else {
                         await page
-                          .getByText('当前会话不可用。', { exact: true })
+                          .getByText('当前会话不可用', { exact: true })
                           .waitFor();
                         expect(await composer(roots[0]!).isVisible()).toBe(
                           false,
@@ -11706,6 +11763,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             if (await open.isVisible()) await open.click();
           };
           await verifyDraftComposerParity(page, {
+            // The native session belongs to 产品策划, and this fixture leaves
+            // its first draft unopened for the catalog denial below.
+            nativeAccent: employeeColorPalette.amber.value,
+            draftAccent: employeeColorPalette.teal.value,
             async openDraft() {
               await expandComposerSidebar();
               await sidebar

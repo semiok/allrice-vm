@@ -52,6 +52,8 @@ export async function verifyDraftComposerParity(
     openNative(): Promise<void>;
     setTheme(mode: 'light' | 'dark'): Promise<void>;
     nativeTeam(checked: boolean): Promise<void>;
+    nativeAccent: string;
+    draftAccent: string;
   },
 ) {
   const viewport = page.viewportSize()!;
@@ -73,8 +75,12 @@ export async function verifyDraftComposerParity(
     },
   ];
 
-  const read = (card: Locator, local: boolean) =>
-    card.evaluate(async (card, local) => {
+  const read = (card: Locator, local: boolean) => {
+    const sample = {
+      local,
+      accent: local ? options.draftAccent : options.nativeAccent,
+    };
+    return card.evaluate(async (card, { local, accent }) => {
       await new Promise<void>((resolve) =>
         requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
       );
@@ -108,7 +114,18 @@ export async function verifyDraftComposerParity(
         const style = getComputedStyle(node);
         return keys.map((key) => style.getPropertyValue(key));
       };
+      const probe = document.createElement('span');
+      probe.hidden = true;
+      card.append(probe);
+      const fill = `color-mix(in srgb, ${accent} 54%, black)`;
+      probe.style.backgroundColor = fill;
+      const expectedSend = getComputedStyle(probe).backgroundColor;
+      probe.style.backgroundColor = `color-mix(in srgb, ${fill} 40%, var(--dsw-specific-input-major))`;
+      const expectedActiveSwitch = getComputedStyle(probe).backgroundColor;
+      probe.remove();
       return {
+        expectedSend,
+        expectedActiveSwitch,
         x: bounds.x,
         width: bounds.width,
         height: bounds.height,
@@ -172,7 +189,8 @@ export async function verifyDraftComposerParity(
           ]),
         },
       };
-    }, local);
+    }, sample);
+  };
 
   const results: {
     width: number;
@@ -255,8 +273,15 @@ export async function verifyDraftComposerParity(
       );
       for (const key of ['card', 'groups'] as const)
         expect(local[key], label).toEqual(stock[key]);
+      expect(stock.send.style[0], `${label} native accent`).toBe(
+        stock.expectedSend,
+      );
       for (const key of ['input', 'scroll', 'row', 'attach', 'send'] as const) {
-        expect(local[key].style, `${label} ${key}`).toEqual(stock[key].style);
+        const expected =
+          key === 'send'
+            ? [local.expectedSend, stock.send.style[1]]
+            : stock[key].style;
+        expect(local[key].style, `${label} ${key}`).toEqual(expected);
         for (const dimension of ['left', 'top', 'width', 'height'] as const)
           expect(
             local[key].box[dimension],
@@ -266,7 +291,14 @@ export async function verifyDraftComposerParity(
       expect(local.scroll.scrollable, label).toBe(state === 2);
       expect(stock.scroll.scrollable, label).toBe(state === 2);
       expect(local.team.label, label).toEqual(stock.team.label);
-      expect(local.team.switch, label).toEqual(stock.team.switch);
+      if (state !== 0)
+        expect(stock.team.switch[1], `${label} native switch accent`).toBe(
+          stock.expectedActiveSwitch,
+        );
+      expect(local.team.switch, label).toEqual([
+        stock.team.switch[0],
+        state === 0 ? stock.team.switch[1] : local.expectedActiveSwitch,
+      ]);
       expect(local.team.thumb, label).toEqual(stock.team.thumb);
       for (const dimension of ['left', 'top', 'width', 'height'] as const)
         expect(local.team.box[dimension], label).toBeCloseTo(

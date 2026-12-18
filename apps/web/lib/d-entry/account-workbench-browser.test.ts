@@ -105,6 +105,10 @@ function fixture(
   hasNextRoot = true,
   admit = true,
   startupMode?: 'draft',
+  openedThread?: {
+    type: 'navigate' | 'reload' | 'back_forward';
+    sameLogin: boolean;
+  },
 ) {
   const organizationId = crypto.randomUUID();
   const viewerId = crypto.randomUUID();
@@ -252,11 +256,35 @@ function fixture(
       ],
     },
   });
-  vi.stubGlobal(
-    'location',
-    new URL('https://example.test/chatflow/4.0/account'),
-  );
-  vi.stubGlobal('history', { replaceState: vi.fn(), pushState: vi.fn() });
+  const login = crypto.randomUUID();
+  const address = new URL('https://example.test/chatflow/4.0/account');
+  if (openedThread)
+    address.search = new URLSearchParams(selection(first)).toString();
+  vi.stubGlobal('location', address);
+  vi.stubGlobal('history', {
+    replaceState: vi.fn(),
+    pushState: vi.fn(),
+    ...(openedThread && {
+      state: {
+        allriceOpenedThread: JSON.stringify([
+          openedThread.sameLogin ? login : crypto.randomUUID(),
+          workspaceId,
+          employeeInstanceId,
+          first.threadId,
+        ]),
+      },
+    }),
+  });
+  if (openedThread) {
+    const { timeOrigin } = performance;
+    const now = performance.now.bind(performance);
+    vi.stubGlobal('performance', {
+      timeOrigin,
+      now,
+      getEntriesByType: (type: string) =>
+        type === 'navigation' ? [{ type: openedThread.type }] : [],
+    });
+  }
   vi.stubGlobal(
     'document',
     Object.assign(new EventTarget(), {
@@ -388,7 +416,7 @@ function fixture(
   });
   const { workbench, profileTransport } = createAccountWorkbenchBrowser(
     bootstrap,
-    crypto.randomUUID(),
+    login,
     { root: '', bundles: [] },
   );
   const brandCalendar = { month: '2026-12', timezone: 'UTC' };
@@ -6169,6 +6197,37 @@ it('recovers the newest terminal revision after a blocked navigation releases', 
     account.cancel();
   }
 });
+
+it.each([
+  { type: 'reload', sameLogin: true, eligible: true },
+  { type: 'reload', sameLogin: false, eligible: false },
+  { type: 'navigate', sameLogin: true, eligible: false },
+  { type: 'back_forward', sameLogin: true, eligible: false },
+] as const)(
+  'recognizes an opened thread only on its own reload ($type, login match $sameLogin)',
+  (sample) => {
+    const account = fixture(true, true, true, undefined, sample);
+    try {
+      expect(account.workbench.restoringOpenedThread).toBe(sample.eligible);
+      const root = account.workbench.getDirectory()!.roots[0]!;
+      account.workbench.markSessionOpened!(root);
+      expect(history.replaceState).toHaveBeenCalledExactlyOnceWith(
+        {
+          allriceOpenedThread: JSON.stringify([
+            account.workbench.loginSessionId,
+            account.first.workspaceId,
+            account.first.employeeInstanceId,
+            account.first.threadId,
+          ]),
+        },
+        '',
+        location,
+      );
+    } finally {
+      account.cancel();
+    }
+  },
+);
 
 it.each(['ready', 'denied', 'other-target'] as const)(
   'fences an attested document during preparing and settles only its current target (%s)',

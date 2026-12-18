@@ -47,6 +47,9 @@ function bindAccent(ctx: Context) {
   let release: (() => void) | undefined;
   const update = () => {
     const tree = port.getSnapshot()?.tree;
+    const draftEmployee = tree?.draftEmployeeInstanceId
+      ? employeeChoice(tree.workspace, tree.draftEmployeeInstanceId)
+      : undefined;
     const session =
       tree?.sessions.find((item) => item.id === tree.activeId) ??
       tree?.workspace.sessions.find((item) => item.id === tree.activeId);
@@ -54,9 +57,10 @@ function bindAccent(ctx: Context) {
       'data-allrice-outer-sidebar',
     )
       ? tree?.workspace.employees[0]
-      : tree && session
-        ? employeeChoice(tree.workspace, sessionEmployeeKey(session))
-        : undefined;
+      : (draftEmployee ??
+        (tree && session
+          ? employeeChoice(tree.workspace, sessionEmployeeKey(session))
+          : undefined));
     const accent = employee?.currentVersion.manifest.appearance?.accentColor;
     const color = (
       employeeColorPalette[

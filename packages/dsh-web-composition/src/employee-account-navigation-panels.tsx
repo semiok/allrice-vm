@@ -19,29 +19,24 @@ export function NewSessionGreeting({
   );
 }
 
-export function readConversationColumn(): CSSProperties | undefined {
-  const content = document.querySelector(
-    '[data-conversation-content][data-conversation-session]',
-  );
-  if (!content) return;
-  const styles = getComputedStyle(content);
-  const maxWidth = styles.getPropertyValue('--dsh-chat-user-width').trim();
-  const clearance = styles
-    .getPropertyValue('--dsh-composer-side-clearance')
-    .trim();
-  return {
-    ...(maxWidth && {
-      '--dsh-chat-user-width': `min(${maxWidth}, max(640px, 100cqi - 176px))`,
-    }),
-    ...(clearance && { '--dsh-composer-side-clearance': clearance }),
-  } as CSSProperties;
+// rc.2 persists the preference, before the conversation column clamps it.
+export function conversationWidthPreference(): CSSProperties | undefined {
+  try {
+    const width = Number(localStorage.getItem('dsh.conversation.contentWidth'));
+    if (Number.isFinite(width) && width > 0)
+      return {
+        '--ar-draft-content-width': `clamp(640px, ${width}px, max(640px, 100cqi - 176px))`,
+      } as CSSProperties;
+  } catch {
+    // The draft can use the default width when browser storage is unavailable.
+  }
 }
 
-export function PendingNewSession({ column }: { column?: CSSProperties }) {
+export function PendingNewSession() {
   return (
     <section
       className={`${css.shell} ${css.pendingShell}`}
-      style={column}
+      style={conversationWidthPreference()}
       aria-label="新建对话"
       aria-busy="true"
       data-allrice-new-session-pending=""

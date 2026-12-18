@@ -1108,7 +1108,7 @@
 .pendingShell .column,
 .draftShell .column {
   --dsh-composer-card-max-width: calc(
-    var(--dsh-chat-user-width, clamp(680px, 64cqi, 920px)) + 32px
+    var(--ar-draft-content-width, clamp(680px, 64cqi, 920px)) + 32px
   );
 }
 
