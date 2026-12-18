@@ -1,3 +1,4 @@
+import type { ReadMaterialHistory } from './history-projection.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { addAbortListener } from 'node:events';
 import type {
@@ -14,12 +15,7 @@ import type {
   AntCollabPreference,
   createAccountAntCollab,
 } from '../account-ant-collab.js';
-import {
-  accountBrandMediaUnavailable,
-  createAccountBrandMedia,
-  logAccountBrandMediaUnavailable,
-  type AccountBrandMediaDescriptor,
-} from '../account-brand-media.js';
+import type { AccountBrandMediaDescriptor } from '../account-brand-media.js';
 import {
   createDEntryDelegationToolInput,
   DEntryDelegationToolName,
@@ -652,15 +648,58 @@ export async function readAccountGuestSubagentGrant(
   return epoch;
 }
 
+/** Uses the legacy source-proof wire for authorized enterprise material only. */
+export function createAccountGuestMaterialHistory(
+  config: AccountGuestReverse,
+  lifetime: AbortSignal,
+  getOrigin: () => BrandMediaOrigin | undefined,
+  z: typeof Zod,
+): ReadMaterialHistory {
+  const receipt = z.strictObject({ result: z.unknown() });
+  return async (id, history, signal) => {
+    const source = getOrigin()?.(id, 'dispatch');
+    if (source?.rootSessionId !== id) return [];
+    const active = AbortSignal.any([signal, source.signal, lifetime]);
+    const response = await postAccountGuestControl(
+      config,
+      'brand-media',
+      {
+        id,
+        requestId: source.requestId,
+        messageId: source.messageId,
+        cursor: source.cursor,
+        read: { input: { history } },
+      },
+      active,
+    );
+    if (response.status === 403 || response.status === 404) {
+      await response.body?.cancel();
+      return [];
+    }
+    if (!response.ok) {
+      await response.body?.cancel();
+      throw Error('D_ENTRY_ACCOUNT_SOURCE_HISTORY_UNAVAILABLE');
+    }
+    const { result } = receipt.parse(await response.json());
+    active.throwIfAborted();
+    return result;
+  };
+}
+
 /** Use the same authenticated account-control request as the rest of the
  * Guest. Native proof identifies the accepted input independently of tool args. */
-export function createAccountGuestBrandMedia(
+export async function createAccountGuestBrandMedia(
   ctx: Context,
   config: AccountGuestReverse & { brandMedia: AccountBrandMediaDescriptor },
   lifetime: AbortSignal,
   getOrigin: () => BrandMediaOrigin | undefined,
   z: typeof Zod,
 ) {
+  const {
+    accountBrandMediaUnavailable,
+    createAccountBrandMedia,
+    logAccountBrandMediaUnavailable,
+  } = await import('../account-brand-media.js');
   function requestOrigin(id: string) {
     const source = getOrigin()?.(id, 'dispatch');
     return source?.rootSessionId === id ? source : null;

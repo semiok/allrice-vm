@@ -1,7 +1,11 @@
 import type { openAccountStreamAuthority } from '../../d-entry/account-stream-authority.js';
 import type { NativeModelBusinessAdmission } from '../production-dentry-business.js';
 import type { createProductionAccountModel } from '../production-account-model.js';
-import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
+import type {
+  DEntryIdentity,
+  ModelSourceHistoryProof,
+  RequestContext,
+} from '@allrice/contracts';
 import type {
   getDEntryNativeRootPin,
   getDEntryScheduledRootPin,
@@ -136,6 +140,7 @@ export type NativeTurnCall = {
   executionProjection?: NativeExecutionProjection;
   business?: NativeModelBusinessAdmission;
   account?: AccountAdmission;
+  currentMaterialHistory?: readonly ModelSourceHistoryProof[];
   accountChild?: AccountChildWitness;
   memoryEvidence?: EvidenceReceipt;
   vocationalFileRequest?: {

@@ -655,6 +655,9 @@ describe('B0 anchors against the built workspace', () => {
     'apps/worker/dist/person-vm/native-model-turn/execution.js',
     'apps/worker/dist/person-vm/native-model-turn/managed-stream.js',
     'apps/worker/dist/person-vm/model-authorization/account-model.js',
+    'apps/worker/dist/person-vm/model-authorization/account-model-history.js',
+    'apps/worker/dist/person-vm/model-authorization/account-model-subagent.js',
+    'apps/worker/dist/person-vm/model-authorization/account-model-first-write.js',
     'apps/worker/dist/person-vm/model-authorization/codex-subscription.js',
     'apps/worker/dist/person-vm/production-scheduled-model.js',
     'apps/worker/dist/person-vm/production-host.js',
@@ -694,7 +697,7 @@ describe('B0 anchors against the built workspace', () => {
 
   it('checks the schedule deadline after the persistence probe observes the call', async () => {
     const file = new URL(
-      'apps/worker/dist/native-web/account-employee-tool-guard.js',
+      'apps/worker/dist/native-web/account-capabilities/schedule-policy.js',
       checkout,
     );
     const source = guestScheduleMutationSource(
@@ -984,7 +987,7 @@ process.stdout.write(JSON.stringify(files.map((file) => sources.get(file))));
       );
       checkModule(
         guestScheduleMutationSource(
-          emitted(worker + 'account-employee-tool-guard.js'),
+          emitted(worker + 'account-capabilities/schedule-policy.js'),
           runId,
         ),
       );

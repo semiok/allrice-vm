@@ -40,7 +40,7 @@ import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import { installAccountEmployeeToolGuard } from './account-employee-tool-guard.js';
-import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
+import { accountBrandMediaDescriptor } from './account-brand-media-descriptor.js';
 import {
   accountDisclosurePolicy,
   brandMediaCompactionPolicy,

@@ -1,3 +1,4 @@
+import type { PersonalMemoryFrame } from './memory-context.ts';
 import { z } from 'zod';
 import {
   BrandMediaCandidateSchema,
@@ -7,6 +8,10 @@ import {
 } from './brand-media.ts';
 import { decodeEmployeeFileMention } from './employee-file-mention.ts';
 import { parseReferenceLink } from './reference-links.ts';
+import {
+  modelSourceHistoryLimit,
+  modelSourceHistoryProofSchema,
+} from './d-entry-model-disclosure-wire.ts';
 
 export const BrandMediaCandidatesSchema = z
   .object({
@@ -28,22 +33,7 @@ export const BrandMediaToolReadSchema = z
 
 /** Private account-model disclosure. Selectors locate data; A5 independently
  * checks the current reader before disclosing any derived text. */
-const brandMediaHistoryRecord = z.strictObject({
-  id: z.uuid(),
-  revision: z.int().positive(),
-});
-export const BrandMediaHistoryProofSchema = z.discriminatedUnion('kind', [
-  brandMediaHistoryRecord.extend({ kind: z.literal('topic') }),
-  brandMediaHistoryRecord.extend({ kind: z.literal('article') }),
-  z.strictObject({
-    kind: z.literal('quote'),
-    encoded: z.string().min(1).max(2_048),
-  }),
-  z.strictObject({
-    kind: z.literal('link'),
-    url: z.string().min(1).max(2_048),
-  }),
-]);
+export const BrandMediaHistoryProofSchema = modelSourceHistoryProofSchema(z);
 export type BrandMediaHistoryProof = z.infer<
   typeof BrandMediaHistoryProofSchema
 >;
@@ -58,14 +48,14 @@ export function isEmployeeMaterialHistoryProof(proof: BrandMediaHistoryProof) {
   }
 }
 
-export const brandMediaHistoryLimit = 256;
+export const brandMediaHistoryLimit = modelSourceHistoryLimit;
 export const BrandMediaHistoryReadSchema = z.strictObject({
   history: z
     .array(BrandMediaHistoryProofSchema)
     .min(1)
     .max(brandMediaHistoryLimit),
 });
-export type BrandMediaMemoryFrames = { messageId: string; digest: string }[];
+export type BrandMediaMemoryFrames = PersonalMemoryFrame[];
 export const BrandMediaToolArticleSchema = z
   .object({
     articleId: z.uuid(),

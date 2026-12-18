@@ -8,6 +8,7 @@ import {
   Socket,
 } from 'node:net';
 import { setTimeout as delay } from 'node:timers/promises';
+import type * as Contracts from '@allrice/contracts';
 import {
   accountBrowserPresenceMs,
   accountBrowserPresencePing,
@@ -126,6 +127,19 @@ import {
   trackAccountUpgradeStop,
   withAccountUpgradeDetachReceipt,
 } from './host-lifecycle/account-upgrade-receipt.js';
+
+const retainedBrandFixture = vi.hoisted(() => ({ enabled: false }));
+vi.mock('@allrice/contracts', async (original) => {
+  const contracts = await original<typeof Contracts>();
+  return {
+    ...contracts,
+    get brandMediaPluginPublished() {
+      return (
+        retainedBrandFixture.enabled || contracts.brandMediaPluginPublished
+      );
+    },
+  };
+});
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
@@ -719,13 +733,22 @@ suite('production account idle ownership', () => {
         for (let i = 0; i < 5; i++)
           await expect(readModel(signal)).resolves.toBeNull();
         expect(opened - beforeModel).toBe(0);
-        await expect(
-          guestRead('read-turn-prep', signal),
-        ).resolves.toMatchObject({
-          sessionBinding: { binding: root, vocational: [] },
-          brandMediaGrant: { grant: null },
-          modelRoute: null,
-        });
+        const offlineBrand = vi.spyOn(
+          accountBrandMediaGrants,
+          'readGuestBrandMediaGrant',
+        );
+        try {
+          await expect(
+            guestRead('read-turn-prep', signal),
+          ).resolves.toMatchObject({
+            sessionBinding: { binding: root, vocational: [] },
+            brandMediaGrant: null,
+            modelRoute: null,
+          });
+          expect(offlineBrand).not.toHaveBeenCalled();
+        } finally {
+          offlineBrand.mockRestore();
+        }
         await expect(
           guestRead('read-turn-dispatch', signal),
         ).resolves.toMatchObject({
@@ -1030,6 +1053,7 @@ suite('production account idle ownership', () => {
           ],
         };
         try {
+          retainedBrandFixture.enabled = true;
           const catalogEntered = deferred();
           const releaseAiCatalog = deferred();
           const brand = vi
@@ -1846,6 +1870,7 @@ suite('production account idle ownership', () => {
             }, relation);
           }
         } finally {
+          retainedBrandFixture.enabled = false;
           entry.adapter = previousAdapter;
         }
 

@@ -168,6 +168,7 @@ export function bindEmployeeVocationalSkills(
     ) => void;
   },
 ) {
+  const brandEnabled = Boolean(workbench.brandMediaReadAuthority);
   const cache = new VocationalPanelCache({
     queryHub: ctx.get?.('allriceWorkbenchQueries'),
     freshMs: 5 * 60_000,
@@ -439,6 +440,7 @@ export function bindEmployeeVocationalSkills(
         scopeSignal={scopeSignal}
         cache={cache}
         recovery={recovery}
+        brandEnabled={brandEnabled}
         employees={employees}
         selectedEmployeeByWorkspace={selectedEmployeeByWorkspace}
         writes={writes}
@@ -530,7 +532,8 @@ export function bindEmployeeVocationalSkills(
           roster,
           catalog.canManageModules,
         );
-        const brand = !cache.hasFresh(scope, 'brand-media', variant);
+        const brand =
+          brandEnabled && !cache.hasFresh(scope, 'brand-media', variant);
         const subagent =
           catalog.canManageModules &&
           !inFlightPluginChanges.size &&
@@ -811,6 +814,7 @@ function VocationalView({
   scopeSignal,
   cache,
   recovery,
+  brandEnabled,
   employees: scopeEmployees,
   selectedEmployeeByWorkspace,
   writes,
@@ -827,6 +831,7 @@ function VocationalView({
   scopeSignal: AbortSignal;
   cache: VocationalPanelCache;
   recovery: VocationalRecovery;
+  brandEnabled: boolean;
   employees: readonly ShelfEmployee[];
   selectedEmployeeByWorkspace: Map<string, SelectedEmployeeState>;
   writes: EmployeeSkillWriteStore;
@@ -1025,7 +1030,7 @@ function VocationalView({
     employees,
     pendingChanges: recovery.brand,
     canManage: canManagePlugins,
-    active: loadPlugins,
+    active: brandEnabled && loadPlugins,
     refresh: pluginRead,
     open: (signal, launcher) =>
       openPlugin(brandMediaRelease.moduleId, signal, launcher),
@@ -1053,7 +1058,7 @@ function VocationalView({
   });
   const industryPackages = industry.packages;
   const plugins = independentVocationalEntries(
-    [brand, subagent],
+    brandEnabled ? [brand, subagent] : [subagent],
     industryPackages,
     'plugins',
   );
@@ -1713,7 +1718,7 @@ function VocationalView({
             '应用插件筛选',
             independentVocationalEntries(
               [
-                brand,
+                ...(brandEnabled ? [brand] : []),
                 { kind: 'built-in' as const, id: teamTaskPlugin.id },
                 subagent,
               ],
@@ -2220,7 +2225,8 @@ function VocationalView({
               if (!loadPlugins) setLoadPlugins(true);
               else if (
                 pluginVariant !== undefined &&
-                (!cache.hasFresh(scope, 'brand-media', pluginVariant) ||
+                ((brandEnabled &&
+                  !cache.hasFresh(scope, 'brand-media', pluginVariant)) ||
                   (catalog?.canManageModules &&
                     !cache.hasFresh(scope, 'subagent', pluginVariant)))
               )

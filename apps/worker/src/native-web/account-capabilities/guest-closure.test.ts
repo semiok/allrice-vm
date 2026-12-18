@@ -73,12 +73,17 @@ it(
     );
     const paths = [
       'guest-control',
+      'history-projection',
+      'memory-frames',
+      'schedule-policy',
+      'tool-selection',
       'native-proof',
       'registry',
       'team-history',
       'team-lease',
       'team-lease-wire',
     ].map((module) => join(moduleDirectory, module + '.js'));
+    paths.push(join(home, 'native-web', 'model-gateway', 'memory-frames.js'));
     const staged = await Promise.all(
       paths.map((path) => readFile(path, 'utf8')),
     );

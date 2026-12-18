@@ -2,39 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import type { PersonVmMemoryGuestPlan } from '@allrice/person-vm';
-import {
-  BrandMediaAiOutputSchema,
-  brandMediaAiTool,
-  brandMediaNativeParameters,
-  brandMediaTools,
-  brandMediaUsage,
-} from '@allrice/contracts';
-import type { AccountBrandMediaDescriptor } from './account-brand-media.js';
-
 export const stageAArtifactRoot = '/run/allrice-stage-a';
-
-export const accountBrandMediaDescriptor = {
-  readTool: {
-    name: brandMediaTools[0].dshWireName,
-    description: brandMediaTools[0].description,
-    parameters: brandMediaNativeParameters(brandMediaTools[0].input),
-  },
-  writeTool: {
-    name: brandMediaAiTool,
-    description:
-      'Deliver the structured result of the currently admitted BrandMedia page action.',
-    parameters: brandMediaNativeParameters(BrandMediaAiOutputSchema),
-  },
-  toolNames: [
-    ...brandMediaTools.map(({ dshWireName }) => dshWireName),
-    brandMediaAiTool,
-  ],
-  // rc.2 accepts this name. Personal ZIP Skill names are limited to 64
-  // characters, so their name-only invocation and history stay distinct.
-  skillName:
-    'allrice-managed-brand-media-read-only-application-instructions-v1',
-  skillContent: brandMediaUsage.content,
-} satisfies AccountBrandMediaDescriptor;
 
 /** The VM bootstrap needs only the Linux layout modules. Each account Host
  * launch stages the full closure anew, including on a retained work disk. */
@@ -55,6 +23,18 @@ export async function readStageAAccountGuestFiles(
     'account-ant-collab.js',
     'account-brand-media.js',
     'account-capabilities/brand-media-wire.js',
+    'account-capabilities/brand-media-policy.js',
+    'account-capabilities/execution-policy.js',
+    'account-capabilities/history-projection.js',
+    'account-capabilities/memory-frames.js',
+    'account-capabilities/schedule-policy.js',
+    'account-capabilities/shell-policy.js',
+    'account-capabilities/subagent-policy.js',
+    'account-capabilities/team-projection.js',
+    'account-capabilities/turn-facts.js',
+    'account-capabilities/vocational-policy.js',
+    'account-capabilities/tool-selection.js',
+    'account-capabilities/team-return-policy.js',
     'account-capabilities/guest-control.js',
     'account-capabilities/model-disclosure.js',
     'account-capabilities/native-proof.js',

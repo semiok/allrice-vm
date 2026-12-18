@@ -582,6 +582,7 @@ export function registerVocationalCatalogTests() {
                     );
                 },
                 queryReadAuthority: () => readAuthority.signal,
+                brandMediaReadAuthority: () => readAuthority.signal,
                 async openThread() {
                   throw Error('The fixture has one open native Session');
                 },

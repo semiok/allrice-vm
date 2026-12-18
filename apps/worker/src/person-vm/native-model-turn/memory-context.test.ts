@@ -157,6 +157,7 @@ function fixture() {
   const calls = new Map([[call.native.callId, entry]]);
   const receipts = new Map([[call.native.attemptId, receipt]]);
   const { readMemoryIndex } = createTurnMemoryContext({
+    allowsPersonalMemory: () => true,
     memory: {
       toolVersions,
       moduleConfigRevisionRef: receipt.origin.moduleConfigRevisionRef!,

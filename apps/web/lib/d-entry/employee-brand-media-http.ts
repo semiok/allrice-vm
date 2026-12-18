@@ -12,6 +12,7 @@ import {
   BrandMediaWorkspaceCommandSchema,
   DEntrySelectionInputSchema,
   brandMediaRelease,
+  brandMediaPluginPublished,
   sameDEntryIdentity,
   SetEmployeeModuleEnabledInputSchema,
   UuidSchema,
@@ -143,6 +144,11 @@ async function brandMediaRequest(
   return { scope, target, current, assertBinding, expectedLogin };
 }
 
+function requirePublishedBrandMedia() {
+  if (!brandMediaPluginPublished)
+    throw new EmployeeModuleError('module_unavailable');
+}
+
 function errorResponse(error: unknown) {
   const response =
     error instanceof ReferenceLibraryError ||
@@ -199,6 +205,7 @@ export async function employeeBrandMediaAi(
         await cancelBrandMediaAiRun(context, access, action.id),
         { headers: workbenchFileHeaders },
       );
+    requirePublishedBrandMedia();
     const token = new NextRequest(request.url, {
       headers: request.headers,
     }).cookies.get(sessionCookieName)?.value;
@@ -279,6 +286,8 @@ export async function addEmployeeBrandMediaModule(
     )
       throw new DataAccessError('authorization_denied');
     const { context, identity } = await scope.current();
+    if (!brandMediaPluginPublished && (!('enabled' in input) || input.enabled))
+      throw new EmployeeModuleError('module_unavailable');
     const access = { identity, signal: request.signal };
     const db = withEmployeePanelWriteCheck(scope.assertPortalCredential);
     const result = await qualifyEmployeePanel(
@@ -377,6 +386,7 @@ async function bootstrapEmployeeBrandMedia(
       (context.workspaceId && context.workspaceId !== selection.workspaceId)
     )
       throw new DataAccessError('authorization_denied');
+    requirePublishedBrandMedia();
     const publication = browserAccountPublication(
       request,
       context,
@@ -504,6 +514,7 @@ export async function commandEmployeeBrandMedia(
   try {
     const { target, current, assertBinding, expectedLogin } =
       await brandMediaRequest(request, route, true);
+    requirePublishedBrandMedia();
     const fields = z
       .record(z.string(), z.unknown())
       .parse(await request.json());
@@ -541,6 +552,7 @@ export async function exportEmployeeBrandMedia(
       route,
       true,
     );
+    requirePublishedBrandMedia();
     const fields = z
       .record(z.string(), z.unknown())
       .parse(await request.json());
@@ -570,6 +582,7 @@ export async function uploadEmployeeBrandMediaFile(
       route,
       true,
     );
+    requirePublishedBrandMedia();
     const input = brandMediaUpload.parse(await request.json());
     const { context, access } = await current();
     const result = await uploadWorkbenchFile(

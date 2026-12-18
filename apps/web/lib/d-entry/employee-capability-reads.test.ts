@@ -46,6 +46,8 @@ const ports = vi.hoisted(() => ({
   activeLayers: vi.fn(),
   principal: vi.fn(),
   addModule: vi.fn(),
+  admitModule: vi.fn(),
+  enableModule: vi.fn(),
 }));
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
@@ -64,6 +66,8 @@ vi.mock('@allrice/database', async (original) => ({
   readPublishedEmployeeSceneLayers: ports.activeLayers,
   readContentPrincipal: ports.principal,
   addEmployeeInstanceModule: ports.addModule,
+  assertEmployeeInstanceModuleReadAccess: ports.admitModule,
+  setEmployeeInstanceModuleEnabled: ports.enableModule,
   readApplicationBuiltinModules: async () => [],
 }));
 vi.mock('../identity/session', () => ({
@@ -149,10 +153,14 @@ beforeEach(() => {
 });
 
 it('signals workspace loss from either BrandMedia module operation', async () => {
-  ports.modules.mockRejectedValue(new BrandContentError('authority_denied'));
-  ports.addModule.mockRejectedValue(new BrandContentError('authority_denied'));
-  ports.principal.mockResolvedValue(null);
+  ports.admitModule.mockRejectedValue(
+    new BrandContentError('authority_denied'),
+  );
   const origin = 'https://allrice.test';
+  ports.authorize.mockRejectedValue(
+    new DataAccessError('authorization_denied'),
+  );
+  ports.principal.mockResolvedValue(null);
   const query = new URLSearchParams({
     workspaceId: selection.workspaceId,
     threadId: selection.threadId,
@@ -193,9 +201,42 @@ it('signals workspace loss from either BrandMedia module operation', async () =>
     expect(reply.status).toBe(403);
     expect(reply.headers.get('x-allrice-panel-access-loss')).toBe('workspace');
   }
-  expect(ports.modules).toHaveBeenCalledOnce();
-  expect(ports.addModule).toHaveBeenCalledOnce();
+  expect(ports.modules).not.toHaveBeenCalled();
+  expect(ports.addModule).not.toHaveBeenCalled();
 });
+
+it.each([undefined, true] as const)(
+  'refuses a direct offline install or enable before any binding write (%s)',
+  async (enabled) => {
+    const url =
+      `https://allrice.test/api/v1/d-entry/panels/${instanceId}/modules?` +
+      new URLSearchParams({
+        workspaceId: selection.workspaceId,
+        threadId: selection.threadId,
+      });
+    const request = new Request(url, {
+      method: 'POST',
+      headers: {
+        origin: 'https://allrice.test',
+        'x-allrice-expected-viewer-id': context.actor.id,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        requestId: randomUUID(),
+        instanceId,
+        workspaceId: selection.workspaceId,
+        release: brandMediaRelease,
+        ...(enabled && { enabled, expectedRevision: 3 }),
+      }),
+    });
+    const reply = await addPanelModule(request, {
+      params: Promise.resolve({ panelEmployeeInstanceId: instanceId }),
+    });
+    expect(reply.status).toBe(403);
+    expect(ports.addModule).not.toHaveBeenCalled();
+    expect(ports.enableModule).not.toHaveBeenCalled();
+  },
+);
 
 function duringFinalPageCheck(change: () => void) {
   ports.authorize
@@ -354,55 +395,22 @@ it('reads published workflow metadata through the published source and discards 
   expect(ports.publishedScenes).toHaveBeenLastCalledWith(context, instanceId);
 });
 
-it('reports only the exact installed module revision for the scoped owner', async () => {
+it('hides an installed BrandMedia module without reading its binding', async () => {
   const reply = await get('modules');
   expect(reply.status).toBe(200);
-  expect(await reply.json()).toEqual({
-    instanceId,
-    modules: [
-      {
-        displayName: brandMediaModule.displayName,
-        release: brandMediaRelease,
-        revision: 3,
-        employee: {
-          revision: identity.employeeRevision,
-          versionId: identity.employeeVersionId,
-        },
-      },
-    ],
-  });
-  expect(ports.modules).toHaveBeenCalledWith(context, target);
-
-  ports.modules.mockResolvedValue(
-    directory({
-      ...binding,
-      release: { ...brandMediaRelease, digest: 'sha256:' + '0'.repeat(64) },
-    }),
-  );
-  expect(await (await get('modules')).json()).toEqual({
-    instanceId,
-    modules: [],
-  });
-  ports.modules.mockResolvedValueOnce(
-    directory({ ...binding, ownerId: randomUUID() }),
-  );
-  expect((await get('modules')).status).toBe(403);
+  expect(await reply.json()).toEqual({ instanceId, modules: [] });
+  expect(ports.modules).not.toHaveBeenCalled();
 });
 
-it('withholds an installed module revoked during the final page check', async () => {
-  duringFinalPageCheck(() =>
-    ports.modules.mockResolvedValue(
-      directory({
-        ...binding,
-        revision: binding.revision + 1,
-        revokedAt: '2026-11-27T00:00:00.000Z',
-      }),
-    ),
-  );
+it('withholds even the empty directory when the final page identity is revoked', async () => {
+  ports.authorize
+    .mockResolvedValueOnce(identity)
+    .mockResolvedValueOnce(identity)
+    .mockRejectedValue(new DataAccessError('authorization_denied'));
   const reply = await get('modules');
   expect(reply.status).toBe(403);
   expect(await reply.json()).not.toHaveProperty('modules');
-  expect(ports.modules).toHaveBeenCalledTimes(2);
+  expect(ports.modules).not.toHaveBeenCalled();
 });
 
 const savedTopic = {

@@ -4659,6 +4659,22 @@ export function applyNativeWebOwner(
               const agent = !purpose && scope.agents.get(selection.sessionId);
               const opening =
                 agent && assistantOpenings.get(original(session))?.active;
+              const recordMaterialDisclosure = ({
+                materialHistory,
+                liveLoginIds,
+              }) => {
+                if (
+                  opening !== assistantOpenings.get(original(session))?.active
+                )
+                  return;
+                account?.recordModelDisclosure?.(
+                  selection.sessionId,
+                  { materialHistory },
+                  'assistant',
+                  opening || undefined,
+                  materialHistory.length ? liveLoginIds : undefined,
+                );
+              };
               if (
                 modelAdapter.managedStream &&
                 !purpose &&
@@ -4710,6 +4726,7 @@ export function applyNativeWebOwner(
                   );
                   return {
                     managedSelection: request.toString('base64url'),
+                    recordMaterialDisclosure,
                     release,
                   };
                 }
@@ -4768,7 +4785,12 @@ export function applyNativeWebOwner(
                 opening || undefined,
                 liveLogins === null ? undefined : JSON.parse(liveLogins),
               );
-              return { reference, recipient: owned.recipient, release };
+              return {
+                reference,
+                recipient: owned.recipient,
+                recordMaterialDisclosure,
+                release,
+              };
             } catch (error) {
               await release();
               throw error;
@@ -4833,10 +4855,10 @@ export function applyNativeWebOwner(
                   account?.takeManagedTurnReceipt
                     ? { managedStream: true }
                     : {}),
-                  prepareBrandMediaModelRequest:
-                    account?.prepareBrandMediaModelRequest &&
+                  prepareAccountModelHistory:
+                    account?.prepareAccountModelHistory &&
                     ((request) =>
-                      account.prepareBrandMediaModelRequest(
+                      account.prepareAccountModelHistory(
                         request,
                         !request.purpose && request.sessionId
                           ? delegations.automationInput(request.sessionId)
@@ -4923,6 +4945,19 @@ export function applyNativeWebOwner(
                                     !!adopted.subagentGrantEpoch),
                               }
                             : undefined,
+                          {
+                            personalMemoryInput:
+                              !request.purpose && request.sessionId
+                                ? delegations.personalMemoryInput(
+                                    request.sessionId,
+                                  )
+                                : undefined,
+                            automationInputId:
+                              !request.purpose && request.sessionId
+                                ? delegations.automationInput(request.sessionId)
+                                : undefined,
+                            signal: active,
+                          },
                         )) ?? { request: projected };
                         if (vocationalClaim !== 'team-return') return team;
                         if (!team.finalize) {

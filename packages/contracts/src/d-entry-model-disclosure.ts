@@ -1,5 +1,12 @@
 import { z } from 'zod';
-import { dEntryModelDisclosureProofSchema } from './d-entry-model-disclosure-wire.ts';
+import {
+  dEntryModelDisclosureProofSchema,
+  type modelSourceHistoryProofSchema,
+} from './d-entry-model-disclosure-wire.ts';
+
+export type ModelSourceHistoryProof = z.infer<
+  ReturnType<typeof modelSourceHistoryProofSchema>
+>;
 
 export const DEntryModelDisclosureProofSchema =
   dEntryModelDisclosureProofSchema(z);

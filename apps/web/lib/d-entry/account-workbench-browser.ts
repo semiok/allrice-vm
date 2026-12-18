@@ -1,3 +1,4 @@
+import { brandMediaPluginPublished } from '@allrice/contracts';
 import { parseRemoteStreamServerMessage } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import {
   BrandMediaWorkspaceBootstrapResultSchema,
@@ -3894,17 +3895,20 @@ export function createAccountWorkbenchBrowser(
           signal: controller.signal,
         };
     },
-    brandMediaReadAuthority() {
-      // Both replaceable sources abort before handoff. Keep one authority
-      // identity across the carrier's hover, grant observation and open.
-      if (!brandReads || brandReads.aborted)
-        brandReads = AbortSignal.any([
-          signal,
-          businessReads.signal,
-          navigationPeer.controller.signal,
-        ]);
-      return brandReads;
-    },
+    ...(brandMediaPluginPublished && {
+      openBrandMedia,
+      brandMediaReadAuthority() {
+        // Both replaceable sources abort before handoff. Keep one authority
+        // identity across the carrier's hover, grant observation and open.
+        if (!brandReads || brandReads.aborted)
+          brandReads = AbortSignal.any([
+            signal,
+            businessReads.signal,
+            navigationPeer.controller.signal,
+          ]);
+        return brandReads;
+      },
+    }),
     sidebar: {
       createEmployee: {
         workspace: { organizationId, workspaceId, viewerId },
@@ -4032,7 +4036,6 @@ export function createAccountWorkbenchBrowser(
       );
       void refreshDirectory();
     },
-    openBrandMedia,
     retainTeamHistory(root, nativeSessionId, caller) {
       const lead = knownRoot(root);
       if (!lead || !isHostSelectionCurrent(root))
@@ -4905,6 +4908,7 @@ export function createAccountWorkbenchBrowser(
           accountId: connectingAccount,
           organizationId,
           workspaceId,
+          // The legacy key requests the ordinary navigation peer ticket.
           brandMedia: '1',
           // The deployed gateway uses this wire option to attest Host generation.
           displaySnapshots: '1',

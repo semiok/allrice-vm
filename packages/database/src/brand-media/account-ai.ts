@@ -10,6 +10,7 @@ import {
   BrandMediaFileSchema,
   EmployeeManifestSchema,
   brandMediaAiTool,
+  brandMediaPluginPublished,
   makeObjectKey,
   type BrandMediaAiInput,
   type BrandMediaAiRun,
@@ -182,6 +183,7 @@ export async function assertBrandMediaAiTicket(
   binding?: DEntryEmployeeSessionBinding,
   runId?: string,
 ) {
+  if (!brandMediaPluginPublished) throw deny();
   const ticket = BrandMediaAiTicketSchema.parse(raw);
   const { identity, bindingRevision } = ticket;
   const scope = brandMediaAiScope(ticket);

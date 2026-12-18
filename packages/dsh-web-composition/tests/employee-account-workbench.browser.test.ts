@@ -1,3 +1,4 @@
+import type * as Contracts from '@allrice/contracts';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import { on, once } from 'node:events';
@@ -19,6 +20,13 @@ import {
   type Route,
 } from 'playwright-core';
 import { describe, expect, it, vi } from 'vitest';
+
+// Exercise the preserved BrandMedia implementation in the isolated fixture.
+// Publication and install/enable rejection are covered with the real policy.
+vi.mock('@allrice/contracts', async (original) => ({
+  ...(await original<typeof Contracts>()),
+  brandMediaPluginPublished: true,
+}));
 import { z } from 'zod';
 import { bootInjections } from '@deepseek-ai/dsh-client-modules';
 import {
@@ -1912,7 +1920,7 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         const typeTabs = shelf.getByRole('tablist', { name: '职业技能类型' });
         for (const label of [
           '通用技能 10',
-          '应用插件 3',
+          '应用插件 2',
           '行业能力 0',
           '员工启停 2',
         ])
@@ -2006,24 +2014,23 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
         expect(await skillsToggle.getAttribute('aria-expanded')).toBe('false');
         await skillsToggle.click();
         expect(await skillsToggle.getAttribute('aria-expanded')).toBe('true');
-        await typeTabs.getByRole('tab', { name: '应用插件 3' }).click();
+        await typeTabs.getByRole('tab', { name: '应用插件 2' }).click();
         const pluginFilters = shelf.getByRole('tablist', {
           name: '应用插件筛选',
         });
         expect(await pluginFilters.getByRole('tab').allTextContents()).toEqual([
           '已安装 2',
-          '全部插件 3',
-          '工作台面板 1',
+          '全部插件 2',
           '对话能力 2',
         ]);
         expect(
           await pluginFilters
-            .getByRole('tab', { name: '全部插件 3', exact: true })
+            .getByRole('tab', { name: '全部插件 2', exact: true })
             .getAttribute('aria-selected'),
         ).toBe('true');
         expect(
           await pluginFilters.locator('[data-starts-group]').allTextContents(),
-        ).toEqual(['全部插件 3']);
+        ).toEqual(['全部插件 2']);
         expect(
           await pluginFilters
             .locator('[data-starts-group]')
@@ -2031,6 +2038,10 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
               (node) => getComputedStyle(node, '::after').borderBlockStartWidth,
             ),
         ).toBe('1px');
+        expect(
+          await shelf.getByText('品牌自媒体', { exact: true }).count(),
+        ).toBe(0);
+        expect(await shelf.getByText(/暂时无法读取.*插件/).count()).toBe(0);
         await capture('plugin-filters', shelf);
         await typeTabs.getByRole('tab', { name: '通用技能 10' }).click();
         const filters = shelf.getByRole('tablist', { name: '通用技能筛选' });
@@ -4210,7 +4221,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               )
             ).status,
           ).toBe(404);
-          const managed = await buildManagedAccountAssets();
+          const managed = await buildManagedAccountAssets({
+            retainedBrandFixture: true,
+          });
           const deviceAppearanceKey =
             'allrice:account-workbench-appearance:' + viewerId;
           const styles = [...index.matchAll(/href="([^"]+\.css)"/g)]
@@ -6054,6 +6067,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await editor(roots[0]!).fill('供后续会话往返验收的独立草稿');
           async function reopenFirstEmployee() {
             await waitForThreadAddress(threadId);
+            const beforeTeamRead = calls.length;
             await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
             await editor(roots[1]!)
               .waitFor()
@@ -6075,6 +6089,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
             // The composer can mount before the Host confirms the history entry.
             await waitForThreadAddress(pendingB.threadId);
+            // Finish the selected root's Team read before navigating away.
+            await vi.waitFor(
+              () =>
+                expect(calls.slice(beforeTeamRead)).toContainEqual(
+                  expect.objectContaining({
+                    method: 'allrice-delegation/access',
+                    status: 200,
+                    wireOk: true,
+                    details: expect.objectContaining({
+                      sessionId: roots[1]!.nativeSessionId,
+                    }),
+                  }),
+                ),
+              { timeout: 7_000 },
+            );
             await page.evaluate(() => history.back());
             await editor(roots[0]!).waitFor();
           }

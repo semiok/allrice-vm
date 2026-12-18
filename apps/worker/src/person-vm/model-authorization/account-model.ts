@@ -1,32 +1,48 @@
+import { deliverAccountModel } from './account-model-delivery.js';
+import { assertTeamModelGrant } from './account-model-team.js';
+import {
+  assertMaterialModelHistory,
+  assertReturnFileHistory,
+  assertSkillModelHistory,
+  assertTeamModelHistory,
+} from './account-model-history.js';
+import { createAccountSubagentModelCheck } from './account-model-subagent.js';
+import {
+  createTeamFirstWrite,
+  prepareAccountFirstWrite,
+  type AccountFirstWriteProof,
+  type AccountPreparedFirstWrite,
+} from './account-model-first-write.js';
 import { readAccountTaskModelSelection } from '../../native-web/account-model-selection.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
-import { z } from 'zod';
+import {
+  assertExactModelAttempt,
+  denied,
+  type AccountModelSelection,
+} from './account-model-evidence.js';
+export type { AccountModelEvidenceReader } from './account-model-evidence.js';
+
 import {
   DEntryDelegationOriginSchema,
   DEntryGoalModelReceiptSchema,
   DEntryTeamReturnAuthorizationSchema,
   DEntryTeamReturnToolAuthoritySchema,
+  isEmployeeMaterialHistoryProof,
   readDEntryAdmittedTeamIntent,
   readBuiltInDelegationEvidence,
-  decodeEmployeeFileMention,
-  isEmployeeMaterialHistoryProof,
   sameDEntryAccountHost,
   sameDEntryAccountVm,
-  type BrandMediaHistoryProof,
   type ContentPrincipal,
+  type ModelSourceHistoryProof,
   type DEntryGoalModelReceipt,
   type RequestContext,
 } from '@allrice/contracts';
 import {
   assertDEntryBusinessRunOrigin,
   assertDEntryAccountHostWriter,
-  assertBrandMediaAiTicket,
-  authorizeAccountBrandMediaHistory,
-  lockBrandMediaAiSettlement,
-  readBrandMediaAiSourceDeadline,
   createApplicationBuiltinModuleAuthority,
   createDEntryAccountHostStore,
   createDEntryTaskQueue,
@@ -38,14 +54,12 @@ import {
   getEmployeeInstance,
   lockDEntryTeamHistoryDeliveryRoot,
   MAX_ADMITTED_STEERS_PER_TURN,
-  readAccountBrandMediaGrant,
   readAdmittedSteers,
   readCurrentWorkspaceWriteContext,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   readDEntryLoginDispatchDeadline,
   readDEntryLoginDispatchDeadlines,
-  readDEntryReturnFileProofs,
   RuntimePolicyError,
   readPersonVmWakeRoster,
   requireCurrentWorkspaceWriteAuthority,
@@ -56,27 +70,9 @@ import {
   type DEntryTaskScheduleTurn,
   type DEntryDataAction,
 } from '@allrice/database';
-import {
-  lockTeamTaskEmployee,
-  readTeamTaskEmployeeVersion,
-  readTeamTaskPluginGrant,
-  readDEntryTeamEpoch,
-  readDEntryTeamAccess,
-} from '@allrice/database/team-task-plugin';
-import {
-  readSubagentPluginGrant,
-  SubagentPluginReadBusy,
-} from '@allrice/database/subagent-plugin';
-import {
-  createDEntryEmployeeSessionGate,
-  type DEntryEmployeeSessionNativePort,
-} from '@allrice/d-entry-principal/policy';
-import {
-  ModelGatewayError,
-  registerModelDispatchRetryBudget,
-  type ModelCallBinding,
-  type ModelDispatchRetryBudget,
-} from '@allrice/model-gateway';
+import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
+import { createDEntryEmployeeSessionGate } from '@allrice/d-entry-principal/policy';
+import { type ModelCallBinding } from '@allrice/model-gateway';
 import {
   createLinkedAbortSignal,
   PostgresPersonVmStore,
@@ -84,11 +80,7 @@ import {
 } from '@allrice/person-vm';
 import type { SessionAddress } from '@deepseek-ai/dsh-api-session-controller/types';
 import { SessionId } from '@deepseek-ai/dsh-session';
-import type {
-  NativeModelAttemptKind,
-  NativeTeamWritePreference,
-} from '../../native-web/owner.js';
-import type { TeamHistoryReturn } from '../../native-web/account-capabilities/team-history.js';
+import type { NativeModelAttemptKind } from '../../native-web/owner.js';
 import {
   boundBusinessFirstWrite,
   createProductionDEntryBusiness,
@@ -98,78 +90,29 @@ import {
 import {
   assertOwnerSchedule,
   scheduledRunId,
-  withPreparedOwnerSchedule,
 } from '../production-scheduled-model.js';
-import {
-  AccountAuthorityLeaseBusy,
-  accountAuthorityTemporarilyUnavailable,
-  awaitAccountAuthorityRead,
-} from './authority-read.js';
+import { AccountAuthorityLeaseBusy } from './authority-read.js';
 import {
   accountTeamReturnHistoryProof,
   assertAccountTeamReturn,
-  lockAccountTeamHistory,
   prepareAccountTeamReturnPreference,
   readAccountTeamReturnModelText,
-  teamReturnPreferenceMatches,
 } from '../../native-web/account-team-return-authority.js';
 import { NativePromptReprepare } from '../../native-web/employee-session-authority.js';
-import {
-  matchesSkillDispatchFence,
-  SkillAuthorityError,
-} from '../../native-web/skill-dispatch-fence.js';
-import {
-  sameManagedRecipient,
-  type ManagedStreamSelection,
-} from '../native-model-turn/managed-stream.js';
+import { sameManagedRecipient } from '../native-model-turn/managed-stream.js';
 import type {
   AccountModelAdmissionStage,
   ProductionAccountModelOwner,
 } from './contracts.js';
 
-function denied(): never {
-  throw new ModelGatewayError('AUTHORIZATION_DENIED');
-}
-
 const modules = createApplicationBuiltinModuleAuthority('worker');
-const enabledTeamPreference = z.looseObject({
-  enabled: z.literal(true),
-  revision: z.int().nonnegative(),
-});
-
-export type AccountModelEvidenceReader = <T>(
-  bound: NativeModelBusinessAdmission,
-  signal: AbortSignal,
-  persisted: boolean,
-  read: (tx: BusinessTransaction, signal: AbortSignal) => Promise<T>,
-) => Promise<T>;
-
 /** Model ingress uses native attempt/recipient proof and the account's A1/A3/A4
  * evidence before passing the same immutable source to A5 and the gateway. */
 export function createProductionAccountModel(
   owner: ProductionAccountModelOwner,
 ) {
-  const firstWrite = new AsyncLocalStorage<{
-    attempt: object;
-    signal: AbortSignal;
-    teamMutationVersion?: number;
-    teamPreferenceRevision?: number;
-    teamGrantPreferencePinned?: boolean;
-    teamReturnPreferencePinned?: boolean;
-    teamReturnPreferenceSnapshot?: unknown;
-  }>();
-  const preparedFirstWrite = new AsyncLocalStorage<{
-    attempt: object;
-    scheduleWriteCurrent?: () => boolean;
-    signal: AbortSignal;
-    inspectedSession?: {
-      id: string;
-      workspaceId: string;
-      observation: Awaited<
-        ReturnType<DEntryEmployeeSessionNativePort['inspect']>
-      >;
-    };
-  }>();
+  const firstWrite = new AsyncLocalStorage<AccountFirstWriteProof>();
+  const preparedFirstWrite = new AsyncLocalStorage<AccountPreparedFirstWrite>();
   const store = createDEntryAccountHostStore(undefined, undefined, {
     requireCutover: true,
   });
@@ -178,21 +121,7 @@ export function createProductionAccountModel(
   });
   return async function authorize(
     binding: PersonVmBinding,
-    wanted: {
-      sessionId: string;
-      adapterId: string;
-      recipient: string;
-      managed?: ManagedStreamSelection['locator'];
-      teamGrantEpoch?: string;
-      teamDelegationOffered?: true;
-      teamHistorySubjects?: string[];
-      teamHistoryReturns?: TeamHistoryReturn[];
-      subagentGrantEpoch?: string;
-      brandMediaGrant?: string;
-      brandMediaHistory?: BrandMediaHistoryProof[];
-      skillHistoryFence?: string;
-      returnFileProofIds?: readonly string[];
-    },
+    wanted: AccountModelSelection,
     kind: NativeModelAttemptKind,
     caller: AbortSignal,
     markStage?: (stage: AccountModelAdmissionStage) => void,
@@ -886,29 +815,7 @@ export function createProductionAccountModel(
         async (active) => assertLocalHostLifetime(active),
         true,
       );
-      if (
-        !current?.recipient ||
-        !sameManagedRecipient(current.recipient, wanted.recipient) ||
-        current.kind !== attempt!.kind ||
-        current.id !== attempt!.id ||
-        current.turn !== attempt!.turn ||
-        current.cursor !== attempt!.cursor ||
-        current.rootSessionId !== attempt!.rootSessionId ||
-        current.sourceTurn !== attempt!.sourceTurn ||
-        current.delegated !== attempt!.delegated ||
-        !isDeepStrictEqual(current.prompts, attempt!.prompts) ||
-        !isDeepStrictEqual(
-          current.observation?.human,
-          attempt!.observation?.human,
-        ) ||
-        !isDeepStrictEqual(current.scheduled, attempt!.scheduled) ||
-        !isDeepStrictEqual(current.goal, attempt!.goal) ||
-        !isDeepStrictEqual(
-          current.inheritedPromptIndexes,
-          attempt!.inheritedPromptIndexes,
-        )
-      )
-        return denied();
+      assertExactModelAttempt(attempt!, current, wanted.recipient);
       signal.throwIfAborted();
     }
     async function recheckAttempt(
@@ -930,272 +837,50 @@ export function createProductionAccountModel(
       }
       return readAttempt(context, signal);
     }
-    async function withTeamFirstWrite(
-      signal: AbortSignal,
-      write: () => Promise<void>,
-      warm = true,
-    ) {
-      const needsTeamFence =
-        !pinsTeamAdmission && Boolean(wanted.teamGrantEpoch || teamReturnTask);
-      let teamMutationVersion: number | undefined;
-      if (needsTeamFence) {
-        teamMutationVersion = readTeamTaskEmployeeVersion(teamEmployee);
-        if ((teamMutationVersion & 1) !== 0)
-          throw new AccountAuthorityLeaseBusy();
-      }
-      const readPreferenceOutsidePg = async (epoch: string) => {
-        using preparingLink = createLinkedAbortSignal([signal], {
-          timeoutMs: warm ? 2_500 : 500,
-        });
-        const preparing = preparingLink.signal;
-        const read = warm
-          ? readTeamReturnPreference!
-          : (readTeamReturnPreference!.checkReady ?? readTeamReturnPreference!);
-        let raw = await read(teamEmployee.nativeSessionId, epoch, preparing);
-        preparing.throwIfAborted();
-        if (
-          teamMutationVersion !== undefined &&
-          readTeamTaskEmployeeVersion(teamEmployee) !== teamMutationVersion
-        ) {
-          if (warm && readTeamReturnPreference!.checkReady) {
-            teamMutationVersion = readTeamTaskEmployeeVersion(teamEmployee);
-            if ((teamMutationVersion & 1) !== 0)
-              throw new AccountAuthorityLeaseBusy();
-            using recheckingLink = createLinkedAbortSignal([signal], {
-              timeoutMs: 500,
-            });
-            const rechecking = recheckingLink.signal;
-            raw = await readTeamReturnPreference!.checkReady(
-              teamEmployee.nativeSessionId,
-              epoch,
-              rechecking,
-            );
-            rechecking.throwIfAborted();
-            if (
-              readTeamTaskEmployeeVersion(teamEmployee) !== teamMutationVersion
-            )
-              throw new AccountAuthorityLeaseBusy();
-          } else {
-            throw new AccountAuthorityLeaseBusy();
-          }
-        }
-        return raw;
-      };
-      if (kind === 'session-title') {
-        if (messages || wanted.managed || wanted.teamGrantEpoch)
-          return denied();
-        if (teamReturnTask) {
-          if (pinsTeamAdmission) {
-            using scope = createLinkedAbortSignal([signal]);
-            return firstWrite.run(
-              { attempt: attempt!, signal: scope.signal },
-              write,
-            );
-          }
-          if (!readTeamReturnPreference) return denied();
-          const proof = DEntryTeamReturnAuthorizationSchema.parse(
-            teamReturnTask.input.teamReturnAuthorization,
-          );
-          const teamReturnRaw = await readPreferenceOutsidePg(proof.grantEpoch);
-          if (teamReturnRaw === null) throw new AccountAuthorityLeaseBusy();
-          if (
-            !teamReturnPreferenceMatches(
-              teamReturnRaw,
-              proof.preferenceRevision,
-            )
-          )
-            return denied();
-          const currentAttempt = await readAttempt(context, signal);
-          if (
-            currentAttempt?.id !== attempt?.id ||
-            currentAttempt?.recipient !== wanted.recipient
-          )
-            return denied();
-          const scope = new AbortController();
-          using activeLink = createLinkedAbortSignal([signal, scope.signal]);
-          try {
-            await firstWrite.run(
-              {
-                attempt: attempt!,
-                signal: activeLink.signal,
-                teamMutationVersion,
-                teamReturnPreferencePinned: true,
-                teamReturnPreferenceSnapshot: teamReturnRaw,
-              },
-              write,
-            );
-          } finally {
-            scope.abort();
-          }
-          return;
-        }
-        return write();
-      }
-      if (!guest.withNativeModelFirstWrite) {
-        if (
-          messages ||
-          wanted.managed ||
-          wanted.teamGrantEpoch ||
-          teamReturnTask
-        )
-          return denied();
-        return write();
-      }
-      let teamPreferenceRevision: number | undefined;
-      let teamPreference: NativeTeamWritePreference | undefined;
-      let teamGrantPreferencePinned = false;
-      let teamReturnPreferencePinned = false;
-      let teamReturnPreferenceSnapshot: unknown;
-      if (
-        returnAuthorization &&
-        returnAuthorization.kind !== 'built-in' &&
-        !taskTeamIntent
-      ) {
-        const proof = returnAuthorization;
-        if (readTeamReturnPreference) {
-          const raw = await readPreferenceOutsidePg(proof.grantEpoch);
-          if (raw === null) throw new AccountAuthorityLeaseBusy();
-          if (!teamReturnPreferenceMatches(raw, proof.preferenceRevision))
-            return denied();
-          teamReturnPreferenceSnapshot = raw;
-          teamReturnPreferencePinned = true;
-        }
-        teamPreference = {
-          rootSessionId: teamEmployee.nativeSessionId,
-          grantEpoch: proof.grantEpoch,
-          revision: proof.preferenceRevision,
-          legacy: true,
-        };
-      }
-      if (
-        !pinsTeamAdmission &&
-        wanted.teamGrantEpoch &&
-        readTeamReturnPreference?.checkReady
-      ) {
-        const reuseReturnSnapshot =
-          teamReturnPreferencePinned &&
-          teamPreference?.grantEpoch === wanted.teamGrantEpoch;
-        const raw = reuseReturnSnapshot
-          ? teamReturnPreferenceSnapshot
-          : await readPreferenceOutsidePg(wanted.teamGrantEpoch);
-        if (raw === null) throw new AccountAuthorityLeaseBusy();
-        const preference = enabledTeamPreference.safeParse(raw);
-        if (!preference.success) return denied();
-        teamPreferenceRevision = preference.data.revision;
-        if (
-          teamPreference &&
-          (teamPreference.grantEpoch !== wanted.teamGrantEpoch ||
-            !teamReturnPreferenceMatches(raw, teamPreference.revision))
-        )
-          return denied();
-        // When live Team tools/history are active, pin exact enabled+revision
-        // (legacy: false) so Guest pinWritePreference rejects any OFF toggle.
-        teamPreference = {
-          rootSessionId: teamEmployee.nativeSessionId,
-          grantEpoch: wanted.teamGrantEpoch,
-          revision: preference.data.revision,
-          legacy: false,
-        };
-        if (teamReturnTask) {
-          teamReturnPreferenceSnapshot = raw;
-          teamReturnPreferencePinned = true;
-        }
-        teamGrantPreferencePinned = true;
-      }
-      return guest.withNativeModelFirstWrite(
-        address,
-        attempt!,
-        signal,
-        async (fenced) => {
-          if (!fenced) {
-            if (
-              messages ||
-              wanted.managed ||
-              wanted.teamGrantEpoch ||
-              teamReturnTask
-            )
-              return denied();
-            return write();
-          }
-          if (
-            teamMutationVersion !== undefined &&
-            readTeamTaskEmployeeVersion(teamEmployee) !== teamMutationVersion
-          )
-            throw new AccountAuthorityLeaseBusy();
-          const scope = new AbortController();
-          using activeLink = createLinkedAbortSignal([fenced, scope.signal]);
-          const active = activeLink.signal;
-          try {
-            await firstWrite.run(
-              {
-                attempt: attempt!,
-                signal: active,
-                teamMutationVersion,
-                teamPreferenceRevision,
-                teamGrantPreferencePinned,
-                teamReturnPreferencePinned,
-                teamReturnPreferenceSnapshot,
-              },
-              write,
-            );
-          } finally {
-            scope.abort();
-          }
-        },
-        teamPreference,
-      );
-    }
     const brandMediaAi = task.input.brandMediaAi;
-    const brandMediaHistoryScope =
-      (wanted.brandMediaGrant ||
-        (task.source === 'prompt' &&
-          wanted.brandMediaHistory?.every(isEmployeeMaterialHistoryProof))) &&
-      request.source.kind === 'human' &&
-      task.input.teamReturnToLead !== true &&
-      !brandMediaAi &&
-      !parent &&
-      !rootRelay &&
-      !messages &&
-      !goalInput &&
-      kind === 'assistant';
-    if (wanted.brandMediaHistory && !brandMediaHistoryScope) return denied();
-    const mentions = new Set(
-      wanted.brandMediaHistory?.flatMap((proof) => {
-        if (proof.kind === 'link') return ['material'];
-        if (proof.kind !== 'quote') return [];
-        try {
-          const mention = decodeEmployeeFileMention(proof.encoded);
-          if (mention) return [mention.pin.kind];
-        } catch {
-          return denied();
-        }
-        return denied();
-      }),
+    const specialSource = Boolean(
+      task.input.teamReturnToLead ||
+      parent ||
+      rootRelay ||
+      messages ||
+      goalInput,
     );
-    if (mentions.has('material'))
+    const materialHistory = !wanted.brandMediaGrant
+      ? wanted.brandMediaHistory
+      : undefined;
+    const acceptsCurrentMaterial =
+      !wanted.brandMediaGrant &&
+      !brandMediaAi &&
+      !specialSource &&
+      kind === 'assistant' &&
+      task.source === 'prompt' &&
+      request.source.kind === 'human';
+    if (materialHistory) {
+      if (
+        !acceptsCurrentMaterial ||
+        !materialHistory.every(isEmployeeMaterialHistoryProof)
+      )
+        return denied();
       await modules.require(
         { moduleId: 'enterprise-materials', context, identity },
         active,
       );
-    if (mentions.has('deliverable'))
-      await modules.require(
-        { moduleId: 'deliverables', context, identity },
-        active,
-      );
-    if (
-      brandMediaAi &&
-      (!wanted.brandMediaGrant ||
-        parent ||
-        rootRelay ||
-        messages ||
-        goalInput ||
-        kind !== 'assistant')
-    ) {
-      console.warn('[person-vm] BrandMedia AI model authorization denied', {
-        purpose: kind,
-        hasBrandMediaGrant: Boolean(wanted.brandMediaGrant),
+    }
+    const modelSourcePolicy =
+      brandMediaAi || wanted.brandMediaGrant
+        ? await import('./account-model-brand.js')
+        : undefined;
+    if (modelSourcePolicy) {
+      await modelSourcePolicy.prepareBrandModelHistory({
+        wanted,
+        brandMediaAi,
+        context,
+        identity,
+        signal: active,
+        human: request.source.kind === 'human',
+        special: specialSource,
+        kind,
       });
-      return denied();
     }
     async function assertTask(
       signal: AbortSignal,
@@ -1298,49 +983,67 @@ export function createProductionAccountModel(
     }
     const teamEmployee = root.binding;
     const teamReturnTask = task.input.teamReturnToLead === true ? task : null;
+    const withTeamFirstWrite = createTeamFirstWrite({
+      firstWrite,
+      pinsTeamAdmission,
+      wanted,
+      teamEmployee,
+      readTeamReturnPreference,
+      kind,
+      messages,
+      teamReturnTask: teamReturnTask !== null,
+      returnAuthorization,
+      taskTeamIntent,
+      readCurrentAttempt: (signal) => readAttempt(context, signal),
+      attempt,
+      guest,
+      address,
+    });
     const protectTeamHistory = Boolean(
       wanted.teamHistorySubjects?.length || wanted.teamHistoryReturns?.length,
     );
+    const protectMaterialHistory = Boolean(materialHistory?.length);
     const protectedDisclosure =
       teamReturnTask !== null ||
       protectTeamHistory ||
+      protectMaterialHistory ||
       Boolean(wanted.returnFileProofIds?.length);
     const teamMemberTask =
       task.source === 'delegation' &&
       !teamReturnTask &&
       task.input.teamReturnAuthorization !== undefined;
-    let subagentGrantRetry: ModelDispatchRetryBudget | undefined;
+    const assertSubagentGrant = createAccountSubagentModelCheck();
     async function assertPluginGrants(
       signal: AbortSignal,
       tx?: BusinessTransaction,
       readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
       pinnedLoginDeadline?: number,
+      sources: readonly ModelSourceHistoryProof[] | undefined = materialHistory,
     ) {
       let assertSourcesCurrent: (() => void) | undefined;
+      // Model authorization owns the optional short transaction. Both
+      // paths pass the same connection through to the source checks.
       if (brandMediaAi) {
-        if (tx) {
-          await lockBrandMediaAiSettlement(tx, exactTaskId);
-          const ticket = await assertBrandMediaAiTicket(
+        if (tx)
+          assertSourcesCurrent = await modelSourcePolicy!.assertBrandAiModel(
             tx,
-            context,
             brandMediaAi,
-            signal,
+            context,
             session,
             exactTaskId,
+            signal,
+            true,
           );
-          assertSourcesCurrent = await readBrandMediaAiSourceDeadline(
-            tx,
-            ticket,
-          );
-        } else
+        else
           await getDatabase().begin((locked) =>
-            assertBrandMediaAiTicket(
+            modelSourcePolicy!.assertBrandAiModel(
               locked,
-              context,
               brandMediaAi,
-              signal,
+              context,
               session,
               exactTaskId,
+              signal,
+              false,
             ),
           );
       }
@@ -1348,65 +1051,35 @@ export function createProductionAccountModel(
         sql: BusinessTransaction,
         active: AbortSignal,
       ) => {
-        if (wanted.brandMediaGrant) {
-          const grant = await readAccountBrandMediaGrant(
-            sql,
-            teamEmployee,
-            tx !== undefined,
-          );
-          if (grant !== wanted.brandMediaGrant) return denied();
-          active.throwIfAborted();
-        }
-        if (wanted.brandMediaHistory) {
-          const history = await authorizeAccountBrandMediaHistory(
+        if (sources)
+          assertSourcesCurrent = await assertMaterialModelHistory(
             sql,
             context,
-            teamEmployee,
-            wanted.brandMediaHistory,
+            teamEmployee.threadId,
+            sources,
+            active,
             tx !== undefined,
             readLockedPrincipal,
           );
-          if (history.allowed.length !== wanted.brandMediaHistory.length)
-            return denied();
-          assertSourcesCurrent = history.assertCurrent;
-          active.throwIfAborted();
-        }
-        if (wanted.subagentGrantEpoch) {
-          active.throwIfAborted();
-          // The transport may have slept since the last contended attempt.
-          subagentGrantRetry?.assertCurrent();
-          const grant = await readSubagentPluginGrant(
+        else if (wanted.brandMediaGrant)
+          assertSourcesCurrent =
+            (await modelSourcePolicy!.assertBrandModelGrants(
+              sql,
+              wanted,
+              context,
+              teamEmployee,
+              active,
+              tx !== undefined,
+              readLockedPrincipal,
+            )) ?? assertSourcesCurrent;
+        if (wanted.subagentGrantEpoch)
+          await assertSubagentGrant(
             sql,
             teamEmployee,
+            wanted.subagentGrantEpoch,
+            active,
             tx !== undefined,
-          ).catch((error: unknown) => {
-            active.throwIfAborted();
-            if (error instanceof SubagentPluginReadBusy) {
-              if (!subagentGrantRetry) {
-                const stop = new AbortController();
-                const unavailable = Error(
-                  'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE',
-                  { cause: error },
-                );
-                const expiresAt = performance.now() + 1_500;
-                subagentGrantRetry = {
-                  signal: stop.signal,
-                  assertCurrent() {
-                    if (performance.now() >= expiresAt) throw unavailable;
-                  },
-                };
-                setTimeout(() => stop.abort(unavailable), 1_500).unref();
-              }
-              registerModelDispatchRetryBudget(subagentGrantRetry);
-              subagentGrantRetry.assertCurrent();
-              throw new AccountAuthorityLeaseBusy(subagentGrantRetry);
-            }
-            throw error;
-          });
-          active.throwIfAborted();
-          if (grant !== wanted.subagentGrantEpoch) return denied();
-          subagentGrantRetry?.assertCurrent();
-        }
+          );
         await assertTeamGrant(active, sql, tx);
       };
       if (tx) await readGrants(tx, signal);
@@ -1419,7 +1092,28 @@ export function createProductionAccountModel(
         await withDatabaseShortRead(signal, readGrants, getDatabase());
       const assertHistoryCurrent =
         tx && (wanted.teamHistorySubjects || wanted.teamHistoryReturns)
-          ? await assertTeamHistory(signal, tx, pinnedLoginDeadline)
+          ? await assertTeamModelHistory(
+              tx,
+              signal,
+              {
+                key,
+                teamEmployee,
+                epoch: wanted.teamGrantEpoch,
+                subjects: wanted.teamHistorySubjects,
+                returns: wanted.teamHistoryReturns,
+                currentLoginSessionId: acceptedTask.loginSessionId ?? undefined,
+                exclude: (kind, id) =>
+                  excludeTeamHistory?.(
+                    teamEmployee.nativeSessionId,
+                    wanted.teamGrantEpoch!,
+                    kind,
+                    id,
+                  ),
+              },
+              acceptedTask.loginSessionId === context.sessionId
+                ? pinnedLoginDeadline
+                : undefined,
+            )
           : undefined;
       if (teamReturnTask && tx) {
         const pinned = firstWrite.getStore();
@@ -1478,65 +1172,65 @@ export function createProductionAccountModel(
         assertSourcesCurrent?.();
       };
     }
-    async function withProtectedDelivery(
+    function withProtectedDelivery(
       signal: AbortSignal,
       write: (active: AbortSignal) => Promise<void>,
       allowSucceededTerminal = false,
+      currentMaterial?: readonly ModelSourceHistoryProof[],
     ) {
       const allowSucceeded = allowSucceededTerminal && kind === 'session-title';
-      let written: Promise<void> | undefined;
-      let publishing = false;
-      let retrying = false;
-      const canceled = new AbortController();
-      using responseSignalLink = createLinkedAbortSignal([
+      const sources = currentMaterial
+        ? [
+            ...new Map(
+              [...(materialHistory ?? []), ...currentMaterial].map((pin) => [
+                JSON.stringify(pin),
+                pin,
+              ]),
+            ).values(),
+          ]
+        : materialHistory;
+      return deliverAccountModel(
         signal,
-        canceled.signal,
-      ]);
-      const responseSignal = responseSignalLink.signal;
-      try {
-        await awaitAccountAuthorityRead(
-          signal,
-          async (reading, remainingMs) => {
-            const warm = retrying;
-            retrying = true;
-            const queueResponse = async () => {
-              const disconnected = new AbortController();
-              const pinned = firstWrite.getStore()?.signal;
-              using activeLink = createLinkedAbortSignal([
-                reading,
-                disconnected.signal,
-                guest.revoked,
-                ...(pinned ? [pinned] : []),
-              ]);
-              const active = activeLink.signal;
-              let locked: Promise<void> | undefined;
-              try {
+        write,
+        async (reading, remainingMs, warm, publish, abortPublished) => {
+          const queueResponse = async () => {
+            const disconnected = new AbortController();
+            const pinned = firstWrite.getStore()?.signal;
+            using activeLink = createLinkedAbortSignal([
+              reading,
+              disconnected.signal,
+              guest.revoked,
+              ...(pinned ? [pinned] : []),
+            ]);
+            const active = activeLink.signal;
+            let locked: Promise<void> | undefined;
+            try {
+              active.throwIfAborted();
+              remainingMs();
+              const transaction = getDatabase().begin((tx) => {
+                // A queued BEGIN can arrive after its caller stopped waiting.
                 active.throwIfAborted();
                 remainingMs();
-                const transaction = getDatabase().begin((tx) => {
-                  // A queued BEGIN can arrive after its caller stopped waiting.
-                  active.throwIfAborted();
-                  remainingMs();
-                  return (locked = authorize(tx));
-                });
-                await waitForDEntryAccountRead(transaction, active).catch(
-                  (error: unknown) => {
-                    // Once authorization starts, join it and its COMMIT or
-                    // ROLLBACK, even if the read deadline has since expired.
-                    if (locked) return transaction;
-                    throw error;
-                  },
-                );
-              } catch (error) {
-                disconnected.abort(error);
-                if (publishing) canceled.abort(error);
-                await Promise.allSettled([locked]);
-                throw error;
-              }
+                return (locked = authorize(tx));
+              });
+              await waitForDEntryAccountRead(transaction, active).catch(
+                (error: unknown) => {
+                  // Once authorization starts, join it and its COMMIT or
+                  // ROLLBACK, even if the read deadline has since expired.
+                  if (locked) return transaction;
+                  throw error;
+                },
+              );
+            } catch (error) {
+              disconnected.abort(error);
+              abortPublished(error);
+              await Promise.allSettled([locked]);
+              throw error;
+            }
 
-              async function authorize(tx: BusinessTransaction) {
-                const remaining = remainingMs();
-                const [settings] = await tx<{ lifetime: string }[]>`
+            async function authorize(tx: BusinessTransaction) {
+              const remaining = remainingMs();
+              const [settings] = await tx<{ lifetime: string }[]>`
                   with limits as materialized (
                     select setting as lifetime from pg_catalog.pg_settings
                     where name='transaction_timeout'
@@ -1545,95 +1239,99 @@ export function createProductionAccountModel(
                     set_config('lock_timeout', ${String(Math.min(500, remaining))}, true),
                     set_config('statement_timeout', ${String(Math.min(1500, remaining))}, true)
                   from limits`;
-                if (!settings) return denied();
-                active.throwIfAborted();
-                // A follow-up that consumed Team history has the same source
-                // disclosure obligation as the original Team return.
-                let assertCurrent: (() => void) | undefined;
-                let deadline: number | undefined;
-                if (teamReturnTask || teamMemberTask || protectTeamHistory) {
-                  if (
-                    !(await readPersonVmWakeRoster(
-                      tx,
-                      binding,
-                      [identity],
-                      'dispatch',
-                    ))
-                  )
-                    return denied();
-                  if (teamReturnTask)
-                    assertCurrent = await lockAdmission(
-                      active,
-                      tx,
-                      undefined,
-                      allowSucceeded,
-                      'delivery',
-                    );
-                  else if (protectTeamHistory) {
-                    deadline = await lockTaskAdmission(
-                      active,
-                      tx,
-                      allowSucceeded,
-                      true,
-                    );
-                    assertCurrent = await lockPluginModelDispatch(
-                      active,
-                      tx,
-                      undefined,
-                      'delivery',
-                      deadline,
-                    );
-                  } else await lockTaskAdmission(active, tx, allowSucceeded);
-                }
+              if (!settings) return denied();
+              active.throwIfAborted();
+              // A follow-up that consumed Team history has the same source
+              // disclosure obligation as the original Team return.
+              let assertCurrent: (() => void) | undefined;
+              let deadline: number | undefined;
+              if (teamReturnTask || teamMemberTask || protectTeamHistory) {
                 if (
-                  protectTeamHistory &&
-                  !teamReturnTask &&
-                  !(await lockDEntryTeamHistoryDeliveryRoot(tx, teamEmployee))
+                  !(await readPersonVmWakeRoster(
+                    tx,
+                    binding,
+                    [identity],
+                    'dispatch',
+                  ))
                 )
                   return denied();
-                active.throwIfAborted();
-                const [running] = await tx`select id from allrice_runs
+                if (teamReturnTask)
+                  assertCurrent = await lockAdmission(
+                    active,
+                    tx,
+                    undefined,
+                    allowSucceeded,
+                    'delivery',
+                  );
+                else if (protectTeamHistory) {
+                  deadline = await lockTaskAdmission(
+                    active,
+                    tx,
+                    allowSucceeded,
+                    true,
+                  );
+                  assertCurrent = await lockPluginModelDispatch(
+                    active,
+                    tx,
+                    undefined,
+                    'delivery',
+                    deadline,
+                    sources,
+                  );
+                } else if (!sources?.length)
+                  await lockTaskAdmission(active, tx, allowSucceeded);
+              }
+              if (sources?.length && !teamReturnTask && !protectTeamHistory)
+                deadline = await lockTaskAdmission(
+                  active,
+                  tx,
+                  allowSucceeded,
+                  true,
+                );
+              if (
+                protectTeamHistory &&
+                !teamReturnTask &&
+                !(await lockDEntryTeamHistoryDeliveryRoot(tx, teamEmployee))
+              )
+                return denied();
+              active.throwIfAborted();
+              const [running] = await tx`select id from allrice_runs
             where id=${runId} and organization_id=${identity.organizationId}
               and workspace_id=${identity.workspaceId} and owner_id=${identity.personId}
               and ${allowSucceeded ? tx`state in ('running', 'succeeded')` : tx`state='running'`} for share`;
-                if (!running) return denied();
-                active.throwIfAborted();
-                deadline ??= await readDEntryLoginDispatchDeadline(tx, context);
-                await assertSkillContext(active, tx);
-                await assertReturnFileContext(tx);
-                active.throwIfAborted();
-                remainingMs();
-                // A published frame's commit receipt has its original
-                // lifetime. Restore it before the synchronous enqueue.
-                await tx`select set_config('transaction_timeout', ${settings.lifetime}, true),
+              if (!running) return denied();
+              active.throwIfAborted();
+              deadline ??= await readDEntryLoginDispatchDeadline(tx, context);
+              if (sources?.length && !teamReturnTask && !protectTeamHistory)
+                assertCurrent = await assertMaterialModelHistory(
+                  tx,
+                  context,
+                  teamEmployee.threadId,
+                  sources,
+                  active,
+                  true,
+                );
+              await assertSkillContext(active, tx);
+              await assertReturnFileContext(tx);
+              active.throwIfAborted();
+              remainingMs();
+              // A published frame's commit receipt has its original
+              // lifetime. Restore it before the synchronous enqueue.
+              await tx`select set_config('transaction_timeout', ${settings.lifetime}, true),
                   set_config('lock_timeout', '500ms', true),
                   set_config('statement_timeout', '1500ms', true)`;
-                active.throwIfAborted();
-                assertCurrent?.();
-                if (performance.now() >= deadline) return denied();
-                remainingMs();
-                publishing = true;
-                // The gateway calls response.write synchronously. Join any
-                // downstream drain after releasing the disclosure row locks.
-                written = write(responseSignal);
-                void written.catch(() => {});
-              }
-            };
-            if (teamReturnTask || protectTeamHistory)
-              await withTeamFirstWrite(reading, queueResponse, warm);
-            else await queueResponse();
-          },
-          (error) =>
-            !publishing &&
-            (error instanceof DEntryA2WriteFrozenError ||
-              accountAuthorityTemporarilyUnavailable(error)),
-        );
-      } catch (error) {
-        canceled.abort(error);
-        await Promise.allSettled([written]);
-        throw error;
-      }
-      await written;
+              active.throwIfAborted();
+              assertCurrent?.();
+              if (performance.now() >= deadline) return denied();
+              remainingMs();
+              publish();
+            }
+          };
+          if (teamReturnTask || protectTeamHistory)
+            await withTeamFirstWrite(reading, queueResponse, warm);
+          else await queueResponse();
+        },
+      );
     }
     async function assertTeamGrant(
       signal: AbortSignal,
@@ -1641,43 +1339,19 @@ export function createProductionAccountModel(
       tx?: BusinessTransaction,
     ) {
       if (!wanted.teamGrantEpoch) return;
-      const locked = tx !== undefined;
-      const access = wanted.teamDelegationOffered
-        ? await readDEntryTeamAccess(sql, teamEmployee, locked)
-        : undefined;
-      if (access && !access.available) return denied();
-      const grant = access
-        ? builtInTurn
-          ? access.epoch
-          : access.legacy
-        : builtInTurn || builtInReturn
-          ? await readDEntryTeamEpoch(sql, teamEmployee, locked)
-          : await readTeamTaskPluginGrant(sql, teamEmployee, locked);
-      if (grant !== wanted.teamGrantEpoch) return denied();
-      if (tx) {
-        if (
-          !pinsTeamAdmission &&
-          !(await lockTeamTaskEmployee(tx, teamEmployee))
-        )
-          return denied();
-        const pinned = firstWrite.getStore();
-        // All Team first-writes (scheduled and interactive) verify the Guest
-        // preference outside PG and hold the Guest pinWritePreference fence +
-        // per-employee seqlock. Never issue a remote Guest RPC while holding PG locks.
-        if (
-          pinned?.attempt !== attempt ||
-          (!pinsTeamAdmission &&
-            readTeamReturnPreference?.checkReady &&
-            !pinned.teamGrantPreferencePinned) ||
-          (pinned.teamMutationVersion !== undefined &&
-            readTeamTaskEmployeeVersion(teamEmployee) !==
-              pinned.teamMutationVersion)
-        )
-          throw new AccountAuthorityLeaseBusy();
-        pinned.signal.throwIfAborted();
-        await assertFirstWriteRecipient(signal, tx);
-      }
-      signal.throwIfAborted();
+      await assertTeamModelGrant(sql, signal, {
+        teamEmployee,
+        wanted: wanted.teamGrantEpoch,
+        teamDelegationOffered: wanted.teamDelegationOffered === true,
+        builtIn: Boolean(builtInTurn || builtInReturn),
+        builtInTurn: Boolean(builtInTurn),
+        locked: tx !== undefined,
+        pinsTeamAdmission,
+        checkPreference: Boolean(readTeamReturnPreference?.checkReady),
+        pinned: firstWrite.getStore(),
+        attempt: attempt!,
+        assertFirstWriteRecipient,
+      });
     }
     async function assertFirstWriteRecipient(
       signal: AbortSignal,
@@ -1694,46 +1368,6 @@ export function createProductionAccountModel(
         current?.recipient !== wanted.recipient
       )
         return denied();
-    }
-    async function assertTeamHistory(
-      signal: AbortSignal,
-      tx: BusinessTransaction,
-      pinnedLoginDeadline?: number,
-    ) {
-      const epoch = wanted.teamGrantEpoch;
-      if (!epoch) return denied();
-      try {
-        return await lockAccountTeamHistory(
-          tx,
-          key,
-          teamEmployee,
-          epoch,
-          {
-            subjects: wanted.teamHistorySubjects,
-            returns: wanted.teamHistoryReturns,
-          },
-          signal,
-          {
-            deny: denied,
-            currentLoginSessionId: acceptedTask.loginSessionId ?? undefined,
-            pinnedLoginDeadline:
-              acceptedTask.loginSessionId === context.sessionId
-                ? pinnedLoginDeadline
-                : undefined,
-            exclude: (kind, id) =>
-              excludeTeamHistory?.(
-                teamEmployee.nativeSessionId,
-                epoch,
-                kind,
-                id,
-              ),
-          },
-        );
-      } catch (error) {
-        if (error instanceof DEntryA2WriteFrozenError)
-          throw new AccountAuthorityLeaseBusy();
-        throw error;
-      }
     }
     await assertPluginGrants(active);
     async function assertAdmission(
@@ -1780,6 +1414,8 @@ export function createProductionAccountModel(
       await assertHostCurrent(signal, tx);
       await assertTask(signal, tx, allowSucceededTerminal);
     }
+    // VM → Host → Queue on the same connection. The SQL domain checks
+    // receive this transaction after the admitted Task has been pinned.
     async function lockTaskAdmission(
       signal: AbortSignal,
       tx: BusinessTransaction,
@@ -1800,50 +1436,35 @@ export function createProductionAccountModel(
     ) {
       await lockTaskAdmission(signal, tx, false);
     }
-    async function assertReturnFileContext(
+    const assertReturnFileContext = (
       tx: BusinessTransaction,
       refuse = denied,
-    ) {
-      const fileProofs = wanted.returnFileProofIds;
-      if (
-        fileProofs &&
-        (await readDEntryReturnFileProofs(tx, root.binding, fileProofs, true))
-          .length !== fileProofs.length
-      )
-        return refuse();
-    }
-
-    async function assertSkillContext(
+    ) =>
+      assertReturnFileHistory(
+        tx,
+        root.binding,
+        wanted.returnFileProofIds,
+        refuse,
+      );
+    const assertSkillContext = (
       signal: AbortSignal,
       tx: BusinessTransaction,
       refuse = denied,
-    ) {
-      if (!wanted.skillHistoryFence) return;
-      try {
-        if (
-          !(await matchesSkillDispatchFence(
-            session,
-            wanted.skillHistoryFence,
-            signal,
-            tx,
-          ))
-        )
-          return refuse();
-      } catch (error) {
-        if (
-          error instanceof SkillAuthorityError &&
-          error.reason === 'lock_busy'
-        )
-          throw new AccountAuthorityLeaseBusy();
-        throw error;
-      }
-    }
+    ) =>
+      assertSkillModelHistory(
+        tx,
+        session,
+        wanted.skillHistoryFence,
+        signal,
+        refuse,
+      );
     async function lockPluginModelDispatch(
       signal: AbortSignal,
       tx: BusinessTransaction,
       readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
       phase: 'first-write' | 'delivery' = 'first-write',
       pinnedLoginDeadline?: number,
+      sources?: readonly ModelSourceHistoryProof[],
     ) {
       const pinned = wanted.managed ? firstWrite.getStore() : undefined;
       if (wanted.managed && (!pinned || pinned.attempt !== attempt))
@@ -1854,6 +1475,7 @@ export function createProductionAccountModel(
         tx,
         readLockedPrincipal,
         pinnedLoginDeadline,
+        sources,
       );
       if (teamReturnTask && !wanted.teamGrantEpoch)
         await assertFirstWriteRecipient(signal, tx);
@@ -2296,108 +1918,29 @@ export function createProductionAccountModel(
         protectTeamHistory && !teamReturnTask
           ? withProtectedDelivery
           : undefined,
-      withSkillDelivery:
-        (wanted.skillHistoryFence || wanted.returnFileProofIds?.length) &&
+      withSourceDelivery:
+        (protectMaterialHistory ||
+          wanted.skillHistoryFence ||
+          wanted.returnFileProofIds?.length) &&
         !teamReturnTask
           ? withProtectedDelivery
           : undefined,
-      withPreparedScheduleWrite: messages
-        ? async (signal: AbortSignal, write: () => Promise<void>) => {
-            const ids = new Set(
-              messages.flatMap(({ scheduleIds }) => scheduleIds),
-            );
-            const guardLife = new AbortController();
-            using activeLink = createLinkedAbortSignal([
-              signal,
-              guardLife.signal,
-            ]);
-            const active = activeLink.signal;
-            try {
-              const scheduleWriteCurrent = guest.scheduleWriteGuard?.(
-                session.nativeSessionId,
-                ids,
-                guardLife.signal,
-              );
-              if (!scheduleWriteCurrent) denied();
-              if (scheduleWriteCurrent() === false)
-                throw new AccountAuthorityLeaseBusy();
-              await withPreparedOwnerSchedule(
-                guest,
-                (checking) => assertHostCurrent(checking),
-                session.nativeSessionId,
-                messages,
-                active,
-                async () => {
-                  if (scheduleWriteCurrent() === false)
-                    throw new AccountAuthorityLeaseBusy();
-                  const observation = await sessions.inspect(
-                    session.nativeSessionId,
-                    session.nativeWorkspaceId,
-                    active,
-                    (checking) => assertHostCurrent(checking),
-                    true,
-                  );
-                  if (scheduleWriteCurrent() === false)
-                    throw new AccountAuthorityLeaseBusy();
-                  await preparedFirstWrite.run(
-                    {
-                      attempt,
-                      scheduleWriteCurrent,
-                      signal: active,
-                      inspectedSession: {
-                        id: session.nativeSessionId,
-                        workspaceId: session.nativeWorkspaceId,
-                        observation,
-                      },
-                    },
-                    write,
-                  );
-                },
-              );
-            } finally {
-              guardLife.abort();
-            }
-          }
+      withCurrentMaterialDelivery: acceptsCurrentMaterial
+        ? withProtectedDelivery
         : undefined,
-      withPreparedFirstWrite: !messages
-        ? async <T>(
-            signal: AbortSignal,
-            write: () => Promise<T>,
-          ): Promise<T> => {
-            const scope = new AbortController();
-            using activeLink = createLinkedAbortSignal([signal, scope.signal]);
-            const active = activeLink.signal;
-            try {
-              const observation = await sessions.inspect(
-                session.nativeSessionId,
-                session.nativeWorkspaceId,
-                active,
-                (checking) => assertHostCurrent(checking),
-                true,
-              );
-              return await preparedFirstWrite.run(
-                {
-                  attempt,
-                  signal: active,
-                  inspectedSession: {
-                    id: session.nativeSessionId,
-                    workspaceId: session.nativeWorkspaceId,
-                    observation,
-                  },
-                },
-                write,
-              );
-            } finally {
-              scope.abort();
-            }
-          }
-        : undefined,
-      readPreparedScheduleWrite: messages
-        ? () => {
-            const prepared = preparedFirstWrite.getStore();
-            return prepared?.attempt === attempt ? prepared : undefined;
-          }
-        : undefined,
+      currentMaterialLoginIds:
+        acceptsCurrentMaterial && context.sessionId
+          ? [context.sessionId, ...steerLoginSessionIds]
+          : undefined,
+      ...prepareAccountFirstWrite({
+        guest,
+        session,
+        sessions,
+        preparedFirstWrite,
+        attempt,
+        messages,
+        assertHostCurrent: (signal) => assertHostCurrent(signal),
+      }),
       withTeamFirstWrite:
         wanted.managed || wanted.teamGrantEpoch || messages || teamReturnTask
           ? withTeamFirstWrite

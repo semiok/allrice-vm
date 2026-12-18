@@ -70,7 +70,7 @@ export type GuideReadStatus = 'ready' | 'denied' | 'unavailable';
 /** Provider values represent only confirmed grants for this exact scope.
  * A provider clears a revoked or uncertain grant before rereading. */
 export interface NewSessionGuideSources {
-  readonly brandEmployees: {
+  readonly brandEmployees?: {
     getIds(scope: VocationalSkillScope): readonly string[];
     subscribe(listener: () => void): () => void;
   };
@@ -91,7 +91,7 @@ export function newSessionGuidePages(
 export function watchGuideBrandMedia(
   scope: VocationalSkillScope,
   loginSessionId: string,
-  employees: NewSessionGuideSources['brandEmployees'],
+  employees: NonNullable<NewSessionGuideSources['brandEmployees']>,
   signal: AbortSignal,
   installed: (value: boolean, status?: GuideReadStatus) => void,
   allowed: (value: boolean) => void,

@@ -1,4 +1,5 @@
 import type { Sql } from 'postgres';
+import type { ModelSourceHistoryProof } from '@allrice/contracts';
 import type { ModelGatewayError } from '../contract.ts';
 import type {
   ModelCallBinding,
@@ -18,6 +19,8 @@ import type {
 export type PreparedModelReferences = {
   messages: GatewayModelInput['messages'];
   visualReferences?: readonly ModelVisualReference[];
+  materialHistory?: readonly ModelSourceHistoryProof[];
+  materialLoginIds?: readonly string[];
   withCurrent(
     signal: AbortSignal,
     authority: ModelDispatchAuthority | void,

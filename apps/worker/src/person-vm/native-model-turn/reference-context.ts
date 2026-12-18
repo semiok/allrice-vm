@@ -68,7 +68,7 @@ export function createTurnReferenceContext(dependencies: {
       );
       if (anchor.length !== 1) return reject();
       return {
-        visualReferences: prepared?.visualReferences,
+        ...prepared,
         messages: modelMessages.map((message) =>
           message === anchor[0]
             ? {
@@ -168,7 +168,7 @@ export function createTurnReferenceContext(dependencies: {
     );
     active.throwIfAborted();
     return {
-      visualReferences: prepared?.visualReferences,
+      ...prepared,
       messages: modelMessages.map((message) =>
         message === selected[0]
           ? {

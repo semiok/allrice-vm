@@ -46,7 +46,7 @@ import {
   openNativeWebOwner,
 } from './owner.js';
 import { withAccountPromptScope } from './account-prompt-scope.js';
-import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
+import { accountBrandMediaDescriptor } from './account-brand-media-descriptor.js';
 import { renderEmployeeInstructions } from './employee-instructions.js';
 import { setupNativeWebFixture } from './owner.native.fixture.js';
 import { readGuestSearch } from '../person-vm/production-web-search.js';

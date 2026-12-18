@@ -1,3 +1,4 @@
+import type * as Contracts from '@allrice/contracts';
 import type { createGuestTurnContext } from './account-capabilities/turn-context.js';
 import {
   lockAccountTeamDelegationSender,
@@ -67,6 +68,7 @@ import {
   employeeSkillAuthorRef,
   employeeSkillAuthorTool,
   encodeEmployeeFileMention,
+  encodeReferenceShortId,
   MATERIALS_SCIENCE_PACK_ID,
   MATERIALS_SCIENCE_PACK_VERSION,
   MATERIALS_SCIENCE_PACK_RELEASE_DIGEST,
@@ -77,6 +79,7 @@ import {
 } from '@allrice/contracts';
 import {
   addEmployeeInstanceModule,
+  assertBrandMediaAiTicket,
   assertDEntryAccountHostWriter,
   authenticateSession,
   closeDEntryAuthorityFeeds,
@@ -235,9 +238,18 @@ import {
   type TestContext,
   vi,
 } from 'vitest';
+
+const brandFixture = vi.hoisted(() => ({ published: false }));
+vi.mock('@allrice/contracts', async (original) => ({
+  ...(await original<typeof Contracts>()),
+  get brandMediaPluginPublished() {
+    return brandFixture.published;
+  },
+}));
 import * as database from '../../../../packages/database/src/core/client.ts';
 import * as modelSelection from '../../../../packages/database/src/d-entry-account-model-selection.ts';
 import { lockDEntryModelDisclosure } from '../../../../packages/database/src/d-entry-team-history.ts';
+import { readDEntryMaterialHistory } from '../../../../packages/database/src/d-entry-material-history.ts';
 import * as buildIdentity from '../../../../packages/database/src/service-build-identity.ts';
 import { insertEmployeeMemoryPair } from '../../../../packages/database/src/workspace/employee-memory-mutation.ts';
 import {
@@ -272,6 +284,7 @@ import {
 } from './account-capabilities/skill-history.js';
 import { installSkillLoadGuard } from './account-capabilities/skill-load.js';
 import { installModelDisclosureHistory } from './account-capabilities/model-disclosure.js';
+import { accountDisclosurePolicy } from './account-capabilities/turn-facts.js';
 import {
   accountHistoryRecord,
   accountTeamResultMeta,
@@ -1984,7 +1997,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       teamDelegationOffered?: true;
       history?: Pick<
         Parameters<ReturnType<typeof createProductionAccountModel>>[1],
-        'teamHistoryReturns' | 'teamHistorySubjects' | 'returnFileProofIds'
+        | 'teamHistoryReturns'
+        | 'teamHistorySubjects'
+        | 'returnFileProofIds'
+        | 'brandMediaHistory'
       >;
       excludeTeamHistory?: Awaited<
         ReturnType<ProductionAccountModelOwner['currentModel']>
@@ -2115,6 +2131,420 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     };
   }
+
+  it('pins ordinary material history through model delivery and the final Web frame after Brand Media is offline', async (test) => {
+    await openModelGate(test);
+    const f = await setup();
+    const { db } = isolated;
+    const material = await publishBrandMediaReference(isolated, f.context);
+    const newlyQuoted = await publishBrandMediaReference(isolated, f.context);
+    const source = {
+      kind: 'link' as const,
+      url:
+        'https://allricevm.bplabs.xyz/r/' +
+        encodeReferenceShortId(material.pin.revisionId),
+    };
+    const current = {
+      kind: 'link' as const,
+      url:
+        'https://allricevm.bplabs.xyz/r/' +
+        encodeReferenceShortId(newlyQuoted.pin.revisionId),
+    };
+    const { admission, follow } = await modelInbox(f, f.a, {
+      active: test.signal,
+      history: { brandMediaHistory: [source] },
+    });
+    expect(admission.ordinaryAttemptEvidence).toBeDefined();
+    expect(admission.withSourceDelivery).toBeDefined();
+    expect(admission.withCurrentMaterialDelivery).toBeDefined();
+    const { runId } = admission.execution;
+    await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+      values (${runId},${f.a.organizationId},${f.a.workspaceId},${f.a.personId},'running','{"generation":"4.0"}')
+      on conflict do nothing`;
+    const firstWrite = vi.fn(async () => {});
+    await db.begin((tx) =>
+      withDEntryAccountFirstModelDispatch(
+        f.context,
+        f.a,
+        test.signal,
+        firstWrite,
+        tx,
+        (locked, active, readPrincipal) => {
+          expect(locked).toBe(tx);
+          return admission.lockAdmission(active, tx, readPrincipal);
+        },
+      ),
+    );
+    expect(firstWrite).toHaveBeenCalledOnce();
+
+    const emit = vi.fn(async () => {});
+    const backendReads = follow.mock.calls.length;
+    const begin = vi.spyOn(db, 'begin');
+    try {
+      await admission.withCurrentMaterialDelivery!(test.signal, emit, false, [
+        current,
+      ]);
+      expect(begin).toHaveBeenCalledOnce();
+    } finally {
+      begin.mockRestore();
+    }
+    expect(follow).toHaveBeenCalledTimes(backendReads);
+    expect(emit).toHaveBeenCalledOnce();
+
+    const ctx = new Context();
+    test.onTestFinished(async () => {
+      await ctx.fiber.dispose();
+    });
+    await ctx.plugin(SessionStore);
+    ctx.provide('tokenMeter', { estimateMessage: () => 1 });
+    const history = installModelDisclosureHistory(ctx, z, {
+      appendPluginRecord,
+      pluginRecordOf,
+    });
+    const id = SessionId(f.a.nativeSessionId);
+    const session = ctx.sessions.create(id, {});
+    session.append('turn/start', { turn: 1 });
+    const older = session.append('step/start', { turn: 1, step: 1 });
+    const legacyRecord = {
+      phase: 'assistant' as const,
+      anchor: older.seq,
+      claims: {},
+      disclosurePolicy:
+        accountDisclosurePolicy as typeof accountDisclosurePolicy,
+      brandMediaGrant: {
+        version: 1,
+        sessionId: id,
+        grant: null,
+        human: true,
+        replayed: false,
+        history: [source],
+      },
+    };
+    appendPluginRecord(session, accountHistoryRecord, legacyRecord);
+    const olderText = 'Previously authorized material A';
+    const oldDirectText = 'Legacy direct material B';
+    const oldCombinedText = 'Legacy material B with older proof for A';
+    const protectedText = 'New material B and historical A';
+    const unrelatedText = 'Independent reply remains available';
+    const reply = (turn: number, step: number, text: string) =>
+      session.append(
+        'assistant/message',
+        {
+          turn,
+          step,
+          stream: [],
+          message: createAssistantMessage({
+            source: { provider: 'fixture', model: 'model' },
+            content: [{ type: 'text', text }],
+          }),
+        },
+        { surfaceOp: 'append' },
+      );
+    reply(1, 1, olderText);
+    session.append('step/end', { turn: 1, step: 1 });
+    session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+    session.append('turn/start', { turn: 2 });
+    session.append('step/start', { turn: 2, step: 1 });
+    session.append(
+      'user/message',
+      createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: current.url }],
+      }),
+      { surfaceOp: 'append' },
+    );
+    reply(2, 1, oldDirectText);
+    session.append('step/end', { turn: 2, step: 1 });
+    const legacyCombined = session.append('step/start', { turn: 2, step: 2 });
+    appendPluginRecord(session, accountHistoryRecord, {
+      ...legacyRecord,
+      anchor: legacyCombined.seq,
+    });
+    reply(2, 2, oldCombinedText);
+    session.append('step/end', { turn: 2, step: 2 });
+    session.append('turn/end', { turn: 2, reason: { kind: 'completed' } });
+    session.append('turn/start', { turn: 3 });
+    const open = session.append('step/start', { turn: 3, step: 1 });
+    const attemptId = randomUUID();
+    const opening = { id: attemptId, cursor: open.seq };
+    history.record(id, { brandMediaHistory: [source] }, 'assistant', opening);
+    history.record(
+      id,
+      { materialHistory: [current] },
+      'assistant',
+      opening,
+      admission.currentMaterialLoginIds,
+    );
+    const output = reply(3, 1, protectedText);
+    session.append('step/end', { turn: 3, step: 1 });
+    session.append('turn/end', { turn: 3, reason: { kind: 'completed' } });
+    session.append('turn/start', { turn: 4 });
+    session.append('step/start', { turn: 4, step: 1 });
+    reply(4, 1, unrelatedText);
+    const snapshot = () => ({
+      type: 'snapshot',
+      cursor: session.seq - 1,
+      records: session
+        .snapshotEvents()
+        .map((event) => ({ type: 'event', event })),
+    });
+    const projectWeb = async (
+      frame: unknown,
+      cursor?: DEntryModelFollowCursor,
+    ) => {
+      const proof = await history.read(id, frame, test.signal, cursor);
+      if (!proof) throw Error('Missing material delivery evidence');
+      return db.begin(async (tx) => {
+        const login = await modelSelection.readDEntryLoginDispatchDeadline(
+          tx,
+          f.context,
+        );
+        const verdict = await lockDEntryModelDisclosure(
+          tx,
+          f.initial,
+          f.context.sessionId!,
+          f.a,
+          proof,
+          test.signal,
+          login,
+        );
+        return JSON.stringify(
+          projectDEntryModelHistory(frame, proof, verdict()),
+        );
+      });
+    };
+    const beforeRevocation = await projectWeb(snapshot());
+    expect(beforeRevocation).toContain(protectedText);
+    expect(beforeRevocation).toContain(oldDirectText);
+    expect(beforeRevocation).toContain(oldCombinedText);
+    await newlyQuoted.revoke();
+    await expect(
+      admission.withCurrentMaterialDelivery!(test.signal, emit, false, [
+        current,
+      ]),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    expect(emit).toHaveBeenCalledOnce();
+    const frame = {
+      type: 'assistant-stream',
+      frame: {
+        type: 'chunk',
+        attemptId,
+        index: 0,
+        revision: 2,
+        time: 0,
+        chunk: { type: 'text-delta', index: 0, text: protectedText },
+      },
+    };
+    const cursor = {
+      attempt: { attemptId, startedAfterSeq: open.seq, turn: 3, step: 1 },
+    };
+    expect(await projectWeb(frame, cursor)).not.toContain(protectedText);
+    expect(
+      await projectWeb(
+        {
+          type: 'assistant-stream',
+          frame: {
+            type: 'end',
+            attemptId,
+            index: 1,
+            revision: 3,
+            outcome: {
+              kind: 'committed',
+              eventType: 'assistant/message',
+              seq: output.seq,
+            },
+          },
+        },
+        cursor,
+      ),
+    ).toContain('abandoned');
+    const afterCurrent = await projectWeb(snapshot());
+    expect(afterCurrent).not.toContain(protectedText);
+    expect(afterCurrent).not.toContain(oldDirectText);
+    expect(afterCurrent).not.toContain(oldCombinedText);
+    expect(afterCurrent).toContain(olderText);
+    await admission.withSourceDelivery!(test.signal, emit);
+    await material.revoke();
+    await expect(
+      admission.withSourceDelivery!(test.signal, emit),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+    expect(emit).toHaveBeenCalledTimes(2);
+    const afterBoth = await projectWeb(snapshot());
+    expect(afterBoth).not.toContain(olderText);
+    expect(afterBoth).toContain(unrelatedText);
+
+    session.append('step/end', { turn: 4, step: 1 });
+    session.append('turn/end', { turn: 4, reason: { kind: 'completed' } });
+    session.append('turn/start', { turn: 5 });
+    const { seq: unreadAnchor } = session.append('step/start', {
+      turn: 5,
+      step: 1,
+    });
+    session.append(
+      'user/message',
+      createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: current.url }],
+      }),
+      { surfaceOp: 'append' },
+    );
+    const unreadOpening = { id: randomUUID(), cursor: unreadAnchor };
+    history.record(id, {}, 'assistant', unreadOpening);
+    history.record(id, { materialHistory: [] }, 'assistant', unreadOpening);
+    const retryOpening = { id: randomUUID(), cursor: unreadAnchor };
+    history.record(id, {}, 'assistant', retryOpening);
+    // A late verdict from the first attempt cannot vouch for the retry.
+    history.record(id, { materialHistory: [] }, 'assistant', unreadOpening);
+    const retryText = 'Pending source authority';
+    const retryFrame = {
+      type: 'assistant-stream',
+      frame: {
+        type: 'chunk',
+        attemptId: retryOpening.id,
+        index: 0,
+        revision: 2,
+        time: 0,
+        chunk: { type: 'text-delta', index: 0, text: retryText },
+      },
+    };
+    const retryCursor = {
+      attempt: {
+        attemptId: retryOpening.id,
+        startedAfterSeq: unreadAnchor,
+        turn: 5,
+        step: 1,
+      },
+    };
+    expect(await projectWeb(retryFrame, retryCursor)).not.toContain(retryText);
+    history.record(id, { materialHistory: [] }, 'assistant', retryOpening);
+    expect(
+      await history.read(id, retryFrame, test.signal, retryCursor),
+    ).toBeUndefined();
+    const unavailableText =
+      'No material was read because the shared link is unavailable';
+    reply(5, 1, unavailableText);
+    expect(await projectWeb(snapshot())).toContain(unavailableText);
+  });
+
+  it('batches 0, 1, 8 and 50 material source pins and serializes withdrawal against their transaction', async (test) => {
+    const f = await setup();
+    const { db, storageRoot } = isolated;
+    const storage = new LocalStorageAdapter(storageRoot);
+    const sources = [];
+    for (let index = 0; index < 50; index++) {
+      sources.push(
+        await publishReference(
+          f.context,
+          {
+            origin: 'upload',
+            workspaceId: f.a.workspaceId,
+            requestId: randomUUID(),
+            audience: { scope: 'personal', departmentIds: [] },
+            fileName: `proof-${index}.txt`,
+            mediaType: 'text/plain',
+            contentBase64: Buffer.from(`isolated source ${index}`).toString(
+              'base64',
+            ),
+          },
+          storage,
+        ),
+      );
+    }
+    const selectors = sources.map(({ revisionId }) => ({
+      kind: 'link' as const,
+      url:
+        'https://allricevm.bplabs.xyz/r/' + encodeReferenceShortId(revisionId),
+    }));
+    const samples = [];
+    for (const count of [0, 1, 8, 50]) {
+      samples.push(
+        await db.begin(async (tx) => {
+          let statements = 0;
+          const measured = new Proxy(tx, {
+            apply(target, receiver, args) {
+              if ((args[0] as TemplateStringsArray | undefined)?.raw)
+                statements++;
+              return Reflect.apply(target, receiver, args);
+            },
+          });
+          const pins = selectors.slice(0, count);
+          const checked = await readDEntryMaterialHistory(
+            measured,
+            f.context,
+            f.a.threadId,
+            pins,
+            true,
+          );
+          expect(pins.filter(checked.allows)).toHaveLength(count);
+          return statements;
+        }),
+      );
+    }
+    expect(samples).toEqual([0, samples[1], samples[1], samples[1]]);
+    expect(samples[1]).toBeLessThanOrEqual(45);
+
+    const pinned = deferred();
+    let blockerPid: number | undefined;
+    const release = deferred();
+    const protectedRead = db.begin(async (tx) => {
+      const checked = await readDEntryMaterialHistory(
+        tx,
+        f.context,
+        f.a.threadId,
+        selectors,
+        true,
+      );
+      const [backend] = await tx<
+        { pid: number }[]
+      >`select pg_backend_pid() as pid`;
+      blockerPid = backend!.pid;
+      pinned.resolve();
+      await release.promise;
+      expect(selectors.every(checked.allows)).toBe(true);
+    });
+    let revoke: Promise<unknown> | undefined;
+    try {
+      await Promise.race([
+        pinned.promise,
+        protectedRead.then(() => {
+          throw Error('Missing material pin');
+        }),
+      ]);
+      if (blockerPid === undefined)
+        throw Error('Missing material lock backend');
+      const pid = blockerPid;
+      revoke = changeReferencePublication(f.context, sources[1]!.sourceId, {
+        workspaceId: f.a.workspaceId,
+        action: 'delete',
+        expectedRevision: 1,
+        requestId: randomUUID(),
+      });
+      void revoke.catch(() => {});
+      await vi.waitFor(async () => {
+        const [blocked] =
+          await db`select pid from pg_stat_activity where ${pid}=any(pg_blocking_pids(pid))`;
+        expect(blocked).toBeDefined();
+      });
+      release.resolve();
+      await revoke;
+      await db.begin(async (tx) => {
+        const checked = await readDEntryMaterialHistory(
+          tx,
+          f.context,
+          f.a.threadId,
+          selectors,
+          true,
+        );
+        expect(selectors.filter(checked.allows)).toEqual(
+          selectors.filter((_, index) => index !== 1),
+        );
+      });
+    } finally {
+      release.resolve();
+      await Promise.allSettled([protectedRead, revoke]);
+    }
+    test.signal.throwIfAborted();
+  }, 45_000);
 
   it.for(['current', 'replaced'] as const)(
     'rechecks the %s claim after waiting past 500ms for the VM writer',
@@ -11338,6 +11768,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       f.hostStore,
       db,
       f.jobId,
+      { brandMediaOffline: true },
     );
     const previousRole = process.env.ALLRICE_SERVICE_ROLE;
     vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
@@ -11374,6 +11805,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'reads the installed BrandMedia topic under the accepted account login until that employee grant is withdrawn',
     { timeout: 90_000 },
     async (test) => {
+      brandFixture.published = true;
+      test.onTestFinished(() => {
+        brandFixture.published = false;
+      });
+
       await openModelGate(test);
       const f = await setup({
         productionFence: true,
@@ -11802,6 +12238,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   );
 
   it('commits BrandMedia AI results only on the hidden accepted account Run', async (test) => {
+    brandFixture.published = true;
+    test.onTestFinished(() => {
+      brandFixture.published = false;
+    });
+
     await openModelGate(test);
     const f = await setup({ productionFence: true, historicalEmployee: true });
     const { a: root, context, initial: host, queue } = f;
@@ -11894,6 +12335,31 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     ) {
       const prepared = await enqueue(input);
       const { binding, task } = prepared;
+      if (input.operation === 'topics') {
+        const [queued] = await db<{ ticket: unknown }[]>`
+          select input->'brandMediaAi' as ticket
+          from allrice_d_entry_task_queue where id=${task.id}`;
+        const assertQueuedTicket = () =>
+          db.begin((tx) =>
+            assertBrandMediaAiTicket(
+              tx,
+              context,
+              queued?.ticket,
+              signal,
+              binding,
+              task.id,
+            ),
+          );
+        await expect(assertQueuedTicket()).resolves.toMatchObject({ input });
+        brandFixture.published = false;
+        try {
+          await expect(assertQueuedTicket()).rejects.toMatchObject({
+            code: 'authorization_denied',
+          });
+        } finally {
+          brandFixture.published = true;
+        }
+      }
       if (input.operation === 'draft' && input.references?.length === 0)
         expect(prepared.text).not.toContain(enterprise.text);
       else if (input.operation !== 'image')
@@ -13045,9 +13511,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         'assistant',
         signal,
       );
-      if (!selected.withSkillDelivery)
+      if (!selected.withSourceDelivery)
         throw Error('Missing protected delivery fence');
-      return selected.withSkillDelivery;
+      return selected.withSourceDelivery;
     };
     const firstOptOut = await prepareDelivery();
 
@@ -13389,6 +13855,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'executes native recurring reminders with managed capabilities and writes BrandMedia topics for the same employee',
     { timeout: 120_000 },
     async (test) => {
+      brandFixture.published = true;
+      test.onTestFinished(() => {
+        brandFixture.published = false;
+      });
+
       const f = await setup({
         productionFence: true,
         historicalEmployee: true,
@@ -16484,9 +16955,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(pgTxElapsedMs).toBeLessThan(250);
       // Round 12 [P1-内-1]: Pure scheduled root turns seal emptyMemoryDigest so
       // BrandMedia compaction retains scheduled replies & tool results.
-      expect(
-        slow.execution.authority.recordsBrandMediaMemory?.(slow.call),
-      ).toBe(true);
+      expect(slow.execution.authority.recordsPersonalMemory?.(slow.call)).toBe(
+        true,
+      );
 
       // MET-304 P1-2: slow remote Guest begin-first-write runs completely outside PG tx.
       const firstWriteBeforeSlow = slow.firstWriteCalls();
@@ -16835,7 +17306,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(mixedWrite).toHaveBeenCalledOnce();
         expect(prefCheckReadyCalls).toBe(0);
         // Round 12 [P1-内-1]: Mixed human+schedule root turns also seal emptyMemoryDigest.
-        expect(mixedExec.authority.recordsBrandMediaMemory?.(mixedCall)).toBe(
+        expect(mixedExec.authority.recordsPersonalMemory?.(mixedCall)).toBe(
           true,
         );
       }
@@ -24518,6 +24989,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       );
       expect(prepared).toBeDefined();
       expect(JSON.stringify(prepared?.messages)).toContain(materialPayload);
+      expect(prepared?.materialHistory).toEqual([
+        {
+          kind: 'quote',
+          encoded: encodeEmployeeFileMention({
+            threadId: f.a.threadId,
+            label: 'material',
+            pin: {
+              kind: 'material',
+              sourceId: published.sourceId,
+              revisionId: published.revisionId,
+              revision: 1,
+              checksum: materialChecksum,
+            },
+          }),
+        },
+      ]);
+      expect(prepared?.materialLoginIds).toEqual([f.context.sessionId]);
       const inspectBeforeRefWrite = inspectCalls;
       let refWriteRan = 0;
       await exec.authority.withFirstWritePreparation!(refCall, active, () =>
@@ -24673,6 +25161,38 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         code: 'AUTHORIZATION_DENIED',
       });
       expect(writeHistory).toHaveBeenCalledOnce();
+
+      // Historical plugin bindings still exist after unplugging the app.
+      // Current BrandMedia provenance must not admit a model reference.
+      await addEmployeeInstanceModule(
+        f.context,
+        {
+          workspaceId: f.a.workspaceId,
+          instanceId: f.a.employeeInstanceId,
+          release: brandMediaRelease,
+          requestId: randomUUID(),
+        },
+        db,
+      );
+      const historicalGrant = await db.begin((tx) =>
+        readAccountBrandMediaGrant(tx, f.a),
+      );
+      expect(historicalGrant).toBeTypeOf('string');
+      const reserved = reserve.mock.calls.length;
+      await expect(
+        resolveAndRedeem({
+          sessionId: f.a.nativeSessionId,
+          adapterId: guest.modelAdapterId,
+          recipient: activeAttempt.recipient,
+          provider: route.provider,
+          model: route.model,
+          brandMediaGrant: historicalGrant,
+          brandMediaHistory: [
+            { kind: 'article', id: randomUUID(), revision: 1 },
+          ],
+        }),
+      ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
+      expect(reserve).toHaveBeenCalledTimes(reserved);
     } finally {
       await attached.close();
       currentAuthority.close();

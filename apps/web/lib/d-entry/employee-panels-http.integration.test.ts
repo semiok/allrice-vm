@@ -35,6 +35,7 @@ import { on, once } from 'node:events';
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { beforeAll, afterAll, describe, expect, it, vi } from 'vitest';
+import type * as Contracts from '@allrice/contracts';
 import {
   brandMediaModule,
   brandMediaRelease,
@@ -158,6 +159,13 @@ import { brandMediaAiDeliveryPrefix } from '../../../../packages/database/src/br
 // real production session adapter, opaque token and current DB readers run.
 const cookieBridge = vi.hoisted(() => ({
   read: (): string | Promise<string> => '',
+}));
+const brandPublication = vi.hoisted(() => ({ enabled: false }));
+vi.mock('@allrice/contracts', async (original) => ({
+  ...(await original<typeof Contracts>()),
+  get brandMediaPluginPublished() {
+    return brandPublication.enabled;
+  },
 }));
 vi.mock('next/headers', () => ({
   async cookies() {
@@ -786,7 +794,11 @@ suite(
       }
     });
 
-    it('measures the real skill and plugin panel reads and writes', async () => {
+    it('measures the real skill and plugin panel reads and writes', async (test) => {
+      brandPublication.enabled = true;
+      test.onTestFinished(() => {
+        brandPublication.enabled = false;
+      });
       const owner = await person();
       await release(owner);
       const instance = await createEmployeeInstance(owner.context, {
@@ -1691,12 +1703,15 @@ suite(
         await skill.waitFor();
         expect(await skeleton.count()).toBe(0);
 
-        const [subagentRead, brand] = await Promise.all([
+        const [subagentRead] = await Promise.all([
           replyFor('GET', '/subagent-plugin'),
-          replyFor('GET', '/modules'),
           sections.getByRole('tab', { name: /^应用插件/ }).click(),
         ]);
-        expect([subagentRead.status(), brand.status()]).toEqual([200, 200]);
+        expect(subagentRead.status()).toBe(200);
+        expect(
+          await shelf.getByText('品牌自媒体', { exact: true }).count(),
+        ).toBe(0);
+        expect(await shelf.getByText(/暂时无法读取.*插件/).count()).toBe(0);
         const subagent = shelf.getByRole('article', {
           name: '子智能体',
           exact: true,
@@ -1748,7 +1763,7 @@ suite(
           }),
         );
         expect(counts('POST', 'subagent-plugin')).toBe(1);
-        expect(counts('GET', 'modules')).toBe(1);
+        expect(counts('GET', 'modules')).toBe(0);
         expect(counts('GET', 'subagent-plugin') - beforeToggle).toBe(1);
         await dialog.getByRole('button', { name: '关闭', exact: true }).click();
         await close.click();
@@ -5180,6 +5195,7 @@ suite(
           encodeReferenceShortId(unreadable.revisionId);
         const unavailable = await read(call, message(locked), signal());
         expect(JSON.stringify(unavailable?.messages)).toContain('当前无法读取');
+        expect(unavailable?.materialHistory).toEqual([]);
         const replyDespiteUnreadable = vi.fn(async () => {});
         await unavailable!.withCurrent(
           signal(),
@@ -6410,7 +6426,10 @@ suite(
       expect(list.files).toEqual([]);
       expect(list.viewerId).toBe(p.context.actor.id);
     });
-    it('reads the exact database module binding only from a current 4.0 thread and withholds saved brand data after revocation', async () => {
+    it('reads the exact database module binding only from a current 4.0 thread and withholds saved brand data after revocation', async (test) => {
+      test.onTestFinished(() => {
+        brandPublication.enabled = false;
+      });
       const p = await person();
       const legacy = await seedLegacyThread(p);
       await release(p);
@@ -6497,6 +6516,8 @@ suite(
         modules: [],
       });
       const installRequest = { requestId: randomUUID() };
+      expect((await writeModule(undefined, installRequest)).status).toBe(403);
+      brandPublication.enabled = true;
       const result = await writeModule(undefined, installRequest);
       expect(result.status).toBe(200);
       const { binding } = await result.json();
@@ -6539,6 +6560,15 @@ suite(
         expectedRevision: binding.revision,
         enabled: false,
       };
+      brandPublication.enabled = false;
+      expect(await (await read('modules')).json()).toEqual({
+        instanceId,
+        modules: [],
+      });
+      expect(
+        (await writeModule(undefined, { ...disabled, enabled: true })).status,
+      ).toBe(403);
+      brandPublication.enabled = true;
       expect((await writeModule(legacy, disabled)).status).toBe(403);
       expect(
         (
@@ -7192,7 +7222,11 @@ suite(
         writing.mockRestore();
       }
     });
-    it('lists, publishes and quotes BrandMedia exported .md/.png deliverables and non-text uploads over 4.0 panels HTTP', async () => {
+    it('lists, publishes and quotes BrandMedia exported .md/.png deliverables and non-text uploads over 4.0 panels HTTP', async (test) => {
+      brandPublication.enabled = true;
+      test.onTestFinished(() => {
+        brandPublication.enabled = false;
+      });
       const p = await person();
       await release(p);
       const storage = runtimeFixtureStorage(f.db);

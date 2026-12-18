@@ -5,7 +5,6 @@ import {
   BrandMediaInvocationSchema,
   EmployeeExecutionSnapshotSchema,
   EmployeeManifestSchema,
-  ContentOwnershipSchema,
   brandMediaTools,
   brandMediaIntentReferences,
   allRiceToolManifest,
@@ -35,12 +34,12 @@ import {
   UuidSchema,
   SetEmployeeModuleEnabledInputSchema,
   brandMediaModule,
+  brandMediaPluginPublished,
   brandMediaPromptPreamble,
   brandMediaRelease,
   sameDEntryIdentity,
   decodeEmployeeFileMention,
   parseReferenceLink,
-  supportsEmployeeMaterialMention,
   type EmployeeFileMentionPin,
   type BrandMediaArticle,
   type BrandMediaHistoryProof,
@@ -101,10 +100,7 @@ import {
   ReferenceRuntimeError,
   readReferenceSelection,
 } from '../reference-runtime.ts';
-import {
-  projectReferenceReadCapabilities,
-  readDeliverableReferenceRevisions,
-} from '../reference-library.ts';
+import { readReferenceHistorySources } from '../d-entry-material-history.ts';
 import {
   applyBrandMediaUserCommand,
   iterateBrandMediaCalendarIds,
@@ -768,6 +764,8 @@ export async function commandBrandMediaUser(
   db: Db = getDatabase(),
   access?: DEntryBrandMediaAccess,
 ) {
+  if (!brandMediaPluginPublished)
+    throw new EmployeeModuleError('module_unavailable');
   const input = (
     access ? BrandMediaWorkspaceCommandSchema : BrandMediaUserCommandSchema
   ).parse(raw);
@@ -1084,6 +1082,8 @@ export async function publishDEntryBrandMediaBootstrap(
   ) => undefined,
   db: Db = getDatabase(),
 ) {
+  if (!brandMediaPluginPublished)
+    throw new EmployeeModuleError('module_unavailable');
   const {
     organizationId,
     personId,
@@ -1440,6 +1440,7 @@ export async function assertFrozenBrandMediaModule(
   for (const module of snapshot.modules ?? []) {
     if (module.release.moduleId !== brandMediaModule.id) continue;
     if (
+      !brandMediaPluginPublished ||
       module.organizationId !== scope.organizationId ||
       module.workspaceId !== scope.workspaceId ||
       module.ownerId !== scope.ownerId ||
@@ -1510,6 +1511,8 @@ export async function generateBrandMedia(
   raw: unknown,
 ) {
   let intent = BrandMediaGenerateInputSchema.parse(raw);
+  if (!brandMediaPluginPublished)
+    throw new EmployeeModuleError('module_unavailable');
   await assertLegacyBrandMediaWriter(context);
   const module = await transaction(getDatabase(), async (tx) => {
     const scope = await requireBrandContentScope(tx, context, intent, true);
@@ -1739,6 +1742,8 @@ export async function authorizeBrandMediaTool(
   call: EmployeeChatCall,
   name: string,
 ) {
+  if (!brandMediaPluginPublished)
+    throw new EmployeeModuleError('module_unavailable');
   const tool = brandMediaTools.find((entry) => entry.canonicalName === name);
   const imageTool =
     name === 'image.generate' || name === 'image.edit'
@@ -2032,15 +2037,6 @@ export async function authorizeAccountBrandMediaHistory(
       ),
     ]),
   ];
-  const plannedSources = refIds.length
-    ? await tx<{ id: string }[]>`
-      select distinct s.id from allrice_knowledge_revisions r
-      join allrice_knowledge_sources s on s.id=r.knowledge_source_id
-      where r.id=any(${refIds}::uuid[]) and r.status='published'
-        and (s.organization_id=${scope.organizationId}
-          or (s.publication_kind is null and s.ownership->>'scope'='platform'))`
-    : [];
-  const sourceIds = plannedSources.map(({ id }) => id);
   const files = claims.flatMap(({ pins, body, images }) => [
     ...pins.flatMap((pin) =>
       pin.origin !== 'reference' ? [pin.file.objectId] : [],
@@ -2050,167 +2046,14 @@ export async function authorizeAccountBrandMediaHistory(
   ]);
   for (const { locator } of quotes)
     if ('objectId' in locator) files.push(locator.objectId);
-  // Legacy publication locks the template before the Knowledge source.
-  if (lock && refIds.length)
-    await tx`select a.id from allrice_company_assets a
-      join allrice_company_asset_publications p on a.id=p.asset_id
-      join allrice_knowledge_revisions r on r.legacy_company_revision_id=p.revision_id
-        and r.legacy_company_asset_id=a.id
-      where r.id=any(${refIds}::uuid[]) order by a.id for share of a,p nowait`;
-  if (lock && (sourceIds.length || files.length)) {
-    // Bound/legacy origins precede the reference. Published copies have their
-    // own policy, taken after the source row like referenceSourceAccess.
-    const origins = sourceIds.length
-      ? await tx<{ id: string }[]>`
-      select origin_object_id as id from allrice_workbench_reference_bindings
-        where source_id=any(${sourceIds}::uuid[]) and organization_id=${scope.organizationId}
-      union
-      select v.object_id from allrice_knowledge_revisions r join allrice_deliverable_versions v
-        on v.id=r.source_artifact_version_id and v.organization_id=r.organization_id
-        where r.knowledge_source_id=any(${sourceIds}::uuid[]) and v.organization_id=${scope.organizationId}`
-      : [];
-    const originIds = origins.map(({ id }) => id);
-    const fileIds = [...new Set([...files, ...originIds])];
-    if (originIds.length)
-      await tx`select m.id from allrice_memberships m
-        where m.user_id=${scope.ownerId} and m.organization_id=${scope.organizationId} and m.active
-          and m.workspace_id<>${scope.workspaceId}
-          and exists(select 1 from allrice_storage_objects o where o.id=any(${originIds}::uuid[])
-            and o.workspace_id=m.workspace_id and o.organization_id=m.organization_id)
-        order by m.id for share nowait`;
-    if (fileIds.length)
-      await tx`select object_id from allrice_workbench_file_policies
-        where organization_id=${scope.organizationId} and (
-          object_id=any(${fileIds}::uuid[])
-          or reference_source_id in (select knowledge_source_id
-            from allrice_knowledge_revisions where file_object_id=any(${fileIds}::uuid[]))
-          or series_id in (select series_id from allrice_deliverable_versions where object_id=any(${fileIds}::uuid[]))
-        ) order by object_id for share nowait`;
-    if (originIds.length)
-      await tx`select o.id from allrice_storage_objects o join allrice_workspaces w on w.id=o.workspace_id
-        where o.id=any(${originIds}::uuid[]) and o.organization_id=${scope.organizationId}
-        order by o.id for share of o,w nowait`;
-    if (sourceIds.length) {
-      await tx`select source_id from allrice_workbench_reference_bindings
-        where source_id=any(${sourceIds}::uuid[]) and organization_id=${scope.organizationId}
-        order by source_id for share nowait`;
-      const sources = await tx<{ ownership: unknown }[]>`
-        select ownership from allrice_knowledge_sources
-        where id=any(${sourceIds}::uuid[]) or id in (
-          select knowledge_source_id from allrice_knowledge_revisions
-          where file_object_id=any(${originIds}::uuid[]) and organization_id=${scope.organizationId}
-        ) order by id for share nowait`;
-      const departments = new Set(
-        principal.departmentId ? [principal.departmentId] : [],
-      );
-      for (const { ownership } of sources) {
-        const current = ContentOwnershipSchema.safeParse(ownership).data;
-        if (
-          current?.scope === 'department' &&
-          current.organizationId === scope.organizationId
-        )
-          departments.add(current.departmentId);
-      }
-      if (departments.size)
-        await tx`select id from allrice_departments where organization_id=${scope.organizationId}
-          and id=any(${[...departments]}::uuid[]) order by id for share nowait`;
-      await tx`select object_id from allrice_workbench_file_policies
-        where reference_source_id=any(${sourceIds}::uuid[]) and organization_id=${scope.organizationId}
-        order by object_id for share nowait`;
-      await tx`select id from allrice_knowledge_revisions
-        where id=any(${refIds}::uuid[]) and knowledge_source_id=any(${sourceIds}::uuid[])
-        order by id for share nowait`;
-    }
-  }
-  const processing = refIds.length
-    ? await tx<{ revision_id: string; state: string }[]>`
-    select revision_id,state from allrice_knowledge_processing
-    where revision_id=any(${refIds}::uuid[]) order by revision_id
-    ${lock ? tx`for share nowait` : tx``}`
-    : [];
-  const states = new Map(
-    processing.map(({ revision_id, state }) => [revision_id, state]),
-  );
-  const references = refIds.length
-    ? await tx<
-        {
-          id: string;
-          source_id: string;
-          publication: boolean;
-          bound: boolean;
-          definition: unknown;
-          revision: number;
-          digest: string;
-          checksum: string;
-          size_bytes: number;
-          media_type: string;
-        }[]
-      >`
-    select r.id,s.id as source_id,exists(select 1
-      from allrice_workbench_file_policies p
-      where p.reference_source_id=s.id and p.object_id=r.file_object_id
-        and s.publication_kind is not null and not exists(
-          select 1 from allrice_knowledge_revisions newer
-          where newer.knowledge_source_id=r.knowledge_source_id and newer.status='published'
-            and newer.revision>r.revision)) as publication,
-      (s.publication_kind is null and s.legacy_company_asset_id is null
-        and exists(
-          select 1 from allrice_workbench_reference_bindings b
-          where b.source_id=s.id and b.organization_id=s.organization_id
-        )) as bound,
-      r.definition,r.revision,r.checksum as digest,o.checksum,o.size_bytes,o.media_type
-    from allrice_knowledge_revisions r
-    join allrice_knowledge_sources s on s.id=r.knowledge_source_id and s.status='active'
-    join allrice_storage_objects o on o.id=r.file_object_id and o.state='ready'
-      and o.deleted_at is null and o.immutable
-      and (o.retention_until is null or o.retention_until>clock_timestamp())
-    where r.id=any(${refIds}::uuid[]) and r.status='published'
-      and (s.organization_id=${scope.organizationId}
-        or (s.publication_kind is null and s.ownership->>'scope'='platform'))
-      and (s.legacy_company_asset_id is null or exists(
-        select 1 from allrice_company_assets a join allrice_company_asset_publications p
-          on p.asset_id=a.id and p.revision_id=r.legacy_company_revision_id
-        join allrice_company_asset_revisions cr on cr.asset_id=a.id and cr.id=p.revision_id
-          where a.id=r.legacy_company_asset_id and a.id=s.legacy_company_asset_id
-            and a.kind='template' and a.state='published' and cr.snapshot_object_id=o.id
-            and o.organization_id=cr.organization_id and o.retention_until is null
-            and cr.file_metadata->>'checksum'=o.checksum
-            and (cr.file_metadata->>'sizeBytes')::bigint=o.size_bytes
-            and cr.file_metadata->>'mediaType'=o.media_type
-      ))
-    order by s.id,r.id ${lock ? tx`for share of o nowait` : tx``}`
-    : [];
-  const currentSources = new Set(
-    (
-      await readDeliverableReferenceRevisions(
-        tx,
-        { ...context, workspaceId: scope.workspaceId },
-        principal,
-        sourceIds,
-      )
-    )
-      .filter(({ status }) => status === 'active')
-      .map(({ sourceId }) => sourceId),
-  );
-  const referenceById = new Map(references.map((row) => [row.id, row]));
-  const readableRefs = new Set(
-    references
-      .filter(
-        (row) =>
-          currentSources.has(row.source_id) &&
-          Object.values(
-            projectReferenceReadCapabilities(
-              true,
-              row.publication,
-              {
-                ...row,
-                state: states.get(row.id),
-              },
-              row.bound,
-            ),
-          ).some(Boolean),
-      )
-      .map((row) => row.source_id + ':' + row.id),
+  const { readableRefs, material } = await readReferenceHistorySources(
+    tx,
+    context,
+    principal,
+    scope,
+    refIds,
+    files,
+    lock,
   );
   const objects = files.length
     ? await tx<
@@ -2367,29 +2210,7 @@ export async function authorizeAccountBrandMediaHistory(
         allowed.push(proof);
       continue;
     }
-    const row = referenceById.get(locator.revisionId);
-    if (
-      !row?.publication ||
-      !currentSources.has(row.source_id) ||
-      (locator.sourceId && row.source_id !== locator.sourceId) ||
-      ('kind' in locator &&
-        locator.kind === 'material' &&
-        (row.revision !== locator.revision ||
-          row.checksum !== locator.checksum ||
-          (locator.digest && row.digest !== locator.digest)))
-    )
-      continue;
-    if (
-      supportsEmployeeMaterialMention({
-        mediaType: row.media_type,
-        sizeBytes: Number(row.size_bytes),
-        readCapabilities: projectReferenceReadCapabilities(true, true, {
-          ...row,
-          state: states.get(row.id),
-        }),
-      })
-    )
-      allowed.push(proof);
+    if (material(locator)) allowed.push(proof);
   }
   if (lock && allowed.length) {
     // Brand writes authorize references before changing a row. Pin the

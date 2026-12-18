@@ -1118,7 +1118,7 @@ it.each(['current', 'revoked', 'changed before write'] as const)(
         async confirmOwnerStopped() {
           throw new ModelGatewayError('AUTHORIZATION_DENIED');
         },
-        recordsBrandMediaMemory: () => true,
+        recordsPersonalMemory: () => true,
       },
       readTrustedContext: async () => index,
       withTrustedContext: async (_call, _active, _authority, dispatch) =>
@@ -1135,7 +1135,7 @@ it.each(['current', 'revoked', 'changed before write'] as const)(
       body: JSON.stringify({
         messages: [
           ...messages,
-          { ...older, [MODEL_BRAND_MEDIA_MEMORY_FIELD]: digest(originalIndex) },
+          { ...older, brandMediaMemoryDigest: digest(originalIndex) },
           result('previous paired tool result'),
           {
             role: 'user',
@@ -1146,7 +1146,7 @@ it.each(['current', 'revoked', 'changed before write'] as const)(
             },
             content: [{ type: 'text', text: 'previous repeated arguments' }],
           },
-          { ...safe, [MODEL_BRAND_MEDIA_MEMORY_FIELD]: digest('') },
+          { ...safe, brandMediaMemoryDigest: digest('') },
           result('independent paired tool result'),
           ...messages,
         ],

@@ -1,6 +1,6 @@
-import { createHash } from 'node:crypto';
 import type {
   ExecutionContext,
+  ModelSourceHistoryProof,
   RequestContext,
   RuntimeRunUsage,
   employeeVisualMentionFailureCopy,
@@ -23,63 +23,16 @@ export const MODEL_GATEWAY_CONTRACT_VERSION = 1 as const;
 export const MODEL_STREAMS_PER_PERSON = 8 as const;
 export const MODEL_CALL_REFERENCE_HEADER = 'x-allrice-model-call-reference';
 export const MODEL_CALL_RECIPIENT_HEADER = 'x-allrice-model-call-recipient';
-export const MODEL_BRAND_MEDIA_MEMORY_HEADER = 'x-allrice-brand-media-memory';
-export const MODEL_BRAND_MEDIA_MEMORY_FIELD = 'brandMediaMemoryDigest';
-export const brandMediaMemoryDigest = (document: string) =>
-  'sha256:' + createHash('sha256').update(document).digest('hex');
-const emptyMemoryDigest = brandMediaMemoryDigest('');
-
-export function projectBrandMediaMemory(
-  messages: GatewayModelInput['messages'],
-  sealed: string | undefined,
-) {
-  if (!messages.some((message) => MODEL_BRAND_MEDIA_MEMORY_FIELD in message))
-    return messages;
-  const withheldCalls = new Set<string>();
-  const withheldTools = new Set<string>();
-  return messages.flatMap((received): GatewayModelInput['messages'] => {
-    const { [MODEL_BRAND_MEDIA_MEMORY_FIELD]: digest, ...message } =
-      received as typeof received & {
-        [MODEL_BRAND_MEDIA_MEMORY_FIELD]?: unknown;
-      };
-    if (message.role === 'assistant') {
-      withheldCalls.clear();
-      const remove =
-        digest !== undefined &&
-        digest !== emptyMemoryDigest &&
-        digest !== sealed;
-      for (const block of message.content) {
-        if (block.type !== 'tool-call') continue;
-        if (remove) {
-          withheldCalls.add(block.id);
-          withheldTools.add(block.name);
-        } else {
-          withheldTools.delete(block.name);
-        }
-      }
-      return remove ? [] : [message];
-    }
-    if (message.role === 'user') {
-      const source = message.source as
-        { kind: string; form?: string; summary?: string } | undefined;
-      if (
-        source?.kind === 'repeat-tool-reminder' &&
-        source.form === 'notice' &&
-        typeof source.summary === 'string'
-      ) {
-        const separator = source.summary.lastIndexOf(' × ');
-        if (
-          separator >= 0 &&
-          withheldTools.has(source.summary.slice(0, separator))
-        )
-          return [];
-      }
-    }
-    return message.role === 'tool' && withheldCalls.has(message.toolCallId)
-      ? []
-      : [message];
-  });
-}
+export const MODEL_MATERIAL_DISCLOSURE_HEADER =
+  'x-allrice-model-material-disclosure';
+export type ModelMaterialDisclosure = Readonly<{
+  materialHistory: readonly ModelSourceHistoryProof[];
+  liveLoginIds: readonly string[];
+}>;
+export {
+  MODEL_BRAND_MEDIA_MEMORY_FIELD,
+  MODEL_BRAND_MEDIA_MEMORY_HEADER,
+} from './memory-frames.ts';
 
 export const isModelCallReference = (value: unknown): value is string =>
   typeof value === 'string' && /^[A-Za-z0-9_-]{43}$/.test(value);
@@ -207,7 +160,7 @@ export interface ModelGatewayAuthority {
    * first write, joining the trusted-context transaction if present. */
   requiresCompleteModelRequest?(binding: ModelCallBinding): boolean;
   /** The admitted ordinary account call can attest its actual memory input. */
-  recordsBrandMediaMemory?(binding: ModelCallBinding): boolean;
+  recordsPersonalMemory?(binding: ModelCallBinding): boolean;
   withAccountModelDispatch?(
     binding: ModelCallBinding,
     signal: AbortSignal,

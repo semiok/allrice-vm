@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import {
   BrandMediaReadInputSchema,
   brandMediaModule,
+  brandMediaPluginPublished,
   brandMediaRelease,
   type BrandMediaArticle,
   type BrandMediaReadResult,
@@ -174,7 +175,9 @@ async function requireSameBrandBinding(
 
 async function readModuleDirectory(scope: Scope) {
   const { identity } = scope;
-  const binding = await currentBrandBinding(scope);
+  const binding = brandMediaPluginPublished
+    ? await currentBrandBinding(scope)
+    : null;
   return {
     data: {
       instanceId: scope.selection.employeeInstanceId,
@@ -198,7 +201,10 @@ async function readModuleDirectory(scope: Scope) {
 
 export const readCapabilityModules = guardedRead(
   readModuleDirectory,
-  requireSameBrandBinding,
+  async (scope, binding) => {
+    if (brandMediaPluginPublished)
+      await requireSameBrandBinding(scope, binding);
+  },
   brandMediaErrorResponse,
 );
 

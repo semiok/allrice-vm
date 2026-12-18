@@ -1,3 +1,8 @@
+import {
+  MODEL_PERSONAL_MEMORY_HEADER,
+  personalMemoryDigest,
+  projectPersonalMemory,
+} from '../memory-frames.ts';
 import postgres, { type Sql } from 'postgres';
 import { createHash, randomUUID } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
@@ -10,11 +15,9 @@ import {
 import { LlmError } from '@deepseek-ai/dsh-llm';
 import type { StreamChunk } from '@deepseek-ai/dsh-llm';
 import {
-  brandMediaMemoryDigest,
   ModelGatewayError,
-  MODEL_BRAND_MEDIA_MEMORY_HEADER,
   MODEL_GATEWAY_CONTRACT_VERSION,
-  projectBrandMediaMemory,
+  MODEL_MATERIAL_DISCLOSURE_HEADER,
 } from '../contract.ts';
 import type {
   GatewayModelInput,
@@ -656,12 +659,12 @@ export function createModelTurnHandler(
               await measure('post', () => assertDelivery(signal, false));
               sealPhase = undefined;
             }
-            const sealedMemory = options.authority.recordsBrandMediaMemory?.(
+            const sealedMemory = options.authority.recordsPersonalMemory?.(
               binding,
             )
-              ? brandMediaMemoryDigest(trustedContext ?? '')
+              ? personalMemoryDigest(trustedContext ?? '')
               : undefined;
-            const messages = projectBrandMediaMemory(
+            const messages = projectPersonalMemory(
               received.messages,
               sealedMemory,
             );
@@ -919,8 +922,17 @@ export function createModelTurnHandler(
               'content-type': 'application/x-ndjson',
               'cache-control': 'no-store',
               ...(sealedMemory && {
-                [MODEL_BRAND_MEDIA_MEMORY_HEADER]: sealedMemory,
+                [MODEL_PERSONAL_MEMORY_HEADER]: sealedMemory,
               }),
+              ...(references?.materialHistory !== undefined &&
+                references.materialLoginIds?.length && {
+                  [MODEL_MATERIAL_DISCLOSURE_HEADER]: Buffer.from(
+                    JSON.stringify({
+                      materialHistory: references.materialHistory,
+                      liveLoginIds: references.materialLoginIds,
+                    }),
+                  ).toString('base64url'),
+                }),
               'x-allrice-model-contract': String(
                 MODEL_GATEWAY_CONTRACT_VERSION,
               ),

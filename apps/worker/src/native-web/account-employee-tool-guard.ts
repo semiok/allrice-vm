@@ -1,41 +1,34 @@
-import { installAccountToolFailureBudget } from './account-tool-failure-budget.js';
+import { refreshVocationalPolicy } from './account-capabilities/vocational-policy.js';
 import {
-  DEntryDelegationToolName,
-  isTeamReturnVocationalToolName,
-} from './account-delegation-wire.js';
+  permitsReturnTool,
+  readVocationalReturnReplies,
+  resolveVocationalReturn,
+} from './account-capabilities/team-return-policy.js';
+import {
+  readPublishedHumanSchemas,
+  selectAccountTool,
+} from './account-capabilities/tool-selection.js';
+import { installAccountToolFailureBudget } from './account-tool-failure-budget.js';
+import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import {
   isAccountAntCollabTool,
   type createAccountAntCollab,
 } from './account-ant-collab.js';
-import {
-  canTransferProtectedReply,
-  type createAccountBrandMedia,
-} from './account-brand-media.js';
+import type { createAccountBrandMedia } from './account-brand-media.js';
 import type { AccountBrandMediaGrantReceipt } from './account-capabilities/brand-media-wire.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHash, randomUUID } from 'node:crypto';
-import { posix } from 'node:path';
-import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type {
   DEntryAdmittedTeamIntent,
   BuiltInDelegationEvidence,
-  DEntryEmployeeSessionBinding,
+  ModelSourceHistoryProof,
 } from '@allrice/contracts';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type {
-  ShellExecution,
-  ShellExecRequest,
-  ShellExecSpec,
-  ShellRunResult,
-} from '@deepseek-ai/dsh-shell';
-import type {
   AssistantMessage,
-  ContentBlock,
-  ContextFormed,
   GenerateOptions,
   HarnessError,
   ToolSchema,
@@ -43,14 +36,12 @@ import type {
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type {} from '@deepseek-ai/dsh-goal';
 import type {} from '@deepseek-ai/dsh-subagent';
-import type { SessionId } from '@deepseek-ai/dsh-session';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import type {
   ToolDefinition,
   ToolDispatchExecution,
   ToolExecution,
   ToolExecutionResult,
-  ToolExecutionSuccess,
 } from '@deepseek-ai/dsh-tools';
 import {
   accountEmployeeDispatchTools,
@@ -62,16 +53,13 @@ import {
   isSubagentTool,
   requiresRootAgent,
   type AccountEmployeeToolModules,
-  type CordisPlugin,
   type PreparedVocationalTools,
-  type ShellExecutorClass,
   type VocationalRegistration,
 } from './account-capabilities/registry.js';
 import {
   AccountToolLeaseUnconfirmedError,
   type ReadAccountToolLease,
 } from './account-capabilities/team-lease.js';
-import type { AccountScheduleWrite } from './account-host/wire.js';
 import {
   installSkillLoadGuard,
   type ExecuteSkillLoad,
@@ -84,9 +72,7 @@ import {
   projectedBrandRequests,
   readAccountToolDisclosure,
   redactAccountToolDenials,
-  repeatedAccountTool,
   requiresHumanAccountInput,
-  type AccountToolDisclosure,
   type DisclosureKind,
 } from './account-capabilities/tool-disclosure.js';
 import {
@@ -102,7 +88,6 @@ import {
   type ReadRelayModelDisclosure,
   accountHistoryCheckpoint,
   type ActiveAccountTeamReturn,
-  type AccountHistoryClaims,
   type AccountHistorySource,
   type AccountTeamHistory,
   type AppendAccountHistory,
@@ -116,1235 +101,65 @@ export {
   type AccountEmployeeToolModules,
 } from './account-capabilities/registry.js';
 
-// The rc.2 loop publishes this source in the journal. Its entrypoint does
-// not include the declaration for the runtime-context contribution.
-declare module '@deepseek-ai/dsh-llm' {
-  interface MessageSourceMap {
-    'runtime-context': { kind: 'runtime-context' } & ContextFormed;
-  }
-}
+import {
+  projectOfflineAccountHistory,
+  withoutHumanAccountTools,
+  type ReadMaterialHistory,
+} from './account-capabilities/history-projection.js';
+import { hasPersonalMemoryInput } from './account-capabilities/memory-frames.js';
+import { canTransferProtectedReply } from './account-capabilities/brand-media-wire.js';
+import {
+  classifyAccountToolTurn,
+  type AccountToolTurn,
+} from './account-capabilities/turn-facts.js';
+import {
+  type SubagentAuthority,
+  type SubagentModelOrigin,
+  projectSubagentLabels,
+} from './account-capabilities/subagent-policy.js';
+import {
+  committedScheduleId,
+  installAccountScheduleToolAuthority,
+  isScheduleMutation,
+  type AccountEmployeeWriteObservation,
+} from './account-capabilities/schedule-policy.js';
+import {
+  assertShellTimeout,
+  assertSupportedShellFields,
+  createAccountShellExecutor,
+  normalizeShellWorkdir,
+  type ShellAuthority,
+} from './account-capabilities/shell-policy.js';
+import {
+  authorityLeaseMs,
+  matchesSchema,
+  superviseToolAuthority,
+  installPresentDelivery,
+  type ReadCurrent,
+} from './account-capabilities/execution-policy.js';
+import {
+  projectModelToolPolicy,
+  projectTeamModelRequest,
+} from './account-capabilities/team-projection.js';
+
+export type { AccountToolTurn } from './account-capabilities/turn-facts.js';
+export { createAccountSubagentAuthority } from './account-capabilities/subagent-policy.js';
+export {
+  createAccountScheduleMutationQueue,
+  runAccountScheduleMutation,
+} from './account-capabilities/schedule-policy.js';
+export { createAccountShellExecutor } from './account-capabilities/shell-policy.js';
+export { superviseToolAuthority } from './account-capabilities/execution-policy.js';
 
 type AccountGuest = ReturnType<typeof LinuxAccount.createLinuxAccountGuest>;
-export type AccountToolTurn = 'human' | 'schedule' | 'mixed' | 'goal' | 'other';
-
-function isAutomatedToolTurn(turn: AccountToolTurn | undefined) {
-  return turn === 'schedule' || turn === 'goal';
-}
-
-function withoutHumanAccountTools(
-  request: GenerateOptions,
-  filterDerivedHistory: boolean,
-  disclosure?: AccountToolDisclosure,
-  allowsVocational: (name: string) => boolean = () => false,
-  returnReplies?: ReadonlySet<string>,
-): GenerateOptions {
-  const keep = ({ name }: { name: string }) =>
-    !requiresHumanAccountInput(name) || allowsVocational(name);
-  const emptyUpdates = new Set<string>();
-  const removedCalls = new Set<string>();
-  let afterRestrictedCall = false;
-  const messages = request.messages.flatMap(
-    (message): GenerateOptions['messages'] => {
-      if (
-        message.role === 'user' &&
-        (message.source?.kind === 'user' ||
-          (message.id && disclosure?.boundaries.has(message.id)))
-      )
-        afterRestrictedCall = false;
-      if (message.id && disclosure?.hidden.has(message.id)) return [];
-      if (message.role === 'assistant') {
-        const projected =
-          message.id && disclosure?.projectedReplies.has(message.id);
-        const derived = !projected && afterRestrictedCall;
-        removedCalls.clear();
-        const content = message.content.filter((block) => {
-          if (
-            block.type !== 'tool-call' ||
-            (!derived &&
-              (!requiresHumanAccountInput(block.name) ||
-                (returnReplies?.has(message.id) &&
-                  allowsVocational(block.name))))
-          )
-            return true;
-          removedCalls.add(block.id);
-          return false;
-        });
-        afterRestrictedCall =
-          filterDerivedHistory &&
-          !projected &&
-          (derived || removedCalls.size > 0);
-        if (derived) return [];
-        if (!removedCalls.size) return [message];
-        const { provider, model } = message.source;
-        const calls = content.filter(({ type }) => type === 'tool-call');
-        return calls.length
-          ? [
-              {
-                ...message,
-                content: calls,
-                source: { kind: 'model' as const, provider, model },
-              },
-            ]
-          : [];
-      }
-      if (message.role === 'tool' && removedCalls.has(message.toolCallId))
-        return [];
-      if (!keep({ name: repeatedAccountTool(message) ?? '' })) return [];
-      if (
-        message.role !== 'developer' ||
-        message.source?.kind !== 'tool-registry'
-      )
-        return [message];
-      const content = message.content.filter(
-        (block) =>
-          (block.type !== 'tool-addition' && block.type !== 'tool-removal') ||
-          keep({ name: block.toolName }),
-      );
-      if (content.length === message.content.length) return [message];
-      if (!content.length) emptyUpdates.add(message.id);
-      return content.length ? [{ ...message, content }] : [];
-    },
-  );
-  const history = request.toolHistory;
-  return {
-    ...request,
-    messages,
-    ...(request.tools && { tools: request.tools.filter(keep) }),
-    ...(history && {
-      toolHistory: {
-        tools: history.tools.filter(keep),
-        updates: history.updates
-          .filter(({ messageId }) => !emptyUpdates.has(messageId))
-          .map((update) => ({
-            ...update,
-            additions: update.additions.filter(keep),
-          })),
-      },
-    }),
-  };
-}
-
 export const accountEmployeeToolPromptProof =
   'account-employee-tool-prompt-v23';
 export const accountWebSearchProof = 'account-managed-web-search-v1';
 export const accountScienceProxyProof = 'account-managed-science-proxy-v1';
 
-/** An ordinary activation carries its original grant only for the lifetime
- * of the exact live native child. Team mounts have their own authority. */
-export function createAccountSubagentAuthority(
-  ctx: Context,
-  readGrant: (
-    id: string,
-    signal: AbortSignal,
-    forExecution?: true,
-    returnProjection?: true,
-  ) => Promise<string | null>,
-) {
-  const parentCall = new AsyncLocalStorage<{
-    agent: Agent;
-    epoch: string;
-    tool: string;
-  }>();
-  const children = new Map<
-    string,
-    {
-      runId: string;
-      epoch: string;
-      child: Agent;
-      parent: Agent;
-      outputStart: number;
-    }
-  >();
-  const spawningEpoch = (id: string) => {
-    const call = parentCall.getStore();
-    return call?.agent.id === id ? call.epoch : undefined;
-  };
-  ctx.on(
-    'subagent/start',
-    ({ id, runId, local }) => {
-      if (!local) return;
-      const child = ctx.agents.get(id);
-      const parentId = child?.session.header.parentSession;
-      const parent = parentId && ctx.agents.get(parentId);
-      const epoch = parent && spawningEpoch(parent.id);
-      if (child && parent && epoch && ctx.agents.isOwnedBy(id, parent))
-        children.set(id, {
-          runId,
-          epoch,
-          child,
-          parent,
-          outputStart: child.session.seq,
-        });
-    },
-    { global: true },
-  );
-  ctx.on(
-    'subagent/end',
-    ({ id, runId, local }) => {
-      if (local && children.get(id)?.runId === runId) children.delete(id);
-    },
-    { global: true },
-  );
-  ctx.effect(() => () => children.clear());
-  return {
-    readGrant,
-    spawningEpoch,
-    childEpoch(id: string) {
-      return children.get(id)?.epoch;
-    },
-    initialPrompt(recipient: Agent) {
-      const call = parentCall.getStore();
-      // rc.2 acquires ownership before delivering the prompt and announces
-      // the activation afterward. The authorized native call spans that gap.
-      if (
-        call?.tool === 'subagent' &&
-        recipient.session.header.parentSession === call.agent.id &&
-        ctx.agents.isOwnedBy(recipient.id, call.agent)
-      )
-        return { sender: call.agent, claims: { subagentEpoch: call.epoch } };
-    },
-    relay(recipient: Agent, senderId: SessionId, settlement: boolean) {
-      const source = children.get(senderId);
-      if (
-        source?.parent === recipient &&
-        (settlement || ctx.agents.get(senderId) === source.child)
-      )
-        return {
-          sender: source.child,
-          claims: { subagentEpoch: source.epoch },
-          ...(settlement && { outputStart: source.outputStart }),
-        };
-      const target = children.get(recipient.id);
-      if (
-        !settlement &&
-        target?.child === recipient &&
-        target.parent.id === senderId &&
-        ctx.agents.get(senderId) === target.parent
-      )
-        return {
-          sender: target.parent,
-          claims: { subagentEpoch: target.epoch },
-        };
-      const call = parentCall.getStore();
-      if (
-        !settlement &&
-        !target &&
-        call?.tool === 'send_message' &&
-        call.agent.id === senderId &&
-        recipient.session.header.parentSession === senderId &&
-        ctx.agents.isOwnedBy(recipient.id, call.agent)
-      )
-        return { sender: call.agent, claims: { subagentEpoch: call.epoch } };
-    },
-    execute<T>(
-      agent: Agent,
-      epoch: string,
-      tool: string,
-      run: () => Promise<T>,
-    ) {
-      return parentCall.run({ agent, epoch, tool }, run);
-    },
-  };
-}
-
-type SubagentAuthority = ReturnType<typeof createAccountSubagentAuthority>;
-type SubagentModelOrigin = {
-  tools: boolean;
-  epoch?: string;
-};
-
-type ShellAuthority = {
-  binding: DEntryEmployeeSessionBinding;
-  signal: AbortSignal;
-};
-
-type AccountEmployeeWriteObservation = Readonly<{
-  register(
-    nativeSessionId: string,
-    operationId: string,
-    signal: AbortSignal,
-  ): Promise<void>;
-  registerSchedule?(
-    nativeSessionId: string,
-    operationId: string,
-    schedule: AccountScheduleWrite,
-    signal: AbortSignal,
-  ): Promise<number>;
-  discard?(nativeSessionId: string, operationId: string): Promise<void>;
-  finish(nativeSessionId: string, operationId: string): Promise<void>;
-}>;
-
-const scheduleMutations = [
-  'schedule_create',
-  'schedule_update',
-  'schedule_delete',
-] as const;
-type ScheduleMutation = (typeof scheduleMutations)[number];
-
-function isScheduleMutation(name: string): name is ScheduleMutation {
-  return scheduleMutations.some((mutation) => mutation === name);
-}
-
-const nativeScheduleRejections = new Set([
-  'invalid_prompt',
-  'invalid_selector',
-  'invalid_rule',
-  'invalid_time_zone',
-  'not_future',
-  'time_out_of_range',
-  'frequency_too_high',
-  'subagent_session',
-]);
-
-function committedScheduleId(
-  value: unknown,
-  name: ScheduleMutation,
-  expected: string | undefined,
-) {
-  if (
-    value &&
-    typeof value === 'object' &&
-    'id' in value &&
-    typeof value.id === 'string' &&
-    value.id.length &&
-    (name === 'schedule_create' || value.id === expected)
-  )
-    return value.id;
-}
-
-/** The stock scheduler calls the supplied signal at its persistence boundary,
- * after any FIFO and storage waits. This per-call signal reaches it from
- * inside the registered tool body, after the registry fuses cancellation. */
-export async function runAccountScheduleMutation(input: {
-  name: ScheduleMutation;
-  nativeSessionId: string;
-  schedule: AccountScheduleWrite;
-  expectedScheduleId?: string | undefined;
-  writes: Required<
-    Pick<
-      AccountEmployeeWriteObservation,
-      'registerSchedule' | 'discard' | 'finish'
-    >
-  >;
-  signal: AbortSignal;
-  assertOccurrence(): void;
-  execute(signal: AbortSignal): Promise<unknown>;
-}) {
-  const { nativeSessionId, schedule, writes, signal } = input;
-  const operationId = randomUUID();
-  const discard = () =>
-    writes.discard(nativeSessionId, operationId).catch(() => {
-      console.warn(
-        '[d-entry-a2] unstarted schedule receipt delivery unconfirmed',
-      );
-    });
-  input.assertOccurrence();
-  signal.throwIfAborted();
-  let reachedWrite = false;
-  let value: unknown;
-  try {
-    const deadline = await writes.registerSchedule(
-      nativeSessionId,
-      operationId,
-      schedule,
-      signal,
-    );
-    signal.throwIfAborted();
-    const guarded = AbortSignal.any([signal]);
-    const assertStart = () => {
-      signal.throwIfAborted();
-      input.assertOccurrence();
-      if (!Number.isFinite(deadline) || performance.now() >= deadline)
-        throw Error(unavailable);
-    };
-    assertStart();
-    Object.defineProperty(guarded, 'throwIfAborted', {
-      value() {
-        assertStart();
-        reachedWrite = true;
-      },
-    });
-    value = await input.execute(guarded);
-  } catch (error) {
-    if (!reachedWrite) await discard();
-    throw error;
-  }
-  if (committedScheduleId(value, input.name, input.expectedScheduleId)) {
-    // The native result carries the schedule ID into the durable journal.
-    // A lost settlement ACK is retried without changing that tool result.
-    await writes.finish(nativeSessionId, operationId).catch(() => {
-      console.warn('[d-entry-a2] schedule write receipt delivery unconfirmed');
-    });
-  } else if (!reachedWrite) {
-    await discard();
-  } else if (
-    value &&
-    typeof value === 'object' &&
-    'code' in value &&
-    typeof value.code === 'string' &&
-    nativeScheduleRejections.has(value.code)
-  ) {
-    await writes.finish(nativeSessionId, operationId);
-  }
-  return value;
-}
-
-export function createAccountScheduleMutationQueue() {
-  let tail = Promise.resolve();
-  return (input: Parameters<typeof runAccountScheduleMutation>[0]) => {
-    // DSH serializes the durable schedule writes. Join the previous account
-    // mutation before opening another A2 window that would wait on that FIFO.
-    const mutation = tail.then(() => runAccountScheduleMutation(input));
-    tail = mutation.then(
-      () => {},
-      () => {},
-    );
-    return mutation;
-  };
-}
-
-function installAccountScheduleToolAuthority(
-  ctx: Context,
-  admitted: () => ReadonlyMap<string, ToolDefinition>,
-  writes: Required<
-    Pick<
-      AccountEmployeeWriteObservation,
-      'registerSchedule' | 'discard' | 'finish'
-    >
-  >,
-  readToolTurn: ((sessionId: string) => AccountToolTurn) | undefined,
-) {
-  const enqueueScheduleMutation = createAccountScheduleMutationQueue();
-  const definitions = new WeakMap<Agent, Map<string, ToolDefinition>>();
-  const turns = new WeakMap<
-    Agent['session'],
-    {
-      turn: number;
-      start: number;
-      source?: AccountScheduleWrite['source'];
-      mixed: boolean;
-      assistantStep?: number;
-      calls: Map<string, number | null>;
-    }
-  >();
-  ctx.on(
-    'session/event',
-    (session, event) => {
-      if (event.type === 'turn/start') {
-        turns.set(session, {
-          turn: event.data.turn,
-          start: event.seq,
-          mixed: false,
-          calls: new Map(),
-        });
-        return;
-      }
-      const turn = turns.get(session);
-      if (!turn) return;
-      if (event.type === 'turn/end') {
-        turns.delete(session);
-      } else if (event.type === 'user/message') {
-        const { id: messageId, source } = event.data;
-        const input = { messageId, cursor: event.seq };
-        let proof: AccountScheduleWrite['source'] | undefined;
-        if (
-          source.kind === 'user' &&
-          'rpcId' in source &&
-          typeof source.rpcId === 'string' &&
-          source.principal?.kind === 'allrice-d-entry' &&
-          'scopeId' in source.principal &&
-          typeof source.principal.scopeId === 'string'
-        ) {
-          proof = {
-            ...input,
-            kind: 'human',
-            requestId: source.rpcId,
-            scopeId: source.principal.scopeId,
-          };
-        } else if (String(source.kind) === 'schedule') {
-          proof = { ...input, kind: 'schedule' };
-        } else if (source.kind === 'goal') {
-          proof = {
-            ...input,
-            kind: 'goal',
-            goalId: source.goalId,
-            revision: source.revision,
-            round: source.round,
-            turn: turn.turn,
-            turnStart: turn.start,
-          };
-        } else if (
-          ['user', 'agent-message', 'subagent-settled'].includes(source.kind)
-        ) {
-          turn.mixed = true;
-        }
-        if (proof) {
-          if (!turn.source) turn.source = proof;
-          else if (turn.source.kind !== 'schedule' || proof.kind !== 'schedule')
-            turn.mixed = true;
-        }
-      } else if (
-        event.type === 'assistant/message' &&
-        event.data.turn === turn.turn
-      ) {
-        turn.assistantStep = event.data.interrupted
-          ? undefined
-          : event.data.step;
-        turn.calls.clear();
-      } else if (
-        event.type === 'tool/call' &&
-        event.data.turn === turn.turn &&
-        event.data.step === turn.assistantStep &&
-        isScheduleMutation(event.data.name)
-      ) {
-        const { callId } = event.data;
-        turn.calls.set(callId, turn.calls.has(callId) ? null : event.seq);
-      }
-    },
-    { global: true },
-  );
-  ctx.on(
-    'agent/created',
-    async ({ agent }) => {
-      if (agent.session.header.parentSession !== undefined) return undefined;
-      const scoped = new Map<string, ToolDefinition>();
-      definitions.set(agent, scoped);
-      for (const name of scheduleMutations) {
-        const native = admitted().get(name);
-        if (!native || ctx.tools.get(name, agent) !== native) continue;
-        const definition: ToolDefinition = {
-          ...native,
-          execute(args, exec) {
-            const turn = turns.get(agent.session);
-            const source = turn?.source;
-            const callCursor = turn?.calls.get(exec.callId);
-            if (
-              !turn ||
-              !source ||
-              callCursor == null ||
-              exec.agent !== agent ||
-              exec.parent !== undefined
-            )
-              throw Error(unavailable);
-            const wanted =
-              args &&
-              typeof args === 'object' &&
-              'id' in args &&
-              typeof args.id === 'string'
-                ? args.id
-                : undefined;
-            return enqueueScheduleMutation({
-              name,
-              nativeSessionId: agent.id,
-              schedule: { source, callCursor },
-              expectedScheduleId: wanted,
-              writes,
-              signal: exec.signal,
-              assertOccurrence() {
-                if (
-                  turns.get(agent.session) !== turn ||
-                  turn.mixed ||
-                  turn.calls.get(exec.callId) !== callCursor ||
-                  readToolTurn?.(agent.id) !== source.kind ||
-                  ctx.agents.get(agent.id) !== agent ||
-                  agent.status !== 'running' ||
-                  admitted().get(name) !== native ||
-                  ctx.tools.get(name, agent) !== definition
-                )
-                  throw Error(unavailable);
-                if (source.kind === 'goal') {
-                  const goal = ctx.get('goals')?.get(agent);
-                  if (
-                    goal?.activation !== 'armed' ||
-                    goal.id !== source.goalId ||
-                    goal.revision !== source.revision ||
-                    goal.roundsStarted !== source.round
-                  )
-                    throw Error(unavailable);
-                }
-              },
-              execute: (signal) => native.execute(args, { ...exec, signal }),
-            });
-          },
-        };
-        scoped.set(name, definition);
-      }
-      await agent.ctx.plugin({
-        inject: ['tools'],
-        apply(scope) {
-          for (const definition of scoped.values())
-            scope.tools.register(definition);
-        },
-      });
-      return undefined;
-    },
-    { global: true },
-  );
-  return (agent: Agent, name: string) => definitions.get(agent)?.get(name);
-}
-
-function outputTail(limit: number) {
-  let end = 0;
-  let tail = Buffer.alloc(0);
-  return {
-    async read(stream: AsyncIterable<Buffer>) {
-      for await (const chunk of stream) {
-        end += chunk.byteLength;
-        // Don't retain the backing buffer of an unbounded input chunk.
-        tail =
-          chunk.byteLength >= limit
-            ? Buffer.from(chunk.subarray(chunk.byteLength - limit))
-            : Buffer.concat([
-                tail.subarray(
-                  Math.max(0, tail.length + chunk.byteLength - limit),
-                ),
-                chunk,
-              ]);
-      }
-    },
-    readFrom(offset: number) {
-      const base = end - tail.length;
-      return {
-        text: tail.subarray(Math.max(0, offset - base)).toString('utf8'),
-        nextOffset: end,
-        lossy: offset < base,
-      };
-    },
-  };
-}
-
-const maximumOutputBytes = 48 * 1024;
-const maximumForegroundMs = 60_000;
-const shellWorkdirError = (InputError: typeof HarnessError) =>
-  new InputError(
-    'workdir must resolve within the current employee workspace, for example ".". Omit it to use the current directory.',
-    'TOOL_INPUT_INVALID',
-  );
-
-function normalizeShellWorkdir(
-  cwd: string,
-  input: unknown,
-  InputError: typeof HarnessError,
-) {
-  if (typeof input !== 'string' || input.includes('\0'))
-    throw shellWorkdirError(InputError);
-  const parts = input.split('/').filter((part) => part && part !== '.');
-  if (posix.isAbsolute(input)) {
-    const root = cwd.split('/').filter(Boolean);
-    if (!root.every((part, index) => parts[index] === part))
-      throw shellWorkdirError(InputError);
-    parts.splice(0, root.length);
-  }
-  const relative: string[] = [];
-  for (const part of parts) {
-    if (part === '..') {
-      if (!relative.length) throw shellWorkdirError(InputError);
-      relative.pop();
-    } else relative.push(part);
-  }
-  return relative.join('/') || '.';
-}
-
-function quoteShellPath(path: string) {
-  return "'" + path.replaceAll("'", "'\\''") + "'";
-}
-function assertShellTimeout(
-  timeoutMs: unknown,
-  InputError: typeof HarnessError,
-) {
-  if (
-    typeof timeoutMs !== 'number' ||
-    !Number.isFinite(timeoutMs) ||
-    timeoutMs <= 0
-  )
-    throw new InputError(
-      'timeoutMs must be a positive number in milliseconds. Omit it to use the default.',
-      'TOOL_INPUT_INVALID',
-    );
-}
-function assertSupportedShellFields(
-  fields: readonly string[],
-  InputError: typeof HarnessError,
-) {
-  if (fields.length)
-    throw new InputError(
-      `This host does not support the following command fields: ${fields.join(', ')}. Remove them.`,
-      'TOOL_INPUT_UNSUPPORTED',
-    );
-}
-
-/** Live rc.2 ShellExecutor. Every spec is minted for one native ToolRuntime
- * dispatch. Only the A2 broker can start a command. */
-export function createAccountShellExecutor(
-  ShellExecutorBase: ShellExecutorClass,
-  current: AsyncLocalStorage<ShellAuthority>,
-  linux: Pick<AccountGuest, 'run'>,
-  InputError: typeof HarnessError,
-  writes?: AccountEmployeeWriteObservation,
-): CordisPlugin {
-  const resolved = new WeakMap<ShellExecSpec, ShellAuthority>();
-  return class AccountShell extends ShellExecutorBase {
-    override get sandboxMode() {
-      return 'workspace-write' as const;
-    }
-
-    resolve(request: ShellExecRequest): ShellExecSpec {
-      const owner = current.getStore();
-      if (!owner) throw Error(unavailable);
-      owner.signal.throwIfAborted();
-      const mode = request.sandboxPolicy?.mode;
-      if (mode === 'workspace-write' && !writes) throw Error(unavailable);
-      if (mode !== 'workspace-write' && mode !== 'read-only')
-        throw new InputError(
-          'sandboxPolicy.mode: this host supports workspace-write and read-only.',
-          'TOOL_INPUT_UNSUPPORTED',
-        );
-      const timeoutMs = request.timeoutMs ?? maximumForegroundMs;
-      assertShellTimeout(timeoutMs, InputError);
-      if (request.onExpiry !== undefined && request.onExpiry !== 'kill')
-        throw new InputError(
-          'onExpiry: this host only supports "kill". Omit onExpiry to use that policy.',
-          'TOOL_INPUT_UNSUPPORTED',
-        );
-      assertSupportedShellFields(
-        (['env', 'stdin'] as const).filter(
-          (field) => request[field] !== undefined,
-        ),
-        InputError,
-      );
-      const { cwd } = owner.binding;
-      const workdir = posix.resolve(
-        cwd,
-        normalizeShellWorkdir(cwd, request.workdir ?? cwd, InputError),
-      );
-      const requestedOutput = request.stdoutMaxBytes ?? maximumOutputBytes;
-      if (
-        !Number.isSafeInteger(requestedOutput) ||
-        requestedOutput <= 0 ||
-        requestedOutput > maximumOutputBytes
-      )
-        throw new InputError(
-          `stdoutMaxBytes must be an integer from 1 to ${maximumOutputBytes}. Omit it to use the default.`,
-          'TOOL_INPUT_INVALID',
-        );
-      const spec = Object.freeze({
-        command: request.command,
-        workdir,
-        timeoutMs: Math.min(timeoutMs, maximumForegroundMs),
-        onExpiry: 'kill' as const,
-        stdoutMaxBytes: requestedOutput,
-        signal: request.signal,
-        sandboxPolicy: request.sandboxPolicy,
-      });
-      resolved.set(spec, owner);
-      return spec;
-    }
-
-    async execute(spec: ShellExecSpec): Promise<ShellExecution> {
-      const owner = current.getStore();
-      if (!owner || resolved.get(spec) !== owner) throw Error(unavailable);
-      resolved.delete(spec);
-      const stop = new AbortController();
-      const deadline = new AbortController();
-      const timedOut = Error('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_TIMEOUT');
-      const signal = AbortSignal.any([
-        owner.signal,
-        stop.signal,
-        deadline.signal,
-        ...(spec.signal ? [spec.signal] : []),
-      ]);
-      signal.throwIfAborted();
-      const mode = spec.sandboxPolicy!.mode;
-      if (mode === 'workspace-write' && !writes) throw Error(unavailable);
-      const operationId = mode === 'workspace-write' ? randomUUID() : undefined;
-      const timer = setTimeout(() => deadline.abort(timedOut), spec.timeoutMs);
-      const stdout = outputTail(spec.stdoutMaxBytes);
-      const stderr = outputTail(maximumOutputBytes);
-      const sandbox = { mode, denied: false };
-      let exitCode: ShellExecution['exitCode'] = null;
-      let exitSignal: ShellExecution['signal'] = null;
-      let status: ShellExecution['status'] = 'running';
-      const { cwd, nativeSessionId } = owner.binding;
-      const finish = operationId
-        ? () => writes!.finish(nativeSessionId, operationId)
-        : undefined;
-      let execution;
-      try {
-        // Resolve symlinks in the A2 namespace and run from that same open
-        // directory. Checking a path in a separate process would leave a race.
-        const command =
-          spec.workdir === cwd
-            ? spec.command
-            : `cd -P -- ${quoteShellPath(spec.workdir)} || exit $?\n` +
-              `case "$PWD" in ${quoteShellPath(cwd)}|${quoteShellPath(cwd)}/*) ;; *) printf '%s\\n' 'workdir is outside the employee workspace' >&2; exit 1;; esac\n` +
-              spec.command;
-        if (operationId) {
-          let acknowledged = false;
-          try {
-            await writes!.register(nativeSessionId, operationId, signal);
-            acknowledged = true;
-            // A2 registration is the current write fence. Check withdrawal
-            // after its acknowledgement, just before entering the executor.
-            signal.throwIfAborted();
-          } catch (error) {
-            if (writes!.discard)
-              await writes!.discard(nativeSessionId, operationId);
-            else if (acknowledged) await finish?.();
-            throw error;
-          }
-        }
-        signal.throwIfAborted();
-        execution = await linux.run(
-          nativeSessionId,
-          {
-            entry: 'shell',
-            command,
-            readOnly: mode === 'read-only',
-          },
-          signal,
-          finish,
-        );
-      } catch (error) {
-        clearTimeout(timer);
-        throw Error(unavailable, { cause: error });
-      }
-      const result = (async (): Promise<ShellRunResult> => {
-        try {
-          // A2 has written its startup byte before returning the execution.
-          // Foreground Bash accepts no caller input, so send EOF before joining.
-          execution.stdin.end();
-          const [exit, out, err] = await Promise.allSettled([
-            execution.done.then(async (receipt) => {
-              // A positive A2 join includes namespace, stream and directory
-              // cleanup. The operation still needs its receipt on caller abort.
-              await finish?.();
-              return receipt;
-            }),
-            stdout.read(execution.stdout),
-            stderr.read(execution.stderr),
-          ]);
-          // A failure to join the actual namespace must never read as a valid
-          // tool result, even when cancellation or timeout happened first.
-          if (exit.status === 'rejected') throw exit.reason;
-          if (!signal.aborted) {
-            if (out.status === 'rejected') throw out.reason;
-            if (err.status === 'rejected') throw err.reason;
-          }
-          ({ code: exitCode, signal: exitSignal } = exit.value);
-          status =
-            signal.aborted || exit.value.revoked || exitSignal
-              ? 'killed'
-              : 'completed';
-          const output = (reader: typeof stdout) => {
-            const data = reader.readFrom(0);
-            return { text: data.text, truncated: data.lossy };
-          };
-          return {
-            exitCode,
-            signal: exitSignal,
-            aborted: signal.aborted && signal.reason !== timedOut,
-            timedOut: signal.aborted && signal.reason === timedOut,
-            timeoutMs: spec.timeoutMs,
-            stdout: output(stdout),
-            stderr: output(stderr),
-            sandbox,
-          };
-        } catch (error) {
-          status = 'killed';
-          throw Error(unavailable, { cause: error });
-        } finally {
-          clearTimeout(timer);
-        }
-      })();
-      const done = result.then(
-        () => {},
-        () => {},
-      );
-      let stdoutOffset = 0;
-      let stderrOffset = 0;
-      return {
-        get status() {
-          return status;
-        },
-        get exitCode() {
-          return exitCode;
-        },
-        get signal() {
-          return exitSignal;
-        },
-        sandbox,
-        observed: { stdout, stderr },
-        readOutput() {
-          const out = stdout.readFrom(stdoutOffset);
-          const err = stderr.readFrom(stderrOffset);
-          stdoutOffset = out.nextOffset;
-          stderrOffset = err.nextOffset;
-          return {
-            delta: out.text + (err.text ? '\n[stderr]\n' + err.text : ''),
-            lossy: out.lossy || err.lossy,
-          };
-        },
-        kill() {
-          if (status !== 'running' || signal.aborted) return false;
-          stop.abort();
-          return true;
-        },
-        done,
-        result: () => result,
-      };
-    }
-  };
-}
-
-type ReadCurrent = (
-  agent: Agent,
-  signal: AbortSignal,
-) => Promise<{ binding: DEntryEmployeeSessionBinding; revoked: AbortSignal }>;
-
-const renewAfterMs = 1_000;
-const authorityLeaseMs = 2_000;
-
-export async function superviseToolAuthority(
-  assertCurrent: () => Promise<void>,
-  checkedAt: number,
-  signal: AbortSignal,
-  retiring: AbortController,
-  updateExpiry?: (expiresAt: number) => void,
-) {
-  try {
-    while (!signal.aborted) {
-      // Count from the start of the previous read. A slow response cannot
-      // extend the lease, and a hung renewal still stops the execution.
-      const expiresAt = checkedAt + authorityLeaseMs;
-      updateExpiry?.(expiresAt);
-      if (performance.now() >= expiresAt) throw Error(unavailable);
-      const expiry = setTimeout(
-        () => retiring.abort(Error(unavailable)),
-        Math.max(0, expiresAt - performance.now()),
-      ).unref();
-      try {
-        await delay(
-          Math.max(0, checkedAt + renewAfterMs - performance.now()),
-          undefined,
-          { signal, ref: false },
-        );
-        checkedAt = performance.now();
-        if (checkedAt >= expiresAt) throw Error(unavailable);
-        await assertCurrent();
-        if (performance.now() >= expiresAt) throw Error(unavailable);
-      } finally {
-        clearTimeout(expiry);
-      }
-    }
-  } catch (cause) {
-    if (!signal.aborted) retiring.abort(Error(unavailable, { cause }));
-  }
-}
-
-/** Only the sealed account plugin can admit definitions. Check object identity
- * at both native guard and dispatch, and abort a call if a layer shadows its
- * definition while an around-dispatch policy is yielding. */
-function matchesSchema(schema: ToolSchema, definition: ToolSchema) {
-  return (
-    schema.name === definition.name &&
-    schema.description === definition.description &&
-    (schema.deferLoading === true) === (definition.deferLoading === true) &&
-    isDeepStrictEqual(schema.parameters, definition.parameters)
-  );
-}
-
-// rc.2 system messages retain whole rendered prompts without section names.
-// Match the complete stock Team policy (with and without interrupt) only in
-// model system input. The journal and user-authored messages are untouched.
-const teamPolicyDigests = new Set([
-  '037bf24c517d841f5f0b8d33498a88b20486e112c635f1fbb58ec02daa62c756',
-  '5bd4afc3ff159a0c3ea7b39e800215b5f3f1be3d5151e19f9729aad363b78580',
-]);
-
-function withoutTeamPolicy(text: string) {
-  const start = 'Agent Teams is available in this session';
-  if (!text.includes(start)) return text;
-  const sections = text.split('\n\n');
-  for (let i = sections.length - 4; i >= 0; i--) {
-    if (sections[i] !== start) continue;
-    const candidate = sections.slice(i, i + 4).join('\n\n');
-    if (
-      teamPolicyDigests.has(
-        createHash('sha256').update(candidate).digest('hex'),
-      )
-    )
-      sections.splice(i, 4);
-  }
-  return sections.join('\n\n');
-}
-
-function withoutSubagentPolicy(text: string) {
-  return text.replaceAll(
-    'Start independent delegations with `subagent` together in one assistant message and continue useful work while they run.',
-    '',
-  );
-}
-
-function projectModelToolPolicy(
-  request: GenerateOptions,
-  stockTeam: boolean,
-  canSpawn: boolean,
-): GenerateOptions {
-  if (stockTeam && canSpawn) return request;
-  const project = (text: string) => {
-    const team = stockTeam ? text : withoutTeamPolicy(text);
-    return canSpawn ? team : withoutSubagentPolicy(team);
-  };
-  const messages = request.messages.flatMap(
-    (message): GenerateOptions['messages'] => {
-      if (message.role !== 'system') return [message];
-      const content = message.content.flatMap<ContentBlock>((block) => {
-        if (block.type !== 'text') return [block];
-        const text = project(block.text);
-        if (text === block.text) return [block];
-        return text ? [{ ...block, text }] : [];
-      });
-      if (
-        content.length === message.content.length &&
-        content.every((block, i) => block === message.content[i])
-      )
-        return [message];
-      return content.length ? [{ ...message, content }] : [];
-    },
-  );
-  const changed =
-    messages.length !== request.messages.length ||
-    messages.some((message, i) => message !== request.messages[i]);
-  const system = request.system && project(request.system);
-  if (!changed && system === request.system) return request;
-  return {
-    ...request,
-    ...(changed && { messages }),
-    ...(system !== undefined && system !== request.system && { system }),
-  };
-}
-
-function projectTeamModelRequest(
-  request: GenerateOptions,
-  active: readonly ToolSchema[],
-  join: typeof joinContextSections,
-  subagent: readonly ToolSchema[] = [],
-  teamHistory?: {
-    journal: AccountTeamHistory;
-    current: AccountHistoryClaims;
-    activeReturn?: AccountHistoryClaims;
-    restoreNotice?: {
-      notice: ActiveAccountTeamReturn['notice'];
-      checkpoint: string;
-    };
-    allowsReturnHistory: (revision: number | undefined) => boolean;
-    omitTeamHistory: boolean;
-    excludedTeamHistory?: AccountTeamHistoryExclusion;
-  },
-) {
-  const keep = ({ name }: ToolSchema) =>
-    !isAccountAntCollabTool(name) && !isSubagentTool(name);
-  const stockTeamActive = active.some(
-    ({ name }) => name !== DEntryDelegationToolName,
-  );
-  const hasTeamIdentity = (message: GenerateOptions['messages'][number]) =>
-    message.role === 'user' &&
-    message.source?.kind === 'runtime-context' &&
-    message.source.form === 'snapshot' &&
-    message.source.sections.some(({ name }) => name === 'team:identity');
-  const latestContext = stockTeamActive
-    ? request.messages.findLast(hasTeamIdentity)
-    : undefined;
-  const showSubagentDepth = subagent.some(({ name }) => name === 'subagent');
-  const removedUpdates = new Set<string>();
-  const removedCalls = new Map<string, Set<string>>();
-  let latestRemovedCalls: Set<string> | undefined;
-  const restore = teamHistory?.restoreNotice;
-  const input = restore
-    ? request.messages.flatMap((message) =>
-        message.id === restore.checkpoint
-          ? [message, restore.notice]
-          : [message],
-      )
-    : request.messages;
-  const messages = input.flatMap((message): GenerateOptions['messages'] => {
-    if (teamHistory) {
-      const {
-        journal,
-        current,
-        activeReturn,
-        allowsReturnHistory,
-        omitTeamHistory,
-        excludedTeamHistory,
-      } = teamHistory;
-      const source = journal.message(message.id);
-      function permits(source: AccountHistorySource, callId?: string) {
-        return (
-          source !== false &&
-          (!source?.teamEpoch ||
-            (!omitTeamHistory &&
-              source.teamEpoch === current.teamEpoch &&
-              !source.teamSubjects?.some(
-                (id) =>
-                  (excludedTeamHistory?.allSubjects
-                    ? !excludedTeamHistory.verifiedSubjects?.includes(id)
-                    : excludedTeamHistory?.subjects.includes(id)) &&
-                  !journal.freshRoster(message.id, id, callId),
-              ) &&
-              !source.teamReturns?.some(({ runId }) =>
-                excludedTeamHistory?.allReturns
-                  ? !excludedTeamHistory.verifiedReturns?.includes(runId)
-                  : excludedTeamHistory?.returns.includes(runId),
-              ) &&
-              (source.teamReturns?.every(({ preferenceRevision }) =>
-                allowsReturnHistory(preferenceRevision),
-              ) ??
-                true)) ||
-            (source.teamEpoch === activeReturn?.teamEpoch &&
-              !source.teamSubjects?.length &&
-              isDeepStrictEqual(
-                source.teamReturns,
-                activeReturn.teamReturns,
-              ))) &&
-          (!source?.subagentEpoch ||
-            source.subagentEpoch === current.subagentEpoch)
-        );
-      }
-      const blocked = !permits(source);
-      if (message.role === 'assistant') {
-        const removed = new Set<string>();
-        latestRemovedCalls = removed;
-        if (message.id !== undefined) removedCalls.set(message.id, removed);
-        for (const block of message.content) {
-          if (block.type !== 'tool-call') continue;
-          const grant = journal.call(message.id, block.id);
-          if (
-            blocked ||
-            ((isAccountAntCollabTool(block.name) ||
-              isSubagentTool(block.name)) &&
-              (grant === undefined || !permits(grant, block.id)))
-          )
-            removed.add(block.id);
-        }
-        // A native tool result exposes the provider ID. If two blocks
-        // share a removed ID, retain neither call so they stay paired.
-        const content = message.content.filter((block) =>
-          block.type === 'tool-call' ? !removed.has(block.id) : !blocked,
-        );
-        if (content.length !== message.content.length) {
-          const { provider, model } = message.source;
-          return content.length
-            ? [
-                {
-                  ...message,
-                  content,
-                  source: { kind: 'model' as const, provider, model },
-                },
-              ]
-            : [];
-        }
-        return [message];
-      }
-      if (message.role === 'tool') {
-        const owner = journal.resultOwner(message.id);
-        if (
-          (owner ? removedCalls.get(owner) : latestRemovedCalls)?.has(
-            message.toolCallId,
-          )
-        )
-          return [];
-      }
-      if (blocked) return [];
-    }
-    if (
-      message.role === 'user' &&
-      message.id !== undefined &&
-      message.source?.kind === 'runtime-context' &&
-      message.source.form === 'snapshot'
-    ) {
-      const source = message.source;
-      const sections = source.sections.filter(
-        ({ name }) =>
-          (message === latestContext || name !== 'team:identity') &&
-          (showSubagentDepth || name !== 'tool:subagent:depth'),
-      );
-      if (sections.length === source.sections.length) return [message];
-      return sections.length
-        ? [
-            {
-              ...message,
-              source: { ...source, sections },
-              content: [{ type: 'text', text: join(sections) }],
-            },
-          ]
-        : [];
-    }
-    if (message.role !== 'developer' || message.source.kind !== 'tool-registry')
-      return [message];
-    const content = message.content.filter(
-      (block) =>
-        (block.type !== 'tool-addition' && block.type !== 'tool-removal') ||
-        (!isAccountAntCollabTool(block.toolName) &&
-          !isSubagentTool(block.toolName)),
-    );
-    if (!content.length) removedUpdates.add(message.id);
-    return content.length ? [{ ...message, content }] : [];
-  });
-  function disclosedHistory(finalMessages: GenerateOptions['messages']) {
-    if (!teamHistory) return {};
-    let used: AccountHistoryClaims | undefined;
-    for (const message of finalMessages) {
-      let source = teamHistory.journal.message(message.id);
-      if (
-        latestContext &&
-        (message === latestContext ||
-          (message.id !== undefined && message.id === latestContext.id)) &&
-        teamHistory.current.teamEpoch &&
-        hasTeamIdentity(message)
-      )
-        source = combineAccountHistory(source, {
-          teamEpoch: teamHistory.current.teamEpoch,
-        });
-      const combined = combineAccountHistory(used, source);
-      if (combined === false) throw Error(unavailable);
-      used = combined;
-    }
-    return used ?? {};
-  }
-  const used = disclosedHistory(messages);
-  const history = request.toolHistory;
-  return {
-    used,
-    disclosedHistory(finalMessages: GenerateOptions['messages']) {
-      return finalMessages === messages
-        ? used
-        : disclosedHistory(finalMessages);
-    },
-    request: {
-      ...request,
-      messages,
-      ...(request.tools && {
-        tools: [...request.tools.filter(keep), ...active, ...subagent],
-      }),
-      ...(history && {
-        toolHistory: {
-          tools: [...history.tools.filter(keep), ...active, ...subagent],
-          updates: history.updates
-            .filter(({ messageId }) => !removedUpdates.has(messageId))
-            .map((update) => ({
-              ...update,
-              additions: update.additions.filter(keep),
-            })),
-        },
-      }),
-    },
-  };
-}
-
 type ToolAssemblyContext = NonNullable<
   Parameters<Context['systemPrompt']['assemble']>[0]
 >;
-const vocationalAssemblyReadMs = 1_200;
 type AssemblyReads = {
   assemblyReadSignal?(context: ToolAssemblyContext): AbortSignal | undefined;
   preparedTeamIntent?(
@@ -1363,6 +178,7 @@ export function installAccountEmployeeToolGuard(
   options?: {
     admitted: () => ReadonlyMap<string, ToolDefinition>;
     brandMedia?: ReturnType<typeof createAccountBrandMedia>;
+    readMaterialHistory?: ReadMaterialHistory;
     readToolTurn?(sessionId: string): AccountToolTurn;
     goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
     delegationDepthOf(agent: Agent): number;
@@ -1432,61 +248,46 @@ export function installAccountEmployeeToolGuard(
       ? scheduleDefinition(agent, name)
       : options?.admitted().get(name);
   }
-  function publishedHumanSchemas(agent: Agent) {
-    return (
-      agent.session.requestHeader()?.tools?.filter((schema) => {
-        if (!requiresHumanAccountInput(schema.name)) return false;
-        const definition = ctx.tools.get(schema.name, agent);
-        return (
-          definition &&
-          (definition === managedDefinition(agent, schema.name) ||
-            definition ===
-              options?.vocational?.definition(agent, schema.name)) &&
-          matchesSchema(schema, definition)
-        );
-      }) ?? []
+  const publishedHumanSchemas = (agent: Agent) =>
+    readPublishedHumanSchemas(
+      ctx,
+      agent,
+      (name, definition) =>
+        definition === managedDefinition(agent, name) ||
+        definition === options?.vocational?.definition(agent, name),
     );
-  }
   // The sealed Goal bridge mounts get_goal only for an admitted Goal round.
   // A generated Goal round has no human Team prompt receipt.
   function goalRound(agent: Agent) {
     return options?.goalDefinition?.(agent, 'get_goal') !== undefined;
   }
   function toolVisibility(agent: Agent | undefined, sessionId = agent?.id) {
-    const turn = sessionId ? options?.readToolTurn?.(sessionId) : undefined;
-    const automated =
-      isAutomatedToolTurn(turn) || Boolean(agent && goalRound(agent));
-    const aiRoot = Boolean(agent && options?.brandMedia?.isAiRoot(agent));
-    return {
-      turn,
-      automated,
-      aiRoot,
-      human:
-        !automated && !aiRoot && (!options?.readToolTurn || turn === 'human'),
-    };
+    return classifyAccountToolTurn(
+      sessionId ? options?.readToolTurn?.(sessionId) : undefined,
+      Boolean(agent && goalRound(agent)),
+      Boolean(agent && options?.brandMedia?.isAiRoot(agent)),
+      options?.readToolTurn === undefined,
+    );
   }
   function activeVocationalReturn(agent: Agent) {
     const returning = options?.teamReturnHistory?.(agent);
     if (!returning) return;
     const visibility = toolVisibility(agent);
-    if (
-      agent.session.header.parentSession === undefined &&
-      options?.delegationDepthOf(agent) === 0 &&
-      !visibility.aiRoot &&
-      visibility.turn === 'other'
-    )
-      return returning;
-  }
-
-  function returnAllowsTool(agent: Agent, name: string) {
-    return (
-      isTeamReturnVocationalToolName(name) &&
-      activeVocationalReturn(agent) !== undefined &&
-      options?.vocational?.definition(agent, name) !== undefined &&
-      options.vocational.definition(agent, name) === ctx.tools.get(name, agent)
+    return resolveVocationalReturn(
+      agent,
+      returning,
+      options?.delegationDepthOf(agent),
+      visibility,
     );
   }
-
+  const returnAllowsTool = (agent: Agent, name: string) =>
+    permitsReturnTool(
+      ctx,
+      agent,
+      name,
+      () => activeVocationalReturn(agent),
+      options?.vocational,
+    );
   function permitsAccountInput(agent: Agent, name: string) {
     return (
       !requiresHumanAccountInput(name) ||
@@ -1504,34 +305,28 @@ export function installAccountEmployeeToolGuard(
       return undefined;
     return subagents.definitions.get(name);
   }
+  const toolPolicy = options && {
+    definition: managedDefinition,
+    goal: options.goalDefinition,
+    goalRound,
+    depth: (agent: Agent) => options.delegationDepthOf(agent),
+    permitsInput: permitsAccountInput,
+    vocational: options.vocational,
+    brandMedia: options.brandMedia,
+    hasTeamReturn: (agent: Agent) =>
+      options.teamReturnHistory?.(agent) !== undefined,
+    subagent: ordinarySubagentDefinition,
+    team: options.antCollab,
+  };
   function approved(agent: ToolExecution['agent'], name: string) {
-    if (!options || !agent) return null;
-    if (options.brandMedia && !options.brandMedia.permitsTool(agent, name))
-      return null;
-    if (!permitsAccountInput(agent, name)) return null;
-    if (requiresRootAgent(name) && options.delegationDepthOf(agent) > 0)
-      return null;
-    const definition = ctx.tools.get(name, agent);
-    if (!definition) return null;
-    if (
-      managedDefinition(agent, name) === definition ||
-      options.goalDefinition?.(agent, name) === definition ||
-      (!goalRound(agent) &&
-        options.delegationDepthOf(agent) === 0 &&
-        options.vocational?.definition(agent, name) === definition) ||
-      options.brandMedia?.definition(agent, name) === definition
-    )
-      return { agent, definition, ant: false, subagent: false };
-    if (options.teamReturnHistory?.(agent)) return null;
-    if (ordinarySubagentDefinition(agent, name) === definition)
-      return { agent, definition, ant: false, subagent: true };
-    if (
-      goalRound(agent) ||
-      options.antCollab?.definition(agent, name) !== definition
-    )
-      return null;
-    return { agent, definition, ant: true, subagent: false };
+    return agent && toolPolicy
+      ? selectAccountTool(ctx, agent, name, toolPolicy)
+      : null;
   }
+  const protectedMaterialDispatches = new WeakMap<AbortSignal, Agent>();
+  const hasProtectedContext = (agent: Agent, signal: AbortSignal) =>
+    protectedMaterialDispatches.get(signal) === agent ||
+    options?.brandMedia?.hasProtectedContext(agent, signal) === true;
   function noteGuardDenial(exec: ToolExecution) {
     const { agent, name, signal } = exec;
     if (
@@ -1544,7 +339,7 @@ export function installAccountEmployeeToolGuard(
         allowCatalogRefusal: Boolean(
           agent &&
           toolVisibility(agent).human &&
-          !options?.brandMedia?.hasProtectedContext(agent, signal),
+          !hasProtectedContext(agent, signal),
         ),
       });
     }
@@ -2080,23 +875,14 @@ export function installAccountEmployeeToolGuard(
         options.vocational &&
         options.delegationDepthOf(agent) === 0
       ) {
-        const caller = readSignal ?? active;
-        const prepared = returningVocational
-          ? 'projection'
-          : options.preparedVocational?.(context);
-        // A negotiated projection fallback uses the cancellable short reader.
-        // Standalone assembly and live disclosure keep their original budget.
-        const reading =
-          prepared === 'projection'
-            ? AbortSignal.any([
-                caller,
-                AbortSignal.timeout(vocationalAssemblyReadMs),
-              ])
-            : caller;
-        await options.vocational.refresh(agent, reading, prepared).catch(() => {
-          caller.throwIfAborted();
-          return false;
-        });
+        await refreshVocationalPolicy(
+          options.vocational,
+          agent,
+          readSignal ?? active,
+          returningVocational
+            ? 'projection'
+            : options.preparedVocational?.(context),
+        );
       }
       let leaseUnconfirmed = carriedPrompt?.leaseUnconfirmed ?? false;
       let fallbackTeam: TeamProjection | undefined =
@@ -2683,116 +1469,7 @@ export function installAccountEmployeeToolGuard(
       { prepend: true },
     );
   }
-  async function projectCatalogLabels(
-    agent: Agent,
-    assistant: AssistantMessage | undefined,
-    rows: ToolExecutionSuccess['value'][],
-    epoch: string,
-    signal: AbortSignal,
-  ) {
-    const origin = await readTeamHistory!(agent.id, agent.session, signal);
-    const current = combineAccountHistory(origin.message(assistant?.id), {
-      subagentEpoch: epoch,
-    });
-    return Promise.all(
-      rows.map(async (row) => {
-        if (
-          !row ||
-          typeof row !== 'object' ||
-          !('kind' in row) ||
-          row.kind !== 'child' ||
-          !('id' in row) ||
-          typeof row.id !== 'string' ||
-          !('label' in row) ||
-          typeof row.label !== 'string'
-        )
-          return row;
-        const parent =
-          'parent' in row && typeof row.parent === 'string'
-            ? (row.parent as SessionId)
-            : agent.id;
-        const catalog =
-          parent === agent.id
-            ? origin
-            : await readTeamHistory!(
-                parent,
-                ctx.agents.get(parent)?.session,
-                signal,
-              ).catch(() => {
-                signal.throwIfAborted();
-                return undefined;
-              });
-        if (
-          catalog &&
-          accountHistoryCovers(current, catalog.labelSource(row.id, row.label))
-        )
-          return row;
-        return { ...row, label: '子智能体' };
-      }),
-    );
-  }
-
-  type PendingPresentPostExecute = {
-    agent: Agent;
-    joined: AbortController;
-    supervision: Promise<void> | undefined;
-    retiring: AbortController;
-    unwatch: () => void;
-    detachAbort: () => void;
-  };
-  const pendingPresentPostExecute = new Map<
-    ToolExecution['token'],
-    PendingPresentPostExecute
-  >();
-  const retiringPresentSupervisions = new Set<Promise<void>>();
-  let disposed = false;
-  const finishPresentPostExecute = (token: ToolExecution['token']) => {
-    const handoff = pendingPresentPostExecute.get(token);
-    if (!handoff) return Promise.resolve();
-    pendingPresentPostExecute.delete(token);
-    // Synchronously detach and abort retiring/joined before awaiting supervision
-    // so parked delivery offers fail closed immediately on dispose/abort/result.
-    handoff.detachAbort();
-    handoff.retiring.abort();
-    handoff.joined.abort();
-    handoff.unwatch();
-    const join = Promise.resolve(handoff.supervision).finally(() => {
-      retiringPresentSupervisions.delete(join);
-    });
-    retiringPresentSupervisions.add(join);
-    return join;
-  };
-  ctx.on('tools/post-execute', async (exec, _result, next) => {
-    if (exec.name !== 'present') return next();
-    const handoff = pendingPresentPostExecute.get(exec.token);
-    if (!handoff) return next();
-    try {
-      return await next();
-    } finally {
-      await finishPresentPostExecute(exec.token);
-      await handoff.supervision;
-    }
-  });
-  ctx.on('tools/result', (exec) => {
-    if (exec.name !== 'present') return;
-    void finishPresentPostExecute(exec.token);
-  });
-  ctx.on(
-    'agent/disposed',
-    ({ agent }) => {
-      for (const [token, handoff] of [...pendingPresentPostExecute]) {
-        if (handoff.agent === agent) void finishPresentPostExecute(token);
-      }
-    },
-    { global: true },
-  );
-  ctx.effect(() => async () => {
-    disposed = true;
-    await Promise.all([
-      ...[...pendingPresentPostExecute.keys()].map(finishPresentPostExecute),
-      ...retiringPresentSupervisions,
-    ]);
-  });
+  const presentDelivery = installPresentDelivery(ctx);
 
   function committedAssistant(
     exec: ToolDispatchExecution,
@@ -2852,9 +1529,17 @@ export function installAccountEmployeeToolGuard(
     const committed = committedAssistant(exec, assistant);
     if (
       ((isAccountAntCollabTool(exec.name) || isSubagentTool(exec.name)) &&
-        options.brandMedia?.hasProtectedContext(access.agent, previous)) ||
+        hasProtectedContext(access.agent, previous)) ||
       (canTransferProtectedReply(exec.name) &&
-        options.brandMedia?.blocksProtectedTransfer(access.agent, previous))
+        (protectedMaterialDispatches.get(previous) === access.agent ||
+          options.brandMedia?.blocksProtectedTransfer(
+            access.agent,
+            previous,
+          ))) ||
+      (requiresHumanAccountInput(exec.name) &&
+        options.vocational?.definition(access.agent, exec.name) ===
+          access.definition &&
+        protectedMaterialDispatches.get(previous) === access.agent)
     ) {
       failures?.noteDenied(exec);
       throw Error(unavailable);
@@ -3116,7 +1801,9 @@ export function installAccountEmployeeToolGuard(
         ) {
           const nativeRows = result.value;
           const teamRows = readTeamHistory
-            ? await projectCatalogLabels(
+            ? await projectSubagentLabels(
+                ctx,
+                readTeamHistory!,
                 access.agent,
                 assistant,
                 nativeRows,
@@ -3180,7 +1867,7 @@ export function installAccountEmployeeToolGuard(
         exec.name === 'present' &&
         !result.isError &&
         !active.aborted &&
-        !disposed
+        !presentDelivery.disposed
       ) {
         // Keep the guard's retiring signal and authority supervision alive
         // across tools/execute -> tools/post-execute so observeNativeDeliveries
@@ -3188,10 +1875,10 @@ export function installAccountEmployeeToolGuard(
         // mid-delivery revocation still aborts the pending offer immediately.
         handoffToPostExecute = true;
         const onActiveAbort = () => {
-          void finishPresentPostExecute(exec.token);
+          void presentDelivery.finish(exec.token);
         };
         active.addEventListener('abort', onActiveAbort, { once: true });
-        pendingPresentPostExecute.set(exec.token, {
+        presentDelivery.track(exec.token, {
           agent: access.agent,
           joined,
           supervision,
@@ -3200,7 +1887,7 @@ export function installAccountEmployeeToolGuard(
           detachAbort: () => active.removeEventListener('abort', onActiveAbort),
         });
         if (active.aborted) {
-          void finishPresentPostExecute(exec.token);
+          void presentDelivery.finish(exec.token);
         }
       }
       return result;
@@ -3222,6 +1909,11 @@ export function installAccountEmployeeToolGuard(
       signal: AbortSignal,
     ) => Promise<boolean>,
     nativeSubagent?: SubagentModelOrigin,
+    input?: {
+      personalMemoryInput?: string;
+      automationInputId?: string;
+      signal: AbortSignal;
+    },
   ) {
     const join = options.joinContextSections;
     const agent = request.sessionId
@@ -3249,7 +1941,11 @@ export function installAccountEmployeeToolGuard(
       session?.snapshotEvents?.() ??
       (request.sessionId &&
       request.messages.some(
-        ({ role }) => role === 'assistant' || role === 'tool',
+        ({ role, source }) =>
+          role === 'assistant' ||
+          role === 'tool' ||
+          source?.kind === 'compact-checkpoint' ||
+          source?.kind === 'agent-message',
       )
         ? (
             await ctx
@@ -3257,6 +1953,35 @@ export function installAccountEmployeeToolGuard(
               ?.inspect(request.sessionId, signal)
           )?.events
         : undefined);
+    if (request.signal) protectedMaterialDispatches.delete(request.signal);
+    const projectHistory =
+      !options.brandMedia && input && options.joinContextSections
+        ? (outgoing: GenerateOptions) =>
+            projectOfflineAccountHistory({
+              original,
+              request: outgoing,
+              events,
+              acceptsMemory: Boolean(
+                !outgoing.purpose &&
+                agent &&
+                agent.id === outgoing.sessionId &&
+                agent.session.header.parentSession === undefined &&
+                !input.automationInputId &&
+                !special &&
+                turn !== 'mixed' &&
+                hasPersonalMemoryInput(
+                  original.messages,
+                  agent,
+                  input.personalMemoryInput,
+                ),
+              ),
+              reader: visibility.human
+                ? options.readMaterialHistory
+                : undefined,
+              join: options.joinContextSections!,
+              signal: input.signal,
+            })
+        : undefined;
     const readTeamReturn = options.teamReturnHistory;
     const teamReturn =
       !special && !request.purpose && agent
@@ -3280,24 +2005,10 @@ export function installAccountEmployeeToolGuard(
         : [],
     );
     const allowsVocational = (name: string) => offeredReturnTools.has(name);
-    const returnReplies = new Set<string>();
-    if (vocationalReturn && events) {
-      let turnNumber: number | undefined;
-      let returnTurn: number | undefined;
-      for (const event of events) {
-        if (event.type === 'turn/start') turnNumber = event.data.turn;
-        if (
-          event.type === 'user/message' &&
-          event.data.id === vocationalReturn.notice.id
-        )
-          returnTurn = turnNumber;
-        if (
-          event.type === 'assistant/message' &&
-          event.data.turn === returnTurn
-        )
-          returnReplies.add(event.data.message.id);
-      }
-    }
+    const returnReplies =
+      vocationalReturn && events
+        ? readVocationalReturnReplies(events, vocationalReturn.notice.id)
+        : new Set<string>();
     let toolFeedback: readonly string[] | undefined;
     if (events)
       request = redactAccountToolDenials(
@@ -3377,7 +2088,7 @@ export function installAccountEmployeeToolGuard(
     if (!join || (!options.antCollab && !options.subagents))
       return request === original && !agent
         ? undefined
-        : { request, completeRequest };
+        : { request, completeRequest, projectHistory };
     if (request.signal && !request.purpose)
       subagentDispatches.delete(request.signal);
     const dispatch =
@@ -3906,14 +2617,21 @@ export function installAccountEmployeeToolGuard(
     return {
       request: projected.request,
       completeRequest,
+      projectHistory,
       finalize(final: GenerateOptions) {
         const brandMediaGrant = brandMediaHistoryGrants.get(final);
-        let appendBrandMediaMemory: ((digest: string) => void) | undefined;
+        let appendPersonalMemory:
+          | ((
+              digest: string | undefined,
+              currentMaterial?: readonly ModelSourceHistoryProof[],
+            ) => void)
+          | undefined;
         const brandHistoryProjected = projectedBrandRequests.has(final);
         if (
           agent &&
           request.signal &&
-          options.brandMedia?.hasProtectedContext(agent, request.signal)
+          (hasProtectedContext(agent, request.signal) ||
+            (projectHistory && Boolean(brandMediaGrant?.history.length)))
         ) {
           const keep = ({ name }: ToolSchema) =>
             !isAccountAntCollabTool(name) && !isSubagentTool(name);
@@ -4183,6 +2901,8 @@ export function installAccountEmployeeToolGuard(
           }),
           recordDispatch() {
             if (request.signal && !request.purpose) {
+              if (agent && projectHistory && brandMediaGrant?.history.length)
+                protectedMaterialDispatches.set(request.signal, agent);
               if (active && finalTeam?.length)
                 offeredTeamTools.set(request.signal, {
                   ...active,
@@ -4201,6 +2921,8 @@ export function installAccountEmployeeToolGuard(
               protectedKinds.push(protectGoalHistory ? 'goal' : 'human-tools');
             }
             if (brandHistoryProjected) protectedKinds.push('brand-media');
+            if (projectHistory && request.purpose === 'compaction')
+              protectedKinds.push('personal-memory');
             const brandCompaction =
               brandHistoryProjected && request.purpose === 'compaction';
             const recordDisclosure =
@@ -4252,20 +2974,27 @@ export function installAccountEmployeeToolGuard(
               if (recordsHistory)
                 options.appendAccountHistory?.(session, proved);
               if (record.phase === 'assistant' && recordsMemory)
-                appendBrandMediaMemory = (modelMemoryDigest) => {
+                appendPersonalMemory = (modelMemoryDigest, currentMaterial) => {
                   const stamped = {
                     ...proved,
                     disclosurePolicy: accountDisclosurePolicy,
                     modelMemoryDigest,
+                    ...(currentMaterial !== undefined && {
+                      currentMaterialHistory: {
+                        sessionId: session.id,
+                        history: currentMaterial,
+                      },
+                    }),
                   } as const;
                   options.appendAccountHistory?.(session, stamped);
-                  appendBrandMediaMemory = undefined;
+                  appendPersonalMemory = undefined;
                 };
             }
           },
-          recordBrandMediaMemory(
+          recordPersonalMemory(
             digest: string | undefined,
             messages?: GenerateOptions['messages'],
+            currentMaterial?: readonly ModelSourceHistoryProof[],
           ) {
             if (agent && !request.purpose && messages)
               failures?.recordModelMemory(
@@ -4274,7 +3003,8 @@ export function installAccountEmployeeToolGuard(
                 digest,
                 messages,
               );
-            if (digest) appendBrandMediaMemory?.(digest);
+            if (digest !== undefined || currentMaterial !== undefined)
+              appendPersonalMemory?.(digest, currentMaterial);
           },
         };
       },
@@ -4307,6 +3037,7 @@ export async function installAccountEmployeeTools(
     lifetime: AbortSignal;
     goalDefinition?: (agent: Agent, name: string) => ToolDefinition | undefined;
     brandMedia?: ReturnType<typeof createAccountBrandMedia>;
+    readMaterialHistory?: ReadMaterialHistory;
     antCollab?: Pick<
       ReturnType<typeof createAccountAntCollab>,
       | 'definition'
@@ -4341,6 +3072,7 @@ export async function installAccountEmployeeTools(
   const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
     admitted: () => registry.admitted,
     brandMedia: input.brandMedia,
+    readMaterialHistory: input.readMaterialHistory,
     assemblyReadSignal: input.assemblyReadSignal,
     preparedTeamIntent: input.preparedTeamIntent,
     preparedBrandMedia: input.preparedBrandMedia,

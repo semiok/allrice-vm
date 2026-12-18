@@ -1,11 +1,13 @@
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
+import { retainedBrandPublication } from './retained-brand-publication';
 
-export async function buildF0BrowserFixture() {
+export async function buildF0BrowserFixture(retainedBrandFixture = false) {
   const result = await build({
     bundle: true,
     write: false,
     outdir: 'f0-fixture',
+    plugins: retainedBrandFixture ? [retainedBrandPublication] : [],
     stdin: {
       resolveDir: fileURLToPath(new URL('../../../../', import.meta.url)),
       contents: `
@@ -22,6 +24,10 @@ export async function buildF0BrowserFixture() {
           window.WebSocket = class extends EventTarget {
             static CLOSED = 3;
             readyState = 1;
+            constructor(url) {
+              super();
+              this.navigationTicket = new URL(url, document.baseURI).searchParams.get('brandMedia') === '1';
+            }
             send() {}
             close(code = 1000) {
               if (this.readyState === 3) return;
@@ -47,7 +53,8 @@ export async function buildF0BrowserFixture() {
             new MessageEvent('message', { data: prefix + JSON.stringify(value) })
           );
           const publish = (directory) => frame({
-            type: 'directory', directory, brandMediaConnectionId, hostGeneration
+            type: 'directory', directory, hostGeneration,
+            ...(account.navigationTicket !== false && { brandMediaConnectionId }),
           });
           if (routeNativeHistory && workbench.restoringOpenedThread) {
             // Keep the installed client's real journal but run it through the

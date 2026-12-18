@@ -174,27 +174,29 @@ export function bindEmployeeNewSessionGuide(
   const releasePreload = (root: AbortSignal) => preloads.get(root)?.();
   const cache = createGuideCatalogCache((scope, signal, update, visibility) => {
     const pluginScope = { ...scope, loginSessionId: sources.loginSessionId };
-    watchGuideBrandMedia(
-      scope,
-      sources.loginSessionId,
-      sources.brandEmployees,
-      signal,
-      (brandInstalled, status) =>
-        update({ brandInstalled, brandStatus: status }),
-      (brandMedia) => update({ brandMedia }),
-      {
-        current() {
-          const target = selection.getSnapshot()?.root.target;
-          return target?.organizationId === scope.organizationId &&
-            target.personId === scope.personId &&
-            target.workspaceId === scope.workspaceId &&
-            target.employeeInstanceId === scope.employeeInstanceId
-            ? target
-            : undefined;
+    if (sources.brandEmployees)
+      watchGuideBrandMedia(
+        scope,
+        sources.loginSessionId,
+        sources.brandEmployees,
+        signal,
+        (brandInstalled, status) =>
+          update({ brandInstalled, brandStatus: status }),
+        (brandMedia) => update({ brandMedia }),
+        {
+          current() {
+            const target = selection.getSnapshot()?.root.target;
+            return target?.organizationId === scope.organizationId &&
+              target.personId === scope.personId &&
+              target.workspaceId === scope.workspaceId &&
+              target.employeeInstanceId === scope.employeeInstanceId
+              ? target
+              : undefined;
+          },
+          subscribe: selection.subscribe,
         },
-        subscribe: selection.subscribe,
-      },
-    );
+      );
+    else update({ brandInstalled: false, brandStatus: 'ready' });
     watchGuidePluginInstallation(
       subagentPluginClient,
       pluginScope,

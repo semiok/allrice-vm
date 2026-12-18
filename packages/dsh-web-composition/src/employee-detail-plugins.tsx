@@ -212,13 +212,15 @@ export function bindEmployeeDetailPlugins(
     | undefined
   >,
   lifetime: AbortSignal,
+  brandEnabled: boolean,
 ) {
-  const plugins = [brand, team];
+  const plugins = brandEnabled ? [brand, team] : [team];
   const queryDocument = ctx.get('allriceWorkbenchQueries')?.document;
   const watchedDirectories = new WeakSet<WorkbenchQueryScope>();
   function watchDirectory(cache: WorkbenchQueryScope, scope: EmployeeScope) {
     const signal = AbortSignal.any([lifetime, cache.signal]);
-    if (signal.aborted || watchedDirectories.has(cache)) return;
+    if (!brandEnabled || signal.aborted || watchedDirectories.has(cache))
+      return;
     watchedDirectories.add(cache);
     const invalidate = (plugin: Plugin) => {
       if (!signal.aborted)
@@ -538,7 +540,7 @@ export function bindEmployeeDetailPlugins(
       resource: directoryResource,
       params: directoryKey(scope, plugin),
       gcTime: 60_000,
-      enabled: !lifetime.aborted,
+      enabled: brandEnabled && !lifetime.aborted,
       read: (signal: AbortSignal) =>
         readAvailable(
           AbortSignal.any([
@@ -577,6 +579,7 @@ export function bindEmployeeDetailPlugins(
       [scope],
     );
     useEffect(() => {
+      if (!brandEnabled) return;
       const owner = new AbortController();
       const signal = AbortSignal.any([
         lifetime,

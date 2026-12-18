@@ -18,6 +18,27 @@ export function isDEntryModelProjectionKey(
   return dEntryModelProjectionKeys.some((key) => key === value);
 }
 
+export const modelSourceHistoryLimit = 256;
+
+export function modelSourceHistoryProofSchema(z: typeof Zod) {
+  const record = z.strictObject({
+    id: z.uuid(),
+    revision: z.int().positive(),
+  });
+  return z.discriminatedUnion('kind', [
+    record.extend({ kind: z.literal('topic') }),
+    record.extend({ kind: z.literal('article') }),
+    z.strictObject({
+      kind: z.literal('quote'),
+      encoded: z.string().min(1).max(2_048),
+    }),
+    z.strictObject({
+      kind: z.literal('link'),
+      url: z.string().min(1).max(2_048),
+    }),
+  ]);
+}
+
 /** Shared by the Web publisher and the sealed Guest journal. */
 export function dEntryModelDisclosureProofSchema(z: typeof Zod) {
   return z
@@ -35,6 +56,11 @@ export function dEntryModelDisclosureProofSchema(z: typeof Zod) {
         )
         .optional(),
       returnFileProofIds: z.array(z.uuid()).optional(),
+      materialHistory: z
+        .array(modelSourceHistoryProofSchema(z))
+        .min(1)
+        .max(modelSourceHistoryLimit)
+        .optional(),
       liveLoginIds: z.array(z.uuid()).min(1).optional(),
     })
     .refine(({ teamGrantEpoch, teamHistorySubjects, teamHistoryReturns }) =>

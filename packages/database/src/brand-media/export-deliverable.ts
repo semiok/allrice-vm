@@ -8,6 +8,7 @@ import {
   ContentOwnershipSchema,
   DEntryIdentitySchema,
   brandMediaRelease,
+  brandMediaPluginPublished,
   makeObjectKey,
   platformFileMaximumBytes,
   sameDEntryIdentity,
@@ -27,7 +28,10 @@ import { isPlatformAdmin } from '../platform-authority.ts';
 import { requireEmployeePanelsAccess } from '../employee-panels-access.ts';
 import { getEmployeeInstance } from '../employees/employee-instances.ts';
 import { readDEntryOrganizationRelease } from '../d-entry-release-policy.ts';
-import { requireEmployeeModuleBinding } from '../employees/employee-module-bindings.ts';
+import {
+  EmployeeModuleError,
+  requireEmployeeModuleBinding,
+} from '../employees/employee-module-bindings.ts';
 import {
   EmployeeAccessBusyError,
   employeeAccessTransaction,
@@ -1209,6 +1213,8 @@ export async function exportBrandMediaArticle(
   access: DEntryBrandMediaAccess,
   db: Db = getDatabase(),
 ): Promise<BrandMediaExportResult> {
+  if (!brandMediaPluginPublished)
+    throw new EmployeeModuleError('module_unavailable');
   const input = BrandMediaExportInputSchema.parse(raw);
   const threadId = access.identity.threadId
     ? normId(access.identity.threadId)

@@ -1,10 +1,12 @@
 import {
+  brandMediaPluginPublished,
   brandMediaAiDraftLimit,
   type BrandMediaAiTicket,
   type KnowledgeRetrievalResult,
   type RequestContext,
 } from '@allrice/contracts';
 import {
+  EmployeeModuleError,
   BrandMediaAiAlreadyAdmitted,
   BrandMediaError,
   assertBrandMediaAiTicket,
@@ -53,6 +55,8 @@ export async function startAccountBrandMedia(
   ticket: BrandMediaAiTicket,
   signal: AbortSignal,
 ) {
+  if (!brandMediaPluginPublished)
+    throw new EmployeeModuleError('module_unavailable');
   const db = getDatabase();
   const initial = await db.begin(async (tx) => {
     await assertBrandMediaAiTicket(tx, context, ticket, signal);

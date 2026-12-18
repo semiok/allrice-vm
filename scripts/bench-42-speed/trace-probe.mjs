@@ -1141,29 +1141,40 @@ function observeLeaseRetry(
   );
 }
 
-export function accountModelRetrySource(source) {
-  for (const [site, reason, options] of [
-    [
-      /registerModelDispatchRetryBudget\(subagentGrantRetry\);\s+subagentGrantRetry\.assertCurrent\(\);\s+throw new AccountAuthorityLeaseBusy\(subagentGrantRetry\);/gu,
-      '"subagent-plugin-read-busy"',
-      { cause: 'error' },
+export function accountModelRetrySource(source, part = 'account-model') {
+  const frozen = [
+    /if \(error instanceof DEntryA2WriteFrozenError\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu,
+    '"a2-write-frozen"',
+    { cause: 'error', count: part === 'account-model' ? 2 : 1 },
+  ];
+  const sites = {
+    'account-model': [
+      [
+        /if \(error instanceof DEntryA2WriteFrozenError \|\|\s+error instanceof NativePromptReprepare\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu,
+        'error instanceof NativePromptReprepare ? "native-prompt-reprepare" : "a2-write-frozen"',
+        { cause: 'error' },
+      ],
+      frozen,
     ],
-    [
-      /if \(error instanceof DEntryA2WriteFrozenError \|\|\s+error instanceof NativePromptReprepare\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu,
-      'error instanceof NativePromptReprepare ? "native-prompt-reprepare" : "a2-write-frozen"',
-      { cause: 'error' },
+    'account-model-history': [frozen],
+    'account-model-subagent': [
+      [
+        /registerModelDispatchRetryBudget\(subagentGrantRetry\);\s+subagentGrantRetry\.assertCurrent\(\);\s+throw new AccountAuthorityLeaseBusy\(subagentGrantRetry\);/gu,
+        '"subagent-plugin-read-busy"',
+        { cause: 'error' },
+      ],
     ],
-    [
-      /if \(error instanceof DEntryA2WriteFrozenError\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu,
-      '"a2-write-frozen"',
-      { cause: 'error', count: 3 },
+    'account-model-first-write': [
+      [
+        /if \(raw === null\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu,
+        '"team-preference-not-ready"',
+        { count: 2 },
+      ],
     ],
-    [
-      /if \(raw === null\)\s+throw new AccountAuthorityLeaseBusy\(\);/gu,
-      '"team-preference-not-ready"',
-      { count: 2 },
-    ],
-  ])
+  };
+  if (!Object.hasOwn(sites, part))
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED ' + part);
+  for (const [site, reason, options] of sites[part])
     source = observeLeaseRetry(source, site, reason, options);
   return source;
 }
@@ -1785,7 +1796,7 @@ function bench42TurnState(phase, id, candidate, facts) {
 export function guestScheduleMutationSource(source, runId) {
   const path = guestTracePath(runId);
   const head = 'async function runAccountScheduleMutation(input) {';
-  const tail = 'function installAccountScheduleToolAuthority(';
+  const tail = 'export function installAccountScheduleToolAuthority(';
   const start = source.indexOf(head);
   const end = source.indexOf(tail, start);
   if (start < 0 || end < start)
@@ -2750,7 +2761,7 @@ export function installWorkerTrace({ checkout, runId, root, probe }) {
         ? { ...file, contents: guestTurnControlSource(file.contents, runId) }
         : file.path.endsWith('/account-capabilities/turn-context.js')
           ? { ...file, contents: guestTurnStateSource(file.contents, runId) }
-          : file.path.endsWith('/account-employee-tool-guard.js')
+          : file.path.endsWith('/account-capabilities/schedule-policy.js')
             ? {
                 ...file,
                 contents: guestScheduleMutationSource(file.contents, runId),
@@ -3502,6 +3513,16 @@ export function workerTraceHooks(checkout, probe) {
   const nativeDocument = worker + 'native-web/account-host/document.js';
   const accountModel =
     worker + 'person-vm/model-authorization/account-model.js';
+  const accountModelPolicies = new Map(
+    [
+      'account-model-history',
+      'account-model-subagent',
+      'account-model-first-write',
+    ].map((part) => [
+      worker + 'person-vm/model-authorization/' + part + '.js',
+      part,
+    ]),
+  );
   const scheduledModel = worker + 'person-vm/production-scheduled-model.js';
   const nativeOwner = worker + 'native-web/owner.js';
   const accountRuntime = worker + 'native-web/account-runtime.js';
@@ -3559,6 +3580,7 @@ export function workerTraceHooks(checkout, probe) {
           documentOwner,
           nativeDocument,
           accountModel,
+          ...accountModelPolicies.keys(),
           scheduledModel,
           nativeOwner,
           accountRuntime,
@@ -3631,7 +3653,9 @@ export function workerTraceHooks(checkout, probe) {
             admitted,
           'model-ordinary-evidence-route',
         );
-      } else if (url === scheduledModel) source = scheduledRetrySource(source);
+      } else if (accountModelPolicies.has(url))
+        source = accountModelRetrySource(source, accountModelPolicies.get(url));
+      else if (url === scheduledModel) source = scheduledRetrySource(source);
       else if (url === nativeOwner)
         source = nativeOwnerReadSource(nativeOwnerRetrySource(source));
       else if (url === accountRuntime) {
