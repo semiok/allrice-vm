@@ -3183,6 +3183,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .items.map(({ sessionId }) => sessionId)
               .sort();
           const originalGuestSessions = await guestSessions();
+          let pendingNativeTitle:
+            | {
+                sessionId: string;
+                received(title: string): void;
+                release: Promise<void>;
+              }
+            | undefined;
+          function holdNativeTitle(sessionId: string, title: unknown) {
+            const pending = pendingNativeTitle;
+            if (
+              pending?.sessionId === sessionId &&
+              typeof title === 'string' &&
+              title.trim() &&
+              title !== dEntryNewSessionTitle
+            ) {
+              pending.received(title);
+              return whileFixtureOpen(pending.release);
+            }
+          }
           const nativeRpcProbe = new AsyncLocalStorage<
             DEntryPageNativeCall[]
           >();
@@ -3193,10 +3212,23 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ): Promise<DEntryPageNativeResult> => {
               nativeRpcProbe.getStore()?.push(call);
               signal.throwIfAborted();
+              const value = await guestRpc(call.endpoint, call.args);
+              const target = pendingNativeTitle?.sessionId;
+              if (call.endpoint === 'session/list' && target) {
+                const row = value.items.find(
+                  ({ sessionId }: { sessionId: string }) =>
+                    sessionId === target,
+                );
+                await holdNativeTitle(
+                  target,
+                  row?.projections?.values?.title ?? row?.title,
+                );
+                signal.throwIfAborted();
+              }
               return {
                 kind: 'page',
                 endpoint: call.endpoint,
-                value: await guestRpc(call.endpoint, call.args),
+                value,
                 attachments: [],
               };
             },
@@ -3246,6 +3278,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   throw Error('Native fixture stream denied');
                 if (frame.type === 'end') return;
                 if (frame.type === 'item') {
+                  const value = frame.value;
+                  const target = pendingNativeTitle?.sessionId;
+                  if (target && call.endpoint === 'session/control') {
+                    if (value.type === 'projection' && value.key === 'title')
+                      await holdNativeTitle(value.sessionId, value.value);
+                    if (value.type === 'baseline')
+                      await holdNativeTitle(
+                        target,
+                        value.value.projections[target]?.values.title,
+                      );
+                    signal.throwIfAborted();
+                  }
                   if (
                     call.endpoint === '$events' &&
                     frame.value.type === 'ready'
@@ -12579,6 +12623,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               const promptArrived = Promise.withResolvers<Route>();
               const releasePrompt = Promise.withResolvers<void>();
+              const receivedTitle = Promise.withResolvers<string>();
+              const releaseTitle = Promise.withResolvers<void>();
               let nativePrompts = 0;
               const recovered = explicitCreates[0]!;
               const pickerBeforeDefaultSend = await savedEmployeeChoices();
@@ -12705,6 +12751,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(
                   await db`select id from allrice_d_entry_task_queue where request_id=${requestId}`,
                 ).toEqual([]);
+                // Let the accepted draft paint its provisional title before
+                // delivering the stock Host's independently generated title.
+                pendingNativeTitle = {
+                  sessionId: recovered.nativeSessionId,
+                  received: receivedTitle.resolve,
+                  release: releaseTitle.promise,
+                };
                 releasePrompt.resolve();
                 await expectDraftTeamMode(recovered.nativeSessionId, true);
                 await waitForThreadAddress(recovered.threadId);
@@ -12722,6 +12775,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   );
                 await recoveredRow
                   .getByText(expectedTitle, { exact: true })
+                  .waitFor();
+                releaseTitle.resolve();
+                const nativeTitle = await waitForAccountFixture(
+                  'authoritative title for the accepted draft',
+                  receivedTitle.promise,
+                );
+                await recoveredRow
+                  .getByText(nativeTitle, { exact: true })
                   .waitFor();
                 expect(await savedEmployeeChoices()).toEqual(
                   pickerBeforeDefaultSend,
@@ -12767,6 +12828,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(explicitCreates).toHaveLength(1);
               } finally {
                 releasePrompt.resolve();
+                releaseTitle.resolve();
+                pendingNativeTitle = undefined;
                 await page.evaluate(() => {
                   Reflect.deleteProperty(document, 'visibilityState');
                   Reflect.deleteProperty(document, 'hidden');
