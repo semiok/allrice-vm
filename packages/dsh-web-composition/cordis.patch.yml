@@ -103,3 +103,5 @@
 # The installed employee profile publishes a single immutable release graph.
 - id: client-hmr
   disabled: true
+# MET-309: when the candidate ships default CUA and cross-device pairing,
+# apply cordis.upgrade-deny.patch.yml to the isolated candidate composition.

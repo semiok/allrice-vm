@@ -1,0 +1,1404 @@
+import { createHash } from 'node:crypto';
+import { mkdir, readFile, readdir, stat, writeFile } from 'node:fs/promises';
+import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { isDeepStrictEqual, parseArgs } from 'node:util';
+import { parse } from 'yaml';
+import {
+  collectPrivateDshImports,
+  distributionFacts,
+} from './dsh-distribution-facts.mjs';
+import {
+  addedSensitivePageEndpoints,
+  collectPageEndpoints,
+} from './dsh-page-endpoint-inventory.mjs';
+import { source as guestImage } from './person-vm-image/verify.mjs';
+import {
+  readImporterManifests,
+  verifyDshSingleGeneration,
+} from './verify-dsh-single-generation.mjs';
+
+const repo = resolve(import.meta.dirname, '..');
+const worker = 'apps/worker/dsh';
+const web = 'packages/dsh-web-composition';
+const webPatch = `${web}/cordis.patch.yml`;
+const upgradePatchPath = `${web}/cordis.upgrade-deny.patch.yml`;
+const versions = /^\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?$/;
+const digest = /^[a-f0-9]{64}$/;
+const packageName = /^@deepseek-ai\/(?:dsh(?:-[\w-]+)?|cordis(?:-[\w-]+)?)$/;
+const isDsh = (name) => /^@deepseek-ai\/dsh(?:-|$)/.test(name);
+const json = async (path) => JSON.parse(await readFile(path, 'utf8'));
+const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const optional = async (promise) =>
+  promise.catch((error) => {
+    if (error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+  });
+const entries = (map) =>
+  Object.entries(map ?? {}).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
+const sorted = (map) => Object.fromEntries(entries(map));
+const unique = (values) => [...new Set(values)].sort();
+
+const managedProfiles = [
+  'allrice-restricted',
+  'technical-employee',
+  'ordinary-employee',
+  'guest',
+  'web-client',
+  'worker',
+  'person-vm',
+];
+const profileNames = ['upstream-default', ...managedProfiles];
+const webProfiles = ['ordinary-employee', 'guest', 'web-client', 'person-vm'];
+const artifactNames = [
+  'worker',
+  'web-client',
+  'principal',
+  'guest',
+  'person-vm',
+];
+const capabilityKeys = [
+  'tools',
+  'promptSha256',
+  'commands',
+  'shortcuts',
+  'rpc',
+  'mcpProviders',
+  'internalRequests',
+];
+
+// Keep a stable floor independent of the file being audited.
+const originalDisabled = [
+  'directory-picker',
+  'ui-sidebar',
+  'ui-reference',
+  'ui-settings-models',
+  'ui-agent-preset',
+  'ui-permission',
+  'ui-settings-agent-loop',
+  'ui-settings-plugins',
+  'ui-settings-plugin-inventory',
+  'ui-settings-shell',
+  'ui-settings-subagent',
+  'ui-settings-web-search',
+  'ui-settings-account',
+  'ui-plugin-manager',
+  'session-log-deepseek',
+  'ui-settings-session-log',
+  'goal',
+  'goal-round-driver',
+  'command-goal',
+  'tool-goal',
+  'ui-goal',
+  'session-log-download',
+  'command-feedback',
+  'message-feedback',
+  'ui-message-feedback',
+  'ui-trajectory',
+  'open-in-app',
+  'ui-open-in-app',
+  'client-hmr',
+];
+const upgradeDisabled = [
+  'ui-cua',
+  'cua-runtime',
+  'device-hub',
+  'ui-device-info',
+  'remote-connection',
+];
+
+const surfacePatterns = {
+  'computer-use':
+    /\b(?:cua|computer[ -]?use|computer[ -]?control|desktop[ -]?control|frame[ -]?forwarding|app[ -]?cast|screen[ -]?cast)\b/i,
+  'cloud-audio':
+    /\b(?:cloud[ -]?audio|voice[ -]?input|speech[ -]?to[ -]?text|text[ -]?to[ -]?speech|audio[ -]?transcri\w*)\b/i,
+  'remote-pairing':
+    /\b(?:device[ -]?(?:hub|info|pair\w*)|remote[ -]?(?:connection|pair\w*|relay)|cross[ -]?device|pairing)\b/i,
+  'log-upload': /\bsession[ -]?(?:log|telemetry)\b/i,
+  feedback: /\bfeedback\b/i,
+  telemetry:
+    /\b(?:telemetry|metrics|otel|otlp|analytics|crash[ -]?report\w*)\b/i,
+  'model-requests': /\b(?:llm|model[ -]?provider)\b/i,
+  'tool-data': /\b(?:tools?|tool[ -]?broker)\b/i,
+  'file-data': /\b(?:attachments?|uploads?|file[ -]?(?:preview|transfer))\b/i,
+  'external-connectors': /\b(?:mcp|connector\w*)\b/i,
+  'account-device': /\b(?:account|credentials|device)\b/i,
+  'remote-transport':
+    /\b(?:remote[ -]?access|api[ -]?remotes|gateway|connection)\b/i,
+  'image-data': /\b(?:images?|screenshot\w*)\b/i,
+  'updates-resources': /\b(?:update\w*|download\w*|resources?)\b/i,
+};
+const deniedSurfaces = ['computer-use', 'cloud-audio', 'remote-pairing'];
+const monitored = [...Object.keys(surfacePatterns), 'other'];
+
+function surfaces(...identities) {
+  const names = identities
+    .join(' ')
+    .replace(/([a-z0-9])([A-Z])/g, '$1-$2')
+    .replace(/[_./:]/g, '-');
+  return Object.keys(surfacePatterns).filter((key) =>
+    surfacePatterns[key].test(names),
+  );
+}
+
+function delta(before, after) {
+  const added = {},
+    removed = {},
+    changed = {};
+  for (const key of unique([...Object.keys(before), ...Object.keys(after)])) {
+    if (!Object.hasOwn(before, key)) added[key] = after[key];
+    else if (!Object.hasOwn(after, key)) removed[key] = before[key];
+    else if (!isDeepStrictEqual(before[key], after[key]))
+      changed[key] = { before: before[key], after: after[key] };
+  }
+  return { added, removed, changed };
+}
+
+const dependencySections = [
+  'dependencies',
+  'optionalDependencies',
+  'peerDependencies',
+];
+function packageView(manifest) {
+  return {
+    version: manifest.version,
+    node: manifest.engines?.node ?? null,
+    exports: Object.keys(manifest.exports ?? {}).sort(),
+    ...Object.fromEntries(
+      dependencySections.map((kind) => [kind, sorted(manifest[kind])]),
+    ),
+  };
+}
+
+async function packageDirectories(parent) {
+  const children =
+    (await optional(readdir(parent, { withFileTypes: true }))) ?? [];
+  return children
+    .filter((entry) => entry.isDirectory() || entry.isSymbolicLink())
+    .map(({ name }) => join(parent, name))
+    .sort();
+}
+
+async function loadPackages(directory, installedVersion) {
+  const stores = [
+    join(directory, 'node_modules/.pnpm'),
+    join(directory, '.pnpm'),
+    directory,
+  ];
+  const files = new Set();
+  for (const store of stores) {
+    for (const folder of await packageDirectories(store)) {
+      const name = /\/(@deepseek-ai\+[^@]+)@/.exec(folder)?.[1];
+      if (name) {
+        const pkg = name.replace('+', '/');
+        if (packageName.test(pkg))
+          files.add(join(folder, 'node_modules', pkg, 'package.json'));
+      }
+    }
+  }
+  if (!installedVersion) {
+    files.add(join(directory, 'package.json'));
+    for (const folder of [
+      directory,
+      join(directory, '@deepseek-ai'),
+      join(directory, 'node_modules/@deepseek-ai'),
+    ])
+      for (const dir of await packageDirectories(folder))
+        files.add(join(dir, 'package.json'));
+  }
+  const packages = new Map();
+  for (const file of [...files].sort()) {
+    const meta = await optional(json(file));
+    if (!packageName.test(meta?.name)) continue;
+    if (
+      installedVersion &&
+      isDsh(meta.name) &&
+      meta.version !== installedVersion
+    )
+      continue;
+    const key = `${meta.name}@${meta.version}`;
+    if (!packages.has(key))
+      packages.set(key, { meta, directory: dirname(file) });
+  }
+  return [...packages.values()];
+}
+
+function packageGraph(packages) {
+  return sorted(
+    Object.fromEntries(
+      unique(packages.map(({ name }) => name)).map((name) => [
+        name,
+        packages
+          .filter((pkg) => pkg.name === name)
+          .map(packageView)
+          .sort((a, b) =>
+            a.version < b.version ? -1 : a.version > b.version ? 1 : 0,
+          ),
+      ]),
+    ),
+  );
+}
+
+const yamlEntries = (text) =>
+  parse(text, {
+    customTags: [
+      {
+        tag: 'tag:yaml.org,2002:js',
+        resolve: (source) => ({ expression: source }),
+      },
+    ],
+  });
+
+async function bundleLayers(packages, names) {
+  const layers = [];
+  for (const name of names) {
+    const bundle = packages.find(({ meta }) => meta.name === name);
+    if (!bundle) continue;
+    for (const path of [bundle.meta.dsh?.bundle?.patch ?? []].flat()) {
+      if (!/^\.\/[\w./-]+\.ya?ml$/.test(path) || path.split('/').includes('..'))
+        throw new Error('Invalid bundle patch path');
+      const content = await optional(
+        readFile(join(bundle.directory, path), 'utf8'),
+      );
+      if (content) layers.push(yamlEntries(content));
+    }
+  }
+  return layers;
+}
+
+function profileRows(rows, parentState = 'enabled', parent = '') {
+  return rows.flatMap(({ id, name, disabled, group, config, inject }) => {
+    const state =
+      parentState === 'disabled' || disabled === true
+        ? 'disabled'
+        : parentState === 'conditional' ||
+            (disabled != null && disabled !== false)
+          ? 'conditional'
+          : 'enabled';
+    const path = [parent, id ?? name].filter(Boolean).join('/');
+    const row = {
+      id: id ?? name,
+      path,
+      package: name,
+      state,
+      ...(disabled?.expression
+        ? { conditionSha256: sha256(disabled.expression) }
+        : {}),
+      ...(inject ? { inject } : {}),
+      config: group ? undefined : config,
+    };
+    return group && Array.isArray(config)
+      ? [row, ...profileRows(config, state, path)]
+      : [row];
+  });
+}
+
+function destination(value) {
+  if (
+    /^env:[A-Z][A-Z0-9_]*$/.test(value) ||
+    ['local', 'unknown'].includes(value)
+  )
+    return value;
+  try {
+    const url = new URL(value);
+    if (['http:', 'https:', 'ws:', 'wss:'].includes(url.protocol))
+      return (
+        url.origin +
+        (url.pathname === '/' ? '' : `#path-sha256=${sha256(url.pathname)}`)
+      );
+  } catch {
+    /* No literal destination was supplied. */
+  }
+  return 'unknown';
+}
+
+function outboundConfig(config, prefix = '') {
+  const fields = [],
+    destinations = [],
+    environment = [],
+    controls = {};
+  for (const [name, value] of entries(config)) {
+    const field = [prefix, name].filter(Boolean).join('.');
+    const expression = value?.expression;
+    if (value && typeof value === 'object' && typeof expression !== 'string') {
+      const child = outboundConfig(value, field);
+      fields.push(...child.fields);
+      destinations.push(...child.destinations);
+      environment.push(...child.environment);
+      Object.assign(controls, child.controls);
+      continue;
+    }
+    const text = expression ?? (typeof value === 'string' ? value : '');
+    const env = [...text.matchAll(/\bprocess\.env\.([A-Z][A-Z0-9_]*)\b/g)].map(
+      (m) => m[1],
+    );
+    environment.push(...env);
+    if (/url|endpoint|base|destin|dsn|(^|_)host$/i.test(name)) {
+      destinations.push(...env.map((key) => destination(`env:${key}`)));
+      destinations.push(
+        ...[...text.matchAll(/(?:https?|wss?):\/\/[^\s'"`]+/g)].map(([url]) =>
+          destination(url),
+        ),
+      );
+    }
+    if (
+      /^(?:enabled|mode|consent|share|optOut|capture|samplingRate)$/i.test(name)
+    )
+      controls[field] = expression
+        ? sha256(expression)
+        : typeof value === 'boolean' ||
+            typeof value === 'number' ||
+            /^[A-Z_]+$/.test(text)
+          ? value
+          : sha256(text);
+    fields.push(field);
+  }
+  return {
+    fields: unique(fields),
+    destinations: unique(destinations),
+    environment: unique(environment),
+    controls: sorted(controls),
+  };
+}
+
+function configuredOutbound(profiles) {
+  return sorted(
+    Object.fromEntries(
+      entries(profiles).flatMap(([profile, { plugins }]) =>
+        plugins.flatMap((row) => {
+          const labels = surfaces(row.id, row.package);
+          const config = outboundConfig(row.config);
+          if (!labels.length && !config.destinations.length) return [];
+          return [
+            [
+              `${profile}:${row.path}`,
+              {
+                profile,
+                state: row.state,
+                surfaces: labels.length ? labels : ['other'],
+                ...config,
+              },
+            ],
+          ];
+        }),
+      ),
+    ),
+  );
+}
+
+function capabilityView(capabilities) {
+  if (!capabilities) return null;
+  return {
+    tools: capabilities.tools.map(({ name, schemaSha256 }) => ({
+      name,
+      schemaSha256,
+    })),
+    ...Object.fromEntries(
+      capabilityKeys.slice(1).map((key) => [key, capabilities[key]]),
+    ),
+  };
+}
+
+function profileView(rows) {
+  return Object.fromEntries(
+    entries(rows).map(([name, profile]) => [
+      name,
+      {
+        evidence: profile.evidence,
+        plugins: sorted(
+          Object.fromEntries(
+            profile.plugins.map(
+              ({ id, path, package: pkg, state, conditionSha256, inject }) => [
+                path ?? id,
+                {
+                  id,
+                  package: pkg,
+                  state,
+                  ...(profile.evidence !== 'isolated-runtime' && {
+                    conditionSha256,
+                    inject,
+                  }),
+                },
+              ],
+            ),
+          ),
+        ),
+        capabilities: capabilityView(profile.capabilities),
+      },
+    ]),
+  );
+}
+
+async function composeProfiles(
+  packages,
+  patch,
+  root,
+  { installed = false } = {},
+) {
+  // Use the pinned installation's native Cordis patch algorithm on data.
+  // Candidate JS and !!js expressions are never evaluated.
+  const require = createRequire(join(root, web, 'package.json'));
+  const { composeEntries, PROFILE_TEMPLATES, resolveTelemetryPatch } =
+    await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-app-boot')));
+  const profile = await json(
+    join(root, web, 'profiles/allrice-web/package.json'),
+  );
+  const upstream = await bundleLayers(packages, PROFILE_TEMPLATES.web.bundles);
+  const allrice = await bundleLayers(
+    packages,
+    profile.dsh.profile.bundles.filter(
+      (name) => name !== '@allrice/dsh-web-composition',
+    ),
+  );
+  const assemble = (layers) => ({
+    evidence: 'cordis-composition',
+    plugins: profileRows(composeEntries(layers, () => {})),
+  });
+  const output = {};
+  if (upstream.length) output['upstream-default'] = assemble(upstream);
+  if (allrice.length) {
+    const layers = [...allrice, patch];
+    // Both artifact builders set DSH_TELEMETRY_DISABLED for the managed Web profile.
+    const telemetry = resolveTelemetryPatch(
+      '1',
+      assemble(layers).plugins.some(
+        ({ id }) => id === 'session-telemetry-otel',
+      ),
+    );
+    if (telemetry) layers.push([telemetry]);
+    const managed = assemble(layers);
+    for (const name of webProfiles) output[name] = managed;
+  }
+  if (installed) {
+    const read = async (name) => ({
+      evidence: 'cordis-config',
+      plugins: profileRows(
+        yamlEntries(await readFile(join(root, worker, name), 'utf8')),
+      ),
+    });
+    output['allrice-restricted'] = await read('allrice-restricted.cordis.yml');
+    output['technical-employee'] = await read('allrice-technical.cordis.yml');
+    output.worker = output['allrice-restricted'];
+  }
+  return output;
+}
+
+async function privateAssets(packages, expected) {
+  return sorted(
+    Object.fromEntries(
+      await Promise.all(
+        entries(expected).map(async ([key, spec]) => {
+          const { package: pkg, path, exports, sha256: expectedSha256 } = spec;
+          const dir = packages.find(({ meta }) => meta.name === pkg)?.directory;
+          const bytes = dir && (await optional(readFile(join(dir, path))));
+          return [
+            key,
+            {
+              package: pkg,
+              path,
+              exports,
+              expectedSha256,
+              sha256: bytes ? sha256(bytes) : null,
+            },
+          ];
+        }),
+      ),
+    ),
+  );
+}
+
+async function currentFacts(root) {
+  const [
+    distribution,
+    compatibility,
+    ledger,
+    upstream,
+    ui,
+    patch,
+    upgradePatch,
+    lock,
+    workspace,
+    principal,
+    vm,
+    nextConfig,
+    importedPrivate,
+  ] = await Promise.all([
+    ...['distribution', 'compatibility', 'patch-ledger', 'upstream'].map(
+      (name) => json(join(root, worker, name + '.json')),
+    ),
+    json(join(root, 'apps/web/app/dsh-upstream/upstream.json')),
+    readFile(join(root, webPatch), 'utf8').then(yamlEntries),
+    readFile(join(root, upgradePatchPath), 'utf8').then(yamlEntries),
+    readFile(join(root, 'pnpm-lock.yaml'), 'utf8').then(parse),
+    readFile(join(root, 'pnpm-workspace.yaml'), 'utf8').then(parse),
+    readFile(join(root, 'packages/d-entry-principal/build.mjs'), 'utf8'),
+    readFile(join(root, 'packages/person-vm/src/readonly-artifact.ts'), 'utf8'),
+    readFile(join(root, 'apps/web/next.config.ts'), 'utf8'),
+    collectPrivateDshImports(root),
+  ]);
+  const { installed, candidate } = distributionFacts(distribution);
+  const principalOutput = await optional(
+    json(
+      join(
+        root,
+        'packages/d-entry-principal/lib/current-principal.manifest.json',
+      ),
+    ),
+  );
+  const version = installed.version;
+  const packages = await loadPackages(root, version);
+  const manifests = await readImporterManifests(root, lock);
+  const lockInventory = await verifyDshSingleGeneration({
+    root,
+    workspace,
+    lock,
+    manifests,
+    version,
+  });
+  const workspaceDependencies = sorted(
+    Object.fromEntries(
+      entries(manifests)
+        .map(([path, pkg]) => [
+          path,
+          sorted(
+            Object.fromEntries(
+              [...dependencySections, 'devDependencies'].flatMap((kind) =>
+                entries(pkg[kind])
+                  .filter(([name]) => packageName.test(name))
+                  .map(([name, pin]) => [`${kind}:${name}`, pin]),
+              ),
+            ),
+          ),
+        ])
+        .filter(([, deps]) => Object.keys(deps).length),
+    ),
+  );
+  const assetPins = Object.fromEntries(
+    ui.componentSets.flatMap(({ packages }) =>
+      (packages ?? []).flatMap((pkg) =>
+        (pkg.assets ?? []).map((asset) => [
+          `${pkg.name}/${asset.path}`,
+          { ...asset, package: pkg.name },
+        ]),
+      ),
+    ),
+  );
+  const profiles = await composeProfiles(packages, patch, root, {
+    installed: true,
+  });
+  const artifacts = {
+    worker: { version: upstream.version, sha256: upstream.sourceArchiveSha256 },
+    'web-client': { version: manifests[web]?.engines?.dsh },
+    principal: {
+      versions: [
+        /const dshVersion = '([^']+)'/.exec(principal)?.[1],
+        ...(principalOutput ? [principalOutput.dshVersion] : []),
+      ],
+    },
+    guest: {
+      version: guestImage.dshVersion,
+      nodeVersion: guestImage.nodeVersion,
+      sha256: guestImage.artifactSha256,
+    },
+    'person-vm': {
+      versions: [
+        ...vm.matchAll(/(?:source|descriptor)\.dshVersion !== '([^']+)'/g),
+      ].map((m) => m[1]),
+      nodeVersions: [
+        ...vm.matchAll(/(?:source|descriptor)\.nodeVersion !== '([^']+)'/g),
+      ].map((m) => m[1]),
+    },
+  };
+  const privateInterfaces = compatibility.privateInterfaces ?? [];
+  const assetTraces = unique(
+    [
+      ...nextConfig.matchAll(
+        /['"]\.\/node_modules\/(@deepseek-ai\/dsh[^'"]+\/lib\/client[^'"]*\.js)['"]/g,
+      ),
+    ].map((match) => match[1]),
+  );
+  const missingPrivateTargets = [...importedPrivate.keys()].filter(
+    (key) =>
+      !privateInterfaces.some(
+        ({ upstreamInterface, adapter }) =>
+          `${upstreamInterface} ${adapter}` === key,
+      ),
+  );
+  for (const {
+    upstreamInterface,
+    upstreamVersion,
+    ledgerId,
+    adapter,
+  } of privateInterfaces) {
+    const match = packages.find(({ meta }) =>
+      upstreamInterface.startsWith(meta.name + '/'),
+    );
+    const subpath =
+      match && upstreamInterface.slice(match.meta.name.length + 1);
+    const exported =
+      match &&
+      Object.keys(match.meta.exports ?? {}).some(
+        (key) =>
+          key === './' + subpath ||
+          (key.endsWith('*') && ('./' + subpath).startsWith(key.slice(0, -1))),
+      );
+    if (
+      !importedPrivate.has(`${upstreamInterface} ${adapter}`) ||
+      !match ||
+      (!exported && !(await optional(stat(join(match.directory, subpath))))) ||
+      upstreamVersion !== version ||
+      !ledger.patches.some((entry) => entry.id === ledgerId)
+    )
+      missingPrivateTargets.push(upstreamInterface);
+  }
+  return {
+    version,
+    installed,
+    candidate,
+    upstream,
+    lockInventory,
+    workspaceDependencies,
+    packages: packages.map(({ meta }) => meta),
+    profiles,
+    patch,
+    upgradePatch,
+    missingPrivateTargets,
+    runtime: {
+      endpoints: await collectPageEndpoints(
+        join(root, 'node_modules/.pnpm'),
+        version,
+      ),
+      privateInterfaces,
+      artifacts,
+      ledger: ledger.patches.map(
+        ({ id, path, upstreamVersion, kind, review }) => ({
+          id,
+          path,
+          upstreamVersion,
+          kind,
+          review,
+        }),
+      ),
+      assets: await privateAssets(packages, assetPins),
+      assetTraces,
+      compatibility: {
+        wireProtocol: compatibility.wireProtocol,
+        sessionFormat: compatibility.sessionFormat,
+        securityBoundaries: compatibility.securityBoundaries,
+        goldenReplay: compatibility.goldenReplay.map(({ id }) => id),
+      },
+    },
+  };
+}
+
+function patchChecks(patch, requiredIds) {
+  const states = new Map();
+  for (const { id, name, disabled, insert } of patch)
+    if (id && !insert && disabled !== undefined)
+      states.set(id, disabled === true && name === undefined);
+  return Object.fromEntries(
+    requiredIds.map((id) => [id, states.get(id) === true]),
+  );
+}
+
+function pluginChecks(baseline, current, blocks, reviews, supplied) {
+  const patch = patchChecks(current.patch, originalDisabled);
+  const installedPatch = patchChecks(baseline.patch, originalDisabled);
+  const candidateOverlay = patchChecks(baseline.upgradePatch, upgradeDisabled);
+  for (const [id, disabled] of entries(candidateOverlay))
+    if (!disabled)
+      blocks.push({ code: 'required-upgrade-disable-missing', id });
+  for (const [id, disabled] of entries(patch))
+    if (!disabled || !installedPatch[id])
+      blocks.push({ code: 'required-plugin-disable-missing', id });
+  const originals = new Set(
+    (baseline.profiles['upstream-default']?.plugins ?? [])
+      .filter(({ id }) => originalDisabled.includes(id))
+      .map((row) => row.package),
+  );
+  const composed = current.composed ?? current.profiles;
+  const upstreamDefaults = (composed['upstream-default']?.plugins ?? [])
+    .filter(
+      ({ state, id, package: pkg }) =>
+        state !== 'disabled' &&
+        surfaces(id, pkg).some((x) => deniedSurfaces.includes(x)),
+    )
+    .map(({ id, package: pkg }) => ({ id, package: pkg }));
+  for (const profile of managedProfiles) {
+    const configured = composed[profile];
+    const actual = current.profiles[profile];
+    const previous = new Set(
+      (baseline.profiles[profile]?.plugins ?? []).map(
+        ({ id, package: pkg, state }) => `${id}:${pkg}:${state}`,
+      ),
+    );
+    if (
+      supplied &&
+      (actual?.evidence !== 'isolated-runtime' ||
+        !actual.plugins.some(({ state }) => state === 'enabled') ||
+        !capabilityKeys.every((key) =>
+          Array.isArray(actual.capabilities?.[key]),
+        ))
+    )
+      blocks.push({ code: 'missing-effective-profile-evidence', profile });
+    const checked = new Set();
+    for (const { id, package: pkg, state } of [
+      ...(configured?.plugins ?? []),
+      ...(actual?.plugins ?? []),
+    ]) {
+      const key = `${id}:${pkg}:${state}`;
+      if (state === 'disabled' || checked.has(key)) continue;
+      checked.add(key);
+      const denied = surfaces(id, pkg).find((label) =>
+        deniedSurfaces.includes(label),
+      );
+      if (
+        denied ||
+        (webProfiles.includes(profile) &&
+          (originalDisabled.includes(id) || originals.has(pkg)))
+      )
+        blocks.push({
+          code: denied ? 'unauthorized-plugin' : 'legacy-plugin-reopened',
+          profile,
+          id,
+          package: pkg,
+          surface: denied,
+        });
+      else if (supplied && !previous.has(key))
+        reviews.push({ code: 'new-profile-plugin', profile, id, package: pkg });
+    }
+    for (const kind of [
+      'tools',
+      'commands',
+      'shortcuts',
+      'rpc',
+      'mcpProviders',
+      'internalRequests',
+    ])
+      for (const entry of actual?.capabilities?.[kind] ?? []) {
+        const id = typeof entry === 'string' ? entry : entry.name;
+        const denied = surfaces(id).find((label) =>
+          deniedSurfaces.includes(label),
+        );
+        const closedLegacyRoute =
+          webProfiles.includes(profile) &&
+          (/(?:^|[/:.-])(?:feedback|trajectory|open[._-]?in[._-]?app)(?:$|[/:.-])/i.test(
+            id,
+          ) ||
+            /session[._-]?log[/:.-](?:export|upload|download|settings)(?:$|[/:.-])/i.test(
+              id,
+            ));
+        if (denied || closedLegacyRoute)
+          blocks.push({
+            code: denied
+              ? 'unauthorized-capability'
+              : 'legacy-capability-reopened',
+            profile,
+            kind,
+            id,
+            surface: denied,
+          });
+      }
+  }
+  if (
+    supplied &&
+    (!current.profiles['upstream-default']?.plugins.length ||
+      current.profiles['upstream-default'].evidence !== 'isolated-runtime')
+  )
+    blocks.push({
+      code: 'missing-effective-profile-evidence',
+      profile: 'upstream-default',
+    });
+  return { requiredDisables: patch, candidateOverlay, upstreamDefaults };
+}
+
+function outboundChecks(baseline, current, blocks, supplied) {
+  const before = configuredOutbound(baseline.profiles);
+  const after = configuredOutbound(current.composed ?? current.profiles);
+  const changes = delta(before, after);
+  const watched = [...deniedSurfaces, 'feedback', 'log-upload', 'telemetry'];
+  if (supplied) {
+    const differences = {
+      ...changes.added,
+      ...Object.fromEntries(
+        entries(changes.changed).map(([id, change]) => [id, change.after]),
+      ),
+    };
+    for (const [id, row] of entries(differences)) {
+      // Standalone receipts carry effective states and observed metadata, while
+      // a directory can also supply the actual bundle configuration.
+      const previous = before[id];
+      if (
+        row.profile !== 'upstream-default' &&
+        row.state !== 'disabled' &&
+        row.surfaces.some((surface) => watched.includes(surface)) &&
+        (current.composed || !previous || previous.state !== row.state)
+      )
+        blocks.push({
+          code: 'changed-sensitive-outbound-config',
+          id,
+          surfaces: row.surfaces,
+        });
+    }
+    for (const profile of profileNames)
+      if (
+        !monitored.every((key) =>
+          current.outbound?.coverage?.[profile]?.includes(key),
+        )
+      )
+        blocks.push({ code: 'missing-outbound-evidence', profile });
+  }
+  const observations = (current.outbound?.observations ?? [])
+    .map(
+      ({ profile, id, surface, state, fields, destinations, conditions }) => ({
+        profile,
+        id,
+        surface,
+        state,
+        fields: unique(fields),
+        destinations: unique(destinations.map(destination)),
+        conditions: unique(conditions),
+      }),
+    )
+    .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b), 'en'));
+  for (const {
+    profile,
+    id,
+    state,
+    surface,
+    fields,
+    destinations,
+  } of observations) {
+    if (profile === 'upstream-default' || state === 'disabled') continue;
+    const configured = Object.values(before).filter(
+      (entry) =>
+        entry.profile === profile &&
+        entry.state !== 'disabled' &&
+        entry.surfaces.includes(surface),
+    );
+    if (
+      deniedSurfaces.includes(surface) ||
+      destinations.some(
+        (value) =>
+          value !== 'local' &&
+          !configured.some((entry) => entry.destinations.includes(value)),
+      ) ||
+      (watched.includes(surface) &&
+        fields.some(
+          (value) => !configured.some((entry) => entry.fields.includes(value)),
+        ))
+    )
+      blocks.push({
+        code: 'unapproved-outbound-surface',
+        profile,
+        id,
+        surface,
+      });
+  }
+  return {
+    coverageRequired: monitored,
+    configured: { before, after, ...changes },
+    observed: current.outbound
+      ? { coverage: current.outbound.coverage, observations }
+      : null,
+  };
+}
+
+function runtimeChecks(baseline, current, blocks, reviews, supplied) {
+  const { version, runtime } = current;
+  const before = baseline.runtime;
+  const after = runtime ?? {};
+  const proposedEndpoints = after.endpoints ?? [];
+  const endpointChanges = delta(
+    Object.fromEntries(before.endpoints.map((row) => [row, true])),
+    Object.fromEntries(proposedEndpoints.map((row) => [row, true])),
+  );
+  const newSensitiveEndpoints = addedSensitivePageEndpoints(
+    before.endpoints,
+    proposedEndpoints,
+  );
+  for (const entry of newSensitiveEndpoints)
+    reviews.push({ code: 'new-sensitive-endpoint', ...entry });
+  if (!proposedEndpoints.length)
+    blocks.push({ code: 'missing-endpoint-inventory' });
+  else if (Object.keys(endpointChanges.removed).length)
+    reviews.push({
+      code: 'removed-endpoint-contracts',
+      count: Object.keys(endpointChanges.removed).length,
+    });
+  if (Object.keys(before.assets).length !== 5)
+    blocks.push({
+      code: 'private-asset-baseline-count',
+      expected: 5,
+      actual: Object.keys(before.assets).length,
+    });
+  if (!isDeepStrictEqual(Object.keys(before.assets), before.assetTraces))
+    blocks.push({
+      code: 'private-asset-tracing-mismatch',
+      traced: before.assetTraces,
+    });
+  for (const [key, pinned] of entries(before.assets)) {
+    const asset = after.assets?.[key];
+    if (
+      !asset ||
+      asset.package !== pinned.package ||
+      asset.path !== pinned.path ||
+      !digest.test(asset.sha256) ||
+      asset.sha256 !== asset.expectedSha256 ||
+      !pinned.exports.every((symbol) => asset.exports?.includes(symbol))
+    )
+      blocks.push({ code: 'private-asset-mismatch', asset: key });
+  }
+  const declared = (after.privateInterfaces ?? []).map(
+    (entry) => entry.upstreamInterface,
+  );
+  for (const specifier of current.missingPrivateTargets ?? [])
+    blocks.push({ code: 'private-subpath-missing', specifier });
+  if (
+    !Array.isArray(after.privateInterfaces) ||
+    !Array.isArray(after.ledger) ||
+    !after.compatibility
+  )
+    blocks.push({ code: 'missing-runtime-contract-evidence' });
+  for (const item of after.ledger ?? [])
+    if (item.upstreamVersion !== version)
+      blocks.push({ code: 'patch-ledger-version-mismatch', id: item.id });
+  for (const item of after.privateInterfaces ?? [])
+    if (
+      item.upstreamVersion !== version ||
+      !after.ledger?.some(({ id }) => id === item.ledgerId)
+    )
+      blocks.push({
+        code: 'unowned-private-subpath',
+        specifier: item.upstreamInterface,
+      });
+  if (
+    after.compatibility?.sessionFormat?.split('@').at(-1) !== version ||
+    after.compatibility.wireProtocol !== before.compatibility.wireProtocol ||
+    !isDeepStrictEqual(
+      after.compatibility.securityBoundaries,
+      before.compatibility.securityBoundaries,
+    ) ||
+    before.compatibility.goldenReplay.some(
+      (id) => !after.compatibility.goldenReplay?.includes(id),
+    )
+  )
+    blocks.push({ code: 'runtime-compatibility-mismatch' });
+  for (const name of artifactNames) {
+    const artifact = after.artifacts?.[name];
+    const releasePins = (!supplied && artifact?.versions) || [
+      artifact?.version,
+    ];
+    const nodePins = (!supplied && artifact?.nodeVersions) || [
+      artifact?.nodeVersion,
+    ];
+    if (
+      !releasePins.length ||
+      releasePins.some((pin) => pin !== version) ||
+      (['guest', 'person-vm'].includes(name) &&
+        (!nodePins.length ||
+          nodePins.some((pin) => pin !== guestImage.nodeVersion))) ||
+      (supplied && !digest.test(artifact?.sha256))
+    )
+      blocks.push({ code: 'artifact-pin-mismatch', artifact: name });
+  }
+  return {
+    endpoints: {
+      before: before.endpoints,
+      after: proposedEndpoints,
+      ...endpointChanges,
+      newSensitive: newSensitiveEndpoints,
+    },
+    privateSubpaths: {
+      before: before.privateInterfaces,
+      after: after.privateInterfaces ?? null,
+      declared,
+    },
+    privateAssets: {
+      nextTraces: before.assetTraces,
+      before: before.assets,
+      after: after.assets ?? null,
+      ...delta(before.assets, after.assets ?? {}),
+    },
+    artifacts: { before: before.artifacts, after: after.artifacts ?? null },
+    compatibility: {
+      before: before.compatibility,
+      after: after.compatibility ?? null,
+    },
+    patchLedger: { before: before.ledger, after: after.ledger ?? null },
+  };
+}
+
+const label = (value) =>
+  typeof value === 'string' && /^[\w.@/+:-]{1,240}$/.test(value);
+const endpoint =
+  /^@deepseek-ai\/dsh[\w-]*\t[^\s/]+\/[^\s/]+\t[^\s/]+\t(?:stream|unary)$/;
+const object = (value) =>
+  value && typeof value === 'object' && !Array.isArray(value);
+const labels = (list) =>
+  Array.isArray(list) &&
+  list.every((value) => typeof value === 'string' && label(value));
+
+function validateSnapshot(snapshot) {
+  const require = (ok, section) => {
+    if (!ok) throw new Error(`Invalid candidate snapshot ${section}`);
+  };
+  require(snapshot?.schemaVersion === 1 &&
+    versions.test(snapshot.version), 'schema/version');
+  if (snapshot.packages !== undefined) {
+    require(Array.isArray(snapshot.packages) &&
+      snapshot.packages.every(
+        (pkg) =>
+          packageName.test(pkg?.name) &&
+          versions.test(pkg.version) &&
+          dependencySections.every(
+            (section) =>
+              pkg[section] === undefined ||
+              (object(pkg[section]) &&
+                Object.values(pkg[section]).every(
+                  (pin) => typeof pin === 'string',
+                )),
+          ),
+      ), 'packages');
+    require(new Set(
+      snapshot.packages.map(({ name, version }) => `${name}@${version}`),
+    ).size === snapshot.packages.length, 'duplicate packages');
+  }
+  if (snapshot.profiles !== undefined) {
+    require(object(snapshot.profiles), 'profiles');
+    for (const [profile, value] of entries(snapshot.profiles)) {
+      require(profileNames.includes(profile) &&
+        ['isolated-runtime', 'cordis-composition'].includes(value?.evidence) &&
+        Array.isArray(value.plugins) &&
+        value.plugins.every(
+          (row) =>
+            label(row?.id) &&
+            label(row.package) &&
+            ['enabled', 'disabled', 'conditional'].includes(row.state) &&
+            (row.path === undefined || label(row.path)),
+        ) &&
+        new Set(value.plugins.map((row) => row.path ?? row.id)).size ===
+          value.plugins.length, 'profile plugin rows');
+      if (value.capabilities !== undefined) {
+        const { tools, promptSha256, ...rest } = value.capabilities;
+        require(Array.isArray(tools) &&
+          tools.every(
+            (tool) => label(tool?.name) && digest.test(tool.schemaSha256),
+          ) &&
+          Array.isArray(promptSha256) &&
+          promptSha256.every((sum) => digest.test(sum)) &&
+          capabilityKeys
+            .slice(2)
+            .every((key) => labels(rest[key])), 'profile capability evidence');
+      }
+    }
+  }
+  if (snapshot.outbound !== undefined) {
+    require(object(snapshot.outbound?.coverage) &&
+      entries(snapshot.outbound.coverage).every(
+        ([profile, value]) =>
+          profileNames.includes(profile) &&
+          labels(value) &&
+          value.every((surface) => monitored.includes(surface)),
+      ) &&
+      Array.isArray(snapshot.outbound.observations) &&
+      snapshot.outbound.observations.every(
+        (row) =>
+          profileNames.includes(row?.profile) &&
+          label(row.id) &&
+          monitored.includes(row.surface) &&
+          ['enabled', 'disabled', 'conditional'].includes(row.state) &&
+          labels(row.fields) &&
+          labels(row.conditions) &&
+          Array.isArray(row.destinations) &&
+          row.destinations.every((value) => typeof value === 'string'),
+      ), 'outbound metadata');
+  }
+  if (snapshot.runtime?.endpoints !== undefined)
+    require(Array.isArray(snapshot.runtime.endpoints) &&
+      snapshot.runtime.endpoints.every((row) => endpoint.test(row)) &&
+      new Set(snapshot.runtime.endpoints).size ===
+        snapshot.runtime.endpoints.length, 'Typert endpoint rows');
+  const runtime = snapshot.runtime;
+  if (runtime?.assets !== undefined)
+    require(object(runtime.assets) &&
+      entries(runtime.assets).every(
+        ([key, asset]) =>
+          object(asset) &&
+          key === asset.package + '/' + asset.path &&
+          packageName.test(asset.package) &&
+          /^lib\/client[\w.-]*\.js$/.test(asset.path) &&
+          digest.test(asset.sha256) &&
+          digest.test(asset.expectedSha256) &&
+          labels(asset.exports),
+      ), 'runtime asset identities');
+  if (runtime?.privateInterfaces !== undefined)
+    require(Array.isArray(runtime.privateInterfaces) &&
+      runtime.privateInterfaces.every(
+        (item) =>
+          label(item?.upstreamInterface) &&
+          label(item.adapter) &&
+          label(item.ledgerId) &&
+          versions.test(item.upstreamVersion),
+      ), 'runtime private interfaces');
+  if (runtime?.ledger !== undefined)
+    require(Array.isArray(runtime.ledger) &&
+      runtime.ledger.every(
+        (item) =>
+          label(item?.id) &&
+          label(item.path) &&
+          versions.test(item.upstreamVersion),
+      ), 'runtime patch ledger');
+  if (runtime?.artifacts !== undefined)
+    require(object(runtime.artifacts) &&
+      entries(runtime.artifacts).every(
+        ([name, artifact]) =>
+          artifactNames.includes(name) &&
+          versions.test(artifact?.version) &&
+          digest.test(artifact.sha256) &&
+          (artifact.nodeVersion === undefined ||
+            versions.test(artifact.nodeVersion)),
+      ), 'runtime artifact receipts');
+  if (runtime?.compatibility !== undefined)
+    require(label(runtime.compatibility?.wireProtocol) &&
+      label(runtime.compatibility.sessionFormat) &&
+      object(runtime.compatibility.securityBoundaries) &&
+      labels(
+        runtime.compatibility.goldenReplay,
+      ), 'runtime compatibility contract');
+}
+
+function runtimeEvidence(runtime) {
+  if (!runtime) return;
+  const pick = (item, fields) =>
+    Object.fromEntries(fields.map((key) => [key, item[key]]));
+  const project = (items, fields) => items?.map((item) => pick(item, fields));
+  const projectMap = (items, fields) =>
+    items &&
+    Object.fromEntries(
+      entries(items).map(([key, item]) => [key, pick(item, fields)]),
+    );
+  return {
+    endpoints: runtime.endpoints?.slice().sort(),
+    privateInterfaces: project(runtime.privateInterfaces, [
+      'upstreamInterface',
+      'upstreamVersion',
+      'adapter',
+      'ledgerId',
+    ]),
+    ledger: project(runtime.ledger, ['id', 'path', 'upstreamVersion']),
+    artifacts: projectMap(runtime.artifacts, [
+      'version',
+      'sha256',
+      'nodeVersion',
+    ]),
+    assets: projectMap(runtime.assets, [
+      'package',
+      'path',
+      'exports',
+      'sha256',
+      'expectedSha256',
+    ]),
+    compatibility:
+      runtime.compatibility &&
+      pick(runtime.compatibility, [
+        'wireProtocol',
+        'sessionFormat',
+        'securityBoundaries',
+        'goldenReplay',
+      ]),
+  };
+}
+
+async function candidateFacts(path, baseline, root) {
+  const directory = (await stat(path)).isDirectory() ? path : null;
+  const snapshot = directory
+    ? await optional(json(join(directory, 'precheck-snapshot.json')))
+    : await json(path);
+  if (snapshot !== undefined) validateSnapshot(snapshot);
+  const packages = directory ? await loadPackages(directory) : [];
+  const manifests = packages.map(({ meta }) => meta);
+  const versionsFound = unique(
+    manifests.filter(({ name }) => isDsh(name)).map(({ version }) => version),
+  );
+  const version =
+    snapshot?.version ?? (versionsFound.length === 1 ? versionsFound[0] : null);
+  const patch = directory
+    ? ((await optional(
+        readFile(join(directory, 'cordis.patch.yml'), 'utf8'),
+      ).then((text) => text && yamlEntries(text))) ?? baseline.patch)
+    : baseline.patch;
+  const composed = packages.length
+    ? await composeProfiles(packages, patch, root)
+    : undefined;
+  const profiles = snapshot?.profiles ?? composed ?? {};
+  const runtime = runtimeEvidence(snapshot?.runtime);
+  const issues = [];
+  if (
+    manifests.length &&
+    snapshot?.packages &&
+    !isDeepStrictEqual(packageGraph(manifests), packageGraph(snapshot.packages))
+  )
+    issues.push({ code: 'snapshot-package-graph-mismatch' });
+  let assets = runtime?.assets;
+  if (packages.length) {
+    const disk = await privateAssets(packages, baseline.runtime.assets);
+    assets = Object.fromEntries(
+      await Promise.all(
+        entries(disk).map(async ([key, file]) => {
+          const proof = runtime?.assets?.[key];
+          const pkg = packages.find(({ meta }) => meta.name === file.package);
+          const installed =
+            pkg && (await optional(stat(join(pkg.directory, 'lib'))));
+          return [
+            key,
+            {
+              ...file,
+              ...proof,
+              sha256: installed
+                ? file.sha256
+                : (file.sha256 ?? proof?.sha256 ?? null),
+            },
+          ];
+        }),
+      ),
+    );
+  }
+  return {
+    version,
+    packages: manifests.length ? manifests : (snapshot?.packages ?? []),
+    profiles,
+    composed,
+    patch,
+    issues,
+    outbound: snapshot?.outbound,
+    runtime: runtime || assets ? { ...runtime, assets } : undefined,
+  };
+}
+
+export async function runPrecheck({ root = repo, candidate, out } = {}) {
+  const baseline = await currentFacts(root);
+  const current = candidate
+    ? await candidateFacts(candidate, baseline, root)
+    : baseline;
+  const supplied = Boolean(candidate);
+  const distributionBlocks = [...(current.issues ?? [])];
+  const pluginBlocks = [],
+    outboundBlocks = [],
+    runtimeBlocks = [];
+  const pluginReviews = [],
+    runtimeReviews = [];
+  const before = packageGraph(baseline.packages),
+    after = packageGraph(current.packages);
+  const installedEvidence =
+    baseline.upstream.version === baseline.version &&
+    baseline.upstream.commit === baseline.installed.commit &&
+    baseline.upstream.sourceArchiveSha256 ===
+      baseline.installed.sourceArchiveSha256;
+  if (!installedEvidence)
+    distributionBlocks.push({ code: 'installed-distribution-pin-mismatch' });
+  if (
+    !current.version ||
+    !Object.keys(after).some(isDsh) ||
+    Object.entries(after).some(
+      ([name, packages]) =>
+        isDsh(name) &&
+        packages.some(({ version }) => version !== current.version),
+    )
+  )
+    distributionBlocks.push({ code: 'candidate-single-generation-required' });
+
+  const report = (findings, detail, reviews = []) => ({
+    schemaVersion: 1,
+    installedVersion: baseline.version,
+    candidateVersion: current.version,
+    mode: supplied ? 'candidate' : 'installed',
+    status: findings.length ? 'blocked' : reviews.length ? 'review' : 'pass',
+    findings,
+    reviews,
+    ...detail,
+  });
+  const profilesBefore = profileView(baseline.profiles);
+  const profilesAfter = profileView(current.profiles);
+  const checks = pluginChecks(
+    baseline,
+    current,
+    pluginBlocks,
+    pluginReviews,
+    supplied,
+  );
+  for (const name of profileNames)
+    if (!baseline.profiles[name]?.plugins.length)
+      pluginBlocks.push({ code: 'missing-installed-profile', profile: name });
+  const outbound = outboundChecks(baseline, current, outboundBlocks, supplied);
+  const runtime = runtimeChecks(
+    baseline,
+    current,
+    runtimeBlocks,
+    runtimeReviews,
+    supplied,
+  );
+  const reports = {
+    'distribution-diff': report(distributionBlocks, {
+      installed: baseline.installed,
+      configuredCandidate: baseline.candidate,
+      installedLock: baseline.lockInventory,
+      workspaceDependencies: baseline.workspaceDependencies,
+      packages: { before, after, ...delta(before, after) },
+    }),
+    'plugin-profile-diff': report(
+      pluginBlocks,
+      {
+        ...checks,
+        profiles: {
+          before: profilesBefore,
+          after: profilesAfter,
+          ...delta(profilesBefore, profilesAfter),
+        },
+        candidateComposition:
+          supplied && current.composed ? profileView(current.composed) : null,
+      },
+      pluginReviews,
+    ),
+    'outbound-surface-diff': report(outboundBlocks, outbound),
+    'runtime-contract-diff': report(runtimeBlocks, runtime, runtimeReviews),
+  };
+  if (out) {
+    await mkdir(out, { recursive: true });
+    for (const [name, value] of Object.entries(reports))
+      await writeFile(
+        join(out, name + '.json'),
+        JSON.stringify(value, null, 2) + '\n',
+      );
+  }
+  return reports;
+}
+
+if (
+  process.argv[1] &&
+  import.meta.url === pathToFileURL(resolve(process.argv[1])).href
+) {
+  try {
+    const { values } = parseArgs({
+      options: {
+        candidate: { type: 'string' },
+        out: {
+          type: 'string',
+          default: join(repo, '.local/dsh-upgrade-precheck'),
+        },
+      },
+    });
+    const reports = await runPrecheck(values);
+    for (const [name, { status, findings, reviews }] of Object.entries(reports))
+      console.log(
+        `${name}.json ${status} (${findings.length} blocking, ${reviews.length} review)`,
+      );
+    console.log(`Reports: ${resolve(values.out)}`);
+    process.exitCode = Number(
+      Object.values(reports).some(({ findings }) => findings.length > 0),
+    );
+  } catch (error) {
+    console.error(error.message);
+    process.exitCode = 2;
+  }
+}

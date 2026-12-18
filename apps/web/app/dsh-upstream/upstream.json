@@ -12,7 +12,6 @@
     "packages/client/ui-layout/src/client/AppFrame.module.css",
     "packages/client/ui-sidebar/src/client/SidebarRoot.module.css",
     "packages/client/ui-conversation/src/client/skeleton/ConversationRoot.module.css",
-    "packages/client/ui-conversation/src/client/queue/QueueDock.module.css",
     "packages/client/ui-primitives/src/icons/index.tsx (six QueueDock glyphs and Think glyph)",
     "packages/client/ui-primitives/src/DisclosureRow.tsx",
     "packages/client/ui-primitives/src/DisclosureRow.module.css",
@@ -30,12 +29,6 @@
       "target": "apps/web/app/chatflow/dsh-upstream/settings/SettingsRoot.tsx",
       "reuse": "Keep the native settings Modal, navigation buttons, focus trap and restoration.",
       "productChanges": "The existing host-added mobile section dropdown uses shared SelectField, like all ordinary host selects. Native rc.2 exposes no general Select; browser options, values and keyboard behavior remain native."
-    },
-    {
-      "source": "packages/client/ui-conversation/src/client/queue/QueueDock.tsx",
-      "target": "apps/web/app/chatflow/queued-messages-dock.tsx",
-      "reuse": "Native single-row / collapsed count list, awaited actions, unmodified QueueDock CSS and six native icons",
-      "productChanges": "PostgreSQL authoritative inbox instead of local runtime store; edit returns text and attachments to composer; tenant-scoped remove/steer; no browser scheduler"
     },
     {
       "source": "packages/client/ui-primitives/src/DisclosureRow.tsx; packages/client/ui-primitives/src/TextShimmer.tsx; packages/client/ui-tool/src/client/tool/components/ToolRow.tsx",

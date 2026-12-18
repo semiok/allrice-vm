@@ -340,6 +340,8 @@ Allrice 只把原生组件的会话 Store / updateQueue 换接现有 PostgreSQL 
 
 替换旧“发送方式”下拉框和排队 assistant 占位。原生上游使用行内编辑，Allrice 为文件附件改为取回完整输入框；服务端对已领取消息拒绝编辑/撤回，并在撤回已释放队首时唤醒下一条。数据库隔离集成与浏览器验收覆盖队列持久化、FIFO、编辑附件、撤回、原生引导和会话切换。
 
+MET-309 U0 核实旧 ChatFlow QueueDock 适配器与专用 CSS 已无消费者后卸载。4.0 的原生队列接缝、可靠接收凭据、历史读取与仍有共享使用的图标继续保留。
+
 ### 会话思考与执行状态折叠（2026-09-24）
 
 固定 WebUI `0.1.1-rc.2` / `b150a551b8d465e31e418e1b2eaf5e79bbb7d28e`。先复核原生 `ReasoningRow`、`DisclosureRow`、`ToolCallTree`：直接引入 `DisclosureRow` 组件、未修改的两份 CSS 与 Think 图标，复用鼠标/键盘折叠和运行中扫光动效。导入路径及字符串类名连接仅做本仓适配，来源记录于 WebUI `upstream.json`。
