@@ -1,6 +1,7 @@
 'use client';
 
 import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
+import { requestFailureMessage } from '../../lib/chatflow/request-failure';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   EmployeeInstanceLifecycleInputSchema,
@@ -11,7 +12,7 @@ import {
   type EmployeeInstance,
 } from '@allrice/contracts';
 import type { Workspace } from './chatflow-types';
-import { readJson } from './chatflow-utils';
+import { readJson, requireChatflowSignIn } from './chatflow-utils';
 
 type LifecycleInput = ReturnType<
   typeof EmployeeInstanceLifecycleInputSchema.parse
@@ -25,6 +26,7 @@ type Mutation = {
   error?: string;
   uncertain?: boolean;
   denied?: boolean;
+  status?: number;
   target?: EmployeeDetailsProfile;
 };
 
@@ -37,6 +39,12 @@ class InstanceReadError extends Error {
       cause instanceof Error ? cause.message : '归档列表读取失败，请重试。',
     );
   }
+}
+
+function accessDenied(cause: unknown): cause is InstanceReadError {
+  return (
+    cause instanceof InstanceReadError && [401, 403, 404].includes(cause.status)
+  );
 }
 
 // Only the HTTP envelope is unpacked here. Domain fields always pass through
@@ -58,13 +66,16 @@ export async function readEmployeeArchiveHistory(
   const restorableInstanceIds = new Set<string>();
   let cursor: string | null = null;
   do {
+    signal.throwIfAborted();
     const response = await fetchPage(cursor);
+    signal.throwIfAborted();
     let body: unknown;
     try {
       body = await readJson<unknown>(response, { onAuthenticationRequired });
     } catch (cause) {
       throw new InstanceReadError(response.status, cause);
     }
+    signal.throwIfAborted();
     for (const raw of EmployeeInstanceSchema.array().parse(
       field(body, 'instances'),
     )) {
@@ -92,32 +103,68 @@ export async function readEmployeeArchiveHistory(
         restorableInstanceIds.add(instance.id);
       }
     }
-  } while (cursor && !signal.aborted);
+  } while (cursor);
   return {
     instances,
     restorableInstanceIds,
   };
 }
 
+export function employeeArchiveScope(
+  workspace: Workspace | null,
+  headers: Record<string, string>,
+) {
+  const loginSessionId =
+    workspace?.loginSessionId ?? headers['x-allrice-expected-session-id'];
+  return `${workspace?.organizationId}/${workspace?.workspaceId}/${workspace?.viewerId}/${loginSessionId}/${headers['x-allrice-account-id'] ?? ''}`;
+}
+
 export function useEmployeeArchive({
   workspace,
   headers,
   selectedInstanceId,
+  historyEnabled = true,
   onChanged,
   onAuthenticationRequired,
+  lifetime,
+  isCurrentAccount,
+  acceptSessionChangeReply,
 }: {
   onAuthenticationRequired?: () => void;
+  lifetime?: AbortSignal;
+  isCurrentAccount?: () => boolean;
+  acceptSessionChangeReply?: (reply: Response) => Response;
   workspace: Workspace | null;
   headers: Record<string, string>;
   selectedInstanceId?: string;
+  historyEnabled?: boolean;
   onChanged: (instance: EmployeeInstance) => void | Promise<void>;
 }) {
   const organizationId = workspace?.organizationId;
   const workspaceId = workspace?.workspaceId;
   const ownerId = workspace?.viewerId;
-  const scope = `${organizationId}/${workspaceId}/${ownerId}`;
+  const loginSessionId =
+    workspace?.loginSessionId ?? headers['x-allrice-expected-session-id'];
+  const scope = employeeArchiveScope(workspace, headers);
   const currentScope = useRef(scope);
   currentScope.current = scope;
+  const isCurrentScope = useCallback(
+    () => currentScope.current === scope && (isCurrentAccount?.() ?? true),
+    [scope, isCurrentAccount],
+  );
+  const requestHeaders = loginSessionId
+    ? { ...headers, 'x-allrice-expected-session-id': loginSessionId }
+    : headers;
+  const readPorts = useRef({
+    headers: requestHeaders,
+    onAuthenticationRequired,
+    acceptSessionChangeReply,
+  });
+  readPorts.current = {
+    headers: requestHeaders,
+    onAuthenticationRequired,
+    acceptSessionChangeReply,
+  };
   const changed = useRef(onChanged);
   changed.current = onChanged;
   const [revision, setRevision] = useState(0);
@@ -140,7 +187,49 @@ export function useEmployeeArchive({
   const [mutation, setMutation] = useState<Mutation>();
   const write = useRef<AbortController | null>(null);
   const historyRead = useRef<AbortController | null>(null);
+  const previewRead = useRef<AbortController | null>(null);
   const requests = useRef(new Map<string, LifecycleInput>());
+
+  const revokeReads = useCallback(
+    (error: string) => {
+      historyRead.current?.abort();
+      historyRead.current = null;
+      previewRead.current?.abort();
+      previewRead.current = null;
+      setPage({ scope, instances: [], loading: false, denied: true, error });
+      setSelected(undefined);
+    },
+    [scope],
+  );
+
+  const withLifetime = useCallback(
+    (signal: AbortSignal) =>
+      lifetime ? AbortSignal.any([signal, lifetime]) : signal,
+    [lifetime],
+  );
+  const rejectAccess = useCallback(
+    (response: Response) => {
+      if (![401, 403, 404].includes(response.status)) return;
+      const message = requestFailureMessage({ status: response.status });
+      revokeReads(message);
+      if (response.status === 401) {
+        const ports = readPorts.current;
+        ports.acceptSessionChangeReply?.(response);
+        if (!lifetime?.aborted)
+          (ports.onAuthenticationRequired ?? requireChatflowSignIn)();
+      }
+      return message;
+    },
+    [lifetime, revokeReads],
+  );
+  const requireReadAccess = useCallback(
+    (response: Response) => {
+      const message = rejectAccess(response);
+      if (message)
+        throw new InstanceReadError(response.status, new Error(message));
+    },
+    [rejectAccess],
+  );
 
   const validate = useCallback(
     (value: unknown, id?: string) => {
@@ -158,14 +247,24 @@ export function useEmployeeArchive({
   );
   const readInstance = useCallback(
     async (id: string, signal: AbortSignal) => {
+      signal.throwIfAborted();
+      if (!isCurrentScope())
+        throw new DOMException('Employee scope changed', 'AbortError');
+      const ports = readPorts.current;
       const response = await fetch(
         `/api/v1/employee-instances/${encodeURIComponent(id)}?workspaceId=${encodeURIComponent(workspaceId ?? '')}`,
-        { headers, cache: 'no-store', signal },
+        { headers: ports.headers, cache: 'no-store', signal },
       );
+      signal.throwIfAborted();
+      if (!isCurrentScope())
+        throw new DOMException('Employee scope changed', 'AbortError');
+      requireReadAccess(response);
       try {
         return validate(
           field(
-            await readJson<unknown>(response, { onAuthenticationRequired }),
+            await readJson<unknown>(response, {
+              onAuthenticationRequired: ports.onAuthenticationRequired,
+            }),
             'instance',
           ),
           id,
@@ -174,11 +273,11 @@ export function useEmployeeArchive({
         throw new InstanceReadError(response.status, cause);
       }
     },
-    [headers, workspaceId, validate],
+    [workspaceId, validate, isCurrentScope, requireReadAccess],
   );
   const remember = useCallback(
     (instance: EmployeeInstance) => {
-      if (currentScope.current !== scope) return;
+      if (!isCurrentScope()) return;
       setSelected((old) =>
         old?.key === `${scope}/${instance.id}` &&
         old.instance &&
@@ -210,15 +309,28 @@ export function useEmployeeArchive({
         };
       });
     },
-    [scope],
+    [scope, isCurrentScope],
   );
   const reload = useCallback(() => {
-    historyRead.current?.abort();
+    if (
+      !historyEnabled ||
+      lifetime?.aborted ||
+      !isCurrentScope() ||
+      historyRead.current
+    )
+      return;
     setPage((old) =>
       old ? { ...old, loading: true, restorableInstanceIds: undefined } : old,
     );
     setRevision((value) => value + 1);
-  }, []);
+  }, [historyEnabled, lifetime, isCurrentScope]);
+
+  function reloadAfterWrite() {
+    if (!isCurrentScope() || lifetime?.aborted) return;
+    historyRead.current?.abort();
+    historyRead.current = null;
+    reload();
+  }
 
   useEffect(() => {
     requests.current.clear();
@@ -226,11 +338,24 @@ export function useEmployeeArchive({
     write.current = null;
     setMutation(undefined);
     return () => write.current?.abort();
-  }, [scope]);
+  }, [scope, lifetime]);
 
   useEffect(() => {
-    if (!organizationId || !workspaceId || !ownerId) return;
+    if (!historyEnabled) {
+      setPage(undefined);
+      return;
+    }
+    if (
+      !organizationId ||
+      !workspaceId ||
+      !ownerId ||
+      lifetime?.aborted ||
+      !isCurrentScope()
+    )
+      return;
     const controller = new AbortController();
+    const signal = withLifetime(controller.signal);
+    const ports = readPorts.current;
     historyRead.current = controller;
     setPage((old) => ({
       scope,
@@ -243,20 +368,29 @@ export function useEmployeeArchive({
     void (async () => {
       const { instances, restorableInstanceIds } =
         await readEmployeeArchiveHistory(
-          (cursor) => {
+          async (cursor) => {
+            if (!isCurrentScope()) controller.abort();
+            signal.throwIfAborted();
             const query = new URLSearchParams({ workspaceId, view: 'history' });
             if (cursor) query.set('beforeId', cursor);
-            return fetch(`/api/v1/employee-instances?${query}`, {
-              headers,
-              cache: 'no-store',
-              signal: controller.signal,
-            });
+            const response = await fetch(
+              `/api/v1/employee-instances?${query}`,
+              {
+                headers: ports.headers,
+                cache: 'no-store',
+                signal,
+              },
+            );
+            if (!isCurrentScope()) controller.abort();
+            signal.throwIfAborted();
+            requireReadAccess(response);
+            return response;
           },
           validate,
-          controller.signal,
-          onAuthenticationRequired,
+          signal,
+          ports.onAuthenticationRequired,
         );
-      if (controller.signal.aborted || currentScope.current !== scope) return;
+      if (signal.aborted || !isCurrentScope()) return;
       setPage((old) => {
         // A selected-instance read or lifecycle receipt may be newer than a
         // page that started before it. Never restore an older lifecycle value.
@@ -276,31 +410,27 @@ export function useEmployeeArchive({
         old?.scope === scope &&
         old.operation === 'restore' &&
         old.denied &&
+        old.status !== 401 &&
+        old.status !== 403 &&
         !old.busy &&
         restorableInstanceIds.has(old.instanceId)
           ? undefined
           : old,
       );
-    })().catch((cause: unknown) => {
-      if (!controller.signal.aborted && currentScope.current === scope)
+    })()
+      .catch(() => {
+        if (signal.aborted || !isCurrentScope()) return;
         setPage((old) => ({
           scope,
-          instances:
-            old?.scope === scope &&
-            !(
-              cause instanceof InstanceReadError &&
-              [401, 403, 404].includes(cause.status)
-            )
-              ? old.instances
-              : [],
+          instances: old?.scope === scope ? old.instances : [],
           loading: false,
           error: '归档列表读取失败，请重试。',
-          denied:
-            (cause instanceof InstanceReadError &&
-              [401, 403, 404].includes(cause.status)) ||
-            (old?.scope === scope && old.denied),
+          denied: old?.scope === scope && old.denied,
         }));
-    });
+      })
+      .finally(() => {
+        if (historyRead.current === controller) historyRead.current = null;
+      });
     return () => {
       controller.abort();
       if (historyRead.current === controller) historyRead.current = null;
@@ -309,18 +439,24 @@ export function useEmployeeArchive({
     organizationId,
     workspaceId,
     ownerId,
+    historyEnabled,
     scope,
-    headers,
     revision,
     validate,
+    requireReadAccess,
+    lifetime,
+    withLifetime,
+    isCurrentScope,
   ]);
 
   useEffect(() => {
-    if (!selectedInstanceId || !ownerId) return;
+    if (!selectedInstanceId || !ownerId || lifetime?.aborted) return;
     const controller = new AbortController();
-    void readInstance(selectedInstanceId, controller.signal)
+    const signal = withLifetime(controller.signal);
+    previewRead.current = controller;
+    void readInstance(selectedInstanceId, signal)
       .then((instance) => {
-        if (!controller.signal.aborted && currentScope.current === scope) {
+        if (!signal.aborted && isCurrentScope()) {
           setSelected((old) =>
             old?.key === selectedKey &&
             old.instance &&
@@ -332,22 +468,24 @@ export function useEmployeeArchive({
         }
       })
       .catch((cause: unknown) => {
-        if (!controller.signal.aborted && currentScope.current === scope)
-          setSelected((old) =>
-            old?.key === selectedKey &&
-            old.instance &&
-            (!(cause instanceof InstanceReadError) || cause.status >= 500)
-              ? old
-              : {
-                  key: selectedKey,
-                  error:
-                    cause instanceof Error
-                      ? cause.message
-                      : '归档列表读取失败，请重试。',
-                },
-          );
+        if (signal.aborted || !isCurrentScope()) return;
+        const error =
+          cause instanceof Error ? cause.message : '归档列表读取失败，请重试。';
+        setSelected((old) =>
+          old?.key === selectedKey &&
+          old.instance &&
+          (!(cause instanceof InstanceReadError) || cause.status >= 500)
+            ? old
+            : { key: selectedKey, error },
+        );
+      })
+      .finally(() => {
+        if (previewRead.current === controller) previewRead.current = null;
       });
-    return () => controller.abort();
+    return () => {
+      controller.abort();
+      if (previewRead.current === controller) previewRead.current = null;
+    };
   }, [
     selectedInstanceId,
     ownerId,
@@ -356,18 +494,29 @@ export function useEmployeeArchive({
     revision,
     readInstance,
     remember,
+    lifetime,
+    withLifetime,
+    isCurrentScope,
   ]);
 
   useEffect(() => {
+    if (!historyEnabled) return;
     window.addEventListener('focus', reload);
     return () => window.removeEventListener('focus', reload);
-  }, [reload]);
+  }, [historyEnabled, reload]);
 
   async function mutate(
     operation: Operation,
     target: EmployeeDetailsProfile | EmployeeInstance,
   ) {
-    if (!workspaceId || !ownerId || write.current) return false;
+    if (
+      !workspaceId ||
+      !ownerId ||
+      !isCurrentScope() ||
+      write.current ||
+      lifetime?.aborted
+    )
+      return false;
     const instanceId = 'instanceId' in target ? target.instanceId : target.id;
     if (
       operation === 'archive' &&
@@ -375,11 +524,11 @@ export function useEmployeeArchive({
     )
       return false;
     const controller = new AbortController();
+    const signal = withLifetime(controller.signal);
     write.current = controller;
     const key = `${scope}/${instanceId}/${operation}`;
     let input = requests.current.get(key);
     let knownFailure = false;
-    let denied = false;
     let restoreBlocked = false;
     let attempted = false;
     let settle: ReturnType<typeof beginEmployeePageWrite>;
@@ -396,12 +545,13 @@ export function useEmployeeArchive({
         // Restore the latest archived snapshot, never a chosen old persona.
         const current =
           operation === 'restore'
-            ? await readInstance(instanceId, controller.signal)
+            ? await readInstance(instanceId, signal)
             : undefined;
+        if (signal.aborted || !isCurrentScope()) return false;
         if (current && !current.archivedAt) {
           remember(current);
           await changed.current(current);
-          reload();
+          reloadAfterWrite();
           return true;
         }
         input = EmployeeInstanceLifecycleInputSchema.parse({
@@ -422,22 +572,41 @@ export function useEmployeeArchive({
         `/api/v1/employee-instances/${encodeURIComponent(instanceId)}/lifecycle`,
         {
           method: 'POST',
-          headers: { ...headers, 'content-type': 'application/json' },
+          headers: { ...requestHeaders, 'content-type': 'application/json' },
           body: JSON.stringify(input),
-          signal: controller.signal,
+          signal,
         },
       );
       knownFailure = response.status >= 400 && response.status < 500;
-      denied = [401, 403, 404].includes(response.status);
-      if (operation === 'restore') {
-        const conflict =
-          response.status === 409
-            ? ((await response
-                .clone()
-                .json()
-                .catch(() => null)) as { error?: { code?: string } } | null)
-            : null;
-        restoreBlocked = denied || conflict?.error?.code === 'QUOTA_EXCEEDED';
+      // A definitive POST rejection settles the write even if the account
+      // changes or the current instance cannot be read.
+      confirmed = knownFailure;
+      if (signal.aborted || !isCurrentScope()) return false;
+      if ([401, 403, 404].includes(response.status)) {
+        // A denial is a definitive rejection. Do not infer success from
+        // whatever the current instance happens to look like afterward.
+        requests.current.delete(key);
+        const error = rejectAccess(response);
+        if (signal.aborted || !isCurrentScope()) return false;
+        setMutation({
+          scope,
+          instanceId,
+          operation,
+          busy: false,
+          denied: true,
+          status: response.status,
+          error,
+        });
+        if (operation === 'restore' && response.status !== 401)
+          reloadAfterWrite();
+        return false;
+      }
+      if (operation === 'restore' && response.status === 409) {
+        const conflict = (await response
+          .clone()
+          .json()
+          .catch(() => null)) as { error?: { code?: string } } | null;
+        restoreBlocked = conflict?.error?.code === 'QUOTA_EXCEEDED';
       }
       const receipt = validate(
         field(
@@ -451,58 +620,31 @@ export function useEmployeeArchive({
         Boolean(receipt.archivedAt) !== (operation === 'archive')
       )
         throw new Error('归档列表读取失败，请重试。');
-      if (controller.signal.aborted || currentScope.current !== scope)
-        return false;
+      if (signal.aborted || !isCurrentScope()) return false;
       settle?.('recorded');
       settle = undefined;
-      const current = await readInstance(instanceId, controller.signal);
+      const current = await readInstance(instanceId, signal);
       if (Boolean(current.archivedAt) !== (operation === 'archive'))
         throw new Error('归档列表读取失败，请重试。');
-      if (controller.signal.aborted || currentScope.current !== scope)
-        return false;
+      if (signal.aborted || !isCurrentScope()) return false;
       remember(current);
       requests.current.delete(key);
       await changed.current(current);
-      reload();
+      reloadAfterWrite();
       return true;
     } catch (cause) {
-      if (controller.signal.aborted || currentScope.current !== scope)
-        return false;
+      if (signal.aborted || !isCurrentScope()) return false;
       let current: EmployeeInstance | undefined;
-      let readDenied =
-        cause instanceof InstanceReadError &&
-        [401, 403, 404].includes(cause.status);
-      if (!readDenied) {
+      let readDenial = accessDenied(cause) ? cause : undefined;
+      if (!readDenial) {
         try {
-          current = await readInstance(instanceId, controller.signal);
+          current = await readInstance(instanceId, signal);
         } catch (readError) {
-          readDenied =
-            readError instanceof InstanceReadError &&
-            [401, 403, 404].includes(readError.status);
+          if (accessDenied(readError)) readDenial = readError;
         }
       }
-      if (controller.signal.aborted || currentScope.current !== scope)
-        return false;
+      if (signal.aborted || !isCurrentScope()) return false;
       if (current) remember(current);
-      if (readDenied) {
-        setPage((old) => ({
-          scope,
-          instances: [],
-          loading: false,
-          denied: old?.scope === scope && old.denied,
-          error:
-            cause instanceof Error
-              ? cause.message
-              : '归档列表读取失败，请重试。',
-        }));
-        setSelected({
-          key: selectedKey,
-          error:
-            cause instanceof Error
-              ? cause.message
-              : '归档列表读取失败，请重试。',
-        });
-      }
       if (
         current &&
         Boolean(current.archivedAt) === (operation === 'archive')
@@ -510,22 +652,29 @@ export function useEmployeeArchive({
         confirmed = true;
         requests.current.delete(key);
         await changed.current(current);
-        reload();
+        reloadAfterWrite();
         return true;
       }
       if (knownFailure) requests.current.delete(key);
-      if (restoreBlocked) reload();
+      if (restoreBlocked && !readDenial) reloadAfterWrite();
       const confirmedFailure = knownFailure && current !== undefined;
-      confirmed = confirmedFailure || denied;
       let refreshedTarget: EmployeeDetailsProfile | undefined;
       if (confirmedFailure && operation === 'archive' && !current?.archivedAt) {
         try {
           const body = await fetch(
             `/api/v1/employee-instances/${encodeURIComponent(instanceId)}/content?workspaceId=${encodeURIComponent(workspaceId)}`,
-            { headers, cache: 'no-store', signal: controller.signal },
-          ).then((response) =>
-            readJson<unknown>(response, { onAuthenticationRequired }),
-          );
+            {
+              headers: requestHeaders,
+              cache: 'no-store',
+              signal,
+            },
+          ).then((response) => {
+            signal.throwIfAborted();
+            if (!isCurrentScope())
+              throw new DOMException('Employee scope changed', 'AbortError');
+            requireReadAccess(response);
+            return readJson<unknown>(response, { onAuthenticationRequired });
+          });
           const detail = EmployeeDetailsSchema.parse(body);
           if (detail.profile.instanceId === instanceId)
             refreshedTarget = detail.profile;
@@ -533,16 +682,15 @@ export function useEmployeeArchive({
           /* Do not silently advance the confirmation to an unread target. */
         }
       }
-      if (controller.signal.aborted || currentScope.current !== scope)
-        return false;
+      if (signal.aborted || !isCurrentScope()) return false;
       setMutation({
         scope,
         instanceId,
         operation,
         busy: false,
-        denied: denied || readDenied || restoreBlocked,
+        denied: Boolean(readDenial) || restoreBlocked,
         target: refreshedTarget,
-        uncertain: attempted && !confirmedFailure && !denied && !readDenied,
+        uncertain: attempted && !confirmedFailure && !readDenial,
         ...(confirmedFailure && !restoreBlocked
           ? {
               error:
@@ -550,12 +698,13 @@ export function useEmployeeArchive({
                   ? '归档失败，员工尚未归档。请重试。'
                   : '恢复失败，员工仍处于归档状态。请重试。',
             }
-          : denied || readDenied || restoreBlocked || !attempted
+          : readDenial || restoreBlocked || !attempted
             ? {
                 error:
-                  cause instanceof Error
+                  readDenial?.message ??
+                  (cause instanceof Error
                     ? cause.message
-                    : '归档列表读取失败，请重试。',
+                    : '归档列表读取失败，请重试。'),
               }
             : {}),
       });
@@ -600,11 +749,13 @@ export function useEmployeeArchive({
     scope,
     restorableInstances,
     archivedIds,
-    loading: !page || page.scope !== scope || page.loading,
+    loading: historyEnabled && (!page || page.scope !== scope || page.loading),
     error: page?.scope === scope ? page.error : undefined,
     selectedInstance: scopeDenied ? undefined : selectedRead?.instance,
     selectedError: scopeDenied ? page?.error : selectedRead?.error,
-    selectedPending: Boolean(selectedInstanceId && !selectedRead),
+    selectedPending: Boolean(
+      selectedInstanceId && !selectedRead && !scopeDenied,
+    ),
     mutation: mutation?.scope === scope ? mutation : undefined,
     reload,
     archive: (target: EmployeeDetailsProfile) => mutate('archive', target),

@@ -1,8 +1,16 @@
 'use client';
 
 import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
+import { requestFailureMessage } from '../../lib/chatflow/request-failure';
 import { sessionEmployeeKey } from './employee-instances';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react';
 import {
   IconCopyOutlineRegular,
   IconEditOutlineRegular,
@@ -28,18 +36,34 @@ import type {
   SessionArchiveConfirmRequest,
 } from './dsh-upstream/archive/contracts';
 import { employeeTranslate } from './employee-navigation';
-import { readJson } from './chatflow-utils';
+import { readJson, requireChatflowSignIn } from './chatflow-utils';
 import { SessionRenameDialog } from './session-rename-dialog';
 
 type Page = {
   sessions: Session[];
   nextCursor: string | null;
   employeeGroups?: EmployeeSessionGroup[];
-  employees?: Record<
-    string,
-    { nextCursor: string | null; loading: boolean; error: string }
-  >;
 };
+type EmployeePage = {
+  nextCursor?: string | null;
+  loading: boolean;
+  error: string;
+};
+type LoadedPage = Page & {
+  key: string;
+  firstPage: Session[];
+  employees?: Record<string, EmployeePage>;
+};
+type ArchiveDenial = { documentScope: string; status: number };
+// A dispatched write can outlive its dialog. Share only the denial signal,
+// never history rows, between mounted readers in the same login scope.
+const archiveDenials = new Set<(denial: ArchiveDenial) => void>();
+
+function mergeSessionRows(previous: Session[], current: Session[]) {
+  return [
+    ...new Map([...previous, ...current].map((row) => [row.id, row])).values(),
+  ];
+}
 export type SessionChangeReceipt = (
   session: Session,
   change?: { title: string },
@@ -54,9 +78,12 @@ export function useSessionArchive({
   selectedSession,
   initialFilter = 'default',
   includeArchivedEmployeeHistory = false,
+  enabled = true,
+  employeeInstanceId,
   onShowArchived,
   entry,
   lifetime,
+  isCurrentAccount,
   archiveActiveSession,
   listRoot,
   onAuthenticationRequired,
@@ -76,19 +103,23 @@ export function useSessionArchive({
   onActivities: (sessions: SessionActivity[], scope: string) => void;
   initialFilter?: ArchivedFilter;
   includeArchivedEmployeeHistory?: boolean;
+  enabled?: boolean;
+  employeeInstanceId?: string;
   onShowArchived?: () => void;
   entry?: '4.0';
   lifetime?: AbortSignal;
+  isCurrentAccount?: () => boolean;
   archiveActiveSession?: (
     id: string,
     stopActivity: boolean,
   ) => Promise<Response> | undefined;
 }) {
-  const scope = `${workspace?.organizationId}/${workspace?.workspaceId}/${workspace?.viewerId}`;
-  const currentScope = useRef(scope);
-  currentScope.current = scope;
-  const workspaceRef = useRef(workspace);
-  workspaceRef.current = workspace;
+  const loginSessionId =
+    workspace?.loginSessionId ?? headers['x-allrice-expected-session-id'];
+  const scope = `${workspace?.organizationId}/${workspace?.workspaceId}/${workspace?.viewerId}/${loginSessionId}`;
+  const requestHeaders = loginSessionId
+    ? { ...headers, 'x-allrice-expected-session-id': loginSessionId }
+    : headers;
   const [filter, setFilter] = useState<ArchivedFilter>(initialFilter);
   const archiveQuery = useMemo(
     () => ({
@@ -99,16 +130,12 @@ export function useSessionArchive({
     }),
     [filter, includeArchivedEmployeeHistory],
   );
-  const [page, setPage] = useState<
-    (Page & { scope: string; filter: ArchivedFilter }) | null
-  >(null);
-  const pageRef = useRef(page);
-  pageRef.current = page;
+  const [page, setPage] = useState<LoadedPage | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [editing, setEditing] = useState<string | null>(null);
   const [rename, setRename] = useState<{
-    scope: string;
+    documentScope: string;
     sessionId: string;
     title: string;
     returnFocus?: () => void;
@@ -116,8 +143,9 @@ export function useSessionArchive({
   const [copied, setCopied] = useState(false);
   const [loadError, setLoadError] = useState<{
     scope: string;
-    filter: ArchivedFilter;
+    key: string;
     message: string;
+    denied?: boolean;
   } | null>(null);
   const [request, setRequest] = useState<SessionArchiveConfirmRequest | null>(
     null,
@@ -125,231 +153,368 @@ export function useSessionArchive({
   const [toast, setToast] = useState<
     (RowToastState & { employeeId?: string }) | null
   >(null);
-  const generation = useRef(0);
-  const employeeRequests = useRef(new Map<string, symbol>());
+  const listRequest = useRef<{
+    controller: AbortController;
+    done: Promise<void>;
+  } | null>(null);
+  const employeeRequests = useRef(
+    new Map<string, { controller: AbortController; page: EmployeePage }>(),
+  );
   const pending = useRef(new Map<string, symbol>());
   const [archiving, setArchiving] = useState<ReadonlyMap<string, string>>(
     new Map(),
   );
-  const documentScope = headers['x-allrice-account-id'] ?? scope;
+  const documentScope = `${scope}/${headers['x-allrice-account-id'] ?? ''}`;
   const currentDocument = useRef(documentScope);
   currentDocument.current = documentScope;
+  const isCurrentDocument = useCallback(
+    () =>
+      currentDocument.current === documentScope &&
+      (isCurrentAccount?.() ?? true) &&
+      !lifetime?.aborted,
+    [documentScope, isCurrentAccount, lifetime],
+  );
   const toastSeq = useRef(0);
   const workspaceId = workspace?.workspaceId;
-  const refreshKey = workspace?.sessions
-    .map(
-      (s) =>
-        `${s.id}/${s.archivedAt}/${s.pinnedAt}/${s.updatedAt}/${s.running}/${s.activeRunIds?.join()}/${s.pendingInteraction}`,
-    )
-    .join(',');
-  const load = useCallback(
-    async (cursor?: string) => {
-      if (!workspaceId || (entry && initialFilter === 'default')) return;
-      const cached = pageRef.current;
-      const previous =
-        cached?.scope === scope && cached.filter === filter ? cached : null;
-      const ticket = ++generation.current;
-      const current = () =>
-        ticket === generation.current && currentScope.current === scope;
-      employeeRequests.current.clear();
-      setPage((old) =>
-        old
-          ? {
-              ...old,
-              employees: Object.fromEntries(
-                Object.entries(old.employees ?? {}).map(([id, item]) => [
-                  id,
-                  { ...item, loading: false },
-                ]),
-              ),
-            }
-          : old,
-      );
-      setLoading(true);
+  const readKey = JSON.stringify([
+    documentScope,
+    filter,
+    includeArchivedEmployeeHistory,
+    employeeInstanceId,
+    entry,
+  ]);
+  const canRead =
+    enabled && !!workspaceId && !(entry && initialFilter === 'default');
+  const mounted = useRef(false);
+  const activeRead = useRef<string | null>(null);
+  const revoked = useRef<string | null>(null);
+  const accessEpoch = useRef(0);
+  const ports = useRef({
+    headers: requestHeaders,
+    onActivities,
+    onAuthenticationRequired,
+    acceptSessionChangeReply,
+  });
+  ports.current = {
+    headers: requestHeaders,
+    onActivities,
+    onAuthenticationRequired,
+    acceptSessionChangeReply,
+  };
+  const refreshKey = canRead
+    ? workspace?.sessions
+        .map(
+          (s) =>
+            `${s.id}/${s.archivedAt}/${s.pinnedAt}/${s.updatedAt}/${s.running}/${s.activeRunIds?.join()}/${s.pendingInteraction}`,
+        )
+        .join(',')
+    : undefined;
+
+  const cancelReads = useCallback(() => {
+    listRequest.current?.controller.abort();
+    listRequest.current = null;
+    for (const { controller } of employeeRequests.current.values())
+      controller.abort();
+    employeeRequests.current.clear();
+  }, []);
+  const invalidateReads = useCallback(() => {
+    cancelReads();
+    setLoading(false);
+    setPage((old) =>
+      old?.employees
+        ? {
+            ...old,
+            employees: Object.fromEntries(
+              Object.entries(old.employees).map(([id, value]) => [
+                id,
+                { ...value, loading: false },
+              ]),
+            ),
+          }
+        : old,
+    );
+  }, [cancelReads]);
+  const clearAccess = useCallback(
+    (status: number) => {
+      revoked.current = documentScope;
+      accessEpoch.current++;
+      cancelReads();
+      setPage(null);
+      setLoading(false);
       setError('');
+      setRequest(null);
+      setRename(null);
+      setToast(null);
+      setCopied(false);
+      setLoadError({
+        scope: documentScope,
+        key: activeRead.current ?? '',
+        message: requestFailureMessage({ status }),
+        denied: true,
+      });
+    },
+    [cancelReads, documentScope],
+  );
+  useLayoutEffect(() => {
+    mounted.current = true;
+    const receive = (denial: ArchiveDenial) => {
+      if (denial.documentScope === documentScope) clearAccess(denial.status);
+    };
+    if (includeArchivedEmployeeHistory) archiveDenials.add(receive);
+    return () => {
+      mounted.current = false;
+      archiveDenials.delete(receive);
+    };
+  }, [documentScope, clearAccess, includeArchivedEmployeeHistory]);
+  useLayoutEffect(() => {
+    activeRead.current = canRead ? readKey : null;
+    return () => {
+      activeRead.current = null;
+      cancelReads();
+    };
+  }, [canRead, readKey, lifetime, cancelReads]);
+  useLayoutEffect(() => {
+    // A new first page can invalidate a scoped continuation. Release its slot
+    // before the sidebar can display an enabled paging control for the new page.
+    for (const [id, request] of employeeRequests.current) {
+      if (page?.key === readKey && page.employees?.[id] === request.page)
+        continue;
+      request.controller.abort();
+      employeeRequests.current.delete(id);
+    }
+  }, [page, readKey]);
+  const rejectAccess = useCallback(
+    (status: number, acceptReply?: () => void) => {
+      if (status !== 401 && status !== 403 && status !== 404) return false;
+      // A filtered URL alone cannot establish the extent of revocation.
+      if (includeArchivedEmployeeHistory) {
+        for (const receive of [...archiveDenials])
+          receive({ documentScope, status });
+      } else if (mounted.current) clearAccess(status);
+      // Retire the account document before the generic sign-in fallback. The
+      // account callback may abort and throw after hiding the old document.
+      acceptReply?.();
+      if (status === 401 && !lifetime?.aborted)
+        (ports.current.onAuthenticationRequired ?? requireChatflowSignIn)();
+      return true;
+    },
+    [documentScope, includeArchivedEmployeeHistory, clearAccess, lifetime],
+  );
+  function acceptWriteReply(response: Response) {
+    const accept = () => acceptSessionChangeReply?.(response);
+    if (includeArchivedEmployeeHistory && rejectAccess(response.status, accept))
+      return false;
+    accept();
+    return true;
+  }
+  const readPage = useCallback(
+    async (
+      controller: AbortController,
+      current: () => boolean,
+      employeeId?: string,
+      cursor?: string,
+    ) => {
+      if (!isCurrentDocument()) return;
+      const requestPorts = ports.current;
+      const query = new URLSearchParams({
+        workspaceId: workspaceId ?? '',
+        ...archiveQuery,
+        ...(entry && { entry }),
+        ...(employeeId && { employeeInstanceId: employeeId }),
+        ...(cursor && { cursor }),
+      });
+      const response = await fetch(`/api/v1/sessions?${query}`, {
+        headers: requestPorts.headers,
+        cache: 'no-store',
+        signal: lifetime
+          ? AbortSignal.any([controller.signal, lifetime])
+          : controller.signal,
+      });
+      if (
+        !current() ||
+        rejectAccess(response.status, () =>
+          requestPorts.acceptSessionChangeReply?.(response),
+        )
+      )
+        return;
+      const result = await readJson<Page>(response, { read: true });
+      if (!current()) return;
+      if (
+        !result ||
+        !Array.isArray(result.sessions) ||
+        (result.employeeGroups !== undefined &&
+          !Array.isArray(result.employeeGroups)) ||
+        (employeeId &&
+          result.sessions.some(
+            (row) => sessionEmployeeKey(row) !== employeeId,
+          )) ||
+        (cursor && result.nextCursor === cursor)
+      )
+        throw new Error('工作记录响应无效，请重试');
+      return result;
+    },
+    [
+      workspaceId,
+      archiveQuery,
+      entry,
+      lifetime,
+      isCurrentDocument,
+      rejectAccess,
+    ],
+  );
+  const publishActivities = useCallback(
+    (sessions: Session[]) =>
+      ports.current.onActivities(
+        sessions
+          .filter((row) => Array.isArray(row.activeRunIds))
+          .map(({ id, running, activeRunIds, pendingInteraction }) => ({
+            id,
+            running,
+            activeRunIds,
+            pendingInteraction,
+          })),
+        scope,
+      ),
+    [scope],
+  );
+  const load = useCallback(() => {
+    if (
+      !mounted.current ||
+      !canRead ||
+      activeRead.current !== readKey ||
+      !isCurrentDocument()
+    )
+      return;
+    if (listRequest.current) return listRequest.current.done;
+
+    const controller = new AbortController();
+    const current = () =>
+      !controller.signal.aborted &&
+      isCurrentDocument() &&
+      activeRead.current === readKey;
+    setLoading(true);
+    setError('');
+    const done = (async () => {
       try {
-        const query = new URLSearchParams({
-          workspaceId,
-          ...archiveQuery,
-          ...(entry && { entry }),
-        });
-        if (cursor) query.set('cursor', cursor);
-        const response = await fetch(`/api/v1/sessions?${query}`, {
-          headers,
-          cache: 'no-store',
-          signal: lifetime,
-        });
-        // readJson can navigate on 401 before reading the response body.
-        if (!current()) return;
-        const result = await readJson<Page>(response, {
-          onAuthenticationRequired,
-        });
-        if (!current()) return;
-        if (!Array.isArray(result.sessions))
-          throw new Error('工作记录响应无效，请重试');
-        // The global first page may contain only the busiest employee. Refresh
-        // previously loaded employee pages in the background and publish them
-        // together, so focus/run updates never erase a visible employee list.
-        // Re-read rows instead of keeping an unbounded stale cache: archives,
-        // removals and pagination cursors must still reflect the server.
-        const refreshed = cursor
-          ? []
-          : await Promise.all(
-              Object.keys(previous?.employees ?? {}).map(async (employeeId) => {
-                const before = previous!.sessions.filter(
-                  (s) => sessionEmployeeKey(s) === employeeId,
-                );
-                const total = result.employeeGroups?.find(
-                  (g) => sessionEmployeeKey(g) === employeeId,
-                )?.count;
-                if (result.employeeGroups && !total) return null;
-                const sessions: Session[] = [];
-                let nextCursor: string | null = null;
-                do {
-                  const employeeQuery = new URLSearchParams(query);
-                  employeeQuery.set('employeeInstanceId', employeeId);
-                  if (nextCursor) employeeQuery.set('cursor', nextCursor);
-                  const response = await fetch(
-                    `/api/v1/sessions?${employeeQuery}`,
-                    { headers, cache: 'no-store', signal: lifetime },
-                  );
-                  if (!current()) return null;
-                  const next = await readJson<Page>(response, {
-                    onAuthenticationRequired,
-                  });
-                  if (!current()) return null;
-                  if (
-                    !Array.isArray(next.sessions) ||
-                    next.sessions.some(
-                      (s) => sessionEmployeeKey(s) !== employeeId,
-                    ) ||
-                    (next.nextCursor && next.nextCursor === nextCursor)
-                  )
-                    throw new Error('工作记录响应无效，请重试');
-                  sessions.push(...next.sessions);
-                  nextCursor = next.nextCursor;
-                } while (nextCursor && sessions.length < before.length);
-                return {
-                  employeeId,
-                  sessions,
-                  pagination: { nextCursor, loading: false, error: '' },
-                };
-              }),
-            );
-        if (!current()) return;
-        // Replace both projections with current server facts. Never union an
-        // old running=true into a terminal read or discard a successor Run.
-        onActivities(
-          [
-            ...result.sessions,
-            ...refreshed.flatMap((item) => item?.sessions ?? []),
-          ]
-            .filter((session) => Array.isArray(session.activeRunIds))
-            .map(({ id, running, activeRunIds, pendingInteraction }) => ({
-              id,
-              running,
-              activeRunIds,
-              pendingInteraction,
-            })),
-          scope,
-        );
+        const result = await readPage(controller, current, employeeInstanceId);
+        if (!result || !current()) return;
+        publishActivities(result.sessions);
+        if (revoked.current === documentScope) revoked.current = null;
         setLoadError(null);
         setPage((old) => {
-          const before =
-            cursor && old?.scope === scope && old.filter === filter
-              ? old.sessions
-              : [];
-          return {
-            scope,
-            filter,
-            nextCursor: result.nextCursor,
-            employeeGroups: result.employeeGroups,
-            employees: cursor
-              ? previous?.employees
-              : Object.fromEntries(
-                  refreshed.flatMap((item) =>
-                    item ? [[item.employeeId, item.pagination]] : [],
-                  ),
-                ),
-            sessions: [
-              ...new Map(
-                [
-                  ...before,
-                  ...result.sessions.filter(
-                    (s) =>
-                      !refreshed.some(
-                        (item) => item?.employeeId === sessionEmployeeKey(s),
-                      ),
-                  ),
-                  ...refreshed.flatMap((item) => item?.sessions ?? []),
-                ].map((s) => [s.id, s]),
-              ).values(),
-            ],
-          };
+          const first = { ...result, key: readKey, firstPage: result.sessions };
+          // A global index proves its own rows only. Group counts cannot
+          // prove the membership of a cached tail. The sidebar requests a
+          // first scoped page only for an expanded group missing its preview.
+          if (old?.key !== readKey || result.employeeGroups) return first;
+          const samePrefix =
+            result.nextCursor &&
+            old.nextCursor === result.nextCursor &&
+            result.sessions.length === old.firstPage.length &&
+            result.sessions.every((row, index) => {
+              const previous = old.firstPage[index];
+              return (
+                row.id === previous?.id &&
+                row.updatedAt === previous.updatedAt &&
+                row.archivedAt === previous.archivedAt &&
+                row.pinnedAt === previous.pinnedAt
+              );
+            });
+          return samePrefix
+            ? {
+                ...first,
+                employees: old.employees,
+                sessions: mergeSessionRows(old.sessions, result.sessions),
+              }
+            : first;
         });
       } catch (cause) {
         if (current())
-          setLoadError({
-            scope,
-            filter,
-            message:
-              cause instanceof Error ? cause.message : '工作记录加载失败',
-          });
+          setLoadError((old) =>
+            old?.denied && old.scope === documentScope
+              ? old
+              : {
+                  scope: documentScope,
+                  key: readKey,
+                  message:
+                    cause instanceof Error ? cause.message : '工作记录加载失败',
+                },
+          );
       } finally {
-        if (ticket === generation.current) setLoading(false);
+        if (listRequest.current?.controller === controller) {
+          listRequest.current = null;
+          if (current()) setLoading(false);
+        }
       }
-    },
-    [
-      filter,
-      headers,
-      scope,
-      workspaceId,
-      onActivities,
-      entry,
-      initialFilter,
-      archiveQuery,
-      lifetime,
-    ],
-  );
+    })();
+    listRequest.current = { controller, done };
+    return done;
+  }, [
+    canRead,
+    readKey,
+    isCurrentDocument,
+    readPage,
+    employeeInstanceId,
+    publishActivities,
+    documentScope,
+  ]);
+
+  useEffect(() => {
+    if (!canRead) {
+      setPage(null);
+      setLoading(false);
+    }
+  }, [canRead]);
+
+  useEffect(() => {
+    if (!canRead) return;
+    const refresh = () => void load();
+    window.addEventListener('focus', refresh);
+    return () => window.removeEventListener('focus', refresh);
+  }, [canRead, load]);
+
   useEffect(() => {
     void load();
-    return () => {
-      generation.current++;
-    };
   }, [load, refreshKey]);
-  useEffect(() => {
-    setPage(null);
+
+  useLayoutEffect(() => {
     setRequest(null);
     setRename(null);
     setEditing(null);
     setCopied(false);
     setToast(null);
     setError('');
-    setLoadError(null);
     pending.current.clear();
+    setArchiving(new Map());
     setFilter(initialFilter);
-  }, [scope, initialFilter]);
-  useEffect(() => {
-    const refresh = () => {
-      void load();
-    };
-    window.addEventListener('focus', refresh);
-    return () => window.removeEventListener('focus', refresh);
-  }, [load]);
-  const listed =
-    page?.scope === scope && page.filter === filter
-      ? page.sessions.map((s) => ({
-          ...workspace?.sessions.find((item) => item.id === s.id),
-          ...s,
-        }))
-      : (workspace?.sessions ?? []).filter(
-          (s) =>
-            filter === 'show' ||
-            (filter === 'only' ? !!s.archivedAt : !s.archivedAt),
-        );
-  // A selected deep link can be older than the first server page. Keep its
-  // already-authorized snapshot visible without treating the page as a full index.
+  }, [documentScope, initialFilter]);
+
+  const currentLoadError =
+    loadError?.scope === documentScope &&
+    (loadError.denied || loadError.key === readKey)
+      ? loadError
+      : null;
+  const denied = Boolean(currentLoadError?.denied);
+  const currentPage = canRead && !denied && page?.key === readKey ? page : null;
+  const listed = denied
+    ? []
+    : includeArchivedEmployeeHistory
+      ? (currentPage?.sessions ?? [])
+      : currentPage
+        ? currentPage.sessions.map((s) => ({
+            ...workspace?.sessions.find((item) => item.id === s.id),
+            ...s,
+          }))
+        : (workspace?.sessions ?? []).filter(
+            (s) =>
+              filter === 'show' ||
+              (filter === 'only' ? !!s.archivedAt : !s.archivedAt),
+          );
+  // The main navigation can keep its already-authorized selection. Archive
+  // history must only use rows returned by its own current list request.
   const sessions =
+    !denied &&
+    !includeArchivedEmployeeHistory &&
     selectedSession &&
     !listed.some((s) => s.id === selectedSession.id) &&
     (filter === 'show' ||
@@ -358,107 +523,90 @@ export function useSessionArchive({
         : !selectedSession.archivedAt))
       ? [selectedSession, ...listed]
       : listed;
-  const currentPage =
-    page?.scope === scope && page.filter === filter ? page : null;
-  const cursorFor = (employeeId: string) => {
+  const hasMore = (employeeId: string) => {
     const employeePage = currentPage?.employees?.[employeeId];
-    if (employeePage) return employeePage.nextCursor;
-    const total = currentPage?.employeeGroups
-      ? (currentPage.employeeGroups.find(
-          (g) => sessionEmployeeKey(g) === employeeId,
-        )?.count ?? 0)
-      : undefined;
-    const loaded =
-      currentPage?.sessions.filter((s) => sessionEmployeeKey(s) === employeeId)
-        .length ?? 0;
-    return total !== undefined && total <= loaded
-      ? null
-      : currentPage?.nextCursor;
+    if (employeePage?.nextCursor !== undefined)
+      return !!employeePage.nextCursor;
+    if (!currentPage?.employeeGroups) return !!currentPage?.nextCursor;
+    const total =
+      currentPage.employeeGroups.find(
+        (g) => sessionEmployeeKey(g) === employeeId,
+      )?.count ?? 0;
+    const loaded = currentPage.sessions.filter(
+      (s) => sessionEmployeeKey(s) === employeeId,
+    ).length;
+    return total > loaded;
   };
   async function loadMore(employeeId: string, fromStart = false) {
-    const cursor = fromStart ? undefined : cursorFor(employeeId);
     if (
-      !workspaceId ||
-      (entry && initialFilter === 'default') ||
-      loading ||
-      (!fromStart && !cursor) ||
+      !currentPage ||
+      activeRead.current !== readKey ||
+      revoked.current === documentScope ||
+      listRequest.current ||
+      !isCurrentDocument() ||
+      (!fromStart && !hasMore(employeeId)) ||
       employeeRequests.current.has(employeeId)
     )
       return;
-    const ticket = generation.current;
-    const request = Symbol();
-    employeeRequests.current.set(employeeId, request);
+    const pagination = currentPage.employees?.[employeeId];
+    const cursor = fromStart
+      ? undefined
+      : pagination
+        ? pagination.nextCursor
+        : currentPage.nextCursor;
+    const controller = new AbortController();
     const current = () =>
-      ticket === generation.current &&
-      currentScope.current === scope &&
-      employeeRequests.current.get(employeeId) === request;
-    const update = (
-      next: { nextCursor: string | null; loading: boolean; error: string },
-      added: Session[] = [],
-    ) => {
-      if (!current()) return;
+      !controller.signal.aborted &&
+      isCurrentDocument() &&
+      activeRead.current === readKey;
+    const loadingPage: EmployeePage = {
+      nextCursor: cursor ?? undefined,
+      loading: true,
+      error: '',
+    };
+    const request = { controller, page: loadingPage };
+    employeeRequests.current.set(employeeId, request);
+    setPage((old) =>
+      old?.key === readKey &&
+      old.employees?.[employeeId] === pagination &&
+      (pagination || old.firstPage === currentPage.firstPage)
+        ? { ...old, employees: { ...old.employees, [employeeId]: loadingPage } }
+        : old,
+    );
+    const update = (next: EmployeePage, added: Session[] = []) => {
       setPage((old) =>
-        old?.scope === scope && old.filter === filter
+        old?.key === readKey && old.employees?.[employeeId] === loadingPage
           ? {
               ...old,
-              sessions: [
-                ...new Map(
-                  [...old.sessions, ...added].map((s) => [s.id, s]),
-                ).values(),
-              ],
+              sessions: mergeSessionRows(old.sessions, added),
               employees: { ...old.employees, [employeeId]: next },
             }
           : old,
       );
     };
-    update({ nextCursor: cursor ?? null, loading: true, error: '' });
     try {
-      const query = new URLSearchParams({
-        workspaceId,
-        employeeInstanceId: employeeId,
-        ...archiveQuery,
-        ...(entry && { entry }),
-      });
-      if (cursor) query.set('cursor', cursor);
-      const response = await fetch(`/api/v1/sessions?${query}`, {
-        headers,
-        cache: 'no-store',
-        signal: lifetime,
-      });
-      if (!current()) return;
-      const result = await readJson<Page>(response, {
-        onAuthenticationRequired,
-      });
-      if (!current()) return;
-      if (
-        !Array.isArray(result.sessions) ||
-        result.sessions.some((s) => sessionEmployeeKey(s) !== employeeId)
-      )
-        throw new Error('工作记录响应无效，请重试');
+      const result = await readPage(
+        controller,
+        current,
+        employeeId,
+        cursor ?? undefined,
+      );
+      if (!result || !current()) return;
       update(
         { nextCursor: result.nextCursor, loading: false, error: '' },
         result.sessions,
       );
-      if (current())
-        onActivities(
-          result.sessions
-            .filter((session) => Array.isArray(session.activeRunIds))
-            .map(({ id, running, activeRunIds, pendingInteraction }) => ({
-              id,
-              running,
-              activeRunIds,
-              pendingInteraction,
-            })),
-          scope,
-        );
+      publishActivities(result.sessions);
     } catch (cause) {
-      update({
-        nextCursor: cursor ?? null,
-        loading: false,
-        error: cause instanceof Error ? cause.message : '工作记录加载失败',
-      });
+      if (current())
+        update({
+          nextCursor: cursor ?? undefined,
+          loading: false,
+          error: cause instanceof Error ? cause.message : '工作记录加载失败',
+        });
     } finally {
-      if (current()) employeeRequests.current.delete(employeeId);
+      if (employeeRequests.current.get(employeeId) === request)
+        employeeRequests.current.delete(employeeId);
     }
   }
   function updateUrl(id: string, employeeId?: string) {
@@ -479,16 +627,22 @@ export function useSessionArchive({
     employeeId?: string,
     displayTitle?: string,
   ) {
-    if (!workspaceId || pending.current.has(sessionId)) return;
+    if (!workspaceId || !isCurrentDocument() || pending.current.has(sessionId))
+      return;
     const operation = Symbol();
+    const epoch = accessEpoch.current;
     pending.current.set(sessionId, operation);
     if (archived)
       setArchiving((old) => new Map(old).set(sessionId, documentScope));
     setError('');
     const current = () =>
-      !lifetime?.aborted &&
-      currentScope.current === scope &&
-      currentDocument.current === documentScope;
+      isCurrentDocument() && pending.current.get(sessionId) === operation;
+    // Revocation fences presentation, not the receipt of a dispatched write.
+    // A later denial still has to invalidate reads started after an earlier one.
+    const canPublishAfterWrite = () =>
+      isCurrentDocument() && accessEpoch.current === epoch;
+    const canPublish = () =>
+      canPublishAfterWrite() && pending.current.get(sessionId) === operation;
     const matches = (session?: Session): session is Session =>
       session?.id === sessionId &&
       Boolean(session.archivedAt) === archived &&
@@ -507,19 +661,19 @@ export function useSessionArchive({
         const response = await (handedOff ??
           fetch(url!, {
             method: 'PATCH',
-            headers: { ...headers, 'content-type': 'application/json' },
+            headers: { ...requestHeaders, 'content-type': 'application/json' },
             signal: lifetime,
             body: JSON.stringify({
               archived,
               ...(stopActivity ? { stopActivity: true } : {}),
             }),
           }));
-        if (!current()) return;
-        acceptSessionChangeReply?.(response);
         confirmed = response.status >= 400 && response.status < 500;
+        if (!current()) return;
+        if (!acceptWriteReply(response)) return;
         if (response.status === 409) {
           const body = await response.json();
-          if (!current()) return;
+          if (!canPublish()) return;
           if (body.error?.code === 'SESSION_ACTIVE') {
             setRequest({
               sessionId,
@@ -545,12 +699,12 @@ export function useSessionArchive({
         // An interrupted write can already have committed. Read the same
         // authorized record and do not repeat the mutation.
         const receipt = await fetch(url, {
-          headers,
+          headers: requestHeaders,
           cache: 'no-store',
           signal: lifetime,
         });
         if (!current()) return;
-        acceptSessionChangeReply?.(receipt);
+        if (!acceptWriteReply(receipt)) return;
         const { history } = await readJson<{ history?: { session?: Session } }>(
           receipt,
           {
@@ -562,11 +716,11 @@ export function useSessionArchive({
         session = history.session;
       }
       confirmed = true;
-      if (handedOff || !current() || applyReceipt?.(session) === false) return;
-      generation.current++;
-      employeeRequests.current.clear();
+      if (handedOff || !canPublish() || applyReceipt?.(session) === false)
+        return;
+      if (activeRead.current === readKey) invalidateReads();
       setPage((old) =>
-        old?.scope === scope
+        old?.key === readKey
           ? {
               ...old,
               sessions: old.sessions.map((s) =>
@@ -592,14 +746,16 @@ export function useSessionArchive({
         });
       if (entry) {
         void Promise.resolve()
-          .then(() => !applyReceipt && onUpdated(session))
+          .then(
+            () => canPublishAfterWrite() && !applyReceipt && onUpdated(session),
+          )
           .then(() => {
-            if (current()) void load();
+            if (canPublishAfterWrite()) void load();
           })
           .catch(() => {});
       } else {
         await onUpdated(session);
-        if (current()) await load();
+        if (canPublish()) await load();
       }
     } finally {
       settle?.(confirmed);
@@ -620,9 +776,10 @@ export function useSessionArchive({
     employeeId?: string,
     displayTitle?: string,
   ) => {
+    const epoch = accessEpoch.current;
     void mutate(id, archived, false, employeeId, displayTitle).catch(
       (cause) => {
-        if (!lifetime?.aborted && currentScope.current === scope)
+        if (isCurrentDocument() && accessEpoch.current === epoch)
           setError(cause instanceof Error ? cause.message : '归档操作失败');
       },
     );
@@ -631,9 +788,14 @@ export function useSessionArchive({
     id: string,
     update: { pinned?: boolean; title?: string },
   ) {
-    if (!workspaceId || pending.current.has(id)) return false;
+    if (!workspaceId || !isCurrentDocument() || pending.current.has(id))
+      return false;
     const operation = Symbol();
+    const epoch = accessEpoch.current;
     pending.current.set(id, operation);
+    const current = () =>
+      isCurrentDocument() && pending.current.get(id) === operation;
+    const canPublish = () => current() && accessEpoch.current === epoch;
     setEditing(id);
     setError('');
     let settle: ReturnType<typeof beginEmployeePageWrite>;
@@ -644,13 +806,13 @@ export function useSessionArchive({
       settle = beginEmployeePageWrite(document);
       const response = await fetch(url, {
         method: 'PATCH',
-        headers: { ...headers, 'content-type': 'application/json' },
+        headers: { ...requestHeaders, 'content-type': 'application/json' },
         signal: lifetime,
         body: JSON.stringify(update),
       });
-      if (lifetime?.aborted || currentScope.current !== scope) return false;
-      acceptSessionChangeReply?.(response);
       confirmed = response.status >= 400 && response.status < 500;
+      if (!current()) return false;
+      if (!acceptWriteReply(response)) return false;
       const result = await readJson<{ session: Session }>(response, {
         onAuthenticationRequired,
       });
@@ -660,16 +822,16 @@ export function useSessionArchive({
         (update.pinned === undefined ||
           Boolean(result.session.pinnedAt) === update.pinned);
       if (!confirmed) throw new Error('工作记录响应无效，请重试');
-      if (lifetime?.aborted || currentScope.current !== scope) return false;
-      generation.current++;
+      if (!canPublish()) return false;
+      if (activeRead.current === readKey) invalidateReads();
       const change =
         update.title === undefined ? undefined : { title: update.title };
       if (applyReceipt) {
         if (!applyReceipt(result.session, change)) return true;
       } else await onUpdated(result.session, change);
-      if (lifetime?.aborted || currentScope.current !== scope) return false;
+      if (!canPublish()) return false;
       setPage((old) =>
-        old?.scope === scope
+        old?.key === readKey
           ? {
               ...old,
               sessions: old.sessions.map((s) =>
@@ -681,7 +843,7 @@ export function useSessionArchive({
       await load();
       return true;
     } catch (cause) {
-      if (!lifetime?.aborted && currentScope.current === scope)
+      if (canPublish())
         setError(
           cause instanceof Error
             ? cause.message
@@ -691,7 +853,7 @@ export function useSessionArchive({
     } finally {
       settle?.(confirmed);
       if (
-        currentScope.current === scope &&
+        currentDocument.current === documentScope &&
         pending.current.get(id) === operation
       ) {
         pending.current.delete(id);
@@ -700,14 +862,15 @@ export function useSessionArchive({
     }
   }
   async function copySessionId(id: string) {
+    const epoch = accessEpoch.current;
+    const current = () => isCurrentDocument() && accessEpoch.current === epoch;
     setError('');
     setCopied(false);
     try {
       await navigator.clipboard.writeText(id);
-      if (currentScope.current === scope) setCopied(true);
+      if (current()) setCopied(true);
     } catch {
-      if (currentScope.current === scope)
-        setError('复制失败，请检查浏览器剪贴板权限后重试');
+      if (current()) setError('复制失败，请检查浏览器剪贴板权限后重试');
     }
   }
   const archived = new Set(
@@ -782,7 +945,7 @@ export function useSessionArchive({
               closeMenu();
               setError('');
               setRename({
-                scope,
+                documentScope,
                 sessionId: session.id,
                 title: props.displayTitle || session.title,
                 returnFocus: () => {
@@ -824,70 +987,16 @@ export function useSessionArchive({
   return {
     sessions,
     isArchiving: (id: string) => archiving.get(id) === documentScope,
-    acceptRuns: useCallback(
-      (sessionId: string, runIds: string[]) => {
-        if (!runIds.length || currentScope.current !== scope) return;
-        const cached = pageRef.current;
-        const pageRow =
-          cached?.scope === scope && cached.filter === filter
-            ? cached.sessions.find((row) => row.id === sessionId)
-            : undefined;
-        const workspaceRow = workspaceRef.current?.sessions.find(
-          (row) => row.id === sessionId,
-        );
-        const activeRunIds = [
-          ...new Set([
-            ...(workspaceRow?.activeRunIds ?? []),
-            ...(pageRow?.activeRunIds ?? []),
-            ...runIds,
-          ]),
-        ].sort();
-        const same = (row?: Session) =>
-          !row ||
-          (row.running && row.activeRunIds?.join() === activeRunIds.join());
-        if (same(pageRow) && same(workspaceRow)) return;
-        generation.current++;
-        employeeRequests.current.clear();
-        setLoading(false);
-        const activity = {
-          id: sessionId,
-          activeRunIds,
-          running: true,
-          pendingInteraction:
-            pageRow?.pendingInteraction ?? workspaceRow?.pendingInteraction,
-        };
-        onActivities([activity], scope);
-        setPage((before) =>
-          before?.scope === scope && before.filter === filter
-            ? {
-                ...before,
-                sessions: before.sessions.map((row) =>
-                  row.id === sessionId ? { ...row, ...activity } : row,
-                ),
-                employees: Object.fromEntries(
-                  Object.entries(before.employees ?? {}).map(([id, value]) => [
-                    id,
-                    { ...value, loading: false },
-                  ]),
-                ),
-              }
-            : before,
-        );
-      },
-      [scope, filter, onActivities],
-    ),
     filter,
     setFilter,
-    loading,
+    loading: canRead && (loading || (!currentPage && !currentLoadError)),
     error,
-    loadError:
-      loadError?.scope === scope && loadError.filter === filter
-        ? loadError.message
-        : '',
-    reload: useCallback(() => load(), [load]),
+    loadError: currentLoadError?.message ?? '',
+    denied,
+    reload: load,
     employeeGroups: currentPage?.employeeGroups,
     employeePages: currentPage?.employees,
-    hasMore: (employeeId: string) => !!cursorFor(employeeId),
+    hasMore,
     loadPreview: (employeeId: string) => void loadMore(employeeId, true),
     loadMore: (employeeId: string) => void loadMore(employeeId),
     restore: (id: string) => act(id, false),
@@ -895,7 +1004,7 @@ export function useSessionArchive({
     dialogOpen: rename !== null || request !== null,
     overlays: (
       <>
-        {rename?.scope === scope ? (
+        {rename?.documentScope === documentScope ? (
           <SessionRenameDialog
             key={rename.sessionId}
             title={rename.title}
@@ -905,7 +1014,7 @@ export function useSessionArchive({
             onClose={() => setRename(null)}
             onSubmit={async (title) => {
               if (await editSession(rename.sessionId, { title }))
-                if (currentScope.current === scope)
+                if (isCurrentDocument())
                   setRename((current) => (current === rename ? null : current));
             }}
           />

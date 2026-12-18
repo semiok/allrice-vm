@@ -1,6 +1,13 @@
 'use client';
 
-import { useState, type ReactNode, type Ref } from 'react';
+import {
+  useCallback,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type ReactNode,
+  type Ref,
+} from 'react';
 import {
   Button,
   IconButton,
@@ -23,13 +30,17 @@ import {
 } from '../employee-archive';
 import { EmployeeDetailsDialog } from '../employee-details-dialog';
 import { saveEmployeeDetailsOpener } from '../employee-details-modal';
-import { useEmployeeArchive } from '../use-employee-archive';
+import {
+  employeeArchiveScope,
+  useEmployeeArchive,
+} from '../use-employee-archive';
 import {
   useSessionArchive,
   type SessionChangeReceipt,
 } from '../use-session-archive';
 
 const noop = () => {};
+const detailsCacheOwners = new WeakMap<WorkbenchQueryScope, string>();
 
 export function EmployeeFirstStartActions({
   createButton,
@@ -73,6 +84,57 @@ export interface EmployeeSidebarManagement {
   ): void | Promise<void>;
 }
 
+function useArchiveAccount(management?: EmployeeSidebarManagement) {
+  const headers = management?.headers ?? noHeaders;
+  const accountId = headers['x-allrice-account-id'];
+  const accountPort = useRef(management);
+  accountPort.current = management;
+  const isCurrentAccount = useCallback(
+    // The workbench getter reflects carrier renewal even after this dialog
+    // unmounts or before the directory publishes its next React snapshot.
+    () => accountPort.current?.headers['x-allrice-account-id'] === accountId,
+    [accountId],
+  );
+  return { headers, isCurrentAccount };
+}
+
+function AccountEmployeeDetails({
+  query,
+  scope,
+  children,
+}: {
+  query: WorkbenchQueryScope;
+  scope: string;
+  children: ReactNode;
+}) {
+  const [ready, setReady] = useState<{
+    query: WorkbenchQueryScope;
+    scope: string;
+  }>();
+  useLayoutEffect(() => {
+    if (query.signal.aborted) return;
+    if (detailsCacheOwners.get(query) === scope) {
+      setReady({ query, scope });
+      return;
+    }
+    // The underlying employee query can outlive a carrier renewal. Evict
+    // its details key before the dialog initializes from the cache.
+    let active = true;
+    void query.evict('employee-details').then(() => {
+      if (!active || query.signal.aborted) return;
+      detailsCacheOwners.set(query, scope);
+      setReady({ query, scope });
+    }, noop);
+    return () => {
+      active = false;
+    };
+  }, [query, scope]);
+  if (ready?.query !== query || ready.scope !== scope) return null;
+  return (
+    <WorkbenchQueryProvider scope={query}>{children}</WorkbenchQueryProvider>
+  );
+}
+
 export function OpenEmployeeArchive({
   workspace,
   management,
@@ -82,17 +144,13 @@ export function OpenEmployeeArchive({
   management: EmployeeSidebarManagement;
   onClose(): void;
 }) {
-  const archive = useEmployeeArchive({
-    workspace,
-    headers: management.headers,
-    onChanged: management.onEmployeeChanged,
-    onAuthenticationRequired: management.onAuthenticationRequired,
-  });
+  const { headers, isCurrentAccount } = useArchiveAccount(management);
   return (
     <EmployeeArchiveDialog
-      archive={archive}
       workspace={workspace}
-      headers={management.headers}
+      headers={headers}
+      isCurrentAccount={isCurrentAccount}
+      onEmployeeChanged={management.onEmployeeChanged}
       entry="4.0"
       lifetime={management.lifetime}
       onAuthenticationRequired={management.onAuthenticationRequired}
@@ -119,15 +177,22 @@ export function useEmployeeSidebarManagement(
     | undefined,
 ) {
   const [showArchive, setShowArchive] = useState(false);
-  const [details, setDetails] = useState<{
+  const [inspection, setInspection] = useState<{
+    scope: string;
     instanceId: string;
     returnFocus?: HTMLButtonElement;
+    confirmation?: EmployeeDetailsProfile;
   }>();
-  const [confirmation, setConfirmation] = useState<EmployeeDetailsProfile>();
-  const headers = management?.headers ?? noHeaders;
+  const { headers, isCurrentAccount } = useArchiveAccount(management);
+  const scope = employeeArchiveScope(workspace, headers);
+  const details = inspection?.scope === scope ? inspection : undefined;
+  const confirmation = details?.confirmation;
+  useLayoutEffect(() => {
+    setInspection((old) => (old?.scope === scope ? old : undefined));
+  }, [scope]);
   const dismissDetails = () => {
     saveEmployeeDetailsOpener(details?.returnFocus);
-    setDetails(undefined);
+    setInspection(undefined);
   };
   const closeDetails = () => {
     dismissDetails();
@@ -146,6 +211,7 @@ export function useEmployeeSidebarManagement(
   const archive = useSessionArchive({
     workspace: management ? workspace : null,
     headers,
+    isCurrentAccount,
     entry: '4.0',
     lifetime: management?.lifetime,
     onAuthenticationRequired: management?.onAuthenticationRequired,
@@ -159,6 +225,10 @@ export function useEmployeeSidebarManagement(
   const employeeArchive = useEmployeeArchive({
     workspace: confirmation ? workspace : null,
     headers,
+    isCurrentAccount,
+    historyEnabled: false,
+    lifetime: management?.lifetime,
+    acceptSessionChangeReply: management?.acceptSessionChangeReply,
     onChanged: management?.onEmployeeChanged ?? noop,
     onAuthenticationRequired: management?.onAuthenticationRequired,
   });
@@ -186,7 +256,11 @@ export function useEmployeeSidebarManagement(
         headers={headers}
         onAuthenticationRequired={management.onAuthenticationRequired}
         onProfileUpdated={management.onEmployeeChanged}
-        onArchive={setConfirmation}
+        onArchive={(target) =>
+          setInspection((old) =>
+            old === details ? { ...details, confirmation: target } : old,
+          )
+        }
         renderPlugins={
           renderPlugins && ((id) => renderPlugins(id, dismissDetails))
         }
@@ -198,11 +272,11 @@ export function useEmployeeSidebarManagement(
       ? { ...archive, ...management.directoryPages }
       : archive,
     showArchive,
-    dialogOpen:
-      showArchive || !!details || !!confirmation || archive.dialogOpen,
+    dialogOpen: showArchive || !!details || archive.dialogOpen,
     openArchive: () => setShowArchive(true),
-    openDetails: (instanceId: string, returnFocus?: HTMLButtonElement) =>
-      setDetails({ instanceId, returnFocus }),
+    openDetails: (instanceId: string, returnFocus?: HTMLButtonElement) => {
+      if (isCurrentAccount()) setInspection({ scope, instanceId, returnFocus });
+    },
     overlays: (
       <>
         {archive.overlays}
@@ -215,21 +289,24 @@ export function useEmployeeSidebarManagement(
         )}
         {detailsDialog &&
           (detailsScope ? (
-            <WorkbenchQueryProvider scope={detailsScope}>
+            <AccountEmployeeDetails query={detailsScope} scope={scope}>
               {detailsDialog}
-            </WorkbenchQueryProvider>
+            </AccountEmployeeDetails>
           ) : (
             detailsDialog
           ))}
-        {confirmation && (
+        {details && confirmation && (
           <EmployeeArchiveConfirmation
             archive={employeeArchive}
             target={confirmation}
-            onCancel={() => setConfirmation(undefined)}
-            onArchived={() => {
-              setConfirmation(undefined);
-              setDetails(undefined);
-            }}
+            onCancel={() =>
+              setInspection((old) =>
+                old === details ? { ...details, confirmation: undefined } : old,
+              )
+            }
+            onArchived={() =>
+              setInspection((old) => (old === details ? undefined : old))
+            }
           />
         )}
       </>
@@ -237,4 +314,4 @@ export function useEmployeeSidebarManagement(
   };
 }
 
-const noHeaders = {};
+const noHeaders: Record<string, string> = {};
