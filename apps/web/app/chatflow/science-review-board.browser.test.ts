@@ -2130,6 +2130,74 @@ integration(
       }
     });
 
+    it('rechecks a re-enabled pack on reopen without reading while closed', async () => {
+      const packs = await listMeIndustryPacks(
+        memberUser.context,
+        memberUser.workspaceId,
+        {},
+        fixture.db,
+      );
+      const page = await browser.newPage();
+      let rejectBoard = false;
+      let packReads = 0;
+      try {
+        await page.context().addCookies([
+          {
+            name: 'fixture_session',
+            value: memberUser.session.token,
+            url: origin,
+          },
+        ]);
+        await page.route('**/api/v1/me/industry-packs?*', (route) => {
+          packReads++;
+          return route.fulfill({ json: packs });
+        });
+        await page.route('**/science/bundles?*', (route) =>
+          rejectBoard
+            ? route.fulfill({
+                status: 403,
+                headers: {
+                  'x-allrice-panel-access-loss': 'employee',
+                  [scienceReviewPackDisabledHeader]: '1',
+                },
+                json: { error: { message: '材料科研能力包已停止' } },
+              })
+            : route.continue(),
+        );
+        await page.goto(`${origin}/?pack-feature`);
+        const board = page.getByRole('heading', { name: '科研评审板' });
+        const toggle = page.getByRole('button', { name: '切换侧栏' });
+        for (const notifyPage of [true, false]) {
+          await board.waitFor();
+          rejectBoard = true;
+          await page.getByRole('button', { name: '刷新科研评审板' }).click();
+          await page.getByText('当前员工未启用材料科研能力包').waitFor();
+          await toggle.click();
+          await page
+            .getByText('当前员工未启用材料科研能力包')
+            .waitFor({ state: 'hidden' });
+          const before = packReads;
+          rejectBoard = false;
+          if (notifyPage) {
+            await page.evaluate(async () => {
+              window.dispatchEvent(new Event('allrice:industry-pack-changed'));
+              await new Promise<void>((resolve) =>
+                requestAnimationFrame(() =>
+                  requestAnimationFrame(() => resolve()),
+                ),
+              );
+            });
+          }
+          expect(packReads).toBe(before);
+          await toggle.click();
+          await board.waitFor();
+          expect(packReads).toBe(before + 1);
+        }
+      } finally {
+        await page.close();
+      }
+    });
+
     it('keeps the last pack state on refresh and clears it on access loss', async () => {
       const packs = await listMeIndustryPacks(
         memberUser.context,

@@ -2981,7 +2981,7 @@ function ScienceReviewBoardContent({
   }
 
   const handleLoadMore = async () => {
-    if (!nextCursor || loadingMore) return;
+    if (!readable || !nextCursor || loadingMore) return;
     const action = beginActionController();
     setLoadingMore(true);
     try {
@@ -3013,6 +3013,7 @@ function ScienceReviewBoardContent({
   };
 
   const refreshBoard = () => {
+    if (!readable) return;
     abortAllActions();
     setLoadingMore(false);
     setReloadNonce((n) => n + 1);
@@ -3162,6 +3163,7 @@ function ScienceReviewBoardContent({
 
   const handleMarkAddressed = async (annotation: ScienceAnnotationClient) => {
     if (
+      !readable ||
       !activeVersion ||
       !latestVersion ||
       latestVersion.version <= activeVersion.version ||
@@ -3199,6 +3201,7 @@ function ScienceReviewBoardContent({
 
   const handleInsertRevisionDraft = async () => {
     if (
+      !readable ||
       !activeVersion ||
       activeVersion.versionId !== latestVersion?.versionId ||
       checkedAnnotationIds.length === 0 ||
@@ -3278,7 +3281,7 @@ function ScienceReviewBoardContent({
             key={receipt?.id}
             receipt={receipt}
             recheck={
-              activeVersion && seriesData && receipt
+              readable && activeVersion && seriesData && receipt
                 ? (entries, signal) =>
                     cache.recheckCitations(
                       scopeRef.current,
@@ -3993,11 +3996,13 @@ export function bindEmployeeScienceReviewBoard(
     if (refresh) {
       packController?.abort();
       packController = undefined;
+      if (packRead !== 'denied') packRead = undefined;
     }
     if (
       !pScope ||
       !isReadingView(view) ||
       !visible ||
+      packRead === 'denied' ||
       packController ||
       (!refresh && peekCachedIndustryPacks(pScope))
     ) {
@@ -4104,6 +4109,8 @@ export function bindEmployeeScienceReviewBoard(
       });
       return () => {
         visibleReaders.delete(reader);
+        if (packRead === 'disabled' && visibleReaders.size === 0)
+          packRead = undefined;
         if (!isReadingView(selection.getSnapshot())) {
           packController?.abort();
           packController = undefined;

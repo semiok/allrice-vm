@@ -104,6 +104,7 @@ export function createWorkbenchFeatureHost({
   draft(): EmployeeLocator | undefined;
 }) {
   const listeners = new Set<() => void>();
+  let readAuthorities = new Set<AbortSignal>();
   const subscribe = (listener: () => void) => {
     listeners.add(listener);
     return () => listeners.delete(listener);
@@ -301,7 +302,26 @@ export function createWorkbenchFeatureHost({
     return snapshot;
   }
 
+  function watchReadAuthorities() {
+    const next = new Set(
+      [
+        port.queryReadAuthority?.(),
+        port.sessionDisplayAuthority?.()?.signal,
+      ].filter(
+        (authority): authority is AbortSignal =>
+          !!authority && authority !== signal && !authority.aborted,
+      ),
+    );
+    for (const authority of readAuthorities)
+      if (!next.has(authority)) authority.removeEventListener('abort', notify);
+    for (const authority of next)
+      if (!readAuthorities.has(authority))
+        authority.addEventListener('abort', notify, { once: true });
+    readAuthorities = next;
+  }
+
   function notify() {
+    watchReadAuthorities();
     current();
     for (const listener of listeners) listener();
   }
@@ -313,10 +333,14 @@ export function createWorkbenchFeatureHost({
     queryDocument.subscribeAccess(notify),
     port.subscribeQueryReadAuthority?.(notify),
   ];
+  if (!signal.aborted) watchReadAuthorities();
   const dispose: Dispose[] = [];
   signal.addEventListener(
     'abort',
     () => {
+      for (const authority of readAuthorities)
+        authority.removeEventListener('abort', notify);
+      readAuthorities.clear();
       for (const close of dispose.reverse()) close();
       for (const stop of off) stop?.();
       listeners.clear();

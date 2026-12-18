@@ -614,15 +614,16 @@ export function readAccountTurnContext(
       // parallel. A requested BrandMedia projection must first establish
       // whether the root can use vocational tools. An unresolved grant leaves
       // the Guest its existing independent, bounded authority read.
-      const vocation = brand
-        ? brand.then((grant) =>
-            grant === projectionUnavailable
-              ? grant
-              : grant.aiRoot
-                ? []
-                : readVocational(),
-          )
-        : readVocational();
+      const vocation =
+        brand && !ordinaryPrompt
+          ? brand.then((grant) =>
+              grant === projectionUnavailable
+                ? grant
+                : grant.aiRoot
+                  ? []
+                  : readVocational(),
+            )
+          : readVocational();
       const reads = [vocation, model, brand] as const;
       try {
         const [vocationalTools, selected, grant] = await Promise.all(reads);
