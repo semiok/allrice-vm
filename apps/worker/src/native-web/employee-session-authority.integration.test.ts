@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import {
   assertDEntryAccountHostWriter,
   authenticateSession,
@@ -9,9 +10,12 @@ import {
   createEmployeeInstance,
   createSession,
   dEntryReleasePolicyKey,
+  inspectUnconfirmedDEntryRoots,
   openDEntryAccountThread,
+  observeDEntryChildBirth,
   readDEntryEmployeeSessionOrigin,
   revokeSession,
+  withDEntryChildBirthObservation,
 } from '@allrice/database';
 import {
   createDEntryEmployeeSessionGate,
@@ -26,6 +30,8 @@ import { dEntryHttpProblem } from '../d-entry/http.js';
 import {
   createEmployeeSessionAuthority,
   NativePromptReprepare,
+  type EmployeeInboxTransaction,
+  type EmployeeSessionNativePort,
 } from './employee-session-authority.js';
 import { createNativeEmployeeSessionPort } from './employee-session-native.js';
 
@@ -143,6 +149,10 @@ it('reattaches a verified blank native birth instead of creating a second Sessio
   expect(create).not.toHaveBeenCalled();
 });
 
+function delegatedRoot(operationId: string) {
+  return { operationId, lockSender: async () => () => {} };
+}
+
 function gate() {
   let resolve!: () => void;
   const promise = new Promise<void>((done) => {
@@ -151,7 +161,12 @@ function gate() {
   return { promise, resolve };
 }
 
-function nativeFixture() {
+function nativeFixture(
+  runtimeArtifact: EmployeeSessionNativePort['runtimeArtifact'] = {
+    runtimeGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+    artifactId: 'sha256:' + 'b'.repeat(64),
+  },
+) {
   const sessions = new Map<
     string,
     Awaited<ReturnType<DEntryEmployeeSessionNativePort['inspect']>>
@@ -177,7 +192,7 @@ function nativeFixture() {
         started: false,
         subagent: false,
       });
-      return { sessionId, agentPreset };
+      return { sessionId, agentPreset, freshBirth: true };
     },
   );
   const select = vi.fn<DEntryEmployeeSessionNativePort['selectBlankPreset']>(
@@ -191,9 +206,20 @@ function nativeFixture() {
       });
     },
   );
-  const port: DEntryEmployeeSessionNativePort = {
+  const port: EmployeeSessionNativePort = {
+    runtimeArtifact,
     ensurePreset: preset,
     create,
+    async createAuthorized(args, active, authorizeSend) {
+      let response:
+        ReturnType<DEntryEmployeeSessionNativePort['create']> | undefined;
+      await authorizeSend(() => {
+        active.throwIfAborted();
+        response = this.create(args);
+      });
+      if (!response) throw Error('Fixture lost the authorized native create');
+      return response;
+    },
     inspect: async (id) => sessions.get(id)!,
     selectBlankPreset: select,
   };
@@ -252,7 +278,11 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         leaseEpoch: 1,
       };
 
-      const n = nativeFixture();
+      const vmArtifact = {
+        runtimeGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+        artifactId: 'sha256:' + 'c'.repeat(64),
+      };
+      const n = nativeFixture(vmArtifact);
       const signal = new AbortController().signal;
       const employee = (name: string) =>
         createEmployeeInstance(context, {
@@ -294,6 +324,16 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       const targetB = await thread(employeeB);
       const a = await n.authority.open(context, host, targetA, signal);
       const b = await n.authority.open(context, host, targetB, signal);
+      const birthArtifactOf = async (nativeSessionId: string) => {
+        const [stored] =
+          await db`select birth_artifact from allrice_d_entry_employee_sessions
+          where vm_id=${host.vmId} and native_session_id=${nativeSessionId}`;
+        return stored?.birth_artifact;
+      };
+      expect(await birthArtifactOf(a.nativeSessionId)).toEqual({
+        birthGeneration: vmArtifact.runtimeGeneration,
+        artifactId: vmArtifact.artifactId,
+      });
       expect(a.preset.agentPreset).not.toBe(b.preset.agentPreset);
       await expect(
         n.authority.prepareDispatch(
@@ -397,6 +437,45 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         signal,
       );
       expect(child.preset).toEqual(a.preset);
+      expect(await birthArtifactOf(child.nativeSessionId)).toBeNull();
+      const observedChildId = randomUUID();
+      const freshChild = {
+        ...observedA,
+        nativeSessionId: observedChildId,
+        parentNativeSessionId: a.nativeSessionId,
+        subagent: true,
+      };
+      n.sessions.set(observedChildId, freshChild);
+      const inspectFreshChild = vi
+        .spyOn(n.port, 'inspect')
+        .mockImplementation(async (id) => {
+          const observed = n.sessions.get(id)!;
+          if (id === observedChildId)
+            observeDEntryChildBirth(vmArtifact, observed);
+          return observed;
+        });
+      try {
+        await withDEntryChildBirthObservation(
+          a,
+          observedChildId,
+          vmArtifact,
+          () =>
+            n.authority.inherit(
+              context,
+              host,
+              targetA,
+              a.nativeSessionId,
+              observedChildId,
+              signal,
+            ),
+        );
+        expect(await birthArtifactOf(observedChildId)).toEqual({
+          birthGeneration: vmArtifact.runtimeGeneration,
+          artifactId: vmArtifact.artifactId,
+        });
+      } finally {
+        inspectFreshChild.mockRestore();
+      }
       const nativeInspect = vi.spyOn(n.port, 'inspect');
       const presetCalls = n.preset.mock.calls.length;
       await expect(
@@ -521,10 +600,6 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       const delegated = await thread(employeeB, targetB.nativeWorkspaceId);
       const beforeDelegation = n.sessions.size;
       const operationId = delegated.threadId;
-      n.create.mockImplementationOnce(async (request) => {
-        await allocate(request);
-        throw Error('native delegation create ACK lost');
-      });
       const openDelegation = () =>
         n.authority.open(
           context,
@@ -532,8 +607,25 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
           delegated,
           signal,
           undefined,
-          operationId,
+          delegatedRoot(operationId),
         );
+      n.preset.mockRejectedValueOnce(
+        Error('interrupted before Guest dispatch'),
+      );
+      await expect(openDelegation()).rejects.toThrow(
+        'interrupted before Guest dispatch',
+      );
+      expect(n.sessions.size).toBe(beforeDelegation);
+      expect(
+        await db`select c.operation_id from allrice_d_entry_employee_root_claims c
+          join allrice_audit_events a on a.resource_id=c.thread_id
+          where c.thread_id=${delegated.threadId} and a.action='d_entry_root.dispatch'`,
+      ).toEqual([]);
+
+      n.create.mockImplementationOnce(async (request) => {
+        await allocate(request);
+        throw Error('native delegation create ACK lost');
+      });
       await expect(openDelegation()).rejects.toThrow(
         'native delegation create ACK lost',
       );
@@ -561,7 +653,7 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
           unopened,
           signal,
           undefined,
-          unopened.threadId,
+          delegatedRoot(unopened.threadId),
         );
       await expect(openUnopened()).rejects.toThrow(
         'native request lost before create',
@@ -587,7 +679,7 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
           revised,
           signal,
           undefined,
-          revised.threadId,
+          delegatedRoot(revised.threadId),
         );
       await expect(openRevised()).rejects.toThrow(
         'PRINCIPAL_EMPLOYEE_SESSION_DENIED',
@@ -987,6 +1079,132 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         return target;
       };
 
+      const unresolved = async (threadId: string) =>
+        (
+          await db.begin((tx) => inspectUnconfirmedDEntryRoots(tx, true, false))
+        ).some(({ thread_id }) => thread_id === threadId);
+
+      for (const commitAcknowledged of [true, false]) {
+        const target = await makeThread('Interrupted first Claim');
+        const cancelled = new AbortController();
+        const error = Error('Interrupted first Claim');
+        const begin = db.begin.bind(db);
+        const observeBegin = vi.spyOn(db, 'begin');
+        const createAuthorized = vi.fn(n.port.createAuthorized!);
+        const authority = createEmployeeSessionAuthority({
+          ...n.port,
+          async ensurePreset(...args) {
+            await n.port.ensurePreset(...args);
+            // The next transaction is the Gate's Claim. Interpose after
+            // real PostgreSQL commits and before the Gate can call create.
+            observeBegin.mockImplementationOnce((async (
+              work: (tx: EmployeeInboxTransaction) => Promise<unknown>,
+            ) => {
+              const result = await begin(work);
+              if (!commitAcknowledged) throw error;
+              cancelled.abort(error);
+              return result;
+            }) as typeof db.begin);
+          },
+          createAuthorized,
+        });
+        try {
+          await expect(
+            authority.open(
+              context,
+              host,
+              target,
+              cancelled.signal,
+              undefined,
+              delegatedRoot(target.threadId),
+            ),
+          ).rejects.toBe(error);
+        } finally {
+          observeBegin.mockRestore();
+        }
+        expect(createAuthorized).not.toHaveBeenCalled();
+        expect(
+          await db`select action from allrice_audit_events
+          where resource_id=${target.threadId} and action in ('d_entry_root.dispatch','d_entry_root.unsent')
+          order by action`,
+        ).toEqual([
+          { action: 'd_entry_root.dispatch' },
+          ...(commitAcknowledged ? [{ action: 'd_entry_root.unsent' }] : []),
+        ]);
+        expect(await unresolved(target.threadId)).toBe(!commitAcknowledged);
+      }
+
+      for (const { stage, competingRecovery } of [
+        { stage: 'send authorization', competingRecovery: false },
+        { stage: 'Owner preflight', competingRecovery: false },
+        { stage: 'Owner preflight', competingRecovery: true },
+      ]) {
+        const target = await makeThread('Unsent fixed root');
+        const error = Error(`Fixture ${stage} rejected the request`);
+        const firstPrepared = gate();
+        const rejectFirst = gate();
+        const retryPrepared = gate();
+        const allowRetry = gate();
+        const creation = n.port.createAuthorized!;
+        const first = createEmployeeSessionAuthority({
+          ...n.port,
+          async createAuthorized(args, active, authorizeSend) {
+            firstPrepared.resolve();
+            await rejectFirst.promise;
+            if (stage === 'Owner preflight') throw error;
+            return creation.call(this, args, active, authorizeSend);
+          },
+        });
+        const retry = createEmployeeSessionAuthority({
+          ...n.port,
+          async createAuthorized(args, active, authorizeSend) {
+            retryPrepared.resolve();
+            await allowRetry.promise;
+            return creation.call(this, args, active, authorizeSend);
+          },
+        });
+        const open = (
+          authority: typeof first,
+          proof = delegatedRoot(target.threadId),
+        ) => authority.open(context, host, target, signal, undefined, proof);
+        let revoked = false;
+        const firstAttempt = open(first, {
+          operationId: target.threadId,
+          lockSender: async () => () => {
+            if (revoked) throw error;
+          },
+        });
+        let recovery: ReturnType<typeof open> | undefined;
+        const createsBefore = n.create.mock.calls.length;
+        try {
+          await Promise.race([firstPrepared.promise, firstAttempt]);
+          if (competingRecovery) {
+            recovery = open(retry);
+            await Promise.race([retryPrepared.promise, recovery]);
+          }
+          revoked = true;
+          rejectFirst.resolve();
+          await expect(firstAttempt).rejects.toBe(error);
+          expect(n.create.mock.calls.length).toBe(createsBefore);
+          expect(await unresolved(target.threadId)).toBe(competingRecovery);
+          if (!recovery) {
+            recovery = open(retry);
+            await Promise.race([retryPrepared.promise, recovery]);
+            expect(await unresolved(target.threadId)).toBe(true);
+          }
+          allowRetry.resolve();
+          await expect(recovery).resolves.toMatchObject({
+            nativeSessionId: target.threadId,
+          });
+          expect(n.create.mock.calls.length).toBe(createsBefore + 1);
+          expect(await unresolved(target.threadId)).toBe(false);
+        } finally {
+          rejectFirst.resolve();
+          allowRetry.resolve();
+          await Promise.allSettled([firstAttempt, recovery]);
+        }
+      }
+
       // Case 1 (P1-1): Two SEPARATE authority instances (as in openWorkbenchRoot) race BEFORE
       // the first Guest create dispatch! Gate request 1 in ensurePreset before native.create runs,
       // launch request 2 concurrently on authority2 -> request 2 is immediately rejected by PG's
@@ -1115,7 +1333,7 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         delegatedThread,
         signal,
         undefined,
-        delegatedThread.threadId,
+        delegatedRoot(delegatedThread.threadId),
       );
       expect(v1Delegated.nativeSessionId).toBe(delegatedThread.threadId);
       const v2VmId = randomUUID();
@@ -1140,8 +1358,13 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         string,
         { nativeSessionId: string; agentPreset: string }
       >();
-      const v2Port: DEntryEmployeeSessionNativePort = {
+      const runtimeArtifact = {
+        runtimeGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+        artifactId: 'sha256:' + 'b'.repeat(64),
+      };
+      const v2Port: EmployeeSessionNativePort = {
         ...n.port,
+        runtimeArtifact,
         create: vi.fn(async (req) => {
           const id = req.sessionId!;
           if (v2Sessions.has(id)) {
@@ -1187,25 +1410,63 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       expect(
         await db`select archived_at from allrice_chat_sessions where id=${v2Target.threadId}`,
       ).toEqual([{ archived_at: null }]);
-      await expect(
-        v2Authority.open(
+      const open = (
+        authority: ReturnType<typeof createEmployeeSessionAuthority>,
+      ) =>
+        authority.open(
           context,
           v2Host,
           v2Target,
           signal,
           undefined,
-          v2Target.threadId,
-        ),
-      ).rejects.toThrow('v2 delegated create ACK lost after Guest persisted');
-      expect(v2Creates).toBe(1);
-      const v2Recovered = await v2Authority.open(
-        context,
-        v2Host,
-        v2Target,
-        signal,
-        undefined,
-        v2Target.threadId,
+          delegatedRoot(v2Target.threadId),
+        );
+      await expect(open(v2Authority)).rejects.toThrow(
+        'v2 delegated create ACK lost after Guest persisted',
       );
+      expect(v2Creates).toBe(1);
+      expect(
+        await db.begin((tx) => inspectUnconfirmedDEntryRoots(tx, true, false)),
+      ).toContainEqual(
+        expect.objectContaining({
+          thread_id: v2Target.threadId,
+          vm_id: v2VmId,
+        }),
+      );
+      vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
+      const v2Recovered = await (async () => {
+        try {
+          const otherGuest = createEmployeeSessionAuthority({
+            ...v2Port,
+            runtimeArtifact: {
+              ...runtimeArtifact,
+              artifactId: 'sha256:' + 'c'.repeat(64),
+            },
+          });
+          await expect(open(otherGuest)).rejects.toThrow(
+            'DSH_NATIVE_D_ENTRY_BIRTH_EVIDENCE_MISSING',
+          );
+          expect(v2Port.create).toHaveBeenCalledTimes(1);
+          const binding = await open(v2Authority);
+          await expect(
+            readDEntryEmployeeSessionOrigin(binding),
+          ).resolves.toMatchObject({ binding });
+          expect(
+            await db`select birth_artifact from allrice_d_entry_employee_sessions
+            where vm_id=${v2VmId} and native_session_id=${v2Target.threadId}`,
+          ).toEqual([
+            {
+              birth_artifact: {
+                birthGeneration: runtimeArtifact.runtimeGeneration,
+                artifactId: runtimeArtifact.artifactId,
+              },
+            },
+          ]);
+          return binding;
+        } finally {
+          vi.stubEnv('ALLRICE_SERVICE_ROLE', undefined);
+        }
+      })();
       expect(v2Recovered.vmId).toBe(v2VmId);
       expect(v2Recovered.nativeSessionId).toBe(v2Target.threadId);
       expect(v2Creates).toBe(1);

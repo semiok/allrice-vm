@@ -106,6 +106,63 @@ it('reports a Guest metadata receipt awaiting projection as active work', async 
   });
 });
 
+it('passes delegated root authorization through to the Guest write boundary', async () => {
+  const current = entry();
+  const signal = current.stop.signal;
+  const entries = new Map([[current.host.personId, current]]);
+  const input = {} as AccountHostInput;
+  const native = createAccountHostNative(input, entries);
+  const request = {
+    sessionId: randomUUID(),
+    workspaceId: randomUUID(),
+    agentPreset: 'employee-preset',
+  };
+  const write = vi.fn();
+  const owner = {
+    revoked: signal,
+    async readAccountControl(
+      _secret,
+      body,
+      _check,
+      _active,
+      _beforeSend,
+      authorizeSend,
+    ) {
+      expect(JSON.parse(body)).toEqual({
+        generation: current.host.generation,
+        command: 'create-session',
+        args: request,
+      });
+      if (!authorizeSend) throw Error('Missing delegated write authorization');
+      await authorizeSend(write);
+      return {
+        value: {
+          sessionId: request.sessionId,
+          agentPreset: request.agentPreset,
+        },
+      };
+    },
+  } satisfies Pick<NativeWebOwner, 'revoked' | 'readAccountControl'>;
+  const { sessions } = createAccountHostInbox(
+    input,
+    entries,
+    native,
+  ).guestControl(current, current.job!, owner as NativeWebOwner);
+  const revoked = new Error('sender revoked before native write');
+  await expect(
+    sessions.createAuthorized!(request, signal, async () => {
+      throw revoked;
+    }),
+  ).rejects.toBe(revoked);
+  expect(write).not.toHaveBeenCalled();
+  await expect(
+    sessions.createAuthorized!(request, signal, async (send) => send()),
+  ).resolves.toMatchObject({
+    sessionId: request.sessionId,
+  });
+  expect(write).toHaveBeenCalledOnce();
+});
+
 it.each([true, false])(
   'reads only the original metadata receipt after a post-dispatch 503 (confirmed = %s)',
   async (confirmed) => {

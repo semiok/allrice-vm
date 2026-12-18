@@ -27,6 +27,7 @@ export type PublishedNativeCatalog = Readonly<{
   endpoint: Endpoint;
   bindingRef: string;
   revoked: AbortSignal;
+  readGuestBirthArtifact?: ResolvedDEntryNativeOwner['readGuestBirthArtifact'];
   owner: Readonly<{
     revoked: AbortSignal;
     profileVerificationOwner?: object;
@@ -225,6 +226,17 @@ export function createDEntryNativeCatalogPort(input: {
           endpoint: view.endpoint,
           bindingRef: view.bindingRef,
           revoked,
+          ...(owner.readGuestBirthArtifact && {
+            readGuestBirthArtifact(reading: AbortSignal) {
+              return own(async () => {
+                const active = AbortSignal.any([reading, revoked]);
+                await current(context, active);
+                const birth = await owner.readGuestBirthArtifact!(active);
+                await current(context, active);
+                return birth;
+              });
+            },
+          }),
           controlReady: () => !revoked.aborted && owner.owner.controlReady(),
           assertCurrent(who: RequestContext, checking: AbortSignal) {
             return own(async () => {

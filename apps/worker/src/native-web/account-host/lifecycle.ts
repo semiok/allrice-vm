@@ -10,6 +10,7 @@ import {
   type DEntryAccountHostStop,
 } from '@allrice/contracts';
 import {
+  dEntryRuntimeArtifactFromVerifiedGuest,
   getDatabase,
   hasUnsettledDEntryRootEffects,
   readCurrentPersonVmWakeRoster,
@@ -621,6 +622,10 @@ export function createAccountHostLifecycle(
       await guest.scope.assertCurrent();
       entries.set(host.personId, {
         host,
+        runtimeArtifact: dEntryRuntimeArtifactFromVerifiedGuest(
+          guest.seal.dshVersion,
+          guest.seal.runtimeDigest,
+        ),
         web,
         launch,
         adapter,
@@ -664,7 +669,7 @@ export function createAccountHostLifecycle(
       });
       const active = activeLink.signal;
       const recover = (async () => {
-        const { scope, mount, job } = await read(active);
+        const { scope, mount, job, seal } = await read(active);
         if (!sameDEntryAccountVm(job.binding, host) || job.jobId !== jobId)
           throw unavailable();
         const web = await input.native.openAccountWebGuest(
@@ -725,6 +730,12 @@ export function createAccountHostLifecycle(
         const entry: Entry = {
           unpublished: true,
           host,
+          runtimeArtifact:
+            seal &&
+            dEntryRuntimeArtifactFromVerifiedGuest(
+              seal.dshVersion,
+              seal.runtimeDigest,
+            ),
           web,
           job,
           adapter,

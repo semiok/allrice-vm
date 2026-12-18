@@ -1,3 +1,4 @@
+import { posix } from 'node:path';
 import { z } from 'zod';
 import type postgres from 'postgres';
 import {
@@ -5,6 +6,7 @@ import {
   DSH_INSTALLED_DISTRIBUTION,
   EmployeeDefinitionSchema,
   EmployeeExecutionSnapshotSchema,
+  NATIVE_JOURNAL_CONTRACT,
   retiredMemoryToolNames,
   UuidSchema,
   type EmployeeDefinition,
@@ -23,13 +25,117 @@ export const newNativeGeneration = DSH_INSTALLED_DISTRIBUTION.generation;
 export const employeeExecutionSourceFamily =
   'allrice_declarative_employee_v1' as const;
 const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+export const DshDistributionGenerationSchema = z
+  .string()
+  .max(240)
+  .regex(/^dsh-\d+\.\d+\.\d+(?:-[a-z0-9.-]+)?-[a-f0-9]{7}$/);
+
+export function nativeSessionStorageNamespace(
+  root: string,
+  scope: {
+    organizationId: string;
+    workspaceId: string;
+    ownerId: string;
+    storageContextKey: string;
+  },
+) {
+  return posix.resolve(
+    root,
+    scope.organizationId,
+    scope.workspaceId,
+    scope.ownerId,
+    scope.storageContextKey,
+    'sessions',
+  );
+}
+
+const continuationReviewSchema = z.strictObject({
+  birthGeneration: DshDistributionGenerationSchema,
+  runtimeGeneration: DshDistributionGenerationSchema,
+  profileId: z.enum(['restricted', 'technical', 'account']),
+  birthJournalContract: z.number().int().positive(),
+  journalContract: z.number().int().positive(),
+  replayEvidence: digest,
+});
+type ContinuationReview = z.infer<typeof continuationReviewSchema>;
+const installed =
+  DSH_INSTALLED_DISTRIBUTION as typeof DSH_INSTALLED_DISTRIBUTION & {
+    nativeSessionCompatibility?: unknown;
+  };
+// The distribution generator copies the entire installed record into the
+// build. Cross-generation edges are added there after replay review. A release
+// with no such evidence has only same-generation compatibility.
+const reviewedContinuations = z
+  .array(continuationReviewSchema)
+  .parse(installed.nativeSessionCompatibility ?? []);
+
+export function checkDshGenerationCompatibility(
+  input: {
+    birthGeneration: string | null | undefined;
+    runtimeGeneration: string;
+    profileId: ContinuationReview['profileId'];
+    journalContract?: number;
+    journalReadsFrom?: number;
+  },
+  reviews: readonly ContinuationReview[] = reviewedContinuations,
+) {
+  const { birthGeneration, runtimeGeneration, profileId } = input;
+  if (!DshDistributionGenerationSchema.safeParse(birthGeneration).success)
+    return 'missing_birth_generation';
+  if (birthGeneration === runtimeGeneration) return 'compatible';
+  const journalContract =
+    input.journalContract ?? NATIVE_JOURNAL_CONTRACT.current;
+  const journalReadsFrom =
+    input.journalReadsFrom ?? NATIVE_JOURNAL_CONTRACT.readsFrom;
+  return reviews.some(
+    (review) =>
+      review.birthGeneration === birthGeneration &&
+      review.runtimeGeneration === runtimeGeneration &&
+      review.profileId === profileId &&
+      review.journalContract === journalContract &&
+      review.birthJournalContract >= journalReadsFrom &&
+      // Existing Worker startup raises 0218's high water before admitting any
+      // writer. A cross-generation replay must prove a strictly newer fence.
+      review.birthJournalContract < journalContract,
+  )
+    ? 'compatible'
+    : 'unreviewed_generation_transition';
+}
+
+export function installedDshContinues(
+  birthGeneration: string | null | undefined,
+  profileId: ContinuationReview['profileId'],
+) {
+  return (
+    checkDshGenerationCompatibility({
+      birthGeneration,
+      runtimeGeneration: newNativeGeneration,
+      profileId,
+    }) === 'compatible'
+  );
+}
+
+export function installedDshCompatibleBirths(
+  profileId: ContinuationReview['profileId'],
+) {
+  return [
+    ...new Set([
+      newNativeGeneration,
+      ...reviewedContinuations
+        .map(({ birthGeneration }) => birthGeneration)
+        .filter((birthGeneration) =>
+          installedDshContinues(birthGeneration, profileId),
+        ),
+    ]),
+  ];
+}
 
 import { nativeRootDigest } from './native-identity-digest.ts';
 export { nativeRootDigest } from './native-identity-digest.ts';
 export const CurrentEmployeeExecutionTupleSchema = z
   .object({
     artifactId: digest,
-    generation: z.literal(newNativeGeneration),
+    generation: DshDistributionGenerationSchema,
     profileId: z.literal('restricted'),
   })
   .strict();
@@ -60,7 +166,7 @@ export const EmployeeExecutionSourceSchema = z
       .extend({
         packageSchema: z.union([z.literal(1), z.literal(2), z.literal(3)]),
         packageChecksum: digest,
-        declaredGeneration: z.literal(newNativeGeneration),
+        declaredGeneration: DshDistributionGenerationSchema,
       })
       .strict(),
   ])
@@ -98,7 +204,11 @@ function variantFor(
       return 'current_published_package_v3';
   }
 }
-function sourcePolicyDigest(variant: EmployeeExecutionSourceVariant) {
+function sourcePolicyDigest(
+  variant: EmployeeExecutionSourceVariant,
+  declaredGeneration: string | null,
+  birthGeneration: string,
+) {
   // Policy identity only; no Run, lease, mutable catalog or business checksum.
   return nativeRootDigest({
     family: employeeExecutionSourceFamily,
@@ -112,22 +222,29 @@ function sourcePolicyDigest(variant: EmployeeExecutionSourceVariant) {
           : variant === 'current_published_package_v2'
             ? 2
             : 3,
-    declaredGeneration:
-      variant === 'definition_only' ? null : newNativeGeneration,
-    executionGeneration: newNativeGeneration,
+    declaredGeneration,
+    executionGeneration: birthGeneration,
     profileId: 'restricted',
     validation: 'original-checksums-known-tools-reviewed-frozen-bundles-v1',
   });
 }
-export const EmployeeExecutionSourcePolicySchema = z
+const sourcePolicySchema = z
   .object({
     family: z.literal(employeeExecutionSourceFamily),
     variant: sourceVariant,
     digest,
   })
-  .strict()
-  .superRefine((policy, context) => {
-    if (policy.digest !== sourcePolicyDigest(policy.variant))
+  .strict();
+export const EmployeeExecutionSourcePolicySchema =
+  sourcePolicySchema.superRefine((policy, context) => {
+    if (
+      policy.digest !==
+      sourcePolicyDigest(
+        policy.variant,
+        policy.variant === 'definition_only' ? null : newNativeGeneration,
+        newNativeGeneration,
+      )
+    )
       context.addIssue({
         code: 'custom',
         message: 'CURRENT_EXECUTION_SOURCE_POLICY_INVALID',
@@ -138,12 +255,17 @@ export type EmployeeExecutionSourcePolicy = z.infer<
 >;
 function policyFor(
   source: EmployeeExecutionSource,
+  birthGeneration: string,
 ): EmployeeExecutionSourcePolicy {
   const variant = variantFor(source);
   return {
     family: employeeExecutionSourceFamily,
     variant,
-    digest: sourcePolicyDigest(variant),
+    digest: sourcePolicyDigest(
+      variant,
+      source.declaredGeneration,
+      birthGeneration,
+    ),
   };
 }
 function need(condition: unknown, code: string): asserts condition {
@@ -193,7 +315,11 @@ export function validateCurrentDeclarativeRuntimePackage(input: {
     'CURRENT_EXECUTION_SOURCE_PACKAGE_SCHEMA_UNSUPPORTED',
   );
   need(
-    pkg.runtimeManifest.distributionGeneration === newNativeGeneration,
+    checkDshGenerationCompatibility({
+      birthGeneration: pkg.runtimeManifest.distributionGeneration,
+      runtimeGeneration: newNativeGeneration,
+      profileId: 'restricted',
+    }) === 'compatible',
     'CURRENT_EXECUTION_SOURCE_GENERATION_UNSUPPORTED',
   );
   need(
@@ -263,6 +389,7 @@ export type EmployeeExecutionSourceInput = {
 export function validateEmployeeExecutionSource(
   input: EmployeeExecutionSourceInput,
   transaction?: postgres.TransactionSql,
+  birthGeneration: string = newNativeGeneration,
 ): {
   source: EmployeeExecutionSource;
   sourcePolicy: EmployeeExecutionSourcePolicy;
@@ -304,7 +431,7 @@ export function validateEmployeeExecutionSource(
     { ...input, employeeVersionId, configChecksum },
     manifest,
   );
-  return { source, sourcePolicy: policyFor(source) };
+  return { source, sourcePolicy: policyFor(source, birthGeneration) };
 }
 
 /** Identity is catalog-independent. Birth records attest the source that was
@@ -344,18 +471,21 @@ export const CurrentEmployeeChatOriginSchema = z
     contextKind: z.literal('chat'),
     contextId: UuidSchema,
     rootSeed: UuidSchema,
-    distributionGeneration: z.literal(newNativeGeneration),
+    distributionGeneration: DshDistributionGenerationSchema,
     profileId: z.literal('restricted'),
     artifactId: digest,
     scope: ownerScope,
     birthSource: EmployeeExecutionSourceSchema,
-    sourcePolicy: EmployeeExecutionSourcePolicySchema,
+    sourcePolicy: sourcePolicySchema,
   })
   .strict()
   .superRefine((origin, context) => {
     if (
       origin.rootSeed !== origin.contextId ||
-      !equal(origin.sourcePolicy, policyFor(origin.birthSource))
+      !equal(
+        origin.sourcePolicy,
+        policyFor(origin.birthSource, origin.distributionGeneration),
+      )
     )
       context.addIssue({
         code: 'custom',
@@ -435,7 +565,10 @@ export function assertCurrentEmployeeChatOrigin(
         }),
       ) &&
       equal(origin.birthSource, source) &&
-      equal(origin.sourcePolicy, policyFor(source)),
+      equal(
+        origin.sourcePolicy,
+        policyFor(source, origin.distributionGeneration),
+      ),
     'CURRENT_EMPLOYEE_ORIGIN_SOURCE_MISMATCH',
   );
   return origin;
@@ -453,7 +586,7 @@ export const EmployeeRunExecutionBindingSchema = z
     originDigest: digest,
     source: EmployeeExecutionSourceSchema,
     execution: CurrentEmployeeExecutionTupleSchema,
-    sourcePolicy: EmployeeExecutionSourcePolicySchema,
+    sourcePolicy: sourcePolicySchema,
     executionSnapshotDigest: digest,
     digest,
   })
@@ -462,7 +595,10 @@ export const EmployeeRunExecutionBindingSchema = z
     const { digest: expected, ...payload } = binding;
     if (
       nativeRootDigest(payload) !== expected ||
-      !equal(binding.sourcePolicy, policyFor(binding.source))
+      !equal(
+        binding.sourcePolicy,
+        policyFor(binding.source, binding.execution.generation),
+      )
     )
       context.addIssue({
         code: 'custom',
@@ -500,6 +636,15 @@ export function freezeEmployeeRunExecutionBinding(
   const { source, sourcePolicy } = validateEmployeeExecutionSource(
     input.source,
     transaction,
+    origin.distributionGeneration,
+  );
+  need(
+    checkDshGenerationCompatibility({
+      birthGeneration: origin.distributionGeneration,
+      runtimeGeneration: newNativeGeneration,
+      profileId: origin.profileId,
+    }) === 'compatible',
+    'CURRENT_EMPLOYEE_EXECUTION_GENERATION_UNSUPPORTED',
   );
   need(
     sourcePolicy.family === origin.sourcePolicy.family,

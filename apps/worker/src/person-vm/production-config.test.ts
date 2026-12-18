@@ -2,7 +2,7 @@
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs/promises';
 import type { FileHandle } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { tmpdir, totalmem } from 'node:os';
 import { join } from 'node:path';
 import { setImmediate as turn } from 'node:timers/promises';
 import {
@@ -19,6 +19,11 @@ import type { ServiceBuildIdentity } from '@allrice/database';
 import { productionInputsFixture } from './production-inputs.fixture.js';
 import { createProductionEgressInstallation } from './production-egress.js';
 import { createProductionEmployeeRuntime } from './production-employee-runtime.js';
+import { verifyProductionPersonVmExecutables } from './production-artifacts.js';
+import {
+  assertProductionHostMemoryCapacity,
+  assertProductionLaunchMemoryBudget,
+} from './production-launch-profile.js';
 
 const source = vi.hoisted<{
   build: ReturnType<typeof vi.fn>;
@@ -41,6 +46,7 @@ vi.mock('@allrice/database', async () => ({
 }));
 import {
   ProductionHostConfigurationUnavailable,
+  parseProductionHostConfiguration,
   readProductionHostConfiguration,
 } from './production-config.ts';
 
@@ -228,6 +234,53 @@ afterEach(async () => {
 });
 
 describe('private production Host configuration', () => {
+  it('requires the original sealed Host executable bytes', async () => {
+    const input = await productionInputsFixture();
+    try {
+      const native = input.loaded.configuration.native;
+      await expect(
+        verifyProductionPersonVmExecutables(native, signal()),
+      ).resolves.toBeUndefined();
+      await fs.appendFile(native.agentd, 'changed after the build seal');
+      await expect(
+        verifyProductionPersonVmExecutables(native, signal()),
+      ).rejects.toThrow('PERSON_VM_ARTIFACTS_UNAVAILABLE');
+    } finally {
+      await fs.rm(input.root, { recursive: true, force: true });
+    }
+  });
+
+  it('includes startup overhead in the budget for the maximum industry VM', () => {
+    expect(() => assertProductionLaunchMemoryBudget(8192, 8192)).toThrow(
+      ProductionHostConfigurationUnavailable,
+    );
+    expect(() => assertProductionLaunchMemoryBudget(8192, 8704)).not.toThrow();
+  });
+
+  it('rejects the same sealed VM budget above physical capacity at launch and release', async () => {
+    const original = value();
+    const hostVmBudgetMiB = Math.max(
+      4608,
+      Math.floor(totalmem() / 1024 ** 2) + 1,
+    );
+    const config = {
+      ...original,
+      lifecycle: { ...original.lifecycle, hostVmBudgetMiB },
+    };
+    await seal({ ...config, employeePortSlots: 5 });
+    const candidate = parseProductionHostConfiguration(config, 5);
+    const running = await readProductionHostConfiguration(signal());
+    expect(running.configuration.lifecycle).toEqual(
+      candidate.configuration.lifecycle,
+    );
+    for (const source of [candidate, running])
+      expect(() =>
+        assertProductionHostMemoryCapacity(
+          source.configuration.lifecycle.hostVmBudgetMiB,
+        ),
+      ).toThrow('PROVIDER_FAILED');
+  });
+
   it.each([1, 20])('uses the sealed employee pool width %s', async (width) => {
     const original = value();
     await seal({ ...original, employeePortSlots: width });
@@ -282,11 +335,12 @@ describe('private production Host configuration', () => {
     'rejects invalid employee runtime settings in the verified lifecycle seal (%j)',
     async (settings) => {
       const original = value();
-      await seal({
+      const config = {
         ...original,
-        employeePortSlots: 5,
         lifecycle: { ...original.lifecycle, ...settings },
-      });
+      };
+      await seal({ ...config, employeePortSlots: 5 });
+      expect(() => parseProductionHostConfiguration(config, 5)).toThrow();
       await expect(
         readProductionHostConfiguration(signal()),
       ).rejects.toBeInstanceOf(ProductionHostConfigurationUnavailable);
@@ -360,6 +414,10 @@ describe('private production Host configuration', () => {
       { ...enabled, platform: 'linux' },
     ]) {
       await seal(withBudget(bad));
+      const sealedValue = JSON.parse(
+        await fs.readFile(join(root, '.local/person-vm-host.json'), 'utf8'),
+      ) as unknown;
+      expect(() => parseProductionHostConfiguration(sealedValue, 20)).toThrow();
       await expect(
         readProductionHostConfiguration(signal()),
       ).rejects.toBeInstanceOf(ProductionHostConfigurationUnavailable);
@@ -1049,7 +1107,7 @@ describe('private production Host configuration', () => {
       },
     };
     const valid = value();
-    await seal({
+    const sealed = {
       ...valid,
       native: {
         ...valid.native,
@@ -1058,11 +1116,36 @@ describe('private production Host configuration', () => {
           industryVm: validIndustryVm,
         },
       },
-    });
+    };
+    await seal(sealed);
     const parsed = await readProductionHostConfiguration(signal());
     expect(parsed.configuration.native.accountLaunch?.industryVm).toEqual(
       validIndustryVm,
     );
+    expect(
+      parseProductionHostConfiguration(
+        sealed,
+        parsed.platform.employeePortSlots,
+      ).configuration.native.accountLaunch,
+    ).toEqual(parsed.configuration.native.accountLaunch);
+    expect(() =>
+      parseProductionHostConfiguration(
+        {
+          ...valid,
+          native: {
+            ...valid.native,
+            accountLaunch: {
+              ...baseAccountLaunch,
+              workTemplate: {
+                ...baseAccountLaunch.workTemplate,
+                path: join(root, 'other/empty-work.ext4'),
+              },
+            },
+          },
+        },
+        parsed.platform.employeePortSlots,
+      ),
+    ).toThrow();
 
     const invalidCases = [
       {

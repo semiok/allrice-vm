@@ -148,7 +148,7 @@ export function checkedWebRoster(roster: PersonVmWebRoster) {
 }
 async function read(
   directory: string,
-  binding: PersonVmBinding,
+  binding: Pick<PersonVmBinding, 'vmId' | 'personId' | 'organizationId'>,
 ): Promise<Manifest | null> {
   let file;
   try {
@@ -290,7 +290,7 @@ export async function assertPreparedWebEndpoints(
 
 export async function readWebUpgrade(
   directory: string,
-  binding: PersonVmBinding,
+  binding: Pick<PersonVmBinding, 'vmId' | 'personId' | 'organizationId'>,
   requireManifest = false,
 ) {
   const manifest = await read(directory, binding);

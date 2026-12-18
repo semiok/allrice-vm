@@ -12,14 +12,22 @@ import { employeePresetDefinition } from './employee-preset.js';
 export function createNativeEmployeeSessionPort(
   ctx: Context,
   plugins: PresetDefinition['plugins'],
-): DEntryEmployeeSessionNativePort {
+): DEntryEmployeeSessionNativePort & {
+  create(
+    args: Parameters<DEntryEmployeeSessionNativePort['create']>[0],
+  ): Promise<
+    Awaited<ReturnType<DEntryEmployeeSessionNativePort['create']>> & {
+      freshBirth?: true;
+    }
+  >;
+} {
   const installed = new Map<
     string,
     { instructions: string; registration: Promise<() => Promise<void>> }
   >();
   const creating = new Map<
     string,
-    Promise<{ sessionId: string; agentPreset?: string }>
+    Promise<{ sessionId: string; agentPreset?: string; freshBirth?: true }>
   >();
   let closing = false;
   ctx.effect(() => async () => {
@@ -63,12 +71,16 @@ export function createNativeEmployeeSessionPort(
         throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
     },
 
-    create({ workspaceId, agentPreset, sessionId }) {
+    async create({ workspaceId, agentPreset, sessionId }) {
       const placement = {
         workspaceId: workspaceId as WorkspaceId,
         agentPreset,
       };
-      if (!sessionId) return ctx.sessionController.create(placement);
+      if (!sessionId)
+        return {
+          ...(await ctx.sessionController.create(placement)),
+          freshBirth: true,
+        };
       if (creating.has(sessionId))
         return Promise.reject(Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED'));
       const id = sessionId as SessionId;
@@ -95,7 +107,13 @@ export function createNativeEmployeeSessionPort(
           await workspace.attachSession(id);
           return { sessionId: id, agentPreset };
         }
-        return ctx.sessionController.create({ ...placement, sessionId: id });
+        return {
+          ...(await ctx.sessionController.create({
+            ...placement,
+            sessionId: id,
+          })),
+          freshBirth: true as const,
+        };
       })().finally(() => creating.delete(sessionId));
       creating.set(sessionId, creation);
       return creation;
@@ -135,6 +153,10 @@ export function createNativeEmployeeSessionPort(
             ctx.sessionProjections.stateOf(attached, 'agentPreset')) ??
           selected?.data.agentPreset ??
           meta.agentPreset,
+        ...(agent &&
+          freshChildBirths.has(agent.session) && {
+            freshChildBirth: true as const,
+          }),
         liveAgentPreset: agent
           ? (ctx.agentPresets.composedPreset(agent.ctx) ?? null)
           : undefined,
@@ -180,6 +202,8 @@ export function assertNativeEmployeeAgent(
     throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
 }
 
+const freshChildBirths = new WeakSet<object>();
+
 /** Install on the account Host before it accepts direct native traffic.
  * These callbacks must use the authenticated Host and current business
  * authority. The serial creation listener runs before a child's first inbox
@@ -200,20 +224,29 @@ export function installNativeEmployeeExecutionAuthority(
     finishesDispatchBinding?(agent: Agent, caller: AbortSignal): boolean;
   },
 ) {
-  const closeChild = ctx.on('agent/created', async ({ agent, signal }) => {
-    const { header } = agent.session;
-    if (header.origin !== 'subagent') return;
-    const active = signal
-      ? AbortSignal.any([input.lifetime, signal])
-      : input.lifetime;
-    active.throwIfAborted();
-    const parent = header.parentSession && ctx.agents.get(header.parentSession);
-    if (!parent || !ctx.agents.isOwnedBy(agent.id, parent))
-      throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
-    const binding = await input.registerChild(parent.id, agent.id, active);
-    active.throwIfAborted();
-    assertNativeEmployeeAgent(ctx, agent, binding);
-  });
+  const closeChild = ctx.on(
+    'agent/created',
+    async ({ agent, signal, source }) => {
+      const { header } = agent.session;
+      if (header.origin !== 'subagent') return;
+      const active = signal
+        ? AbortSignal.any([input.lifetime, signal])
+        : input.lifetime;
+      active.throwIfAborted();
+      const parent =
+        header.parentSession && ctx.agents.get(header.parentSession);
+      if (!parent || !ctx.agents.isOwnedBy(agent.id, parent))
+        throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+      if (source === 'startup') freshChildBirths.add(agent.session);
+      try {
+        const binding = await input.registerChild(parent.id, agent.id, active);
+        active.throwIfAborted();
+        assertNativeEmployeeAgent(ctx, agent, binding);
+      } finally {
+        freshChildBirths.delete(agent.session);
+      }
+    },
+  );
   const closeDispatch = ctx.on(
     'agent/request',
     async ({ agent, signal }, next) => {

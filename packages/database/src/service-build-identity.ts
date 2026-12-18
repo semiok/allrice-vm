@@ -575,10 +575,10 @@ async function readSealedPersonVmHostFile(
     'mode' | 'manifestDigest' | 'sourceSha' | 'sourceTree'
   >,
   signal?: AbortSignal,
+  launcher = process.argv[1],
 ) {
   signal?.throwIfAborted();
   try {
-    const launcher = process.argv[1];
     const {
       mode,
       manifestDigest: expectedDigest,
@@ -663,6 +663,52 @@ async function readSealedPersonVmHostFile(
     signal?.throwIfAborted();
     throw Error('DEV_BUILD_IDENTITY_INVALID');
   }
+}
+
+/** Parse the sealed candidate with the matching release CLI's production
+ * Host parser. Only that CLI can access these private inputs. */
+export async function readSealedPersonVmReleaseStorage<T>(
+  release: { root: string; sourceSha: string; sourceTree: string },
+  parse: (value: unknown, employeePortSlots: number) => T,
+  signal?: AbortSignal,
+) {
+  signal?.throwIfAborted();
+  const root = await realpath(release.root);
+  if (
+    root !== release.root ||
+    !process.argv[1] ||
+    (await realpath(process.argv[1])) !==
+      join(root, 'scripts/dev-release/verify-native-retention.mjs')
+  )
+    throw Error('DEV_BUILD_IDENTITY_INVALID');
+  const entrypoint = root + serviceEntrypoints.worker;
+  const build = await verifyServiceBuildIdentity({
+    entrypoint,
+    service: 'worker',
+    mode: 'production',
+    claimedSha: release.sourceSha,
+  });
+  if (!build) {
+    // A legacy release may lack a build seal and private Host input. An
+    // existing Host file still requires a verified candidate seal.
+    try {
+      await lstat(join(root, personVmConfig));
+    } catch (error) {
+      signal?.throwIfAborted();
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    }
+    throw Error('DEV_BUILD_IDENTITY_INVALID');
+  }
+  if (build.sourceTree !== release.sourceTree)
+    throw Error('DEV_BUILD_IDENTITY_INVALID');
+  const sealed = await readSealedPersonVmHostFile(
+    'worker',
+    build,
+    signal,
+    entrypoint,
+  );
+  return sealed ? parse(sealed.configuration, sealed.employeePortSlots) : null;
 }
 
 /** The verified Worker entrypoint is the only consumer of private Host fields. */

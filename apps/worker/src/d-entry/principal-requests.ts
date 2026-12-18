@@ -21,6 +21,7 @@ import {
   runDEntryAdmittedActivity,
   watchDEntryNativeRosterAuthority,
   type DEntryHistoryRootPin,
+  type DEntryNativeBirthArtifact,
   type DEntryPageForkSource,
 } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
@@ -161,10 +162,14 @@ export type DEntryPageHandle = Readonly<{
     nativeSessionId: string,
     signal: AbortSignal,
   ): Promise<DEntryPageForkSource>;
+  readGuestBirthArtifact?(
+    signal: AbortSignal,
+  ): Promise<DEntryNativeBirthArtifact | undefined>;
   registerNativeSession(
     nativeSessionId: string,
     forkSource: DEntryPageForkSource | undefined,
     signal: AbortSignal,
+    birthArtifact?: DEntryNativeBirthArtifact,
   ): Promise<
     Awaited<ReturnType<typeof registerDEntryPageNativeRoot>>['thread']
   >;
@@ -1019,10 +1024,19 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                     );
                   },
                   authorizeForkSource,
+                  async readGuestBirthArtifact(active) {
+                    await assertCurrent(active);
+                    const birth =
+                      await current.owner.readGuestBirthArtifact?.(active);
+                    if (!birth && process.env.ALLRICE_SERVICE_ROLE === 'worker')
+                      throw denied();
+                    return birth;
+                  },
                   async registerNativeSession(
                     nativeSessionId,
                     forkSource,
                     active,
+                    birthArtifact,
                   ) {
                     await assertCurrent(active);
                     if (forkSource) {
@@ -1041,6 +1055,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                       {
                         nativeSessionId,
                         forkSource,
+                        ...(birthArtifact && { birthArtifact }),
                         host: {
                           binding: current.view.receipt.binding,
                           bindingRef: current.view.bindingRef,

@@ -785,6 +785,9 @@ export function createDEntryHttpHandler(
       };
       if (rpc || resourceRequest || creatingRoot) {
         const data = deps.data();
+        const birthArtifact = creatingRoot
+          ? await current.owner.readGuestBirthArtifact?.(current.signal)
+          : undefined;
         // Control readiness is only a necessary transport prerequisite. It
         // never grants editor/send readiness or substitutes for the real
         // complete-envelope resolver/admission owner below.
@@ -878,6 +881,7 @@ export function createDEntryHttpHandler(
                       auth.identity,
                       {
                         operationId,
+                        ...(birthArtifact && { birthArtifact }),
                         host: {
                           binding: { ...current.view.receipt.binding },
                           bindingRef: current.view.bindingRef,
@@ -912,6 +916,7 @@ export function createDEntryHttpHandler(
                             creating.throwIfAborted();
                             created = {
                               nativeSessionId: String(receipt.sessionId),
+                              ...(birthArtifact && { birthArtifact }),
                               host: {
                                 binding: { ...current.view.receipt.binding },
                                 bindingRef: current.view.bindingRef,

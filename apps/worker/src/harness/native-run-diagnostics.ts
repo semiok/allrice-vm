@@ -8,10 +8,11 @@ import {
   type NativeDiagnosticReason,
   type NativeRunDiagnostics,
 } from '@allrice/contracts';
-import type {
-  NativeDiagnosticTarget,
-  NativeDiagnosticTargetSlice,
-  NativeSessionDescriptor,
+import {
+  checkDshGenerationCompatibility,
+  type NativeDiagnosticTarget,
+  type NativeDiagnosticTargetSlice,
+  type NativeSessionDescriptor,
 } from '@allrice/database';
 import type * as NativeCordis from '@deepseek-ai/cordis';
 import type * as NativePersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
@@ -72,12 +73,20 @@ export async function readApprovedNativeDiagnosticJournal(
       execution.nativeSessionId !== pin.nativeSessionId ||
       execution.storageContextKey !== pin.storageContextKey ||
       execution.storageNamespace !== pin.storageNamespace ||
-      execution.profileId !== pin.profileId ||
-      execution.distributionGeneration !== pin.distributionGeneration
+      execution.profileId !== pin.profileId
     )
       throw Error('reader_scope');
     const launch = currentDshNativeLaunch(pin.profileId);
-    if (launch.generation !== pin.distributionGeneration)
+    if (
+      ![pin.distributionGeneration, execution.distributionGeneration].every(
+        (birthGeneration) =>
+          checkDshGenerationCompatibility({
+            birthGeneration,
+            runtimeGeneration: launch.generation,
+            profileId: pin.profileId,
+          }) === 'compatible',
+      )
+    )
       throw Error('reader_identity');
     entrypoint = launch.args[0]!;
   } catch {

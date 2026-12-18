@@ -122,6 +122,88 @@ type NativeInboxInspection = Pick<
   'events' | 'inheritedEventCount'
 >;
 
+function matchesInboxSource(
+  source: UserMessage['source'],
+  wanted: Pick<NativeInboxLookup, 'source' | 'requestId' | 'scopeId'>,
+) {
+  // The schedule plugin registers its discriminator when loaded.
+  const schedule = String(source?.kind) === 'schedule';
+  if (wanted.source === 'schedule') return schedule;
+  if (wanted.source === 'recovery' && schedule) return true;
+  return matchesNativeRequest(source, wanted);
+}
+
+/** Decode the accepted native message receipts once for the release census. */
+export function indexNativeInboxAcceptances({
+  events,
+  inheritedEventCount,
+}: NativeInboxInspection) {
+  type Receipt = { cursor: number; message: UserMessage; steered: boolean };
+  const splices = new Map<string, Receipt[]>();
+  const delivered = new Map<string, Receipt[]>();
+  const requests = new Map<string, Receipt[]>();
+  const inherited = new Set<string>();
+  function add(byId: typeof splices, id: string, receipt: Receipt) {
+    const prior = byId.get(id);
+    if (prior) prior.push(receipt);
+    else byId.set(id, [receipt]);
+  }
+  function record(byId: typeof splices, receipt: Receipt) {
+    add(byId, receipt.message.id, receipt);
+    const { source } = receipt.message;
+    if (
+      source?.kind === 'user' &&
+      'rpcId' in source &&
+      typeof source.rpcId === 'string'
+    )
+      add(requests, source.rpcId, receipt);
+  }
+  events.forEach((event, offset) => {
+    if (event.type === 'agent/inbox/spliced') {
+      for (const message of event.data.inserted) {
+        if (offset < inheritedEventCount) inherited.add(message.id);
+        else
+          record(splices, {
+            cursor: event.seq,
+            message,
+            steered: event.data.target === 'next-step',
+          });
+      }
+    } else if (offset >= inheritedEventCount && event.type === 'user/message') {
+      record(delivered, {
+        cursor: event.seq,
+        message: event.data,
+        steered: true,
+      });
+    }
+  });
+  return (
+    wanted: NativeInboxLookup & { messageId: string; requireSplice?: true },
+  ) => {
+    if (wanted.source === 'prompt' && inherited.has(wanted.messageId)) return;
+    const matches = (receipt: Receipt) =>
+      (!wanted.steered || receipt.steered) &&
+      matchesInboxSource(receipt.message.source, wanted);
+    if (
+      wanted.requestId &&
+      wanted.source !== 'schedule' &&
+      requests
+        .get(wanted.requestId)
+        ?.some(
+          (receipt) =>
+            receipt.message.id !== wanted.messageId && matches(receipt),
+        )
+    )
+      return;
+    const inserted = splices.get(wanted.messageId) ?? [];
+    const consumed = delivered.get(wanted.messageId) ?? [];
+    const first =
+      inserted.find(matches) ??
+      (wanted.requireSplice ? undefined : consumed.find(matches));
+    if (first) return { ...first, occurrences: [...inserted, ...consumed] };
+  };
+}
+
 function failedClaimedTurn(
   events: NativeInboxInspection['events'],
   messageId: string,
@@ -230,11 +312,7 @@ export function nativeInboxFacts(
   let messageId = wanted.messageId;
   function matchesInput({ id, source }: Input) {
     if (messageId !== undefined && id !== messageId) return false;
-    // The runtime schedule plugin extends the native discriminator when loaded.
-    const kind: string = String(source?.kind);
-    if (wanted.source === 'schedule') return kind === 'schedule';
-    if (wanted.source === 'recovery' && kind === 'schedule') return true;
-    return matchesNativeRequest(source, wanted);
+    return matchesInboxSource(source, wanted);
   }
   const matchesSpliceTarget = (target: 'next-turn' | 'next-step') =>
     wanted.steered !== true || target === 'next-step';
@@ -486,9 +564,9 @@ function hasRepeatNotice(agent: Agent) {
   );
 }
 
-function isAdmittedSteer(
+export function isAdmittedSteer(
   message: UserMessage,
-  admission: SteerAdmission,
+  admission: Pick<SteerAdmission, 'requestId' | 'scopeId'>,
   target: string,
 ) {
   const { source } = message;

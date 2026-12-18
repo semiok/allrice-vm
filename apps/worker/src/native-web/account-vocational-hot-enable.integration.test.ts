@@ -9,6 +9,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   DEntryDelegationToolName,
   DEntryDelegationToolInputSchema,
+  DSH_INSTALLED_DISTRIBUTION,
   dEntryEmployeeAgentPresetId,
   employeeSkillAuthorTool,
   EmployeeSkillAuthorResultSchema,
@@ -104,7 +105,10 @@ import { waitForPromptFact } from './prompt-observation.js';
 import { createAccountTaskRuntime } from './account-task-runtime.js';
 import { readAccountDispatchReceipt } from './account-task-observer.js';
 import { prepareAccountTeamReturn } from './account-team-return-authority.js';
-import { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import {
+  createEmployeeSessionAuthority,
+  type EmployeeSessionNativePort,
+} from './employee-session-authority.js';
 import { createEmployeeTaskDispatcher } from './employee-task-queue.js';
 import { runAccountTeamTaskControl } from './account-team-task-control.js';
 import * as nativeSkills from './skill-source.js';
@@ -1379,7 +1383,11 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           { id, workspaceId },
           active,
         )) as Awaited<ReturnType<DEntryEmployeeSessionNativePort['inspect']>>;
-      const receiverSessions: DEntryEmployeeSessionNativePort = {
+      const receiverSessions: EmployeeSessionNativePort = {
+        runtimeArtifact: {
+          runtimeGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+          artifactId: 'sha256:' + 'a'.repeat(64),
+        },
         async ensurePreset(preset, active = signal) {
           await fixtureControl('ensure-preset', { preset }, active);
         },
@@ -1389,6 +1397,17 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             args,
             signal,
           )) as Awaited<ReturnType<DEntryEmployeeSessionNativePort['create']>>;
+        },
+        async createAuthorized(args, active, authorizeSend) {
+          let response:
+            ReturnType<DEntryEmployeeSessionNativePort['create']> | undefined;
+          await authorizeSend(() => {
+            active.throwIfAborted();
+            response = this.create(args);
+          });
+          if (!response)
+            throw Error('Fixture lost the authorized native create');
+          return response;
         },
         async inspect(id, workspaceId, active) {
           const enrolled = receiverWorkspaces.get(workspaceId);

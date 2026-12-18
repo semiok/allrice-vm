@@ -17,16 +17,19 @@ import {
   claimDEntryEmployeeSessionRoot,
   DataAccessError,
   DEntrySavedThreadUnavailable,
-  getDatabase,
   pinDEntryEmployeeSession,
   readCurrentWorkspaceWriteContext,
   readDEntryAccountRootBirth,
+  readDEntryDelegatedEmployeeSessionRootClaim,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
   readLockedPersonVmEmployeeInstructions,
+  recordUnsentDEntryDelegatedEmployeeSessionRoot,
   releaseUnsentDEntryEmployeeSessionRoot,
   withDEntryEmployeeSessionAuthority,
   type DEntryAccountHostStore,
+  type DEntryNativeBirthArtifact,
+  type DEntryNativeRuntimeArtifact,
 } from '@allrice/database';
 import {
   createDEntryEmployeeSessionGate,
@@ -38,6 +41,7 @@ import {
   PostgresPersonVmStore,
   type PersonVmBinding,
 } from '@allrice/person-vm';
+import type { AuthorizeNativeSend } from './account-prompt-scope.js';
 import { renderEmployeeInstructions } from './employee-instructions.js';
 import { ApiSessionNotFound } from '@deepseek-ai/dsh-api-session-controller';
 
@@ -52,10 +56,27 @@ export type EmployeeInboxTransaction = Parameters<
   Parameters<typeof withDEntryEmployeeSessionAuthority>[4]
 >[0];
 
+type DelegatedRootAuthority = Readonly<{
+  operationId: string;
+  lockSender(
+    tx: EmployeeInboxTransaction,
+    signal: AbortSignal,
+  ): Promise<() => void>;
+}>;
+
 type InboxGuest = {
   jobId: string;
   readHost: DEntryAccountHostStore['read'];
   assertAttached(signal: AbortSignal): Promise<void>;
+};
+
+export type EmployeeSessionNativePort = DEntryEmployeeSessionNativePort & {
+  readonly runtimeArtifact?: DEntryNativeRuntimeArtifact;
+  createAuthorized?(
+    input: Parameters<DEntryEmployeeSessionNativePort['create']>[0],
+    signal: AbortSignal,
+    authorizeSend: AuthorizeNativeSend,
+  ): ReturnType<DEntryEmployeeSessionNativePort['create']>;
 };
 
 function assertRevision(
@@ -72,7 +93,7 @@ function assertRevision(
 /** A8 composes this per running account Host, with an authenticated native
  * port and a server-selected Workspace. UI values cannot supply either. */
 export function createEmployeeSessionAuthority(
-  native: DEntryEmployeeSessionNativePort,
+  native: EmployeeSessionNativePort,
   accountHost?: DEntryAccountHostKey,
   requireCutover = false,
   inboxGuest?: InboxGuest,
@@ -171,14 +192,24 @@ export function createEmployeeSessionAuthority(
       target: DEntryEmployeeSessionTarget,
       signal: AbortSignal,
       reuseNativeSessionId?: string,
-      delegatedOperationId?: string,
+      delegation?: DelegatedRootAuthority,
       mode?: 'workbench',
     ) {
+      const delegatedOperationId = delegation?.operationId;
       if (
         target.cwd !== '/work/employees/' + target.employeeInstanceId ||
         (delegatedOperationId && delegatedOperationId !== target.threadId)
       )
         return deny();
+      const runtime = native.runtimeArtifact;
+      const birthArtifact = runtime && {
+        birthGeneration: runtime.runtimeGeneration,
+        artifactId: runtime.artifactId,
+      };
+      const delegated =
+        delegation && birthArtifact
+          ? { ...delegation, birth: birthArtifact }
+          : undefined;
       const plan = await withAuthority(
         context,
         host,
@@ -221,29 +252,25 @@ export function createEmployeeSessionAuthority(
             ),
             instructions: renderEmployeeInstructions(profile),
           };
-          const claim = delegatedOperationId
-            ? await claimDEntryDelegatedEmployeeSessionRoot(
+          if (delegatedOperationId && !delegated)
+            throw Error('DSH_NATIVE_D_ENTRY_BIRTH_EVIDENCE_MISSING');
+          const prior = delegated
+            ? await readDEntryDelegatedEmployeeSessionRootClaim(
                 tx,
                 target,
-                snapshot,
-                delegatedOperationId,
+                delegated.operationId,
+                delegated.birth,
               )
-            : {
-                operationId: await claimDEntryEmployeeSessionRoot(
-                  tx,
-                  target,
-                  snapshot,
-                ),
-                fresh: true,
-                snapshot,
-              };
-          if (!claim?.operationId) return deny();
+            : null;
+          const operationId =
+            delegated?.operationId ??
+            (await claimDEntryEmployeeSessionRoot(tx, target, snapshot));
+          if (!operationId) return deny();
           return {
             kind: 'create',
             currentPreset: snapshot,
-            snapshot: claim.snapshot,
-            operationId: claim.operationId,
-            fresh: claim.fresh,
+            snapshot: prior?.snapshot ?? snapshot,
+            operationId,
           } as const;
         },
       );
@@ -294,17 +321,82 @@ export function createEmployeeSessionAuthority(
       // A previously authorized delivery keeps its birth preset and fixed
       // native ID even if the original create's outcome was unconfirmed.
       // Dispatch and pin still require the current employee and login.
-      const { snapshot, operationId, fresh, currentPreset } = plan;
+      const createAuthorized = native.createAuthorized?.bind(native);
+      if (delegated && !createAuthorized) return deny();
+      const { snapshot, operationId, currentPreset } = plan;
       let dispatched = false;
-      const binding = await gate
+      let freshDelegatedClaim = false;
+      let writeAttempted = false;
+      let birth: DEntryNativeBirthArtifact | undefined;
+      const create = runtime
+        ? createDEntryEmployeeSessionGate({
+            ...native,
+            async create(args) {
+              const reply =
+                delegated && createAuthorized
+                  ? await createAuthorized(args, signal, (write) =>
+                      withAuthority(
+                        context,
+                        host,
+                        target,
+                        signal,
+                        async (tx, current, active) => {
+                          assertRevision(currentPreset, current);
+                          const assertSenderCurrent =
+                            await delegated.lockSender(tx, active);
+                          assertSenderCurrent();
+                          active.throwIfAborted();
+                          // The connected transport hands off bytes here. The
+                          // native reply is joined after this transaction ends.
+                          writeAttempted = true;
+                          write();
+                        },
+                      ),
+                    )
+                  : await native.create(args);
+              if (
+                ('freshBirth' in reply && reply.freshBirth === true) ||
+                (delegatedOperationId && reply.sessionId === operationId)
+              )
+                birth = birthArtifact;
+              return reply;
+            },
+          })
+        : gate;
+      const binding = await create
         .create(
           target,
           snapshot,
           signal,
-          () =>
-            withAuthority(context, host, target, signal, async (_tx, current) =>
-              assertRevision(currentPreset, current),
-            ),
+          async () => {
+            freshDelegatedClaim = await withAuthority(
+              context,
+              host,
+              target,
+              signal,
+              async (tx, current, active) => {
+                assertRevision(currentPreset, current);
+                if (!delegated) return false;
+                const assertSenderCurrent = await delegated.lockSender(
+                  tx,
+                  active,
+                );
+                active.throwIfAborted();
+                const claim = await claimDEntryDelegatedEmployeeSessionRoot(
+                  tx,
+                  target,
+                  snapshot,
+                  delegated.operationId,
+                  delegated.birth,
+                );
+                if (claim?.snapshot.agentPreset !== snapshot.agentPreset)
+                  return deny();
+                assertSenderCurrent();
+                active.throwIfAborted();
+                return claim.fresh;
+              },
+            );
+          },
           () => {
             dispatched = true;
           },
@@ -312,23 +404,18 @@ export function createEmployeeSessionAuthority(
           mode === 'workbench' ? true : undefined,
         )
         .catch(async (error: unknown) => {
-          if (!dispatched && fresh) {
-            if (delegatedOperationId && accountHost) {
-              await getDatabase().begin(async (tx) => {
-                await assertDEntryAccountHostWriter(
-                  tx,
-                  accountHost,
-                  requireCutover,
-                );
-                await releaseUnsentDEntryEmployeeSessionRoot(
-                  target,
-                  operationId,
-                  tx,
-                );
-              });
-            } else {
-              await releaseUnsentDEntryEmployeeSessionRoot(target, operationId);
-            }
+          // The authorized port can send only through the handoff above.
+          // An acknowledged first Claim can settle even if preparation or
+          // authority fails before the port enters that callback.
+          if (delegated && freshDelegatedClaim && !writeAttempted) {
+            await recordUnsentDEntryDelegatedEmployeeSessionRoot(
+              target,
+              operationId,
+              snapshot,
+              delegated.birth,
+            );
+          } else if (!dispatched && !delegatedOperationId) {
+            await releaseUnsentDEntryEmployeeSessionRoot(target, operationId);
           }
           throw error;
         });
@@ -348,7 +435,7 @@ export function createEmployeeSessionAuthority(
         async (tx, current, active) => {
           assertRevision(currentPreset, current);
           active.throwIfAborted();
-          return pinDEntryEmployeeSession(tx, binding);
+          return pinDEntryEmployeeSession(tx, binding, birth);
         },
       );
     },

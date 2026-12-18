@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import {
+  DSH_INSTALLED_DISTRIBUTION,
   dEntryEmployeeAgentPresetId,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
@@ -12,9 +13,11 @@ import {
   pinDEntryEmployeeSession,
   readDEntryEmployeeSessionOrigin,
   readDEntryEmployeeSessionRoot,
+  recordUnsentDEntryDelegatedEmployeeSessionRoot,
   releaseUnsentDEntryEmployeeSessionRoot,
   withDEntryEmployeeSessionAuthority,
 } from './d-entry-employee-session.ts';
+import { inspectUnconfirmedDEntryRoots } from './d-entry-native-root.ts';
 import { readDEntryAccountDirectory } from './d-entry-account-workbench.ts';
 import { dEntryReleasePolicyKey } from './d-entry-release-policy.ts';
 import { createEmployeeInstance } from './employees/employee-instances.ts';
@@ -746,30 +749,58 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       // operationId, while stale V1 delegated calls and wrong operationIds return null.
       const delayedTargetV2 = { ...delayedThreadV1, vmId: hostV2.vmId };
       const delegatedOp = randomUUID();
-      const firstDelegated = await db.begin((tx) =>
-        claimDEntryDelegatedEmployeeSessionRoot(
-          tx,
-          delayedTargetV2,
-          snapshot,
-          delegatedOp,
-        ),
-      );
-      expect(firstDelegated).toMatchObject({
-        operationId: delegatedOp,
-        fresh: true,
-      });
-      const replayDelegated = await db.begin((tx) =>
-        claimDEntryDelegatedEmployeeSessionRoot(
-          tx,
-          delayedTargetV2,
-          snapshot,
-          delegatedOp,
-        ),
-      );
+      const birth = {
+        birthGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+        artifactId: 'sha256:' + 'b'.repeat(64),
+      };
+      const claimDelegated = () =>
+        db.begin((tx) =>
+          claimDEntryDelegatedEmployeeSessionRoot(
+            tx,
+            delayedTargetV2,
+            snapshot,
+            delegatedOp,
+            birth,
+          ),
+        );
+      // Force failure of the audit INSERT inside the transaction, after the
+      // original claim SQL ran. Rollback must leave neither half committed.
+      await db`create function reject_guest_audit_for_test() returns trigger language plpgsql as $$
+        begin
+          if new.action='d_entry_root.dispatch' then
+            raise exception 'forced Guest audit rollback';
+          end if;
+          return new;
+        end $$`;
+      await db`create trigger reject_guest_audit_for_test before insert on allrice_audit_events
+        for each row execute function reject_guest_audit_for_test()`;
+      try {
+        await expect(claimDelegated()).rejects.toThrow(
+          'forced Guest audit rollback',
+        );
+        expect(
+          await db`select 1 from allrice_d_entry_employee_root_claims
+          where thread_id=${delayedTargetV2.threadId} and vm_id=${delayedTargetV2.vmId}`,
+        ).toHaveLength(0);
+      } finally {
+        await db`drop trigger reject_guest_audit_for_test on allrice_audit_events`;
+        await db`drop function reject_guest_audit_for_test()`;
+      }
+      // Simulate a caller disappearing after COMMIT, before receiving a plan.
+      await expect(
+        claimDelegated().then(() => {
+          throw Error('claim ACK lost');
+        }),
+      ).rejects.toThrow('claim ACK lost');
+      const replayDelegated = await claimDelegated();
       expect(replayDelegated).toMatchObject({
         operationId: delegatedOp,
         fresh: false,
       });
+      expect(
+        await db`select metadata->>'artifactId' as artifact_id from allrice_audit_events
+        where resource_id=${delayedTargetV2.threadId} and action='d_entry_root.dispatch'`,
+      ).toEqual([{ artifact_id: birth.artifactId }]);
       await expect(
         db.begin((tx) =>
           claimDEntryDelegatedEmployeeSessionRoot(
@@ -777,6 +808,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             delayedTargetV2,
             snapshot,
             randomUUID(),
+            birth,
           ),
         ),
       ).resolves.toBeNull();
@@ -787,6 +819,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             delayedThreadV1,
             snapshot,
             delegatedOp,
+            birth,
           ),
         ),
       ).resolves.toBeNull();
@@ -1482,5 +1515,66 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         );
       }
     }, 60_000);
+
+    it('uses both bounded handoff audit lookups after an unsent delegation is recovered', async () => {
+      const { db, preset, createTarget } = await setupAccount();
+      const target = await createTarget('Retained delegated root');
+      const snapshot = { ...preset, instructions: 'Synthetic handoff' };
+      const birth = {
+        birthGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+        artifactId: 'sha256:' + 'b'.repeat(64),
+      };
+      const claim = () =>
+        db.begin((tx) =>
+          claimDEntryDelegatedEmployeeSessionRoot(
+            tx,
+            target,
+            snapshot,
+            target.threadId,
+            birth,
+          ),
+        );
+      const inventory = () =>
+        db.begin((tx) => inspectUnconfirmedDEntryRoots(tx, true, false));
+      const pending = expect.objectContaining({ thread_id: target.threadId });
+
+      expect(await claim()).toMatchObject({ fresh: true });
+      await recordUnsentDEntryDelegatedEmployeeSessionRoot(
+        target,
+        target.threadId,
+        snapshot,
+        birth,
+      );
+      expect(await inventory()).not.toContainEqual(pending);
+      expect(await claim()).toMatchObject({ fresh: false });
+
+      await db`insert into allrice_audit_events
+        (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason)
+        select ${target.organizationId},${target.workspaceId},${target.personId},
+          'fixture.noise','chat_session',gen_random_uuid(),'recorded','fixture'
+        from generate_series(1,4000)`;
+      await db`analyze allrice_audit_events`;
+
+      let inventoryQuery: string | undefined;
+      const previousDebug = db.options.debug;
+      db.options.debug = (_connection, query) => {
+        if (query.includes("a.action='d_entry_root.unsent'"))
+          inventoryQuery = query;
+      };
+      try {
+        expect(await inventory()).toContainEqual(pending);
+      } finally {
+        db.options.debug = previousDebug;
+      }
+      if (!inventoryQuery) throw Error('Missing release inventory statement');
+      const [plan] = await db.unsafe<[{ 'QUERY PLAN': unknown }]>(
+        `explain (analyze, buffers, format json) ${inventoryQuery}`,
+      );
+      const index = 'allrice_audit_events_d_entry_root_handoff';
+      const serialized = JSON.stringify(plan['QUERY PLAN']);
+      expect(
+        serialized.match(new RegExp(`"Index Name":"${index}"`, 'g')),
+      ).toHaveLength(2);
+    }, 30_000);
   },
 );

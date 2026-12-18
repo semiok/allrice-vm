@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import { DataAccessError } from '@allrice/database';
 import * as admission from '../../../../packages/database/src/d-entry-admission.ts';
 import {
@@ -96,10 +97,18 @@ describe('same-listener original-session native HTTP adapters', () => {
 
   it('creates a root only from the trusted generated native reply and never accepts a browser root/preset', async () => {
     const f = await fixture();
+    const birthArtifact = {
+      birthGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+      artifactId: 'sha256:' + 'a'.repeat(64),
+    };
+    Object.assign(f.owner, {
+      readGuestBirthArtifact: vi.fn(async () => birthArtifact),
+    });
     for (const field of [
       { nativeSessionId: 'guest-root' },
       { agentPreset: 'guest-preset' },
       { receipt: {} },
+      { birthArtifact },
     ])
       expect(
         (await f.request('native-root', { ...f.body, ...field })).status,
@@ -127,6 +136,7 @@ describe('same-listener original-session native HTTP adapters', () => {
       expect.objectContaining({
         create: expect.any(Function),
         operationId: expect.any(String),
+        birthArtifact,
       }),
     );
   });

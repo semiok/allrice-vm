@@ -322,6 +322,7 @@ export async function openBrandMediaControlFixture(
     async request(
       command:
         | 'read-session'
+        | 'read-sessions'
         | 'read-brand-media-grant'
         | 'brand-media'
         | 'brand-media-ai',

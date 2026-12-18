@@ -26,6 +26,7 @@ import {
   readPersonNativeWebRoster,
   readPersonNativeWebRosterInTransaction,
   type confirmDEntryEmployeeArchive,
+  type DEntryNativeBirthArtifact,
   type subscribeDEntryEmployeeArchive,
 } from '@allrice/database';
 import {
@@ -94,6 +95,9 @@ export type AssignedNativeWebCatalog = Readonly<{
   bindingRef: string;
   revoked: AbortSignal;
   owner: NativeWebOwner;
+  readGuestBirthArtifact?: (
+    signal: AbortSignal,
+  ) => Promise<DEntryNativeBirthArtifact>;
 }>;
 /** Bind the real database producer; cancellation still joins its SQL operation. */
 export const personNativeWebRoster: PersonVmWebRosterPort = {
@@ -123,6 +127,10 @@ export const personNativeWebRoster: PersonVmWebRosterPort = {
 export function createAssignedNativeWebStartup(input: {
   vm: Pick<PersonVmPort, 'assertCurrentBinding'>;
   memoryGuestPlan: PersonVmRuntimePort['memoryGuestPlan'];
+  attestGuestBirthArtifact?: (
+    binding: PersonVmBinding,
+    signal: AbortSignal,
+  ) => Promise<DEntryNativeBirthArtifact>;
   hotGuest?: {
     bootstrap: PersonVmGuestBootstrapPort['bootstrap'];
     assertWebEndpoints(
@@ -1702,6 +1710,13 @@ export function createAssignedNativeWebStartup(input: {
         bindingRef: group.bindingRef,
         revoked: observed.signal,
         owner,
+        ...(input.attestGuestBirthArtifact && {
+          readGuestBirthArtifact: (signal: AbortSignal) =>
+            input.attestGuestBirthArtifact!(
+              binding,
+              AbortSignal.any([signal, observed.signal]),
+            ),
+        }),
       });
     },
     activityCatalogs(binding: PersonVmBinding, signal: AbortSignal) {

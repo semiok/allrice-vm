@@ -662,6 +662,22 @@ async function workDiskIdentity(
     (attached.imageReceipt && attached.imageReceipt.inode !== inode)
   )
     invalid();
+  return Object.freeze({
+    ...(await readPersonVmWorkDiskFile(mount, signal)),
+    accountImage: Object.freeze({ device, inode }),
+    ...(attached.imageReceipt && {
+      accountImageReceipt: attached.imageReceipt,
+    }),
+  });
+}
+
+/** Measure the same private file for a running lease or an offline read-only
+ * mount. The caller owns and verifies the surrounding mount custody. */
+export async function readPersonVmWorkDiskFile(
+  mount: string,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
   const hostPath = join(mount, ACCOUNT_WORK_DISK_NAME);
   if (
     !isAbsolute(hostPath) ||
@@ -700,10 +716,6 @@ async function workDiskIdentity(
         hostPath,
         device: String(opened.dev),
         inode: String(opened.ino),
-        accountImage: Object.freeze({ device, inode }),
-        ...(attached.imageReceipt && {
-          accountImageReceipt: attached.imageReceipt,
-        }),
       });
     } finally {
       await file.close();
@@ -1021,6 +1033,7 @@ export function createReadonlyDshDiskVerifier() {
       );
       return {
         descriptorSha256: directory.sealedManifestSha256,
+        dshVersion: source.dshVersion,
         sandboxSha256: source.bubblewrapElfSha256,
         cliSha256: receipt.cliSha256,
       };
@@ -1195,7 +1208,11 @@ export async function verifyReadonlyDshDirectory(
       ? await verifiedSandboxSha256(c, descriptor.sandboxBackend, signal)
       : undefined;
     signal.throwIfAborted();
-    return { descriptorSha256: sealedHash, sandboxSha256 };
+    return {
+      descriptorSha256: sealedHash,
+      sandboxSha256,
+      dshVersion: descriptor.dshVersion,
+    };
   } catch (error) {
     if (error instanceof PersonVmAccountAttestationFailed) throw error;
     invalid();
@@ -1230,6 +1247,156 @@ export async function selectedReadonlyRuntimeDisk(
 
 const READONLY_ARTIFACT_REFERENCE = 'allrice-readonly-dsh.json';
 
+function readonlyArtifactFields(
+  directory: ReadonlyDshDirectory | undefined,
+  descriptorSha256: string | undefined,
+  controls: ReadonlyCommandMemoryDirectory | undefined,
+  disk: ReadonlyDshRuntimeDisk | undefined,
+) {
+  return {
+    ...directory,
+    ...(directory && { descriptorSha256 }),
+    ...(controls && { commandMemorySha256: controls.sha256 }),
+    ...(disk && {
+      runtimeDiskPath: disk.diskPath,
+      runtimeDiskSha256: disk.diskSha256,
+      runtimeCandidatePath: disk.candidatePath,
+      runtimeCandidateSha256: disk.candidateSha256,
+    }),
+  };
+}
+
+type ReadonlyVmScope = Pick<
+  PersonVmBinding,
+  'vmId' | 'personId' | 'organizationId'
+>;
+type SavedWorkDisk = Readonly<{
+  hostPath: string;
+  inode: string;
+  accountImage:
+    PersonVmDiskIdentity | Pick<VerifiedDiskImage, 'volumeUuid' | 'inode'>;
+}>;
+
+function expectedReadonlyArtifactReference(
+  binding: ReadonlyVmScope,
+  directory: ReadonlyDshDirectory | undefined,
+  descriptorSha256: string | undefined,
+  controls: ReadonlyCommandMemoryDirectory | undefined,
+  disk: ReadonlyDshRuntimeDisk | undefined,
+  launch: SealedLaunch | undefined,
+  savedWork: SavedWorkDisk | undefined,
+) {
+  const industry =
+    launch &&
+    (launch.memoryMiB > PLATFORM_PERSON_VM_MEMORY_MAX_MIB ||
+      launch.readOnlyVolumes.some((volume) => volume.role !== undefined));
+  return {
+    version: industry ? 4 : launch ? 3 : 2,
+    vmId: binding.vmId,
+    personId: binding.personId,
+    ...readonlyArtifactFields(
+      directory,
+      descriptorSha256,
+      undefined,
+      undefined,
+    ),
+    ...(launch && {
+      organizationId: binding.organizationId,
+      launch: { ...launch, ...(savedWork && { workDisk: savedWork }) },
+    }),
+    ...readonlyArtifactFields(undefined, undefined, controls, disk),
+  };
+}
+
+function assertReadonlyArtifactReferenceMatches(
+  saved: unknown,
+  expected: ReturnType<typeof expectedReadonlyArtifactReference>,
+  legacyDevice?: string,
+) {
+  if (isDeepStrictEqual(saved, expected)) return;
+  const work = expected.launch?.workDisk;
+  if (
+    legacyDevice !== undefined &&
+    work &&
+    isDeepStrictEqual(saved, {
+      ...expected,
+      launch: {
+        ...expected.launch,
+        workDisk: {
+          ...work,
+          accountImage: {
+            device: legacyDevice,
+            inode: work.accountImage.inode,
+          },
+        },
+      },
+    })
+  )
+    return;
+  throw new PersonVmAccountAttestationFailed();
+}
+
+/** Verify the same immutable VM reference used at Guest
+ * start without provisioning, repairing, or starting a VM. */
+export function createRetainedGuestArtifactVerifier(config: {
+  image: string;
+  directory: ReadonlyDshDirectory;
+  disk?: ReadonlyDshRuntimeDisk;
+  controls?: ReadonlyCommandMemoryDirectory;
+  launch?: {
+    artifactRoot: string;
+    probeSha256: string;
+    resolveProfile(organizationId: string): PersonVmLaunchProfile;
+  };
+}) {
+  const directory = checkedReadonlyDshDirectory(config.directory);
+  const disk = config.disk && checkedReadonlyDshRuntimeDisk(config.disk);
+  const controls =
+    config.controls && checkedReadonlyCommandMemoryDirectory(config.controls);
+  const verifyDisk = createReadonlyDshDiskVerifier();
+  const resolveVolumes =
+    config.launch &&
+    createReadonlyVolumeResolver(
+      config.launch.artifactRoot,
+      config.launch.probeSha256,
+    );
+  return async (
+    raw: unknown,
+    binding: ReadonlyVmScope,
+    signal: AbortSignal,
+    work?: { reference: SavedWorkDisk; legacyDevice?: string },
+  ) => {
+    const saved = object(raw);
+    const retainedDisk = Object.hasOwn(saved, 'runtimeDiskSha256')
+      ? disk
+      : undefined;
+    const launch =
+      work &&
+      resolveVolumes &&
+      config.launch &&
+      (await resolveVolumes(
+        config.launch.resolveProfile(binding.organizationId),
+        signal,
+      ));
+    if (work && !launch) invalid();
+    if (controls) await verifyReadonlyCommandMemoryDirectory(controls, signal);
+    const verified = retainedDisk
+      ? await verifyDisk(retainedDisk, directory, config.image, signal)
+      : await verifyReadonlyDshDirectory(directory, config.image, signal);
+    const expected = expectedReadonlyArtifactReference(
+      binding,
+      directory,
+      verified.descriptorSha256,
+      controls,
+      retainedDisk,
+      launch,
+      work?.reference,
+    );
+    assertReadonlyArtifactReferenceMatches(saved, expected, work?.legacyDevice);
+    return verified;
+  };
+}
+
 /** An unconfigured provider may still shut down an owned sandbox. It cannot
  * bring a previously sealed sandbox to readiness without its original inputs. */
 export async function assertNoReadonlyArtifactReference(home: string) {
@@ -1263,67 +1430,34 @@ export async function readonlyArtifactReference(
   // Keep it in live custody checks, and persist the stable backing identities.
   const work = launch?.workDisk;
   const backing = work?.accountImageReceipt;
-  const savedLaunch = work
+  const savedWork = work
     ? {
-        ...launch,
-        workDisk: {
-          hostPath: work.hostPath,
-          inode: work.inode,
-          accountImage: backing
-            ? { volumeUuid: backing.volumeUuid, inode: backing.inode }
-            : work.accountImage,
-        },
+        hostPath: work.hostPath,
+        inode: work.inode,
+        accountImage: backing
+          ? { volumeUuid: backing.volumeUuid, inode: backing.inode }
+          : work.accountImage,
       }
-    : launch;
+    : undefined;
   function reference(runtimeDisk?: ReadonlyDshRuntimeDisk) {
-    const industry =
-      launch &&
-      (launch.memoryMiB > PLATFORM_PERSON_VM_MEMORY_MAX_MIB ||
-        launch.readOnlyVolumes.some((volume) => volume.role !== undefined));
-    return {
-      version: industry ? 4 : launch ? 3 : 2,
-      vmId: binding.vmId,
-      personId: binding.personId,
-      ...c,
-      ...(c ? { descriptorSha256 } : {}),
-      ...(savedLaunch
-        ? { organizationId: binding.organizationId, launch: savedLaunch }
-        : {}),
-      ...(controls ? { commandMemorySha256: controls.sha256 } : {}),
-      ...(runtimeDisk
-        ? {
-            runtimeDiskPath: runtimeDisk.diskPath,
-            runtimeDiskSha256: runtimeDisk.diskSha256,
-            runtimeCandidatePath: runtimeDisk.candidatePath,
-            runtimeCandidateSha256: runtimeDisk.candidateSha256,
-          }
-        : {}),
-    };
+    return expectedReadonlyArtifactReference(
+      binding,
+      c,
+      descriptorSha256,
+      controls,
+      runtimeDisk,
+      launch,
+      savedWork,
+    );
   }
   type Reference = ReturnType<typeof reference>;
   async function check(expected: Reference) {
     const raw = await metadataFile(path, MANIFEST_BYTES, signal);
-    const saved = parseReadonlyReference(raw);
-    if (isDeepStrictEqual(saved, expected)) return;
-    if (backing?.legacyDevice !== undefined && savedLaunch?.workDisk) {
-      // The attached backing receipt itself proves the exact pre-upgrade
-      // device and inode. All other sealed fields still compare byte-for-byte.
-      const legacy = {
-        ...expected,
-        launch: {
-          ...savedLaunch,
-          workDisk: {
-            ...savedLaunch.workDisk,
-            accountImage: {
-              device: backing.legacyDevice,
-              inode: backing.inode,
-            },
-          },
-        },
-      };
-      if (isDeepStrictEqual(saved, legacy)) return;
-    }
-    throw new PersonVmAccountAttestationFailed();
+    assertReadonlyArtifactReferenceMatches(
+      parseReadonlyReference(raw),
+      expected,
+      backing?.legacyDevice,
+    );
   }
   async function write(
     target: string,

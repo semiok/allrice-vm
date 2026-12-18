@@ -85,6 +85,8 @@ export {
 } from './postgres-short-read.ts';
 export {
   MicrosandboxPersonVm,
+  readRetainedLegacyPersonVmRootDisk,
+  readRetainedMicrosandboxConfiguration,
   type PersonVmNativePort,
 } from './microsandbox.ts';
 export { isMicrosandboxGuestIpv4 } from './microsandbox-bootstrap.ts';
@@ -120,17 +122,23 @@ export type {
   PersonVmNativeCommandExecution,
   PersonVmCommandMemoryCompletion,
 } from './native-command-observer.ts';
-export type { PublicImageCache } from './image-cache.ts';
+export {
+  checkedPublicImageCache,
+  type PublicImageCache,
+} from './image-cache.ts';
 
 export {
   COMMAND_MEMORY_CONTROL_FILES,
   COMMAND_MEMORY_STATE_ROOT,
   checkedReadonlyCommandMemoryDirectory,
+  createRetainedGuestArtifactVerifier,
+  assertLaunchImagePlatform,
   checkedPersonVmLaunchProfile,
   INDUSTRY_VM_MEMORY_MIB,
   industryVolumeGuestMount,
   ACCOUNT_WORK_DISK_NAME,
   createReadonlyVolumeResolver,
+  readPersonVmWorkDiskFile,
   issuePersonVmWorkDisk,
   type PersonVmLaunchProfile,
   type PersonVmWorkDiskReceipt,

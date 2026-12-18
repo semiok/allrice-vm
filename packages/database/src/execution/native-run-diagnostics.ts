@@ -13,6 +13,7 @@ import {
 import {
   assertEmployeeRunExecutionBinding,
   EmployeeRunExecutionBindingSchema,
+  installedDshContinues,
 } from '../conversation/current-execution-binding.ts';
 import {
   nativeRootDigest,
@@ -208,7 +209,14 @@ async function readNativeDiagnosticExecution(
       original.schemaVersion === 2 ||
       binding.binding_basis !== 'business_root_origin' ||
       binding.root_origin_digest !== nativeRootDigest(original) ||
-      descriptor.distributionGeneration !== original.distributionGeneration
+      !installedDshContinues(
+        original.distributionGeneration,
+        descriptor.profileId,
+      ) ||
+      !installedDshContinues(
+        descriptor.distributionGeneration,
+        descriptor.profileId,
+      )
     )
       unavailable();
     return descriptor;
@@ -232,7 +240,10 @@ async function readNativeDiagnosticExecution(
     binding.binding_basis !== 'business_root_origin' ||
     binding.root_origin_digest !== checked.originDigest ||
     // The pin's artifact is its first writer; the Run's is provenance.
-    descriptor.distributionGeneration !== checked.execution.generation ||
+    !installedDshContinues(
+      descriptor.distributionGeneration,
+      descriptor.profileId,
+    ) ||
     descriptor.profileId !== checked.execution.profileId
   )
     unavailable();
@@ -240,7 +251,7 @@ async function readNativeDiagnosticExecution(
     nativeSessionId: descriptor.nativeSessionId,
     artifactId: checked.execution.artifactId,
     artifactManifestDigest: checked.execution.artifactId,
-    distributionGeneration: descriptor.distributionGeneration,
+    distributionGeneration: checked.execution.generation,
     profileId: descriptor.profileId,
     storageContextKey: descriptor.storageContextKey,
     storageNamespace: descriptor.storageNamespace,

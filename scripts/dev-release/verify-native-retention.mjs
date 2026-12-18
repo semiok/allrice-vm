@@ -1,6 +1,6 @@
 #!/usr/bin/env node
-// Run with the candidate deployment environment BEFORE stopping the old Worker
-// (deploy-dev precheck; rollback runs the target's own copy). The path and the
+// Run with the candidate deployment environment before stopping the old Worker
+// and again after both services exit. Rollback runs the target's copy. The path and the
 // arguments are fixed: installed release tools call this file by path.
 //
 // MET-221: contexts bind to the DSH generation and the journal contract, not to
@@ -20,6 +20,9 @@ if (values.length !== 2) throw Error('NATIVE_RETENTION_ARGUMENT');
 const root = await realpath(option('root'));
 const sha = option('release-sha');
 if (!/^[a-f0-9]{40}$/.test(sha)) throw Error('NATIVE_RETENTION_SOURCE');
+const phase = process.env.ALLRICE_NATIVE_RETENTION_PHASE || 'pre-stop';
+if (phase !== 'pre-stop' && phase !== 'stopped')
+  throw Error('NATIVE_RETENTION_PHASE');
 const git = (...args) =>
   execFileSync('git', args, { cwd: root, encoding: 'utf8' }).trim();
 if (
@@ -39,17 +42,22 @@ const { checkNativeReleaseCandidate } = await moduleAt(
 );
 const db = await moduleAt('/packages/database/dist/index.js');
 try {
+  const sourceTree = git('rev-parse', 'HEAD^{tree}');
   const primary = await installDshNativeArtifact({
     root,
     expectedId: process.env.ALLRICE_DSH_NATIVE_ARTIFACT_ID ?? '',
     sourceSha: sha,
-    sourceTree: git('rev-parse', 'HEAD^{tree}'),
+    sourceTree,
   });
   checkedDshNativeLaunch(configuredDshNativeLaunch());
-  const checked = await checkNativeReleaseCandidate(primary);
+  const checked = await checkNativeReleaseCandidate(primary, {
+    phase,
+    release: { root, sourceSha: sha, sourceTree },
+  });
   console.log(
     JSON.stringify({
       verified: true,
+      phase,
       releaseSha: sha,
       primary,
       ...checked,

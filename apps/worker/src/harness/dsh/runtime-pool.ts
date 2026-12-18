@@ -13,12 +13,15 @@ import {
   type DshExecutionSnapshot,
   type OnlineQuestionExecution,
 } from '@allrice/contracts';
-import type {
-  NativeSessionDescriptor,
-  NativeRootOrigin,
-  NativeSessionPin,
-  NativeRunExecutionBinding,
-  NativeSubagentQueryTarget,
+import {
+  checkDshGenerationCompatibility,
+  nativeRootDigest,
+  nativeSessionStorageNamespace,
+  type NativeSessionDescriptor,
+  type NativeRootOrigin,
+  type NativeSessionPin,
+  type NativeRunExecutionBinding,
+  type NativeSubagentQueryTarget,
 } from '@allrice/database';
 import { currentExecutionForNativeInput } from './current-execution-source.js';
 
@@ -529,14 +532,13 @@ export class DshRuntimePool {
     // One storage root per deployment (part of the journal contract); it is
     // never selected by an artifact ID.
     const storageRoot = this.runtimeRoot;
-    const expectedNamespace = resolve(
-      storageRoot,
+    const scope = {
       organizationId,
       workspaceId,
       ownerId,
       storageContextKey,
-      'sessions',
-    );
+    };
+    const expectedNamespace = nativeSessionStorageNamespace(storageRoot, scope);
     if (!expectedNamespace.startsWith(`${storageRoot}${sep}`))
       throw new HandlerError(
         'DSH_TENANT_CONTEXT_INVALID',
@@ -550,14 +552,9 @@ export class DshRuntimePool {
           pin.contextKind === 'platform_employee_test' &&
           pin.contextId === storageContextKey &&
           pin.storageNamespace ===
-            resolve(
-              employeePreviewStorageRoot(),
-              storageContextKey,
-              organizationId,
-              workspaceId,
-              ownerId,
-              storageContextKey,
-              'sessions',
+            nativeSessionStorageNamespace(
+              resolve(employeePreviewStorageRoot(), storageContextKey),
+              scope,
             )
         )) ||
         pin.storageContextKey !== storageContextKey ||
@@ -621,30 +618,34 @@ export class DshRuntimePool {
         '原生会话的执行配置与已登记的范围不一致。',
         false,
       );
-    // MET-221: a release has exactly one executor, its verified primary.
-    // Artifact IDs on origins, pins, Run bindings and control references are
-    // provenance; a context binds to the DSH generation and journal contract.
+    // The installed primary executes. Origins and pins retain the generations
+    // of the business birth and first writer respectively.
     if (!origin) throw incompatibleNativeContext();
     const selected = currentDshNativeLaunch(profileId);
     if (origin.rootSeed !== harnessContextKey(input.kernel))
       throw Error('DSH_NATIVE_ARTIFACT_NEW_ROOT_FROZEN_IDENTITY');
     checkedDshNativeLaunch(selected);
-    const frozenGeneration =
-      currentBinding?.execution.generation ??
-      input.kernel.runtimeDistributionGeneration ??
-      (origin.schemaVersion === 1 &&
-      origin.frozenIdentity.kind === 'internal_recipe'
-        ? origin.distributionGeneration
-        : pin?.bindingBasis === 'business_root_origin' &&
-            profileId === 'technical'
-          ? pin.distributionGeneration
-          : undefined);
+    const runtimeGeneration = selected.generation;
+    const compatible = (birthGeneration: string) =>
+      checkDshGenerationCompatibility({
+        birthGeneration,
+        runtimeGeneration,
+        profileId,
+      }) === 'compatible';
+    const packageGeneration = input.kernel.runtimeDistributionGeneration;
     if (
-      frozenGeneration !== selected.generation ||
-      origin.distributionGeneration !== selected.generation ||
-      (!pin && origin.profileId !== profileId) ||
-      (pin && pin.distributionGeneration !== selected.generation) ||
-      (currentBinding && profileId !== currentBinding.execution.profileId)
+      runtimeGeneration !== DSH_DISTRIBUTION_CURRENT_GENERATION ||
+      origin.profileId !== profileId ||
+      !compatible(origin.distributionGeneration) ||
+      (packageGeneration != null && !compatible(packageGeneration)) ||
+      (!currentBinding &&
+        origin.schemaVersion === 1 &&
+        origin.frozenIdentity.kind === 'employee_package' &&
+        packageGeneration !== origin.distributionGeneration) ||
+      (pin &&
+        (!compatible(pin.distributionGeneration) ||
+          pin.bindingBasis !== 'business_root_origin' ||
+          pin.rootOriginDigest !== nativeRootDigest(origin)))
     )
       throw incompatibleNativeContext();
     return { ...selected, profileId };
@@ -666,22 +667,25 @@ export class DshRuntimePool {
         '当前原生会话版本尚未获得执行批准。',
         false,
       );
-    if (
-      pin &&
-      (pin.nativeSessionId !== threadId ||
-        pin.distributionGeneration !== generation)
-    )
+    if (pin && pin.nativeSessionId !== threadId)
       throw new HandlerError(
         'DSH_NATIVE_SESSION_BINDING_CONFLICT',
         '原生会话的版本与绑定不一致。',
         false,
       );
     const storage = this.storage(input, pin);
+    // For a retained cross-generation session the bind/CAS descriptor names
+    // the immutable pin. The read and write executors still use launch().
+    const retained = pin && pin.distributionGeneration !== generation;
     return {
       nativeSessionId: threadId,
-      artifactId: identity.artifactId,
-      artifactManifestDigest: identity.artifactId,
-      distributionGeneration: generation,
+      artifactId: retained ? pin.artifactId : identity.artifactId,
+      artifactManifestDigest: retained
+        ? pin.artifactManifestDigest
+        : identity.artifactId,
+      distributionGeneration: retained
+        ? pin.distributionGeneration
+        : generation,
       profileId: identity.profileId,
       storageContextKey: storage.storageContextKey,
       storageNamespace: storage.storageNamespace,

@@ -20,6 +20,7 @@ import * as NativeArtifact from '../dsh-native-artifact.js';
 import * as NativeStorage from '../dsh-native-storage.js';
 import * as CloseObserver from '../dsh-close-observer.js';
 import { PlatformEmployeeDefinitionSchema } from '@allrice/contracts';
+import type * as ContractExports from '@allrice/contracts';
 import {
   employeeManifest,
   employeeManifestChecksum,
@@ -37,6 +38,28 @@ import {
   dshIdleCloseMs,
   type DshRuntime,
 } from './runtime-pool.js';
+
+const forwardFixtureBirth = vi.hoisted(() => 'dsh-0.2.0-2222222');
+vi.mock('@allrice/contracts', async (importOriginal) => {
+  const actual = await importOriginal<typeof ContractExports>();
+  return {
+    ...actual,
+    NATIVE_JOURNAL_CONTRACT: { current: 2, readsFrom: 1 },
+    DSH_INSTALLED_DISTRIBUTION: {
+      ...actual.DSH_INSTALLED_DISTRIBUTION,
+      nativeSessionCompatibility: [
+        {
+          birthGeneration: forwardFixtureBirth,
+          runtimeGeneration: actual.DSH_INSTALLED_DISTRIBUTION.generation,
+          profileId: 'restricted',
+          birthJournalContract: 1,
+          journalContract: 2,
+          replayEvidence: 'sha256:' + 'e'.repeat(64),
+        },
+      ],
+    },
+  };
+});
 
 let root: string;
 const pools: DshRuntimePool[] = [];
@@ -885,6 +908,67 @@ it('checks recovery storage of an earlier same-generation release through the pr
     artifactId: launch.artifactId,
     storageNamespace: value.nativePin.storageNamespace,
   });
+});
+
+it('launches the approved primary for a reviewed older birth without relabelling the bind descriptor', async () => {
+  const { runtimes, value, launch, payload } = currentExecutionRequest(
+    'definition',
+    {
+      recordedArtifactId: earlierReleaseArtifactId,
+    },
+  );
+  const sourcePolicy = {
+    ...value.nativeOrigin.sourcePolicy,
+    digest: nativeRootDigest({
+      family: value.nativeOrigin.sourcePolicy.family,
+      variant: 'definition_only',
+      manifestSchema: 2,
+      packageSchema: null,
+      declaredGeneration: null,
+      executionGeneration: forwardFixtureBirth,
+      profileId: 'restricted',
+      validation: 'original-checksums-known-tools-reviewed-frozen-bundles-v1',
+    }),
+  };
+  const origin = {
+    ...value.nativeOrigin,
+    distributionGeneration: forwardFixtureBirth,
+    sourcePolicy,
+  };
+  const olderRun = {
+    ...payload,
+    sourcePolicy,
+    originDigest: nativeRootDigest(origin),
+    execution: { ...payload.execution, generation: forwardFixtureBirth },
+  };
+  const binding = EmployeeRunExecutionBindingSchema.parse({
+    ...olderRun,
+    digest: nativeRootDigest(olderRun),
+  });
+  const pin = {
+    ...value.nativePin,
+    distributionGeneration: forwardFixtureBirth,
+    rootOriginDigest: olderRun.originDigest,
+  };
+  const descriptor = runtimes.describeNativeSession(
+    value.input,
+    value.threadId,
+    pin,
+    origin,
+    binding,
+  );
+  expect(descriptor).toMatchObject({
+    distributionGeneration: forwardFixtureBirth,
+    artifactId: earlierReleaseArtifactId,
+  });
+  const started = await runtimes.acquire({
+    ...value,
+    nativePin: pin,
+    nativeOrigin: origin,
+    nativeExecutionBinding: binding,
+  });
+  expect(started.runtime.nativeArtifactId).toBe(launch.artifactId);
+  expect(started.runtime.nativePin).toEqual(pin);
 });
 
 it.each(['primary-generation', 'pin-generation', 'unbound-birth'] as const)(

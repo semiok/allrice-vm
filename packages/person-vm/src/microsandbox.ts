@@ -9,6 +9,7 @@ import {
   lstat,
   open,
   readlink,
+  realpath,
   symlink,
   unlink,
   writeFile,
@@ -191,12 +192,264 @@ const CANONICAL_SOCKET_HASH_BYTES = 12;
 const DARWIN_SOCKET_PATH_CAPACITY = 104;
 const VM_ID_PATH_BYTES = 36; // Host-generated canonical UUID, kept in full.
 const GUEST_WORK_DIRECTORY = '/work';
+
+function personVmSandboxName(vmId: string, webUpgrade = false) {
+  return 'allrice-' + vmId + (webUpgrade ? '-web' : '');
+}
+
+// Microsandbox v0.7.16 chooses the managed flat root through this journal.
+// Only the single ordinary raw disk created by the production provider is
+// eligible here. A different layout or unresolved rollover needs its own proof.
+type LegacyFlatRoot = {
+  schema?: unknown;
+  volume_id?: unknown;
+  layout?: unknown;
+  device_id?: unknown;
+  published_generation?: unknown;
+  layers?: {
+    layer_id?: unknown;
+    path?: unknown;
+    format?: unknown;
+    integrity_root?: unknown;
+  }[];
+};
+
+/** Read only the owned legacy sandbox's flat filesystem on the caller's
+ * verified offline mount. The journal does not authorize arbitrary paths. */
+export async function readRetainedLegacyPersonVmRootDisk(
+  mount: string,
+  originalMount: string,
+  scope: Pick<PersonVmBinding, 'vmId' | 'personId' | 'organizationId'>,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const native = join(mount, 'microsandbox');
+  if ((await realpath(native)) !== native)
+    throw new PersonVmAccountAttestationFailed();
+  const upgrade = await readWebUpgrade(native, scope);
+  if (upgrade === 'pending') throw new PersonVmAccountAttestationFailed();
+  const sandbox = personVmSandboxName(
+    UuidSchema.parse(scope.vmId),
+    upgrade === 'complete',
+  );
+  const relative = join('microsandbox', 'sandboxes', sandbox);
+  const root = join(mount, relative, 'rootfs.raw');
+  const statePath = join(mount, relative, 'root-disk.json');
+  if (
+    (await realpath(root)) !== root ||
+    (await realpath(statePath)) !== statePath
+  )
+    throw new PersonVmAccountAttestationFailed();
+  const fd = await open(
+    statePath,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const [state, raw, volume] = await Promise.all([
+      fd.stat(),
+      lstat(root),
+      lstat(mount),
+    ]);
+    const owner = process.getuid?.();
+    if (
+      owner === undefined ||
+      [state, raw].some(
+        (file) =>
+          !file.isFile() ||
+          file.uid !== owner ||
+          file.dev !== volume.dev ||
+          file.nlink !== 1 ||
+          (file.mode & 0o022) !== 0,
+      ) ||
+      (state.mode & 0o7777) !== 0o600 ||
+      state.size > 64 * 1024
+    )
+      throw new PersonVmAccountAttestationFailed();
+    const value: LegacyFlatRoot | null = JSON.parse(
+      await fd.readFile({ signal, encoding: 'utf8' }),
+    );
+    const layer =
+      Array.isArray(value?.layers) && value.layers.length === 1
+        ? value.layers[0]
+        : null;
+    if (
+      !value ||
+      Object.keys(value).length !== 6 ||
+      value.schema !== 'microsandbox.runtime-root-disk/1' ||
+      typeof value.volume_id !== 'string' ||
+      !/^vol_[a-f0-9]{32}$/.test(value.volume_id) ||
+      value.layout !== 'flat-root' ||
+      value.device_id !== 'vda' ||
+      typeof value.published_generation !== 'number' ||
+      !Number.isSafeInteger(value.published_generation) ||
+      value.published_generation < 0 ||
+      !layer ||
+      Object.keys(layer).length !== 4 ||
+      typeof layer.layer_id !== 'string' ||
+      !/^layer_[a-f0-9]{32}$/.test(layer.layer_id) ||
+      layer.format !== 'raw' ||
+      layer.integrity_root !== null ||
+      layer.path !== join(originalMount, relative, 'rootfs.raw')
+    )
+      throw new PersonVmAccountAttestationFailed();
+    return root;
+  } finally {
+    await fd.close();
+  }
+}
+
 type NativePaths = {
   home: string;
   config: string;
   userHome: string;
   upgrade?: PersonVmWebEndpointReceipt['upgrade'];
 };
+
+type RetainedMicrosandboxConfiguration = Readonly<{
+  binary: string;
+  libkrunfw: string;
+  agentd: string;
+  socketRoot: string;
+  rootDiskGiB: number;
+}>;
+
+function configurationBytes(
+  options: RetainedMicrosandboxConfiguration,
+  home: string,
+  target: string,
+  memoryMiB: number,
+) {
+  return JSON.stringify({
+    version: 1,
+    home,
+    allowed_backends: ['local'],
+    paths: {
+      msb: options.binary,
+      libkrunfw: options.libkrunfw,
+      agentd: options.agentd,
+      ...Object.fromEntries(
+        ['cache', 'sandboxes', 'volumes', 'snapshots', 'logs', 'secrets'].map(
+          (name) => [name, join(name === 'sandboxes' ? target : home, name)],
+        ),
+      ),
+    },
+    sandbox_defaults: {
+      cpus: 2,
+      memory_mib: memoryMiB,
+      oci: {
+        root_disk: {
+          kind: 'flat',
+          size_mib: options.rootDiskGiB * 1024,
+          clone: 'auto',
+        },
+      },
+    },
+  });
+}
+async function hasMicrosandboxSocketAlias(
+  socketRoot: string,
+  home: string,
+  target: string,
+) {
+  try {
+    const directory = await lstat(socketRoot);
+    if (!directory.isDirectory() || (directory.mode & 0o777) !== 0o700)
+      throw new PersonVmAccountAttestationFailed();
+    const alias = await lstat(home);
+    if (!alias.isSymbolicLink() || (await readlink(home)) !== target)
+      throw new PersonVmAccountAttestationFailed();
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    return false;
+  }
+}
+
+/** Read the same configuration used for retained startup on the actual volume.
+ * An offline mount may have a different host path from the saved launch path. */
+export async function readRetainedMicrosandboxConfiguration(
+  binding: Pick<PersonVmBinding, 'vmId' | 'organizationId' | 'personId'>,
+  mount: string,
+  originalMount: string,
+  options: RetainedMicrosandboxConfiguration &
+    Readonly<{ memoryMiB: number; restartMemoryEnabled: boolean }>,
+  allowMissingSocketAlias = false,
+) {
+  const home = join(options.socketRoot, binding.vmId);
+  const target = join(originalMount, 'microsandbox');
+  const actualTarget = join(mount, 'microsandbox');
+  const paths: NativePaths = {
+    home,
+    userHome: join(mount, 'host-home'),
+    config: join(mount, 'msb-config.json'),
+  };
+  assertSocketHome(home);
+  for (const directory of [actualTarget, paths.userHome]) {
+    const stat = await lstat(directory);
+    if (!stat.isDirectory() || (stat.mode & 0o777) !== 0o700)
+      throw new PersonVmAccountAttestationFailed();
+  }
+  const hasAlias = await hasMicrosandboxSocketAlias(
+    options.socketRoot,
+    home,
+    target,
+  );
+  if (!hasAlias && !allowMissingSocketAlias)
+    throw new PersonVmError('PROVIDER_FAILED');
+  const config = await open(
+    paths.config,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  try {
+    const expected = configurationBytes(
+      options,
+      home,
+      target,
+      options.memoryMiB,
+    );
+    const stat = await config.stat();
+    if (
+      !stat.isFile() ||
+      (stat.mode & 0o777) !== 0o600 ||
+      stat.size >
+        Buffer.byteLength(
+          configurationBytes(
+            options,
+            home,
+            target,
+            PERSON_VM_LAUNCH_MEMORY_MAX_MIB,
+          ),
+        )
+    )
+      throw new PersonVmAccountAttestationFailed();
+    const saved = await config.readFile('utf8');
+    if (saved !== expected) {
+      // Preflight opens the retained CLI configuration read-only. For
+      // unsealed VMs, a memory change takes effect under startup reservation;
+      // for launch-sealed (v3/v4) VMs, tier changes still fail closed at
+      // readonlyArtifactReference() so the account disk stays intact for
+      // managed rebuild.
+      if (!options.restartMemoryEnabled)
+        throw new PersonVmAccountAttestationFailed();
+      let previous: unknown;
+      try {
+        previous = JSON.parse(saved)?.sandbox_defaults?.memory_mib;
+      } catch (cause) {
+        throw new PersonVmAccountAttestationFailed(cause);
+      }
+      const memory = PersonVmLaunchMemoryMiBSchema.safeParse(previous);
+      if (
+        !memory.success ||
+        saved !== configurationBytes(options, home, target, memory.data)
+      )
+        throw new PersonVmAccountAttestationFailed();
+    }
+  } finally {
+    await config.close();
+  }
+  paths.upgrade = await readWebUpgrade(actualTarget, binding, !hasAlias);
+  return { paths, hasAlias };
+}
 
 type AccountArtifactScope = {
   paths: NativePaths;
@@ -403,9 +656,163 @@ export type PublicImageCacheVerifyLogEvent = Readonly<{
   >;
 }>;
 
+type MicrosandboxPersonVmOptions = {
+  binary: string;
+  libkrunfw: string;
+  agentd: string;
+  image: string;
+  /** Host-selected boot specification, scoped to this organization. */
+  launch?: Readonly<{
+    organizationId?: string;
+    profile: PersonVmLaunchProfile;
+    /** Immutable, Host-sealed policy. The OCI inputs remain provider-wide. */
+    resolveProfile?(organizationId: string): PersonVmLaunchProfile;
+    artifactRoot: string;
+    probeSha256: string;
+    /** Original digest-bound OCI bytes when no verified public cache is selected. */
+    imageProof?: LaunchImageProof;
+    /** Optional on the legacy launch path, required for the A2 account layout. */
+    workDisk?: PersonVmWorkDiskOwner;
+  }>;
+  readonlyDshDirectory?: ReadonlyDshDirectory;
+  readonlyDshRuntimeDisk?: ReadonlyDshRuntimeDisk;
+  readonlyCommandMemoryDirectory?: ReadonlyCommandMemoryDirectory;
+  publicImageCache?: PublicImageCache;
+  seededPublicCache?(vmId: string, signal: AbortSignal): Promise<boolean>;
+  /** Read the StockProof-bound PublicImageCacheSeed under the active VM
+   * startup lease and invoke `verify` inside that short lease fence before
+   * returning. Fast fstat verification never runs outside the lease fence,
+   * and slow full-SHA-256 fallback always runs after this hook exits. */
+  readPreparedPublicImageCache?(
+    binding: PersonVmBinding,
+    mount: string,
+    signal: AbortSignal,
+    verify: (
+      receipt: PublicImageCacheSeed | null | undefined,
+      active: AbortSignal,
+      assertCurrent: () => Promise<void>,
+    ) => Promise<void>,
+  ): Promise<void>;
+  refreshBoundPublicCache?(
+    binding: PersonVmBinding,
+    mount: string,
+    signal: AbortSignal,
+    resumeOnly?: boolean,
+  ): Promise<boolean>;
+  onCacheVerify?(event: PublicImageCacheVerifyLogEvent): void;
+  rootDiskGiB: number;
+  socketRoot: string;
+  /** Host-only platform configuration snapshot, never guest/request input. */
+  memoryMiB?: number;
+  /** Reserve against the physical binding. The capacity owner must keep
+   * charging until it can confirm that binding is stopped or absent,
+   * even if the signal aborts or the native start fails without an ACK. */
+  restartMemory?: Readonly<{
+    memoryMiB: number;
+    reserve?(
+      request: RestartMemoryRequest,
+      signal: AbortSignal,
+    ): Promise<RestartMemoryReservation>;
+  }>;
+  employeePortSlots?: number;
+  runner?: CommandRunner;
+  jobCleanupTimeoutMs?: number;
+  onStartupTiming?: PersonVmStartupTimingObserver;
+};
+
+function checkMicrosandboxPersonVmConfiguration(
+  options: MicrosandboxPersonVmOptions,
+  canReserveRestartMemory: boolean,
+) {
+  const checkedOptions = {
+    ...options,
+    ...(options.launch ? { launch: Object.freeze({ ...options.launch }) } : {}),
+    ...(options.restartMemory
+      ? { restartMemory: Object.freeze({ ...options.restartMemory }) }
+      : {}),
+    ...(options.readonlyDshDirectory
+      ? {
+          readonlyDshDirectory: checkedReadonlyDshDirectory(
+            options.readonlyDshDirectory,
+          ),
+        }
+      : {}),
+    ...(options.readonlyDshRuntimeDisk
+      ? {
+          readonlyDshRuntimeDisk: checkedReadonlyDshRuntimeDisk(
+            options.readonlyDshRuntimeDisk,
+          ),
+        }
+      : {}),
+    ...(options.readonlyCommandMemoryDirectory
+      ? {
+          readonlyCommandMemoryDirectory: checkedReadonlyCommandMemoryDirectory(
+            options.readonlyCommandMemoryDirectory,
+          ),
+        }
+      : {}),
+    ...(options.publicImageCache
+      ? {
+          publicImageCache: checkedPublicImageCache(
+            options.publicImageCache,
+            options.image,
+          ),
+        }
+      : {}),
+  };
+  const memoryMiB =
+    options.memoryMiB === undefined ? PERSON_VM_MEMORY_MIB : options.memoryMiB;
+  let launch: PersonVmLaunchProfile | undefined;
+  let resolveVolumes:
+    ReturnType<typeof createReadonlyVolumeResolver> | undefined;
+  if (options.launch) {
+    launch = checkedPersonVmLaunchProfile(options.launch.profile);
+    if (!checkedOptions.publicImageCache)
+      assertLaunchImagePlatform(launch, options.launch.imageProof);
+    resolveVolumes = createReadonlyVolumeResolver(
+      options.launch.artifactRoot,
+      options.launch.probeSha256,
+    );
+    if (
+      launch.imageRef !== options.image ||
+      launch.memoryMiB !== memoryMiB ||
+      (options.restartMemory &&
+        options.restartMemory.memoryMiB !== launch.memoryMiB)
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
+  }
+  if (
+    ![
+      options.binary,
+      options.libkrunfw,
+      options.agentd,
+      options.socketRoot,
+    ].every(isAbsolute) ||
+    !/^.+@sha256:[a-f0-9]{64}$/.test(options.image) ||
+    (options.readonlyCommandMemoryDirectory && !options.readonlyDshDirectory) ||
+    (options.readonlyDshRuntimeDisk &&
+      !options.readonlyCommandMemoryDirectory) ||
+    !Number.isSafeInteger(memoryMiB) ||
+    memoryMiB <= 0 ||
+    (memoryMiB > PLATFORM_PERSON_VM_MEMORY_MAX_MIB &&
+      (!launch || !canReserveRestartMemory)) ||
+    !Number.isSafeInteger(memoryMiB * 1024 ** 2) ||
+    !Number.isInteger(options.rootDiskGiB) ||
+    options.rootDiskGiB <= 0 ||
+    !Number.isFinite(options.jobCleanupTimeoutMs ?? 10000) ||
+    (options.jobCleanupTimeoutMs ?? 10000) <= 0
+  )
+    throw new PersonVmError('PROVIDER_FAILED');
+  assertSocketHome(
+    join(checkedOptions.socketRoot, '0'.repeat(VM_ID_PATH_BYTES)),
+  );
+  return { options: checkedOptions, memoryMiB, launch, resolveVolumes };
+}
+
 /** Uses only the pinned public CLI. Does not edit Microsandbox's private DB. */
 export class MicrosandboxPersonVm implements PersonVmNativePort {
   readonly observesStartDispatch = true;
+  private readonly options: MicrosandboxPersonVmOptions;
   private readonly run: CommandRunner;
   private readonly memoryMiB: number;
   private readonly homes = new Map<string, NativePaths>();
@@ -425,158 +832,24 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     fallbackCount: 0,
     fallbackByReason: {},
   };
-  constructor(
-    private readonly options: {
-      binary: string;
-      libkrunfw: string;
-      agentd: string;
-      image: string;
-      /** Host-selected boot specification, scoped to this organization. */
-      launch?: Readonly<{
-        organizationId?: string;
-        profile: PersonVmLaunchProfile;
-        /** Immutable, Host-sealed policy. The OCI inputs remain provider-wide. */
-        resolveProfile?(organizationId: string): PersonVmLaunchProfile;
-        artifactRoot: string;
-        probeSha256: string;
-        /** Original digest-bound OCI bytes when no verified public cache is selected. */
-        imageProof?: LaunchImageProof;
-        /** Optional on the legacy launch path, required for the A2 account layout. */
-        workDisk?: PersonVmWorkDiskOwner;
-      }>;
-      readonlyDshDirectory?: ReadonlyDshDirectory;
-      readonlyDshRuntimeDisk?: ReadonlyDshRuntimeDisk;
-      readonlyCommandMemoryDirectory?: ReadonlyCommandMemoryDirectory;
-      publicImageCache?: PublicImageCache;
-      seededPublicCache?(vmId: string, signal: AbortSignal): Promise<boolean>;
-      /** Read the StockProof-bound PublicImageCacheSeed under the active VM
-       * startup lease and invoke `verify` inside that short lease fence before
-       * returning. Fast fstat verification never runs outside the lease fence,
-       * and slow full-SHA-256 fallback always runs after this hook exits. */
-      readPreparedPublicImageCache?(
-        binding: PersonVmBinding,
-        mount: string,
-        signal: AbortSignal,
-        verify: (
-          receipt: PublicImageCacheSeed | null | undefined,
-          active: AbortSignal,
-          assertCurrent: () => Promise<void>,
-        ) => Promise<void>,
-      ): Promise<void>;
-      refreshBoundPublicCache?(
-        binding: PersonVmBinding,
-        mount: string,
-        signal: AbortSignal,
-        resumeOnly?: boolean,
-      ): Promise<boolean>;
-      onCacheVerify?(event: PublicImageCacheVerifyLogEvent): void;
-      rootDiskGiB: number;
-      socketRoot: string;
-      /** Host-only platform configuration snapshot, never guest/request input. */
-      memoryMiB?: number;
-      /** Reserve against the physical binding. The capacity owner must keep
-       * charging until it can confirm that binding is stopped or absent,
-       * even if the signal aborts or the native start fails without an ACK. */
-      restartMemory?: Readonly<{
-        memoryMiB: number;
-        reserve?(
-          request: RestartMemoryRequest,
-          signal: AbortSignal,
-        ): Promise<RestartMemoryReservation>;
-      }>;
-      employeePortSlots?: number;
-      runner?: CommandRunner;
-      jobCleanupTimeoutMs?: number;
-      onStartupTiming?: PersonVmStartupTimingObserver;
-    },
+  /** Validate startup configuration without constructing a provider. */
+  static validateConfiguration(
+    options: MicrosandboxPersonVmOptions,
+    canReserveRestartMemory: boolean,
   ) {
-    this.options = {
-      ...options,
-      ...(options.launch
-        ? { launch: Object.freeze({ ...options.launch }) }
-        : {}),
-      ...(options.restartMemory
-        ? { restartMemory: Object.freeze({ ...options.restartMemory }) }
-        : {}),
-      ...(options.readonlyDshDirectory
-        ? {
-            readonlyDshDirectory: checkedReadonlyDshDirectory(
-              options.readonlyDshDirectory,
-            ),
-          }
-        : {}),
-      ...(options.readonlyDshRuntimeDisk
-        ? {
-            readonlyDshRuntimeDisk: checkedReadonlyDshRuntimeDisk(
-              options.readonlyDshRuntimeDisk,
-            ),
-          }
-        : {}),
-      ...(options.readonlyCommandMemoryDirectory
-        ? {
-            readonlyCommandMemoryDirectory:
-              checkedReadonlyCommandMemoryDirectory(
-                options.readonlyCommandMemoryDirectory,
-              ),
-          }
-        : {}),
-      ...(options.publicImageCache
-        ? {
-            publicImageCache: checkedPublicImageCache(
-              options.publicImageCache,
-              options.image,
-            ),
-          }
-        : {}),
-    };
-    this.run = options.runner ?? runCommand;
-    this.memoryMiB =
-      options.memoryMiB === undefined
-        ? PERSON_VM_MEMORY_MIB
-        : options.memoryMiB;
-    if (options.launch) {
-      this.launch = checkedPersonVmLaunchProfile(options.launch.profile);
-      if (!this.options.publicImageCache)
-        assertLaunchImagePlatform(this.launch, options.launch.imageProof);
-      this.resolveVolumes = createReadonlyVolumeResolver(
-        options.launch.artifactRoot,
-        options.launch.probeSha256,
-      );
-      if (
-        this.launch.imageRef !== options.image ||
-        this.launch.memoryMiB !== this.memoryMiB ||
-        (options.restartMemory &&
-          options.restartMemory.memoryMiB !== this.launch.memoryMiB)
-      )
-        throw new PersonVmError('PROVIDER_FAILED');
-    }
-    if (
-      ![
-        options.binary,
-        options.libkrunfw,
-        options.agentd,
-        options.socketRoot,
-      ].every(isAbsolute) ||
-      !/^.+@sha256:[a-f0-9]{64}$/.test(options.image) ||
-      (options.readonlyCommandMemoryDirectory &&
-        !options.readonlyDshDirectory) ||
-      (options.readonlyDshRuntimeDisk &&
-        !options.readonlyCommandMemoryDirectory) ||
-      !Number.isSafeInteger(this.memoryMiB) ||
-      this.memoryMiB <= 0 ||
-      (this.memoryMiB > PLATFORM_PERSON_VM_MEMORY_MAX_MIB &&
-        (!this.launch ||
-          typeof options.restartMemory?.reserve !== 'function')) ||
-      !Number.isSafeInteger(this.memoryMiB * 1024 ** 2) ||
-      !Number.isInteger(options.rootDiskGiB) ||
-      options.rootDiskGiB <= 0 ||
-      !Number.isFinite(options.jobCleanupTimeoutMs ?? 10000) ||
-      (options.jobCleanupTimeoutMs ?? 10000) <= 0
-    )
-      throw new PersonVmError('PROVIDER_FAILED');
-    assertSocketHome(
-      join(this.options.socketRoot, '0'.repeat(VM_ID_PATH_BYTES)),
+    checkMicrosandboxPersonVmConfiguration(options, canReserveRestartMemory);
+  }
+
+  constructor(options: MicrosandboxPersonVmOptions) {
+    const checked = checkMicrosandboxPersonVmConfiguration(
+      options,
+      typeof options.restartMemory?.reserve === 'function',
     );
+    this.options = checked.options;
+    this.memoryMiB = checked.memoryMiB;
+    this.launch = checked.launch;
+    this.resolveVolumes = checked.resolveVolumes;
+    this.run = options.runner ?? runCommand;
   }
   publicImageCacheReceiptStats(): PublicImageCacheReceiptStats {
     return Object.freeze({
@@ -588,10 +861,10 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     });
   }
   private legacyName(binding: PersonVmBinding) {
-    return `allrice-${binding.vmId}`;
+    return personVmSandboxName(binding.vmId);
   }
   private name(binding: PersonVmBinding, paths = this.homes.get(binding.vmId)) {
-    return this.legacyName(binding) + (paths?.upgrade ? '-web' : '');
+    return personVmSandboxName(binding.vmId, Boolean(paths?.upgrade));
   }
   private async command(
     binding: PersonVmBinding,
@@ -866,6 +1139,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     return {
       sandboxSha256: artifact?.sandboxSha256,
       cliSha256: artifact?.cliSha256,
+      dshVersion: artifact?.dshVersion,
       disk,
       launch,
     };
@@ -887,6 +1161,17 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       account,
     );
     return artifact;
+  }
+
+  async attestRetainedDshGuest(binding: PersonVmBinding, signal: AbortSignal) {
+    const artifact = await this.assertArtifact(binding, signal);
+    const directory = this.options.readonlyDshDirectory;
+    if (!directory || !artifact?.dshVersion)
+      throw new PersonVmAccountAttestationFailed();
+    return {
+      dshVersion: artifact.dshVersion,
+      artifactSha256: directory.artifactSha256,
+    };
   }
   private async verifyLiveGuestMountsAndInspect(
     binding: PersonVmBinding,
@@ -1225,51 +1510,11 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       ),
     ]);
   }
-  private configurationBytes(home: string, target: string, memoryMiB: number) {
-    return JSON.stringify({
-      version: 1,
-      home,
-      allowed_backends: ['local'],
-      paths: {
-        msb: this.options.binary,
-        libkrunfw: this.options.libkrunfw,
-        agentd: this.options.agentd,
-        ...Object.fromEntries(
-          ['cache', 'sandboxes', 'volumes', 'snapshots', 'logs', 'secrets'].map(
-            (name) => [name, join(name === 'sandboxes' ? target : home, name)],
-          ),
-        ),
-      },
-      sandbox_defaults: {
-        cpus: 2,
-        memory_mib: memoryMiB,
-        oci: {
-          root_disk: {
-            kind: 'flat',
-            size_mib: this.options.rootDiskGiB * 1024,
-            clone: 'auto',
-          },
-        },
-      },
-    });
-  }
-  private async hasSocketAlias(home: string, target: string) {
-    try {
-      const directory = await lstat(this.options.socketRoot);
-      if (!directory.isDirectory() || (directory.mode & 0o777) !== 0o700)
-        throw new PersonVmAccountAttestationFailed();
-      const alias = await lstat(home);
-      if (!alias.isSymbolicLink() || (await readlink(home)) !== target)
-        throw new PersonVmAccountAttestationFailed();
-      return true;
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      return false;
-    }
-  }
   private async ensureSocketAlias(home: string, target: string) {
     await privateDirectory(this.options.socketRoot);
-    if (!(await this.hasSocketAlias(home, target)))
+    if (
+      !(await hasMicrosandboxSocketAlias(this.options.socketRoot, home, target))
+    )
       await symlink(target, home, 'dir');
   }
   async prepare(binding: PersonVmBinding, mount: string, signal: AbortSignal) {
@@ -1284,9 +1529,13 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     await privateDirectory(userHome);
     await this.ensureSocketAlias(home, target);
     const config = join(mount, 'msb-config.json');
-    await writeFile(config, this.configurationBytes(home, target, memoryMiB), {
-      mode: 0o600,
-    });
+    await writeFile(
+      config,
+      configurationBytes(this.options, home, target, memoryMiB),
+      {
+        mode: 0o600,
+      },
+    );
     this.homes.set(binding.vmId, {
       home,
       config,
@@ -1302,76 +1551,22 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     mount: string,
     restoreSocketAlias = false,
   ) {
-    const home = join(this.options.socketRoot, binding.vmId);
-    const target = join(mount, 'microsandbox');
-    const paths: NativePaths = {
-      home,
-      userHome: join(mount, 'host-home'),
-      config: join(mount, 'msb-config.json'),
-    };
-    assertSocketHome(home);
-    for (const directory of [target, paths.userHome]) {
-      const stat = await lstat(directory);
-      if (!stat.isDirectory() || (stat.mode & 0o777) !== 0o700)
-        throw new PersonVmAccountAttestationFailed();
-    }
-    const hasAlias = await this.hasSocketAlias(home, target);
-    if (!hasAlias && !restoreSocketAlias)
-      throw new PersonVmError('PROVIDER_FAILED');
-    const config = await open(
-      paths.config,
-      constants.O_RDONLY | constants.O_NOFOLLOW,
+    const { paths, hasAlias } = await readRetainedMicrosandboxConfiguration(
+      binding,
+      mount,
+      mount,
+      {
+        ...this.options,
+        memoryMiB: this.memoryFor(binding),
+        restartMemoryEnabled: !!this.options.restartMemory,
+      },
+      restoreSocketAlias,
     );
-    try {
-      const expected = this.configurationBytes(
-        home,
-        target,
-        this.memoryFor(binding),
-      );
-      const stat = await config.stat();
-      if (
-        !stat.isFile() ||
-        (stat.mode & 0o777) !== 0o600 ||
-        stat.size >
-          Buffer.byteLength(
-            this.configurationBytes(
-              home,
-              target,
-              PERSON_VM_LAUNCH_MEMORY_MAX_MIB,
-            ),
-          )
-      )
-        throw new PersonVmAccountAttestationFailed();
-      const saved = await config.readFile('utf8');
-      if (saved !== expected) {
-        // Preflight opens the retained CLI configuration read-only. For
-        // unsealed VMs, a memory change takes effect under startup reservation;
-        // for launch-sealed (v3/v4) VMs, tier changes still fail closed at
-        // readonlyArtifactReference() so the account disk stays intact for
-        // managed rebuild.
-        if (!this.options.restartMemory)
-          throw new PersonVmAccountAttestationFailed();
-        let previous: unknown;
-        try {
-          previous = JSON.parse(saved)?.sandbox_defaults?.memory_mib;
-        } catch (cause) {
-          throw new PersonVmAccountAttestationFailed(cause);
-        }
-        const memory = PersonVmLaunchMemoryMiBSchema.safeParse(previous);
-        if (
-          !memory.success ||
-          saved !== this.configurationBytes(home, target, memory.data)
-        )
-          throw new PersonVmAccountAttestationFailed();
-      }
-    } finally {
-      await config.close();
-    }
-    paths.upgrade = await readWebUpgrade(target, binding, !hasAlias);
     // On guarded retained startup only, recreate the normal short Host alias
     // after verifying the on-disk configuration and manifest. Use the same
     // public list path against the original MSB_HOME.
-    if (!hasAlias) await this.ensureSocketAlias(home, target);
+    if (!hasAlias)
+      await this.ensureSocketAlias(paths.home, join(mount, 'microsandbox'));
     return paths;
   }
   async readAttachedStatus(
@@ -2569,6 +2764,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
           runtimeDigest,
           bwrapSha256: artifact.sandboxSha256,
           cliSha256: artifact.cliSha256,
+          ...(artifact.dshVersion && { dshVersion: artifact.dshVersion }),
         };
       },
       (durationMs) => ({

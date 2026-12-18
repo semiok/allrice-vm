@@ -21,25 +21,21 @@ import { readContentPrincipal } from './content-maintenance.ts';
 import { readCurrentPersonVmWakeEmployee } from './capabilities/person-vm-scheduled-wake.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
 import { joinCallerSave } from './business-runtime/caller-transaction.ts';
+import { nativeRootDigest } from './conversation/native-identity-digest.ts';
+import {
+  assertDEntryNativeDistribution,
+  dEntryChildBirthArtifact,
+  DEntryNativeBirthArtifactSchema,
+  projectDEntryEmployeeOrigin,
+  type DEntryEmployeeOriginRow,
+  type DEntryNativeBirthArtifact,
+} from './d-entry-native-root.ts';
 
 function deny(): never {
   throw new DataAccessError('authorization_denied');
 }
 
-type OriginRow = {
-  organization_id: string;
-  person_id: string;
-  vm_id: string;
-  workspace_id: string;
-  employee_instance_id: string;
-  thread_id: string;
-  native_workspace_id: string;
-  cwd: string;
-  native_session_id: string;
-  parent_native_session_id: string | null;
-  preset_id: string;
-  employee_revision: number;
-  employee_version_id: string;
+type OriginRow = DEntryEmployeeOriginRow & {
   instructions: string;
 };
 
@@ -48,23 +44,7 @@ type OriginWithRootRow = OriginRow & {
 };
 
 export function parseOriginRow(row: OriginRow) {
-  const binding = DEntryEmployeeSessionBindingSchema.parse({
-    organizationId: row.organization_id,
-    personId: row.person_id,
-    vmId: row.vm_id,
-    workspaceId: row.workspace_id,
-    employeeInstanceId: row.employee_instance_id,
-    threadId: row.thread_id,
-    nativeWorkspaceId: row.native_workspace_id,
-    cwd: row.cwd,
-    nativeSessionId: row.native_session_id,
-    parentNativeSessionId: row.parent_native_session_id,
-    preset: {
-      agentPreset: row.preset_id,
-      employeeRevision: row.employee_revision,
-      employeeVersionId: row.employee_version_id,
-    },
-  });
+  const binding = projectDEntryEmployeeOrigin(row);
   return {
     binding,
     preset: { ...binding.preset, instructions: row.instructions },
@@ -75,6 +55,7 @@ export function parseOriginRow(row: OriginRow) {
 export async function readDEntryEmployeeSessionOrigin(
   address: DEntryEmployeeSessionAddress,
   sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
+  expectedBirth?: DEntryNativeBirthArtifact,
 ) {
   const [row] = await sql<OriginRow[]>`
     select s.*,p.employee_revision,p.employee_version_id,p.instructions
@@ -82,7 +63,21 @@ export async function readDEntryEmployeeSessionOrigin(
     join allrice_d_entry_employee_presets p on p.id=s.preset_id
     where s.vm_id=${address.vmId} and s.native_session_id=${address.nativeSessionId}
       and s.organization_id=${address.organizationId} and s.person_id=${address.personId}`;
-  return row ? parseOriginRow(row) : null;
+  if (!row) return null;
+  const checked = parseOriginRow(row);
+  if (expectedBirth) {
+    const persisted = DEntryNativeBirthArtifactSchema.safeParse(
+      row.birth_artifact,
+    );
+    if (
+      !persisted.success ||
+      persisted.data.artifactId !== expectedBirth.artifactId ||
+      persisted.data.birthGeneration !== expectedBirth.birthGeneration
+    )
+      throw Error('DSH_NATIVE_D_ENTRY_BIRTH_EVIDENCE_CONFLICT');
+  }
+  assertDEntryNativeDistribution(checked.binding, row.birth_artifact);
+  return checked;
 }
 
 /** Trusted Host lookup that resolves both the session origin and its immutable
@@ -110,12 +105,10 @@ export async function readDEntryEmployeeSessionOriginWithRoot(
      and r.parent_native_session_id is null
     where s.vm_id=${address.vmId} and s.native_session_id=${address.nativeSessionId}
       and s.organization_id=${address.organizationId} and s.person_id=${address.personId}`;
-  return row
-    ? {
-        ...parseOriginRow(row),
-        rootNativeSessionId: row.root_native_session_id,
-      }
-    : null;
+  if (!row) return null;
+  const checked = parseOriginRow(row);
+  assertDEntryNativeDistribution(checked.binding, row.birth_artifact);
+  return { ...checked, rootNativeSessionId: row.root_native_session_id };
 }
 
 /** Batch variant of readDEntryEmployeeSessionOriginWithRoot using = any($1::text[]). */
@@ -147,11 +140,14 @@ export async function readDEntryEmployeeSessionOriginsWithRoots(
      and r.parent_native_session_id is null
     where s.vm_id=${scope.vmId} and s.native_session_id=any(${unique}::text[])
       and s.organization_id=${scope.organizationId} and s.person_id=${scope.personId}`;
-  for (const row of rows)
+  for (const row of rows) {
+    const checked = parseOriginRow(row);
+    assertDEntryNativeDistribution(checked.binding, row.birth_artifact);
     results.set(row.native_session_id, {
-      ...parseOriginRow(row),
+      ...checked,
       rootNativeSessionId: row.root_native_session_id,
     });
+  }
   return results;
 }
 
@@ -274,7 +270,10 @@ export async function readDEntryEmployeeSessionRoot(
     where s.thread_id=${target.threadId} and s.vm_id=${target.vmId}
       and s.organization_id=${target.organizationId} and s.person_id=${target.personId}
       and s.parent_native_session_id is null`;
-  return row ? parseOriginRow(row) : null;
+  if (!row) return null;
+  const checked = parseOriginRow(row);
+  assertDEntryNativeDistribution(checked.binding, row.birth_artifact);
+  return checked;
 }
 
 /** The caller receives its exclusive dispatch right only after commit ACK. */
@@ -287,13 +286,168 @@ export async function claimDEntryEmployeeSessionRoot(
   return claim?.operationId ?? null;
 }
 
-export function claimDEntryDelegatedEmployeeSessionRoot(
+/** Commit the fixed claim and its Guest authorization together. A resumed
+ * caller can reuse that exact authorization even if the first COMMIT or
+ * Guest reply was lost. An older unproven claim is never promoted here. */
+export async function claimDEntryDelegatedEmployeeSessionRoot(
   tx: TransactionSql,
   target: DEntryEmployeeSessionTarget,
   snapshot: DEntryEmployeePresetSnapshot,
   operationId: string,
+  birth: DEntryNativeBirthArtifact,
 ) {
-  return claimEmployeeSessionRoot(tx, target, snapshot, operationId);
+  const claim = await claimEmployeeSessionRoot(
+    tx,
+    target,
+    snapshot,
+    operationId,
+  );
+  if (!claim) return null;
+  const metadata = delegatedBirthMetadata(
+    target,
+    operationId,
+    claim.snapshot,
+    birth,
+  );
+  if (!claim.fresh) {
+    await requireDelegatedGuest(tx, target, metadata, true);
+    // Once a second caller can write, the first caller alone cannot
+    // certify that nothing reached the Guest.
+    await recordDelegatedRootFact(tx, target, metadata, 'recover');
+    return claim;
+  }
+  await recordDelegatedRootFact(tx, target, metadata, 'dispatch');
+  return claim;
+}
+
+const delegatedRootReasons = {
+  dispatch: 'verified_guest_create',
+  recover: 'fixed_guest_create_recovery',
+  unsent: 'before_guest_write',
+} as const;
+type DelegatedRootFact = keyof typeof delegatedRootReasons;
+
+function delegatedBirthAuditId(
+  target: DEntryEmployeeSessionTarget,
+  operationId: string,
+  action: string,
+) {
+  // The immutable claim is unique per thread and VM. Address the fact by PK
+  // so retries under the Host writer never scan the tenant's audit history.
+  const digest = nativeRootDigest([
+    action,
+    target.threadId,
+    target.vmId,
+    operationId,
+  ]).slice(7);
+  return `${digest.slice(0, 8)}-${digest.slice(8, 12)}-8${digest.slice(13, 16)}-8${digest.slice(17, 20)}-${digest.slice(20, 32)}`;
+}
+
+function delegatedBirthMetadata(
+  target: DEntryEmployeeSessionTarget,
+  operationId: string,
+  snapshot: DEntryEmployeePresetSnapshot,
+  birth: DEntryNativeBirthArtifact,
+) {
+  return {
+    ...DEntryNativeBirthArtifactSchema.parse(birth),
+    operationId,
+    nativeSessionId: operationId,
+    vmId: target.vmId,
+    nativeWorkspaceId: target.nativeWorkspaceId,
+    employeeInstanceId: target.employeeInstanceId,
+    agentPreset: snapshot.agentPreset,
+  };
+}
+
+async function readDelegatedRootFact(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  metadata: ReturnType<typeof delegatedBirthMetadata>,
+  fact: DelegatedRootFact,
+  lock = false,
+) {
+  const action = 'd_entry_root.' + fact;
+  const [record] = await tx`select 1 from allrice_audit_events
+      where id=${delegatedBirthAuditId(target, metadata.operationId, action)}
+        and organization_id=${target.organizationId} and workspace_id=${target.workspaceId}
+        and actor_id=${target.personId} and resource_type='chat_session'
+        and resource_id=${target.threadId} and action=${action}
+        and reason=${delegatedRootReasons[fact]} and decision='recorded' and metadata=${tx.json(metadata)}
+      ${lock ? tx`for no key update` : tx``}`;
+  return Boolean(record);
+}
+
+async function recordDelegatedRootFact(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  metadata: ReturnType<typeof delegatedBirthMetadata>,
+  fact: DelegatedRootFact,
+) {
+  const action = 'd_entry_root.' + fact;
+  const [inserted] = await tx`insert into allrice_audit_events
+    (id,organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,metadata)
+    values (${delegatedBirthAuditId(target, metadata.operationId, action)},${target.organizationId},${target.workspaceId},${target.personId},
+      ${action},'chat_session',${target.threadId},'recorded',${delegatedRootReasons[fact]},${tx.json(metadata)})
+    on conflict (id) do nothing returning id`;
+  if (!inserted && !(await readDelegatedRootFact(tx, target, metadata, fact)))
+    return deny();
+}
+
+async function requireDelegatedGuest(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  metadata: ReturnType<typeof delegatedBirthMetadata>,
+  lock = false,
+) {
+  if (!(await readDelegatedRootFact(tx, target, metadata, 'dispatch', lock)))
+    throw Error('DSH_NATIVE_D_ENTRY_BIRTH_EVIDENCE_MISSING');
+}
+
+/** The first committed creator calls this only when write authorization
+ * failed before the transport handoff. Keep the claim and original audit.
+ * Recovery admission serializes on that audit row before it can send. */
+export async function recordUnsentDEntryDelegatedEmployeeSessionRoot(
+  target: DEntryEmployeeSessionTarget,
+  operationId: string,
+  snapshot: DEntryEmployeePresetSnapshot,
+  birth: DEntryNativeBirthArtifact,
+) {
+  if (operationId !== target.threadId) return deny();
+  const metadata = delegatedBirthMetadata(target, operationId, snapshot, birth);
+  await getDatabase().begin(async (tx) => {
+    await tx`set local lock_timeout='500ms'`;
+    await tx`set local statement_timeout='1500ms'`;
+    if (!(await readDelegatedRootFact(tx, target, metadata, 'dispatch', true)))
+      return deny();
+    if (await readDelegatedRootFact(tx, target, metadata, 'recover')) return;
+    const [claim] =
+      await tx`select 1 from allrice_d_entry_employee_root_claims c
+      where c.thread_id=${target.threadId} and c.vm_id=${target.vmId}
+        and c.operation_id=${operationId} and c.native_workspace_id=${target.nativeWorkspaceId}
+        and c.preset_id=${snapshot.agentPreset}
+        and not exists (select 1 from allrice_d_entry_employee_sessions s
+          where s.thread_id=c.thread_id and s.vm_id=c.vm_id and s.parent_native_session_id is null)`;
+    if (claim) await recordDelegatedRootFact(tx, target, metadata, 'unsent');
+  });
+}
+
+/** Read the fixed preset of a previous attempt before native preparation.
+ * A first attempt leaves no durable claim until its final authority check. */
+export async function readDEntryDelegatedEmployeeSessionRootClaim(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  operationId: string,
+  birth: DEntryNativeBirthArtifact,
+) {
+  const claim = await findDelegatedRootClaim(tx, target, operationId);
+  if (claim)
+    await requireDelegatedGuest(
+      tx,
+      target,
+      delegatedBirthMetadata(target, operationId, claim.snapshot, birth),
+    );
+  return claim;
 }
 
 async function claimEmployeeSessionRoot(
@@ -400,6 +554,14 @@ async function claimEmployeeSessionRoot(
     on conflict do nothing returning thread_id`;
   if (claim) return { operationId, fresh: true, snapshot };
   if (!delegatedOperationId) return null;
+  return findDelegatedRootClaim(tx, target, operationId);
+}
+
+async function findDelegatedRootClaim(
+  tx: TransactionSql,
+  target: DEntryEmployeeSessionTarget,
+  operationId: string,
+) {
   // Delegated opens reuse only an unpinned claim whose operation_id matches
   // the delegated threadId on the same active non-purged VM. Ordinary claims
   // (including pre-0283 rows) never auto-retry and fail closed without deletion.
@@ -418,6 +580,10 @@ async function claimEmployeeSessionRoot(
       and c.vm_id=${target.vmId} and c.native_workspace_id=${target.nativeWorkspaceId}
       and p.organization_id=${target.organizationId} and p.workspace_id=${target.workspaceId}
       and p.person_id=${target.personId} and p.employee_instance_id=${target.employeeInstanceId}
+      and not exists (
+        select 1 from allrice_d_entry_employee_sessions s
+        where s.thread_id=c.thread_id and s.vm_id=c.vm_id and s.parent_native_session_id is null
+      )
       and exists (
         select 1 from person_virtual_machines vm
         where vm.person_id=${target.personId}
@@ -477,9 +643,14 @@ export async function releaseUnsentDEntryEmployeeSessionRoot(
 export async function pinDEntryEmployeeSession(
   tx: TransactionSql,
   proposed: DEntryEmployeeSessionBinding,
+  birth?: DEntryNativeBirthArtifact,
 ) {
   const pin = DEntryEmployeeSessionBindingSchema.parse(proposed);
   const { preset } = pin;
+  birth ??= dEntryChildBirthArtifact(pin);
+  const birthArtifact = birth
+    ? tx.json(DEntryNativeBirthArtifactSchema.parse(birth))
+    : null;
   // Targetless ON CONFLICT DO NOTHING lets PostgreSQL arbitrate pkey(vm_id, native_session_id),
   // the composite superkey, and the partial one_root(thread_id, vm_id) unique index during concurrent pins.
   // For root pins, guard against delayed pins to a purged VM (while letting already-pinned
@@ -512,10 +683,10 @@ export async function pinDEntryEmployeeSession(
       )
       insert into allrice_d_entry_employee_sessions
         (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,
-          native_workspace_id,cwd,preset_id,parent_native_session_id)
+          native_workspace_id,cwd,preset_id,parent_native_session_id${birth ? tx`, birth_artifact` : tx``})
       select ${pin.vmId},${pin.nativeSessionId},${pin.organizationId},${pin.workspaceId},${pin.personId},
         ${pin.employeeInstanceId},${pin.threadId},${pin.nativeWorkspaceId},${pin.cwd},${preset.agentPreset},
-        ${pin.parentNativeSessionId}
+        ${pin.parentNativeSessionId}${birth ? tx`, ${birthArtifact}` : tx``}
       from guard
       where not exists (
         select 1 from allrice_d_entry_employee_sessions existing
@@ -560,14 +731,14 @@ export async function pinDEntryEmployeeSession(
   } else {
     await tx`insert into allrice_d_entry_employee_sessions
       (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,
-        native_workspace_id,cwd,preset_id,parent_native_session_id)
+        native_workspace_id,cwd,preset_id,parent_native_session_id${birth ? tx`, birth_artifact` : tx``})
       values (${pin.vmId},${pin.nativeSessionId},${pin.organizationId},${pin.workspaceId},${pin.personId},
         ${pin.employeeInstanceId},${pin.threadId},${pin.nativeWorkspaceId},${pin.cwd},${preset.agentPreset},
-        ${pin.parentNativeSessionId})
+        ${pin.parentNativeSessionId}${birth ? tx`, ${birthArtifact}` : tx``})
       on conflict do nothing`;
   }
 
-  const stored = await readDEntryEmployeeSessionOrigin(pin, tx);
+  const stored = await readDEntryEmployeeSessionOrigin(pin, tx, birth);
   if (
     !stored ||
     !sameDEntryEmployeeSessionTarget(pin, stored.binding) ||

@@ -19,7 +19,6 @@ import {
   withContentPrincipalReadSnapshot,
   withDatabaseShortRead,
 } from '@allrice/database';
-import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 import { DEntryNativeHostReplaced } from '../d-entry/native-owner.js';
 import {
@@ -54,7 +53,10 @@ import {
   type AccountHostReconciliationStage,
   type DEntryAccountHostProcessPort,
 } from './account-host-supervisor.js';
-import { createEmployeeSessionAuthority } from './employee-session-authority.js';
+import {
+  createEmployeeSessionAuthority,
+  type EmployeeSessionNativePort,
+} from './employee-session-authority.js';
 import type { accountGuestHistory } from './account-guest-runtime.js';
 import type {
   DEntryAccountMetadataAdmission,
@@ -89,7 +91,7 @@ export type StageAAccountGuestControl = Readonly<{
       signal: AbortSignal,
     ): Promise<void>;
   }>;
-  sessions: DEntryEmployeeSessionNativePort;
+  sessions: EmployeeSessionNativePort;
   history?: Pick<
     ReturnType<typeof accountGuestHistory>,
     'readTitle' | 'readArchived'
@@ -170,6 +172,7 @@ export interface StageAAccountControlPort {
       scope: PersonVmStartingScope;
       mount: string;
       job: PersonVmManagedJob;
+      seal?: Awaited<ReturnType<Native['attestAccountGuest']>>;
     }>,
   ): Promise<Extract<DEntryAccountHostStop, { kind: 'job-joined' }> | void>;
   /** Local lookup. The caller must prove the exact binding from PG. */
@@ -969,17 +972,17 @@ export function createStageAAccountRuntime(input: {
                   stage: 'host-start',
                 },
               );
-            if (nativeTracksAttest) await attestRetained();
-            else
-              await measurePersonVmStartupTiming(
-                attestRetained,
-                (durationMs) => ({
-                  phase: 'attest',
-                  durationMs,
-                  stage: 'host-start',
-                }),
-                input.onStartupTiming,
-              );
+            const seal = nativeTracksAttest
+              ? await attestRetained()
+              : await measurePersonVmStartupTiming(
+                  attestRetained,
+                  (durationMs) => ({
+                    phase: 'attest',
+                    durationMs,
+                    stage: 'host-start',
+                  }),
+                  input.onStartupTiming,
+                );
             const job = await attach(retained, jobId, mount).catch(
               (error: unknown) => {
                 if (
@@ -990,7 +993,7 @@ export function createStageAAccountRuntime(input: {
                 throw error;
               },
             );
-            return { scope: physicalScope(key, lifetime), mount, job };
+            return { scope: physicalScope(key, lifetime), mount, job, seal };
           },
         );
         if (recovery) trackOpeningSignal(key, recovery, { keepExisting: true });

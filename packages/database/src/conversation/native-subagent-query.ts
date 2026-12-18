@@ -1,4 +1,5 @@
 import { posix } from 'node:path';
+import { installedDshContinues } from './current-execution-binding.ts';
 import { z } from 'zod';
 import type { RequestContext } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
@@ -59,7 +60,8 @@ export async function readSessionNativeSubagentTarget(
     pin.binding_basis !== 'business_root_origin' ||
     pin.root_origin_digest !== rootOriginDigest ||
     descriptor.artifactId !== descriptor.artifactManifestDigest ||
-    descriptor.distributionGeneration !== origin.distributionGeneration ||
+    !installedDshContinues(origin.distributionGeneration, 'restricted') ||
+    !installedDshContinues(descriptor.distributionGeneration, 'restricted') ||
     descriptor.profileId !== 'restricted' ||
     descriptor.storageContextKey !== scope.sessionId ||
     descriptor.storageNamespace.includes('\0') ||

@@ -36,6 +36,15 @@ function platformSetting(field: 'memoryMiB' | 'idleMs', value: unknown) {
   return fallback;
 }
 
+function productionPlatformMemoryMiB(physicalBytes: unknown) {
+  return platformSetting(
+    'memoryMiB',
+    typeof physicalBytes === 'number'
+      ? physicalBytes / bytesPerMiB
+      : physicalBytes,
+  );
+}
+
 const checksum = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 const bareHash = PersonVmArtifactDigestSchema;
 const industryVm = z
@@ -243,11 +252,7 @@ const configuration = z
               .unknown()
               .optional()
               .transform(
-                (value) =>
-                  platformSetting(
-                    'memoryMiB',
-                    typeof value === 'number' ? value / bytesPerMiB : value,
-                  ) * bytesPerMiB,
+                (value) => productionPlatformMemoryMiB(value) * bytesPerMiB,
               ),
             swapBytes: positive,
             dshLowBytes: bytes,
@@ -377,6 +382,19 @@ const configuration = z
 
 export type ProductionHostConfiguration = z.infer<typeof configuration>;
 export type SealedIndustryVmPolicy = z.infer<typeof industryVm>;
+export function parseProductionHostConfiguration(
+  value: unknown,
+  employeePortSlots: number,
+) {
+  const parsed = configuration.parse(value);
+  return {
+    configuration: parsed,
+    employeeRuntimeSettings: resolveProductionEmployeeRuntimeSettings(
+      parsed.lifecycle,
+      employeePortSlots,
+    ),
+  };
+}
 export class ProductionHostConfigurationUnavailable extends Error {
   constructor() {
     super('PERSON_VM_HOST_CONFIGURATION_UNAVAILABLE');
@@ -398,17 +416,18 @@ export async function readProductionHostConfiguration(signal: AbortSignal) {
   try {
     const sealed = await readSealedPersonVmHostConfiguration(build, signal);
     if (!sealed) unavailable();
-    const value = configuration.parse(sealed.configuration);
+    const { configuration: value, employeeRuntimeSettings } =
+      parseProductionHostConfiguration(
+        sealed.configuration,
+        sealed.employeePortSlots,
+      );
     const defaults = readPlatformPersonVmConfiguration();
     signal.throwIfAborted();
     const memoryMiB = value.memory.policy.physicalBytes / bytesPerMiB;
     const idleMs = value.lifecycle.idleMs ?? platformDefaults.idleMs;
     return Object.freeze({
       configuration: value,
-      employeeRuntimeSettings: resolveProductionEmployeeRuntimeSettings(
-        value.lifecycle,
-        sealed.employeePortSlots,
-      ),
+      employeeRuntimeSettings,
       platform:
         memoryMiB === defaults.memoryMiB &&
         idleMs === defaults.idleMs &&

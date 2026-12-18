@@ -17,7 +17,11 @@ import type {
   SessionListValue,
 } from '@deepseek-ai/dsh-api-session-controller/types';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
-import { DataAccessError, getDEntryNativeRootPin } from '@allrice/database';
+import {
+  DataAccessError,
+  getDEntryNativeRootPin,
+  type DEntryNativeBirthArtifact,
+} from '@allrice/database';
 import { nativeSessionRoot } from '@allrice/d-entry-principal/policy';
 import type { NativeScheduleAction } from './schedules.js';
 import type { ConnectionRpcResult } from '@deepseek-ai/dsh-client-connection';
@@ -70,6 +74,9 @@ export type ResolvedDEntryNativeOwner = Readonly<{
   endpoint: Readonly<OwnerView['endpoint']>;
   bindingRef: string;
   fixedProfile?: DEntryFixedProfileSource;
+  readGuestBirthArtifact?(
+    signal: AbortSignal,
+  ): Promise<DEntryNativeBirthArtifact>;
   revoked: AbortSignal;
   controlReady(): boolean;
   readScheduleSnapshot?(

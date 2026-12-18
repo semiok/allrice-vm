@@ -52,6 +52,7 @@ import type {
 import {
   BrandMediaAiTicketSchema,
   D_ENTRY_DEFAULT_ACTIVE_TASK_LIMIT,
+  DSH_INSTALLED_DISTRIBUTION,
   brandMediaAiTool,
   brandMediaRelease,
   DEntryGoalMutationSchema,
@@ -91,6 +92,8 @@ import {
   DEntryDraftPromptConflict,
   createDEntryCutoverGateStore,
   findExistingDEntryAccountThread,
+  inspectDEntryNativeSessions,
+  inspectUnconfirmedDEntryRoots,
   listChatSessions,
   listDEntryNativeRunCandidates,
   lockDEntryAccountModelSelection,
@@ -101,6 +104,7 @@ import {
   publishDEntryNativeRunTerminal,
   publishReference,
   readDEntryAccountDirectory,
+  readDEntryDelegationRoots,
   readDEntryDelegationTeam,
   readDEntryTeamReturns,
   readDEntryAccountModelPool,
@@ -414,6 +418,7 @@ import { readAccountUpgradeBatch } from '../person-vm/host-lifecycle/account-upg
 import {
   createEmployeeSessionAuthority,
   type EmployeeInboxTransaction,
+  type EmployeeSessionNativePort,
   NativePromptReprepare,
 } from './employee-session-authority.js';
 import {
@@ -442,6 +447,24 @@ function deferred() {
   });
   return { promise, resolve };
 }
+const offerNativeCreation: NonNullable<
+  EmployeeSessionNativePort['createAuthorized']
+> = async function (
+  this: EmployeeSessionNativePort,
+  args,
+  active,
+  authorizeSend,
+) {
+  let response:
+    ReturnType<DEntryEmployeeSessionNativePort['create']> | undefined;
+  await authorizeSend(() => {
+    active.throwIfAborted();
+    response = this.create(args);
+  });
+  if (!response) throw Error('Fixture lost the authorized native create');
+  return response;
+};
+
 type TransactionSql = Parameters<
   Parameters<DEntryTaskHostAuthority['withEvidenceWriter']>[1]
 >[0];
@@ -1610,19 +1633,25 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         AbortSignal.any([active, AbortSignal.timeout(8_000)]),
       );
       active.throwIfAborted();
-      // Start the contention window once the Guest has reached the barrier.
-      // Keep it shorter than the production 2.5s cold preference deadline.
-      const deadline = AbortSignal.any([active, AbortSignal.timeout(2_200)]);
-      const started = performance.now();
+      // The Guest stays blocked until the peer writes and lock checks complete.
+      // This contention window must fit the production cold preference deadline.
+      const timeout = AbortSignal.timeout(2_200);
       peer = concurrent(active);
-      await waitForPromptFact(
-        Promise.race([
-          Promise.all([peer, delay(850, undefined, { signal: active })]),
-          premature,
-        ]),
-        deadline,
-      );
-      expect(performance.now() - started).toBeGreaterThanOrEqual(800);
+      try {
+        await waitForPromptFact(
+          Promise.race([peer, premature]),
+          AbortSignal.any([active, timeout]),
+        );
+      } catch (error) {
+        if (error === timeout.reason)
+          throw Error(
+            'The peer writes did not complete while the Guest was blocked',
+            {
+              cause: error,
+            },
+          );
+        throw error;
+      }
     } catch (error) {
       stop.abort(error);
       release.resolve();
@@ -10249,6 +10278,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(await queue.reserve(replacement)).toBeNull();
     }
     if (recovery === 'terminal') {
+      const inventory = await db.begin((tx) =>
+        inspectDEntryNativeSessions(tx, true, true),
+      );
+      expect(
+        inventory.find(
+          ({ nativeSessionId }) => nativeSessionId === b.nativeSessionId,
+        )?.receipts,
+      ).toContainEqual(
+        expect.objectContaining({
+          kind: 'queue',
+          taskId: later.id,
+          id: originalReceipt.messageId,
+          cursor: originalReceipt.cursor,
+          fenceMatched: true,
+        }),
+      );
       const authorized = deferred();
       const disconnected = deferred();
       const finish = deferred();
@@ -10303,6 +10348,87 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     'queues a colleague at quota one and reconciles %s delegation receipts after Host takeover',
     verifyDelegationRecovery,
   );
+
+  it('returns only proven compatible colleague roots in single and batch Guest reads', async (test) => {
+    const f = await setup({ productionFence: true, historicalEmployee: true });
+    await openModelGate(test);
+    const { db } = isolated;
+
+    async function retainRoot(
+      employee: DEntryEmployeeSessionBinding,
+      birthGeneration: string,
+    ) {
+      const thread = await createChatSession(
+        f.context,
+        {
+          workspaceId: employee.workspaceId,
+          employeeInstanceId: employee.employeeInstanceId,
+          title: 'Retained colleague fixture',
+        },
+        { executionGeneration: '4.0' },
+      );
+      const nativeSessionId = randomUUID();
+      await db.begin(async (tx) => {
+        await tx`insert into allrice_d_entry_employee_root_claims
+          (thread_id,operation_id,vm_id,native_workspace_id,preset_id)
+          values (${thread.id},${randomUUID()},${employee.vmId},${employee.nativeWorkspaceId},${employee.preset.agentPreset})`;
+        await tx`insert into allrice_d_entry_employee_sessions
+          (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,
+            thread_id,native_workspace_id,cwd,preset_id,birth_artifact)
+          values (${employee.vmId},${nativeSessionId},${employee.organizationId},${employee.workspaceId},
+            ${employee.personId},${employee.employeeInstanceId},${thread.id},${employee.nativeWorkspaceId},
+            ${employee.cwd},${employee.preset.agentPreset},${tx.json({
+              birthGeneration,
+              artifactId: 'sha256:' + 'a'.repeat(64),
+            })})`;
+      });
+      return nativeSessionId;
+    }
+
+    const allowed = await retainRoot(
+      f.a,
+      DSH_INSTALLED_DISTRIBUTION.generation,
+    );
+    const incompatible = await retainRoot(f.b, 'dsh-9.0.0-9999999');
+    const unproven = f.b.nativeSessionId;
+    const ids = [unproven, allowed, incompatible, allowed];
+    const reverse = await openBrandMediaControlFixture(
+      f.initial,
+      f.hostStore,
+      db,
+      f.jobId,
+    );
+    const previousRole = process.env.ALLRICE_SERVICE_ROLE;
+    vi.stubEnv('ALLRICE_SERVICE_ROLE', 'worker');
+    try {
+      await expect(
+        reverse.request('read-session', { id: allowed }, test.signal),
+      ).resolves.toMatchObject({
+        status: 200,
+        body: { binding: { nativeSessionId: allowed } },
+      });
+      for (const id of [incompatible, unproven]) {
+        await expect(
+          reverse.request('read-session', { id }, test.signal),
+        ).rejects.toThrow('DSH_NATIVE_D_ENTRY_CONTEXT_INCOMPATIBLE');
+      }
+      await expect(
+        reverse.request('read-sessions', { ids }, test.signal),
+      ).resolves.toEqual({
+        status: 200,
+        body: { allowedIds: [allowed], frozenIds: [] },
+      });
+      const roots = await db.begin((tx) =>
+        readDEntryDelegationRoots(tx, f.initial, ids, 'team'),
+      );
+      expect([...roots.keys()]).toEqual([allowed]);
+      expect(roots.get(allowed)).not.toHaveProperty('origin');
+    } finally {
+      vi.stubEnv('ALLRICE_SERVICE_ROLE', previousRole);
+      await reverse.close();
+    }
+  }, 30_000);
+
   it(
     'reads the installed BrandMedia topic under the accepted account login until that employee grant is withdrawn',
     { timeout: 90_000 },
@@ -16834,6 +16960,218 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     });
   });
 
+  it.for([
+    { stage: 'preset preparation', grant: 'revoked' },
+    { stage: 'preset preparation', grant: 'regranted' },
+    { stage: 'native write', grant: 'revoked' },
+    { stage: 'native write', grant: 'regranted' },
+  ] as const)(
+    'blocks a delegated root when the sender grant is $grant during $stage',
+    { timeout: 30_000 },
+    async ({ stage, grant }, test) => {
+      const beforeNativeWrite = stage === 'native write';
+      const f = await setup({
+        productionFence: true,
+        crossWorkspaceColleague: true,
+      });
+      await openModelGate(test);
+      const { db } = isolated;
+      const host = f.initial;
+      const active = test.signal;
+      const sender = await requireEmployeePanelsAccess(
+        f.context,
+        {
+          workspaceId: f.a.workspaceId,
+          employeeInstanceId: f.a.employeeInstanceId,
+        },
+        db,
+      );
+      const installed = await changeTeamTaskPlugin(
+        f.context,
+        sender,
+        {
+          operation: 'install',
+          revision: 0,
+          employeeIds: [f.a.employeeInstanceId],
+        },
+        active,
+        db,
+      );
+      const grantEpoch = await db.begin((tx) =>
+        readTeamTaskPluginGrant(tx, f.a),
+      );
+      if (!grantEpoch) throw Error('Missing sender Team grant');
+
+      const lead = await f.prompt(f.a);
+      const scheduled = (await f.queue.reserve(host))!;
+      const armed = (await f.queue.arm(host, scheduled, 'dispatch'))!;
+      const receipt = acceptance(armed);
+      expect(await f.queue.accepted(host, armed, receipt)).toBe(true);
+      await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+        values (${lead.id},${host.organizationId},${f.a.workspaceId},${host.personId},'running','{}')`;
+      await db`insert into allrice_d_entry_business_run_origins (run_id,origin)
+        values (${lead.id},${db.json({
+          employee: { session: f.a, rootNativeSessionId: f.a.nativeSessionId },
+          source: { kind: 'human', loginSessionId: f.context.sessionId },
+        })})`;
+      await db`update allrice_d_entry_task_queue set input=input || ${db.json({
+        [dEntryAdmittedTeamIntentKey]: {
+          rootSessionId: f.a.nativeSessionId,
+          enabled: true,
+          preferenceRevision: 1,
+          grantEpoch,
+        },
+      })} where id=${lead.id}`;
+
+      const instructions =
+        'Verify the delegated root sender at the Claim commit';
+      const { operationId, requestId } = dEntryDelegationDeliveryIds(
+        lead.id,
+        f.b.employeeInstanceId,
+        instructions,
+      );
+      const preparing = deferred();
+      const resume = deferred();
+      const create = vi.fn(f.sessionNative.create);
+      const enqueue = vi.fn(async () => ({
+        id: randomUUID(),
+        state: 'queued' as const,
+      }));
+      const opening = new Set<string>();
+      const pending = runAccountTeamDelegation(
+        {
+          host,
+          id: f.a.nativeSessionId,
+          callId: randomUUID(),
+          messageId: receipt.messageId,
+          grantEpoch,
+          preferenceRevision: 1,
+          request: {
+            operation: 'delegate',
+            employeeInstanceId: f.b.employeeInstanceId,
+            instructions,
+          },
+        },
+        active,
+        {
+          receiver: {
+            enrollEmployee: async () => f.b.nativeWorkspaceId,
+            sessions: {
+              ...f.sessionNative,
+              runtimeArtifact: {
+                runtimeGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+                artifactId: 'sha256:' + 'a'.repeat(64),
+              },
+              async ensurePreset() {
+                if (!beforeNativeWrite) {
+                  preparing.resolve();
+                  await resume.promise;
+                }
+              },
+              async createAuthorized(args, active, authorizeSend) {
+                if (beforeNativeWrite) {
+                  preparing.resolve();
+                  await resume.promise;
+                }
+                return offerNativeCreation.call(
+                  this,
+                  args,
+                  active,
+                  authorizeSend,
+                );
+              },
+              create,
+            },
+            opening,
+          },
+          enqueue,
+        },
+      );
+      try {
+        await Promise.race([
+          preparing.promise,
+          pending.then(() => {
+            throw Error('Delegation finished before preset preparation');
+          }),
+        ]);
+        expect(
+          await db`select id from allrice_chat_sessions
+          where id=${operationId} and workspace_id=${f.b.workspaceId}
+            and employee_instance_id=${f.b.employeeInstanceId}`,
+        ).toEqual([{ id: operationId }]);
+        const revoked = await changeTeamTaskPlugin(
+          f.context,
+          sender,
+          {
+            operation: 'configure',
+            revision: installed.revision,
+            employeeChanges: [
+              { employeeId: f.a.employeeInstanceId, enabled: false },
+            ],
+          },
+          active,
+          db,
+        );
+        if (grant === 'regranted') {
+          await changeTeamTaskPlugin(
+            f.context,
+            sender,
+            {
+              operation: 'configure',
+              revision: revoked.revision,
+              employeeChanges: [
+                { employeeId: f.a.employeeInstanceId, enabled: true },
+              ],
+            },
+            active,
+            db,
+          );
+        }
+        const currentGrant = await db.begin((tx) =>
+          readTeamTaskPluginGrant(tx, f.a),
+        );
+        if (grant === 'revoked') expect(currentGrant).toBeNull();
+        else expect(currentGrant).toBeTypeOf('string');
+        expect(currentGrant).not.toBe(grantEpoch);
+        resume.resolve();
+        await expect(pending).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+        expect(create).not.toHaveBeenCalled();
+        expect(enqueue).not.toHaveBeenCalled();
+        expect(opening.size).toBe(0);
+        expect(
+          await db`select
+          exists (select 1 from allrice_d_entry_employee_root_claims where thread_id=${operationId}) as claimed,
+          exists (select 1 from allrice_d_entry_employee_sessions where thread_id=${operationId}) as pinned,
+          exists (select 1 from allrice_audit_events where resource_id=${operationId}
+            and action='d_entry_root.dispatch') as authorized,
+          exists (select 1 from allrice_audit_events where resource_id=${operationId}
+            and action='d_entry_root.unsent') as unsent,
+          exists (select 1 from allrice_d_entry_task_queue where request_id=${requestId}
+            and person_id=${host.personId}) as queued`,
+        ).toEqual([
+          {
+            claimed: beforeNativeWrite,
+            pinned: false,
+            authorized: beforeNativeWrite,
+            unsent: beforeNativeWrite,
+            queued: false,
+          },
+        ]);
+        const unresolved = await db.begin((tx) =>
+          inspectUnconfirmedDEntryRoots(tx, true, false),
+        );
+        expect(unresolved).not.toContainEqual(
+          expect.objectContaining({ thread_id: operationId }),
+        );
+      } finally {
+        resume.resolve();
+        await pending.catch(() => {});
+      }
+    },
+  );
+
   it('keeps PG zero-lock during Guest RPCs across interactive Team, Team-Return, recovery, Team toggle, and delegation (PG-B01, PG-B04, PR-2)', async (test) => {
     const f = await setup({ thirdEmployee: 'Queue C' });
     await openModelGate(test);
@@ -17302,8 +17640,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       string,
       Awaited<ReturnType<DEntryEmployeeSessionNativePort['inspect']>>
     >();
-    const receiverSessions: DEntryEmployeeSessionNativePort = {
+    const receiverSessions: EmployeeSessionNativePort = {
       ...f.sessionNative,
+      createAuthorized: offerNativeCreation,
+      runtimeArtifact: {
+        runtimeGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+        artifactId: 'sha256:' + 'a'.repeat(64),
+      },
       async create({ workspaceId, agentPreset, sessionId }) {
         const id = sessionId ?? randomUUID();
         delegatedSessions.set(id, {

@@ -6,6 +6,7 @@ import type {
 import {
   DataAccessError,
   type DEntryAccountHostStore,
+  type DEntryNativeRuntimeArtifact,
 } from '@allrice/database';
 import {
   PersonVmError,
@@ -36,6 +37,7 @@ export type Entry = {
   activityOffset?: number;
   unpublished?: true;
   host: DEntryAccountHostKey;
+  runtimeArtifact?: DEntryNativeRuntimeArtifact;
   secret: string;
   launch: NativeWebLaunch;
   adapter?: NativeWebModelAdapter;
