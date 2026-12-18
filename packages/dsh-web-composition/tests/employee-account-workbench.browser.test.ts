@@ -6852,7 +6852,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const bDetails = await openDetails('数据分析');
               const bTeam = detailEntry('数据分析', '团队任务');
               await bTeam.waitFor();
-              expect(await brandShortcut.isVisible()).toBe(true);
+              // The built-in Team shortcut can render before the modules read.
+              await brandShortcut.waitFor();
               expect(new URL(page.url()).searchParams.get('threadId')).toBe(
                 threadId,
               );

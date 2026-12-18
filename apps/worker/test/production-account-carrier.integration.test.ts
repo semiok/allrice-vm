@@ -2872,9 +2872,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }),
         },
       } as unknown as Awaited<ReturnType<OpenNative>>;
+      const openCarrier = createProductionAccountCarrier(async () => native);
+      let accountCarrier: Awaited<ReturnType<typeof openCarrier>> | undefined;
       const owner = createStageAAccountWorkbenchOwner({
         lifetime: signal,
-        openCarrier: createProductionAccountCarrier(async () => native),
+        async openCarrier(...args) {
+          accountCarrier = await openCarrier(...args);
+          return accountCarrier;
+        },
         runtime: {
           service: {
             resolve: async () => host,
@@ -3647,6 +3652,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const refreshedBody = await refreshed.text();
       expect(refreshedBody).not.toContain(initial.threadId);
       expect(refreshedBody).toContain(other.threadId);
+      // The HTTP body can arrive before the Worker records its published
+      // directory. Open the shared stream after the carrier sees the cut.
+      await expect
+        .poll(
+          () => {
+            const roots = accountCarrier?.publishedDirectoryRootIds?.();
+            return (
+              roots && {
+                withdrawn: !roots.includes(initial.nativeSessionId),
+                surviving: roots.includes(other.nativeSessionId),
+              }
+            );
+          },
+          { timeout: 5_000 },
+        )
+        .toEqual({ withdrawn: true, surviving: true });
       const afterWithdrawal = observeControl('after-focused-withdrawal');
       await expect
         .poll(() => afterWithdrawal.deltas)
