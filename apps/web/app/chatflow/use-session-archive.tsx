@@ -54,10 +54,10 @@ type LoadedPage = Page & {
   firstPage: Session[];
   employees?: Record<string, EmployeePage>;
 };
-type ArchiveDenial = { scope: string; status: number };
+type ArchiveDenial = { documentScope: string; status: number };
 // A dispatched write can outlive its dialog. Share only the denial signal,
 // never history rows, between mounted readers in the same login scope.
-const archiveDenials = new EventTarget();
+const archiveDenials = new Set<(denial: ArchiveDenial) => void>();
 
 function mergeSessionRows(previous: Session[], current: Session[]) {
   return [
@@ -83,6 +83,7 @@ export function useSessionArchive({
   onShowArchived,
   entry,
   lifetime,
+  isCurrentAccount,
   archiveActiveSession,
   listRoot,
   onAuthenticationRequired,
@@ -107,6 +108,7 @@ export function useSessionArchive({
   onShowArchived?: () => void;
   entry?: '4.0';
   lifetime?: AbortSignal;
+  isCurrentAccount?: () => boolean;
   archiveActiveSession?: (
     id: string,
     stopActivity: boolean,
@@ -115,10 +117,9 @@ export function useSessionArchive({
   const loginSessionId =
     workspace?.loginSessionId ?? headers['x-allrice-expected-session-id'];
   const scope = `${workspace?.organizationId}/${workspace?.workspaceId}/${workspace?.viewerId}/${loginSessionId}`;
-  const currentScope = useRef(scope);
-  currentScope.current = scope;
-  const workspaceRef = useRef(workspace);
-  workspaceRef.current = workspace;
+  const requestHeaders = loginSessionId
+    ? { ...headers, 'x-allrice-expected-session-id': loginSessionId }
+    : headers;
   const [filter, setFilter] = useState<ArchivedFilter>(initialFilter);
   const archiveQuery = useMemo(
     () => ({
@@ -130,13 +131,11 @@ export function useSessionArchive({
     [filter, includeArchivedEmployeeHistory],
   );
   const [page, setPage] = useState<LoadedPage | null>(null);
-  const pageRef = useRef(page);
-  pageRef.current = page;
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState('');
   const [editing, setEditing] = useState<string | null>(null);
   const [rename, setRename] = useState<{
-    scope: string;
+    documentScope: string;
     sessionId: string;
     title: string;
     returnFocus?: () => void;
@@ -158,7 +157,9 @@ export function useSessionArchive({
     controller: AbortController;
     done: Promise<void>;
   } | null>(null);
-  const employeeRequests = useRef(new Map<string, AbortController>());
+  const employeeRequests = useRef(
+    new Map<string, { controller: AbortController; page: EmployeePage }>(),
+  );
   const pending = useRef(new Map<string, symbol>());
   const [archiving, setArchiving] = useState<ReadonlyMap<string, string>>(
     new Map(),
@@ -166,6 +167,13 @@ export function useSessionArchive({
   const documentScope = `${scope}/${headers['x-allrice-account-id'] ?? ''}`;
   const currentDocument = useRef(documentScope);
   currentDocument.current = documentScope;
+  const isCurrentDocument = useCallback(
+    () =>
+      currentDocument.current === documentScope &&
+      (isCurrentAccount?.() ?? true) &&
+      !lifetime?.aborted,
+    [documentScope, isCurrentAccount, lifetime],
+  );
   const toastSeq = useRef(0);
   const workspaceId = workspace?.workspaceId;
   const readKey = JSON.stringify([
@@ -181,8 +189,18 @@ export function useSessionArchive({
   const activeRead = useRef<string | null>(null);
   const revoked = useRef<string | null>(null);
   const accessEpoch = useRef(0);
-  const ports = useRef({ headers, onActivities, onAuthenticationRequired });
-  ports.current = { headers, onActivities, onAuthenticationRequired };
+  const ports = useRef({
+    headers: requestHeaders,
+    onActivities,
+    onAuthenticationRequired,
+    acceptSessionChangeReply,
+  });
+  ports.current = {
+    headers: requestHeaders,
+    onActivities,
+    onAuthenticationRequired,
+    acceptSessionChangeReply,
+  };
   const refreshKey = canRead
     ? workspace?.sessions
         .map(
@@ -195,7 +213,8 @@ export function useSessionArchive({
   const cancelReads = useCallback(() => {
     listRequest.current?.controller.abort();
     listRequest.current = null;
-    for (const request of employeeRequests.current.values()) request.abort();
+    for (const { controller } of employeeRequests.current.values())
+      controller.abort();
     employeeRequests.current.clear();
   }, []);
   const invalidateReads = useCallback(() => {
@@ -238,17 +257,15 @@ export function useSessionArchive({
   );
   useLayoutEffect(() => {
     mounted.current = true;
-    const receive = (event: Event) => {
-      const denial = (event as CustomEvent<ArchiveDenial>).detail;
-      if (denial.scope === scope) clearAccess(denial.status);
+    const receive = (denial: ArchiveDenial) => {
+      if (denial.documentScope === documentScope) clearAccess(denial.status);
     };
-    if (includeArchivedEmployeeHistory)
-      archiveDenials.addEventListener('denied', receive);
+    if (includeArchivedEmployeeHistory) archiveDenials.add(receive);
     return () => {
       mounted.current = false;
-      archiveDenials.removeEventListener('denied', receive);
+      archiveDenials.delete(receive);
     };
-  }, [scope, clearAccess, includeArchivedEmployeeHistory]);
+  }, [documentScope, clearAccess, includeArchivedEmployeeHistory]);
   useLayoutEffect(() => {
     activeRead.current = canRead ? readKey : null;
     return () => {
@@ -256,25 +273,32 @@ export function useSessionArchive({
       cancelReads();
     };
   }, [canRead, readKey, lifetime, cancelReads]);
+  useLayoutEffect(() => {
+    // A new first page can invalidate a scoped continuation. Release its slot
+    // before the sidebar can display an enabled paging control for the new page.
+    for (const [id, request] of employeeRequests.current) {
+      if (page?.key === readKey && page.employees?.[id] === request.page)
+        continue;
+      request.controller.abort();
+      employeeRequests.current.delete(id);
+    }
+  }, [page, readKey]);
   const rejectAccess = useCallback(
     (status: number, acceptReply?: () => void) => {
       if (status !== 401 && status !== 403 && status !== 404) return false;
       // A filtered URL alone cannot establish the extent of revocation.
-      if (includeArchivedEmployeeHistory)
-        archiveDenials.dispatchEvent(
-          new CustomEvent<ArchiveDenial>('denied', {
-            detail: { scope, status },
-          }),
-        );
-      else if (mounted.current) clearAccess(status);
+      if (includeArchivedEmployeeHistory) {
+        for (const receive of [...archiveDenials])
+          receive({ documentScope, status });
+      } else if (mounted.current) clearAccess(status);
       // Retire the account document before the generic sign-in fallback. The
       // account callback may abort and throw after hiding the old document.
       acceptReply?.();
-      if (status === 401)
+      if (status === 401 && !lifetime?.aborted)
         (ports.current.onAuthenticationRequired ?? requireChatflowSignIn)();
       return true;
     },
-    [scope, includeArchivedEmployeeHistory, clearAccess],
+    [documentScope, includeArchivedEmployeeHistory, clearAccess, lifetime],
   );
   function acceptWriteReply(response: Response) {
     const accept = () => acceptSessionChangeReply?.(response);
@@ -290,6 +314,8 @@ export function useSessionArchive({
       employeeId?: string,
       cursor?: string,
     ) => {
+      if (!isCurrentDocument()) return;
+      const requestPorts = ports.current;
       const query = new URLSearchParams({
         workspaceId: workspaceId ?? '',
         ...archiveQuery,
@@ -298,18 +324,19 @@ export function useSessionArchive({
         ...(cursor && { cursor }),
       });
       const response = await fetch(`/api/v1/sessions?${query}`, {
-        headers: loginSessionId
-          ? {
-              ...ports.current.headers,
-              'x-allrice-expected-session-id': loginSessionId,
-            }
-          : ports.current.headers,
+        headers: requestPorts.headers,
         cache: 'no-store',
         signal: lifetime
           ? AbortSignal.any([controller.signal, lifetime])
           : controller.signal,
       });
-      if (!current() || rejectAccess(response.status)) return;
+      if (
+        !current() ||
+        rejectAccess(response.status, () =>
+          requestPorts.acceptSessionChangeReply?.(response),
+        )
+      )
+        return;
       const result = await readJson<Page>(response, { read: true });
       if (!current()) return;
       if (
@@ -326,7 +353,14 @@ export function useSessionArchive({
         throw new Error('工作记录响应无效，请重试');
       return result;
     },
-    [workspaceId, archiveQuery, entry, loginSessionId, lifetime, rejectAccess],
+    [
+      workspaceId,
+      archiveQuery,
+      entry,
+      lifetime,
+      isCurrentDocument,
+      rejectAccess,
+    ],
   );
   const publishActivities = useCallback(
     (sessions: Session[]) =>
@@ -348,7 +382,7 @@ export function useSessionArchive({
       !mounted.current ||
       !canRead ||
       activeRead.current !== readKey ||
-      lifetime?.aborted
+      !isCurrentDocument()
     )
       return;
     if (listRequest.current) return listRequest.current.done;
@@ -356,7 +390,7 @@ export function useSessionArchive({
     const controller = new AbortController();
     const current = () =>
       !controller.signal.aborted &&
-      !lifetime?.aborted &&
+      isCurrentDocument() &&
       activeRead.current === readKey;
     setLoading(true);
     setError('');
@@ -369,59 +403,30 @@ export function useSessionArchive({
         setLoadError(null);
         setPage((old) => {
           const first = { ...result, key: readKey, firstPage: result.sessions };
-          if (old?.key !== readKey) return first;
-          if (!result.employeeGroups) {
-            // The narrow query has no counts. Its ordered first page and
-            // boundary must still match before an existing tail can continue.
-            const samePrefix =
-              result.nextCursor &&
-              old.nextCursor === result.nextCursor &&
-              result.sessions.length === old.firstPage.length &&
-              result.sessions.every(
-                (row, index) => row.id === old.firstPage[index]?.id,
+          // A global index proves its own rows only. Group counts cannot
+          // prove the membership of a cached tail. The sidebar requests a
+          // first scoped page only for an expanded group missing its preview.
+          if (old?.key !== readKey || result.employeeGroups) return first;
+          const samePrefix =
+            result.nextCursor &&
+            old.nextCursor === result.nextCursor &&
+            result.sessions.length === old.firstPage.length &&
+            result.sessions.every((row, index) => {
+              const previous = old.firstPage[index];
+              return (
+                row.id === previous?.id &&
+                row.updatedAt === previous.updatedAt &&
+                row.archivedAt === previous.archivedAt &&
+                row.pinnedAt === previous.pinnedAt
               );
-            return samePrefix
-              ? {
-                  ...first,
-                  employees: old.employees,
-                  sessions: mergeSessionRows(old.sessions, result.sessions),
-                }
-              : first;
-          }
-          const counts = new Map(
-            old.employeeGroups?.map((group) => [
-              sessionEmployeeKey(group),
-              group.count,
-            ]),
-          );
-          const employees: Record<string, EmployeePage> = {};
-          const retained = new Set<string>();
-          for (const group of result.employeeGroups) {
-            const id = sessionEmployeeKey(group);
-            const previous = old.employees?.[id];
-            if (previous && counts.get(id) === group.count) {
-              employees[id] = previous;
-              if (previous.nextCursor !== undefined || previous.loading)
-                retained.add(id);
-            } else {
-              // Changed groups can load their first page on demand. Keep a
-              // pagination entry so the sidebar does not auto-fetch on focus.
-              employees[id] = {
-                loading: false,
-                error: '',
-              };
-            }
-          }
-          return {
-            ...first,
-            employees,
-            sessions: mergeSessionRows(
-              old.sessions.filter((row) =>
-                retained.has(sessionEmployeeKey(row)),
-              ),
-              result.sessions,
-            ),
-          };
+            });
+          return samePrefix
+            ? {
+                ...first,
+                employees: old.employees,
+                sessions: mergeSessionRows(old.sessions, result.sessions),
+              }
+            : first;
         });
       } catch (cause) {
         if (current())
@@ -447,7 +452,7 @@ export function useSessionArchive({
   }, [
     canRead,
     readKey,
-    lifetime,
+    isCurrentDocument,
     readPage,
     employeeInstanceId,
     publishActivities,
@@ -472,7 +477,7 @@ export function useSessionArchive({
     void load();
   }, [load, refreshKey]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setRequest(null);
     setRename(null);
     setEditing(null);
@@ -482,7 +487,7 @@ export function useSessionArchive({
     pending.current.clear();
     setArchiving(new Map());
     setFilter(initialFilter);
-  }, [scope, initialFilter]);
+  }, [documentScope, initialFilter]);
 
   const currentLoadError =
     loadError?.scope === documentScope &&
@@ -538,7 +543,7 @@ export function useSessionArchive({
       activeRead.current !== readKey ||
       revoked.current === documentScope ||
       listRequest.current ||
-      lifetime?.aborted ||
+      !isCurrentDocument() ||
       (!fromStart && !hasMore(employeeId)) ||
       employeeRequests.current.has(employeeId)
     )
@@ -550,16 +555,17 @@ export function useSessionArchive({
         ? pagination.nextCursor
         : currentPage.nextCursor;
     const controller = new AbortController();
-    employeeRequests.current.set(employeeId, controller);
     const current = () =>
       !controller.signal.aborted &&
-      !lifetime?.aborted &&
+      isCurrentDocument() &&
       activeRead.current === readKey;
     const loadingPage: EmployeePage = {
       nextCursor: cursor ?? undefined,
       loading: true,
       error: '',
     };
+    const request = { controller, page: loadingPage };
+    employeeRequests.current.set(employeeId, request);
     setPage((old) =>
       old?.key === readKey &&
       old.employees?.[employeeId] === pagination &&
@@ -599,7 +605,7 @@ export function useSessionArchive({
           error: cause instanceof Error ? cause.message : '工作记录加载失败',
         });
     } finally {
-      if (employeeRequests.current.get(employeeId) === controller)
+      if (employeeRequests.current.get(employeeId) === request)
         employeeRequests.current.delete(employeeId);
     }
   }
@@ -621,21 +627,20 @@ export function useSessionArchive({
     employeeId?: string,
     displayTitle?: string,
   ) {
-    if (!workspaceId || pending.current.has(sessionId)) return;
+    if (!workspaceId || !isCurrentDocument() || pending.current.has(sessionId))
+      return;
     const operation = Symbol();
     const epoch = accessEpoch.current;
     pending.current.set(sessionId, operation);
     if (archived)
       setArchiving((old) => new Map(old).set(sessionId, documentScope));
     setError('');
-    const sameContext = () =>
-      !lifetime?.aborted && currentDocument.current === documentScope;
     const current = () =>
-      sameContext() && pending.current.get(sessionId) === operation;
+      isCurrentDocument() && pending.current.get(sessionId) === operation;
     // Revocation fences presentation, not the receipt of a dispatched write.
     // A later denial still has to invalidate reads started after an earlier one.
     const canPublishAfterWrite = () =>
-      sameContext() && accessEpoch.current === epoch;
+      isCurrentDocument() && accessEpoch.current === epoch;
     const canPublish = () =>
       canPublishAfterWrite() && pending.current.get(sessionId) === operation;
     const matches = (session?: Session): session is Session =>
@@ -656,15 +661,15 @@ export function useSessionArchive({
         const response = await (handedOff ??
           fetch(url!, {
             method: 'PATCH',
-            headers: { ...headers, 'content-type': 'application/json' },
+            headers: { ...requestHeaders, 'content-type': 'application/json' },
             signal: lifetime,
             body: JSON.stringify({
               archived,
               ...(stopActivity ? { stopActivity: true } : {}),
             }),
           }));
-        if (!current()) return;
         confirmed = response.status >= 400 && response.status < 500;
+        if (!current()) return;
         if (!acceptWriteReply(response)) return;
         if (response.status === 409) {
           const body = await response.json();
@@ -694,7 +699,7 @@ export function useSessionArchive({
         // An interrupted write can already have committed. Read the same
         // authorized record and do not repeat the mutation.
         const receipt = await fetch(url, {
-          headers,
+          headers: requestHeaders,
           cache: 'no-store',
           signal: lifetime,
         });
@@ -774,11 +779,7 @@ export function useSessionArchive({
     const epoch = accessEpoch.current;
     void mutate(id, archived, false, employeeId, displayTitle).catch(
       (cause) => {
-        if (
-          !lifetime?.aborted &&
-          currentDocument.current === documentScope &&
-          accessEpoch.current === epoch
-        )
+        if (isCurrentDocument() && accessEpoch.current === epoch)
           setError(cause instanceof Error ? cause.message : '归档操作失败');
       },
     );
@@ -787,14 +788,13 @@ export function useSessionArchive({
     id: string,
     update: { pinned?: boolean; title?: string },
   ) {
-    if (!workspaceId || pending.current.has(id)) return false;
+    if (!workspaceId || !isCurrentDocument() || pending.current.has(id))
+      return false;
     const operation = Symbol();
     const epoch = accessEpoch.current;
     pending.current.set(id, operation);
     const current = () =>
-      !lifetime?.aborted &&
-      currentDocument.current === documentScope &&
-      pending.current.get(id) === operation;
+      isCurrentDocument() && pending.current.get(id) === operation;
     const canPublish = () => current() && accessEpoch.current === epoch;
     setEditing(id);
     setError('');
@@ -806,12 +806,12 @@ export function useSessionArchive({
       settle = beginEmployeePageWrite(document);
       const response = await fetch(url, {
         method: 'PATCH',
-        headers: { ...headers, 'content-type': 'application/json' },
+        headers: { ...requestHeaders, 'content-type': 'application/json' },
         signal: lifetime,
         body: JSON.stringify(update),
       });
-      if (!current()) return false;
       confirmed = response.status >= 400 && response.status < 500;
+      if (!current()) return false;
       if (!acceptWriteReply(response)) return false;
       const result = await readJson<{ session: Session }>(response, {
         onAuthenticationRequired,
@@ -853,7 +853,7 @@ export function useSessionArchive({
     } finally {
       settle?.(confirmed);
       if (
-        currentScope.current === scope &&
+        currentDocument.current === documentScope &&
         pending.current.get(id) === operation
       ) {
         pending.current.delete(id);
@@ -863,9 +863,7 @@ export function useSessionArchive({
   }
   async function copySessionId(id: string) {
     const epoch = accessEpoch.current;
-    const current = () =>
-      currentDocument.current === documentScope &&
-      accessEpoch.current === epoch;
+    const current = () => isCurrentDocument() && accessEpoch.current === epoch;
     setError('');
     setCopied(false);
     try {
@@ -947,7 +945,7 @@ export function useSessionArchive({
               closeMenu();
               setError('');
               setRename({
-                scope,
+                documentScope,
                 sessionId: session.id,
                 title: props.displayTitle || session.title,
                 returnFocus: () => {
@@ -989,50 +987,6 @@ export function useSessionArchive({
   return {
     sessions,
     isArchiving: (id: string) => archiving.get(id) === documentScope,
-    acceptRuns: useCallback(
-      (sessionId: string, runIds: string[]) => {
-        if (!runIds.length || currentScope.current !== scope) return;
-        const cached = pageRef.current;
-        const pageRow =
-          cached?.key === readKey
-            ? cached.sessions.find((row) => row.id === sessionId)
-            : undefined;
-        const workspaceRow = workspaceRef.current?.sessions.find(
-          (row) => row.id === sessionId,
-        );
-        const activeRunIds = [
-          ...new Set([
-            ...(workspaceRow?.activeRunIds ?? []),
-            ...(pageRow?.activeRunIds ?? []),
-            ...runIds,
-          ]),
-        ].sort();
-        const same = (row?: Session) =>
-          !row ||
-          (row.running && row.activeRunIds?.join() === activeRunIds.join());
-        if (same(pageRow) && same(workspaceRow)) return;
-        invalidateReads();
-        const activity = {
-          id: sessionId,
-          activeRunIds,
-          running: true,
-          pendingInteraction:
-            pageRow?.pendingInteraction ?? workspaceRow?.pendingInteraction,
-        };
-        onActivities([activity], scope);
-        setPage((before) =>
-          before?.key === readKey
-            ? {
-                ...before,
-                sessions: before.sessions.map((row) =>
-                  row.id === sessionId ? { ...row, ...activity } : row,
-                ),
-              }
-            : before,
-        );
-      },
-      [scope, readKey, onActivities, invalidateReads],
-    ),
     filter,
     setFilter,
     loading: canRead && (loading || (!currentPage && !currentLoadError)),
@@ -1050,7 +1004,7 @@ export function useSessionArchive({
     dialogOpen: rename !== null || request !== null,
     overlays: (
       <>
-        {rename?.scope === scope ? (
+        {rename?.documentScope === documentScope ? (
           <SessionRenameDialog
             key={rename.sessionId}
             title={rename.title}
@@ -1060,7 +1014,7 @@ export function useSessionArchive({
             onClose={() => setRename(null)}
             onSubmit={async (title) => {
               if (await editSession(rename.sessionId, { title }))
-                if (currentScope.current === scope)
+                if (isCurrentDocument())
                   setRename((current) => (current === rename ? null : current));
             }}
           />

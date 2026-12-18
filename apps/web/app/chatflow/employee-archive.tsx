@@ -167,6 +167,7 @@ export function EmployeeArchiveDialog({
   onClose,
   entry,
   lifetime,
+  isCurrentAccount,
   onAuthenticationRequired,
   acceptSessionChangeReply,
 }: {
@@ -181,6 +182,7 @@ export function EmployeeArchiveDialog({
   onClose: () => void;
   entry?: '4.0';
   lifetime?: AbortSignal;
+  isCurrentAccount?: () => boolean;
   onAuthenticationRequired?: () => void;
   acceptSessionChangeReply?: ((reply: Response) => Response) | undefined;
 }) {
@@ -192,14 +194,18 @@ export function EmployeeArchiveDialog({
   const archive = useEmployeeArchive({
     workspace,
     headers,
+    isCurrentAccount,
     historyEnabled: tab === 'employees',
     onChanged: onEmployeeChanged,
     onAuthenticationRequired,
+    lifetime,
+    acceptSessionChangeReply,
   });
   const sessionArchive = useSessionArchive({
     listRoot,
     workspace,
     headers,
+    isCurrentAccount,
     onUpdated: onSessionUpdated,
     onActivities: onSessionActivities,
     enabled: tab === 'conversations',

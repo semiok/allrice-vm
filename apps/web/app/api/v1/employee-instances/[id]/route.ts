@@ -14,16 +14,26 @@ export async function GET(
 ) {
   try {
     const context = await getRequestContext(request);
-    if (!context) throw new DataAccessError('authentication_required');
+    const expectedSession = request.headers.get(
+      'x-allrice-expected-session-id',
+    );
+    if (
+      !context ||
+      (expectedSession !== null && expectedSession !== context.sessionId)
+    )
+      throw new DataAccessError('authentication_required');
     const workspaceId =
       new URL(request.url).searchParams.get('workspaceId') ??
       context.workspaceId;
-    return Response.json({
-      instance: await getEmployeeInstanceForHistory(
-        { ...context, workspaceId },
-        (await params).id,
-      ),
-    });
+    return Response.json(
+      {
+        instance: await getEmployeeInstanceForHistory(
+          { ...context, workspaceId },
+          (await params).id,
+        ),
+      },
+      { headers: { 'cache-control': 'private, no-store' } },
+    );
   } catch (error) {
     return employeeHubErrorResponse(error);
   }

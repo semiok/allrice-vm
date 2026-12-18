@@ -21,6 +21,11 @@ export async function GET(request: Request) {
       );
       if (expectedSession !== null && expectedSession !== context.sessionId)
         throw new DataAccessError('authentication_required');
+      const expectedViewer = request.headers.get(
+        'x-allrice-expected-viewer-id',
+      );
+      if (expectedViewer && expectedViewer !== context.actor.id)
+        throw new DataAccessError('authorization_denied');
       return Response.json(
         await listHistoricalEmployeeInstances(
           context,
