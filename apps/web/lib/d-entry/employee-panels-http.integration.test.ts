@@ -1503,18 +1503,24 @@ suite(
         | { entered(): void; released: Promise<void>; release(): void }
         | undefined;
       const holdCatalog = () => {
-        const entered = Promise.withResolvers<void>();
-        const released = Promise.withResolvers<void>();
+        let markEntered!: () => void;
+        let resolveRelease!: () => void;
+        const entered = new Promise<void>((resolve) => {
+          markEntered = resolve;
+        });
+        const released = new Promise<void>((resolve) => {
+          resolveRelease = resolve;
+        });
         const gate = {
-          entered: entered.resolve,
-          released: released.promise,
+          entered: markEntered,
+          released,
           release() {
             if (catalogGate === gate) catalogGate = undefined;
-            released.resolve();
+            resolveRelease();
           },
         };
         catalogGate = gate;
-        return { entered: entered.promise, release: gate.release };
+        return { entered, release: gate.release };
       };
       let checkingNewLogin = false;
       let newLoginChecked!: () => void;

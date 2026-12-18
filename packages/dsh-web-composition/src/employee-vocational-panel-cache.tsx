@@ -1,4 +1,7 @@
-import type { MeIndustryPackView } from '@allrice/contracts';
+import type {
+  MeIndustryPackView,
+  UpdateIndustryPackEmployeesResponse,
+} from '@allrice/contracts';
 import type { EmployeeWorkbenchQueryHub } from './employee-account-workbench';
 import {
   readVocationalCatalog,
@@ -101,6 +104,12 @@ type PanelReadAddress = {
   roster?: readonly string[];
 };
 
+type CachedPanelRead = PanelReadAddress & {
+  value: unknown;
+  receivedAt: number;
+  needsRefresh?: true;
+};
+
 type PanelRead = PanelReadAddress & {
   key: string;
   controller: AbortController;
@@ -136,13 +145,7 @@ export class VocationalPanelCache {
   readonly freshMs: number;
   readonly #lifetimeMs: number;
   readonly #queryHub?: EmployeeWorkbenchQueryHub;
-  #entries = new Map<
-    string,
-    PanelReadAddress & {
-      value: unknown;
-      receivedAt: number;
-    }
-  >();
+  #entries = new Map<string, CachedPanelRead>();
   #requests = new Set<PanelRead>();
   #listeners = new Set<() => void>();
   #denied = new Set<string>();
@@ -368,7 +371,9 @@ export class VocationalPanelCache {
 
   #freshEntry(key: string) {
     const entry = this.#entries.get(key);
-    return entry && Date.now() - entry.receivedAt < this.freshMs
+    return entry &&
+      !entry.needsRefresh &&
+      Date.now() - entry.receivedAt < this.freshMs
       ? entry
       : undefined;
   }
@@ -423,27 +428,32 @@ export class VocationalPanelCache {
     read: (active: AbortSignal) => Promise<readonly MeIndustryPackView[]>,
   ) {
     return this.load(scope, 'industry-packs', signal, read, {
-      project: (packs) => {
-        const value = packs.map((pack) => ({
-          ...pack,
-          employees: pack.employees.filter(({ instanceId }) =>
-            this.canReadEmployee(scope, instanceId),
-          ),
-        }));
-        return {
-          value,
-          roster: [
-            ...new Set(
-              value.flatMap(({ employees }) =>
-                employees.map(({ instanceId }) => instanceId),
-              ),
-            ),
-          ],
-        };
-      },
+      project: (packs) => this.#projectIndustryPacks(scope, packs),
       observe: (packs, producer) =>
         this.#observeIndustryPacks(scope, packs, producer),
     });
+  }
+
+  #projectIndustryPacks(
+    scope: VocationalSkillScope,
+    packs: readonly MeIndustryPackView[],
+  ) {
+    const value = packs.map((pack) => ({
+      ...pack,
+      employees: pack.employees.filter(({ instanceId }) =>
+        this.canReadEmployee(scope, instanceId),
+      ),
+    }));
+    return {
+      value,
+      roster: [
+        ...new Set(
+          value.flatMap(({ employees }) =>
+            employees.map(({ instanceId }) => instanceId),
+          ),
+        ),
+      ],
+    };
   }
 
   subscribeIndustry = (scope: VocationalSkillScope, listener: () => void) => {
@@ -470,14 +480,74 @@ export class VocationalPanelCache {
     this.#industryRefresh +
     (this.#industryViews.get(scopeKey(scope))?.revision ?? 0);
 
+  getIndustryPacks(scope: VocationalSkillScope) {
+    if (!scope.loginSessionId || this.blocked(scope)) return undefined;
+    const entry = this.#entries.get(readKey(scope, 'industry-packs'));
+    if (entry && Date.now() - entry.receivedAt < this.#lifetimeMs)
+      return entry.value as readonly MeIndustryPackView[];
+  }
+
   retainsIndustryPacks(
     scope: VocationalSkillScope,
     packs: readonly MeIndustryPackView[],
   ) {
-    return (
-      !this.blocked(scope) &&
-      this.#entries.get(readKey(scope, 'industry-packs'))?.value === packs
+    return this.getIndustryPacks(scope) === packs;
+  }
+
+  confirmIndustryEmployees(
+    scope: VocationalSkillScope,
+    revision: number,
+    result: UpdateIndustryPackEmployeesResponse,
+  ) {
+    const key = readKey(scope, 'industry-packs');
+    const entry = this.#entries.get(key);
+    const packs = this.getIndustryPacks(scope);
+    const target = packs?.find(({ packId }) => packId === result.packId);
+    if (
+      !entry ||
+      !packs ||
+      !target?.canManage ||
+      this.industryRevision(scope) !== revision
+    )
+      return false;
+
+    // Organization release and employee binding revisions advance separately.
+    // The current GET may have seen a later employee change or lost the employee.
+    const receiptEmployees = new Map(
+      result.employees.map((employee) => [employee.instanceId, employee]),
     );
+    const employees = target.employees.flatMap((current) => {
+      const receipt = receiptEmployees.get(current.instanceId);
+      if (!receipt) return [];
+      return [
+        (receipt.bindingRevision ?? 0) > (current.bindingRevision ?? 0)
+          ? receipt
+          : current,
+      ];
+    });
+    const projection = this.#projectIndustryPacks(
+      scope,
+      packs.map((pack) =>
+        pack === target && result.revision >= pack.revision
+          ? { ...pack, revision: result.revision, employees }
+          : pack,
+      ),
+    );
+    this.#entries.set(key, { ...entry, ...projection, needsRefresh: true });
+    const queryScope = this.#queryHub?.peekEmployeeScope(
+      scope.workspaceId,
+      scope.employeeInstanceId,
+      'vocational',
+    );
+    if (queryScope && !queryScope.signal.aborted)
+      void queryScope.setData(key, projection.value).catch(() => {});
+    this.#retireIndustryReads(
+      entry.workspace,
+      (candidate) => candidate !== key,
+      undefined,
+      entry.scope,
+    );
+    return true;
   }
 
   observeIndustryPacks(
@@ -492,11 +562,9 @@ export class VocationalPanelCache {
     current: readonly MeIndustryPackView[] | undefined,
     producer?: PanelRead,
   ) {
-    const workspace = workspaceKey(scope);
-    const matches = (entry: PanelReadAddress) =>
-      entry.resource === 'industry-packs' && entry.workspace === workspace;
     const next = new Map(current?.map((pack) => [pack.packId, pack]));
-    const isSuperseded = (entry: PanelReadAddress & { value: unknown }) => {
+    const isSuperseded = (key: string, entry: CachedPanelRead) => {
+      if (key === producer?.key) return false;
       if (!current) return true;
       const previous = entry.value as readonly MeIndustryPackView[];
       return previous.some((pack) => {
@@ -504,6 +572,8 @@ export class VocationalPanelCache {
         if (
           !update ||
           update.revision !== pack.revision ||
+          update.volumeHealth !== pack.volumeHealth ||
+          update.releaseDigest !== pack.releaseDigest ||
           (pack.canManage && !update.canManage)
         )
           return true;
@@ -521,12 +591,21 @@ export class VocationalPanelCache {
         });
       });
     };
+    this.#retireIndustryReads(workspaceKey(scope), isSuperseded, producer);
+  }
+
+  #retireIndustryReads(
+    workspace: string,
+    isSuperseded: (key: string, entry: CachedPanelRead) => boolean,
+    producer?: PanelRead,
+    refreshScope?: string,
+  ) {
+    const matches = (entry: PanelReadAddress) =>
+      entry.resource === 'industry-packs' && entry.workspace === workspace;
     const retired = new Set<string>();
-    // The endpoint describes the workspace, including entries keyed by
-    // other threads or employees. Leave the accepted producer in place.
+    if (refreshScope) retired.add(refreshScope);
     for (const [key, entry] of this.#entries) {
-      if (key === producer?.key || !matches(entry) || !isSuperseded(entry))
-        continue;
+      if (!matches(entry) || !isSuperseded(key, entry)) continue;
       this.#evictEntry(key, entry);
       retired.add(entry.scope);
     }
@@ -564,8 +643,10 @@ export class VocationalPanelCache {
   }
 
   async verifyOpening(scope: VocationalSkillScope, lifetime: AbortSignal) {
+    // Without an expected login there is no retained value to reveal. The
+    // mounted catalog uses its ordinary authenticated GET without caching.
+    if (!scope.loginSessionId) return;
     if (
-      !scope.loginSessionId ||
       this.hasFresh(scope, 'skills') ||
       this.#pendingRead(readKey(scope, 'skills'))
     ) {
@@ -915,7 +996,17 @@ export class VocationalPanelCache {
       return value;
     } catch (error) {
       if (!controller.signal.aborted) {
-        if (!request.discard && !panelReadRetryable(error)) {
+        // A shared industry reader may cancel this revalidation after seeing
+        // an opt-out. Its cancellation does not disqualify a confirmed view.
+        const cancelledIndustryRead =
+          resource === 'industry-packs' &&
+          error instanceof DOMException &&
+          error.name === 'AbortError';
+        if (
+          !request.discard &&
+          !cancelledIndustryRead &&
+          !panelReadRetryable(error)
+        ) {
           const hadIndustry =
             resource === 'industry-packs' && this.#entries.has(key);
           this.#evictEntry(key, request);

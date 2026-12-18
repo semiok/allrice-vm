@@ -258,10 +258,9 @@ export function bindEmployeeVocationalSkills(
     else signal?.addEventListener('abort', clearPrivateReads, { once: true });
   }
   const stopTrackingDirectory = workbench.subscribeDirectory(syncReadAuthority);
-  const stopTrackingIndustry = subscribeIndustryPackChanges(
-    () => cache.invalidate('industry-packs'),
-    workbench.signal,
-  );
+  const stopTrackingIndustry = subscribeIndustryPackChanges((source) => {
+    if (source !== cache) cache.invalidate('industry-packs');
+  }, workbench.signal);
   const stopObservingIndustry = observeIndustryPackReads((scope, packs) =>
     cache.observeIndustryPacks(scope, packs),
   );

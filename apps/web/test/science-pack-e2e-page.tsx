@@ -239,6 +239,7 @@ function ScienceVocationalAndMentionView() {
     scopeSignal: scopeController.signal,
     cache,
     refresh: refreshTick,
+    canManage: true,
   });
 
   useEffect(() => {

@@ -2918,13 +2918,181 @@ export function registerVocationalCatalogTests() {
           const confirmedWrites = writes.length;
 
           await select(/^行业能力 /);
-          await shelf
-            .getByText('暂无已发布的行业能力。', { exact: true })
-            .waitFor();
+          try {
+            await shelf
+              .getByText('暂无已发布的行业能力。', { exact: true })
+              .waitFor();
+          } catch (error) {
+            await writeFile(
+              join(out, 'failed-industry-empty.json'),
+              JSON.stringify(
+                { emptyIndustryReads, text: await shelf.innerText(), errors },
+                null,
+                2,
+              ),
+            );
+            throw error;
+          }
           expect(emptyIndustryReads).toBeGreaterThan(0);
           expect(
             await shelf.getByRole('tablist', { name: '行业能力包' }).count(),
           ).toBe(0);
+
+          // Hold the background GET so the PUT receipt alone must keep the
+          // live picker, focus and saved status in place.
+          industryPacks = installedIndustry.map((pack) => ({
+            ...pack,
+            canManage: true,
+          }));
+          const industryPut = `**/api/v1/me/industry-packs/${release.packId}/employees`;
+          let industryWrites = 0;
+          await page.route(industryPut, async (route) => {
+            expect(route.request().method()).toBe('PUT');
+            expect(route.request().postDataJSON()).toEqual({
+              workspaceId: target.workspaceId,
+              employeeIds: [target.employeeInstanceId],
+              enabled: false,
+              expectedRevision: installedIndustry[0]!.revision,
+            });
+            industryWrites++;
+            const updated = industryPacks[0]!;
+            const employees = updated.employees.map((employee) => ({
+              ...employee,
+              enabled: false,
+              optedOut: true,
+              bindingRevision: 1,
+              revokedAt: new Date().toISOString(),
+            }));
+            industryPacks = [{ ...updated, employees }];
+            return route.fulfill({
+              json: {
+                organizationId: target.organizationId,
+                workspaceId: target.workspaceId,
+                viewerId: target.personId,
+                packId: release.packId,
+                revision: updated.revision,
+                employees,
+              },
+            });
+          });
+          const publishIndustryChange = () =>
+            page.evaluate(() =>
+              window.dispatchEvent(new Event('allrice:industry-pack-changed')),
+            );
+          await publishIndustryChange();
+          const writablePicker = shelf.getByRole('region', {
+            name: '按员工启用',
+            exact: true,
+          });
+          const writableToggle = writablePicker.getByRole('button', {
+            name: /^按员工启用 /,
+          });
+          await writableToggle.click();
+          const employeeSwitch = writablePicker.getByRole('switch', {
+            name: '小 A',
+            exact: true,
+          });
+          expect(await employeeSwitch.getAttribute('aria-checked')).toBe(
+            'true',
+          );
+          const switchNode = await employeeSwitch.elementHandle();
+          const skeletonWatch = await shelf.evaluateHandle((element) => {
+            const selector = '[data-slot="vocational-catalog-skeleton"]';
+            let flashed = false;
+            const observer = new MutationObserver((mutations) => {
+              flashed ||= mutations.some(({ addedNodes }) =>
+                [...addedNodes].some(
+                  (node) =>
+                    node instanceof Element &&
+                    (node.matches(selector) || node.querySelector(selector)),
+                ),
+              );
+            });
+            observer.observe(element, { childList: true, subtree: true });
+            return { observer, flashed: () => flashed };
+          });
+          const afterIndustryWrite = Promise.withResolvers<void>();
+          pendingIndustry = afterIndustryWrite.promise;
+          try {
+            const revalidation = page.waitForResponse(
+              (response) =>
+                new URL(response.url()).pathname ===
+                '/api/v1/me/industry-packs',
+            );
+            const revalidationStarted = page.waitForRequest(
+              (request) =>
+                new URL(request.url()).pathname === '/api/v1/me/industry-packs',
+            );
+            await employeeSwitch.focus();
+            await employeeSwitch.press('Space');
+            await revalidationStarted;
+            await writablePicker
+              .getByRole('status', { name: '小 A · 已更新', exact: true })
+              .waitFor();
+            expect(industryWrites).toBe(1);
+            expect(await writableToggle.getAttribute('aria-expanded')).toBe(
+              'true',
+            );
+            expect(await employeeSwitch.getAttribute('aria-checked')).toBe(
+              'false',
+            );
+            expect(
+              await switchNode.evaluate(
+                (element) => element === element.ownerDocument.activeElement,
+              ),
+            ).toBe(true);
+            afterIndustryWrite.resolve();
+            const refreshedIndustry = await revalidation;
+            expect(refreshedIndustry.ok()).toBe(true);
+            await refreshedIndustry.finished();
+            await page.evaluate(
+              () =>
+                new Promise<void>((resolve) =>
+                  requestAnimationFrame(() =>
+                    requestAnimationFrame(() => resolve()),
+                  ),
+                ),
+            );
+            await writablePicker
+              .getByRole('status', { name: '小 A · 已更新', exact: true })
+              .waitFor();
+            expect(
+              await skeletonWatch.evaluate(({ flashed }) => flashed()),
+            ).toBe(false);
+          } catch (error) {
+            await writeFile(
+              join(out, 'failed-industry-write.txt'),
+              JSON.stringify(
+                { industryWrites, text: await shelf.innerText(), errors },
+                null,
+                2,
+              ),
+            );
+            throw error;
+          } finally {
+            pendingIndustry = undefined;
+            afterIndustryWrite.resolve();
+            await skeletonWatch.evaluate(({ observer }) =>
+              observer.disconnect(),
+            );
+            await skeletonWatch.dispose();
+            await switchNode.dispose();
+            await page.unroute(industryPut);
+          }
+          industryPacks = [];
+          const withdrawnIndustry = Promise.withResolvers<void>();
+          pendingIndustry = withdrawnIndustry.promise;
+          try {
+            await publishIndustryChange();
+            await shelf
+              .getByRole('status', { name: '正在读取行业解决方案' })
+              .waitFor();
+            expect(await shelf.getByRole('article').count()).toBe(0);
+          } finally {
+            pendingIndustry = undefined;
+            withdrawnIndustry.resolve();
+          }
+
           await select(/^通用技能 /);
           await page.setViewportSize({ width: 390, height: 844 });
           await add.click();

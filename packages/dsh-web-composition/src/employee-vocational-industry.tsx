@@ -27,7 +27,7 @@ import {
 } from 'react';
 import {
   invalidateIndustryPackCache,
-  readScopedIndustryPacks,
+  readVocationalIndustryPacks,
   updateMeIndustryPackEmployees,
 } from './employee-science-pack-http';
 import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
@@ -456,25 +456,21 @@ export function useVocationalIndustryPacks({
   const refreshRevision = useSyncExternalStore(subscribe, () =>
     cache.industryRefreshRevision(scope),
   );
+  // Keep mounted controls on the confirmed cache value through revalidation.
+  // Eviction removes their snapshot without waiting for a React state update.
+  const cachedPacks = useSyncExternalStore(subscribe, () =>
+    cache.getIndustryPacks(scope),
+  );
   const [view, setView] = useState<{
+    scope: VocationalSkillScope;
     revision: number;
     packs?: readonly MeIndustryPackView[];
     failed?: 'retry' | 'error';
-  }>(() => ({
-    revision,
-    packs: cache.get<readonly MeIndustryPackView[]>(scope, 'industry-packs'),
-  }));
-  // A mounted copy must still match the retained projection. Capacity eviction
-  // can drop its entry before a later read has a chance to compare the two.
-  const retained = useSyncExternalStore(
-    subscribe,
-    () =>
-      !scope.loginSessionId ||
-      !view.packs ||
-      cache.retainsIndustryPacks(scope, view.packs),
-  );
-  const current = retained && view.revision === revision ? view : undefined;
-  const rawPacks = current?.packs ?? noIndustryPacks;
+  }>();
+  const current =
+    view?.scope === scope && view.revision === revision ? view : undefined;
+  const packs = scope.loginSessionId ? cachedPacks : current?.packs;
+  const rawPacks = packs ?? noIndustryPacks;
   const failed = current?.failed;
   const [saving, setSaving] = useState(false);
 
@@ -487,24 +483,22 @@ export function useVocationalIndustryPacks({
       cache.industryRefreshRevision(scope) !== refreshRevision ||
       cache.blocked(scope);
     setView((previous) =>
-      previous.revision === revision && previous.failed
+      previous?.scope === scope &&
+      previous.revision === revision &&
+      previous.failed
         ? { ...previous, failed: undefined }
         : previous,
     );
     void cache
-      .loadIndustryPacks(scope, signal, async (active) => {
-        // The panel records accepted reads with their producing request. The
-        // separate mention and guide reads publish through the shared observer.
-        const response = await readScopedIndustryPacks(scope, active, {
-          bypassCache: true,
-          publish: false,
-        });
-        return response.packs;
-      })
+      .loadIndustryPacks(scope, signal, (active) =>
+        readVocationalIndustryPacks(scope, active),
+      )
       .then(
         (packs) => {
           if (!superseded() && cache.industryRevision(scope) === revision)
-            setView({ revision, packs });
+            setView(
+              scope.loginSessionId ? undefined : { scope, revision, packs },
+            );
         },
         (error) => {
           if (superseded()) return;
@@ -514,9 +508,12 @@ export function useVocationalIndustryPacks({
           if (!retryable) invalidateIndustryPackCache();
           const failedRevision = cache.industryRevision(scope);
           setView((previous) => ({
+            scope,
             revision: failedRevision,
             packs:
-              retryable && previous.revision === failedRevision
+              retryable &&
+              previous?.scope === scope &&
+              previous.revision === failedRevision
                 ? previous.packs
                 : undefined,
             failed: retryable ? 'retry' : 'error',
@@ -552,7 +549,12 @@ export function useVocationalIndustryPacks({
       receipt?: EmployeeBindingReceipt,
     ): Promise<boolean> => {
       const target = rawPacks.find((pack) => pack.packId === packageId);
-      if (!canManage || !target?.canManage || !projectionCurrent())
+      if (
+        !employeeIds.length ||
+        !canManage ||
+        !target?.canManage ||
+        !projectionCurrent()
+      )
         return false;
       setSaving(true);
       try {
@@ -565,6 +567,12 @@ export function useVocationalIndustryPacks({
             expectedRevision: target.revision,
           },
           scopeSignal,
+          {
+            source: cache,
+            apply: (result) =>
+              !scopeSignal.aborted &&
+              cache.confirmIndustryEmployees(scope, revision, result),
+          },
         );
         if (scopeSignal.aborted) return false;
         for (const id of employeeIds) receipt?.(id);
@@ -605,7 +613,7 @@ export function useVocationalIndustryPacks({
 
   return {
     packages,
-    loading: current?.packs === undefined && !failed,
+    loading: packs === undefined && !failed,
     failed,
     saving,
     retry,

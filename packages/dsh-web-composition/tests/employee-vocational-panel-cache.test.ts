@@ -15,6 +15,9 @@ import {
   observeIndustryPackReads,
   peekCachedIndustryPacks,
   readScopedIndustryPacks,
+  readVocationalIndustryPacks,
+  sciencePackScopeKey,
+  subscribeIndustryPackChanges,
   switchIndustryPackScope,
   updateMeIndustryPackEmployees,
 } from '../src/employee-science-pack-http';
@@ -120,6 +123,26 @@ it('uses HEAD for a fresh reopen and one current-cookie GET for a stale reopen',
   } finally {
     vi.useRealTimers();
   }
+});
+
+it('uses an uncached GET when there is no expected login for the opening', async () => {
+  const cache = new VocationalPanelCache();
+  const withoutLogin = { ...openingScope, loginSessionId: undefined };
+  const fetcher = vi.fn<typeof fetch>(async () => openingCatalog(true));
+  vi.stubGlobal('fetch', fetcher);
+  await cache.verifyOpening(withoutLogin, signal);
+  expect(fetcher).not.toHaveBeenCalled();
+  await cache.loadCatalog(withoutLogin, signal);
+  await cache.loadCatalog(withoutLogin, signal);
+  expect(fetcher.mock.calls).toHaveLength(2);
+  for (const [, init] of fetcher.mock.calls) {
+    expect(init?.method ?? 'GET').toBe('GET');
+    expect(
+      new Headers(init?.headers).has('x-allrice-expected-session-id'),
+    ).toBe(false);
+  }
+  expect(cache.hasReads(withoutLogin)).toBe(false);
+  expect(cache.get(withoutLogin, 'skills')).toBeUndefined();
 });
 
 it('requires its own HEAD when a catalog prefetch is already pending and drops it on 401', async () => {
@@ -732,6 +755,259 @@ it.each([403, 404, 200])(
   },
 );
 
+it.each([
+  { volumeHealth: 'degraded_missing_disk' as const },
+  { releaseDigest: `sha256:${'b'.repeat(64)}` },
+])(
+  'retires retained industry packs when external metadata changes (%j)',
+  async (change) => {
+    const cache = new VocationalPanelCache();
+    const packs = sciencePackPayload(openingScope, [
+      openingScope.employeeInstanceId,
+    ]).packs;
+    await cache.loadIndustryPacks(openingScope, signal, async () => packs);
+    cache.observeIndustryPacks(
+      openingScope,
+      packs.map((pack) => ({ ...pack, ...change })),
+    );
+    expect(cache.getIndustryPacks(openingScope)).toBeUndefined();
+  },
+);
+
+it('keeps an authenticated vocational read when the mention scope changes', async () => {
+  const s = {
+    ...openingScope,
+    organizationId: '00000000-0000-4000-8000-000000000201',
+    workspaceId: '00000000-0000-4000-8000-000000000202',
+    personId: '00000000-0000-4000-8000-000000000203',
+  };
+  const payload = sciencePackPayload(s, [s.employeeInstanceId]);
+  const pending = Promise.withResolvers<Response>();
+  const fetcher = vi.fn(() => pending.promise);
+  vi.stubGlobal('fetch', fetcher);
+  const read = readVocationalIndustryPacks(s, signal);
+  expect(fetcher).toHaveBeenCalledOnce();
+  switchIndustryPackScope(null);
+  pending.resolve(Response.json(payload));
+  await expect(read).resolves.toEqual(payload.packs);
+});
+
+it('evicts a withdrawn mention mirror while another employee is still prefetching', async () => {
+  const first = {
+    ...openingScope,
+    organizationId: '00000000-0000-4000-8000-000000000201',
+    workspaceId: '00000000-0000-4000-8000-000000000202',
+    personId: '00000000-0000-4000-8000-000000000203',
+  };
+  const second = {
+    ...first,
+    employeeInstanceId: '00000000-0000-4000-8000-000000000204',
+  };
+  const { hub, controller } = createTestQueryHub(first);
+  const stop = bindSciencePackQueryHub(hub);
+  const payload = sciencePackPayload(first, [
+    first.employeeInstanceId,
+    second.employeeInstanceId,
+  ]);
+  const current = payload.packs.map((pack) => ({
+    ...pack,
+    employees: pack.employees.map((employee) =>
+      employee.instanceId === first.employeeInstanceId
+        ? { ...employee, enabled: false, optedOut: true, bindingRevision: 2 }
+        : employee,
+    ),
+  }));
+  const late = Promise.withResolvers<Response>();
+  vi.stubGlobal(
+    'fetch',
+    vi
+      .fn<typeof fetch>()
+      .mockResolvedValueOnce(Response.json(payload))
+      .mockReturnValueOnce(late.promise)
+      .mockResolvedValueOnce(Response.json({ ...payload, packs: current })),
+  );
+  try {
+    await readScopedIndustryPacks(first, signal);
+    const queryScope = hub.openWorkspaceScope(
+      first.workspaceId,
+      'industry-packs',
+    );
+    expect(queryScope?.getData('industry-packs')).toMatchObject({
+      scope: sciencePackScopeKey(first),
+    });
+    const prefetch = readScopedIndustryPacks(second, signal);
+    const discarded = expect(prefetch).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await expect(readVocationalIndustryPacks(second, signal)).resolves.toEqual(
+      current,
+    );
+    expect(queryScope?.getData('industry-packs')).toBeUndefined();
+    switchIndustryPackScope(sciencePackScopeKey(first));
+    expect(peekCachedIndustryPacks(first, true)).toBeUndefined();
+    late.resolve(Response.json(payload));
+    await discarded;
+  } finally {
+    late.resolve(Response.json(payload));
+    stop();
+    controller.abort();
+  }
+});
+
+it('keeps the later employee revocation when an earlier enable receipt is released', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const s = {
+    ...openingScope,
+    organizationId: '00000000-0000-4000-8000-000000000201',
+    workspaceId: '00000000-0000-4000-8000-000000000202',
+    personId: '00000000-0000-4000-8000-000000000203',
+  };
+  const colleague = '00000000-0000-4000-8000-000000000204';
+  const { packs, ...identity } = sciencePackPayload(s, [
+    s.employeeInstanceId,
+    colleague,
+  ]);
+  const pack = packs[0]!;
+  const enabled = { ...pack.employees[0]!, bindingRevision: 2 };
+  const revoked = {
+    ...enabled,
+    enabled: false,
+    optedOut: true,
+    bindingRevision: 3,
+  };
+  const receipt = {
+    ...identity,
+    packId: pack.packId,
+    revision: pack.revision,
+    employees: [enabled, pack.employees[1]!],
+  };
+  const late = Promise.withResolvers<Response>();
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(() => late.promise),
+  );
+  const cache = new VocationalPanelCache();
+  await cache.loadIndustryPacks(s, signal, async () => packs);
+  const viewRevision = cache.industryRevision(s);
+  const written = updateMeIndustryPackEmployees(
+    s,
+    pack.packId,
+    { employeeIds: [s.employeeInstanceId], enabled: true },
+    signal,
+    {
+      source: cache,
+      apply: (result) =>
+        cache.confirmIndustryEmployees(s, viewRevision, result),
+    },
+  );
+  vi.setSystemTime(Date.now() + cache.freshMs + 1);
+  await cache.loadIndustryPacks(s, signal, async () => [
+    { ...pack, employees: [revoked] },
+  ]);
+  expect(cache.industryRevision(s)).toBe(viewRevision);
+  late.resolve(Response.json(receipt));
+  await written;
+  expect(cache.getIndustryPacks(s)?.[0]?.employees).toEqual([revoked]);
+});
+
+it('publishes the committed industry receipt in the source thread while evicting older siblings', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const win = new EventTarget();
+  vi.stubGlobal('window', win);
+  const home = {
+    ...openingScope,
+    organizationId: '00000000-0000-4000-8000-000000000201',
+    workspaceId: '00000000-0000-4000-8000-000000000202',
+    personId: '00000000-0000-4000-8000-000000000203',
+  };
+  const other = { ...home, threadId: 'other-thread' };
+  const cache = new VocationalPanelCache();
+  const { packs, ...identity } = sciencePackPayload(home, [
+    home.employeeInstanceId,
+  ]);
+  const prior = packs[0]!;
+  const receipt = {
+    ...identity,
+    packId: prior.packId,
+    revision: prior.revision,
+    employees: prior.employees.map((employee) => ({
+      ...employee,
+      enabled: false,
+      optedOut: true,
+      bindingRevision: 2,
+    })),
+  };
+  const reader = async () => packs;
+  const pending = Promise.withResolvers<typeof packs>();
+  const snapshots: (boolean | undefined)[] = [];
+  const stopView = cache.subscribeIndustry(home, () => {
+    snapshots.push(cache.getIndustryPacks(home)?.[0]?.employees[0]?.enabled);
+  });
+  const stop = subscribeIndustryPackChanges((source) => {
+    if (source !== cache) cache.invalidate('industry-packs');
+  });
+  try {
+    await cache.loadIndustryPacks(home, signal, reader);
+    await cache.loadIndustryPacks(other, signal, reader);
+    vi.setSystemTime(Date.now() + cache.freshMs + 1);
+    const started = Promise.withResolvers<void>();
+    const staleRead = cache.loadIndustryPacks(other, signal, () => {
+      started.resolve();
+      return pending.promise;
+    });
+    const discarded = expect(staleRead).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await started.promise;
+    snapshots.length = 0;
+    const revision = cache.industryRevision(home);
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json(receipt)),
+    );
+    await updateMeIndustryPackEmployees(
+      home,
+      receipt.packId,
+      { employeeIds: [home.employeeInstanceId], enabled: false },
+      signal,
+      {
+        source: cache,
+        apply: (value) => cache.confirmIndustryEmployees(home, revision, value),
+      },
+    );
+    expect(snapshots).toEqual([false]);
+    expect(cache.getIndustryPacks(other)).toBeUndefined();
+    expect(cache.hasFresh(home, 'industry-packs')).toBe(false);
+    pending.resolve(packs);
+    await discarded;
+    expect(cache.getIndustryPacks(other)).toBeUndefined();
+
+    await expect(
+      cache.loadIndustryPacks(home, signal, async () => {
+        throw new DOMException('Another read saw the opt-out', 'AbortError');
+      }),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    expect(cache.getIndustryPacks(home)?.[0]?.employees).toEqual(
+      receipt.employees,
+    );
+    const checked = vi.fn(async () => [
+      { ...prior, employees: receipt.employees },
+    ]);
+    await cache.loadIndustryPacks(home, signal, checked);
+    expect(checked).toHaveBeenCalledOnce();
+    expect(snapshots).toEqual([false, false]);
+    win.dispatchEvent(
+      new CustomEvent(industryPackChangedEvent, { detail: { source: cache } }),
+    );
+    expect(cache.getIndustryPacks(home)).toBeUndefined();
+    expect(cache.confirmIndustryEmployees(home, revision, receipt)).toBe(false);
+  } finally {
+    pending.resolve(packs);
+    stopView();
+    stop();
+  }
+});
+
 it.each(['fresh', 'in flight'])(
   'retires the first thread (%s) when the second thread confirms industry withdrawal',
   async (firstRead) => {
@@ -755,13 +1031,9 @@ it.each(['fresh', 'in flight'])(
     const late = Promise.withResolvers<typeof payload.packs>();
     const stopFirst = cache.subscribeIndustry(first, () => {});
     const stopSecond = cache.subscribeIndustry(second, () => {});
-    const reader = vi.fn(async (active: AbortSignal) => {
-      const response = await readScopedIndustryPacks(second, active, {
-        bypassCache: true,
-        publish: false,
-      });
-      return response.packs;
-    });
+    const reader = vi.fn((active: AbortSignal) =>
+      readVocationalIndustryPacks(second, active),
+    );
     const fetcher = vi.fn(async () => Response.json({ ...payload, packs: [] }));
     vi.stubGlobal('fetch', fetcher);
     try {
