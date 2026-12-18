@@ -728,6 +728,7 @@ describe('science-review-board-http handlers', () => {
     );
     expect(packOff.status).toBe(403);
     expect(packOff.headers.get('x-allrice-panel-access-loss')).toBe('employee');
+    expect(packOff.headers.get('x-allrice-science-pack-disabled')).toBe('1');
 
     // Checksum mismatch returns 409
     expect(

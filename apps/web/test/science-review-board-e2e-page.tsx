@@ -29,6 +29,8 @@ import {
   createScienceReviewBoardCache,
   type RevisionDraftClientResponse,
 } from '../../../packages/dsh-web-composition/src/employee-science-review-board-client';
+import { scienceFeature } from '../../../packages/dsh-web-composition/src/workbench-features/contributions';
+import { createWorkbenchFeatureHost } from '../../../packages/dsh-web-composition/src/workbench-features/scope';
 
 type HarnessBootstrap = {
   organizationId: string;
@@ -223,6 +225,7 @@ function bindPackPane(
     replace(): void;
     own(dispose: () => void): void;
   },
+  useWorkbenchFeature = false,
 ) {
   const bootstrap = readBootstrap();
   const sessionId = 'science-pane';
@@ -235,11 +238,13 @@ function bindPackPane(
   const view = {
     signal,
     root: {
+      signal,
       target: {
         organizationId: bootstrap.organizationId,
         workspaceId: bootstrap.workspaceId,
         personId: bootstrap.viewerId,
-        employeeInstanceId: bootstrap.employees[actions ? 0 : 1]!.id,
+        employeeInstanceId:
+          bootstrap.employees[actions || useWorkbenchFeature ? 0 : 1]!.id,
         threadId: bootstrap.threadId,
         nativeSessionId: sessionId,
       },
@@ -247,6 +252,12 @@ function bindPackPane(
   };
   let Pane!: ComponentType<Record<string, unknown>>;
   let openResource: (id: string) => void = () => {};
+  let readMention:
+    | ((
+        session: { sessionId: string },
+        request: { query: string; signal: AbortSignal },
+      ) => Promise<{ name: string }[]>)
+    | undefined;
   const documentQueries = createWorkbenchQueryDocument(
     {
       documentGeneration: loginSessionId,
@@ -255,8 +266,13 @@ function bindPackPane(
     },
     signal,
   );
+  const queryHub = {
+    document: documentQueries,
+    openWorkspaceScope: (workspaceId: string, moduleId: string) =>
+      documentQueries.openWorkspaceScope({ workspaceId, moduleId }, signal),
+  };
   const services = new Map<string, unknown>([
-    ['allriceWorkbenchQueries', { document: documentQueries }],
+    ['allriceWorkbenchQueries', queryHub],
   ]);
   const native = {
     get: (key: string) => services.get(key),
@@ -270,6 +286,18 @@ function bindPackPane(
       openResource: (id: string) => openResource(id),
     },
     sessions: { binding: () => undefined },
+    inputTriggers: {
+      registerSource(source: { candidates: NonNullable<typeof readMention> }) {
+        readMention = source.candidates;
+        return () => {};
+      },
+    },
+    layout: {
+      panelInfo: {
+        getSnapshot: () => ({ activePanelId: null }),
+        subscribe: () => () => {},
+      },
+    },
     remote: {
       session: {
         page: async () => ({
@@ -323,18 +351,47 @@ function bindPackPane(
       },
     },
   };
-  bindEmployeeScienceReviewBoard(
-    native as never,
-    {
+  const port = {
+    signal,
+    loginSessionId,
+    accountId: loginSessionId,
+    principal: {
+      organizationId: bootstrap.organizationId,
+      personId: bootstrap.viewerId,
+    },
+    subscribeDirectory(listener: () => void) {
+      directoryListeners.add(listener);
+      return () => directoryListeners.delete(listener);
+    },
+  };
+  const selection = { getSnapshot: () => view, subscribe: () => () => {} };
+  let featureHost: ReturnType<typeof createWorkbenchFeatureHost> | undefined;
+  if (useWorkbenchFeature) {
+    const workspace = {
+      organizationId: bootstrap.organizationId,
+      workspaceId: bootstrap.workspaceId,
+      viewerId: bootstrap.viewerId,
+      writable: true,
+      employees: bootstrap.employees.map(({ id, name }) => ({
+        id,
+        currentVersion: { id, manifest: { name } },
+      })),
+    };
+    featureHost = createWorkbenchFeatureHost({
+      native: native as never,
+      port: { ...port, getDirectory: () => ({ workspace }) } as never,
       signal,
+      selection: selection as never,
+      queryDocument: documentQueries,
+      draft: () => undefined,
+    });
+    featureHost.mount(scienceFeature, {
+      queryHub: queryHub as never,
       loginSessionId,
-      subscribeDirectory: (listener: () => void) => {
-        directoryListeners.add(listener);
-        return () => directoryListeners.delete(listener);
-      },
-    } as never,
-    { getSnapshot: () => view, subscribe: () => () => {} } as never,
-  );
+    });
+  } else {
+    bindEmployeeScienceReviewBoard(native as never, port, selection as never);
+  }
   authorityScenario?.own(() => {
     lifetime.abort();
     for (const dispose of disposers.reverse()) dispose();
@@ -452,10 +509,51 @@ function bindPackPane(
     };
   }
   return function PackPane() {
+    const host = featureHost;
     const [visible, setVisible] = useState(authorityScenario?.visible ?? true);
+    const [inspected, setInspected] = useState<(() => void) | null>(null);
+    const [candidateNames, setCandidateNames] = useState<string[]>();
     return (
       <>
         <Button onClick={() => setVisible(!visible)}>切换侧栏</Button>
+        {host && (
+          <>
+            <Button
+              onClick={() => {
+                const close = host.inspectEmployee(view.root.target);
+                setInspected(() => close);
+              }}
+            >
+              打开测试员工详情
+            </Button>
+            {inspected && (
+              <dialog open>
+                <Button
+                  onClick={() => {
+                    inspected();
+                    setInspected(null);
+                  }}
+                >
+                  关闭测试员工详情
+                </Button>
+              </dialog>
+            )}
+            <Button
+              onClick={async () => {
+                const candidates = await readMention?.(
+                  { sessionId },
+                  { query: '', signal },
+                );
+                setCandidateNames(candidates?.map(({ name }) => name) ?? []);
+              }}
+            >
+              读取科研提及
+            </Button>
+            {candidateNames && (
+              <output>科研提及：{candidateNames.join('、') || '无'}</output>
+            )}
+          </>
+        )}
         {authorityScenario && (
           <>
             <Button onClick={authorityScenario.replace}>切换测试登录</Button>
@@ -511,13 +609,15 @@ if (mount && location.search === '?pack-authority') {
   const App =
     location.search === '?pack-slot'
       ? bindPackPane()
-      : location.search === '?pack-actions'
-        ? bindPackPane('pending')
-        : location.search === '?formal-actions'
-          ? bindPackPane('formal')
-          : location.search === '?ordinary-actions'
-            ? bindPackPane('ordinary')
-            : ScienceReviewBoardE2EApp;
+      : location.search === '?pack-feature'
+        ? bindPackPane(false, undefined, true)
+        : location.search === '?pack-actions'
+          ? bindPackPane('pending')
+          : location.search === '?formal-actions'
+            ? bindPackPane('formal')
+            : location.search === '?ordinary-actions'
+              ? bindPackPane('ordinary')
+              : ScienceReviewBoardE2EApp;
   createRoot(mount).render(
     <StrictMode>
       <App />

@@ -28,12 +28,12 @@ export const scienceFeature: WorkbenchFeature<{
   id: 'science',
   activeViews: ['conversation'],
   mount(scope) {
-    const { native, signal, selection, ports } = scope;
+    const { native, signal, retainedSelection, ports } = scope;
     const dispose = bindSciencePackQueryHub(ports.queryHub);
     const reads = {
       signal,
       loginSessionId: ports.loginSessionId,
-      queryReadAuthority: () => scope.current()?.signal,
+      queryReadAuthority: scope.queryReadAuthority,
       getDirectory: () => {
         const workspace = scope.workspace();
         return workspace ? { workspace } : null;
@@ -41,8 +41,8 @@ export const scienceFeature: WorkbenchFeature<{
       subscribeDirectory: scope.subscribe,
       isVisible: () => Boolean(scope.current()),
     };
-    bindEmployeeScienceMention(native, reads, selection);
-    bindEmployeeScienceReviewBoard(native, reads, selection);
+    bindEmployeeScienceMention(native, reads, retainedSelection);
+    bindEmployeeScienceReviewBoard(native, reads, retainedSelection);
     return dispose;
   },
 };

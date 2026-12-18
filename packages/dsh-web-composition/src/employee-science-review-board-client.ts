@@ -4,6 +4,7 @@ import {
   ScienceAnnotationAnchorSchema,
   ScienceCitationVerdictSchema,
   ScienceManifestTypeSchema,
+  scienceReviewPackDisabledHeader,
   TimestampSchema,
   UuidSchema,
   type ScienceAnnotationAnchor,
@@ -657,7 +658,13 @@ export function createScienceReviewBoardCache() {
     scopeKey: ScienceReviewBoardScopeKey,
     grant: AbortSignal,
   ) {
-    const accessLoss = response.headers.get('x-allrice-panel-access-loss');
+    const panelAccessLoss = response.headers.get('x-allrice-panel-access-loss');
+    const accessLoss =
+      response.status === 403 &&
+      panelAccessLoss === 'employee' &&
+      response.headers.get(scienceReviewPackDisabledHeader) === '1'
+        ? 'pack'
+        : panelAccessLoss;
     const denied =
       response.status === 401 || response.status === 403 || accessLoss !== null;
     if (response.ok && !denied) return;

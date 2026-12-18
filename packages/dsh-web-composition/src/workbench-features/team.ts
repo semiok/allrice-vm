@@ -142,6 +142,8 @@ export const teamFeature: WorkbenchFeature<TeamPorts> = {
         },
         active,
         {
+          selection,
+          isDenied: scope.isDenied,
           subscribe: port.subscribeDirectory,
           getSnapshot: port.getDirectory,
           canShow: canShowDelegation,

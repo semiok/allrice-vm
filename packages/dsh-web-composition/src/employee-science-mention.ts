@@ -410,7 +410,12 @@ export function bindEmployeeScienceMention(
         bypassCache,
         ...(bypassCache && { authorizationAttempt: signal }),
       });
-      if (attempt.aborted) return undefined;
+      if (
+        attempt.aborted ||
+        workbench.isVisible?.() === false ||
+        selection.getSnapshot() !== view
+      )
+        return undefined;
       return findEnabledPackForEmployee(
         response.packs,
         scope.employeeInstanceId,

@@ -59,6 +59,10 @@ export type FeatureScope<Ports> = Readonly<{
   isVisible(): boolean;
   subscribe(listener: () => void): Dispose;
   selection: EmployeeAccountSelection;
+  /** Rendering may retain the authorized panel underneath an employee dialog. */
+  retainedSelection: EmployeeAccountSelection;
+  queryReadAuthority(): AbortSignal;
+  isDenied(target: EmployeeLocator): boolean;
   employees: ReadonlyEmployeeDirectory;
   workspace: () =>
     | NonNullable<ReturnType<FeatureHostPort['getDirectory']>>['workspace']
@@ -100,6 +104,10 @@ export function createWorkbenchFeatureHost({
   draft(): EmployeeLocator | undefined;
 }) {
   const listeners = new Set<() => void>();
+  const subscribe = (listener: () => void) => {
+    listeners.add(listener);
+    return () => listeners.delete(listener);
+  };
   let inspection: EmployeeLocator | undefined;
   let boundary:
     | {
@@ -158,20 +166,41 @@ export function createWorkbenchFeatureHost({
             })
           : [];
       },
-      subscribe: (listener) => port.subscribeDirectory(listener),
+      subscribe,
     });
 
-  function viewKind(): WorkbenchView {
+  function panelKind(): Exclude<WorkbenchView, 'employee-detail'> {
     const panel = native.layout.panelInfo.getSnapshot().activePanelId;
-    return inspection
-      ? 'employee-detail'
-      : panel === 'allrice-new-session-draft'
-        ? 'draft'
-        : panel === 'schedules'
-          ? 'automation'
-          : panel === null
-            ? 'conversation'
-            : 'plugin';
+    return panel === 'allrice-new-session-draft'
+      ? 'draft'
+      : panel === 'schedules'
+        ? 'automation'
+        : panel === null
+          ? 'conversation'
+          : 'plugin';
+  }
+
+  function viewKind(): WorkbenchView {
+    return inspection ? 'employee-detail' : panelKind();
+  }
+
+  function selectionFor(isAvailable: () => boolean): EmployeeAccountSelection {
+    return {
+      getSnapshot() {
+        if (!isAvailable() || !workspace()) return null;
+        const host = port.sessionDisplayAuthority?.();
+        const view = selection.getSnapshot();
+        return view &&
+          !view.signal.aborted &&
+          !view.root.signal.aborted &&
+          !queryDocument.isDenied(view.root.target) &&
+          (!host ||
+            (host.login === port.loginSessionId && !host.signal.aborted))
+          ? view
+          : null;
+      },
+      subscribe,
+    };
   }
 
   function readView() {
@@ -309,22 +338,6 @@ export function createWorkbenchFeatureHost({
       const isVisible = () =>
         !signal.aborted && feature.activeViews.includes(viewKind());
       const visible = () => (isVisible() ? current() : undefined);
-      const subscribe = (listener: () => void) => {
-        listeners.add(listener);
-        return () => listeners.delete(listener);
-      };
-      const focused: EmployeeAccountSelection = {
-        getSnapshot() {
-          if (!isVisible() || !workspace()) return null;
-          const view = selection.getSnapshot();
-          return view &&
-            !queryDocument.isDenied(view.root.target) &&
-            !view.signal.aborted
-            ? view
-            : null;
-        },
-        subscribe,
-      };
       if (!signal.aborted)
         dispose.push(
           feature.mount({
@@ -333,7 +346,13 @@ export function createWorkbenchFeatureHost({
             current: visible,
             isVisible,
             subscribe,
-            selection: focused,
+            selection: selectionFor(isVisible),
+            retainedSelection: selectionFor(
+              () =>
+                !signal.aborted && feature.activeViews.includes(panelKind()),
+            ),
+            queryReadAuthority: () => port.queryReadAuthority?.() ?? signal,
+            isDenied: (target) => queryDocument.isDenied(target),
             employees,
             workspace,
             ports,

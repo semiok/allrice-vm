@@ -187,6 +187,14 @@ export function invalidateIndustryPackCache() {
   }
 }
 
+export function evictIndustryPacksForScope(scope: SciencePackClientScope) {
+  if (currentScope === sciencePackScopeKey(scope))
+    switchIndustryPackScope(null);
+  const queryScope = openIndustryPackQueryScope(scope);
+  if (queryScope && !queryScope.signal.aborted)
+    void queryScope.evict('industry-packs').catch(() => {});
+}
+
 export function peekCachedIndustryPacks(
   scope: SciencePackClientScope,
   allowStale = false,

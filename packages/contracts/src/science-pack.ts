@@ -12,6 +12,8 @@ import {
 
 export const MATERIALS_SCIENCE_PACK_ID = 'allrice.materials-science' as const;
 export const MATERIALS_SCIENCE_PACK_VERSION = '1.1.0' as const;
+export const scienceReviewPackDisabledHeader =
+  'x-allrice-science-pack-disabled';
 
 export const IndustryPackIdSchema = z.enum([MATERIALS_SCIENCE_PACK_ID]);
 export type IndustryPackId = z.infer<typeof IndustryPackIdSchema>;

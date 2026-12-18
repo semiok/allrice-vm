@@ -1940,6 +1940,87 @@ integration(
       }
     });
 
+    it('keeps an anchored draft under employee details and drops the pack on board workspace denial', async () => {
+      const packs = await listMeIndustryPacks(
+        memberUser.context,
+        memberUser.workspaceId,
+        {},
+        fixture.db,
+      );
+      const page = await browser.newPage();
+      const reads: string[] = [];
+      page.on('request', (request) => {
+        const { pathname } = new URL(request.url());
+        if (
+          pathname.includes('/industry-packs') ||
+          pathname.includes('/science/')
+        )
+          reads.push(pathname);
+      });
+      try {
+        await page.context().addCookies([
+          {
+            name: 'fixture_session',
+            value: memberUser.session.token,
+            url: origin,
+          },
+        ]);
+        await page.route('**/api/v1/me/industry-packs?*', (route) =>
+          route.fulfill({ json: packs }),
+        );
+        await page.goto(`${origin}/?pack-feature`);
+        await page.getByRole('heading', { name: '科研评审板' }).waitFor();
+        await page.getByRole('button', { name: '坐标表单' }).click();
+        const form = page.getByRole('region', { name: '新建锚定批注表单' });
+        await form
+          .getByRole('textbox', { name: '修订意见内容' })
+          .fill('暂存对这张原图的批注');
+        const values = () =>
+          form
+            .locator('input')
+            .evaluateAll((inputs) =>
+              inputs.map((input) => (input as HTMLInputElement).value),
+            );
+        const original = await values();
+        expect(original).toContain('暂存对这张原图的批注');
+        const mentions = page.getByRole('button', { name: '读取科研提及' });
+        await mentions.click();
+        await page.getByText('科研提及：材料科研', { exact: true }).waitFor();
+
+        const beforeDialog = reads.slice();
+        await page.getByRole('button', { name: '打开测试员工详情' }).click();
+        await page.getByRole('dialog').waitFor();
+        await mentions.click();
+        await page.getByText('科研提及：无', { exact: true }).waitFor();
+        expect(reads).toEqual(beforeDialog);
+        await page.getByRole('button', { name: '关闭测试员工详情' }).click();
+        expect(await values()).toEqual(original);
+        await mentions.click();
+        await page.getByText('科研提及：材料科研', { exact: true }).waitFor();
+
+        await page.route('**/science/bundles?*', (route) =>
+          route.fulfill({
+            status: 403,
+            headers: { 'x-allrice-panel-access-loss': 'workspace' },
+            json: { error: { message: '工作区授权已收回' } },
+          }),
+        );
+        const beforeRevocation = reads.filter((path) =>
+          path.includes('/industry-packs'),
+        );
+        await page.getByRole('button', { name: '刷新科研评审板' }).click();
+        await page.getByText(/确认你仍有权访问此员工/).waitFor();
+        expect(await form.count()).toBe(0);
+        await mentions.click();
+        await page.getByText('科研提及：无', { exact: true }).waitFor();
+        expect(
+          reads.filter((path) => path.includes('/industry-packs')),
+        ).toEqual(beforeRevocation);
+      } finally {
+        await page.close();
+      }
+    });
+
     it('keeps the last pack state on refresh and clears it on access loss', async () => {
       const packs = await listMeIndustryPacks(
         memberUser.context,

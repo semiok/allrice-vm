@@ -24,6 +24,10 @@ import {
   useSyncExternalStore,
 } from 'react';
 import { AssistantMarkdown } from '../../../apps/web/app/chatflow/assistant-markdown';
+import type {
+  EmployeeAccountActiveRoot,
+  EmployeeAccountSelection,
+} from './employee-account-workbench';
 import { EmployeeDelegationReadOnly } from './employee-delegation-sidebar';
 import { sessionHistoryDenied } from './employee-sidebar-history';
 import css from './employee-delegation-card.module.css';
@@ -144,6 +148,8 @@ export function bindEmployeeDelegationCard(
   ) => Promise<ConversationNotice | undefined>,
   lifetime: AbortSignal,
   directory: {
+    selection: EmployeeAccountSelection;
+    isDenied(target: DEntryDelegationStatus): boolean;
     subscribe(listener: () => void): () => void;
     getSnapshot(): unknown;
     canShow(target: DEntryDelegationStatus): boolean;
@@ -151,6 +157,12 @@ export function bindEmployeeDelegationCard(
   },
 ) {
   function Receipt({ id, disclosure }: { id: string; disclosure: Disclosure }) {
+    const { selection } = directory;
+    const owner = useSyncExternalStore(
+      selection.subscribe,
+      selection.getSnapshot,
+      () => null,
+    );
     const snapshot = useSyncExternalStore(
       directory.subscribe,
       directory.getSnapshot,
@@ -166,6 +178,7 @@ export function bindEmployeeDelegationCard(
       status: DEntryDelegationStatus;
       grant?: AbortSignal;
       observation: AbortSignal | undefined;
+      owner: EmployeeAccountActiveRoot;
     }>();
     const [failure, setFailure] = useState<{
       kind: 'denied' | 'temporary';
@@ -179,41 +192,74 @@ export function bindEmployeeDelegationCard(
     const opening = useRef<AbortController>(undefined);
     const receiptGeneration = useRef(0);
     const currentReceipt =
-      receipt && receipt.observation === observation && !observation?.aborted
+      receipt &&
+      receipt.owner === owner &&
+      receipt.observation === observation &&
+      !observation?.aborted
         ? receipt
         : undefined;
+    const targetDenied = useSyncExternalStore(selection.subscribe, () =>
+      Boolean(currentReceipt && directory.isDenied(currentReceipt.status)),
+    );
     const canShow = (target: DEntryDelegationStatus) =>
-      directory.canShow(target) || read.isTargetUncovered?.(target);
+      !directory.isDenied(target) &&
+      (directory.canShow(target) || read.isTargetUncovered?.(target));
     const visible =
       currentReceipt &&
+      !currentReceipt.owner.signal.aborted &&
+      !currentReceipt.owner.root.signal.aborted &&
+      !targetDenied &&
       !currentReceipt.grant?.aborted &&
       canShow(currentReceipt.status)
         ? currentReceipt.status
         : undefined;
 
     useEffect(() => {
-      if (observation?.aborted) {
+      if (!owner || observation?.aborted) {
         setReceipt(undefined);
         return;
       }
+      const source = owner;
       const stop = new AbortController();
       const active = AbortSignal.any([
         stop.signal,
         lifetime,
+        source.signal,
+        source.root.signal,
         ...(observation ? [observation] : []),
       ]);
       const generation = receiptGeneration.current;
       const currentAuthority = () =>
-        !active.aborted && generation === receiptGeneration.current;
+        !active.aborted &&
+        selection.getSnapshot() === source &&
+        generation === receiptGeneration.current;
       let timer: number | undefined;
       let retry = 1500;
       let receiptGrant: AbortSignal | undefined;
       let latest: DEntryDelegationStatus | undefined;
+      const clear = () => {
+        window.clearTimeout(timer);
+        setReceipt(undefined);
+        setFailure({ kind: 'denied', observation });
+      };
+      active.addEventListener('abort', clear, { once: true });
+      const offSelection = selection.subscribe(() => {
+        if (
+          selection.getSnapshot() !== source ||
+          (latest && directory.isDenied(latest))
+        )
+          stop.abort();
+      });
       const off = directory.subscribe(() => {
         if (!currentAuthority() || receiptGrant || !latest) return;
         receiptGrant = read.holdTarget?.(latest, active);
         if (receiptGrant)
-          setReceipt({ status: latest, grant: receiptGrant, observation });
+          setReceipt({
+            status: latest,
+            grant: receiptGrant,
+            observation,
+            owner: source,
+          });
       });
       async function refresh() {
         if (!currentAuthority()) return;
@@ -221,9 +267,15 @@ export function bindEmployeeDelegationCard(
           const current = await read(id, active);
           if (!currentAuthority() || current.id !== id || receiptGrant?.aborted)
             return;
+          if (directory.isDenied(current)) return stop.abort();
           latest = current;
           receiptGrant = read.holdTarget?.(current, active) ?? receiptGrant;
-          setReceipt({ status: current, grant: receiptGrant, observation });
+          setReceipt({
+            status: current,
+            grant: receiptGrant,
+            observation,
+            owner: source,
+          });
           setFailure(undefined);
           retry = 1500;
           if (terminal.has(current.state)) return;
@@ -243,10 +295,12 @@ export function bindEmployeeDelegationCard(
       void refresh();
       return () => {
         off();
+        offSelection();
+        active.removeEventListener('abort', clear);
         stop.abort();
         window.clearTimeout(timer);
       };
-    }, [id, observation, readerDirectory]);
+    }, [id, observation, owner, readerDirectory, selection]);
 
     useEffect(() => {
       if (!currentReceipt || visible) return;
@@ -264,22 +318,29 @@ export function bindEmployeeDelegationCard(
     );
 
     async function openConversation(followWorkspace = false) {
-      if (!visible || opening.current) return;
+      if (!visible || !owner || opening.current) return;
       const stop = new AbortController();
       opening.current = stop;
       const signal = AbortSignal.any([
         stop.signal,
         lifetime,
+        owner.signal,
+        owner.root.signal,
         ...(observation ? [observation] : []),
         ...(currentReceipt?.grant ? [currentReceipt.grant] : []),
       ]);
       // The Workbench fences the exact selection. A successful roster read
       // can itself publish a newer directory for that same selection.
       const cancelIfWithdrawn = () => {
-        if (read.getSnapshot?.(id) !== observation || !canShow(visible))
+        if (
+          selection.getSnapshot() !== owner ||
+          read.getSnapshot?.(id) !== observation ||
+          !canShow(visible)
+        )
           stop.abort();
       };
       const unsubscribe = read.subscribe?.(cancelIfWithdrawn);
+      const unsubscribeSelection = selection.subscribe(cancelIfWithdrawn);
       const unsubscribeDirectory = directory.subscribe(cancelIfWithdrawn);
       setPending(true);
       setNotice(undefined);
@@ -307,6 +368,7 @@ export function bindEmployeeDelegationCard(
         } else setNotice({ value: 'unavailable', observation });
       } finally {
         unsubscribe?.();
+        unsubscribeSelection();
         unsubscribeDirectory();
         if (opening.current === stop) {
           opening.current = undefined;
@@ -323,7 +385,10 @@ export function bindEmployeeDelegationCard(
     const issue =
       failure?.observation === observation ? failure?.kind : undefined;
     const [label, dot] =
-      observation?.aborted || issue === 'denied' || (currentReceipt && !visible)
+      !owner ||
+      observation?.aborted ||
+      issue === 'denied' ||
+      (currentReceipt && !visible)
         ? (['已失去委派访问权限', 'warning'] as const)
         : !visible && issue === 'temporary'
           ? (['暂时无法查看委派', 'warning'] as const)
