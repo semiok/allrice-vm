@@ -1,4 +1,21 @@
-import { createHash } from 'node:crypto';
+import {
+  accountDisclosurePolicy,
+  accountHistoryRecord,
+  isNativeCompactionRecord,
+  repeatedAccountTool,
+} from './turn-facts.js';
+import {
+  emptyMemoryDigest,
+  readPersonalMemoryDigest,
+  usesPersonalMemory,
+} from './memory-frames.js';
+export {
+  accountDisclosurePolicy,
+  accountHistoryRecord,
+  admittedAccountSteerTarget,
+  isNativeCompactionRecord,
+  repeatedAccountTool,
+} from './turn-facts.js';
 import type {
   BrandMediaHistoryProof,
   brandMediaHistoryLimit as ContractBrandMediaHistoryLimit,
@@ -34,14 +51,8 @@ export type BrandMediaFrame = {
   scheduled?: true;
   unproven?: true;
 };
-const emptyMemoryDigest =
-  'sha256:' + createHash('sha256').update('').digest('hex');
-export function usesBrandMediaMemory(frame: BrandMediaFrame | undefined) {
-  return !!frame?.memoryDigest && frame.memoryDigest !== emptyMemoryDigest;
-}
-
-export type DisclosureKind = 'human-tools' | 'brand-media' | 'goal';
-export const accountHistoryRecord = 'plugin:allrice/account-history-proof';
+export type DisclosureKind =
+  'human-tools' | 'brand-media' | 'goal' | 'personal-memory';
 export const skillHistoryRecord = 'plugin:allrice/skill-history';
 export type AccountToolDenial = {
   version: 1;
@@ -50,7 +61,6 @@ export type AccountToolDenial = {
   callSeq: SessionSeq;
   feedback?: string;
 };
-export const accountDisclosurePolicy = 2;
 export const brandMediaCompactionPolicy = 1;
 export const projectedBrandRequests = new WeakSet<GenerateOptions>();
 export function requiresHumanAccountInput(name: string) {
@@ -60,31 +70,6 @@ export function requiresHumanAccountInput(name: string) {
     name === 'materials_project_query' ||
     name.startsWith('mcp__allrice__vocational_')
   );
-}
-
-export function repeatedAccountTool(
-  message: GenerateOptions['messages'][number],
-) {
-  const source = message.role === 'user' && message.source;
-  if (
-    !source ||
-    source.kind !== 'repeat-tool-reminder' ||
-    source.form !== 'notice' ||
-    typeof source.summary !== 'string'
-  )
-    return undefined;
-  const separator = source.summary.lastIndexOf(' × ');
-  return separator > 0 ? source.summary.slice(0, separator) : undefined;
-}
-
-export function admittedAccountSteerTarget({ source }: UserMessage) {
-  if (source.kind !== 'user' || !('rpcId' in source)) return undefined;
-  const principal = source.principal;
-  return principal?.kind === 'allrice-d-entry' &&
-    'steerTargetMessageId' in principal &&
-    typeof principal.steerTargetMessageId === 'string'
-    ? principal.steerTargetMessageId
-    : undefined;
 }
 
 type DeniedHistory = {
@@ -323,22 +308,6 @@ export function isNativeTurnAdvisory(message: Pick<UserMessage, 'source'>) {
   );
 }
 
-export function isNativeCompactionRecord(
-  event: Extract<SessionEvent, { type: 'user/message' }>,
-) {
-  const source = event.data.source;
-  return (
-    source.kind === 'compact-checkpoint' &&
-    typeof source.compactionId === 'string' &&
-    source.compactionId.length > 0 &&
-    typeof event.surfaceOp === 'object' &&
-    event.surfaceOp.op === 'replace' &&
-    event.sourceEventSeqs !== undefined &&
-    event.sourceEventSeqs.length > 2 &&
-    event.sourceEventSeqs.every((seq) => Number.isSafeInteger(seq))
-  );
-}
-
 /** The visible request can start at a compacted checkpoint. Attribute the
  * remaining reply and notice IDs against the original native journal. */
 export function readAccountToolDisclosure(
@@ -349,6 +318,8 @@ export function readAccountToolDisclosure(
     readTool: string;
     dataTools: readonly string[];
     restoreHistory?: boolean;
+    withholdUnknownBrandProof?: boolean;
+    protectedInput?(message: UserMessage): boolean;
   },
   teamReturnDenial?: string,
 ): AccountToolDisclosure {
@@ -395,6 +366,7 @@ export function readAccountToolDisclosure(
         authorized: boolean;
         memoryDigest?: string;
         brandFrame?: BrandMediaFrame;
+        materialInputsChecked?: true;
       }
     | undefined;
   let afterRestrictedCall: boolean = false;
@@ -429,8 +401,8 @@ export function readAccountToolDisclosure(
         protectedKinds,
         disclosurePolicy,
         brandMediaGrant,
-        modelMemoryDigest,
         brandMediaCompaction,
+        currentMaterialHistory,
       } = pluginEvent.data as Record<string, unknown>;
       const projected =
         disclosurePolicy === accountDisclosurePolicy &&
@@ -446,21 +418,12 @@ export function readAccountToolDisclosure(
           (kind !== 'brand-media' ||
             brandMediaCompaction === brandMediaCompactionPolicy);
       if (phase === 'assistant' && step && anchor === step.anchor) {
+        delete step.materialInputsChecked;
         step.projected = projected;
         step.humanToolsProjected = humanToolsProjected;
-        const legacyDigest =
-          brandMediaGrant &&
-          typeof brandMediaGrant === 'object' &&
-          'memoryDigest' in brandMediaGrant
-            ? brandMediaGrant.memoryDigest
-            : undefined;
-        const recordedMemory = modelMemoryDigest ?? legacyDigest;
-        const memoryDigest =
-          disclosurePolicy === accountDisclosurePolicy &&
-          typeof recordedMemory === 'string' &&
-          /^sha256:[a-f0-9]{64}$/u.test(recordedMemory)
-            ? recordedMemory
-            : undefined;
+        const memoryDigest = readPersonalMemoryDigest(
+          pluginEvent.data as Record<string, unknown>,
+        );
         if (memoryDigest) {
           step.memoryDigest = memoryDigest;
           if (kind === 'brand-media')
@@ -471,6 +434,23 @@ export function readAccountToolDisclosure(
               replayed: false,
               memoryDigest,
             };
+        }
+        if (
+          kind === 'brand-media' &&
+          brandMedia?.withholdUnknownBrandProof &&
+          brandMediaGrant &&
+          typeof brandMediaGrant === 'object' &&
+          'grant' in brandMediaGrant &&
+          brandMediaGrant.grant !== null
+        ) {
+          step.brandFrame = {
+            branded: true,
+            sameGrant: false,
+            history: [],
+            replayed: false,
+            unproven: true,
+            memoryDigest,
+          };
         }
         if (
           kind === 'brand-media' &&
@@ -524,6 +504,35 @@ export function readAccountToolDisclosure(
             };
           }
         }
+        if (
+          kind === 'brand-media' &&
+          disclosurePolicy === accountDisclosurePolicy &&
+          currentMaterialHistory &&
+          typeof currentMaterialHistory === 'object' &&
+          'sessionId' in currentMaterialHistory &&
+          currentMaterialHistory.sessionId === brandMedia?.sessionId &&
+          'history' in currentMaterialHistory &&
+          Array.isArray(currentMaterialHistory.history) &&
+          currentMaterialHistory.history.length <= brandMediaHistoryLimit &&
+          !step.brandFrame?.branded
+        ) {
+          const pins = currentMaterialHistory.history.flatMap(
+            (pin: unknown) => readBrandMediaHistoryProof(pin) ?? [],
+          );
+          if (
+            pins.length === currentMaterialHistory.history.length &&
+            (!pins.length || isEmployeeMaterialHistoryCandidate(pins))
+          ) {
+            step.materialInputsChecked = true;
+            step.brandFrame = {
+              branded: false,
+              history: [...(step.brandFrame?.history ?? []), ...pins],
+              sameGrant: false,
+              replayed: step.brandFrame?.replayed ?? false,
+              memoryDigest,
+            };
+          }
+        }
       }
     }
     switch (event.type) {
@@ -562,6 +571,7 @@ export function readAccountToolDisclosure(
           step.authorized = false;
           step.memoryDigest = undefined;
           step.brandFrame = undefined;
+          delete step.materialInputsChecked;
         }
         break;
       case 'compaction/start':
@@ -593,6 +603,11 @@ export function readAccountToolDisclosure(
       case 'user/message': {
         const { id, source } = event.data;
         const inputKind: string = source.kind;
+        if (brandMedia?.protectedInput?.(event.data)) {
+          unprovenBrandData = true;
+          afterRestrictedCall = true;
+          hide(id, event.seq);
+        }
         // File bytes can enter at model dispatch through a human input or
         // a native reminder, without a corresponding tool result.
         if (
@@ -603,6 +618,7 @@ export function readAccountToolDisclosure(
           const inputs = fileInputs(
             event.data.content,
             inputKind === 'schedule',
+            kind === 'brand-media',
           );
           if (inputs) {
             if (!hasUnprovenFileInput) {
@@ -710,13 +726,19 @@ export function readAccountToolDisclosure(
             currentStep?.humanToolsProjected === true);
         afterMemoryFrame =
           kind === 'brand-media'
-            ? !frame?.memoryDigest || usesBrandMediaMemory(frame)
+            ? frame?.memoryDigest === undefined ||
+              usesPersonalMemory(frame.memoryDigest)
             : kind === 'goal'
               ? usesMemory || (!projected && !cleanMemory)
               : false;
         if (afterMemoryFrame) memorySequences.add(event.seq);
         if (frame) {
-          const sources = new Map(turnSources);
+          const sources = new Map<string, BrandMediaHistoryProof>();
+          for (const [key, pin] of turnSources) {
+            // The Host's material receipt only replaces material locators.
+            if (!currentStep?.materialInputsChecked || !isMaterialLocator(pin))
+              sources.set(key, pin);
+          }
           for (const pin of frame.history)
             sources.set(brandMediaHistoryKey(pin), pin);
           frameHistory = [...sources.values()];
@@ -739,6 +761,7 @@ export function readAccountToolDisclosure(
         if (currentStep) {
           currentStep.memoryDigest = undefined;
           currentStep.brandFrame = undefined;
+          delete currentStep.materialInputsChecked;
           currentStep.authorized = false;
           currentStep.projected = false;
           currentStep.humanToolsProjected = false;
@@ -784,7 +807,11 @@ export function readAccountToolDisclosure(
             independentCalls.add(block.id);
         }
         afterRestrictedCall = derived || (restricted && !projected);
-        if (derived || restricted) {
+        if (
+          derived ||
+          restricted ||
+          (brandMedia?.withholdUnknownBrandProof && frame?.branded)
+        ) {
           restrictedSequences.add(event.seq);
           if (
             authorizedReply &&
@@ -871,29 +898,32 @@ export const brandMediaHistoryLimit: typeof ContractBrandMediaHistoryLimit = 256
 export function isEmployeeMaterialHistoryCandidate(
   history: readonly BrandMediaHistoryProof[],
 ) {
-  return (
-    history.length > 0 &&
-    history.every((proof) => {
-      if (proof.kind === 'link') return true;
-      if (proof.kind !== 'quote') return false;
-      const prefix = '[allrice-file:v1:';
-      if (!proof.encoded.startsWith(prefix) || !proof.encoded.endsWith(']'))
-        return false;
-      try {
-        return (
-          JSON.parse(decodeURIComponent(proof.encoded.slice(prefix.length, -1)))
-            ?.pin?.kind === 'material'
-        );
-      } catch {
-        return false;
-      }
-    })
-  );
+  return history.length > 0 && history.every(isMaterialLocator);
+}
+
+function isMaterialLocator(proof: BrandMediaHistoryProof) {
+  if (proof.kind === 'link') return true;
+  if (proof.kind !== 'quote') return false;
+  const prefix = '[allrice-file:v1:';
+  if (!proof.encoded.startsWith(prefix) || !proof.encoded.endsWith(']'))
+    return false;
+  try {
+    return (
+      JSON.parse(decodeURIComponent(proof.encoded.slice(prefix.length, -1)))
+        ?.pin?.kind === 'material'
+    );
+  } catch {
+    return false;
+  }
 }
 
 /** The isolated Guest carries locators only. The authenticated Worker
  * resolves and validates each locator using the actual business contracts. */
-function fileInputs(content: UserMessage['content'], scheduled: boolean) {
+export function fileInputs(
+  content: UserMessage['content'],
+  scheduled: boolean,
+  allowMixedAttachments: boolean,
+) {
   const sources: BrandMediaHistoryProof[] = [];
   const texts: string[] = [];
   if (scheduled) {
@@ -925,8 +955,8 @@ function fileInputs(content: UserMessage['content'], scheduled: boolean) {
     }
   } else {
     for (const block of content) {
-      if (block.type !== 'text') return;
-      texts.push(block.text);
+      if (block.type === 'text') texts.push(block.text);
+      else if (!allowMixedAttachments) return;
     }
   }
   for (const text of texts) {

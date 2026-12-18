@@ -67,6 +67,7 @@ export function createTurnMemoryContext(dependencies: {
   run: RunInTurn;
   vocational: { workerId: string; storageRoot: string } | undefined;
   readAuthorizedCall: ReadAuthorizedCall;
+  allowsPersonalMemory(call: ModelCallBinding): boolean;
 }) {
   const { memory, calls, toolRequests, run, vocational, readAuthorizedCall } =
     dependencies;
@@ -408,7 +409,7 @@ export function createTurnMemoryContext(dependencies: {
       entry?.account?.goal ||
       call.native.scheduledOnly ||
       call.native.scheduledMessageIds?.length ||
-      call.native.brandMediaAi
+      !dependencies.allowsPersonalMemory(call)
     ) {
       if (dispatch) return reject();
       return undefined;
@@ -486,6 +487,7 @@ export function createTurnMemoryContext(dependencies: {
     const entry = calls.get(call.native.callId);
     if (
       !memory ||
+      !dependencies.allowsPersonalMemory(call) ||
       !hasAdoptedMemory(entry) ||
       !entry.account ||
       entry.account.goal ||

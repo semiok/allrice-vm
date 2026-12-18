@@ -1721,6 +1721,7 @@ nativeMemory.each(['host unknown', 'lost reply'] as const)(
         return { owner, attempt: { ...attempt, recipient: attempt.recipient } };
       }
       const { readMemoryIndex } = createTurnMemoryContext({
+        allowsPersonalMemory: () => true,
         memory: selected,
         calls: recallCalls,
         toolRequests: recallTools,

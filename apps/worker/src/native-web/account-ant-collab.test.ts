@@ -1895,7 +1895,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
           );
           return prepared ?? { request: projected };
         },
-        async prepareBrandMediaModelRequest(request) {
+        async prepareAccountModelHistory(request) {
           if (loseLeaseAtBrand || revokeSubagentAt === 'brand') {
             leaseAvailable = false;
             if (revokeSubagentAt === 'brand')

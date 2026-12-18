@@ -54,6 +54,7 @@ import {
   type DEntryAccountPublication,
 } from '@allrice/database';
 import { expect, it, vi } from 'vitest';
+import type * as Contracts from '@allrice/contracts';
 import { chromium, type Browser, type Page } from 'playwright-core';
 import * as database from '../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../packages/database/src/run-authority.fixture.ts';
@@ -76,6 +77,13 @@ import {
   createDEntryAccountWorkbenchHandlers,
   type DEntryAccountDocument,
 } from '../src/d-entry/account-workbench-http.js';
+const brandPublication = vi.hoisted(() => ({ enabled: false }));
+vi.mock('@allrice/contracts', async (original) => ({
+  ...(await original<typeof Contracts>()),
+  get brandMediaPluginPublished() {
+    return brandPublication.enabled;
+  },
+}));
 type Emit = typeof publishDEntryAccountOutput;
 type RealtimeGateway = {
   matches(request: IncomingMessage): boolean;
@@ -199,7 +207,10 @@ function queueTrial(
 it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'orders durable revocation against actual account browser body and mux writes',
   { timeout: 80_000 },
-  async () => {
+  async (test) => {
+    test.onTestFinished(() => {
+      brandPublication.enabled = false;
+    });
     const fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     const { db } = fixture;
     const databaseMock = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
@@ -2195,6 +2206,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
       // Open the public BrandMedia route against the real Worker and the
       // same isolated PostgreSQL module: revoke the binding before Web E.
+      brandPublication.enabled = true;
       const brandLogin = await createSession(personId);
       const brandContext = await authenticateSession(brandLogin.token, {
         organizationId,

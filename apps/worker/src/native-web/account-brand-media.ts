@@ -1,21 +1,27 @@
+import { projectAccountBrandMediaRequest } from './account-capabilities/history-projection.js';
+import {
+  hasSkillName,
+  isBrandSkillCall,
+  brandMediaContextName as contextName,
+} from './account-capabilities/brand-media-wire.js';
+export { projectAccountBrandMediaRequest } from './account-capabilities/history-projection.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
-import type {
-  BrandMediaHistoryProof,
-  BrandMediaMemoryFrames,
-} from '@allrice/contracts';
+import type { BrandMediaHistoryProof } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { GenerateOptions } from '@deepseek-ai/dsh-llm';
-import type { ContextSnapshotSection } from '@deepseek-ai/dsh-llm/message';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SkillProviderControl } from '@deepseek-ai/dsh-skill';
 import type {} from '@deepseek-ai/dsh-tool-skill';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
-import { redactSkillCatalog } from './account-capabilities/skill-history.js';
 import type { AccountBrandMediaGrantReceipt } from './account-capabilities/brand-media-wire.js';
-import { accountHistoryCheckpoint } from './account-capabilities/team-history.js';
+import {
+  hasPersonalMemoryInput,
+  selectPersonalMemoryFrames,
+  usesPersonalMemory,
+} from './account-capabilities/memory-frames.js';
 import {
   brandMediaHistoryGrants,
   brandMediaHistoryKey,
@@ -24,13 +30,9 @@ import {
   projectedBrandRequests,
   readAccountToolDisclosure,
   readBrandMediaHistoryProof,
-  repeatedAccountTool,
-  usesBrandMediaMemory,
-  type AccountToolDisclosure,
   type BrandMediaFrame,
 } from './account-capabilities/tool-disclosure.js';
 const providerName = 'allrice-brand-media';
-const contextName = 'allrice:brand-media';
 const unavailable = 'D_ENTRY_ACCOUNT_BRAND_MEDIA_UNAVAILABLE';
 type BrandMediaFailureStage =
   | 'tool-registration'
@@ -62,17 +64,6 @@ export function accountBrandMediaUnavailable(
     );
   return Error(unavailable);
 }
-const isVocationalTool = (name: string) =>
-  name.startsWith('mcp__allrice__vocational_');
-
-export function canTransferProtectedReply(name: string) {
-  return (
-    name === 'web_search' ||
-    name === 'schedule_create' ||
-    name === 'schedule_update'
-  );
-}
-
 export type AccountBrandMediaDescriptor = Readonly<{
   readTool: Pick<ToolDefinition, 'name' | 'description' | 'parameters'>;
   writeTool?: Pick<ToolDefinition, 'name' | 'description' | 'parameters'>;
@@ -609,23 +600,6 @@ export function createAccountBrandMedia(
       // Team may have removed the only visible BrandMedia call. Use the
       // pre-projection messages to decide whether to inspect the native log.
       const historyInput = beforeTeam.get(request) ?? request.messages;
-      function hasPersonalMemoryInput(agent: Agent) {
-        if (!personalMemoryInput) return false;
-        if (findInput(personalMemoryInput) >= 0) return true;
-        const checkpoints = historyInput.flatMap(({ role, source, id }) =>
-          role === 'user' && source?.kind === 'compact-checkpoint' && id
-            ? [id]
-            : [],
-        );
-        if (!checkpoints.length) return false;
-        // Follow the native replacement chain for this turn's committed input.
-        // A checkpoint is sufficient for digest comparison only.
-        const checkpoint = accountHistoryCheckpoint(
-          agent.session,
-          personalMemoryInput,
-        );
-        return checkpoints.some((id) => id === checkpoint);
-      }
       const historyGrant =
         admitted && proof
           ? {
@@ -633,19 +607,21 @@ export function createAccountBrandMedia(
               grant: admitted.grant,
             }
           : undefined;
-      const memoryFrames: BrandMediaMemoryFrames | undefined =
+      const acceptsMemory = Boolean(
         assembly &&
         (assembly.human || assembly.memory) &&
         assembly.agent.id === request.sessionId &&
         assembly.agent.session?.header?.parentSession === undefined &&
         !automationInputId &&
-        (currentInput >= 0 || hasPersonalMemoryInput(assembly.agent))
-          ? []
-          : undefined;
+        (currentInput >= 0 ||
+          hasPersonalMemoryInput(
+            historyInput,
+            assembly.agent,
+            personalMemoryInput,
+          )),
+      );
       const restoreHistory =
-        proof?.human === true &&
-        memoryFrames !== undefined &&
-        currentInput >= 0;
+        proof?.human === true && acceptsMemory && currentInput >= 0;
       const history =
         request.sessionId &&
         (automationInputId ||
@@ -701,10 +677,9 @@ export function createAccountBrandMedia(
         const rejectedBrandFrame = frame?.branded && !frame.sameGrant;
         if (
           message.role === 'assistant' &&
-          ((request.purpose && !frame?.memoryDigest) ||
-            (rejectedBrandFrame && memoryFrames && !restoreHistory) ||
-            ((!memoryFrames || rejectedBrandFrame) &&
-              usesBrandMediaMemory(frame)))
+          rejectedBrandFrame &&
+          ((acceptsMemory && !restoreHistory) ||
+            usesPersonalMemory(frame.memoryDigest))
         )
           withheldFrames.add(message.id);
         if (
@@ -810,28 +785,13 @@ export function createAccountBrandMedia(
       for (const [id, frame] of sourceFrames)
         if (!canRestore(frame) || !current(frame.history))
           withheldFrames.add(id);
-      if (memoryFrames) {
-        // Reserve the reference envelope for the newest proved frames.
-        // Frames without room for their evidence cannot leave the Guest.
-        let availableBytes = 14 * 1024;
-        for (const message of [...request.messages].reverse()) {
-          if (message.role !== 'assistant' || withheldFrames.has(message.id))
-            continue;
-          const frame = disclosure?.brandFrames.get(message.id);
-          if (!frame?.memoryDigest || (frame.branded && !frame.sameGrant))
-            continue;
-          if (!usesBrandMediaMemory(frame)) continue;
-          const memory = { messageId: message.id, digest: frame.memoryDigest };
-          const bytes = Buffer.byteLength(JSON.stringify(memory)) + 1;
-          if (memoryFrames.length === 128 || bytes > availableBytes) {
-            withheldFrames.add(message.id);
-            authorized.delete(message.id);
-            continue;
-          }
-          memoryFrames.push(memory);
-          availableBytes -= bytes;
-        }
-      }
+      const memoryFrames = selectPersonalMemoryFrames(
+        request,
+        acceptsMemory,
+        (id) => disclosure?.brandFrames.get(id)?.memoryDigest,
+        withheldFrames,
+      );
+      for (const id of withheldFrames) authorized.delete(id);
       const retainedResults = [...currentResults]
         .filter(([, owner]) => !withheldFrames.has(owner))
         .map(([id]) => id);
@@ -932,278 +892,8 @@ export function createAccountBrandMedia(
         request: projected,
         ...(admitted && { grant: admitted.grant }),
         ...(carriedHistory && { history: carriedHistory }),
-        ...(memoryFrames && { memoryFrames }),
+        ...(acceptsMemory && { memoryFrames }),
       };
     },
   };
-}
-
-export function projectAccountBrandMediaRequest(
-  request: GenerateOptions,
-  allowed: boolean,
-  join: typeof joinContextSections,
-  { readTool, writeTool, toolNames, skillName }: AccountBrandMediaDescriptor,
-  currentInput = -1,
-  hideTransferTools = false,
-  projection: {
-    automationInputId?: string;
-    disclosure?: AccountToolDisclosure;
-    hideReader?: true;
-    blockTransfer?: boolean;
-    dropCurrentBrand?: boolean;
-    withheldFrames?: ReadonlySet<string>;
-  } = {},
-): GenerateOptions {
-  const showReader = allowed && !projection.hideReader;
-  const keep = ({ name }: { name: string }) =>
-    (!hideTransferTools || !isVocationalTool(name)) &&
-    (!projection.blockTransfer || !canTransferProtectedReply(name)) &&
-    (!toolNames.includes(name) || (showReader && name === readTool.name));
-  const removedUpdates = new Set<string>();
-  const revokedCalls = new Set<string>();
-  const redactedRepeatedTools = new Set<string>();
-  let brandHistory = false;
-  const messages = request.messages.flatMap(
-    (message, index): GenerateOptions['messages'] => {
-      const source = message.source;
-      const allowHistory =
-        allowed && index >= currentInput && !projection.dropCurrentBrand;
-      const authorizedReply =
-        allowed &&
-        index < currentInput &&
-        message.role === 'assistant' &&
-        projection.disclosure?.authorized.has(message.id);
-      if (
-        message.role === 'user' &&
-        (source?.kind === 'user' ||
-          (message.id &&
-            (message.id === projection.automationInputId ||
-              projection.disclosure?.boundaries.has(message.id)) &&
-            ['schedule', 'goal'].includes(source?.kind ?? '')))
-      )
-        brandHistory = false;
-      if (
-        !allowHistory &&
-        !authorizedReply &&
-        message.id &&
-        projection.disclosure?.hidden.has(message.id)
-      )
-        return [];
-      if (
-        request.purpose === 'compaction' &&
-        !projection.disclosure &&
-        message.role === 'user' &&
-        source?.kind === 'compact-checkpoint'
-      )
-        return [];
-      if (message.role === 'assistant') {
-        // Native tool call IDs can repeat when a later assistant replies.
-        // Associate the following results only with their owning assistant.
-        revokedCalls.clear();
-        const calls = message.content.filter(
-          (block) => block.type === 'tool-call',
-        );
-        if (projection.withheldFrames?.has(message.id)) {
-          for (const call of calls) {
-            revokedCalls.add(call.id);
-            redactedRepeatedTools.add(call.name);
-          }
-          return [];
-        }
-        const isBrandCall = (call: (typeof calls)[number]) =>
-          toolNames.includes(call.name) ||
-          isBrandSkillCall(call.name, call.arguments, skillName);
-        const projected =
-          message.id && projection.disclosure?.projectedReplies.has(message.id);
-        const afterBrandCall = !projected && brandHistory;
-        brandHistory =
-          !projected && (afterBrandCall || calls.some(isBrandCall));
-        const ordinary = calls.filter((call) => {
-          if (allowHistory) {
-            if (
-              !isBrandCall(call) ||
-              (projection.hideReader
-                ? call.name === writeTool?.name
-                : call.name === readTool.name || call.name === 'skill')
-            )
-              return true;
-            revokedCalls.add(call.id);
-            return false;
-          }
-          // Any later model step can carry a prior result into a tool.
-          // Preserve independent calls in the first assistant frame.
-          if (
-            !afterBrandCall &&
-            !isBrandCall(call) &&
-            !(
-              brandHistory &&
-              (call.name === 'web_search' || isVocationalTool(call.name))
-            )
-          )
-            return true;
-          revokedCalls.add(call.id);
-          return false;
-        });
-        if (
-          authorizedReply &&
-          (!calls.some(isBrandCall) ||
-            (message.id && projection.disclosure?.hidden.has(message.id)))
-        )
-          for (const call of calls) revokedCalls.add(call.id);
-        for (const { name } of ordinary) redactedRepeatedTools.delete(name);
-        for (const { id, name } of calls)
-          if (revokedCalls.has(id)) redactedRepeatedTools.add(name);
-        if (allowHistory && !revokedCalls.size) return [message];
-        if (authorizedReply) {
-          const content = message.content.filter(
-            (block) =>
-              block.type === 'text' ||
-              (block.type === 'tool-call' && !revokedCalls.has(block.id)),
-          );
-          const { provider, model } = message.source;
-          return content.length
-            ? [
-                {
-                  ...message,
-                  content,
-                  source: { kind: 'model' as const, provider, model },
-                },
-              ]
-            : [];
-        }
-        // Text and replay state from a reply after a BrandMedia call can
-        // restate its result. Keep the Session transcript, but project only
-        // unrelated structured calls from this part of the model history.
-        if (!revokedCalls.size && !brandHistory) return [message];
-        if (!ordinary.length) return [];
-        // The original replay envelope can reproduce removed calls. Preserve
-        // only neutral calls which still have results, using normal encoding.
-        const { provider, model } = message.source;
-        return [
-          {
-            ...message,
-            content: ordinary,
-            source: { kind: 'model' as const, provider, model },
-          },
-        ];
-      }
-      if (message.role === 'tool' && revokedCalls.has(message.toolCallId))
-        return [];
-      const repeated = repeatedAccountTool(message);
-      if (repeated) {
-        if (
-          (!allowHistory && brandHistory) ||
-          (!showReader && toolNames.includes(repeated)) ||
-          redactedRepeatedTools.has(repeated)
-        )
-          return [];
-      }
-      if (
-        (!allowHistory || projection.hideReader) &&
-        message.role === 'user' &&
-        source?.kind === 'skill-invocation' &&
-        source.name === skillName
-      )
-        return [];
-      if (
-        !showReader &&
-        message.role === 'user' &&
-        message.id !== undefined &&
-        source?.kind === 'skill-catalog'
-      ) {
-        const safe = redactSkillCatalog(message, skillName);
-        return safe ? [safe] : [];
-      }
-      if (!showReader && message.role === 'user' && message.id !== undefined) {
-        const snapshot = readRuntimeContextSnapshot(source);
-        if (snapshot) {
-          const sections = snapshot.filter(({ name }) => name !== contextName);
-          if (sections.length === snapshot.length) return [message];
-          const projection = { ...message.source, sections };
-          return sections.length
-            ? [
-                {
-                  ...message,
-                  source: projection,
-                  content: [{ type: 'text', text: join(sections) }],
-                },
-              ]
-            : [];
-        }
-      }
-      if (
-        message.role !== 'developer' ||
-        message.source.kind !== 'tool-registry'
-      )
-        return [message];
-      const content = message.content.filter(
-        (block) =>
-          (block.type !== 'tool-addition' && block.type !== 'tool-removal') ||
-          keep({ name: block.toolName }),
-      );
-      if (!content.length) removedUpdates.add(message.id);
-      return content.length ? [{ ...message, content }] : [];
-    },
-  );
-  const history = request.toolHistory;
-  return {
-    ...request,
-    messages,
-    ...(request.tools && { tools: request.tools.filter(keep) }),
-    ...(history && {
-      toolHistory: {
-        tools: history.tools.filter(keep),
-        updates: history.updates
-          .filter(({ messageId }) => !removedUpdates.has(messageId))
-          .map((update) => ({
-            ...update,
-            additions: update.additions.filter(keep),
-          })),
-      },
-    }),
-  };
-}
-
-function readRuntimeContextSnapshot(
-  source: unknown,
-): readonly ContextSnapshotSection[] | undefined {
-  if (
-    !source ||
-    typeof source !== 'object' ||
-    !('kind' in source) ||
-    source.kind !== 'runtime-context' ||
-    !('form' in source) ||
-    source.form !== 'snapshot' ||
-    !('sections' in source) ||
-    !Array.isArray(source.sections) ||
-    !source.sections.every(
-      (section: unknown): section is ContextSnapshotSection =>
-        !!section &&
-        typeof section === 'object' &&
-        'name' in section &&
-        typeof section.name === 'string' &&
-        'text' in section &&
-        typeof section.text === 'string',
-    )
-  )
-    return;
-  return source.sections;
-}
-
-function hasSkillName(args: unknown, skillName: string) {
-  return (
-    typeof args === 'object' &&
-    args !== null &&
-    'name' in args &&
-    args.name === skillName
-  );
-}
-
-function isBrandSkillCall(name: string, args: string, skillName: string) {
-  if (name !== 'skill') return false;
-  try {
-    return hasSkillName(JSON.parse(args), skillName);
-  } catch {
-    return false;
-  }
 }

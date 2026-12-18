@@ -1,5 +1,6 @@
 import {
   UuidSchema,
+  brandMediaPluginPublished,
   readBuiltInDelegationEvidence,
   readDEntryAdmittedTeamIntent,
   type DEntryEmployeeSessionBinding,
@@ -244,7 +245,9 @@ export async function pushAccountTurnPreparation(input: {
           armed.thread_id !== task.thread_id
         )
           return;
-        const brandMediaGrant = await readGuestBrandMediaGrant(tx, binding);
+        const brandMediaGrant = brandMediaPluginPublished
+          ? await readGuestBrandMediaGrant(tx, binding)
+          : null;
         const route = selectable
           ? await readAccountModelForRoot(binding, adapter, tx, true)
           : null;
@@ -589,21 +592,22 @@ export function readAccountTurnContext(
         if (error !== vocationalNotNeeded) throw error;
         return projectionUnavailable;
       });
-      const brand = body.args.brandMedia
-        ? optionalProjection(active, optionalUntil, (checking) =>
-            withDatabaseShortRead(
-              checking,
-              (tx) => readGuestBrandMediaGrant(tx, binding),
-              getDatabase(),
-            ),
-          ).then((grant) => {
-            // A BrandMedia writer uses its own tools. End any speculative
-            // vocational lookup as soon as the root is identified.
-            if (grant !== projectionUnavailable && grant?.aiRoot)
-              stopVocational.abort(vocationalNotNeeded);
-            return grant;
-          })
-        : null;
+      const brand =
+        brandMediaPluginPublished && body.args.brandMedia
+          ? optionalProjection(active, optionalUntil, (checking) =>
+              withDatabaseShortRead(
+                checking,
+                (tx) => readGuestBrandMediaGrant(tx, binding),
+                getDatabase(),
+              ),
+            ).then((grant) => {
+              // A BrandMedia writer uses its own tools. End any speculative
+              // vocational lookup as soon as the root is identified.
+              if (grant !== projectionUnavailable && grant?.aiRoot)
+                stopVocational.abort(vocationalNotNeeded);
+              return grant;
+            })
+          : null;
       const reads = [vocation, model, brand] as const;
       try {
         const [vocational, selected, grant] = await Promise.all(reads);

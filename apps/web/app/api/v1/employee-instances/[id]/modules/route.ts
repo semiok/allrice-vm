@@ -1,7 +1,12 @@
 import { sameOriginBrowserWrite } from '../../../../../../lib/identity/request-origin';
-import { AddEmployeeModuleInputSchema, UuidSchema } from '@allrice/contracts';
+import {
+  AddEmployeeModuleInputSchema,
+  UuidSchema,
+  brandMediaPluginPublished,
+} from '@allrice/contracts';
 import {
   DataAccessError,
+  EmployeeModuleError,
   addEmployeeInstanceModule,
   assertEmployeeInstanceModuleReadAccess,
   listEmployeeInstanceModules,
@@ -51,7 +56,13 @@ export async function GET(request: Request, { params }: Route) {
       if (!selected.includes(scope.instanceId))
         throw new DataAccessError('authorization_denied');
       const bindings = await qualifyEmployeePanel(
-        () => listVocationalBrandMediaBindings(selectedContext, selected),
+        () =>
+          brandMediaPluginPublished
+            ? listVocationalBrandMediaBindings(selectedContext, selected)
+            : assertEmployeeInstanceModuleReadAccess(
+                selectedContext,
+                scope,
+              ).then(() => []),
         selectedContext,
       );
       brandMediaPortalDeadline(request, selectedContext, workspaceId);
@@ -67,7 +78,12 @@ export async function GET(request: Request, { params }: Route) {
     const applicationModules = await readApplicationBuiltinModules('web');
     request.signal.throwIfAborted();
     const current = await qualifyEmployeePanel(
-      () => listEmployeeInstanceModules(selectedContext, scope),
+      () =>
+        brandMediaPluginPublished
+          ? listEmployeeInstanceModules(selectedContext, scope)
+          : assertEmployeeInstanceModuleReadAccess(selectedContext, scope).then(
+              () => ({ modules: [] }),
+            ),
       selectedContext,
     );
     request.signal.throwIfAborted();
@@ -84,6 +100,8 @@ export async function POST(request: Request, { params }: Route) {
     const input = AddEmployeeModuleInputSchema.parse(await request.json());
     if (input.instanceId !== UuidSchema.parse((await params).id).toLowerCase())
       throw new DataAccessError('authorization_denied');
+    if (!brandMediaPluginPublished)
+      throw new EmployeeModuleError('module_unavailable');
     return Response.json(await addEmployeeInstanceModule(context, input), {
       headers,
     });

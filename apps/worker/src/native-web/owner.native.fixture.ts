@@ -1,3 +1,4 @@
+import { accountBrandMediaDescriptor } from './account-brand-media-descriptor.js';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
@@ -462,6 +463,11 @@ export async function setupNativeWebFixture(
           if (control?.name !== accountModuleUrl('account-guest-control.js'))
             throw Error('Expected the production account Guest control module');
           control.name = pathToFileURL(managedShell).href;
+          if (isolated.accountBrandMedia)
+            control.config = {
+              ...(control.config as object),
+              brandMedia: accountBrandMediaDescriptor,
+            };
           const subprocess = entries.find(
             ({ id }) => id === 'allrice-account-subprocess',
           );
@@ -862,7 +868,7 @@ export async function setupNativeWebFixture(
            if (${Boolean(isolated.accountBrandMedia)}) {
              ({ joinContextSections } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-system-prompt')).href)}));
              const { z } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod')).href)});
-             brandMedia = createAccountGuestBrandMedia(ctx, config, lifetime.signal, () => brandOrigin, z);
+             brandMedia = await createAccountGuestBrandMedia(ctx, config, lifetime.signal, () => brandOrigin, z);
            }
            const { admitMemoryTools, prepareTeamModelRequest, prepareSkillHistory, observeSkillLoadContext, recordSkillResource } = await installAccountEmployeeTools(ctx, {
              modules, plugins: config.plugins, lifetime: lifetime.signal,
@@ -902,8 +908,8 @@ export async function setupNativeWebFixture(
            }
            ctx.provide('allriceAccountGuestReady', {
              admitMemoryTools, prepareSkillHistory, observeSkillLoadContext, recordSkillResource, ...vocational?.tools, ...((vocational || subagents || brandMedia || ${isolated.nativeMemoryEnabled === true}) && {
-               async prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent) {
-                 return (await prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent)) ?? { request };
+               async prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent, input) {
+                 return (await prepareTeamModelRequest(request, isTeamCompaction, nativeSubagent, input)) ?? { request };
                },
              }),
              ...(antCollab && { pinTeamWritePreference: antCollab.pinWritePreference }),
@@ -939,7 +945,7 @@ export async function setupNativeWebFixture(
                };
              },
              ...(brandMedia && {
-               prepareBrandMediaModelRequest: (request, automationInputId) =>
+               prepareAccountModelHistory: (request, automationInputId) =>
                  brandMedia.prepare(request, joinContextSections, automationInputId),
                brandMediaSearchGrant: brandMedia.searchGrant,
              }),

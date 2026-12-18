@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type * as Contracts from '@allrice/contracts';
 import {
   BrandMediaPublicationSchema,
   BrandMediaUserCommandSchema,
@@ -48,6 +49,11 @@ import {
   claimReferenceProcessing,
   finishReferenceProcessing,
 } from './reference-processing.ts';
+
+vi.mock('@allrice/contracts', async (original) => ({
+  ...(await original<typeof Contracts>()),
+  brandMediaPluginPublished: true,
+}));
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'

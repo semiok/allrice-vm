@@ -10,6 +10,7 @@ import {
 } from '@allrice/contracts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { readDEntryReturnFileProofs } from './d-entry-operation-files.ts';
+import { readDEntryMaterialHistory } from './d-entry-material-history.ts';
 import { readDEntryTeamEpoch } from './team-task-plugin.ts';
 import { DataAccessError } from './data.ts';
 import { DEntryA2WriteFrozenError } from './d-entry-a2-write-revocation.ts';
@@ -463,6 +464,29 @@ export async function lockDEntryModelDisclosure(
   const currentFiles = new Set(
     await readDEntryReturnFileProofs(tx, root, files, true),
   );
+  const materialHistory = [
+    ...new Map(
+      applicable.flatMap(({ materialHistory }) =>
+        (materialHistory ?? []).map(
+          (pin) => [JSON.stringify(pin), pin] as const,
+        ),
+      ),
+    ).values(),
+  ];
+  const materials = materialHistory.length
+    ? await readDEntryMaterialHistory(
+        tx,
+        {
+          actor: { type: 'user', id: root.personId },
+          organizationId: root.organizationId,
+          workspaceId: root.workspaceId,
+          sessionId: loginSessionId,
+        },
+        root.threadId,
+        materialHistory,
+        true,
+      )
+    : undefined;
 
   return () => {
     const now = performance.now();
@@ -482,7 +506,8 @@ export async function lockDEntryModelDisclosure(
         (proof.teamHistoryReturns ?? []).every((report) =>
           team?.authorized.has(report),
         ) &&
-        (proof.returnFileProofIds ?? []).every((id) => currentFiles.has(id)),
+        (proof.returnFileProofIds ?? []).every((id) => currentFiles.has(id)) &&
+        (proof.materialHistory ?? []).every((pin) => materials?.allows(pin)),
     );
   };
 }

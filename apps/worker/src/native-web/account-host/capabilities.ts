@@ -5,11 +5,8 @@ import { addAbortListener } from 'node:events';
 import type { ServerResponse } from 'node:http';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
-  BrandMediaAiOutputMismatch,
-  deliverAccountBrandMedia,
-} from '../account-brand-media-result.js';
-import {
   BrandMediaAiToolOutputSchema,
+  brandMediaPluginPublished,
   DEntryDelegationOriginSchema,
   DEntryEmployeeSessionBindingSchema,
   DEntryGoalModelReceiptSchema,
@@ -40,6 +37,7 @@ import {
   readContentPrincipal,
   readCurrentPersonVmWakeEmployee,
   readDEntryLoginDispatchDeadline,
+  readDEntryMaterialHistory,
   readLockedDEntryGoalModelAdmission,
   readLockedDEntryTaskModelAdmission,
   recordDEntryA2Write,
@@ -787,6 +785,14 @@ export function createAccountHostCapabilityHandler(
     }
     if (body.command !== 'read-model') await verify(active);
     if (body.command === 'read-brand-media-grant') {
+      if (!brandMediaPluginPublished) {
+        response.writeHead(200, {
+          'content-type': 'application/json',
+          'cache-control': 'no-store',
+        });
+        response.end(JSON.stringify({ grant: null }));
+        return;
+      }
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw denied();
       const binding = origin.binding;
@@ -804,6 +810,9 @@ export function createAccountHostCapabilityHandler(
       return;
     }
     if (body.command === 'brand-media-ai') {
+      if (!brandMediaPluginPublished) throw denied();
+      const { BrandMediaAiOutputMismatch, deliverAccountBrandMedia } =
+        await import('../account-brand-media-result.js');
       if (!origin || origin.binding.parentNativeSessionId !== null) {
         logBrandMediaAiFailure('root-origin');
         throw denied();
@@ -927,6 +936,11 @@ export function createAccountHostCapabilityHandler(
     if (body.command === 'brand-media') {
       const wanted = body.args;
       const read = wanted.read;
+      if (
+        !brandMediaPluginPublished &&
+        (read.grant || !('history' in read.input))
+      )
+        throw denied();
       let stage: BrandMediaReadStage = 'root-origin';
       try {
         if (!origin || origin.binding.parentNativeSessionId !== null)
@@ -1004,10 +1018,20 @@ export function createAccountHostCapabilityHandler(
               stage = 'records';
               const binding = scope.origin.session;
               if ('history' in read.input) {
+                if (!read.grant) {
+                  const material = await readDEntryMaterialHistory(
+                    locked,
+                    context,
+                    binding.threadId,
+                    read.input.history,
+                    false,
+                  );
+                  checked.throwIfAborted();
+                  return read.input.history.filter(material.allows);
+                }
                 if (
-                  read.grant &&
                   (await readAccountBrandMediaGrant(locked, binding)) !==
-                    read.grant
+                  read.grant
                 )
                   throw denied();
                 const history = await authorizeAccountBrandMediaHistory(

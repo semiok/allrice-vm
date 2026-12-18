@@ -58,26 +58,7 @@ export type ActiveAccountTeamReturn = {
   notice: UserMessage;
 };
 
-/** Follow the native source events for an actually replaced user message. */
-export function accountHistoryCheckpoint(session: Session, messageId: string) {
-  let source: number | undefined;
-  let checkpoint: string | undefined;
-  for (const event of session.snapshotEvents()) {
-    if (event.type !== 'user/message') continue;
-    if (event.data.id === messageId) source = event.seq;
-    else if (
-      source !== undefined &&
-      event.data.source?.kind === 'compact-checkpoint' &&
-      typeof event.surfaceOp === 'object' &&
-      event.surfaceOp.op === 'replace' &&
-      event.sourceEventSeqs?.some((seq) => seq === source)
-    ) {
-      source = event.seq;
-      checkpoint = event.data.id;
-    }
-  }
-  return checkpoint;
-}
+export { accountHistoryCheckpoint } from './turn-facts.js';
 
 type OfferedTools = { epoch: string; names: string[] };
 

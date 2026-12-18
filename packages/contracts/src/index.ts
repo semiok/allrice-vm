@@ -254,6 +254,7 @@ export * from './d-entry-model-disclosure.ts';
 export {
   dEntryModelDisclosureProofSchema,
   dEntryModelProjectionKeys,
+  modelSourceHistoryLimit,
   isDEntryModelProjectionKey,
   type DEntryModelProjectionKey,
 } from './d-entry-model-disclosure-wire.ts';

@@ -1,3 +1,4 @@
+import type * as Contracts from '@allrice/contracts';
 import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import { accountMuxSeatStream, brandMediaRelease } from '@allrice/contracts';
 import { IdentityError } from '@allrice/database';
@@ -42,6 +43,14 @@ import {
   subscribeScheduleDirectory,
 } from './schedule-directory';
 import { createAccountWorkbenchTiming } from './account-workbench-timing';
+
+const retainedBrandNavigation = vi.hoisted(() => ({ published: false }));
+vi.mock('@allrice/contracts', async (original) => ({
+  ...(await original<typeof Contracts>()),
+  get brandMediaPluginPublished() {
+    return retainedBrandNavigation.published;
+  },
+}));
 
 beforeEach(() => {
   const records = new Map<string, unknown>();
@@ -284,6 +293,7 @@ function fixture(
       createElement: () => ({ setAttribute() {}, remove() {} }),
     }),
   );
+  const socketUrls: URL[] = [];
   vi.stubGlobal(
     'WebSocket',
     class extends EventTarget {
@@ -291,8 +301,11 @@ function fixture(
       static CLOSED = 3;
       readyState = 1;
 
-      constructor(readonly url: URL) {
+      readonly url: string;
+      constructor(url: string | URL) {
         super();
+        this.url = String(url);
+        socketUrls.push(new URL(this.url));
       }
 
       close(code?: number) {
@@ -442,6 +455,7 @@ function fixture(
 
   return {
     workbench,
+    socketUrls,
     bootstrap,
     cancel: profileTransport.cancel,
     first,
@@ -2478,7 +2492,24 @@ it.each([
   },
 );
 
+it('requests the navigation ticket and admits the ordinary mux with BrandMedia offline', () => {
+  const f = fixture();
+  expect(f.workbench.openBrandMedia).toBeUndefined();
+  expect(f.workbench.brandMediaReadAuthority).toBeUndefined();
+  expect(f.socketUrls).toHaveLength(1);
+  expect(f.socketUrls[0]?.searchParams.get('brandMedia')).toBe('1');
+  expect(f.workbench.signal.aborted).toBe(false);
+  expect(f.workbench.isHostSelectionCurrent?.(f.first)).toBe(true);
+});
+
 describe('BrandMedia account navigation', () => {
+  beforeEach(() => {
+    retainedBrandNavigation.published = true;
+  });
+  afterEach(() => {
+    retainedBrandNavigation.published = false;
+  });
+
   it('uses the same admitted owner and carrier lease for hover and open, including the initial month', async () => {
     const f = fixture();
     const port = f.workbench;

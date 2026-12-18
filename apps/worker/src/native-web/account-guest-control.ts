@@ -72,6 +72,7 @@ import {
 import {
   authorizeAccountGuestGoalRound,
   createAccountGuestBrandMedia,
+  createAccountGuestMaterialHistory,
   createAccountGuestDelegationTool,
   createAccountGuestTurnReader,
   postAccountGuestControl,
@@ -1097,13 +1098,13 @@ export async function apply(ctx: Context, config: Configuration) {
   );
   const brandMedia =
     config.brandMedia &&
-    createAccountGuestBrandMedia(
+    (await createAccountGuestBrandMedia(
       ctx,
       { ...config, brandMedia: config.brandMedia },
       closing.signal,
       () => readBrandMediaOrigin,
       z,
-    );
+    ));
   const {
     admitMemoryTools,
     admitScienceProxyTool,
@@ -1117,6 +1118,14 @@ export async function apply(ctx: Context, config: Configuration) {
   } = await installAccountEmployeeTools(ctx, {
     antCollab: ant,
     brandMedia,
+    ...(!brandMedia && {
+      readMaterialHistory: createAccountGuestMaterialHistory(
+        config,
+        closing.signal,
+        () => readBrandMediaOrigin,
+        z,
+      ),
+    }),
     ...(turnContext && {
       assemblyReadSignal: turnContext.assemblyReadSignal,
       preparedTeamIntent: (context) => {
@@ -2741,7 +2750,7 @@ export async function apply(ctx: Context, config: Configuration) {
       recordManagedTurnFailure: turnContext.recordManagedFailure,
     }),
     ...(brandMedia && {
-      prepareBrandMediaModelRequest: (
+      prepareAccountModelHistory: (
         request: GenerateOptions,
         automationInputId?: string,
         active?: AbortSignal,

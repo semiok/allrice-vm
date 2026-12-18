@@ -105,7 +105,7 @@ import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import { accountGuestProviderProof } from './account-terminal-provider.js';
 import { requireAccountGuestProviders } from './production-account-control.js';
 import { createAccountBrandMedia } from './account-brand-media.js';
-import { accountBrandMediaDescriptor } from './account-guest-artifacts.js';
+import { accountBrandMediaDescriptor } from './account-brand-media-descriptor.js';
 import {
   accountDisclosurePolicy,
   accountHistoryRecord,
@@ -3315,7 +3315,7 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
     });
     const humanFinal1 = humanPrepared1?.finalize?.(humanPrepared1.request);
     humanFinal1?.recordDispatch();
-    humanFinal1?.recordBrandMediaMemory(emptyMemoryDigest);
+    humanFinal1?.recordPersonalMemory(emptyMemoryDigest);
     const reply1Event = session.append(
       'assistant/message',
       { message: cleanReply1, turn: 1, step: 1, stream: [] },
@@ -3337,7 +3337,7 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
     });
     const humanFinal2 = humanPrepared2?.finalize?.(humanPrepared2.request);
     humanFinal2?.recordDispatch();
-    humanFinal2?.recordBrandMediaMemory(emptyMemoryDigest);
+    humanFinal2?.recordPersonalMemory(emptyMemoryDigest);
     session.append(
       'assistant/message',
       { message: cleanReply2, turn: 2, step: 1, stream: [] },
@@ -5622,7 +5622,7 @@ async function exerciseNativeToolSteps(
               completeRequest(outbound: GenerateOptions) {
                 return budget.projectRequest(agent, outbound, []);
               },
-              recordBrandMediaMemory(
+              recordPersonalMemory(
                 digest: string | undefined,
                 messages: GenerateOptions['messages'],
               ) {
@@ -5637,7 +5637,7 @@ async function exerciseNativeToolSteps(
           },
         }),
         ...(gatewayErases && {
-          async prepareBrandMediaModelRequest(request: GenerateOptions) {
+          async prepareAccountModelHistory(request: GenerateOptions) {
             return {
               request,
               memoryFrames: request.messages.flatMap((message) =>
@@ -5808,6 +5808,11 @@ const personalMemoryScenarios = {
   'delegation, current memory, compacted true': ['delegation', 'current', true],
   'delegation, changed memory, compacted true': ['delegation', 'changed', true],
   'delegation, deleted memory, compacted true': ['delegation', 'deleted', true],
+  'team return, current memory, offline Brand history': [
+    'team return',
+    'current',
+    false,
+  ],
   'team return, current memory, then Goal isolation': [
     'team return',
     'current',
@@ -5897,7 +5902,7 @@ it.for(
             signal.throwIfAborted(),
           );
         },
-        recordsBrandMediaMemory: () => true,
+        recordsPersonalMemory: () => true,
       },
       readTrustedContext: async () => (goalActive ? undefined : memoryIndex()),
       async withTrustedContext(_binding, _signal, _authority, dispatch) {
@@ -6061,19 +6066,7 @@ it.for(
           { global: true },
         );
       }
-      const grant = vi.fn(async () => null);
-      const read = vi.fn();
-      const brandMedia = createAccountBrandMedia(
-        ctx,
-        {
-          input: (agent) =>
-            origins.brandMediaOrigin(agent.id, 'dispatch')?.messageId,
-          grant,
-          read,
-        },
-        lifetime.signal,
-        accountBrandMediaDescriptor,
-      );
+      const readMaterialHistory = vi.fn(async () => []);
       const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
         admitted: () => new Map([['skill', skill!]]),
         delegationDepthOf: () => (turnKind === 'delegation' ? 1 : 0),
@@ -6087,7 +6080,7 @@ it.for(
           authority: createAccountSubagentAuthority(ctx, async () => null),
           definitions: new Map(),
         },
-        brandMedia,
+        readMaterialHistory,
         appendAccountHistory: (session, record) =>
           appendPluginRecord(session, accountHistoryRecord, record),
         joinContextSections,
@@ -6098,16 +6091,39 @@ it.for(
         current: new AsyncLocalStorage(),
         lifetime: lifetime.signal,
       });
-      const prepareBrandMediaModelRequest = vi.fn((request: GenerateOptions) =>
-        brandMedia.prepare(
-          request,
-          joinContextSections,
-          undefined,
-          undefined,
-          origins.personalMemoryInput(request.sessionId!),
-        ),
+      const prepareAccountModelHistory = vi.fn(
+        (
+          request: GenerateOptions,
+          project: (request: GenerateOptions) => Promise<{
+            request: GenerateOptions;
+            memoryFrames?: readonly { messageId: string; digest: string }[];
+          }>,
+        ) => project(request),
       );
-      const prepareTeam = vi.fn(prepareTeamModelRequest!);
+      const prepareTeam = vi.fn(async (request: GenerateOptions) => {
+        const projected = await prepareTeamModelRequest!(
+          request,
+          undefined,
+          undefined,
+          {
+            personalMemoryInput: origins.personalMemoryInput(
+              request.sessionId!,
+            ),
+            signal: request.signal ?? lifetime.signal,
+          },
+        );
+        if (!projected?.projectHistory)
+          throw Error('Expected the offline history projection');
+        return {
+          ...projected,
+          projectHistory(outbound: GenerateOptions) {
+            return prepareAccountModelHistory(
+              outbound,
+              projected.projectHistory!,
+            );
+          },
+        };
+      });
       ctx.llm.registerAdapter(
         ['fixture'],
         new GatewayLlmAdapter(gateway.url + '/v1/stream', undefined, {
@@ -6120,7 +6136,6 @@ it.for(
           },
           resolveCallReference: async () => 'a'.repeat(43),
           prepareTeamModelRequest: prepareTeam,
-          prepareBrandMediaModelRequest,
         }),
       );
       const handle = await ctx.agents.create({
@@ -6128,6 +6143,82 @@ it.for(
         agentOptions: route,
       });
       const { agent } = handle;
+      const retainedBrand =
+        scenario === 'team return, current memory, offline Brand history';
+      if (retainedBrand) {
+        const session = agent.session;
+        const turn = 1;
+        const brandTool = accountBrandMediaDescriptor.readTool.name;
+        session.append('turn/start', { turn });
+        session.append('step/start', { turn, step: 1 });
+        session.append(
+          'assistant/message',
+          {
+            turn,
+            step: 1,
+            stream: [],
+            message: createAssistantMessage({
+              source: route,
+              content: [
+                {
+                  type: 'tool-call',
+                  id: callId,
+                  name: brandTool,
+                  arguments: '{}',
+                },
+              ],
+            }),
+          },
+          { surfaceOp: 'append' },
+        );
+        session.append(
+          'tool/result',
+          {
+            turn,
+            step: 1,
+            message: createToolResultMessage({
+              callId,
+              isError: false,
+              content: [{ type: 'text', text: 'private brand source 73' }],
+            }),
+          },
+          { surfaceOp: 'append' },
+        );
+        session.append('step/end', { turn, step: 1 });
+        session.append('step/start', { turn, step: 2 });
+        session.append(
+          'assistant/message',
+          {
+            turn,
+            step: 2,
+            stream: [],
+            message: createAssistantMessage({
+              source: route,
+              content: [
+                { type: 'text', text: 'derived private brand 73' },
+                ...[
+                  'delegate_employee',
+                  'send_message',
+                  'schedule_create',
+                  'bash',
+                ].map((name) => ({
+                  type: 'tool-call' as const,
+                  id: ToolCallId(name),
+                  name,
+                  arguments: '{"content":"derived private brand 73"}',
+                })),
+              ],
+            }),
+          },
+          { surfaceOp: 'append' },
+        );
+        session.append('step/end', { turn, step: 2 });
+        session.append('turn/end', { turn, reason: { kind: 'completed' } });
+        expect(JSON.stringify(agent.session.deriveMessages())).toContain(
+          'private brand source 73',
+        );
+      }
+
       if (recordingCleanHistory) {
         agent.followup(
           createUserMessage({
@@ -6137,8 +6228,7 @@ it.for(
         );
         await agent.whenIdle();
         recordingCleanHistory = false;
-        grant.mockClear();
-        read.mockClear();
+        readMaterialHistory.mockClear();
       }
       agent.send(input, 'next-turn', true);
       await agent.whenIdle();
@@ -6156,13 +6246,21 @@ it.for(
         (event): event is SessionEvent<'assistant/message'> =>
           event.type === 'assistant/message' &&
           event.data.message.content.some(
-            (block) => block.type === 'tool-call' && block.id === callId,
+            (block) =>
+              block.type === 'tool-call' &&
+              block.id === callId &&
+              block.name === 'skill',
           ),
       );
       const assistant = assistantEvent?.data.message;
       const result = events.find(
         (event): event is SessionEvent<'tool/result'> =>
-          event.type === 'tool/result',
+          event.type === 'tool/result' &&
+          assistantEvent !== undefined &&
+          event.seq > assistantEvent.seq &&
+          event.data.turn === assistantEvent.data.turn &&
+          event.data.step === assistantEvent.data.step &&
+          event.data.message.toolCallId === callId,
       )?.data.message;
       const second = received[firstMemoryRequest + 1]!;
       const secondBody = JSON.stringify(second);
@@ -6216,11 +6314,11 @@ it.for(
         }),
       );
       const guestSecond =
-        await prepareBrandMediaModelRequest.mock.results[firstMemoryRequest + 1]
+        await prepareAccountModelHistory.mock.results[firstMemoryRequest + 1]
           ?.value;
       if (compacted) {
         const offeredIds =
-          prepareBrandMediaModelRequest.mock.calls[1]?.[0].messages.map(
+          prepareAccountModelHistory.mock.calls[1]?.[0].messages.map(
             ({ id }) => id,
           );
         expect(offeredIds).toContain(checkpoint.id);
@@ -6233,8 +6331,16 @@ it.for(
       expect(guestSecond?.request.messages).toEqual(
         expect.arrayContaining([assistant, result]),
       );
-      expect(grant).not.toHaveBeenCalled();
-      expect(read).not.toHaveBeenCalled();
+      expect(readMaterialHistory).not.toHaveBeenCalled();
+      for (const { body } of upstream.requests) {
+        const bytes = JSON.stringify(body);
+        expect(bytes).not.toContain('workspace_brand_media');
+        expect(bytes).not.toContain('allrice:brand-media');
+        if (retainedBrand) {
+          expect(bytes).not.toContain('private brand source 73');
+          expect(bytes).not.toContain('derived private brand 73');
+        }
+      }
       expect(pair).toEqual(
         memoryState === 'current' ? [assistant, result] : [],
       );
@@ -6513,7 +6619,7 @@ it.for([
             toolUpdate: 'in-history',
           },
           prepareTeamModelRequest: prepare,
-          prepareBrandMediaModelRequest: (request) =>
+          prepareAccountModelHistory: (request) =>
             brandMedia.prepare(request, joinContextSections),
           resolveCallReference: async () => 'a'.repeat(43),
         }),

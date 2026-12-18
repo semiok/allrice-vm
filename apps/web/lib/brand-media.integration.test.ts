@@ -1,3 +1,4 @@
+import type * as Contracts from '@allrice/contracts';
 /** Actual HTTP handlers, login/session/membership checks and PostgreSQL in a
  * migrated random schema. Only Next's cookie transport is substituted. No
  * model, Worker loop, Dev account or external publication is involved. */
@@ -16,6 +17,13 @@ import {
   it,
   vi,
 } from 'vitest';
+
+// Exercise the preserved BrandMedia implementation in the isolated fixture.
+// Publication and install/enable rejection are covered with the real policy.
+vi.mock('@allrice/contracts', async (original) => ({
+  ...(await original<typeof Contracts>()),
+  brandMediaPluginPublished: true,
+}));
 import {
   BrandMediaReadResultSchema,
   BrandMediaWorkspaceMutationResultSchema,

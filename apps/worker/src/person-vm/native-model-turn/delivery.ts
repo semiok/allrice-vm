@@ -151,6 +151,18 @@ export function createTurnDelivery(dependencies: {
           account.withTeamReturnDelivery ??
           account.withDelegationDelivery ??
           account.withTeamHistoryDelivery;
+        const currentMaterial = entry.currentMaterialHistory;
+        if (currentMaterial?.length && account.withCurrentMaterialDelivery)
+          return account.withCurrentMaterialDelivery(
+            active,
+            (authority) =>
+              write(
+                teamDelivery ? () => guard(true) : () => guard(),
+                authority,
+              ),
+            allowSucceededTerminal,
+            currentMaterial,
+          );
         if (teamDelivery) {
           return teamDelivery(
             active,
@@ -159,8 +171,8 @@ export function createTurnDelivery(dependencies: {
             allowSucceededTerminal,
           );
         }
-        return account.withSkillDelivery
-          ? account.withSkillDelivery(
+        return account.withSourceDelivery
+          ? account.withSourceDelivery(
               active,
               (authority) => write(() => guard(), authority),
               allowSucceededTerminal,
@@ -172,11 +184,15 @@ export function createTurnDelivery(dependencies: {
         Boolean(entry.dispatched);
       return {
         signal: entry.delivery,
-        ...((account.withSkillDelivery ||
-          account.withDelegationDelivery ||
-          account.withTeamHistoryDelivery) && {
-          coalescePayload: true as const,
-        }),
+        get coalescePayload() {
+          if (
+            account.withSourceDelivery ||
+            account.withDelegationDelivery ||
+            account.withTeamHistoryDelivery ||
+            entry.currentMaterialHistory?.length
+          )
+            return true;
+        },
         canDispatch() {
           if (calls.get(call.native.callId) !== entry) return reject();
           return entry.canDispatchDelivery?.() ?? false;

@@ -23,7 +23,7 @@ import {
   deferred,
   listen,
 } from '../../../packages/model-gateway/src/gateway.fixture.ts';
-import { accountBrandMediaDescriptor } from '../src/native-web/account-guest-artifacts.js';
+import { accountBrandMediaDescriptor } from '../src/native-web/account-brand-media-descriptor.js';
 import type { openBrandMediaControlFixture } from './account-brand-media-control.fixture.js';
 import { withAccountPromptScope } from '../src/native-web/account-prompt-scope.js';
 import { openBrandMediaModelFixture } from './account-brand-media-model.fixture.js';

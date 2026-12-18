@@ -125,6 +125,9 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
                 initial: { workspaceId, employeeInstanceId },
                 getDirectory: () => directory,
                 subscribeDirectory: subscribe,
+                ...(location.search.includes('retained-brand') && {
+                  brandMediaReadAuthority: () => new AbortController().signal,
+                }),
               },
               { getSnapshot: () => null, subscribe },
             );
@@ -263,7 +266,7 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
       });
 
       try {
-        await page.goto(`${origin}/vocational?theme=${theme}`);
+        await page.goto(`${origin}/vocational?theme=${theme}&retained-brand=1`);
         const notice = page.getByText('正在读取插件状态…', { exact: true });
         const loading = page.locator('[data-slot="plugin-status-skeleton"]');
         await page.getByRole('tab', { name: /^应用插件/ }).click();
@@ -328,6 +331,78 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
         firstSubagent.resolve();
         brandRead.resolve();
         subagentRead.resolve();
+        await page.close();
+      }
+    },
+  );
+
+  it.each(
+    [1440, 390].flatMap((width) =>
+      (['light', 'dark'] as const).map((theme) => ({ width, theme })),
+    ),
+  )(
+    'omits the offline plugin without a directory request at $width px ($theme)',
+    async ({ width, theme }) => {
+      const page = await browser.newPage({
+        viewport: { width, height: width === 390 ? 844 : 900 },
+        colorScheme: theme,
+      });
+      const brandRequests: string[] = [];
+      const errors: string[] = [];
+      page.on('pageerror', (error) => errors.push(error.message));
+      page.on('response', (reply) => {
+        if (reply.status() >= 400)
+          errors.push(String(reply.status()) + ' ' + reply.url());
+      });
+      page.on('request', (request) => {
+        if (/\/modules\?|\/brand-media(?:\/|\?|$)/u.test(request.url()))
+          brandRequests.push(request.url());
+      });
+      await page.route(
+        '**/api/v1/d-entry/panels/*/vocational-skills?*',
+        (route) =>
+          route.request().method() === 'HEAD'
+            ? route.fulfill({ status: 204 })
+            : route.fulfill({
+                json: {
+                  employee: {
+                    ...skillTestCatalog(skillTestId(7)),
+                    canInstall: true,
+                  },
+                  library: [],
+                  official: [],
+                },
+              }),
+      );
+      await page.route('**/api/v1/me/industry-packs?*', (route) =>
+        route.fulfill({ json: { packs: [] } }),
+      );
+      await page.route('**/subagent-plugin?*', (route) =>
+        route.fulfill({
+          json: { installed: true, revision: 1, enabledEmployeeIds: [] },
+        }),
+      );
+      try {
+        await page.goto(`${origin}/vocational?theme=${theme}`);
+        await page.getByRole('tab', { name: /^应用插件/ }).click();
+        await page
+          .getByRole('article', { name: '子智能体', exact: true })
+          .getByRole('button', { name: '已安装', exact: true })
+          .waitFor();
+        await page
+          .getByRole('heading', { name: '团队任务', exact: true })
+          .waitFor();
+        expect(
+          await page.getByText('品牌自媒体', { exact: true }).count(),
+        ).toBe(0);
+        expect(await page.getByText(/暂时无法读取.*插件/).count()).toBe(0);
+        expect(brandRequests).toEqual([]);
+        expect(errors).toEqual([]);
+        await page.screenshot({
+          path: resolve(evidence, `plugin-offline-${width}-${theme}.png`),
+          animations: 'disabled',
+        });
+      } finally {
         await page.close();
       }
     },

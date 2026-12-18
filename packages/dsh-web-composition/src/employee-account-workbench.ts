@@ -3542,7 +3542,7 @@ export function bindEmployeeAccountWorkbench(
           },
         }),
       });
-      bindEmployeeBrandMedia(native);
+      if (port.brandMediaReadAuthority) bindEmployeeBrandMedia(native);
       const selection = { getSnapshot: getSelected, subscribe };
       native.provide('allriceEmployeeAccountSelection', selection);
       bindEmployeeSessionDisplay(native, port, selection, (root) => {
@@ -3734,6 +3734,7 @@ export function bindEmployeeAccountWorkbench(
             selection,
             selectPluginEmployee,
             active,
+            Boolean(port.brandMediaReadAuthority),
           ),
         }),
       });
@@ -3784,21 +3785,23 @@ export function bindEmployeeAccountWorkbench(
                     ),
                   };
                 },
-                brandEmployees: {
-                  getIds(scope) {
-                    const workspace = port.getDirectory()?.workspace;
-                    if (
-                      workspace?.workspaceId !== scope.workspaceId ||
-                      workspace.organizationId !== scope.organizationId ||
-                      workspace.viewerId !== scope.personId
-                    )
-                      return [];
-                    return employeeChoices(workspace).flatMap(
-                      ({ instanceId }) => (instanceId ? [instanceId] : []),
-                    );
+                ...(port.brandMediaReadAuthority && {
+                  brandEmployees: {
+                    getIds(scope) {
+                      const workspace = port.getDirectory()?.workspace;
+                      if (
+                        workspace?.workspaceId !== scope.workspaceId ||
+                        workspace.organizationId !== scope.organizationId ||
+                        workspace.viewerId !== scope.personId
+                      )
+                        return [];
+                      return employeeChoices(workspace).flatMap(
+                        ({ instanceId }) => (instanceId ? [instanceId] : []),
+                      );
+                    },
+                    subscribe: (listener) => port.subscribeDirectory(listener),
                   },
-                  subscribe: (listener) => port.subscribeDirectory(listener),
-                },
+                }),
                 watchIndustry(scope, signal, publish, visibility) {
                   watchGuideIndustry(
                     { ...scope, loginSessionId },

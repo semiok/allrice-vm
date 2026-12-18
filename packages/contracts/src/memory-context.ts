@@ -51,3 +51,6 @@ export function withoutTaskMemoryTools(toolNames: readonly string[]) {
 export function memoryContextBytes(value: unknown) {
   return new TextEncoder().encode(JSON.stringify(value)).byteLength;
 }
+
+/** Private model request metadata for a previously sealed assistant frame. */
+export type PersonalMemoryFrame = { messageId: string; digest: string };

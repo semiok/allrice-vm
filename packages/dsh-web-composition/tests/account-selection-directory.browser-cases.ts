@@ -233,6 +233,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     let records: NativeRoot[];
     let storage: Awaited<ReturnType<BrowserContext['storageState']>>;
     let bundle: string;
+    let retainedBrandBundle: Promise<string> | undefined;
     let startupHistorySeeded = false;
 
     beforeAll(async () => {
@@ -319,6 +320,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         preferredWidth?: number;
         draftAppearance?: boolean;
         startupFailure?: string;
+        retainedBrandFixture?: true;
       } = {},
     ) {
       const page = await browser.newPage({
@@ -465,8 +467,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             preferredWidth: options.preferredWidth,
           },
         );
+        const client = options.retainedBrandFixture
+          ? await (retainedBrandBundle ??= buildF0BrowserFixture(true))
+          : bundle;
         await page.addInitScript({
-          content: `${bundle}\nwindow.installF0(${JSON.stringify(scenario.bootstrap)}, ${JSON.stringify(accountFramePrefix)}, ${JSON.stringify(loginSessionId)}, ${attested}, ${Boolean(failure)});`,
+          content: `${client}\nwindow.installF0(${JSON.stringify(scenario.bootstrap)}, ${JSON.stringify(accountFramePrefix)}, ${JSON.stringify(loginSessionId)}, ${attested}, ${Boolean(failure)});`,
         });
         const calls: Selection[] = [];
         const brandCalls: Selection[] = [];
@@ -865,6 +870,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         historyOpens,
       } = await open(undefined, false, false, {
         startupFailure: 'catalog-late',
+        retainedBrandFixture: true,
       });
       try {
         await waitForAccountFixture(
@@ -1195,7 +1201,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       { timeout: 50_000 },
       async () => {
         const { page, bootstrap, first, next, calls, interceptSelect } =
-          await open();
+          await open(undefined, false, false, { retainedBrandFixture: true });
         const held = Promise.withResolvers<void>();
         const requested = Promise.withResolvers<void>();
         const directory: AccountDirectory = {
@@ -1795,6 +1801,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       const { page, bootstrap, first, next, calls, interceptSelect } =
         await open();
       try {
+        expect(
+          await page.evaluate(() => window.__f0Document.hasAuthority()),
+        ).toBe(true);
         interceptSelect(async (route) => {
           const { operationId, selection } = route.request().postDataJSON();
           expect(operationId).toEqual(expect.any(String));
@@ -1827,6 +1836,15 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           })
           .click();
         const local = localSessionDraft(page);
+        await page.locator('[data-guide-catalog-state="empty"]').waitFor();
+        expect(
+          await page.getByText('品牌自媒体', { exact: true }).count(),
+        ).toBe(0);
+        expect(
+          await page
+            .getByRole('status', { name: '正在加载工作台引导' })
+            .count(),
+        ).toBe(0);
         await local.getByRole('textbox').fill('核对数据分析的第一条消息');
         expect(calls).toEqual([]);
         await local.getByRole('button', { name: '发送消息' }).click();
@@ -2481,7 +2499,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           brandCalls,
           denyThread,
           interceptSelect,
-        } = await open(undefined, true);
+        } = await open(undefined, true, false, { retainedBrandFixture: true });
         const original = Promise.withResolvers<void>();
         const focus = Promise.withResolvers<void>();
         const beforeReconnect = Promise.withResolvers<void>();

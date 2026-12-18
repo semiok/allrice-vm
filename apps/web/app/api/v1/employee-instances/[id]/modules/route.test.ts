@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { setImmediate as turn } from 'node:timers/promises';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { RequestContext } from '@allrice/contracts';
+import { brandMediaRelease, type RequestContext } from '@allrice/contracts';
 import type * as Database from '@allrice/database';
 import { DataAccessError } from '@allrice/database';
 
@@ -11,6 +11,7 @@ const ports = vi.hoisted(() => ({
   list: vi.fn(),
   principal: vi.fn(),
   application: vi.fn(),
+  add: vi.fn(),
 }));
 vi.mock('../../../../../../lib/identity/session', () => ({
   getRequestContext: ports.context,
@@ -19,11 +20,12 @@ vi.mock('../../../../../../lib/identity/session', () => ({
 vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
   assertEmployeeInstanceModuleReadAccess: ports.admit,
+  addEmployeeInstanceModule: ports.add,
   listEmployeeInstanceModules: ports.list,
   readContentPrincipal: ports.principal,
   readApplicationBuiltinModules: ports.application,
 }));
-import { GET } from './route';
+import { GET, POST } from './route';
 
 const context: RequestContext = {
   requestId: randomUUID(),
@@ -80,27 +82,30 @@ beforeEach(() => {
 afterEach(() => vi.restoreAllMocks());
 
 describe('current employee module management application source', () => {
-  it('preserves all existing modules and adds only the trusted application policy under original current scope', async () => {
+  it('omits the offline plugin and preserves trusted application policy for the scoped employee', async () => {
     const incoming = request(),
       response = await GET(incoming, route());
     expect(response.status).toBe(200);
     expect(response.headers.get('cache-control')).toBe('private, no-store');
     expect(await response.json()).toEqual({
-      ...legacy,
+      modules: [],
       applicationModules: application,
     });
     expect(ports.context).toHaveBeenCalledExactlyOnceWith(incoming);
     expect(ports.application).toHaveBeenCalledExactlyOnceWith('web');
     const scope = { workspaceId: context.workspaceId, instanceId };
-    expect(ports.admit).toHaveBeenCalledExactlyOnceWith(context, scope);
-    expect(ports.list).toHaveBeenCalledExactlyOnceWith(context, scope);
+    expect(ports.admit.mock.calls).toEqual([
+      [context, scope],
+      [context, scope],
+    ]);
+    expect(ports.list).not.toHaveBeenCalled();
     // A qualified admission precedes policy loading. The binding is projected
     // only after verifying current access again.
     expect(ports.admit.mock.invocationCallOrder[0]).toBeLessThan(
       ports.application.mock.invocationCallOrder[0]!,
     );
     expect(ports.application.mock.invocationCallOrder[0]).toBeLessThan(
-      ports.list.mock.invocationCallOrder[0]!,
+      ports.admit.mock.invocationCallOrder[1]!,
     );
   });
 
@@ -160,7 +165,7 @@ describe('current employee module management application source', () => {
 
   it('refuses authority withdrawn during the application read instead of returning an earlier module list', async () => {
     ports.application.mockImplementationOnce(async () => {
-      ports.list.mockRejectedValueOnce(
+      ports.admit.mockRejectedValueOnce(
         new DataAccessError('authorization_denied'),
       );
       return application;
@@ -171,8 +176,26 @@ describe('current employee module management application source', () => {
       'employee',
     );
     expect(await response.json()).not.toHaveProperty('applicationModules');
-    expect(ports.admit).toHaveBeenCalledTimes(1);
-    expect(ports.list).toHaveBeenCalledTimes(1);
+    expect(ports.admit).toHaveBeenCalledTimes(2);
+    expect(ports.list).not.toHaveBeenCalled();
+  });
+
+  it('rejects a direct install and never enters the binding writer', async () => {
+    const incoming = new Request(request().url, {
+      method: 'POST',
+      headers: {
+        origin: 'https://allrice.test',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        instanceId,
+        workspaceId: context.workspaceId,
+        requestId: randomUUID(),
+        release: brandMediaRelease,
+      }),
+    });
+    expect((await POST(incoming, route())).status).toBe(403);
+    expect(ports.add).not.toHaveBeenCalled();
   });
 
   it('propagates invalid build metadata without falling back to legacy bindings or a forged browser release', async () => {

@@ -1,4 +1,9 @@
 import {
+  MODEL_PERSONAL_MEMORY_HEADER,
+  MODEL_PERSONAL_MEMORY_FIELD,
+  projectPersonalMemory,
+} from './memory-frames.ts';
+import {
   BlockAssembler,
   LlmAdapter,
   LlmError,
@@ -12,7 +17,8 @@ import type {
 } from '@deepseek-ai/dsh-llm';
 import type {
   BrandMediaHistoryProof,
-  BrandMediaMemoryFrames,
+  ModelSourceHistoryProof,
+  PersonalMemoryFrame,
 } from '@allrice/contracts';
 import {
   isModelConnectionFailure,
@@ -21,13 +27,12 @@ import {
 import { isModelConnectionClosed } from './connection-read.ts';
 import {
   isModelCallReference,
-  MODEL_BRAND_MEDIA_MEMORY_FIELD,
-  MODEL_BRAND_MEDIA_MEMORY_HEADER,
   MODEL_CALL_REFERENCE_HEADER,
   MODEL_CALL_RECIPIENT_HEADER,
   MODEL_GATEWAY_CONTRACT_VERSION,
+  MODEL_MATERIAL_DISCLOSURE_HEADER,
   ModelGatewayError,
-  projectBrandMediaMemory,
+  type ModelMaterialDisclosure,
 } from './contract.ts';
 
 type TeamHistory = {
@@ -47,11 +52,25 @@ type TeamModelProof = TeamHistory & {
   validateToolCallIds?: true;
   assertCurrent?(signal: AbortSignal): Promise<void>;
   recordDispatch?(): void;
-  recordBrandMediaMemory?(
+  recordPersonalMemory?(
     digest: string | undefined,
     messages: GenerateOptions['messages'],
+    currentMaterial?: readonly ModelSourceHistoryProof[],
   ): void;
 };
+
+type AccountModelHistory = {
+  request: GenerateOptions;
+  grant?: string;
+  history?: BrandMediaHistoryProof[];
+  memoryFrames?: readonly PersonalMemoryFrame[];
+};
+
+type RecordMaterialDisclosure = (disclosure: ModelMaterialDisclosure) => void;
+type IssuedGuestModelCall = {
+  release(): void | Promise<void>;
+  recordMaterialDisclosure?: RecordMaterialDisclosure;
+} & ({ reference: string; recipient?: string } | { managedSelection: string });
 
 type ManagedGuestModelCall = {
   readonly provider: string;
@@ -76,15 +95,13 @@ type ManagedGuestModelCall = {
     invocation?: AbortSignal,
     hideLoads?: boolean,
   ): void;
-  prepareBrandMediaModelRequest?(request: GenerateOptions): Promise<{
-    request: GenerateOptions;
-    grant?: string;
-    history?: BrandMediaHistoryProof[];
-    memoryFrames?: BrandMediaMemoryFrames;
-  }>;
+  prepareAccountModelHistory?(
+    request: GenerateOptions,
+  ): Promise<AccountModelHistory>;
   prepareTeamModelRequest?(request: GenerateOptions): Promise<
     | ({
         request: GenerateOptions;
+        projectHistory?(request: GenerateOptions): Promise<AccountModelHistory>;
         completeRequest?(
           request: GenerateOptions,
           grants: readonly (string | undefined)[],
@@ -116,11 +133,7 @@ type ManagedGuestModelCall = {
     purpose?: GenerateOptions['purpose'],
     invocation?: AbortSignal,
     reasoningEffort?: GenerateOptions['reasoningEffort'],
-  ): Promise<
-    | string
-    | { reference: string; recipient?: string; release(): void | Promise<void> }
-    | { managedSelection: string; release(): void | Promise<void> }
-  >;
+  ): Promise<string | IssuedGuestModelCall>;
   readonly managedStream?: true;
 };
 import type {
@@ -323,7 +336,8 @@ export class GatewayLlmAdapter extends LlmAdapter {
         : options.signal;
     let release: (() => void | Promise<void>) | undefined;
     let validateToolCallIds: true | undefined;
-    let recordBrandMediaMemory: TeamModelProof['recordBrandMediaMemory'];
+    let recordPersonalMemory: TeamModelProof['recordPersonalMemory'];
+    let recordMaterialDisclosure: RecordMaterialDisclosure | undefined;
     try {
       if (this.managed) {
         const { provider, model, sessionId } = options;
@@ -339,9 +353,9 @@ export class GatewayLlmAdapter extends LlmAdapter {
         signal.throwIfAborted();
         const projected = await this.managed.prepareTeamModelRequest?.(options);
         if (projected) options = projected.request;
-        const brand =
-          await this.managed.prepareBrandMediaModelRequest?.(options);
-        if (brand) options = brand.request;
+        const history = await (projected?.projectHistory?.(options) ??
+          this.managed.prepareAccountModelHistory?.(options));
+        if (history) options = history.request;
         const finalized = projected?.finalize?.(options);
         if (finalized?.request) options = finalized.request;
         const team = finalized ?? projected;
@@ -366,8 +380,10 @@ export class GatewayLlmAdapter extends LlmAdapter {
           ...(team?.subagentGrantEpoch && {
             subagentGrantEpoch: team.subagentGrantEpoch,
           }),
-          ...(brand?.grant && { brandMediaGrant: brand.grant }),
-          ...(brand?.history?.length && { brandMediaHistory: brand.history }),
+          ...(history?.grant && { brandMediaGrant: history.grant }),
+          ...(history?.history?.length && {
+            brandMediaHistory: history.history,
+          }),
           ...(skill?.fence && { skillHistoryFence: skill.fence }),
           ...(skill?.returnFileProofIds?.length && {
             returnFileProofIds: skill.returnFileProofIds,
@@ -391,6 +407,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
         if (typeof issued === 'string') reference = issued;
         else {
           release = issued.release;
+          recordMaterialDisclosure = issued.recordMaterialDisclosure;
           if ('managedSelection' in issued)
             managedSelection = issued.managedSelection;
           else {
@@ -403,11 +420,11 @@ export class GatewayLlmAdapter extends LlmAdapter {
         if (managedSelection === undefined && !isModelCallReference(reference))
           throw new ModelGatewayError('BINDING_INVALID');
         validateToolCallIds = team?.validateToolCallIds;
-        recordBrandMediaMemory = team?.recordBrandMediaMemory;
+        recordPersonalMemory = team?.recordPersonalMemory;
         const skillContext = options;
-        if (brand?.memoryFrames?.length) {
+        if (history?.memoryFrames?.length) {
           const frames = new Map(
-            brand.memoryFrames.map(({ messageId, digest }) => [
+            history.memoryFrames.map(({ messageId, digest }) => [
               messageId,
               digest,
             ]),
@@ -416,9 +433,11 @@ export class GatewayLlmAdapter extends LlmAdapter {
             ...options,
             messages: options.messages.map((message) => {
               const digest =
-                message.role === 'assistant' && frames.get(message.id);
-              return digest
-                ? { ...message, [MODEL_BRAND_MEDIA_MEMORY_FIELD]: digest }
+                message.role === 'assistant'
+                  ? frames.get(message.id)
+                  : undefined;
+              return digest !== undefined
+                ? { ...message, [MODEL_PERSONAL_MEMORY_FIELD]: digest }
                 : message;
             }),
           };
@@ -435,7 +454,7 @@ export class GatewayLlmAdapter extends LlmAdapter {
         team?.recordDispatch?.();
         if (
           options.messages.some(
-            (message) => MODEL_BRAND_MEDIA_MEMORY_FIELD in message,
+            (message) => MODEL_PERSONAL_MEMORY_FIELD in message,
           )
         )
           this.managed.observeSkillLoadContext?.(
@@ -452,7 +471,8 @@ export class GatewayLlmAdapter extends LlmAdapter {
         recipient,
         managedSelection,
         validateToolCallIds,
-        recordBrandMediaMemory,
+        recordPersonalMemory,
+        recordMaterialDisclosure,
       );
     } catch (error) {
       if (
@@ -478,7 +498,8 @@ export class GatewayLlmAdapter extends LlmAdapter {
     recipient: string | undefined,
     managedSelection: string | undefined,
     validateToolCallIds: true | undefined,
-    recordBrandMediaMemory: TeamModelProof['recordBrandMediaMemory'],
+    recordPersonalMemory: TeamModelProof['recordPersonalMemory'],
+    recordMaterialDisclosure: RecordMaterialDisclosure | undefined,
   ): AsyncIterable<StreamChunk> {
     const {
       messages,
@@ -543,13 +564,23 @@ export class GatewayLlmAdapter extends LlmAdapter {
     let exhausted = false;
     try {
       signal?.throwIfAborted();
-      const memory = response.headers.get(MODEL_BRAND_MEDIA_MEMORY_HEADER);
-      if (response.ok && recordBrandMediaMemory) {
+      const memory = response.headers.get(MODEL_PERSONAL_MEMORY_HEADER);
+      const material = response.ok
+        ? response.headers.get(MODEL_MATERIAL_DISCLOSURE_HEADER)
+        : null;
+      const disclosure = material
+        ? (JSON.parse(
+            Buffer.from(material, 'base64url').toString('utf8'),
+          ) as ModelMaterialDisclosure)
+        : undefined;
+      if (disclosure) recordMaterialDisclosure?.(disclosure);
+      if (response.ok && recordPersonalMemory) {
         const digest =
           memory && /^sha256:[a-f0-9]{64}$/u.test(memory) ? memory : undefined;
-        recordBrandMediaMemory(
+        recordPersonalMemory(
           digest,
-          projectBrandMediaMemory(messages, digest),
+          projectPersonalMemory(messages, digest),
+          disclosure?.materialHistory,
         );
       }
       for (;;) {

@@ -500,6 +500,22 @@ export function createProductionFileMentionContext(
     }
     return {
       ...(visualReferences.length && { visualReferences }),
+      ...(targets.some(({ kind }) => kind !== 'deliverable') && {
+        materialHistory: readable.flatMap(({ pin }) =>
+          pin.kind === 'material'
+            ? [
+                {
+                  kind: 'quote' as const,
+                  encoded: encodeEmployeeFileMention({
+                    threadId: call.allriceThreadRef,
+                    label: 'material',
+                    pin,
+                  }),
+                },
+              ]
+            : [],
+        ),
+      }),
       messages: messages.map((message, index) => {
         const extra = additions.get(index);
         return extra

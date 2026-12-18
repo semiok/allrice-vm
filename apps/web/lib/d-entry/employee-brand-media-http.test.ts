@@ -1,3 +1,4 @@
+import type * as Contracts from '@allrice/contracts';
 import { randomUUID } from 'node:crypto';
 import { beforeEach, expect, it, vi } from 'vitest';
 import {
@@ -32,6 +33,13 @@ import {
   portalSessionCookieName,
 } from '../portal/session';
 
+const brandPublicationFixture = vi.hoisted(() => ({ published: true }));
+vi.mock('@allrice/contracts', async (original) => ({
+  ...(await original<typeof Contracts>()),
+  get brandMediaPluginPublished() {
+    return brandPublicationFixture.published;
+  },
+}));
 const ports = vi.hoisted(() => ({
   context: vi.fn(),
   panelAccess: vi.fn(),
@@ -134,6 +142,7 @@ function request(
 }
 
 beforeEach(() => {
+  brandPublicationFixture.published = true;
   for (const port of Object.values(ports)) port.mockReset();
   ports.context.mockResolvedValue(context);
   ports.panelAccess.mockResolvedValue(identity);
@@ -147,6 +156,19 @@ beforeEach(() => {
       },
     ],
   });
+});
+
+it('refuses offline workspace writes even when a retained binding is current', async () => {
+  brandPublicationFixture.published = false;
+  const writes = await Promise.all([
+    POST(request('', publication), route),
+    exportDeliverable(request('/export', {}), route),
+    upload(request('/files', {}), route),
+  ]);
+  expect(writes.map(({ status }) => status)).toEqual([403, 403, 403]);
+  expect(ports.command).not.toHaveBeenCalled();
+  expect(ports.exportArticle).not.toHaveBeenCalled();
+  expect(ports.upload).not.toHaveBeenCalled();
 });
 
 it('uses the authenticated employee, active thread and exact module revision for reads and commands', async () => {

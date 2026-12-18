@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type * as Contracts from '@allrice/contracts';
 import {
   brandMediaRelease,
   makeObjectKey,
@@ -11,6 +12,11 @@ import {
   transitionBrandMediaPublication,
 } from '@allrice/contracts';
 import { createFileArchive } from '@allrice/file-archives';
+
+vi.mock('@allrice/contracts', async (original) => ({
+  ...(await original<typeof Contracts>()),
+  brandMediaPluginPublished: true,
+}));
 import * as dbClient from '../core/client.ts';
 import {
   createRuntimeFixtureDatabase,

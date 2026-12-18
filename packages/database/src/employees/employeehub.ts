@@ -2,7 +2,11 @@ import {
   notifyNativeRosterInsert,
   notifyNativeRosterInserts,
 } from './native-roster-notification.ts';
-import { brandMediaTools, type BrandMediaInvocation } from '@allrice/contracts';
+import {
+  brandMediaPluginPublished,
+  brandMediaTools,
+  type BrandMediaInvocation,
+} from '@allrice/contracts';
 import {
   freezeEmployeeMemoryIndexV2,
   freezeEmployeePersonaDocuments,
@@ -1668,21 +1672,22 @@ export async function prepareEmployeeRunBinding(
       ? manifest.data.capabilityBindings.toolNames
       : undefined,
   );
-  const { freezeBrandMediaModule } =
-    await import('../brand-media/server-wiring.ts');
-  const module = instance
-    ? await freezeBrandMediaModule(
-        {
-          organizationId: input.context.organizationId,
-          workspaceId: input.workspaceId,
-          ownerId: actorId,
-          instanceId: instance.id,
-        },
-        grantedCapabilities,
-        input.moduleInvocation,
-        transaction,
-      )
-    : undefined;
+  const module =
+    brandMediaPluginPublished && instance
+      ? await (
+          await import('../brand-media/server-wiring.ts')
+        ).freezeBrandMediaModule(
+          {
+            organizationId: input.context.organizationId,
+            workspaceId: input.workspaceId,
+            ownerId: actorId,
+            instanceId: instance.id,
+          },
+          grantedCapabilities,
+          input.moduleInvocation,
+          transaction,
+        )
+      : undefined;
   if (input.moduleInvocation && !module)
     throw new DataAccessError('authorization_denied');
   // Tenant assignment pointers change on publication. Freeze the exact revision

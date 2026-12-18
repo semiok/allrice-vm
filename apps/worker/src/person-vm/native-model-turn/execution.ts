@@ -146,8 +146,8 @@ type Installed = Awaited<
   assertCall: ModelGatewayAuthority['assertCall'];
   hasAccountAttribution(call: ModelCallBinding): boolean;
   requiresCompleteModelRequest(call: ModelCallBinding): boolean;
-  recordsBrandMediaMemory: NonNullable<
-    ModelGatewayAuthority['recordsBrandMediaMemory']
+  recordsPersonalMemory: NonNullable<
+    ModelGatewayAuthority['recordsPersonalMemory']
   >;
   teamModelDispatchGuard: NonNullable<
     ProductionNativeModelExecution['authority']['teamModelDispatchGuard']
@@ -286,8 +286,8 @@ export function createProductionNativeModelExecution(
       requiresCompleteModelRequest(call) {
         return installed?.requiresCompleteModelRequest(call) ?? false;
       },
-      recordsBrandMediaMemory(call) {
-        return installed?.recordsBrandMediaMemory(call) ?? false;
+      recordsPersonalMemory(call) {
+        return installed?.recordsPersonalMemory(call) ?? false;
       },
       lockAccountExecution(call, signal, transaction, readLockedPrincipal) {
         if (!installed) return reject();
@@ -394,6 +394,7 @@ export function createProductionNativeModelExecution(
       const memory = host.nativeMemory;
       const { matchesMemoryTools, publishMemoryCall, readMemoryIndex } =
         createTurnMemoryContext({
+          allowsPersonalMemory: (call) => call.native.brandMediaAi !== true,
           memory,
           calls,
           toolRequests,
@@ -3273,13 +3274,11 @@ export function createProductionNativeModelExecution(
               ?.requiresCompleteModelRequest ?? false
           );
         },
-        recordsBrandMediaMemory(call) {
+        recordsPersonalMemory(call) {
           const entry = calls.get(call.native.callId);
-          // Root Goal, pure Schedule, and mixed Human+Schedule assistant turns
-          // never receive Host personal memory (memory-context.ts:405-413), so
-          // sealing emptyMemoryDigest lets BrandMedia compaction retain their
-          // replies and paired tool results instead of treating them as legacy
-          // unproven frames.
+          // Root Goal and scheduled assistant turns can attest an empty
+          // memory context. History projection preserves their tool pairs
+          // when it has this proof.
           if (
             !entry?.account ||
             call.native.attemptKind !== 'assistant' ||
@@ -3408,8 +3407,17 @@ export function createProductionNativeModelExecution(
               entry.vocationalFileRequest
                 ? await entry.account.withPreparedFirstWrite(signal, runPrepare)
                 : await runPrepare();
-            if (prepared && entry && calls.get(call.native.callId) === entry)
+            if (prepared && entry && calls.get(call.native.callId) === entry) {
               callsWithPreparedReferences.add(entry);
+              const materialLoginIds = entry.account?.currentMaterialLoginIds;
+              if (
+                materialLoginIds?.length &&
+                prepared.materialHistory !== undefined
+              ) {
+                entry.currentMaterialHistory = prepared.materialHistory;
+                return { ...prepared, materialLoginIds };
+              }
+            }
             return prepared;
           };
         })(),

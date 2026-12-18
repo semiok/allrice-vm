@@ -5,6 +5,7 @@ import type {
   DEntryModelLiveOpening,
   DEntryModelProjectionKey,
   DEntryModelProjectionPath,
+  ModelSourceHistoryProof,
 } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type {
@@ -28,6 +29,7 @@ import {
   dEntryModelDisclosureProofSchema,
   dEntryModelProjectionKeys,
   isDEntryModelProjectionKey,
+  modelSourceHistoryLimit,
 } from './model-disclosure-wire.js';
 import {
   returnFileHistoryPrefix,
@@ -44,7 +46,15 @@ import {
   pendingQuestion,
   readAccountHistoryRecord,
 } from './team-history.js';
-import { repeatedAccountTool } from './tool-disclosure.js';
+import {
+  accountDisclosurePolicy,
+  accountHistoryRecord,
+  brandMediaHistoryKey,
+  fileInputs,
+  isEmployeeMaterialHistoryCandidate,
+  readBrandMediaHistoryProof,
+  repeatedAccountTool,
+} from './tool-disclosure.js';
 
 const modelDisclosureRecord = 'plugin:allrice/model-disclosure';
 const reminderDisclosureRecord = 'plugin:allrice/repeat-reminder-source';
@@ -60,6 +70,7 @@ function recordedProofSchema(z: typeof Zod) {
     kind: z.enum(['assistant', 'compaction']),
     proof: dEntryModelDisclosureProofSchema(z),
     relayInputsChecked: z.literal(true).optional(),
+    materialInputsChecked: z.literal(true).optional(),
   });
 }
 type RecordedProof = Zod.infer<ReturnType<typeof recordedProofSchema>>;
@@ -141,6 +152,17 @@ function joinEvidence(
   if (epochs.size > 1 || proof.some(({ unconfirmed }) => unconfirmed))
     return { unconfirmed: true };
   const [teamGrantEpoch] = epochs;
+  const materialHistory = [
+    ...new Map(
+      proof.flatMap(({ materialHistory }) =>
+        (materialHistory ?? []).map(
+          (pin) => [JSON.stringify(pin), pin] as const,
+        ),
+      ),
+    ).values(),
+  ];
+  if (materialHistory.length > modelSourceHistoryLimit)
+    return { unconfirmed: true };
   return {
     ...(teamGrantEpoch && { teamGrantEpoch }),
     teamHistorySubjects: [
@@ -162,6 +184,7 @@ function joinEvidence(
         proof.flatMap(({ returnFileProofIds }) => returnFileProofIds ?? []),
       ),
     ],
+    ...(materialHistory.length && { materialHistory }),
     ...(liveLoginIds?.length && { liveLoginIds: [...new Set(liveLoginIds)] }),
   };
 }
@@ -242,6 +265,7 @@ function historyIndex(
   readPluginRecord: typeof pluginRecordOf,
   inheritedEventCount: number,
   childStartAt: number | undefined,
+  sessionId: SessionId,
 ) {
   const bySequence = new Map<number, Evidence>();
   const liveLoginsBySequence = new Map<
@@ -299,6 +323,10 @@ function historyIndex(
   let compactionLogins: readonly string[] | undefined;
   let attemptProof: Evidence | undefined;
   let attemptCheckedRelays = false;
+  let activeOpening: string | undefined;
+  let attemptMaterial: Evidence | undefined;
+  let legacyTurnMaterial: Evidence | undefined;
+  const adoptedMaterial = new Map<string, ModelSourceHistoryProof>();
   let attemptLogins: readonly string[] | undefined;
   let resultProof: Evidence | undefined;
   let resultLogins: readonly string[] | undefined;
@@ -309,10 +337,37 @@ function historyIndex(
     `${id}/${startedAfterSeq}`;
   const relayInputs = () =>
     appendEvidence(childInput?.evidence, consumedRelays);
-  const currentAttemptProof = () =>
-    step && !attemptCheckedRelays
-      ? appendEvidence(attemptProof, relayInputs())
-      : attemptProof;
+  function currentAttemptProof() {
+    if (!step) return attemptProof;
+    const proof = attemptCheckedRelays
+      ? attemptProof
+      : appendEvidence(attemptProof, relayInputs());
+    return appendEvidence(proof, attemptMaterial ?? legacyTurnMaterial);
+  }
+  function rememberAdoptedMaterial(message: UserMessage) {
+    if (legacyTurnMaterial === unconfirmed) return;
+    // The native loop writes user/message after claiming the input for this
+    // turn. Older dispatch records may omit the material it could read.
+    const locators = fileInputs(message.content, false, true);
+    if (!locators) {
+      legacyTurnMaterial = unconfirmed;
+      rememberStepProof();
+      return;
+    }
+    const previous = adoptedMaterial.size;
+    for (const pin of locators) {
+      if (!isEmployeeMaterialHistoryCandidate([pin])) continue;
+      adoptedMaterial.set(brandMediaHistoryKey(pin), pin);
+      if (adoptedMaterial.size > modelSourceHistoryLimit) {
+        legacyTurnMaterial = unconfirmed;
+        rememberStepProof();
+        return;
+      }
+    }
+    if (adoptedMaterial.size === previous) return;
+    legacyTurnMaterial = [{ materialHistory: [...adoptedMaterial.values()] }];
+    rememberStepProof();
+  }
   function currentCompactionProof() {
     if (compaction === undefined || compactionCheckedRelays)
       return compactionProof;
@@ -513,6 +568,9 @@ function historyIndex(
     get hasProtectedRelayInput() {
       return Boolean(childInput?.evidence.length || consumedRelays?.length);
     },
+    get hasLegacyMaterialInput() {
+      return Boolean(legacyTurnMaterial?.length);
+    },
     liveLogins(seq: number) {
       return liveLoginsBySequence.get(seq)?.logins;
     },
@@ -599,6 +657,8 @@ function historyIndex(
         step = event;
         attemptProof = undefined;
         attemptCheckedRelays = false;
+        activeOpening = undefined;
+        attemptMaterial = undefined;
         rememberStepProof();
         resultProof = undefined;
         attemptLogins = resultLogins = undefined;
@@ -637,12 +697,14 @@ function historyIndex(
           kind,
           proof,
           relayInputsChecked,
+          materialInputsChecked,
         } = parsed.data;
         const evidence =
           proof.teamGrantEpoch ||
           proof.teamHistorySubjects?.length ||
           proof.teamHistoryReturns?.length ||
           proof.returnFileProofIds?.length ||
+          proof.materialHistory?.length ||
           proof.unconfirmed
             ? [proof]
             : [];
@@ -651,14 +713,30 @@ function historyIndex(
           compactionProof = appendEvidence(compactionProof, evidence);
           compactionLogins = liveLoginIds;
         } else if (kind === 'assistant' && step && step.seq === anchor) {
+          const opening =
+            attemptId && startedAfterSeq !== undefined
+              ? attemptKey(attemptId, startedAfterSeq)
+              : undefined;
+          if (materialInputsChecked) {
+            if (!opening || (activeOpening && opening !== activeOpening))
+              return;
+            activeOpening = opening;
+            attemptMaterial = evidence;
+            attemptLogins = appendLogins(attemptLogins, liveLoginIds);
+          } else {
+            if (opening && opening !== activeOpening) {
+              activeOpening = opening;
+              attemptMaterial = undefined;
+            }
+            attemptProof = appendEvidence(attemptProof, evidence);
+            attemptLogins = liveLoginIds;
+          }
           attemptCheckedRelays ||= relayInputsChecked === true;
-          attemptProof = appendEvidence(attemptProof, evidence);
-          attemptLogins = liveLoginIds;
           rememberStepProof();
-          if (attemptId && startedAfterSeq !== undefined)
-            byAttempt.set(attemptKey(attemptId, startedAfterSeq), {
+          if (opening)
+            byAttempt.set(opening, {
               evidence: currentAttemptProof() ?? [],
-              liveLoginIds,
+              liveLoginIds: attemptLogins,
             });
         }
         return;
@@ -721,7 +799,8 @@ function historyIndex(
           else if (
             upstream.unconfirmed ||
             upstream.teamGrantEpoch ||
-            upstream.returnFileProofIds?.length
+            upstream.returnFileProofIds?.length ||
+            upstream.materialHistory?.length
           )
             evidence = appendEvidence(evidence, [upstream])!;
           const proof = {
@@ -742,12 +821,53 @@ function historyIndex(
           }
           return;
         }
-        if (!claims?.teamSubjects?.length && !claims?.teamReturns?.length)
+        const data =
+          record?.type === accountHistoryRecord
+            ? (record.data as Record<string, unknown>)
+            : undefined;
+        const legacy =
+          data?.disclosurePolicy === accountDisclosurePolicy
+            ? data.brandMediaGrant
+            : undefined;
+        const selected =
+          legacy &&
+          typeof legacy === 'object' &&
+          'version' in legacy &&
+          legacy.version === 1 &&
+          'grant' in legacy &&
+          legacy.grant === null &&
+          'human' in legacy &&
+          legacy.human === true &&
+          'history' in legacy &&
+          Array.isArray(legacy.history) &&
+          legacy.history.length
+            ? legacy.history
+            : undefined;
+        const legacyPins = selected?.flatMap(
+          (pin: unknown) => readBrandMediaHistoryProof(pin) ?? [],
+        );
+        const materialHistory =
+          legacyPins?.length &&
+          legacyPins.length === selected?.length &&
+          isEmployeeMaterialHistoryCandidate(legacyPins) &&
+          legacy &&
+          typeof legacy === 'object' &&
+          'sessionId' in legacy &&
+          legacy.sessionId === sessionId
+            ? legacyPins
+            : undefined;
+        if (
+          !claims?.teamSubjects?.length &&
+          !claims?.teamReturns?.length &&
+          !selected
+        )
           return;
         const parsed = recordedProof.shape.proof.safeParse({
           teamGrantEpoch: claims.teamEpoch,
           teamHistorySubjects: claims.teamSubjects,
           teamHistoryReturns: claims.teamReturns,
+          ...(materialHistory && { materialHistory }),
+          ...(selected && !materialHistory && { unconfirmed: true as const }),
         });
         const proof: Evidence = [
           parsed.success ? parsed.data : { unconfirmed: true },
@@ -936,6 +1056,8 @@ function historyIndex(
         }
         case 'turn/start':
           turnStart = event.seq;
+          adoptedMaterial.clear();
+          legacyTurnMaterial = undefined;
           todos.push({ seq: event.seq });
           if (event.data.turn > outlineNumber) {
             outlineTurn = event.seq;
@@ -1067,6 +1189,7 @@ function historyIndex(
         }
         case 'user/message': {
           const { source, id } = event.data;
+          const relayed = explicitRelay(event.data, event.seq);
           const exactCompaction =
             source.kind === 'compact-checkpoint' &&
             compaction !== undefined &&
@@ -1076,6 +1199,8 @@ function historyIndex(
           let proof = exactCompaction ?? parentProof;
           let logins = exactCompaction ? compactionLogins : parentLogins;
           if (source.kind === 'user') {
+            if (turnStart !== undefined && !relayed)
+              rememberAdoptedMaterial(event.data);
             reminders.clear();
             const outline =
               outlineTurn === undefined ? undefined : outlines.get(outlineTurn);
@@ -1086,7 +1211,7 @@ function historyIndex(
             )
               outline.prompt = event.seq;
           }
-          if (explicitRelay(event.data, event.seq)) {
+          if (relayed) {
             const relay = relaySource(id);
             if (initialChildMessage === id && childInput === undefined)
               childInput = relay ?? { evidence: unconfirmed };
@@ -1211,6 +1336,7 @@ export function installModelDisclosureHistory(
     events: readonly SessionEvent[],
     inheritedEventCount: number,
     origin: string | undefined,
+    sessionId: SessionId,
   ) {
     const index = historyIndex(
       recordedProof,
@@ -1221,6 +1347,7 @@ export function installModelDisclosureHistory(
       native.pluginRecordOf,
       inheritedEventCount,
       origin === 'subagent' ? inheritedEventCount : undefined,
+      sessionId,
     );
     for (const event of events) index.accept(event);
     return index;
@@ -1233,6 +1360,7 @@ export function installModelDisclosureHistory(
       session.snapshotEvents(),
       session.inheritedEventCount,
       session.header.origin,
+      session.id,
     );
     indexes.set(session, index);
     return index;
@@ -1280,18 +1408,30 @@ export function installModelDisclosureHistory(
       liveLoginIds?: readonly string[],
     ) {
       if (kind === 'session-title') return;
+      // The selection keeps the legacy gateway key. Only the independent
+      // material source proof is needed for its final Web publication.
+      const materialHistory = !selection.brandMediaGrant
+        ? (selection.materialHistory ?? selection.brandMediaHistory)
+        : undefined;
+      const materialInputsChecked = Array.isArray(selection.materialHistory);
       const selected =
         [
           selection.teamHistorySubjects,
           selection.teamHistoryReturns,
           selection.returnFileProofIds,
+          materialHistory,
         ].some((ids) => Array.isArray(ids) && ids.length > 0) ||
-        Boolean(liveLoginIds?.length);
+        Boolean(liveLoginIds?.length) ||
+        materialInputsChecked;
       const session = ctx.sessions.get(id);
       if (
         kind === 'assistant' &&
         !selected &&
-        (!session || !liveIndex(session).hasProtectedRelayInput)
+        (!session ||
+          !(
+            liveIndex(session).hasProtectedRelayInput ||
+            liveIndex(session).hasLegacyMaterialInput
+          ))
       )
         return;
       if (
@@ -1319,12 +1459,17 @@ export function installModelDisclosureHistory(
         ...(teamHistorySubjects !== undefined && { teamHistorySubjects }),
         ...(teamHistoryReturns !== undefined && { teamHistoryReturns }),
         ...(returnFileProofIds !== undefined && { returnFileProofIds }),
+        ...(Array.isArray(materialHistory) &&
+          materialHistory.length && { materialHistory }),
       });
       native.appendPluginRecord(session, modelDisclosureRecord, {
         anchor: anchor.seq,
         kind,
         // Older model stamps could predate relay input checks.
         relayInputsChecked: true,
+        ...(materialInputsChecked && {
+          materialInputsChecked: true as const,
+        }),
         ...(opening && {
           attemptId: opening.id,
           startedAfterSeq: opening.cursor,
@@ -1350,6 +1495,7 @@ export function installModelDisclosureHistory(
               snapshot.events,
               snapshot.inheritedEventCount,
               snapshot.meta.origin,
+              id,
             );
           })();
       const proofs: DEntryModelDisclosureProof[] = [];

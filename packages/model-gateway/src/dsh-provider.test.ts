@@ -16,6 +16,7 @@ import {
 import { createNativeModelCallReferences } from './native-call-reference.ts';
 import {
   MODEL_CALL_REFERENCE_HEADER,
+  MODEL_MATERIAL_DISCLOSURE_HEADER,
   type GatewayProvider,
 } from './contract.ts';
 import { gatewayFixture, modelBinding } from './gateway.fixture.ts';
@@ -410,6 +411,66 @@ it('does not sign or send history when the scoped Skill catalog cannot be verifi
   expect(request).not.toHaveBeenCalled();
 });
 
+it.each([0, 1])(
+  'records the Host verdict for %i readable materials before the first native frame',
+  async (count) => {
+    const options = {
+      ...input(),
+      sessionId: modelBinding().native
+        .sessionId as GenerateOptions['sessionId'],
+    };
+    const disclosure = {
+      materialHistory: [
+        { kind: 'link', url: 'https://allricevm.bplabs.xyz/r/source' },
+      ].slice(0, count),
+      liveLoginIds: ['00000000-0000-4000-8000-000000000001'],
+    };
+    const recordMaterialDisclosure = vi.fn();
+    const recordPersonalMemory = vi.fn();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(
+        async () =>
+          new Response(
+            chunks.map((chunk) => JSON.stringify(chunk)).join('\n') + '\n',
+            {
+              headers: {
+                [MODEL_MATERIAL_DISCLOSURE_HEADER]: Buffer.from(
+                  JSON.stringify(disclosure),
+                ).toString('base64url'),
+              },
+            },
+          ),
+      ),
+    );
+    const adapter = new GatewayLlmAdapter(endpoint, 'synthetic', {
+      provider: options.provider,
+      model: options.model,
+      async prepareTeamModelRequest(request) {
+        return { request, recordPersonalMemory };
+      },
+      async resolveCallReference() {
+        return {
+          reference: 'a'.repeat(43),
+          recordMaterialDisclosure,
+          release() {},
+        };
+      },
+    });
+    for await (const chunk of adapter.stream(options)) {
+      expect(chunk).toBeDefined();
+      expect(recordMaterialDisclosure).toHaveBeenCalledExactlyOnceWith(
+        disclosure,
+      );
+      expect(recordPersonalMemory).toHaveBeenCalledExactlyOnceWith(
+        undefined,
+        options.messages,
+        disclosure.materialHistory,
+      );
+    }
+  },
+);
+
 it('sends request-only feedback after BrandMedia, Team and Skill projection', async () => {
   const transport = vi
     .fn<typeof fetch>()
@@ -445,7 +506,7 @@ it('sends request-only feedback after BrandMedia, Team and Skill projection', as
         completeRequest,
       };
     },
-    async prepareBrandMediaModelRequest(request) {
+    async prepareAccountModelHistory(request) {
       return { request: { ...request, system: 'Final BrandMedia prompt.' } };
     },
     async prepareSkillHistory(request) {

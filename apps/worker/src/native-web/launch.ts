@@ -1,3 +1,4 @@
+import { brandMediaPluginPublished } from '@allrice/contracts';
 import { nativeScopedModelPatches } from './model-task-presets.js';
 import type { ModelRouteKey, ScopedModelRule } from '@allrice/model-gateway';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -39,10 +40,7 @@ import {
   nativeSearchToolPatches,
 } from './search-tools.js';
 import { nativeEmployeePersonaPatches } from './employee-instructions.js';
-import {
-  accountBrandMediaDescriptor,
-  readStageAAccountGuestFiles,
-} from './account-guest-artifacts.js';
+import { readStageAAccountGuestFiles } from './account-guest-artifacts.js';
 import { productionNativeMemoryToolDefinitions } from '../person-vm/production-native-memory.js';
 
 /** Trusted host configuration for an ALREADY published loopback endpoint. No
@@ -133,6 +131,7 @@ async function managedModelFiles(directory: string, cliPath: string) {
   const modules = await Promise.all(
     [
       'dsh-provider.js',
+      'memory-frames.js',
       'contract.js',
       'scoped-routes.js',
       'connection-read.js',
@@ -363,7 +362,10 @@ export async function prepareNativeWebLaunch(
           workspaceId,
         })),
         presets,
-        brandMedia: accountBrandMediaDescriptor,
+        ...(brandMediaPluginPublished && {
+          brandMedia: (await import('./account-brand-media-descriptor.js'))
+            .accountBrandMediaDescriptor,
+        }),
         plugins: standard.config.plugins,
         cliPath: config.cliPath,
         reverseOrigin: modelAdapter.origin,
