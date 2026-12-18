@@ -975,8 +975,10 @@ const closedCommands = new Set([
   'plan',
   'compact',
 ]);
+const goalTools = new Set(['get_goal', 'create_goal', 'update_goal']);
 
 function legacyCapability(goalAllowed, kind, id, inventory) {
+  if (kind === 'tools' && !goalAllowed && goalTools.has(id)) return true;
   if (kind === 'rpc' || kind === 'internalRequests') {
     const [namespace, method] = id.split('/');
     const declarations = inventory.get(id) ?? [
@@ -1452,18 +1454,20 @@ function outboundChecks(baseline, current, blocks, supplied) {
   ]) {
     for (const row of proof?.observations ?? []) {
       const { profile, id, state, surface, purpose } = row;
-      if (profile === 'upstream-default' || state === 'disabled') continue;
-      const labels = new Set([surface, ...surfaces(id, purpose)]);
-      const denied = deniedSurfaces.some((key) => labels.has(key));
-      const sensitive = privateOutboundSurfaces.some((key) => labels.has(key));
+      if (state === 'disabled') continue;
+      const isolated = profiles?.[profile];
       const plugins =
-        profiles?.[profile]?.plugins.filter((plugin) => plugin.id === id) ?? [];
+        isolated?.evidence === 'isolated-runtime'
+          ? isolated.plugins.filter((plugin) => plugin.id === id)
+          : [];
       const direct = plugins.find((plugin) => pluginPath(plugin) === id);
       const matching = direct ? [direct] : plugins;
-      if (
-        matching.length &&
-        matching.every((plugin) => plugin.state === 'disabled')
-      )
+      const inconsistent =
+        surface === 'model-requests'
+          ? !matching.some((plugin) => plugin.state === 'enabled')
+          : matching.length > 0 &&
+            matching.every((plugin) => plugin.state === 'disabled');
+      if (inconsistent)
         blocks.push({
           code: 'outbound-profile-state-mismatch',
           source,
@@ -1471,6 +1475,10 @@ function outboundChecks(baseline, current, blocks, supplied) {
           id,
           surface,
         });
+      if (profile === 'upstream-default') continue;
+      const labels = new Set([surface, ...surfaces(id, purpose)]);
+      const denied = deniedSurfaces.some((key) => labels.has(key));
+      const sensitive = privateOutboundSurfaces.some((key) => labels.has(key));
       const approved = approvals.some((prior) => matchesOutbound(row, prior));
       const prior = reference?.observations.some((item) =>
         matchesOutbound(row, item),

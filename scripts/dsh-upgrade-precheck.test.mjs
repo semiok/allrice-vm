@@ -1011,6 +1011,50 @@ it('rejects model observations that conflict with the paired isolated plugin sta
   );
 });
 
+it('requires the observed model provider to be present and active in the isolated profile', async () => {
+  const reports = await useSnapshot((candidate) => {
+    bindPatch(candidate, patch + '\n- id: llm-deepseek\n  disabled: true\n');
+    for (const profile of webProfiles)
+      candidate.profiles[profile].plugins = candidate.profiles[
+        profile
+      ].plugins.filter(({ id }) => id !== 'llm-deepseek');
+  }, 'model-observation-without-provider.json');
+  expect(reports['plugin-profile-diff'].findings).toEqual([]);
+  expect(reports['outbound-surface-diff'].findings).toContainEqual({
+    code: 'outbound-profile-state-mismatch',
+    source: 'candidate',
+    profile: 'ordinary-employee',
+    id: 'llm-deepseek',
+    surface: 'model-requests',
+  });
+});
+
+it('blocks model-facing Goal tools on the ordinary Web profile while retaining history RPC', async () => {
+  const tools = ['get_goal', 'create_goal', 'update_goal'];
+  const reports = await useSnapshot((candidate) => {
+    for (const profiles of [candidate.reference.profiles, candidate.profiles]) {
+      const { capabilities } = profiles['web-client'];
+      capabilities.tools.push(
+        ...tools.map((name) => ({ name, schemaSha256: sha })),
+      );
+      capabilities.rpc.push('goals/get');
+    }
+  }, 'closed-web-goal-tools.json');
+  const report = reports['plugin-profile-diff'];
+  expect(report.findings).toEqual(
+    ['reference', 'candidate'].flatMap((source) =>
+      tools.map((id) => ({
+        code: 'legacy-capability-reopened',
+        profile: 'web-client',
+        source,
+        kind: 'tools',
+        id,
+        surface: undefined,
+      })),
+    ),
+  );
+});
+
 it('accepts Goal capabilities in the same explicitly enabled account launch context', async () => {
   const same = await useSnapshot((candidate) => {
     for (const profile of [
