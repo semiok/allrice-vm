@@ -423,7 +423,7 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
   const todos = {
     sourceNativeSessionId: disclosure.sourceNativeSessionId,
     proofs: [disclosure.proofs[1]],
-    todos: 0,
+    projections: [[['todos'], 0]],
   };
   for (const current of [false, true]) {
     const projection = {
@@ -459,6 +459,42 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
       value: { ...projection, value: current ? projection.value : null },
     });
   }
+  const jobRows = {
+    type: 'rows',
+    jobs: [
+      {
+        id: 'retained-job',
+        owner: disclosure.sourceNativeSessionId,
+        label: 'legal job',
+      },
+      {
+        id: 'withdrawn-job',
+        owner: disclosure.sourceNativeSessionId,
+        label: 'withdrawn Team job',
+      },
+    ],
+  };
+  const jobs = { ...todos, projections: [[['jobs', 'withdrawn-job'], 0]] };
+  f.publishAccount.mockImplementationOnce(
+    async (scope, _token, signal, write) => {
+      expect(scope.modelDisclosure).toEqual(jobs);
+      signal.throwIfAborted();
+      write([false]);
+    },
+  );
+  const jobFrame = once(browser, 'message');
+  peer.send(
+    JSON.stringify({
+      peer: publicationPeer,
+      proof: { ...proof, modelDisclosure: jobs },
+      frame: JSON.stringify({ type: 'item', streamId: 'jobs', value: jobRows }),
+    }),
+  );
+  expect(JSON.parse(String((await jobFrame)[0]))).toEqual({
+    type: 'item',
+    streamId: 'jobs',
+    value: { ...jobRows, jobs: [jobRows.jobs[0]] },
+  });
 });
 
 it('uses the Guest-measured work once and retires only the expired or denied follow stream', async () => {

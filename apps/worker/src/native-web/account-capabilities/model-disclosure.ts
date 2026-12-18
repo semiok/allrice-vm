@@ -3,6 +3,8 @@ import type {
   DEntryModelDisclosureProof,
   DEntryModelFollowCursor,
   DEntryModelLiveOpening,
+  DEntryModelProjectionKey,
+  DEntryModelProjectionPath,
 } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type {
@@ -11,10 +13,18 @@ import type {
   Session,
 } from '@deepseek-ai/dsh-session';
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
+import type {} from '@deepseek-ai/dsh-agent';
+import type {} from '@deepseek-ai/dsh-subagent';
 import type {} from '@deepseek-ai/dsh-tool-todo';
+import type {} from '@deepseek-ai/dsh-tools';
+import type {} from '@deepseek-ai/dsh-user-approval';
 import type { z as Zod } from 'zod';
 import { DEntryDelegationToolName } from '../account-delegation-wire.js';
-import { dEntryModelDisclosureProofSchema } from './model-disclosure-wire.js';
+import {
+  dEntryModelDisclosureProofSchema,
+  dEntryModelProjectionKeys,
+  isDEntryModelProjectionKey,
+} from './model-disclosure-wire.js';
 import {
   returnFileHistoryPrefix,
   skillContentDigest,
@@ -22,10 +32,17 @@ import {
 } from './skill-history.js';
 import {
   accountTeamResultSource,
+  hasLoggedQuestionBatch,
+  hasQuestionAnswers,
+  hasQuestionBatch,
+  isTimedAskUserQuestionSchema,
+  pendingQuestion,
   readAccountHistoryRecord,
 } from './team-history.js';
+import { repeatedAccountTool } from './tool-disclosure.js';
 
 const modelDisclosureRecord = 'plugin:allrice/model-disclosure';
+const reminderDisclosureRecord = 'plugin:allrice/repeat-reminder-source';
 const cordisOriginal = Symbol.for('cordis.original');
 const original = (session: Session): Session =>
   Reflect.get(session, cordisOriginal) ?? session;
@@ -47,8 +64,21 @@ function legacyFileDispatchSchema(z: typeof Zod) {
     phase: z.enum(['assistant', 'compaction']),
     anchor: z.int().nonnegative(),
     sources: z.array(z.string()),
+    relayInputsChecked: z.literal(true).optional(),
   });
 }
+
+function reminderDisclosureSchema(z: typeof Zod) {
+  return z.strictObject({
+    messageId: z.string().min(1),
+    callId: z.string().min(1),
+    rootCallId: z.string().min(1),
+    anchor: z.int().nonnegative(),
+  });
+}
+type ReminderDisclosure = Zod.infer<
+  ReturnType<typeof reminderDisclosureSchema>
+>;
 
 function returnFileReceiptSchema(z: typeof Zod) {
   return z.object({
@@ -61,14 +91,108 @@ function returnFileReceiptSchema(z: typeof Zod) {
   });
 }
 
+// These native plugins can be present in the Guest's composition without
+// being Worker dependencies. Read only their journal linkage here.
+const sideEffectTypes = new Set([
+  'deliverables/presented',
+  'job/registered',
+  'job/settled',
+]);
+function sideEffectSchema(z: typeof Zod) {
+  const job = z.object({
+    jobId: z.string(),
+    toolCall: z.object({ rootCallId: z.string() }).optional(),
+  });
+  return z.discriminatedUnion('type', [
+    z.object({
+      type: z.literal('deliverables/presented'),
+      data: z.object({ callId: z.string() }),
+    }),
+    z.object({ type: z.literal('job/registered'), data: job }),
+    z.object({ type: z.literal('job/settled'), data: job }),
+  ]);
+}
+
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
     [modelDisclosureRecord]: RecordedProof;
+    [reminderDisclosureRecord]: ReminderDisclosure;
   }
 }
 
 type Evidence = readonly DEntryModelDisclosureProof[];
 type AttemptEvidence = { evidence: Evidence; liveLoginIds?: readonly string[] };
+const unconfirmed: Evidence = [{ unconfirmed: true }];
+type UserMessage = Extract<SessionEvent, { type: 'user/message' }>['data'];
+
+function joinEvidence(
+  proof: Evidence,
+  liveLoginIds?: readonly string[],
+): DEntryModelDisclosureProof {
+  const epochs = new Set(
+    proof.flatMap(({ teamGrantEpoch }) => teamGrantEpoch ?? []),
+  );
+  if (epochs.size > 1 || proof.some(({ unconfirmed }) => unconfirmed))
+    return { unconfirmed: true };
+  const [teamGrantEpoch] = epochs;
+  return {
+    ...(teamGrantEpoch && { teamGrantEpoch }),
+    teamHistorySubjects: [
+      ...new Set(
+        proof.flatMap(({ teamHistorySubjects }) => teamHistorySubjects ?? []),
+      ),
+    ],
+    teamHistoryReturns: [
+      ...new Map(
+        proof.flatMap(({ teamHistoryReturns }) =>
+          (teamHistoryReturns ?? []).map(
+            (report) => [JSON.stringify(report), report] as const,
+          ),
+        ),
+      ).values(),
+    ],
+    returnFileProofIds: [
+      ...new Set(
+        proof.flatMap(({ returnFileProofIds }) => returnFileProofIds ?? []),
+      ),
+    ],
+    ...(liveLoginIds?.length && { liveLoginIds: [...new Set(liveLoginIds)] }),
+  };
+}
+
+function appendLogins(
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): readonly string[] | undefined {
+  if (!left?.length) return right;
+  if (!right?.length || left === right) return left;
+  return [...new Set([...left, ...right])];
+}
+
+function recordOrigin<K>(index: Map<K, number[]>, key: K, seq: number) {
+  const origins = index.get(key);
+  if (origins) origins.push(seq);
+  else index.set(key, [seq]);
+}
+// Match the native outline fold's decision to emit a preview. Only the
+// identities are needed here. The projection itself owns the visible text.
+function hasPreview(
+  content: readonly { type: string; text?: string }[],
+  limit: number,
+) {
+  let length = 0;
+  for (const block of content) {
+    if (block.type !== 'text' || block.text === undefined) continue;
+    if (
+      length >= limit * 2 ||
+      block.text.length > limit * 2 ||
+      /\S/u.test(block.text)
+    )
+      return true;
+    length += block.text.length + (length === 0 ? 0 : 1);
+  }
+  return false;
+}
 
 function appendEvidence(
   left: Evidence | undefined,
@@ -83,7 +207,11 @@ function historyIndex(
   recordedProof: ReturnType<typeof recordedProofSchema>,
   legacyFileDispatch: ReturnType<typeof legacyFileDispatchSchema>,
   returnFileReceipt: ReturnType<typeof returnFileReceiptSchema>,
+  reminderDisclosure: ReturnType<typeof reminderDisclosureSchema>,
+  sideEffect: ReturnType<typeof sideEffectSchema>,
   readPluginRecord: typeof pluginRecordOf,
+  inheritedEventCount: number,
+  childStartAt: number | undefined,
 ) {
   const bySequence = new Map<number, Evidence>();
   const liveLoginsBySequence = new Map<
@@ -95,13 +223,52 @@ function historyIndex(
   const calls = new Map<string, Extract<SessionEvent, { type: 'tool/call' }>>();
   const fileReceipts = new Map<string, Zod.infer<typeof returnFileReceipt>>();
   const protectedResults = new Map<number, { id: string; callId: string }>();
-  const todos: { seq: number; evidence?: Evidence; written?: true }[] = [];
+  const todos: { seq: number; written?: true }[] = [];
+  const outlines = new Map<
+    number,
+    {
+      prompt?: number;
+      responses: { cut: number; seq: number }[];
+    }
+  >();
+  const children = new Map<string, number[]>();
+  const activeQuestions = new Map<string, { seq: number; ask?: number }[]>();
+  const settledQuestions = new Map<string, { seq: number; ask: number }[]>();
+  const inbox = new Map<string, number[]>();
+  const descriptors = new Set<number>();
+  const turnEnds = new Map<number, number>();
+  const reminders = new Map<string, number[]>();
+  const reminderCalls = new Map<string, { rootCallId: string; seq: number }>();
+  const reminderMessageSources = new Map<string, number>();
+  const questionCalls = new Map<string, number>();
+  let timedQuestions = false;
+  const jobRows = new Map<string, number>();
+  const pendingRelays = new Map<string, number>();
+  const spliceSources = new Map<
+    number,
+    {
+      parent: Evidence | undefined;
+      parentLogins: readonly string[] | undefined;
+      messages: Map<string, AttemptEvidence>;
+    }
+  >();
+  const initialDescriptors: { seq: number; parent: Evidence | undefined }[] =
+    [];
+  let initialChildMessage: string | undefined;
+  let childInput: AttemptEvidence | undefined;
+  let consumedRelays: Evidence | undefined;
+  let outlineTurn: number | undefined;
+  let outlineNumber = -1;
+  let outlineDraft: number | undefined;
+  let lastAssistant: number | undefined;
   let turnStart: number | undefined;
   let step: Extract<SessionEvent, { type: 'step/start' }> | undefined;
   let compaction: number | undefined;
   let compactionProof: Evidence | undefined;
+  let compactionCheckedRelays = false;
   let compactionLogins: readonly string[] | undefined;
   let attemptProof: Evidence | undefined;
+  let attemptCheckedRelays = false;
   let attemptLogins: readonly string[] | undefined;
   let resultProof: Evidence | undefined;
   let resultLogins: readonly string[] | undefined;
@@ -110,25 +277,279 @@ function historyIndex(
     `${fact.turn}/${fact.step}`;
   const attemptKey = (id: string, startedAfterSeq: number) =>
     `${id}/${startedAfterSeq}`;
+  const relayInputs = () =>
+    appendEvidence(childInput?.evidence, consumedRelays);
+  const currentAttemptProof = () =>
+    step && !attemptCheckedRelays
+      ? appendEvidence(attemptProof, relayInputs())
+      : attemptProof;
+  function currentCompactionProof() {
+    if (compaction === undefined || compactionCheckedRelays)
+      return compactionProof;
+    const relay = relayInputs();
+    // An explicit empty stamp attests to an ordinary projected checkpoint.
+    return relay?.length
+      ? appendEvidence(compactionProof, relay)
+      : compactionProof;
+  }
+  function rememberStepProof() {
+    if (!step) return;
+    const evidence = currentAttemptProof();
+    if (evidence?.length) byStep.set(stepKey(step.data), evidence);
+    else byStep.delete(stepKey(step.data));
+  }
   function remember(
     seq: number,
     evidence: Evidence | undefined,
     logins?: readonly string[],
   ) {
-    if (evidence) bySequence.set(seq, evidence);
-    if (evidence?.length && logins)
-      liveLoginsBySequence.set(seq, { logins, turnStart });
+    if (evidence?.length) bySequence.set(seq, evidence);
+    else bySequence.delete(seq);
+    if (logins?.length) liveLoginsBySequence.set(seq, { logins, turnStart });
+    else liveLoginsBySequence.delete(seq);
+  }
+  function explicitRelay(message: UserMessage, seq: number) {
+    const { source } = message;
+    if (source.kind === 'agent-message' || source.kind === 'subagent-settled')
+      return true;
+    if (
+      childStartAt !== undefined &&
+      seq >= childStartAt &&
+      source.kind === 'user' &&
+      !('rpcId' in source) &&
+      (initialChildMessage === undefined || initialChildMessage === message.id)
+    ) {
+      initialChildMessage = message.id;
+      return true;
+    }
+    return false;
+  }
+  function relaySource(messageId: string) {
+    const anchor = pendingRelays.get(messageId);
+    return anchor === undefined
+      ? undefined
+      : spliceSources.get(anchor)?.messages.get(messageId);
+  }
+  function jobSource(id: string): AttemptEvidence {
+    const seq = jobRows.get(id);
+    return seq === undefined
+      ? { evidence: unconfirmed }
+      : {
+          evidence: bySequence.get(seq) ?? [],
+          liveLoginIds: liveLoginsBySequence.get(seq)?.logins,
+        };
+  }
+  function liveLoginsAt(seq: number, cut: number | undefined, delta = false) {
+    if (cut === undefined || seq > cut) return;
+    const origin = liveLoginsBySequence.get(seq);
+    if (!origin) return;
+    if (delta && seq === cut) return origin.logins;
+    if (origin.turnStart === undefined) return;
+    const end = turnEnds.get(origin.turnStart);
+    if (end === undefined || cut < end || (delta && cut === end))
+      return origin.logins;
+  }
+  function rememberReminderCall(
+    name: string,
+    callId: string,
+    rootCallId: string,
+    seq: number,
+  ) {
+    recordOrigin(reminders, name, seq);
+    reminderCalls.set(callId, { rootCallId, seq });
+  }
+  function notificationSource(
+    message: UserMessage,
+  ): AttemptEvidence | undefined {
+    const { source } = message;
+    if (source.kind === 'user-question-reply') {
+      const ask = questionCalls.get(source.callId);
+      return ask === undefined
+        ? { evidence: unconfirmed }
+        : {
+            evidence: bySequence.get(ask) ?? [],
+            liveLoginIds: liveLoginsBySequence.get(ask)?.logins,
+          };
+    }
+    if ((source.kind as string) === 'tool-jobs') {
+      // The bounded notice can omit the id while its summary still has a label.
+      const text = message.content[0];
+      const id =
+        text?.type === 'text' &&
+        /^background job ([^\s(]+)/u.exec(text.text)?.[1];
+      return id ? jobSource(id) : { evidence: unconfirmed };
+    }
+    if (source.kind !== 'repeat-tool-reminder') return;
+    const tool = repeatedAccountTool(message);
+    const origin = reminderMessageSources.get(message.id);
+    // Retained journals predate the occurrence witness. The PTC calls
+    // contribute to the same native reminder chain as direct tool calls.
+    const calls =
+      origin !== undefined
+        ? [origin]
+        : (tool && reminders.get(tool)) || [...reminders.values()].flat();
+    if (!calls.length) return { evidence: unconfirmed };
+    let proof: Evidence | undefined;
+    let logins: readonly string[] | undefined;
+    for (const seq of calls) {
+      proof = appendEvidence(proof, bySequence.get(seq));
+      logins = appendLogins(logins, liveLoginsBySequence.get(seq)?.logins);
+    }
+    return { evidence: proof ?? [], liveLoginIds: logins };
+  }
+  function refreshSplice(
+    seq: number,
+    splice: NonNullable<ReturnType<typeof spliceSources.get>>,
+  ) {
+    let proof = splice.parent;
+    let logins = splice.parentLogins;
+    for (const source of splice.messages.values()) {
+      proof = appendEvidence(proof, source.evidence);
+      logins = appendLogins(logins, source.liveLoginIds);
+    }
+    remember(seq, proof, logins);
+  }
+  function originAt(
+    key: DEntryModelProjectionKey,
+    item: Record<string, unknown>,
+    cut: number,
+    path: DEntryModelProjectionPath,
+    occurrence: number,
+  ): readonly number[] {
+    switch (key) {
+      case 'todos': {
+        const latest = todos.findLast((write) => write.seq <= cut);
+        return latest?.written ? [latest.seq] : [];
+      }
+      case 'turnOutline': {
+        const turn =
+          typeof item.seq === 'number' ? outlines.get(item.seq) : undefined;
+        const seq =
+          path[1] === 'prompt'
+            ? turn?.prompt
+            : turn?.responses.findLast((response) => response.cut <= cut)?.seq;
+        return seq === undefined ? [] : [seq];
+      }
+      case 'subagentCatalog':
+        return typeof item.id === 'string' ? (children.get(item.id) ?? []) : [];
+      case 'userQuestions': {
+        if (typeof item.callId !== 'string') return [];
+        if (path[1] === 'active') {
+          const row = activeQuestions
+            .get(item.callId)
+            ?.findLast(({ seq }) => seq <= cut);
+          return row?.ask === undefined ? [] : [row.ask];
+        }
+        const row = settledQuestions.get(item.callId)?.[occurrence];
+        return row && row.seq <= cut ? [row.ask, row.seq] : [];
+      }
+      case 'inbox':
+        if (typeof item.id === 'string') {
+          const latest = inbox.get(item.id)?.findLast((seq) => seq <= cut);
+          if (latest !== undefined) return [latest];
+        }
+        return [];
+      case 'subagent':
+        return typeof item.seq === 'number' && descriptors.has(item.seq)
+          ? [item.seq]
+          : [];
+    }
+  }
+  function questionChanged(
+    callId: string,
+    seq: number,
+    ask?: number,
+    settled = false,
+  ) {
+    const origin = questionCalls.get(callId);
+    if (ask !== undefined) questionCalls.set(callId, ask);
+    else if (origin === undefined) return;
+    else questionCalls.delete(callId);
+    if (seq < inheritedEventCount) return;
+    const revisions = activeQuestions.get(callId) ?? [];
+    if (!activeQuestions.has(callId)) activeQuestions.set(callId, revisions);
+    revisions.push({ seq, ask });
+    if (settled && origin !== undefined) {
+      const answers = settledQuestions.get(callId) ?? [];
+      if (!settledQuestions.has(callId)) settledQuestions.set(callId, answers);
+      answers.push({ seq, ask: origin });
+    }
   }
   return {
     bySequence,
+    get hasProtectedHistory() {
+      return bySequence.size > 0;
+    },
+    get hasProtectedChildInput() {
+      return Boolean(childInput?.evidence.length);
+    },
     liveLogins(seq: number) {
       return liveLoginsBySequence.get(seq)?.logins;
     },
-    todoAt(seq: number) {
-      const latest = todos.findLast((write) => write.seq <= seq);
-      return latest?.written
-        ? latest.evidence
-        : [{ unconfirmed: true } as const];
+    liveLoginsAt,
+    job: jobSource,
+    reminderCall(callId: string, rootCallId: string) {
+      const origin = reminderCalls.get(callId);
+      if (origin && origin.rootCallId === rootCallId) return origin.seq;
+    },
+    relay(outputStart?: number) {
+      const sequences =
+        outputStart === undefined
+          ? lastAssistant === undefined
+            ? []
+            : [lastAssistant]
+          : [...bySequence.keys(), ...liveLoginsBySequence.keys()].filter(
+              (seq) => seq >= outputStart,
+            );
+      let proof =
+        outputStart === undefined
+          ? (resultProof ?? currentAttemptProof())
+          : childInput?.evidence;
+      let logins =
+        outputStart === undefined
+          ? (resultLogins ?? attemptLogins)
+          : childInput?.liveLoginIds;
+      for (const seq of sequences) {
+        proof = appendEvidence(proof, bySequence.get(seq));
+        logins = appendLogins(logins, liveLoginsBySequence.get(seq)?.logins);
+      }
+      return proof?.length || logins?.length
+        ? joinEvidence(proof ?? [], logins)
+        : undefined;
+    },
+    projection(
+      key: DEntryModelProjectionKey,
+      item: Record<string, unknown>,
+      cut: number | undefined,
+      liveThrough: number | undefined,
+      delta: boolean,
+      path: DEntryModelProjectionPath,
+      occurrence: number,
+    ): AttemptEvidence {
+      if (cut === undefined || cut > cursor) return { evidence: unconfirmed };
+      const origins = originAt(key, item, cut, path, occurrence).filter(
+        (seq) => seq <= cut,
+      );
+      if (!origins.length) return { evidence: unconfirmed };
+      let evidence: Evidence | undefined;
+      let liveLoginIds: readonly string[] | undefined;
+      for (const seq of origins) {
+        const itemSource =
+          key === 'inbox' && typeof item.id === 'string'
+            ? spliceSources.get(seq)?.messages.get(item.id)
+            : undefined;
+        evidence = appendEvidence(
+          evidence,
+          itemSource ? itemSource.evidence : bySequence.get(seq),
+        );
+        const origin = liveLoginsAt(seq, liveThrough, delta);
+        if (origin)
+          liveLoginIds = appendLogins(
+            liveLoginIds,
+            itemSource ? itemSource.liveLoginIds : origin,
+          );
+      }
+      return { evidence: evidence ?? [], liveLoginIds };
     },
     attempt(attempt: DEntryModelLiveOpening): AttemptEvidence | undefined {
       const key = attemptKey(attempt.attemptId, attempt.startedAfterSeq);
@@ -141,24 +562,45 @@ function historyIndex(
     },
     accept(event: SessionEvent) {
       if (event.seq <= cursor) return;
+      if (cursor < inheritedEventCount && event.seq >= inheritedEventCount) {
+        // The native question projection starts afresh at the fork cut.
+        // Prefix calls still carry journal provenance within the prefix.
+        questionCalls.clear();
+        timedQuestions = false;
+      }
       cursor = event.seq;
       if (event.type === 'step/start') {
         if (step) byStep.delete(stepKey(step.data));
         step = event;
-        attemptProof = resultProof = undefined;
+        attemptProof = undefined;
+        attemptCheckedRelays = false;
+        rememberStepProof();
+        resultProof = undefined;
         attemptLogins = resultLogins = undefined;
         calls.clear();
         fileReceipts.clear();
+        reminderCalls.clear();
         return;
       }
       if (event.type === 'compaction/start') {
         compaction = event.seq;
         compactionProof = undefined;
+        compactionCheckedRelays = false;
         compactionLogins = undefined;
         return;
       }
 
       const record = readPluginRecord(event);
+      if (record?.type === reminderDisclosureRecord) {
+        const parsed = reminderDisclosure.safeParse(record.data);
+        if (parsed.success) {
+          const { callId, rootCallId, messageId, anchor } = parsed.data;
+          const origin = reminderCalls.get(callId);
+          if (origin?.seq === anchor && origin.rootCallId === rootCallId)
+            reminderMessageSources.set(messageId, anchor);
+        }
+        return;
+      }
       if (record?.type === modelDisclosureRecord) {
         const parsed = recordedProof.safeParse(record.data);
         if (!parsed.success) return;
@@ -171,6 +613,7 @@ function historyIndex(
           proof,
         } = parsed.data;
         const evidence =
+          proof.teamGrantEpoch ||
           proof.teamHistorySubjects?.length ||
           proof.teamHistoryReturns?.length ||
           proof.returnFileProofIds?.length ||
@@ -178,14 +621,15 @@ function historyIndex(
             ? [proof]
             : [];
         if (kind === 'compaction' && anchor === compaction) {
-          compactionProof = evidence;
+          compactionProof = appendEvidence(compactionProof, evidence);
           compactionLogins = liveLoginIds;
         } else if (kind === 'assistant' && step && step.seq === anchor) {
-          attemptProof = evidence;
+          attemptProof = appendEvidence(attemptProof, evidence);
           attemptLogins = liveLoginIds;
+          rememberStepProof();
           if (attemptId && startedAfterSeq !== undefined)
             byAttempt.set(attemptKey(attemptId, startedAfterSeq), {
-              evidence,
+              evidence: currentAttemptProof() ?? [],
               liveLoginIds,
             });
         }
@@ -199,31 +643,77 @@ function historyIndex(
         }
         const dispatch = legacyFileDispatch.safeParse(record.data);
         if (!dispatch.success) return;
-        const { phase, anchor, sources } = dispatch.data;
+        const { phase, anchor, sources, relayInputsChecked } = dispatch.data;
         const returnFileProofIds = sources.flatMap((source) =>
           source.startsWith(returnFileHistoryPrefix)
             ? [source.slice(returnFileHistoryPrefix.length)]
             : [],
         );
-        if (!returnFileProofIds.length) return;
-        const parsed = recordedProof.shape.proof.safeParse({
-          returnFileProofIds,
-        });
-        const evidence: Evidence = [
-          parsed.success ? parsed.data : { unconfirmed: true },
-        ];
+        const parsed = returnFileProofIds.length
+          ? recordedProof.shape.proof.safeParse({ returnFileProofIds })
+          : undefined;
+        const evidence = parsed?.success
+          ? [parsed.data]
+          : parsed && unconfirmed;
         if (phase === 'compaction' && anchor === compaction) {
+          compactionCheckedRelays = relayInputsChecked === true;
           compactionProof = appendEvidence(compactionProof, evidence);
         } else if (phase === 'assistant' && step && anchor === step.seq) {
+          attemptCheckedRelays = relayInputsChecked === true;
           attemptProof = appendEvidence(attemptProof, evidence);
-          if (attemptProof) byStep.set(stepKey(step.data), attemptProof);
+          rememberStepProof();
         }
         return;
       }
       const earlier = readAccountHistoryRecord(event);
       if (earlier) {
         const { anchor, claims, phase } = earlier;
-        if (phase === 'relay') return;
+        if (phase === 'relay') {
+          const splice = spliceSources.get(anchor);
+          if (!splice || pendingRelays.get(earlier.messageId) !== anchor)
+            return;
+          const relay = recordedProof.shape.proof.safeParse(
+            earlier.modelDisclosure,
+          );
+          const business = recordedProof.shape.proof.safeParse({
+            teamGrantEpoch: claims.teamEpoch,
+            teamHistorySubjects: claims.teamSubjects,
+            teamHistoryReturns: claims.teamReturns,
+          });
+          const { liveLoginIds, ...upstream } = relay.data ?? {};
+          let evidence: Evidence = claims.teamEpoch
+            ? business.success
+              ? [business.data]
+              : unconfirmed
+            : [];
+          // Older stamps establish the sender and Team grant but cannot
+          // attest that the sender did not consume a protected file.
+          if (earlier.modelDisclosure !== null && !relay.success)
+            evidence = unconfirmed;
+          else if (
+            upstream.unconfirmed ||
+            upstream.teamGrantEpoch ||
+            upstream.returnFileProofIds?.length
+          )
+            evidence = appendEvidence(evidence, [upstream])!;
+          const proof = {
+            evidence: appendEvidence(splice.parent, evidence) ?? [],
+            liveLoginIds: appendLogins(splice.parentLogins, liveLoginIds),
+          };
+          splice.messages.set(earlier.messageId, proof);
+          refreshSplice(anchor, splice);
+          if (earlier.messageId === initialChildMessage) {
+            childInput = proof;
+            rememberStepProof();
+            for (const descriptor of initialDescriptors)
+              remember(
+                descriptor.seq,
+                appendEvidence(descriptor.parent, evidence),
+                liveLoginIds,
+              );
+          }
+          return;
+        }
         if (!claims?.teamSubjects?.length && !claims?.teamReturns?.length)
           return;
         const parsed = recordedProof.shape.proof.safeParse({
@@ -238,7 +728,7 @@ function historyIndex(
           compactionProof = appendEvidence(compactionProof, proof);
         } else if (phase === 'assistant' && step && step.seq === anchor) {
           attemptProof = appendEvidence(attemptProof, proof);
-          if (attemptProof) byStep.set(stepKey(step.data), attemptProof);
+          rememberStepProof();
         }
         return;
       }
@@ -247,15 +737,56 @@ function historyIndex(
         (proof, seq) => appendEvidence(proof, bySequence.get(seq)),
         undefined,
       );
+      const parentLogins = event.sourceEventSeqs?.reduce<
+        readonly string[] | undefined
+      >((logins, seq) => {
+        const parent = liveLoginsBySequence.get(seq);
+        return turnStart !== undefined && parent?.turnStart === turnStart
+          ? appendLogins(logins, parent.logins)
+          : logins;
+      }, undefined);
+      function inheritResult() {
+        remember(
+          event.seq,
+          appendEvidence(parentProof, resultProof ?? currentAttemptProof()),
+          appendLogins(parentLogins, resultLogins ?? attemptLogins),
+        );
+      }
       switch (event.type) {
+        case 'request/header': {
+          const tools = event.data.header.tools;
+          timedQuestions =
+            Array.isArray(tools) && tools.some(isTimedAskUserQuestionSchema);
+          remember(event.seq, parentProof, parentLogins);
+          break;
+        }
         case 'assistant/message':
         case 'assistant/attempt': {
           if (!step || stepKey(event.data) !== stepKey(step.data)) break;
-          remember(event.seq, attemptProof, attemptLogins);
+          remember(
+            event.seq,
+            appendEvidence(parentProof, currentAttemptProof()),
+            appendLogins(parentLogins, attemptLogins),
+          );
           const committed = event.type === 'assistant/message';
-          resultProof = committed ? attemptProof : undefined;
-          resultLogins = committed ? attemptLogins : undefined;
+          if (committed) {
+            lastAssistant = event.seq;
+            if (
+              outlineTurn !== undefined &&
+              hasPreview(event.data.message.content, 120)
+            )
+              outlineDraft = event.seq;
+          }
+          // An ordinary committed reply has an empty result proof. Keep
+          // that verdict through its tool calls and any subsequent relay.
+          resultProof = committed
+            ? (bySequence.get(event.seq) ?? [])
+            : undefined;
+          resultLogins = committed
+            ? liveLoginsBySequence.get(event.seq)?.logins
+            : undefined;
           attemptProof = undefined;
+          attemptCheckedRelays = false;
           attemptLogins = undefined;
           byStep.delete(stepKey(step.data));
           break;
@@ -263,7 +794,19 @@ function historyIndex(
         case 'tool/call': {
           if (!step || stepKey(event.data) !== stepKey(step.data)) break;
           calls.set(event.data.callId, event);
-          remember(event.seq, resultProof, resultLogins);
+          inheritResult();
+          rememberReminderCall(
+            event.data.name,
+            event.data.callId,
+            event.data.callId,
+            event.seq,
+          );
+          if (
+            timedQuestions &&
+            event.data.name === 'ask_user_question' &&
+            hasLoggedQuestionBatch(event.data.arguments)
+          )
+            questionChanged(event.data.callId, event.seq, event.seq);
           break;
         }
         case 'tool/result': {
@@ -286,7 +829,7 @@ function historyIndex(
             replaced &&
             replaced.id === message.id &&
             replaced.callId === message.toolCallId &&
-            parentProof
+            (parentProof || liveLoginsBySequence.has(replacedSeq))
           ) {
             protectedResults.set(event.seq, replaced);
             // A tool result rewritten during its original turn is still
@@ -338,38 +881,142 @@ function historyIndex(
             ]);
           }
           fileReceipts.delete(message.toolCallId);
-          if (proof?.length) {
+          if (
+            questionCalls.has(message.toolCallId) &&
+            !pendingQuestion(message.content) &&
+            event.data.error?.code !== 'TOOL_OUTCOME_UNKNOWN'
+          )
+            questionChanged(
+              message.toolCallId,
+              event.seq,
+              undefined,
+              event.data.error === undefined &&
+                message.isError !== true &&
+                hasQuestionAnswers(message.content),
+            );
+          const callLogins = currentCall
+            ? liveLoginsBySequence.get(call.seq)?.logins
+            : undefined;
+          if (proof?.length || callLogins?.length || parentLogins?.length) {
             protectedResults.set(event.seq, {
               id: message.id,
               callId: message.toolCallId,
             });
-            remember(
-              event.seq,
-              proof,
-              currentCall
-                ? liveLoginsBySequence.get(call.seq)?.logins
-                : undefined,
-            );
           }
+          remember(event.seq, proof, appendLogins(parentLogins, callLogins));
           break;
         }
         case 'turn/start':
           turnStart = event.seq;
           todos.push({ seq: event.seq });
+          if (event.data.turn > outlineNumber) {
+            outlineTurn = event.seq;
+            outlineNumber = event.data.turn;
+            outlines.set(outlineTurn, { responses: [] });
+            outlineDraft = undefined;
+          }
           break;
         case 'turn/end':
+          if (turnStart !== undefined) turnEnds.set(turnStart, event.seq);
+          if (outlineTurn !== undefined && outlineDraft !== undefined)
+            outlines
+              .get(outlineTurn)
+              ?.responses.push({ cut: event.seq, seq: outlineDraft });
+          outlineDraft = undefined;
           turnStart = undefined;
           remember(event.seq, parentProof);
           break;
         case 'todo/write':
-          remember(event.seq, resultProof, resultLogins);
-          todos.push({ seq: event.seq, evidence: resultProof, written: true });
+          inheritResult();
+          todos.push({ seq: event.seq, written: true });
           break;
-        case 'tool/ptc-dispatch':
-        case 'subagent/catalog': {
-          remember(event.seq, resultProof, resultLogins);
+        case 'tool/ptc-dispatch-start':
+        case 'tool/ptc-dispatch': {
+          const call = calls.get(event.data.rootCallId);
+          if (call) {
+            remember(
+              event.seq,
+              appendEvidence(parentProof, bySequence.get(call.seq)),
+              appendLogins(
+                parentLogins,
+                liveLoginsBySequence.get(call.seq)?.logins,
+              ),
+            );
+          } else inheritResult();
+          if (!reminderCalls.has(event.data.subCallId))
+            rememberReminderCall(
+              event.data.name,
+              event.data.subCallId,
+              event.data.rootCallId,
+              event.seq,
+            );
+          if (
+            event.type === 'tool/ptc-dispatch' &&
+            event.data.name === 'ask_user_question' &&
+            !event.data.isError &&
+            pendingQuestion(event.data.content) &&
+            hasQuestionBatch(event.data.arguments)
+          ) {
+            questionChanged(event.data.subCallId, event.seq, event.seq);
+          }
           break;
         }
+        case 'subagent/catalog':
+          inheritResult();
+          recordOrigin(children, event.data.childId, event.seq);
+          break;
+        case 'subagent/descriptor':
+          descriptors.add(event.seq);
+          if (childStartAt !== undefined && event.seq >= childStartAt) {
+            initialDescriptors.push({ seq: event.seq, parent: parentProof });
+            remember(
+              event.seq,
+              appendEvidence(parentProof, childInput?.evidence ?? unconfirmed),
+              childInput?.liveLoginIds,
+            );
+          } else remember(event.seq, parentProof, parentLogins);
+          break;
+        case 'agent/inbox/spliced': {
+          const splice = {
+            parent: parentProof,
+            parentLogins,
+            messages: new Map<string, AttemptEvidence>(),
+          };
+          for (const message of event.data.inserted) {
+            recordOrigin(inbox, message.id, event.seq);
+            let evidence: Evidence | undefined;
+            let liveLoginIds: readonly string[] | undefined;
+            if (explicitRelay(message, event.seq)) {
+              pendingRelays.set(message.id, event.seq);
+              evidence = unconfirmed;
+            } else {
+              const notice = notificationSource(message);
+              evidence = notice?.evidence;
+              liveLoginIds = notice?.liveLoginIds;
+            }
+            reminderMessageSources.delete(message.id);
+            splice.messages.set(message.id, {
+              evidence: appendEvidence(parentProof, evidence) ?? [],
+              liveLoginIds: appendLogins(parentLogins, liveLoginIds),
+            });
+          }
+          if (splice.messages.size) spliceSources.set(event.seq, splice);
+          refreshSplice(event.seq, splice);
+          break;
+        }
+        case 'approval/asked':
+          if (event.data.callId && calls.has(event.data.callId)) {
+            const origin = calls.get(event.data.callId)!.seq;
+            remember(
+              event.seq,
+              appendEvidence(parentProof, bySequence.get(origin)),
+              appendLogins(
+                parentLogins,
+                liveLoginsBySequence.get(origin)?.logins,
+              ),
+            );
+          } else inheritResult();
+          break;
         case 'step/end': {
           if (step) byStep.delete(stepKey(step.data));
           step = attemptProof = resultProof = undefined;
@@ -377,8 +1024,8 @@ function historyIndex(
           break;
         }
         case 'compaction/summary': {
-          let evidence = compactionProof;
-          if (!evidence)
+          let evidence = currentCompactionProof();
+          if (!compactionProof && !compactionCheckedRelays)
             for (const seq of event.data.shadowedSeqs ?? [])
               evidence = appendEvidence(evidence, bySequence.get(seq));
           remember(event.seq, evidence, compactionLogins);
@@ -391,22 +1038,79 @@ function historyIndex(
           break;
         }
         case 'user/message': {
+          const { source, id } = event.data;
           const exactCompaction =
-            event.data.source.kind === 'compact-checkpoint' &&
+            source.kind === 'compact-checkpoint' &&
             compaction !== undefined &&
             event.sourceEventSeqs?.some((seq) => seq === compaction)
-              ? compactionProof
+              ? currentCompactionProof()
               : undefined;
-          const proof = exactCompaction ?? parentProof;
-          remember(
-            event.seq,
-            proof,
-            exactCompaction ? compactionLogins : undefined,
-          );
+          let proof = exactCompaction ?? parentProof;
+          let logins = exactCompaction ? compactionLogins : parentLogins;
+          if (source.kind === 'user') {
+            reminders.clear();
+            const outline =
+              outlineTurn === undefined ? undefined : outlines.get(outlineTurn);
+            if (
+              outline &&
+              outline.prompt === undefined &&
+              hasPreview(event.data.content, 50)
+            )
+              outline.prompt = event.seq;
+          }
+          if (explicitRelay(event.data, event.seq)) {
+            const relay = relaySource(id);
+            if (initialChildMessage === id && childInput === undefined)
+              childInput = relay ?? { evidence: unconfirmed };
+            const evidence = relay?.evidence ?? unconfirmed;
+            consumedRelays = appendEvidence(consumedRelays, evidence);
+            rememberStepProof();
+            proof = appendEvidence(proof, evidence);
+            logins = appendLogins(logins, relay?.liveLoginIds);
+            pendingRelays.delete(id);
+          } else {
+            const queued = inbox.get(id)?.at(-1);
+            const notice =
+              (queued === undefined
+                ? undefined
+                : spliceSources.get(queued)?.messages.get(id)) ??
+              notificationSource(event.data);
+            proof = appendEvidence(proof, notice?.evidence);
+            logins = appendLogins(logins, notice?.liveLoginIds);
+            if (source.kind === 'user-question-reply')
+              questionChanged(source.callId, event.seq, undefined, true);
+          }
+          remember(event.seq, proof, logins);
           break;
         }
-        default:
-          if (parentProof) bySequence.set(event.seq, parentProof);
+        default: {
+          const effect =
+            sideEffectTypes.has(event.type) && sideEffect.safeParse(event).data;
+          if (!effect) {
+            remember(event.seq, parentProof, parentLogins);
+            break;
+          }
+          let origin: number | undefined;
+          if (effect.type === 'deliverables/presented') {
+            origin = calls.get(effect.data.callId)?.seq;
+          } else {
+            const { jobId, toolCall } = effect.data;
+            origin = toolCall && calls.get(toolCall.rootCallId)?.seq;
+            if (effect.type === 'job/settled')
+              origin = jobRows.get(jobId) ?? origin;
+            jobRows.set(jobId, event.seq);
+          }
+          if (origin === undefined) inheritResult();
+          else
+            remember(
+              event.seq,
+              appendEvidence(parentProof, bySequence.get(origin)),
+              appendLogins(
+                parentLogins,
+                liveLoginsBySequence.get(origin)?.logins,
+              ),
+            );
+        }
       }
     },
   };
@@ -419,15 +1123,19 @@ function followPartSchema(z: typeof Zod) {
     step: z.int(),
     startedAfterSeq: z.int().min(-1),
   });
-  const values = z.object({ todos: z.json().optional() });
+  const values = z.looseObject({});
   return z.object({
     type: z.string().optional(),
     key: z.string().optional(),
+    cursor: z.int().min(-1).optional(),
     seq: z.int().optional(),
     asOfSeq: z.int().optional(),
-    value: z.json().optional(),
+    value: z.unknown().optional(),
     projections: z.object({ asOfSeq: z.int(), values }).optional(),
     values: values.optional(),
+    jobs: z
+      .array(z.object({ id: z.string(), owner: z.string().optional() }))
+      .optional(),
     records: z
       .array(z.object({ event: z.object({ seq: z.int().nonnegative() }) }))
       .optional(),
@@ -460,15 +1168,76 @@ export function installModelDisclosureHistory(
   const recordedProof = recordedProofSchema(z);
   const legacyFileDispatch = legacyFileDispatchSchema(z);
   const returnFileReceipt = returnFileReceiptSchema(z);
+  const reminderDisclosure = reminderDisclosureSchema(z);
+  const sideEffect = sideEffectSchema(z);
   const followPart = followPartSchema(z);
+  const object = z.looseObject({});
+  const entries = z.array(object);
   const indexes = new WeakMap<Session, ReturnType<typeof historyIndex>>();
   ctx.on(
     'session/event',
     (session, event) => indexes.get(original(session))?.accept(event),
     { global: true },
   );
+  function buildIndex(
+    events: readonly SessionEvent[],
+    inheritedEventCount: number,
+    origin: string | undefined,
+  ) {
+    const index = historyIndex(
+      recordedProof,
+      legacyFileDispatch,
+      returnFileReceipt,
+      reminderDisclosure,
+      sideEffect,
+      native.pluginRecordOf,
+      inheritedEventCount,
+      origin === 'subagent' ? inheritedEventCount : undefined,
+    );
+    for (const event of events) index.accept(event);
+    return index;
+  }
+  function liveIndex(input: Session) {
+    const session = original(input);
+    const existing = indexes.get(session);
+    if (existing) return existing;
+    const index = buildIndex(
+      session.snapshotEvents(),
+      session.inheritedEventCount,
+      session.header.origin,
+    );
+    indexes.set(session, index);
+    return index;
+  }
+  ctx.on(
+    'tools/post-execute',
+    async (exec, _result, next) => {
+      const decision = await next();
+      if (!exec.agent || !decision.additionalContexts?.length) return decision;
+      const session = exec.agent.session;
+      for (const message of decision.additionalContexts) {
+        if (repeatedAccountTool(message) !== exec.name) continue;
+        const anchor = liveIndex(session).reminderCall(
+          exec.callId,
+          exec.rootCallId,
+        );
+        if (anchor === undefined) continue;
+        native.appendPluginRecord(session, reminderDisclosureRecord, {
+          messageId: message.id,
+          callId: exec.callId,
+          rootCallId: exec.rootCallId,
+          anchor,
+        });
+      }
+      return decision;
+    },
+    { global: true, prepend: true },
+  );
 
   return {
+    relay(session: Session, outputStart?: number) {
+      return liveIndex(session).relay(outputStart);
+    },
     record(
       id: SessionId,
       selection: Record<string, unknown>,
@@ -476,15 +1245,28 @@ export function installModelDisclosureHistory(
       opening?: { id: string; cursor: number },
       liveLoginIds?: readonly string[],
     ) {
+      if (kind === 'session-title') return;
+      const selected =
+        [
+          selection.teamHistorySubjects,
+          selection.teamHistoryReturns,
+          selection.returnFileProofIds,
+        ].some((ids) => Array.isArray(ids) && ids.length > 0) ||
+        Boolean(liveLoginIds?.length);
+      const session = ctx.sessions.get(id);
       if (
-        kind === 'session-title' ||
-        (kind === 'assistant' &&
-          !selection.teamHistorySubjects &&
-          !selection.teamHistoryReturns &&
-          !selection.returnFileProofIds)
+        kind === 'assistant' &&
+        !selected &&
+        (!session?.header.parentSession ||
+          !liveIndex(session).hasProtectedChildInput)
       )
         return;
-      const session = ctx.sessions.get(id);
+      if (
+        kind === 'compaction' &&
+        !selected &&
+        (!session || !liveIndex(session).hasProtectedHistory)
+      )
+        return;
       const anchor = session
         ?.snapshotEvents()
         .findLast(
@@ -500,7 +1282,7 @@ export function installModelDisclosureHistory(
         returnFileProofIds,
       } = selection;
       const proof = recordedProof.shape.proof.parse({
-        ...(teamGrantEpoch !== undefined && { teamGrantEpoch }),
+        ...(selected && teamGrantEpoch !== undefined && { teamGrantEpoch }),
         ...(teamHistorySubjects !== undefined && { teamHistorySubjects }),
         ...(teamHistoryReturns !== undefined && { teamHistoryReturns }),
         ...(returnFileProofIds !== undefined && { returnFileProofIds }),
@@ -524,68 +1306,25 @@ export function installModelDisclosureHistory(
     ): Promise<DEntryModelDisclosure | undefined> {
       const frame = followPart.parse(raw);
       const loaded = ctx.sessions.get(id);
-      const session = loaded && original(loaded);
-      let index = session && indexes.get(session);
-      if (!index) {
-        const events =
-          session?.snapshotEvents() ??
-          (await ctx.sessionController.inspect(id, signal)).events;
-        signal.throwIfAborted();
-        index = historyIndex(
-          recordedProof,
-          legacyFileDispatch,
-          returnFileReceipt,
-          native.pluginRecordOf,
-        );
-        for (const event of events) index.accept(event);
-        if (session) indexes.set(session, index);
-      }
+      const index = loaded
+        ? liveIndex(loaded)
+        : await (async () => {
+            const snapshot = await ctx.sessionController.inspect(id, signal);
+            signal.throwIfAborted();
+            return buildIndex(
+              snapshot.events,
+              snapshot.inheritedEventCount,
+              snapshot.meta.origin,
+            );
+          })();
       const proofs: DEntryModelDisclosureProof[] = [];
       const positions = new Map<string, number>();
-      // A record can depend on more than one compaction input. Join only
-      // proofs from the same epoch. Conflicting retained epochs fail closed.
       function position(
         proof: Evidence | undefined,
         liveLoginIds?: readonly string[],
       ) {
-        if (!proof?.length) return;
-        const epochs = new Set(
-          proof.flatMap(({ teamGrantEpoch }) =>
-            teamGrantEpoch ? [teamGrantEpoch] : [],
-          ),
-        );
-        const joined: DEntryModelDisclosureProof =
-          epochs.size > 1 || proof.some(({ unconfirmed }) => unconfirmed)
-            ? { unconfirmed: true }
-            : {
-                teamGrantEpoch: [...epochs][0],
-                teamHistorySubjects: [
-                  ...new Set(
-                    proof.flatMap(
-                      ({ teamHistorySubjects }) => teamHistorySubjects ?? [],
-                    ),
-                  ),
-                ],
-                teamHistoryReturns: [
-                  ...new Map(
-                    proof.flatMap(({ teamHistoryReturns }) =>
-                      (teamHistoryReturns ?? []).map(
-                        (report) => [JSON.stringify(report), report] as const,
-                      ),
-                    ),
-                  ).values(),
-                ],
-                returnFileProofIds: [
-                  ...new Set(
-                    proof.flatMap(
-                      ({ returnFileProofIds }) => returnFileProofIds ?? [],
-                    ),
-                  ),
-                ],
-                ...(liveLoginIds?.length && {
-                  liveLoginIds: [...liveLoginIds],
-                }),
-              };
+        if (!proof?.length && !liveLoginIds?.length) return;
+        const joined = joinEvidence(proof ?? [], liveLoginIds);
         const key = JSON.stringify(joined);
         const previous = positions.get(key);
         if (previous !== undefined) return previous;
@@ -636,30 +1375,101 @@ export function installModelDisclosureHistory(
         activeEvidence?.evidence,
         activeEvidence?.liveLoginIds,
       );
-      const todoCut =
+      const projectionCut =
         frame.projections ??
         (frame.values
           ? { asOfSeq: frame.asOfSeq, values: frame.values }
           : undefined);
-      const todos =
-        frame.type === 'projection' &&
-        frame.key === 'todos' &&
-        frame.value != null
-          ? position(
-              frame.seq === undefined
-                ? [{ unconfirmed: true }]
-                : index.todoAt(frame.seq),
-              frame.seq === undefined ? undefined : index.liveLogins(frame.seq),
-            )
-          : todoCut?.values.todos != null
-            ? position(
-                todoCut.asOfSeq === undefined
-                  ? [{ unconfirmed: true }]
-                  : index.todoAt(todoCut.asOfSeq),
-              )
-            : undefined;
+      const projections: NonNullable<DEntryModelDisclosure['projections']> = [];
+      function project(
+        key: DEntryModelProjectionKey,
+        value: unknown,
+        cut: number | undefined,
+        liveThrough: number | undefined,
+        delta = false,
+      ) {
+        if (value == null) return;
+        function add(
+          path: DEntryModelProjectionPath,
+          item: Record<string, unknown>,
+          occurrence = 0,
+        ) {
+          const { evidence, liveLoginIds } = index.projection(
+            key,
+            item,
+            cut,
+            liveThrough,
+            delta,
+            path,
+            occurrence,
+          );
+          const proof = position(evidence, liveLoginIds);
+          if (proof !== undefined) projections.push([path, proof]);
+        }
+        switch (key) {
+          case 'todos':
+            add([key], {});
+            break;
+          case 'subagent':
+            add([key], object.parse(value));
+            break;
+          case 'turnOutline':
+            entries.parse(value).forEach((item, offset) => {
+              for (const part of ['prompt', 'response'] as const)
+                if (item[part] !== '') add([key, part, offset], item);
+            });
+            break;
+          case 'subagentCatalog':
+            entries
+              .parse(value)
+              .forEach((item, offset) => add([key, offset], item));
+            break;
+          case 'userQuestions': {
+            const rows = object.parse(value);
+            for (const bucket of ['active', 'settled'] as const) {
+              const occurrences = new Map<unknown, number>();
+              entries.parse(rows[bucket]).forEach((item, offset) => {
+                const occurrence = occurrences.get(item.callId) ?? 0;
+                occurrences.set(item.callId, occurrence + 1);
+                add([key, bucket, offset], item, occurrence);
+              });
+            }
+            break;
+          }
+          case 'inbox': {
+            const rows = object.parse(value);
+            for (const bucket of ['next-turn', 'next-step'] as const)
+              entries
+                .parse(rows[bucket])
+                .forEach((item, offset) => add([key, bucket, offset], item));
+            break;
+          }
+        }
+      }
+      const snapshotCut = frame.type === 'snapshot' ? frame.cursor : undefined;
+      if (frame.type === 'projection' && isDEntryModelProjectionKey(frame.key))
+        project(frame.key, frame.value, frame.seq, frame.seq, true);
+      else if (projectionCut)
+        for (const key of dEntryModelProjectionKeys)
+          project(
+            key,
+            projectionCut.values[key],
+            projectionCut.asOfSeq,
+            snapshotCut,
+          );
+      if (frame.type === 'rows') {
+        for (const job of frame.jobs ?? []) {
+          if (job.owner !== id) continue;
+          const origin = index.job(job.id);
+          const proof = position(origin.evidence, origin.liveLoginIds);
+          if (proof !== undefined) projections.push([['jobs', job.id], proof]);
+        }
+      }
       const records = frame.records?.flatMap(({ event }) => {
-        const source = position(index.bySequence.get(event.seq));
+        const source = position(
+          index.bySequence.get(event.seq),
+          index.liveLoginsAt(event.seq, snapshotCut),
+        );
         return source === undefined
           ? []
           : [[event.seq, source] as [number, number]];
@@ -670,7 +1480,7 @@ export function installModelDisclosureHistory(
         proofs,
         frame: whole,
         assistantStream: stream,
-        todos,
+        ...(projections.length && { projections }),
         records,
       };
     },

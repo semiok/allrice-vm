@@ -1261,6 +1261,10 @@ export function createProductionAccountModel(
     const protectTeamHistory = Boolean(
       wanted.teamHistorySubjects?.length || wanted.teamHistoryReturns?.length,
     );
+    const protectedDisclosure =
+      teamReturnTask !== null ||
+      protectTeamHistory ||
+      Boolean(wanted.returnFileProofIds?.length);
     const teamMemberTask =
       task.source === 'delegation' &&
       !teamReturnTask &&
@@ -1507,13 +1511,6 @@ export function createProductionAccountModel(
                 // disclosure obligation as the original Team return.
                 let assertCurrent: (() => void) | undefined;
                 let deadline: number | undefined;
-                if (protectTeamHistory && !teamReturnTask)
-                  deadline = await lockTaskAdmission(
-                    active,
-                    tx,
-                    allowSucceeded,
-                    true,
-                  );
                 if (teamReturnTask || teamMemberTask || protectTeamHistory) {
                   if (
                     !(await readPersonVmWakeRoster(
@@ -1532,7 +1529,13 @@ export function createProductionAccountModel(
                       allowSucceeded,
                       'delivery',
                     );
-                  else if (protectTeamHistory)
+                  else if (protectTeamHistory) {
+                    deadline = await lockTaskAdmission(
+                      active,
+                      tx,
+                      allowSucceeded,
+                      true,
+                    );
                     assertCurrent = await lockPluginModelDispatch(
                       active,
                       tx,
@@ -1540,7 +1543,7 @@ export function createProductionAccountModel(
                       'delivery',
                       deadline,
                     );
-                  else await lockTaskAdmission(active, tx, allowSucceeded);
+                  } else await lockTaskAdmission(active, tx, allowSucceeded);
                 }
                 if (
                   protectTeamHistory &&
@@ -1754,7 +1757,7 @@ export function createProductionAccountModel(
       const fileProofs = wanted.returnFileProofIds;
       if (
         fileProofs &&
-        (await readDEntryReturnFileProofs(tx, session, fileProofs, true))
+        (await readDEntryReturnFileProofs(tx, root.binding, fileProofs, true))
           .length !== fileProofs.length
       )
         return refuse();
@@ -2170,7 +2173,7 @@ export function createProductionAccountModel(
       context,
       loginSessionId: task.loginSessionId ?? undefined,
       liveDisclosureLoginIds:
-        protectTeamHistory && context.sessionId && steerLoginSessionIds.length
+        protectedDisclosure && context.sessionId
           ? [context.sessionId, ...steerLoginSessionIds]
           : undefined,
       offerModelRoute: pinnedModel?.route,
@@ -2206,6 +2209,7 @@ export function createProductionAccountModel(
           teamReturnReport: {
             messageId,
             text: readAccountTeamReturnModelText(teamReturnTask),
+            disclosure: accountTeamReturnHistoryProof(teamReturnTask),
           },
         }),
       ...(teamRelay && { teamRootRelay: true as const }),

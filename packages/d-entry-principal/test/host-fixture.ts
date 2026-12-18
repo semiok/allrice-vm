@@ -264,7 +264,15 @@ class Catalog extends TypertRemoteService {
     const projections = Object.fromEntries(
       this.items
         .filter((row) => this.allows(row))
-        .map(({ sessionId }) => [sessionId, { asOfSeq: 0, values: {} }]),
+        .map(({ sessionId }) => {
+          const observed = this.readProjections?.(sessionId);
+          return [
+            sessionId,
+            observed?.kind === 'sequenced'
+              ? { asOfSeq: observed.asOfSeq, values: observed.values }
+              : { asOfSeq: 0, values: {} },
+          ];
+        }),
     );
     yield { type: 'baseline', value: { projections } };
     if (this.controlFrames) {

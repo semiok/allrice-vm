@@ -1069,6 +1069,10 @@ export async function apply(ctx: Context, config: Configuration) {
     await ant.close();
     await preferences.close();
   });
+  const modelDisclosure = installModelDisclosureHistory(ctx, z, {
+    appendPluginRecord,
+    pluginRecordOf,
+  });
   const vocational = createAccountVocationalTools(
     ctx,
     config.cliPath,
@@ -1157,6 +1161,7 @@ export async function apply(ctx: Context, config: Configuration) {
     },
     appendAccountHistory: (session, record) =>
       appendPluginRecord(session, accountHistoryRecord, record),
+    readRelayModelDisclosure: modelDisclosure.relay,
     appendSkillHistory: (session, record) =>
       appendPluginRecord(session, skillHistoryRecord, record),
     readTeamReturnNotices(root) {
@@ -2656,10 +2661,6 @@ export async function apply(ctx: Context, config: Configuration) {
       if (outcome.ok) logAccountAttachment(operationId, 'guest-response', 200);
       return outcome;
     },
-  });
-  const modelDisclosure = installModelDisclosureHistory(ctx, z, {
-    appendPluginRecord,
-    pluginRecordOf,
   });
   ctx.provide('allriceAccountGuestReady', {
     recordModelDisclosure: modelDisclosure.record,

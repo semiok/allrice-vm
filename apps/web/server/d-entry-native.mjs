@@ -29,6 +29,7 @@ import {
   dEntryPageReconnectHeader,
   dEntryPageReconnectProtocol,
   DEntryNativeOwnerRequestSchema,
+  isDEntryModelProjectionKey,
   projectDEntryModelHistory,
   UuidSchema,
 } from '@allrice/contracts';
@@ -1305,16 +1306,29 @@ export function createDEntryNativeGateway({
                   : undefined;
                 if (item && item.type !== 'item')
                   throw Error('D_ENTRY_PUBLICATION_SCOPE');
-                if (
-                  proof.modelDisclosure &&
-                  (values.length !== 1 ||
-                    modelDisclosure.todos === undefined ||
-                    item?.value?.type !== 'projection' ||
-                    item.value.key !== 'todos' ||
-                    item.value.sessionId !==
-                      modelDisclosure.sourceNativeSessionId)
-                )
-                  throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                if (proof.modelDisclosure) {
+                  const value = item?.value;
+                  const owner = modelDisclosure.sourceNativeSessionId;
+                  const key =
+                    value?.type === 'projection' &&
+                    value.sessionId === owner &&
+                    isDEntryModelProjectionKey(value.key)
+                      ? value.key
+                      : value?.type === 'rows' &&
+                          Array.isArray(value.jobs) &&
+                          value.jobs.every((job) => job?.owner === owner)
+                        ? 'jobs'
+                        : undefined;
+                  if (
+                    values.length !== 1 ||
+                    key === undefined ||
+                    !modelDisclosure.projections?.length ||
+                    modelDisclosure.projections.some(
+                      ([path]) => path[0] !== key,
+                    )
+                  )
+                    throw Error('D_ENTRY_PUBLICATION_SCOPE');
+                }
                 const enqueue = (modelVisibility) => {
                   publicationSignal.throwIfAborted();
                   if (

@@ -199,6 +199,7 @@ export type DEntryPageNativeItem = Readonly<{
   scopeId: string;
   value: JsonValue;
   modelDisclosure?: JsonValue;
+  checkedModelBaseline?: true;
 }>;
 export type DEntryPageNativeError = Readonly<{
   type: 'page-error';

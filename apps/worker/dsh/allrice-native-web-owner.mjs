@@ -4740,9 +4740,24 @@ export function applyNativeWebOwner(
               const liveLogins = response.headers.get(
                 'x-allrice-live-disclosure-logins',
               );
+              const admittedReturn = response.headers.get(
+                'x-allrice-team-return-disclosure',
+              );
+              let disclosure = selection;
+              if (admittedReturn !== null) {
+                const { teamEpoch, ...report } = JSON.parse(admittedReturn);
+                disclosure = {
+                  ...selection,
+                  teamGrantEpoch: teamEpoch,
+                  teamHistoryReturns: [
+                    ...(selection.teamHistoryReturns ?? []),
+                    report,
+                  ],
+                };
+              }
               account?.recordModelDisclosure?.(
                 selection.sessionId,
-                selection,
+                disclosure,
                 purpose ?? 'assistant',
                 opening || undefined,
                 liveLogins === null ? undefined : JSON.parse(liveLogins),

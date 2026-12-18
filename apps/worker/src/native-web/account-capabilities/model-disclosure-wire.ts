@@ -1,1 +1,5 @@
-export { dEntryModelDisclosureProofSchema } from '@allrice/contracts';
+export {
+  dEntryModelDisclosureProofSchema,
+  dEntryModelProjectionKeys,
+  isDEntryModelProjectionKey,
+} from '@allrice/contracts';

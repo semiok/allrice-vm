@@ -396,7 +396,7 @@ export async function lockDEntryTeamEmployees(
         and (m.workspace_id is null or m.workspace_id in (select workspace_id from wanted))
       order by m.id for share of m nowait
     )
-    select i.workspace_id,i.id as instance_id,coalesce(i.profile->>'name',v.name) as name
+    select i.workspace_id,i.id as instance_id,coalesce(nullif(i.profile->>'name',''),v.name) as name
     from wanted
     join allrice_employee_instances i on i.id=wanted.id and i.workspace_id=wanted.workspace_id
       and i.organization_id=${host.organizationId}

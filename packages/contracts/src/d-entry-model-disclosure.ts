@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { dEntryModelDisclosureProofSchema } from './d-entry-model-disclosure-wire.js';
+import { dEntryModelDisclosureProofSchema } from './d-entry-model-disclosure-wire.ts';
 
 export const DEntryModelDisclosureProofSchema =
   dEntryModelDisclosureProofSchema(z);
@@ -7,6 +7,17 @@ export const DEntryModelDisclosureProofSchema =
 export type DEntryModelDisclosureProof = z.infer<
   typeof DEntryModelDisclosureProofSchema
 >;
+
+const index = z.int().nonnegative();
+const projectionPath = z.union([
+  z.tuple([z.enum(['todos', 'subagent'])]),
+  z.tuple([z.literal('turnOutline'), z.enum(['prompt', 'response']), index]),
+  z.tuple([z.literal('subagentCatalog'), index]),
+  z.tuple([z.literal('userQuestions'), z.enum(['active', 'settled']), index]),
+  z.tuple([z.literal('inbox'), z.enum(['next-turn', 'next-step']), index]),
+  z.tuple([z.literal('jobs'), z.string()]),
+]);
+export type DEntryModelProjectionPath = z.infer<typeof projectionPath>;
 
 // Each position names a part of one authenticated native response. Group
 // identical proofs so a restored page checks shared history only once.
@@ -16,16 +27,17 @@ export const DEntryModelDisclosureSchema = z
     proofs: z.array(DEntryModelDisclosureProofSchema).min(1),
     frame: z.int().nonnegative().optional(),
     assistantStream: z.int().nonnegative().optional(),
-    todos: z.int().nonnegative().optional(),
+    projections: z.array(z.tuple([projectionPath, index])).optional(),
     records: z
       .array(z.tuple([z.int().nonnegative(), z.int().nonnegative()]))
       .optional(),
   })
   .refine(
-    ({ proofs, frame, assistantStream, todos, records }) =>
+    ({ proofs, frame, assistantStream, projections, records }) =>
       (frame === undefined || frame < proofs.length) &&
       (assistantStream === undefined || assistantStream < proofs.length) &&
-      (todos === undefined || todos < proofs.length) &&
+      (!projections ||
+        projections.every(([, proof]) => proof < proofs.length)) &&
       (records === undefined ||
         records.every(([, index]) => index < proofs.length)),
   );
@@ -51,10 +63,9 @@ const wireHistory = z.looseObject({
   assistantStream: z
     .looseObject({ activeAttempt: wireAttempt.optional() })
     .optional(),
-  projections: z
-    .looseObject({ values: z.looseObject({ todos: z.json().optional() }) })
-    .optional(),
-  values: z.looseObject({ todos: z.json().optional() }).optional(),
+  projections: z.looseObject({ values: z.looseObject({}) }).optional(),
+  values: z.looseObject({}).optional(),
+  jobs: z.array(z.looseObject({ id: z.string() })).optional(),
 });
 const wireLive = z.looseObject({
   frame: z.looseObject({ type: z.enum(['start', 'chunk', 'end']) }),
@@ -72,6 +83,44 @@ function omitEvent({ event: { seq } }: z.infer<typeof wireRecord>) {
       data: null,
     },
   };
+}
+
+function omitProjectionEntries(
+  value: unknown,
+  paths: readonly DEntryModelProjectionPath[],
+): unknown {
+  if (paths.some((path) => path.length === 1)) return null;
+  const denied = new Set(paths.map((path) => path[1]));
+  if (Array.isArray(value)) {
+    if (paths[0]?.[0] === 'turnOutline') {
+      const fields = new Map<number, ('prompt' | 'response')[]>();
+      for (const path of paths) {
+        if (path[0] !== 'turnOutline') throw Error('Invalid native outline');
+        const [, field, offset] = path;
+        const existing = fields.get(offset);
+        if (existing) existing.push(field);
+        else fields.set(offset, [field]);
+      }
+      return value.map((row, offset) => {
+        const deniedFields = fields.get(offset);
+        if (!deniedFields) return row;
+        const projected = z.looseObject({}).parse(row);
+        for (const field of deniedFields) projected[field] = '';
+        return projected;
+      });
+    }
+    return value.filter((_, position) => !denied.has(position));
+  }
+  const buckets = z.looseObject({}).parse(value);
+  for (const bucket of denied) {
+    if (typeof bucket !== 'string') throw Error('Invalid native projection');
+    const blocked = new Set(
+      paths.filter((path) => path[1] === bucket).map((path) => path[2]),
+    );
+    const items = z.array(z.unknown()).parse(buckets[bucket]);
+    buckets[bucket] = items.filter((_, position) => !blocked.has(position));
+  }
+  return buckets;
 }
 
 /** Project the native wire response under the final authority locks. Keep the
@@ -107,27 +156,50 @@ export function projectDEntryModelHistory(
   const dropStream =
     history.assistantStream !== undefined &&
     !visibility[history.assistantStream];
-  const dropTodos = history.todos !== undefined && !visibility[history.todos];
-  if (!denied.size && !dropStream && !dropTodos) return value;
+  const projections = new Map<
+    DEntryModelProjectionPath[0],
+    DEntryModelProjectionPath[]
+  >();
+  for (const [path, proof] of history.projections ?? []) {
+    if (visibility[proof]) continue;
+    const entries = projections.get(path[0]);
+    if (entries) entries.push(path);
+    else projections.set(path[0], [path]);
+  }
+  if (!denied.size && !dropStream && !projections.size) return value;
   const page = wireHistory.parse(value);
   if (
     (denied.size && !page.records) ||
     (dropStream && !page.assistantStream?.activeAttempt)
   )
     throw Error('Missing native history positions');
-  if (dropTodos && page.type === 'projection' && page.key === 'todos')
-    return { ...page, value: null };
+  if (page.type === 'projection' && projections.size) {
+    const [key, entries] = projections.entries().next().value!;
+    if (projections.size !== 1 || key !== page.key)
+      throw Error('Missing native projection target');
+    return { ...page, value: omitProjectionEntries(page.value, entries) };
+  }
+  if (page.type === 'rows' && projections.size) {
+    const jobs = projections.get('jobs');
+    if (projections.size !== 1 || !jobs || !page.jobs)
+      throw Error('Missing native job rows');
+    const deniedJobs = new Set(jobs.map((path) => path[1]));
+    return { ...page, jobs: page.jobs.filter(({ id }) => !deniedJobs.has(id)) };
+  }
+  const currentValues = page.projections?.values ?? page.values;
+  if (projections.size && !currentValues)
+    throw Error('Missing native projection values');
+  const values = currentValues && { ...currentValues };
+  if (values) {
+    for (const [key, entries] of projections)
+      values[key] = omitProjectionEntries(values[key], entries);
+  }
   return {
     ...page,
-    ...(dropTodos &&
-      page.projections && {
-        projections: {
-          ...page.projections,
-          values: { ...page.projections.values, todos: null },
-        },
-      }),
-    ...(dropTodos &&
-      page.values && { values: { ...page.values, todos: null } }),
+    ...(projections.size &&
+      (page.projections
+        ? { projections: { ...page.projections, values } }
+        : { values })),
     ...(denied.size && {
       records: page.records!.map((record) =>
         denied.has(record.event.seq) ? omitEvent(record) : record,

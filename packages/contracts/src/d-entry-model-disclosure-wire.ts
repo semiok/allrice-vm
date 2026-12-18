@@ -1,5 +1,23 @@
 import type { z as Zod } from 'zod';
 
+export const dEntryModelProjectionKeys = [
+  'todos',
+  'turnOutline',
+  'subagent',
+  'subagentCatalog',
+  'userQuestions',
+  'inbox',
+] as const;
+
+export type DEntryModelProjectionKey =
+  (typeof dEntryModelProjectionKeys)[number];
+
+export function isDEntryModelProjectionKey(
+  value: unknown,
+): value is DEntryModelProjectionKey {
+  return dEntryModelProjectionKeys.some((key) => key === value);
+}
+
 /** Shared by the Web publisher and the sealed Guest journal. */
 export function dEntryModelDisclosureProofSchema(z: typeof Zod) {
   return z

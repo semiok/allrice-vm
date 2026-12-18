@@ -43,8 +43,10 @@ import {
 import { z } from 'zod';
 import { TYPERT, TYPERT_REMOTE } from '#principal-artifacts';
 import {
+  DEntryModelDisclosureSchema,
   UuidSchema,
   dEntryMemberCancelRecord,
+  isDEntryModelProjectionKey,
   type DEntryIdentity,
   type DEntryMemberCancelRecord,
   type DEntryModelDisclosure,
@@ -1404,13 +1406,8 @@ class PrincipalService extends TypertRemoteService {
     if (!this.publicationPins) throw followDenied();
     return this.publicationPins.hold(ids);
   }
-  async readModelDisclosure(
-    id: SessionId,
-    value: JsonValue,
-    signal: AbortSignal,
-    cursor?: DEntryModelFollowCursor,
-  ): Promise<JsonValue | undefined> {
-    const guest = this.hostContext.get('allriceAccountGuestReady') as
+  private modelDisclosureGuest() {
+    return this.hostContext.get('allriceAccountGuestReady') as
       | {
           readModelDisclosure?(
             id: SessionId,
@@ -1420,7 +1417,17 @@ class PrincipalService extends TypertRemoteService {
           ): Promise<DEntryModelDisclosure | undefined>;
         }
       | undefined;
-    const history = await guest?.readModelDisclosure?.(
+  }
+  hasModelDisclosureReader() {
+    return this.modelDisclosureGuest()?.readModelDisclosure !== undefined;
+  }
+  async readModelDisclosure(
+    id: SessionId,
+    value: JsonValue,
+    signal: AbortSignal,
+    cursor?: DEntryModelFollowCursor,
+  ): Promise<JsonValue | undefined> {
+    const history = await this.modelDisclosureGuest()?.readModelDisclosure?.(
       id,
       value,
       signal,
@@ -2870,16 +2877,118 @@ class PrincipalService extends TypertRemoteService {
             pageMethod.endpoint === 'session/control'
               ? object.parse(item)
               : undefined;
+          if (control?.type === 'baseline' && this.hasModelDisclosureReader()) {
+            const blocks = z
+              .record(
+                z.string(),
+                z.object({
+                  asOfSeq: z.int().min(-1),
+                  values: z.record(z.string(), z.json()),
+                }),
+              )
+              .parse(object.parse(control.value).projections);
+            const projections: Record<string, JsonValue> = Object.create(null);
+            const protectedUpdates: DEntryPageNativeItem[] = [];
+            for (const [id, block] of Object.entries(blocks)) {
+              const modelDisclosure = await this.readModelDisclosure(
+                id as SessionId,
+                { ...block, type: 'snapshot', cursor: block.asOfSeq },
+                active,
+              );
+              active.throwIfAborted();
+              if (!modelDisclosure) {
+                projections[id] = block;
+                continue;
+              }
+              const disclosure =
+                DEntryModelDisclosureSchema.parse(modelDisclosure);
+              if (
+                disclosure.sourceNativeSessionId !== id ||
+                !disclosure.projections?.length ||
+                disclosure.records ||
+                disclosure.frame !== undefined ||
+                disclosure.assistantStream !== undefined
+              )
+                throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
+              const values = { ...block.values };
+              const byKey = new Map<
+                string,
+                NonNullable<DEntryModelDisclosure['projections']>
+              >();
+              for (const entry of disclosure.projections) {
+                const key = entry[0][0];
+                if (
+                  !isDEntryModelProjectionKey(key) ||
+                  !Object.hasOwn(values, key)
+                )
+                  throw Error('PRINCIPAL_REMOTE_RESULT_INVALID');
+                const positions = byKey.get(key);
+                if (positions) positions.push(entry);
+                else byKey.set(key, [entry]);
+              }
+              for (const [key, positions] of byKey) {
+                const value = values[key]!;
+                delete values[key];
+                if (block.asOfSeq < 0) continue;
+                const indexes = new Map<number, number>();
+                const proofs: DEntryModelDisclosure['proofs'] = [];
+                const paths = positions.map(([path, origin]) => {
+                  let index = indexes.get(origin);
+                  if (index === undefined) {
+                    index = proofs.push(disclosure.proofs[origin]!) - 1;
+                    indexes.set(origin, index);
+                  }
+                  return [path, index];
+                });
+                // Native control accepts one opening snapshot. Replay each
+                // withheld key through the ordinary single-root write gate
+                // at the unchanged snapshot watermark before live updates.
+                protectedUpdates.push({
+                  type: 'page-item',
+                  scopeId: scope.issue.scopeId,
+                  value: {
+                    type: 'projection',
+                    sessionId: id,
+                    seq: block.asOfSeq,
+                    key,
+                    value,
+                  },
+                  modelDisclosure: z.json().parse({
+                    sourceNativeSessionId: id,
+                    proofs,
+                    projections: paths,
+                  }),
+                });
+              }
+              projections[id] = { ...block, values };
+            }
+            yield {
+              type: 'page-item',
+              scopeId: scope.issue.scopeId,
+              value: { type: 'baseline', value: { projections } },
+              checkedModelBaseline: true,
+            };
+            yield* protectedUpdates;
+            continue;
+          }
           const modelDisclosure =
             control?.type === 'projection' &&
-            control.key === 'todos' &&
+            isDEntryModelProjectionKey(control.key) &&
             typeof control.sessionId === 'string'
               ? await this.readModelDisclosure(
                   control.sessionId as SessionId,
                   item,
                   active,
                 )
-              : undefined;
+              : pageMethod.endpoint === 'job/list'
+                ? await this.readModelDisclosure(
+                    z
+                      .object({ sessionId: z.string() })
+                      .parse(pageMethod.args.request).sessionId as SessionId,
+                    item,
+                    active,
+                  )
+                : undefined;
           active.throwIfAborted();
           yield {
             type: 'page-item',

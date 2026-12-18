@@ -37,6 +37,7 @@ import { dirname, join } from 'node:path';
 import { performance as nodePerformance } from 'node:perf_hooks';
 import { addAbortSignal, Readable } from 'node:stream';
 import { setTimeout as delay } from 'node:timers/promises';
+import { pathToFileURL } from 'node:url';
 import { WebSocket, WebSocketServer, type ClientOptions } from 'ws';
 import { z } from 'zod';
 import type {
@@ -62,6 +63,7 @@ import {
   MATERIALS_SCIENCE_PACK_ID,
   MATERIALS_SCIENCE_PACK_VERSION,
   MATERIALS_SCIENCE_PACK_RELEASE_DIGEST,
+  projectDEntryModelHistory,
   type DEntryModelDisclosure,
   type DEntryModelFollowCursor,
   vocationalManagedTools,
@@ -146,15 +148,20 @@ import {
 } from '@allrice/model-gateway';
 import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
 import { Context } from '@deepseek-ai/cordis';
-import AgentRegistry, { assembleContextFor } from '@deepseek-ai/dsh-agent';
+import AgentRegistry, {
+  assembleContextFor,
+  type Agent,
+} from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import AgentDefaultModel from '@deepseek-ai/dsh-agent-default-model';
 import { SessionController } from '@deepseek-ai/dsh-api-session-controller';
+import type { createSessionControlStream as createNativeSessionControlStream } from '@deepseek-ai/dsh-api-session-controller/client';
 import { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace';
 import * as PrincipalHost from '@allrice/d-entry-principal/host';
 import { GoalId } from '@deepseek-ai/dsh-goal';
 import { TYPERT_REMOTE as NativeSession } from '@deepseek-ai/dsh-api-session-controller/remote';
 import type {
+  SessionControlFrame,
   SessionFollowFrame,
   SessionRequestId,
 } from '@deepseek-ai/dsh-api-session-controller/types';
@@ -167,6 +174,7 @@ import LlmRuntime, {
   createUserMessage,
   type GenerateOptions,
   type StreamChunk,
+  type UserMessage,
 } from '@deepseek-ai/dsh-llm';
 import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
 import { CompactionId } from '@deepseek-ai/dsh-compaction';
@@ -175,6 +183,12 @@ import ToolResultPruner, {
 } from '@deepseek-ai/dsh-compaction-tool-result-pruner';
 import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import Subagents, {
+  SubagentRunId,
+  type SubagentResult,
+} from '@deepseek-ai/dsh-subagent';
+import UserQuestions from '@deepseek-ai/dsh-user-questions';
+import SessionQuery from '@deepseek-ai/dsh-session-query';
 import SqliteSessionQueryEngine from '@deepseek-ai/dsh-session-query-sqlite';
 import * as RepeatToolReminder from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
@@ -194,7 +208,10 @@ import {
 } from '@deepseek-ai/dsh-session';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools';
+import ToolRuntime, {
+  defineTool,
+  type ToolDispatchExecution,
+} from '@deepseek-ai/dsh-tools';
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import {
   afterAll,
@@ -226,15 +243,27 @@ import {
   listen,
   modelBinding,
 } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
-import { installAccountEmployeeToolGuard } from './account-employee-tool-guard.js';
+import {
+  createAccountSubagentAuthority,
+  installAccountEmployeeToolGuard,
+} from './account-employee-tool-guard.js';
 import { accountCapabilityCorrection } from './account-tool-failure-budget.js';
 import {
+  projectSkillHistory,
+  readSkillHistory,
   returnFileHistoryPrefix,
   skillContentDigest,
   skillHistoryRecord,
+  skillHistorySource,
+  type SkillInputAdmission,
 } from './account-capabilities/skill-history.js';
+import { installSkillLoadGuard } from './account-capabilities/skill-load.js';
 import { installModelDisclosureHistory } from './account-capabilities/model-disclosure.js';
-import { accountTeamResultMeta } from './account-capabilities/team-history.js';
+import {
+  accountHistoryRecord,
+  accountTeamResultMeta,
+  observeAccountTeamHistory,
+} from './account-capabilities/team-history.js';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { LocalStorageAdapter } from '@allrice/storage';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
@@ -248,7 +277,10 @@ import { createProductionPersonVmAuthority } from '../person-vm/production-autho
 import { createProductionEgressAuthority } from '../person-vm/production-egress-authority.js';
 import { createProductionNativeModelExecution } from '../person-vm/production-native-model-execution.js';
 import * as releasedProfile from '../d-entry/released-profile.js';
-import { createProductionAccountCarrier } from './production-account-carrier.js';
+import {
+  createProductionAccountCarrier,
+  projectAccountCatalog,
+} from './production-account-carrier.js';
 import {
   accountPublicationHeader,
   bindDEntryAccountHttpPublication,
@@ -1456,6 +1488,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           expect(response.statusCode).toBe(200);
           call = reserve.mock.lastCall![0];
           attached.redeem!(call, caller);
+          return {
+            liveLogins: response.getHeader('x-allrice-live-disclosure-logins'),
+            teamReturn: response.getHeader('x-allrice-team-return-disclosure'),
+          };
         },
         async collect(revoked: boolean, caller: AbortSignal) {
           const frames: Awaited<ReturnType<typeof gateway.collect>> = [];
@@ -17886,13 +17922,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
       }
     }
-    console.info(
-      'MET-309 PG SQL (business statements and transaction control)',
-      {
-        noWorkspace: noWorkspace.sql,
-        counts,
-      },
-    );
     expect(noWorkspace.sql).toBeLessThanOrEqual(3);
     for (const row of counts) {
       expect(row.rosterSql).toBeLessThanOrEqual(4);
@@ -17906,6 +17935,14 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     const archived = rows[2]!;
     const unassigned = rows[3]!;
     const retired = rows[4]!;
+    const emptied = rows[5]!;
+    const [version] = await db<{ name: string }[]>`
+      select v.name from allrice_employee_instances i
+      join allrice_employee_assignments a on a.id=i.assignment_id
+      join allrice_employee_versions v on v.id=a.employee_version_id
+      where i.id=${emptied.id}`;
+    if (!version)
+      throw Error('Missing the colleague version for name fallback');
     const snapshot = deferred();
     const resume = deferred();
     const begin = db.begin.bind(db);
@@ -17933,6 +17970,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await db.begin(async (tx) => {
         await tx`update allrice_employee_instances set profile='{"name":"Latest colleague"}'
           where id=${renamed.id}`;
+        await tx`update allrice_employee_instances set profile='{"name":""}'
+          where id=${emptied.id}`;
         await tx`update allrice_memberships set role='viewer'
           where user_id=${host.personId} and workspace_id=${viewer.workspaceId}`;
         await tx`update allrice_workspaces set archived_at=clock_timestamp()
@@ -17955,7 +17994,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           .sort((a, b) => a.workspaceId.localeCompare(b.workspaceId))
           .map(({ id, name }) => ({
             id,
-            name: id === renamed.id ? 'Latest colleague' : name,
+            name:
+              id === renamed.id
+                ? 'Latest colleague'
+                : id === emptied.id
+                  ? version.name
+                  : name,
           })),
       });
     } finally {
@@ -18340,6 +18384,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
   async function seedHistoricalTeamReturn(
     f: Awaited<ReturnType<typeof setup>>,
     active: AbortSignal,
+    keepReturnOpen = false,
   ) {
     const db = isolated.db;
     const host = f.initial;
@@ -18482,15 +18527,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     );
     const returnAccepted = acceptance(returnArmed);
     expect(await queue.accepted(host, returnArmed, returnAccepted)).toBe(true);
-    expect(
-      await queue.terminal(
-        host,
-        returnArmed,
-        'succeeded',
-        returnAccepted.receiptId,
-        returnAccepted,
-      ),
-    ).toBe(true);
+    if (!keepReturnOpen)
+      expect(
+        await queue.terminal(
+          host,
+          returnArmed,
+          'succeeded',
+          returnAccepted.receiptId,
+          returnAccepted,
+        ),
+      ).toBe(true);
 
     const historyReturn = {
       runId: leadPrompt.id,
@@ -18506,8 +18552,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       leadPrompt,
       historyReturn,
       returnText,
+      returnAccepted,
+      returnRequestId: returnArmed.requestId,
     };
   }
+
+  const modelGateStreamId = 'a5-follow';
 
   async function followModelInWorkbench(
     f: Awaited<ReturnType<typeof setup>>,
@@ -18517,6 +18567,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     options?: {
       assistantStream?: true;
       catalogReplies?: string[];
+      control?: true;
+      projectionReplies?: string[];
       nativeClaim?: {
         baseline?: Pick<
           Extract<SessionFollowFrame, { type: 'snapshot' }>,
@@ -18569,6 +18621,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         };
         fixture.catalog.followFrames = () =>
           read() as AsyncIterable<SessionFollowFrame>;
+        if (options.control)
+          fixture.catalog.controlFrames = () =>
+            read() as AsyncIterable<SessionControlFrame>;
         if (baseline) {
           fixture.catalog.snapshotRecords = () => baseline.records;
           fixture.catalog.readProjections = () => ({
@@ -18674,8 +18729,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
     };
     let closeEdge: (() => Promise<void>) | undefined;
-    const streamId = 'a5-follow';
+    const streamId = modelGateStreamId;
     let detached: string | undefined;
+    let publicationError: unknown;
     const openBrowser = async () => {
       const route = new URL(
         '../../../web/server/d-entry-native.mjs',
@@ -18721,16 +18777,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         connect: (_target, socketOptions) =>
           new WebSocket(workerOrigin.replace('http:', 'ws:'), socketOptions),
         async publishAccount(scope, token, signal, write) {
-          if (!detached) throw Error('Missing detached Web follow item');
-          expect(token).toBe(f.login.token);
-          await options?.finalGate?.(detached, scope.modelDisclosure, signal);
-          await publishDEntryAccountOutput(
-            scope,
-            token,
-            signal,
-            write,
-            isolated.db,
-          );
+          try {
+            if (!detached) throw Error('Missing detached Web follow item');
+            expect(token).toBe(f.login.token);
+            await options?.finalGate?.(detached, scope.modelDisclosure, signal);
+            await publishDEntryAccountOutput(
+              scope,
+              token,
+              signal,
+              write,
+              isolated.db,
+            );
+          } catch (error) {
+            publicationError = error;
+            throw error;
+          }
         },
       }));
       browserServer.on('upgrade', (request, socket, head) => {
@@ -18754,8 +18815,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         connected,
         once(browser, 'open', { signal: active }),
       ]);
+      const disconnected = once(browser, 'close').then(([code]) => {
+        throw Error('Browser fixture closed during native output: ' + code, {
+          cause: publicationError,
+        });
+      });
+      void disconnected.catch(() => {});
       return {
         browser,
+        disconnected,
         worker: connection[0] as WebSocket,
         peer: (connection[1] as IncomingMessage).headers[
           accountPublicationPeerHeader
@@ -18859,7 +18927,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       try {
         if (options?.catalogReplies)
           options.catalogReplies.push(
-            await readWorkbenchCatalog(f, carrier, browserScope, active),
+            await readWorkbenchHistoryRpc(f, carrier, browserScope, active),
+          );
+        if (options?.projectionReplies)
+          options.projectionReplies.push(
+            await readWorkbenchHistoryRpc(
+              f,
+              carrier,
+              browserScope,
+              active,
+              'session/projections',
+            ),
           );
         let finished = false;
         await carrier
@@ -18868,8 +18946,44 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             publication: true,
             current: async () => f.context,
             publish: async () => {},
-            send: async (frame, check) => {
+            send: async (
+              frame,
+              check,
+              caller,
+              _publish,
+              sources,
+              _stream,
+              modelDisclosure,
+            ) => {
               check?.();
+              if (web && options?.control) {
+                if (JSON.parse(frame).type === 'item') {
+                  const response = once(web.browser, 'message', {
+                    signal: caller,
+                  });
+                  detached = frame;
+                  web.worker.send(
+                    JSON.stringify({
+                      peer: web.peer,
+                      proof: {
+                        ...browserScope,
+                        sources: sources ?? [],
+                        modelDisclosure,
+                      },
+                      frame,
+                    }),
+                  );
+                  wire.push(
+                    String(
+                      (await Promise.race([response, web.disconnected]))[0],
+                    ),
+                  );
+                  detached = undefined;
+                  return;
+                }
+                finished = true;
+                closed.resolve();
+              }
               wire.push(frame);
             },
             async sendPinned(sources, caller, claim) {
@@ -18922,7 +19036,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                     },
                   }),
                 );
-                wire.push(String((await delivered)[0]));
+                wire.push(
+                  String(
+                    (await Promise.race([delivered, web.disconnected]))[0],
+                  ),
+                );
                 detached = undefined;
                 return;
               }
@@ -18947,19 +19065,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               yield {
                 type: 'open' as const,
                 streamId,
-                endpoint: 'session/follow',
+                endpoint: options?.control
+                  ? 'session/control'
+                  : 'session/follow',
                 payload: {
-                  args: {
-                    request: {
-                      address: {
-                        kind: 'session',
-                        sessionId: f.a.nativeSessionId,
+                  args: options?.control
+                    ? {}
+                    : {
+                        request: {
+                          address: {
+                            kind: 'session',
+                            sessionId: f.a.nativeSessionId,
+                          },
+                          ...(options?.assistantStream && {
+                            assistantStream: true,
+                          }),
+                        },
                       },
-                      ...(options?.assistantStream && {
-                        assistantStream: true,
-                      }),
-                    },
-                  },
                 },
               };
               await waitForPromptFact(closed.promise, active);
@@ -18988,7 +19110,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     }
   }
 
-  async function readWorkbenchCatalog(
+  async function readWorkbenchHistoryRpc(
     f: Awaited<ReturnType<typeof setup>>,
     carrier: Pick<
       DEntryAccountDocument,
@@ -19001,6 +19123,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       owner: { accountId: string; vmId: string };
     },
     active: AbortSignal,
+    endpoint: 'session/list' | 'session/projections' = 'session/list',
   ) {
     const { organizationId, personId, workspaceId, owner } = scope;
     const { accountId, vmId } = owner;
@@ -19061,25 +19184,32 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               headers: {
                 authorization: 'Bearer ' + f.login.token,
                 'content-type': 'application/json',
-                [accountPublicationHeader]: 'catalog',
+                [accountPublicationHeader]:
+                  endpoint === 'session/list' ? 'catalog' : '1',
               },
               body: JSON.stringify({
                 organizationId,
                 accountId,
-                endpoint: 'session/list',
+                endpoint,
                 envelope: JSON.stringify({
                   type: 'client-request',
                   rpcId: 'protected-catalog',
-                  method: 'session/list',
-                  payload: { args: { _request: {} } },
+                  method: endpoint,
+                  payload: {
+                    args:
+                      endpoint === 'session/list'
+                        ? { _request: {} }
+                        : { request: { sessionId: f.a.nativeSessionId } },
+                  },
                 }),
               }),
               signal: active,
             },
           );
+          const kind = upstream.headers.get(accountPublicationHeader);
           if (
             !upstream.ok ||
-            upstream.headers.get(accountPublicationHeader) !== 'catalog'
+            kind !== (endpoint === 'session/list' ? 'catalog' : 'history')
           ) {
             response.writeHead(upstream.ok ? 500 : upstream.status);
             response.end(await upstream.text());
@@ -19115,6 +19245,1992 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await Promise.all([closeServer(worker), closeServer(browser)]);
     }
   }
+
+  it('clips real native projection entries and deferred records at the Web write gate (MET-309 Neon)', async (test) => {
+    const f = await setup({
+      thirdEmployee: 'Queue C',
+      crossWorkspaceColleague: true,
+    });
+    await openModelGate(test);
+    const { signal } = test;
+    const { grant, historyReturn, leadPrompt } = await seedHistoricalTeamReturn(
+      f,
+      signal,
+    );
+    const ctx = new Context();
+    const require = createRequire(import.meta.url);
+    const webRequire = createRequire(
+      require.resolve('@deepseek-ai/dsh-web-app'),
+    );
+    const outline = await import(
+      webRequire.resolve('@deepseek-ai/dsh-session-turn-outline')
+    );
+    const id = SessionId(f.a.nativeSessionId);
+    const restricted = 'withdrawn B source';
+    const retained = 'authorized C source';
+    const ordinary = 'ordinary human history';
+    const keys = [
+      'turnOutline',
+      'subagentCatalog',
+      'userQuestions',
+      'inbox',
+    ] as const;
+    const entered = deferred();
+    const release = deferred();
+    const browser: string[] = [];
+    let inFlight: Promise<void> | undefined;
+    try {
+      await ctx.plugin(AgentRegistry);
+      await ctx.plugin(SessionStore);
+      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SystemPrompt, {});
+      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(LlmRuntime);
+      await ctx.plugin(AgentLoop, {});
+      ctx.provide('workingDirectory', {
+        ensure: async () => f.a.cwd,
+      } as unknown as Context['workingDirectory']);
+      await ctx.plugin(Subagents, {});
+      await ctx.plugin(UserQuestions, {});
+      await ctx.plugin(RepeatToolReminder, {
+        include: ['ask_user_question'],
+        thresholds: [3, 5, 8, 12],
+      });
+      await ctx.plugin(outline);
+
+      const session = ctx.sessions.create(id, {});
+      const history = installModelDisclosureHistory(ctx, z, {
+        appendPluginRecord,
+        pluginRecordOf,
+      });
+      const read = (
+        frame: unknown,
+        active: AbortSignal,
+        cursor?: DEntryModelFollowCursor,
+      ) => history.read(id, frame, active, cursor);
+      const source = { provider: 'deepseek', model: 'fixture' };
+      const initialCompaction = CompactionId(randomUUID());
+      session.append('compaction/start', {
+        compactionId: initialCompaction,
+        turn: 0,
+      });
+      const beforeOrdinaryCompaction = session.seq;
+      history.record(id, {}, 'compaction');
+      expect(session.seq).toBe(beforeOrdinaryCompaction);
+      session.append('compaction/end', {
+        compactionId: initialCompaction,
+        turn: 0,
+      });
+      const tell = (marker: string) =>
+        createUserMessage({
+          source: { kind: 'user' as const },
+          content: [{ type: 'text' as const, text: marker }],
+        });
+      const modelEvents = [] as SessionEvent[];
+      const jobs: Array<{ id: string; owner: SessionId; label: string }> = [];
+      let protectedChild: SessionId | undefined;
+      let protectedCall: ToolCallId | undefined;
+      for (const [index, marker] of [
+        ordinary,
+        retained,
+        restricted,
+      ].entries()) {
+        const turn = index + 1;
+        const step = 1;
+        session.append('turn/start', { turn });
+        session.append('user/message', tell('human question'), {
+          surfaceOp: 'append',
+        });
+        session.append('step/start', { turn, step });
+        if (index > 0) {
+          history.record(
+            id,
+            {
+              teamGrantEpoch: grant,
+              ...(index === 1
+                ? { teamHistorySubjects: [f.c!.employeeInstanceId] }
+                : {
+                    teamHistoryReturns: [historyReturn],
+                  }),
+            },
+            'assistant',
+            { id: randomUUID(), cursor: session.seq - 1 },
+          );
+        }
+        session.append('request/header', {
+          header: {
+            config: source,
+            tools: [
+              {
+                name: 'ask_user_question',
+                description: 'Open a native timed question',
+                parameters: {
+                  type: 'object',
+                  properties: { timeout: { type: 'integer' } },
+                },
+              },
+            ],
+          },
+          reason: 'initial',
+        });
+        session.append(
+          'assistant/message',
+          {
+            turn,
+            step,
+            stream: [],
+            message: createAssistantMessage({
+              source,
+              content: [{ type: 'text', text: marker }],
+            }),
+          },
+          { surfaceOp: 'append' },
+        );
+        const childId = SessionId(randomUUID());
+        session.append('subagent/catalog', {
+          version: 0,
+          childId,
+          childCreatedAt: turn,
+          mode: 'one-shot',
+          label: marker,
+        });
+        const callId = ToolCallId(randomUUID());
+        session.append('tool/call', {
+          turn,
+          step,
+          callId,
+          name: 'ask_user_question',
+          arguments: JSON.stringify({
+            questions: [
+              {
+                id: '1',
+                question: marker,
+                options: [{ label: marker + ' option' }],
+              },
+            ],
+          }),
+        });
+        const nativeAppend = session.append.bind(session) as unknown as (
+          type:
+            | 'job/registered'
+            | 'job/settled'
+            | 'deliverables/presented'
+            | 'approval/asked',
+          data: unknown,
+        ) => SessionEvent;
+        const registered = {
+          jobId: randomUUID(),
+          owner: id,
+          kind: 'fixture',
+          label: marker + ' job',
+          startedAt: 1,
+          toolCall: { callId, rootCallId: callId },
+        };
+        const jobStart = nativeAppend('job/registered', registered);
+        jobs.push({ id: registered.jobId, owner: id, label: registered.label });
+        if (index === 2) {
+          protectedChild = childId;
+          protectedCall = callId;
+          const ptc = {
+            rootCallId: callId,
+            parentCallId: callId,
+            subCallId: ToolCallId(randomUUID()),
+            name: 'ask_user_question',
+            arguments: {
+              questions: [{ id: 'ptc', question: marker + ' PTC' }],
+            },
+          };
+          modelEvents.push(session.append('tool/ptc-dispatch-start', ptc));
+          session.append('tool/ptc-dispatch', {
+            ...ptc,
+            isError: false,
+            content: [{ type: 'text', text: '{"pending":true}' }],
+          });
+          modelEvents.push(
+            jobStart,
+            nativeAppend('deliverables/presented', {
+              turn,
+              callId,
+              files: [{ path: 'note.txt', description: marker }],
+            }),
+            nativeAppend('approval/asked', {
+              id: randomUUID(),
+              toolName: 'ask_user_question',
+              callId,
+              reason: marker,
+            }),
+          );
+          session.append('step/end', { turn, step });
+          modelEvents.push(
+            nativeAppend('job/settled', {
+              ...registered,
+              finishedAt: 2,
+              status: 'completed',
+              cause: 'producer',
+              producerReported: true,
+            }),
+          );
+          const completion = createUserMessage({
+            source: {
+              kind: 'tool-jobs',
+              form: 'notice',
+              summary: registered.label,
+            } as unknown as UserMessage['source'],
+            content: [
+              {
+                type: 'text',
+                text:
+                  'background job ' +
+                  registered.jobId +
+                  ' (' +
+                  registered.label +
+                  ') finished',
+              },
+            ],
+          });
+          modelEvents.push(
+            session.append('agent/inbox/spliced', {
+              target: 'next-step',
+              start: 0,
+              removedCount: 0,
+              inserted: [completion],
+            }),
+            session.append('user/message', completion, { surfaceOp: 'append' }),
+          );
+        } else {
+          session.append('step/end', { turn, step });
+        }
+        if (index === 2) {
+          const repeat = {
+            agent: { session } as Agent,
+            name: 'ask_user_question',
+            arguments: { questions: marker },
+            signal,
+          } as ToolDispatchExecution;
+          for (let repetition = 1; repetition <= 12; repetition++) {
+            const result = await ctx.waterfall(
+              'tools/post-execute',
+              repeat,
+              { isError: false, content: [], value: null },
+              async () => ({ kind: 'accept' as const }),
+            );
+            if (![5, 8, 12].includes(repetition)) continue;
+            const reminder = result.additionalContexts?.[0];
+            if (!reminder)
+              throw Error(
+                'The native repeat guard did not produce its detailed notice',
+              );
+            expect(JSON.stringify(reminder)).toContain(marker);
+            const target = repetition === 8 ? 'next-turn' : 'next-step';
+            modelEvents.push(
+              session.append('agent/inbox/spliced', {
+                target,
+                start: 0,
+                removedCount: 0,
+                inserted: [reminder],
+              }),
+            );
+            if (repetition !== 8) {
+              session.append('agent/inbox/spliced', {
+                target,
+                start: 0,
+                removedCount: 1,
+                inserted: [],
+              });
+              if (repetition === 5)
+                modelEvents.push(
+                  session.append('user/message', reminder, {
+                    surfaceOp: 'append',
+                  }),
+                );
+            }
+          }
+        }
+        session.append('turn/end', { turn, reason: { kind: 'completed' } });
+      }
+      if (!protectedChild || !protectedCall)
+        throw Error('Missing the protected tool call');
+      modelEvents.push(
+        session.append(
+          'user/message',
+          createUserMessage({
+            source: {
+              kind: 'user-question-reply',
+              callId: protectedCall,
+              outcome: 'answered',
+            },
+            content: [
+              {
+                type: 'text',
+                text: JSON.stringify({
+                  answers: [
+                    { id: '1', selected: [], custom: restricted + ' reply' },
+                  ],
+                }),
+              },
+            ],
+          }),
+          { surfaceOp: 'append' },
+        ),
+      );
+      const modelDisclosure = history.relay(session);
+      const legalLater = 'ordinary latest response and reused question';
+      session.append('turn/start', { turn: 4 });
+      const first = session.append('step/start', { turn: 4, step: 1 });
+      history.record(
+        id,
+        { teamGrantEpoch: grant, teamHistoryReturns: [historyReturn] },
+        'assistant',
+        { id: randomUUID(), cursor: first.seq },
+      );
+      const response = (text: string) =>
+        createAssistantMessage({
+          source,
+          content: [{ type: 'text', text }],
+        });
+      session.append(
+        'assistant/message',
+        {
+          turn: 4,
+          step: 1,
+          message: response(restricted),
+          stream: [],
+        },
+        { surfaceOp: 'append' },
+      );
+      session.append('step/end', { turn: 4, step: 1 });
+      session.append('step/start', { turn: 4, step: 2 });
+      session.append(
+        'assistant/message',
+        {
+          turn: 4,
+          step: 2,
+          message: response(legalLater),
+          stream: [],
+        },
+        { surfaceOp: 'append' },
+      );
+      session.append('tool/call', {
+        turn: 4,
+        step: 2,
+        callId: protectedCall,
+        name: 'ask_user_question',
+        arguments: JSON.stringify({
+          questions: [{ id: '2', question: legalLater }],
+        }),
+      });
+      session.append('step/end', { turn: 4, step: 2 });
+      session.append('turn/end', { turn: 4, reason: { kind: 'completed' } });
+      const relay = createUserMessage({
+        source: {
+          kind: 'agent-message',
+          form: 'relay',
+          senderSessionId: protectedChild,
+        },
+        content: [{ type: 'text', text: restricted + ' relay' }],
+      });
+      const queued = session.append('agent/inbox/spliced', {
+        target: 'next-turn',
+        start: 0,
+        removedCount: 0,
+        inserted: [tell(ordinary + ' inbox'), relay],
+      });
+      modelEvents.push(queued);
+      appendPluginRecord(session, accountHistoryRecord, {
+        phase: 'relay',
+        anchor: queued.seq,
+        messageId: relay.id,
+        claims: { teamEpoch: grant, teamReturns: [historyReturn] },
+        modelDisclosure: null,
+      });
+      modelEvents.push(
+        session.append('user/message', relay, { surfaceOp: 'append' }),
+      );
+      const child = ctx.sessions.create(protectedChild, {
+        meta: { parentSession: id, origin: 'subagent' },
+      });
+      const initial = tell(restricted + ' child prompt');
+      child.append('subagent/descriptor', {
+        version: 3,
+        mode: 'one-shot',
+        provider: 'spawn',
+        label: restricted,
+      });
+      const received = child.append('agent/inbox/spliced', {
+        target: 'next-turn',
+        start: 0,
+        removedCount: 0,
+        inserted: [initial],
+      });
+      expect(modelDisclosure?.teamHistoryReturns).toEqual([historyReturn]);
+      appendPluginRecord(child, accountHistoryRecord, {
+        phase: 'relay',
+        anchor: received.seq,
+        messageId: initial.id,
+        claims: { subagentEpoch: randomUUID() },
+        modelDisclosure,
+      });
+      child.append('user/message', initial, { surfaceOp: 'append' });
+      const childPage = {
+        records: child
+          .snapshotEvents()
+          .map((event) => ({ type: 'event', event })),
+      };
+      const childProof = await history.read(protectedChild, childPage, signal);
+      if (!childProof) throw Error('Child journal lost the forwarding proof');
+      expect(childProof.records).toHaveLength(3);
+      expect(
+        JSON.stringify(
+          projectDEntryModelHistory(
+            childPage,
+            childProof,
+            childProof.proofs.map(() => false),
+          ),
+        ),
+      ).not.toContain(restricted);
+      const relayFile = await seedHistoryFile(f, leadPrompt.id);
+      const relayFileProofId = relayFile.fileProof;
+      const fileSender = ctx.sessions.create(SessionId(randomUUID()), {});
+      fileSender.append('turn/start', { turn: 1 });
+      const fileStep = fileSender.append('step/start', { turn: 1, step: 1 });
+      history.record(
+        fileSender.id,
+        { returnFileProofIds: [relayFileProofId] },
+        'assistant',
+        { id: randomUUID(), cursor: fileStep.seq },
+      );
+      const fileChild = ctx.sessions.create(SessionId(randomUUID()), {
+        meta: { parentSession: fileSender.id, origin: 'subagent' },
+      });
+      const filePrompt = tell('forwarded file-only text');
+      const splice = fileChild.append('agent/inbox/spliced', {
+        target: 'next-turn',
+        start: 0,
+        removedCount: 0,
+        inserted: [filePrompt],
+      });
+      const fileProof = history.relay(fileSender);
+      expect(fileProof).toMatchObject({
+        returnFileProofIds: [relayFileProofId],
+      });
+      expect(fileProof).not.toHaveProperty('teamGrantEpoch');
+      appendPluginRecord(fileChild, accountHistoryRecord, {
+        phase: 'relay',
+        anchor: splice.seq,
+        messageId: filePrompt.id,
+        claims: { subagentEpoch: randomUUID() },
+        modelDisclosure: fileProof,
+      });
+      fileChild.append('user/message', filePrompt, { surfaceOp: 'append' });
+      const inherited = readSkillHistory(
+        fileChild.snapshotEvents(),
+        fileChild.id,
+        fileChild.inheritedEventCount,
+      );
+      const request: GenerateOptions = { ...source, messages: [filePrompt] };
+      const pin = returnFileHistoryPrefix + relayFileProofId;
+      const childBinding = await isolated.db.begin((tx) =>
+        pinDEntryEmployeeSession(tx, {
+          ...f.a,
+          nativeSessionId: fileChild.id,
+          parentNativeSessionId: id,
+        }),
+      );
+      const { returnFileProofIds: activeFiles } = await isolated.db.begin(
+        (tx) =>
+          readAccountGuestSession(
+            {
+              session: childBinding,
+              request: {
+                id: fileChild.id,
+                returnFileProofIds: [relayFileProofId],
+              },
+              requestId: randomUUID(),
+              signal,
+            },
+            tx,
+          ),
+      );
+      expect(activeFiles).toEqual([relayFileProofId]);
+      const projected = projectSkillHistory(
+        request,
+        inherited,
+        new Set(activeFiles?.map((file) => returnFileHistoryPrefix + file)),
+        undefined,
+      );
+      expect(projected.sources).toContain(pin);
+      fileChild.append('turn/start', { turn: 1 });
+      const outputStep = fileChild.append('step/start', { turn: 1, step: 1 });
+      history.record(
+        fileChild.id,
+        {
+          returnFileProofIds: [...projected.sources].map((source) =>
+            source.slice(returnFileHistoryPrefix.length),
+          ),
+        },
+        'assistant',
+        { id: randomUUID(), cursor: outputStep.seq },
+      );
+      const output = fileChild.append(
+        'assistant/message',
+        {
+          turn: 1,
+          step: 1,
+          stream: [],
+          message: response('forwarded file-only text'),
+        },
+        { surfaceOp: 'append' },
+      );
+      const childReply = { type: 'event', event: output };
+      const replyProof = await history.read(fileChild.id, childReply, signal);
+      if (!replyProof)
+        throw Error(
+          'No proof for the child output that consumed a returned file',
+        );
+      expect(replyProof.proofs[replyProof.frame!]?.returnFileProofIds).toEqual([
+        relayFileProofId,
+      ]);
+      await isolated.db`delete from allrice_file_references where object_id=${relayFile.file}`;
+      const visibilityFor = (disclosure: DEntryModelDisclosure) =>
+        isolated.db.begin(async (tx) => {
+          const deadline = await modelSelection.readDEntryLoginDispatchDeadline(
+            tx,
+            f.context,
+          );
+          const verdict = await lockDEntryModelDisclosure(
+            tx,
+            f.initial,
+            f.context.sessionId!,
+            {
+              nativeSessionId: id,
+              workspaceId: f.a.workspaceId,
+              threadId: f.a.threadId,
+              employeeInstanceId: f.a.employeeInstanceId,
+            },
+            disclosure,
+            signal,
+            deadline,
+          );
+          return verdict();
+        });
+      const visible = await visibilityFor(replyProof);
+      expect(
+        JSON.stringify(
+          projectDEntryModelHistory(childReply, replyProof, visible),
+        ),
+      ).not.toContain('forwarded file-only text');
+      expect(
+        projectSkillHistory(request, inherited, new Set(), undefined).request
+          .messages,
+      ).toEqual([]);
+      for (const legacyStamp of [true, false]) {
+        const legacyChild = ctx.sessions.create(SessionId(randomUUID()), {
+          meta: { parentSession: fileSender.id, origin: 'subagent' },
+        });
+        const legacyPrompt = tell('relay without a durable source witness');
+        const legacyOutput = 'legacy relay derived output';
+        const newOutput = 'ordinary after dropping the legacy relay';
+        const revision = 'sha256:' + 'a'.repeat(64);
+        const authorizedSkill = skillHistorySource('live', revision, 'model');
+        const catalog = createUserMessage({
+          source: {
+            kind: 'skill-catalog',
+            form: 'catalog',
+            entries: [{ name: 'live', description: 'Authorized Skill' }],
+            ...{ allriceCatalogRevisions: [revision] },
+          },
+          content: [
+            {
+              type: 'text',
+              text: '<available_skills>\n- `live`: Authorized Skill\n</available_skills>',
+            },
+          ],
+        });
+        legacyChild.append('subagent/descriptor', {
+          version: 3,
+          mode: 'one-shot',
+          provider: 'spawn',
+          label: restricted,
+        });
+        const legacySplice = legacyChild.append('agent/inbox/spliced', {
+          target: 'next-turn',
+          start: 0,
+          removedCount: 0,
+          inserted: [legacyPrompt],
+        });
+        if (legacyStamp)
+          appendPluginRecord(legacyChild, accountHistoryRecord, {
+            phase: 'relay',
+            anchor: legacySplice.seq,
+            messageId: legacyPrompt.id,
+            claims: { subagentEpoch: randomUUID(), teamEpoch: grant },
+          });
+        legacyChild.append('turn/start', { turn: 1 });
+        const step = legacyChild.append('step/start', { turn: 1, step: 1 });
+        legacyChild.append('user/message', legacyPrompt, {
+          surfaceOp: 'append',
+        });
+        legacyChild.append('user/message', catalog, { surfaceOp: 'append' });
+        appendPluginRecord(legacyChild, skillHistoryRecord, {
+          version: 1,
+          phase: 'assistant',
+          anchor: step.seq,
+          sources: [authorizedSkill],
+        });
+        history.record(
+          legacyChild.id,
+          {
+            teamGrantEpoch: grant,
+            teamHistorySubjects: [f.c!.employeeInstanceId],
+          },
+          'assistant',
+          { id: randomUUID(), cursor: step.seq },
+        );
+        const say = (text: string, turn: number) =>
+          legacyChild.append(
+            'assistant/message',
+            { turn, step: 1, stream: [], message: response(text) },
+            { surfaceOp: 'append' },
+          );
+        say(legacyOutput, 1);
+        legacyChild.append('step/end', { turn: 1, step: 1 });
+        legacyChild.append('turn/end', {
+          turn: 1,
+          reason: { kind: 'completed' },
+        });
+        legacyChild.append('turn/start', { turn: 2 });
+        legacyChild.append('step/start', { turn: 2, step: 1 });
+        const human = tell('Independent human prompt');
+        legacyChild.append('user/message', human, { surfaceOp: 'append' });
+        const endpoint = 'http://model-fixture.invalid/v1/stream';
+        const adapter = new GatewayLlmAdapter(endpoint, undefined, {
+          ...source,
+          async prepareSkillHistory(request) {
+            return projectSkillHistory(
+              request,
+              readSkillHistory(
+                legacyChild.snapshotEvents(),
+                legacyChild.id,
+                legacyChild.inheritedEventCount,
+              ),
+              new Set([authorizedSkill]),
+              (receipt) =>
+                appendPluginRecord(legacyChild, skillHistoryRecord, receipt),
+            );
+          },
+          async resolveCallReference(selection) {
+            expect(selection.returnFileProofIds).toBeUndefined();
+            return { managedSelection: 'fixture', release() {} };
+          },
+        });
+        const transport = vi
+          .spyOn(globalThis, 'fetch')
+          .mockImplementation(async (url, init) => {
+            expect(url).toBe(endpoint);
+            const body = JSON.parse(String(init?.body));
+            const echoed = JSON.stringify(body.messages).includes(legacyOutput)
+              ? legacyOutput
+              : newOutput;
+            return new Response(
+              [
+                JSON.stringify({ type: 'text-delta', index: 0, text: echoed }),
+                JSON.stringify({ type: 'finish', reason: { kind: 'stop' } }),
+                '',
+              ].join('\n'),
+            );
+          });
+        let answer = '';
+        try {
+          const messages = [...legacyChild.surface.nodes].flatMap((seq) => {
+            const message = legacyChild.deriveEventMessage(
+              legacyChild.eventAt(seq)!,
+            );
+            return message ? [message] : [];
+          });
+          for await (const chunk of adapter.stream({
+            ...source,
+            sessionId: legacyChild.id,
+            messages,
+            signal,
+          }))
+            if (chunk.type === 'text-delta') answer += chunk.text;
+          expect(transport).toHaveBeenCalledTimes(1);
+          expect(
+            JSON.parse(String(transport.mock.calls[0]![1]?.body)).messages,
+          ).toEqual([catalog, human]);
+        } finally {
+          transport.mockRestore();
+        }
+        const callId = ToolCallId(randomUUID());
+        const name = 'ordinary_lookup';
+        const args = '{"query":"Ordinary request"}';
+        legacyChild.append(
+          'assistant/message',
+          {
+            turn: 2,
+            step: 1,
+            stream: [],
+            message: createAssistantMessage({
+              source,
+              content: [
+                { type: 'text', text: answer },
+                { type: 'tool-call', id: callId, name, arguments: args },
+              ],
+            }),
+          },
+          { surfaceOp: 'append' },
+        );
+        const legalCall = legacyChild.append('tool/call', {
+          turn: 2,
+          step: 1,
+          callId,
+          name,
+          arguments: args,
+        });
+        const legalResult = legacyChild.append(
+          'tool/result',
+          {
+            turn: 2,
+            step: 1,
+            message: createToolResultMessage({
+              callId,
+              isError: false,
+              content: [{ type: 'text', text: 'Ordinary lookup result' }],
+            }),
+          },
+          { surfaceOp: 'append', sourceEventSeqs: [legalCall.seq] },
+        );
+        expect(history.relay(legacyChild)).toBeUndefined();
+        legacyChild.append('step/end', { turn: 2, step: 1 });
+        legacyChild.append('turn/end', {
+          turn: 2,
+          reason: { kind: 'completed' },
+        });
+        const legacySnapshot = {
+          type: 'snapshot',
+          cursor: legacyChild.seq - 1,
+          records: legacyChild
+            .snapshotEvents()
+            .map((event) => ({ type: 'event', event })),
+          projections: ctx.sessionProjections.snapshot(legacyChild),
+        };
+        const legacyProof = await history.read(
+          legacyChild.id,
+          legacySnapshot,
+          signal,
+        );
+        if (!legacyProof) throw Error('Missing retained relay provenance');
+        const projectedFrame = projectDEntryModelHistory(
+          legacySnapshot,
+          legacyProof,
+          legacyProof.proofs.map(({ unconfirmed }) => !unconfirmed),
+        ) as typeof legacySnapshot;
+        const projected = JSON.stringify(projectedFrame);
+        expect(projected).not.toContain(legacyOutput);
+        expect(projected).not.toContain(
+          'relay without a durable source witness',
+        );
+        expect(projected).toContain(newOutput);
+        expect(projectedFrame.records).toEqual(
+          expect.arrayContaining([
+            { type: 'event', event: legalCall },
+            { type: 'event', event: legalResult },
+          ]),
+        );
+        const { turnOutline } = z
+          .object({ turnOutline: z.json() })
+          .parse(projectedFrame.projections.values);
+        expect(JSON.stringify(turnOutline)).toContain(newOutput);
+      }
+      const snapshotValues = ctx.sessionProjections.snapshot(session);
+      const projections = {
+        asOfSeq: snapshotValues.asOfSeq,
+        values: z.record(z.string(), z.json()).parse(snapshotValues.values),
+      };
+      const root = projectAccountCatalog(
+        '$events',
+        {
+          type: 'emit',
+          event: 'api-session/added',
+          args: [
+            {
+              ...principalSessionSummary(id),
+              projections: { kind: 'sequenced', ...projections },
+            },
+          ],
+        },
+        {
+          roots: [
+            {
+              ...f.a,
+              nativeSessionId: id,
+              personId: f.initial.personId,
+              vmId: f.initial.vmId,
+            },
+          ],
+        },
+      );
+      expect(JSON.stringify(root)).not.toContain(restricted);
+      expect(JSON.stringify(root)).toContain(id);
+      for (const key of keys)
+        expect(JSON.stringify(projections.values[key])).toContain(restricted);
+      const { records } = NativeSession.methods['session/page'].result
+        .create()
+        .parse({
+          records: session
+            .snapshotEvents()
+            .map((event) => ({ type: 'event', event })),
+          hasMore: false,
+        });
+      const baseline = { records, projections };
+      async function* changes() {
+        for (const key of keys)
+          yield {
+            type: 'projection',
+            sessionId: id,
+            key,
+            seq: projections.asOfSeq,
+            value: projections.values[key],
+          };
+        yield {
+          type: 'projection',
+          sessionId: id,
+          key: 'title',
+          seq: projections.asOfSeq + 1,
+          value: 'Native control remains live',
+        };
+      }
+      inFlight = followModelInWorkbench(f, changes, signal, browser, {
+        control: true,
+        nativeClaim: { baseline },
+        observe: read,
+        async finalGate(frame, disclosure, active) {
+          const payload = JSON.parse(frame).value;
+          if (payload?.type !== 'projection' || !frame.includes(restricted))
+            return;
+          expect(frame).toContain(restricted);
+          expect(disclosure?.projections?.length).toBeGreaterThan(0);
+          entered.resolve();
+          await waitForPromptFact(release.promise, active);
+        },
+      });
+      await Promise.race([
+        entered.promise,
+        inFlight.then(() => {
+          throw Error(
+            'The real native control feed skipped the Web write gate',
+          );
+        }),
+      ]);
+      await isolated.db`update allrice_memberships set active=false
+        where organization_id=${f.initial.organizationId} and user_id=${f.initial.personId}
+          and workspace_id=${f.b.workspaceId}`;
+      release.resolve();
+      await inFlight;
+      expect(browser.join('')).not.toContain(restricted);
+      expect(browser.join('')).toContain(ordinary);
+      expect(browser.join('')).toContain(retained);
+      expect(browser.join('')).toContain(legalLater);
+      const controls: SessionControlFrame[] = browser.flatMap((frame) => {
+        const item = JSON.parse(frame);
+        return item.type === 'item' && item.streamId === modelGateStreamId
+          ? [item.value]
+          : [];
+      });
+      expect(controls.filter(({ type }) => type === 'baseline')).toHaveLength(
+        1,
+      );
+      expect(controls[0]).toMatchObject({ type: 'baseline' });
+      expect(
+        controls.map((item) => item.type === 'projection' && item.key),
+      ).toEqual(expect.arrayContaining([...keys]));
+      const jobFrame = { type: 'rows', jobs };
+      const jobDisclosure = await read(jobFrame, signal);
+      if (!jobDisclosure) throw Error('Missing the live job source proof');
+      let publishedJobs: unknown;
+      await publishDEntryAccountOutput(
+        {
+          organizationId: f.initial.organizationId,
+          personId: f.initial.personId,
+          workspaceId: f.a.workspaceId,
+          loginSessionId: f.context.sessionId!,
+          owner: {
+            vmId: f.initial.vmId,
+            instanceId: f.initial.instanceId,
+            leaseEpoch: f.initial.leaseEpoch,
+            generation: f.initial.generation,
+            accountId: randomUUID(),
+            jobId: f.jobId,
+          },
+          sources: [
+            {
+              nativeSessionId: id,
+              threadId: f.a.threadId,
+              employeeInstanceId: f.a.employeeInstanceId,
+            },
+          ],
+          modelDisclosure: jobDisclosure,
+        },
+        f.login.token,
+        signal,
+        (visibility) => {
+          publishedJobs = projectDEntryModelHistory(
+            jobFrame,
+            jobDisclosure,
+            visibility!,
+          );
+        },
+        isolated.db,
+      );
+      expect(publishedJobs).toEqual({ type: 'rows', jobs: jobs.slice(0, 2) });
+      const restored: string[] = [];
+      const directory: string[] = [];
+      const http: string[] = [];
+      await followModelInWorkbench(f, async function* () {}, signal, restored, {
+        nativeClaim: { baseline },
+        observe: read,
+        catalogReplies: directory,
+        projectionReplies: http,
+      });
+      for (const bytes of [...restored, ...directory, ...http])
+        expect(bytes).not.toContain(restricted);
+      expect(directory).toHaveLength(1);
+      expect(http).toHaveLength(1);
+      for (const bytes of [restored.join(''), http[0]!]) {
+        expect(bytes).toContain(ordinary);
+        expect(bytes).toContain(retained);
+        expect(bytes).toContain(legalLater);
+      }
+      const snapshot = restored
+        .map((frame) => JSON.parse(frame).value)
+        .find((value) => value?.type === 'snapshot');
+      const { ProjectionValueStore } = await import(
+        new URL(
+          'types/client/sessions/projection-store.js',
+          pathToFileURL(
+            require.resolve('@deepseek-ai/dsh-api-session-controller'),
+          ),
+        ).href
+      );
+      const { createSessionControlStream } = (await import(
+        new URL(
+          'types/client/transport.js',
+          pathToFileURL(
+            require.resolve('@deepseek-ai/dsh-api-session-controller'),
+          ),
+        ).href
+      )) as {
+        createSessionControlStream: typeof createNativeSessionControlStream;
+      };
+      for (const followFirst of [false, true]) {
+        const store = new ProjectionValueStore();
+        if (followFirst) store.seed(snapshot.projections);
+        const failures: unknown[] = [];
+        const accepted: SessionControlFrame[] = [];
+        const drained = deferred();
+        const client = createSessionControlStream(
+          {
+            $stream: () => ({
+              async *[Symbol.asyncIterator]() {
+                for (const value of controls)
+                  yield { generation: 1, value, accept() {} };
+                drained.resolve();
+              },
+              async dispose() {},
+            }),
+          } as unknown as Parameters<typeof createSessionControlStream>[0],
+          {
+            accept(frame) {
+              accepted.push(frame);
+              if (frame.type === 'baseline') {
+                expect(frame.value.projections[id]).toBeDefined();
+                store.seed(frame.value.projections[id]!);
+              } else store.apply(frame.key, frame.value, frame.seq);
+            },
+            failed(error) {
+              failures.push(error);
+              drained.resolve();
+            },
+          },
+        );
+        try {
+          client.start();
+          await waitForPromptFact(drained.promise, signal);
+        } finally {
+          await client.dispose();
+        }
+        expect(failures).toEqual([]);
+        expect(accepted).toEqual(controls);
+        if (!followFirst) store.seed(snapshot.projections);
+        expect(store.get('title')).toBe('Native control remains live');
+        expect(JSON.stringify(store.values())).not.toContain(restricted);
+        expect(JSON.stringify(store.get('turnOutline'))).toContain(legalLater);
+        expect(JSON.stringify(store.get('userQuestions'))).toContain(
+          legalLater,
+        );
+        expect(JSON.stringify(store.get('subagentCatalog'))).toContain(
+          retained,
+        );
+      }
+      for (const { seq } of modelEvents)
+        expect(
+          snapshot.records.find(
+            ({ event }: { event: SessionEvent }) => event.seq === seq,
+          )?.event,
+        ).toMatchObject({
+          type: 'plugin:allrice/history-unavailable',
+          data: null,
+        });
+      const reusedQuestion = ToolCallId('forked-question');
+      function settleQuestion(
+        target: typeof session,
+        turn: number,
+        marker: string,
+        protect: boolean,
+        malformed = false,
+      ) {
+        target.append('turn/start', { turn });
+        const step = target.append('step/start', { turn, step: 1 });
+        if (protect)
+          history.record(
+            target.id,
+            { returnFileProofIds: [relayFileProofId] },
+            'assistant',
+            { id: randomUUID(), cursor: step.seq },
+          );
+        target.append('request/header', {
+          header: {
+            config: source,
+            tools: [
+              {
+                name: 'ask_user_question',
+                description: 'Timed user question',
+                parameters: {
+                  type: 'object',
+                  properties: { timeout: { type: 'integer' } },
+                },
+              },
+            ],
+          },
+          reason: 'initial',
+        });
+        target.append(
+          'assistant/message',
+          {
+            turn,
+            step: 1,
+            stream: [],
+            message: response(marker),
+          },
+          { surfaceOp: 'append' },
+        );
+        const call = target.append('tool/call', {
+          turn,
+          step: 1,
+          name: 'ask_user_question',
+          callId: reusedQuestion,
+          arguments: JSON.stringify({
+            questions: [{ id: 'prompt', question: marker }],
+          }),
+        });
+        target.append(
+          'tool/result',
+          {
+            turn,
+            step: 1,
+            message: createToolResultMessage({
+              callId: reusedQuestion,
+              isError: false,
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({
+                    answers: [
+                      {
+                        id: 'prompt',
+                        selected: [],
+                        custom: marker,
+                        ...(malformed && { extraAnswerField: true }),
+                      },
+                    ],
+                  }),
+                },
+              ],
+            }),
+          },
+          { surfaceOp: 'append', sourceEventSeqs: [call.seq] },
+        );
+        target.append('step/end', { turn, step: 1 });
+        target.append('turn/end', { turn, reason: { kind: 'completed' } });
+      }
+      for (const localRestricted of [true, false]) {
+        const prefix = ctx.sessions.create(SessionId(randomUUID()), {});
+        settleQuestion(prefix, 1, 'Inherited settled answer', !localRestricted);
+        const fork = ctx.sessions.fork(
+          prefix,
+          undefined,
+          SessionId(randomUUID()),
+        );
+        settleQuestion(
+          fork,
+          2,
+          'Malformed answer ignored by DSH',
+          !localRestricted,
+          true,
+        );
+        const ownAnswer = localRestricted
+          ? 'Withdrawn fork answer'
+          : 'Legal fork answer';
+        settleQuestion(fork, 3, ownAnswer, localRestricted);
+        const projected = ctx.sessionProjections.snapshot(fork);
+        expect(projected.values.userQuestions).toMatchObject({
+          active: [],
+          settled: [
+            { callId: reusedQuestion, answers: [{ custom: ownAnswer }] },
+          ],
+        });
+        expect(projected.values.userQuestions?.settled).toHaveLength(1);
+        const frame = {
+          type: 'projection',
+          seq: projected.asOfSeq,
+          key: 'userQuestions',
+          value: projected.values.userQuestions,
+        };
+        const proof = await history.read(fork.id, frame, signal);
+        const result = proof
+          ? projectDEntryModelHistory(frame, proof, await visibilityFor(proof))
+          : frame;
+        expect(result).toMatchObject({
+          value: {
+            active: [],
+            settled: localRestricted
+              ? []
+              : [
+                  {
+                    callId: reusedQuestion,
+                    answers: [{ custom: ownAnswer }],
+                  },
+                ],
+          },
+        });
+        expect((result as typeof frame).value?.settled).toHaveLength(
+          localRestricted ? 0 : 1,
+        );
+      }
+    } finally {
+      release.resolve();
+      await Promise.allSettled([inFlight]);
+      await ctx.fiber.dispose();
+    }
+  }, 60_000);
+
+  function claimNativeInbox(
+    agent: Agent,
+    target: 'next-turn' | 'next-step',
+    turn: number,
+  ) {
+    // Drive the native AgentLoop inbox at its actual claim boundary while the
+    // fixture controls when each model step begins.
+    return (
+      agent.inbox as Agent['inbox'] & {
+        claim(target: 'next-turn' | 'next-step', turn: number): UserMessage[];
+      }
+    ).claim(target, turn);
+  }
+
+  it('clips native PTC repeat notices at the write gate while retaining a later ordinary same-tool notice', async (test) => {
+    const f = await setup({ crossWorkspaceColleague: true });
+    await openModelGate(test);
+    const { signal } = test;
+    const { leadPrompt } = await seedHistoricalTeamReturn(f, signal);
+    const { fileProof, file } = await seedHistoryFile(f, leadPrompt.id);
+    const id = SessionId(f.a.nativeSessionId);
+    const ctx = new Context();
+    const restricted = 'Restricted PTC lookup argument';
+    const ordinary = 'Ordinary reused lookup argument';
+    const text = (value: string) => [{ type: 'text' as const, text: value }];
+    const source = { provider: 'deepseek', model: 'fixture' };
+    const entered = deferred();
+    const release = deferred();
+    let inFlight: Promise<void> | undefined;
+    try {
+      await ctx.plugin(AgentRegistry);
+      await ctx.plugin(SessionStore);
+      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SystemPrompt, {});
+      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(LlmRuntime);
+      await ctx.plugin(AgentLoop, {});
+      await ctx.plugin(RepeatToolReminder, {
+        include: ['lookup'],
+        thresholds: [3, 5, 8, 12],
+      });
+      ctx.provide('workingDirectory', {
+        ensure: async () => f.a.cwd,
+      } as unknown as Context['workingDirectory']);
+      const runtime = {
+        language: 'typescript',
+        async release() {},
+        resolve: (request: unknown) => request,
+        async run(spec: Parameters<Context['ptcRuntime']['run']>[0]) {
+          const lookup = spec.bindings?.[0]?.functions.lookup;
+          if (!lookup) throw Error('Missing native PTC dispatch binding');
+          for (let i = 0; i < 12; i++) await lookup({ query: restricted });
+          return { logs: [], value: 'Fixture finished' };
+        },
+      };
+      ctx.provide('ptcRuntime', runtime as unknown as Context['ptcRuntime']);
+      ctx.tools.register(
+        defineTool({
+          name: 'lookup',
+          description: 'Look up a fixture input',
+          parameters: { query: { type: 'string', required: true } },
+          output: {
+            schema: { type: 'string' },
+            render: (_exec, value) => text(value),
+          },
+          async execute() {
+            return 'Fixture response';
+          },
+        }),
+      );
+      const handle = await ctx.agents.create({ sessionId: id });
+      const agent = handle.agent;
+      const session = agent.session;
+      const history = installModelDisclosureHistory(ctx, z, {
+        appendPluginRecord,
+        pluginRecordOf,
+      });
+      function say(step: number) {
+        session.append(
+          'assistant/message',
+          {
+            turn: 1,
+            step,
+            stream: [],
+            message: createAssistantMessage({
+              source,
+              content: text('Lookup'),
+            }),
+          },
+          { surfaceOp: 'append' },
+        );
+      }
+      async function execute(
+        step: number,
+        name: string,
+        args: Record<string, string>,
+      ) {
+        const callId = ToolCallId(randomUUID());
+        const call = session.append('tool/call', {
+          turn: 1,
+          step,
+          callId,
+          name,
+          arguments: JSON.stringify(args),
+        });
+        const result = await ctx.tools.execute({
+          name,
+          arguments: args,
+          callId,
+          agent,
+          signal,
+        });
+        expect(result.isError, JSON.stringify(result.error)).toBe(false);
+        session.append(
+          'tool/result',
+          {
+            turn: 1,
+            step,
+            message: createToolResultMessage({
+              callId,
+              isError: false,
+              content: result.content,
+            }),
+          },
+          { surfaceOp: 'append', sourceEventSeqs: [call.seq] },
+        );
+        return result.additionalContexts ?? [];
+      }
+      session.append('turn/start', { turn: 1 });
+      session.append('step/start', { turn: 1, step: 1 });
+      say(1);
+      await execute(1, 'lookup', { query: 'Earlier ordinary argument' });
+      session.append('step/end', { turn: 1, step: 1 });
+      const restorePresentation = agent.ctx.tools.presentAs('ptc');
+      const protectedStep = session.append('step/start', { turn: 1, step: 2 });
+      history.record(id, { returnFileProofIds: [fileProof] }, 'assistant', {
+        id: randomUUID(),
+        cursor: protectedStep.seq,
+      });
+      say(2);
+      const notices = await execute(2, 'run_code', {
+        code: 'fixture',
+        description: 'fixture',
+      });
+      expect(
+        session
+          .snapshotEvents()
+          .filter(({ type }) => type === 'tool/ptc-dispatch'),
+      ).toHaveLength(12);
+      const detailed = notices.filter((notice) =>
+        JSON.stringify(notice).includes(restricted),
+      );
+      expect(detailed).toHaveLength(3);
+      expect(
+        session
+          .snapshotEvents()
+          .filter(
+            (event) =>
+              pluginRecordOf(event)?.type ===
+              'plugin:allrice/repeat-reminder-source',
+          ),
+      ).toHaveLength(notices.length);
+      agent.inbox.splice('next-step', 0, 0, [detailed[0]!]);
+      for (const message of claimNativeInbox(agent, 'next-step', 1))
+        session.append('user/message', message, { surfaceOp: 'append' });
+      agent.inbox.splice('next-turn', 0, 0, [detailed[1]!]);
+      agent.inbox.splice('next-turn', 0, 1, []);
+      agent.inbox.splice('next-step', 0, 0, [detailed[2]!]);
+      session.append('step/end', { turn: 1, step: 2 });
+      await restorePresentation();
+      session.append('step/start', { turn: 1, step: 3 });
+      say(3);
+      for (let i = 0; i < 5; i++) {
+        const extra = await execute(3, 'lookup', { query: ordinary });
+        if (extra.length) agent.inbox.splice('next-step', 0, 0, extra);
+      }
+      session.append('step/end', { turn: 1, step: 3 });
+      session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      const snapshot = ctx.sessionProjections.snapshot(session);
+      const projections = {
+        asOfSeq: snapshot.asOfSeq,
+        values: z.record(z.string(), z.json()).parse(snapshot.values),
+      };
+      const { records } = NativeSession.methods['session/page'].result
+        .create()
+        .parse({
+          records: session
+            .snapshotEvents()
+            .map((event) => ({ type: 'event', event })),
+          hasMore: false,
+        });
+      const read = (
+        frame: unknown,
+        active: AbortSignal,
+        cursor?: DEntryModelFollowCursor,
+      ) => history.read(id, frame, active, cursor);
+      expect(JSON.stringify(projections.values.inbox)).toContain(restricted);
+      expect(JSON.stringify(projections.values.inbox)).toContain(ordinary);
+      const wire: string[] = [];
+      inFlight = followModelInWorkbench(
+        f,
+        async function* () {},
+        signal,
+        wire,
+        {
+          nativeClaim: { baseline: { records, projections } },
+          observe: read,
+          async finalGate(frame, disclosure, active) {
+            if (JSON.parse(frame).value?.type !== 'snapshot') return;
+            expect(frame).toContain(restricted);
+            expect(
+              disclosure?.projections?.some(([[key]]) => key === 'inbox'),
+            ).toBe(true);
+            entered.resolve();
+            await waitForPromptFact(release.promise, active);
+          },
+        },
+      );
+      await Promise.race([
+        entered.promise,
+        inFlight.then(() => {
+          throw Error('The native PTC snapshot missed the final write gate');
+        }),
+      ]);
+      await isolated.db`delete from allrice_file_references where object_id=${file}`;
+      release.resolve();
+      await inFlight;
+      expect(wire.join('')).not.toContain(restricted);
+      expect(wire.join('')).toContain(ordinary);
+      const control: string[] = [];
+      await followModelInWorkbench(f, async function* () {}, signal, control, {
+        control: true,
+        nativeClaim: { baseline: { records, projections } },
+        observe: read,
+      });
+      expect(control.join('')).not.toContain(restricted);
+      expect(control.join('')).toContain(ordinary);
+      await handle.dispose();
+    } finally {
+      release.resolve();
+      await Promise.allSettled([inFlight]);
+      await ctx.fiber.dispose();
+    }
+  }, 60_000);
+
+  it('keeps returned-file authority on actual subagent messages consumed by the root model', async (test) => {
+    const f = await setup({ crossWorkspaceColleague: true });
+    await openModelGate(test);
+    const signal = test.signal;
+    const { leadPrompt } = await seedHistoricalTeamReturn(f, signal);
+    const { fileProof, file } = await seedHistoryFile(f, leadPrompt.id);
+    const id = SessionId(f.a.nativeSessionId);
+    const epoch = randomUUID();
+    const model = { provider: 'deepseek', model: 'fixture' };
+    const privateText = 'Subagent output from a returned file';
+    const ordinaryText = 'Independent ordinary user prompt';
+    const text = (value: string) => [{ type: 'text' as const, text: value }];
+    const ownerModule = (await import(
+      new URL('../../dsh/allrice-native-web-owner.mjs', import.meta.url).href
+    )) as {
+      observeDelegatedInputs(ctx: Context): unknown;
+      readSkillInputAdmission(
+        ctx: Context,
+        session: Agent['session'],
+        request: GenerateOptions,
+        delegations: unknown,
+        signal: AbortSignal,
+      ): Promise<SkillInputAdmission | undefined>;
+    };
+    const require = createRequire(import.meta.url);
+    const { createAgentMessage, createSettlementMessage } = (await import(
+      new URL(
+        'types/continuation-messages.js',
+        pathToFileURL(require.resolve('@deepseek-ai/dsh-subagent')),
+      ).href
+    )) as {
+      createAgentMessage(
+        agent: Agent,
+        content: ReturnType<typeof text>,
+      ): UserMessage;
+      createSettlementMessage(
+        id: SessionId,
+        result: SubagentResult,
+      ): UserMessage;
+    };
+    const ctx = new Context();
+    try {
+      await ctx.plugin(AgentRegistry);
+      await ctx.plugin(SessionStore);
+      await ctx.plugin(SessionQuery, []);
+      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SystemPrompt, {});
+      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(LlmRuntime);
+      await ctx.plugin(AgentLoop, {});
+      const history = installModelDisclosureHistory(ctx, z, {
+        appendPluginRecord,
+        pluginRecordOf,
+      });
+      const authority = createAccountSubagentAuthority(ctx, async () => epoch);
+      ctx.provide('allriceAccountGuestReady', {
+        subagentChildEpoch: authority.childEpoch,
+      });
+      const delegations = ownerModule.observeDelegatedInputs(ctx);
+      observeAccountTeamHistory(
+        ctx,
+        (session, proof) =>
+          appendPluginRecord(session, accountHistoryRecord, proof),
+        (recipient, sender, settlement) =>
+          sender === undefined
+            ? authority.initialPrompt(recipient)
+            : authority.relay(recipient, sender, settlement),
+        undefined,
+        history.relay,
+      );
+      const guard = installSkillLoadGuard(
+        ctx,
+        () => {
+          throw Error('Unexpected skill render');
+        },
+        (session, proof) =>
+          appendPluginRecord(session, skillHistoryRecord, proof),
+      );
+      const parentHandle = await ctx.agents.create({ sessionId: id });
+      const parent = parentHandle.agent;
+      const childId = SessionId(randomUUID());
+      const runId = SubagentRunId(randomUUID());
+      const childHandle = await ctx.agents.create({
+        sessionId: childId,
+        parentAgent: parent,
+        meta: { parentSession: id, origin: 'subagent' },
+        setup(_ctx, agent) {
+          agent.session.append('subagent/descriptor', {
+            version: 3,
+            mode: 'continuable',
+            provider: 'spawn',
+            label: 'File relay child',
+          });
+        },
+      });
+      const child = childHandle.agent;
+      const childBinding = await isolated.db.begin((tx) =>
+        pinDEntryEmployeeSession(tx, {
+          ...f.a,
+          nativeSessionId: childId,
+          parentNativeSessionId: id,
+        }),
+      );
+      const readFilePins = (
+        session: DEntryEmployeeSessionBinding,
+        ids: readonly string[],
+      ) =>
+        isolated.db.begin(async (tx) => {
+          const result = await readAccountGuestSession(
+            {
+              session,
+              request: {
+                id: session.nativeSessionId,
+                returnFileProofIds: [...ids],
+              },
+              requestId: randomUUID(),
+              signal,
+            },
+            tx,
+          );
+          return result.returnFileProofIds ?? [];
+        });
+      function claim(agent: Agent, turn: number) {
+        agent.session.append('turn/start', { turn });
+        const messages = claimNativeInbox(agent, 'next-turn', turn);
+        const step = agent.session.append('step/start', { turn, step: 1 });
+        for (const message of messages)
+          agent.session.append('user/message', message, {
+            surfaceOp: 'append',
+          });
+        return step;
+      }
+      function end(agent: Agent, turn: number) {
+        agent.session.append('step/end', { turn, step: 1 });
+        agent.session.append('turn/end', {
+          turn,
+          reason: { kind: 'completed' },
+        });
+      }
+      function reply(agent: Agent, turn: number, value: string) {
+        return agent.session.append(
+          'assistant/message',
+          {
+            turn,
+            step: 1,
+            stream: [],
+            message: createAssistantMessage({
+              source: model,
+              content: text(value),
+            }),
+          },
+          { surfaceOp: 'append' },
+        );
+      }
+      async function prepare(
+        agent: Agent,
+        binding: DEntryEmployeeSessionBinding,
+      ) {
+        const session = agent.session;
+        const request: GenerateOptions = {
+          ...model,
+          sessionId: session.id,
+          messages: [...session.surface.nodes].flatMap((seq) => {
+            const message = session.deriveEventMessage(session.eventAt(seq)!);
+            return message ? [message] : [];
+          }),
+        };
+        let admitted: SkillInputAdmission | undefined;
+        const prepared = await guard.prepareHistory(
+          request,
+          signal,
+          async () =>
+            (admitted = await ownerModule.readSkillInputAdmission(
+              ctx,
+              session,
+              request,
+              delegations,
+              signal,
+            )),
+          (ids) => readFilePins(binding, ids),
+        );
+        return { ...prepared, admitted };
+      }
+      const human = createUserMessage({
+        content: text(ordinaryText),
+        source: {
+          kind: 'user',
+          rpcId: randomUUID() as SessionRequestId,
+          principal: { kind: 'allrice-d-entry', scopeId: randomUUID() },
+        },
+      });
+      parent.inbox.splice('next-turn', 0, 0, [human]);
+      const parentStep = claim(parent, 1);
+      history.record(id, { returnFileProofIds: [fileProof] }, 'assistant', {
+        id: randomUUID(),
+        cursor: parentStep.seq,
+      });
+      reply(parent, 1, 'Start the child');
+      await authority.execute(parent, epoch, 'subagent', async () => {
+        ctx.emit('subagent/start', {
+          id: childId,
+          runId,
+          provider: 'spawn',
+          local: true,
+        });
+        child.inbox.splice('next-turn', 0, 0, [
+          createUserMessage({
+            source: { kind: 'user' },
+            content: text(privateText),
+          }),
+        ]);
+        parent.session.append('subagent/catalog', {
+          version: 0,
+          mode: 'continuable',
+          childId,
+          childCreatedAt: child.session.header.createdAt,
+          label: 'File relay child',
+        });
+      });
+      end(parent, 1);
+      const childStep = claim(child, 1);
+      const childRequest = await prepare(child, childBinding);
+      expect(childRequest.returnFileProofIds).toEqual([fileProof]);
+      history.record(childId, childRequest, 'assistant', {
+        id: randomUUID(),
+        cursor: childStep.seq,
+      });
+      reply(child, 1, privateText);
+      const agentMessage = createAgentMessage(child, text(privateText));
+      const settled = createSettlementMessage(childId, {
+        stopReason: 'completed',
+        output: text(privateText),
+      });
+      parent.inbox.append('next-turn', agentMessage);
+      end(child, 1);
+      await childHandle.dispose();
+      parent.inbox.append('next-step', settled);
+      ctx.emit('subagent/end', {
+        id: childId,
+        runId,
+        provider: 'spawn',
+        local: true,
+        stopReason: 'completed',
+        lastAssistantMessage: text(privateText),
+      });
+      const rootStep = claim(parent, 2);
+      const permitted = await prepare(parent, f.a);
+      expect(permitted.admitted?.ids).toEqual(
+        new Set([agentMessage.id, settled.id]),
+      );
+      expect(permitted.returnFileProofIds).toEqual([fileProof]);
+      expect(permitted.request.messages).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: agentMessage.id }),
+          expect.objectContaining({ id: settled.id }),
+        ]),
+      );
+      history.record(id, permitted, 'assistant', {
+        id: randomUUID(),
+        cursor: rootStep.seq,
+      });
+      await isolated.db`delete from allrice_file_references where object_id=${file}`;
+      // A provider already admitted above can still yield this buffered output.
+      const output = reply(parent, 2, privateText);
+      parent.session.append('step/end', { turn: 2, step: 1 });
+      parent.session.append('step/start', { turn: 2, step: 2 });
+      const denied = await prepare(parent, f.a);
+      expect(denied.admitted?.ids).toEqual(permitted.admitted?.ids);
+      expect(denied.returnFileProofIds).toEqual([]);
+      expect(JSON.stringify(denied.request.messages)).not.toContain(
+        privateText,
+      );
+      expect(JSON.stringify(denied.request.messages)).toContain(ordinaryText);
+      const name = 'ordinary_lookup';
+      const callId = ToolCallId(randomUUID());
+      const args = '{}';
+      parent.session.append(
+        'assistant/message',
+        {
+          turn: 2,
+          step: 2,
+          stream: [],
+          message: createAssistantMessage({
+            source: model,
+            content: [
+              ...text(ordinaryText),
+              { type: 'tool-call', id: callId, name, arguments: args },
+            ],
+          }),
+        },
+        { surfaceOp: 'append' },
+      );
+      const allowedCall = parent.session.append('tool/call', {
+        turn: 2,
+        step: 2,
+        callId,
+        name,
+        arguments: args,
+      });
+      const allowedResult = parent.session.append(
+        'tool/result',
+        {
+          turn: 2,
+          step: 2,
+          message: createToolResultMessage({
+            callId,
+            isError: false,
+            content: text('Ordinary result'),
+          }),
+        },
+        { surfaceOp: 'append', sourceEventSeqs: [allowedCall.seq] },
+      );
+      expect(
+        await history.read(
+          id,
+          {
+            records: [{ event: allowedCall }, { event: allowedResult }],
+          },
+          signal,
+        ),
+      ).toBeUndefined();
+      expect(history.relay(parent.session)).toBeUndefined();
+      const proof = await history.read(id, { event: output }, signal);
+      if (!proof) throw Error('Missing root relay output publication proof');
+      expect(proof.proofs[proof.frame!]?.returnFileProofIds).toEqual([
+        fileProof,
+      ]);
+      await isolated.db.begin(async (tx) => {
+        const deadline = await modelSelection.readDEntryLoginDispatchDeadline(
+          tx,
+          f.context,
+        );
+        const verdict = await lockDEntryModelDisclosure(
+          tx,
+          f.initial,
+          f.context.sessionId!,
+          {
+            employeeInstanceId: f.a.employeeInstanceId,
+            workspaceId: f.a.workspaceId,
+            threadId: f.a.threadId,
+            nativeSessionId: id,
+          },
+          proof,
+          signal,
+          deadline,
+        );
+        expect(verdict()).toEqual([false]);
+      });
+      await parentHandle.dispose();
+    } finally {
+      await ctx.fiber.dispose();
+    }
+  }, 60_000);
+
+  it.for(['team return', 'file only', 'Team follow-up'] as const)(
+    'withholds buffered %s frames from a second login after the dispatch login is revoked without steer',
+    { timeout: 35_000 },
+    async (mode, test) => {
+      const f = await setup({ crossWorkspaceColleague: true });
+      await openModelGate(test);
+      const active = test.signal;
+      const firstLogin = f.context.sessionId!;
+      const { db } = isolated;
+      const {
+        grant,
+        leadPrompt,
+        historyReturn,
+        returnText,
+        returnAccepted,
+        returnRequestId,
+      } = await seedHistoricalTeamReturn(f, active, mode === 'team return');
+      const file =
+        mode === 'file only'
+          ? await seedHistoryFile(f, leadPrompt.id)
+          : undefined;
+      const model = await modelInbox(f, f.a, {
+        active,
+        ...(mode === 'team return' && {
+          accepted: { requestId: returnRequestId, receipt: returnAccepted },
+          readTeamReturnPreference: Object.assign(
+            async () => ({ enabled: true, revision: 1 }),
+            { checkReady: async () => ({ enabled: true, revision: 1 }) },
+          ),
+        }),
+        ...(mode !== 'file only' && { teamGrantEpoch: grant }),
+        ...(mode === 'Team follow-up' && {
+          history: { teamHistoryReturns: [historyReturn] },
+        }),
+        ...(file && { history: { returnFileProofIds: [file.fileProof] } }),
+      });
+      expect(model.admission.liveDisclosureLoginIds).toEqual([firstLogin]);
+      const second = await createSession(f.initial.personId);
+      const context = await authenticateSession(second.token, {
+        organizationId: f.initial.organizationId,
+        workspaceId: f.a.workspaceId,
+      });
+      if (!context || context.sessionId === firstLogin)
+        throw Error('Missing the independent browser login');
+
+      const protectedText =
+        'Authorized at first write, sealed on the second login';
+      const note = createUserMessage({
+        source: { kind: 'user' },
+        content: [
+          {
+            type: 'text',
+            text: mode === 'file only' ? 'Use the authorized file' : returnText,
+          },
+        ],
+      });
+      const human =
+        mode === 'team return'
+          ? { ...note, id: MessageId(returnAccepted.messageId) }
+          : note;
+      const gateway = await openModelInboxGateway(model, undefined, undefined, {
+        messages: [human],
+        text: protectedText,
+      });
+      const ctx = new Context();
+      const entered = deferred();
+      const release = deferred();
+      let delivery: Promise<void> | undefined;
+      try {
+        const dispatch = await gateway.prepare(active);
+        const liveLogins = JSON.parse(String(dispatch.liveLogins));
+        expect(liveLogins).toEqual([firstLogin]);
+        const report =
+          dispatch.teamReturn && JSON.parse(String(dispatch.teamReturn));
+        if (mode === 'team return')
+          expect(report).toEqual({ teamEpoch: grant, ...historyReturn });
+        else expect(report).toBeUndefined();
+        const output = (await Readable.from(
+          gateway.stream(active),
+        ).toArray()) as StreamChunk[];
+        const chunk = output.find((item) => item.type === 'text-delta');
+        expect(chunk?.text).toBe(protectedText);
+        expect(gateway.body.length).toBeGreaterThan(0);
+        await ctx.plugin(SessionStore);
+        const id = SessionId(f.a.nativeSessionId);
+        const session = ctx.sessions.create(id, {});
+        const history = installModelDisclosureHistory(ctx, z, {
+          appendPluginRecord,
+          pluginRecordOf,
+        });
+        session.append('turn/start', { turn: 1 });
+        const step = session.append('step/start', { turn: 1, step: 1 });
+        const attemptId = randomUUID();
+        const selection = report
+          ? {
+              ...model.selection,
+              teamHistoryReturns: [historyReturn],
+            }
+          : model.selection;
+        history.record(
+          id,
+          selection,
+          'assistant',
+          {
+            id: attemptId,
+            cursor: step.seq,
+          },
+          liveLogins,
+        );
+        const buffered = session.append(
+          'assistant/message',
+          {
+            turn: 1,
+            step: 1,
+            stream: [],
+            message: createAssistantMessage({
+              source: { provider: 'deepseek', model: 'fixture' },
+              content: [{ type: 'text', text: protectedText }],
+            }),
+          },
+          { surfaceOp: 'append' },
+        );
+        const snapshot = () => ({
+          type: 'snapshot',
+          cursor: session.seq - 1,
+          records: [{ type: 'event', event: buffered }],
+          projections: { asOfSeq: session.seq - 1, values: {} },
+        });
+        const browser: string[] = [];
+        delivery = followModelInWorkbench(
+          { ...f, login: second, context },
+          async function* () {
+            yield {
+              type: 'assistant-stream',
+              frame: {
+                type: 'start',
+                attemptId,
+                revision: 1,
+                turn: 1,
+                step: 1,
+                startedAfterSeq: step.seq,
+              },
+            };
+            yield {
+              type: 'assistant-stream',
+              frame: {
+                type: 'chunk',
+                attemptId,
+                revision: 2,
+                index: 0,
+                time: 0,
+                chunk,
+              },
+            };
+            yield snapshot();
+          },
+          active,
+          browser,
+          {
+            assistantStream: true,
+            observe: (frame, signal, cursor) =>
+              history.read(id, frame, signal, cursor),
+            async finalGate(frame, proof, signal) {
+              if (JSON.parse(frame).value?.frame?.type !== 'chunk') return;
+              expect(frame).toContain(protectedText);
+              expect(proof?.proofs[proof.frame ?? -1]?.liveLoginIds).toEqual([
+                firstLogin,
+              ]);
+              entered.resolve();
+              await waitForPromptFact(release.promise, signal);
+            },
+          },
+        );
+        await Promise.race([
+          entered.promise,
+          delivery.then(() => {
+            throw Error('The buffered frame bypassed the Web write gate');
+          }),
+        ]);
+        await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${firstLogin}`;
+        release.resolve();
+        await delivery;
+        expect(browser.join('')).not.toContain(protectedText);
+        const midTurn = browser
+          .map((frame) => JSON.parse(frame).value)
+          .find((value) => value?.type === 'snapshot');
+        expect(midTurn.records[0].event.type).toBe(
+          'plugin:allrice/history-unavailable',
+        );
+        session.append('step/end', { turn: 1, step: 1 });
+        session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+        const replay = await history.read(id, snapshot(), active, {});
+        const position = replay?.records?.[0]?.[1];
+        expect(position).toBeDefined();
+        expect(replay?.proofs[position!]?.liveLoginIds).toBeUndefined();
+        expect(
+          browser.map((frame) => JSON.parse(frame).value?.frame?.chunk),
+        ).toContainEqual(
+          expect.objectContaining({ type: 'text-delta', text: '' }),
+        );
+      } finally {
+        release.resolve();
+        await Promise.allSettled([delivery]);
+        await gateway.close();
+        await ctx.fiber.dispose();
+      }
+    },
+  );
 
   it.for(['membership', 'deployment', 'file'] as const)(
     'rechecks an ordinary follow item already in Web custody on %s revocation and restores the retained journal (P0-A5)',
