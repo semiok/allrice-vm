@@ -119,9 +119,11 @@ export function createNativeOnceSqlStore(options: NativeOnceSqlOptions) {
 }
 
 export function createNativeOnceV2SqlStore(options: NativeOnceSqlOptions) {
-  const { store, common, reference, partitionId } = nativeOnceSqlStore(options);
+  const { store, common, reference, partitionId, readTasks } =
+    nativeOnceSqlStore(options);
   return {
     ...store,
+    loadTaskSnapshot: (writer: NativeOnceWriter) => readTasks(writer, true),
     ...createNativeScheduleV2DeleteSql({
       partitionId,
       reference,
@@ -398,6 +400,54 @@ function nativeOnceSqlStore(options: NativeOnceSqlOptions) {
     }
   }
 
+  async function readTasks(given: NativeOnceWriter, v2 = false) {
+    const w = structuredClone(given);
+    return bounded(async (tx) => {
+      const p = await partition(tx, 'share');
+      const now = await requireActive(tx, p, w);
+      const loaded = await controls(tx);
+      const records: Record<string, unknown> = Object.create(null);
+      const pausedIds: string[] = [];
+      for (const r of loaded)
+        if (r.snapshot.task !== null) {
+          // Reuse exact full-task/receipt checks. This is a pure validation plan,
+          // not a synthetic persisted write and never an execution grant.
+          prepareNativeOnceMutation({
+            readiness: readiness(p!),
+            writerRow: asWriterRow(p!),
+            writer: w,
+            dbNowMs: now,
+            before: r.snapshot,
+            write: {
+              writeId: 'validation',
+              mutation: {
+                kind: 'put_task',
+                controlId: r.control_id,
+                task: r.snapshot.task,
+              },
+              digest: nativeOnceDigest({
+                kind: 'put_task',
+                controlId: r.control_id,
+                task: r.snapshot.task,
+              }),
+            },
+            decodeTask: options.decodeTask,
+            existingOccurrence: await findOccurrence(tx, r.snapshot.control),
+          });
+          if (
+            (r.snapshot.task as NativeOnceTask).lastDelivery &&
+            !(await findOccurrence(tx, r.snapshot.control))
+          )
+            reject('occurrence_missing');
+          const c = r.snapshot.control;
+          if (v2 && c.command.kind === 'delete')
+            pausedIds.push(c.nativeTaskId!);
+          records[c.nativeTaskId!] = structuredClone(r.snapshot.task);
+        }
+      await requireActive(tx, p, w);
+      return { records, pausedIds };
+    }, v2);
+  }
   const store = {
     loadWorkspaceUnit: common.loadWorkspaceUnit,
     commitWorkspaceWrite: common.commitWorkspaceWrite,
@@ -407,50 +457,7 @@ function nativeOnceSqlStore(options: NativeOnceSqlOptions) {
     assertWriter: common.assertWriter,
     loadControls: common.loadControls,
     async loadTaskRecords(given: NativeOnceWriter) {
-      const w = structuredClone(given);
-      return bounded(async (tx) => {
-        const p = await partition(tx, 'share');
-        const now = await requireActive(tx, p, w);
-        const loaded = await controls(tx);
-        const records: Record<string, unknown> = Object.create(null);
-        for (const r of loaded)
-          if (r.snapshot.task !== null) {
-            // Reuse exact full-task/receipt checks. This is a pure validation plan,
-            // not a synthetic persisted write and never an execution grant.
-            prepareNativeOnceMutation({
-              readiness: readiness(p!),
-              writerRow: asWriterRow(p!),
-              writer: w,
-              dbNowMs: now,
-              before: r.snapshot,
-              write: {
-                writeId: 'validation',
-                mutation: {
-                  kind: 'put_task',
-                  controlId: r.control_id,
-                  task: r.snapshot.task,
-                },
-                digest: nativeOnceDigest({
-                  kind: 'put_task',
-                  controlId: r.control_id,
-                  task: r.snapshot.task,
-                }),
-              },
-              decodeTask: options.decodeTask,
-              existingOccurrence: await findOccurrence(tx, r.snapshot.control),
-            });
-            if (
-              (r.snapshot.task as NativeOnceTask).lastDelivery &&
-              !(await findOccurrence(tx, r.snapshot.control))
-            )
-              reject('occurrence_missing');
-            records[r.snapshot.control.nativeTaskId!] = structuredClone(
-              r.snapshot.task,
-            );
-          }
-        await requireActive(tx, p, w);
-        return records;
-      });
+      return (await readTasks(given)).records;
     },
     commitMutation(w: NativeOnceWriter, write: NativeOnceWrite) {
       return commitBatch(w, [write]);
@@ -477,5 +484,5 @@ function nativeOnceSqlStore(options: NativeOnceSqlOptions) {
     },
     releaseClosedWriter: common.releaseClosedWriter,
   };
-  return { store, common, reference, partitionId };
+  return { store, common, reference, partitionId, readTasks };
 }

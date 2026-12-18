@@ -128,10 +128,7 @@ it.each(['committed', 'unknown'] as const)(
             decodeTask: codec.decodeControlTask,
             async mountSchedule() {
               const backend = ports.backend;
-              await expect(
-                backend.kv!.open({ ...scheduleV2Descriptor, version: 1 }),
-              ).rejects.toThrow('TASK_INVALID');
-              let unit: V2Unit;
+              let unit: V2Unit | undefined;
               let opened:
                 | {
                     table(name: string): {
@@ -140,23 +137,28 @@ it.each(['committed', 'unknown'] as const)(
                     close(): Promise<void>;
                   }
                 | undefined;
-              if (domain) {
-                const capture = {
-                  kv: {
-                    open: async (descriptor: typeof scheduleV2Descriptor) => {
-                      unit = (await backend.kv!.open(descriptor)) as V2Unit;
-                      return unit;
-                    },
-                  },
-                };
-                opened = await new domain.DomainFacility(
-                  { storage: { backend: { get: () => capture } }, emit() {} },
-                  { backend: 'fixture' },
-                ).open(schedule.scheduleDomain);
-              } else {
-                unit = (await backend.kv!.open(scheduleV2Descriptor)) as V2Unit;
-              }
               try {
+                await expect(
+                  backend.kv!.open({ ...scheduleV2Descriptor, version: 1 }),
+                ).rejects.toThrow('TASK_INVALID');
+                if (domain) {
+                  const capture = {
+                    kv: {
+                      open: async (descriptor: typeof scheduleV2Descriptor) => {
+                        unit = (await backend.kv!.open(descriptor)) as V2Unit;
+                        return unit;
+                      },
+                    },
+                  };
+                  opened = await new domain.DomainFacility(
+                    { storage: { backend: { get: () => capture } }, emit() {} },
+                    { backend: 'fixture' },
+                  ).open(schedule.scheduleDomain);
+                } else {
+                  unit = (await backend.kv!.open(
+                    scheduleV2Descriptor,
+                  )) as V2Unit;
+                }
                 expect((await unit!.loadAll()).tables.tasks).toMatchObject({
                   'allowed-a': {
                     status: 'ended',
@@ -205,7 +207,11 @@ it.each(['committed', 'unknown'] as const)(
               } finally {
                 try {
                   if (opened) await opened.close();
-                  else await unit!.close();
+                  else await unit?.close();
+                  if (unit)
+                    await expect(unit.loadAll()).rejects.toMatchObject({
+                      code: 'closed',
+                    });
                 } finally {
                   endMount.resolve();
                 }
@@ -220,6 +226,12 @@ it.each(['committed', 'unknown'] as const)(
       },
       {
         codec,
+        async loadTaskSnapshot(writer) {
+          return {
+            records: await f.store.loadTaskRecords(writer),
+            pausedIds: controls.slice(0, 2).map((c) => c.nativeTaskId!),
+          };
+        },
         deletion: { commitDeleteBatch: commit, readExactDeleteBatch: exact },
       },
     );

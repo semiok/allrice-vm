@@ -480,11 +480,12 @@ export function createNativeScheduleV2HostOperations(service, ErrorClass) {
       return inspect(result, sessionId).record;
     },
     async delete(sessionId, id) {
-      const { updatedAt } = inspect(await service().view({ id }), sessionId);
+      inspect(await service().view({ id }), sessionId);
+      // A delivery finishing ahead of this edit may advance updatedAt. The
+      // stable native id and PG's exact delete command still authorize it.
       const result = await service().edit({
         id,
         action: 'delete',
-        expectedUpdatedAt: updatedAt ?? null,
       });
       if (result.id !== id || result.deleted !== true) return invalid();
     },

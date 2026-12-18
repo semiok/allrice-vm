@@ -10,6 +10,8 @@ import { createP27CodexWorkerFixture } from '../../../scripts/acceptance/runtime
 import { createChatSession } from '../../../packages/database/src/workspace/service.ts';
 import {
   createOnceTask,
+  cancelOnceTask,
+  dispatchNextNativeOnceOccurrence,
   initializeNativeOncePartition,
   listOnceTasks,
 } from '../../../packages/database/src/native-schedule-once-product.ts';
@@ -23,6 +25,7 @@ import { checkNativeReleaseCandidate } from '../src/harness/dsh-native-release-c
 import { createNativeOnceWorkerRuntime } from '../src/native-schedule-once-runtime.ts';
 import {
   createNativeScheduleV2Controller,
+  NativeScheduleOnceError,
   type NativeScheduleOnceStore,
   type NativeScheduleWriter,
 } from '../src/native-schedule-once.ts';
@@ -38,10 +41,11 @@ import {
   heartbeatJob,
   startClaimedJob,
 } from '../../../packages/database/src/execution/queue.ts';
-import {
-  scheduleV2Descriptor,
-  scheduleV2Rehearsal,
-} from './native-schedule-v2-rehearsal.fixture.ts';
+import { scheduleV2Rehearsal } from './native-schedule-v2-rehearsal.fixture.ts';
+
+import { readContentPrincipal } from '../../../packages/database/src/content-maintenance.ts';
+import { DataAccessError } from '@allrice/database';
+import { rehearseScheduleDisclosure } from './native-schedule-v2-disclosure.fixture.ts';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -59,6 +63,7 @@ suite(
     let controlPorts: NativeOnceLoaderTestPorts;
     let primary: { artifactId: string; generation: string };
     let source: ReturnType<typeof createNativeOnceControlSource>;
+    let rc: Awaited<ReturnType<typeof scheduleV2Rehearsal>>;
     const runtimes: ReturnType<typeof createNativeOnceWorkerRuntime>[] = [];
     beforeAll(async () => {
       vi.stubEnv('ALLRICE_ASSISTANTS_ENABLED', '0');
@@ -97,7 +102,8 @@ suite(
       };
       source = createNativeOnceControlSource(reference, controlPorts);
       await initializeNativeOncePartition(reference);
-    }, 120_000);
+      rc = await scheduleV2Rehearsal(true);
+    }, 210_000);
     afterAll(async () => {
       try {
         for (const runtime of runtimes) await runtime.stop();
@@ -127,12 +133,28 @@ suite(
       controlArtifactApproved: true,
       legacyClockExcluded: true,
     };
-    async function isolatedV2Reader() {
-      const { codec, domain, schedule } = await scheduleV2Rehearsal();
+    async function isolatedV2Reader(
+      hooks: {
+        beforeMount?(): Promise<void>;
+        beforeFlush?(id: string): Promise<void>;
+        beforeDelete?(): void;
+      } = {},
+    ) {
+      const { codec, domain, schedule, cordis } = rc;
+      if (!domain || !schedule || !cordis)
+        throw Error('V2 public Host missing');
+      const factoryUrl = new URL(
+        '../dsh/native-schedule-host-factory.mjs',
+        import.meta.url,
+      );
+      const { createNativeScheduleV2HostOperations } = await import(
+        factoryUrl.href
+      );
       let hostDrained = false;
-      let tasks: Record<string, unknown> = {};
       let activeWriter: NativeScheduleWriter | undefined;
-      let closeDomain: (() => Promise<void>) | undefined;
+      const deliveries: { sessionId: string; messageId: string }[] = [];
+      const ctx = new cordis.Context();
+      let stop: (() => Promise<void>) | undefined;
       const options: NativeOnceSqlOptions = {
         db: fixture.db,
         partitionId: 'allrice-once-v1',
@@ -163,11 +185,20 @@ suite(
           activeWriter = grant?.writer;
           return grant;
         },
-        async commitMutation() {
-          throw Error('read-only V2 rehearsal unexpectedly wrote');
+        async commitMutation(writer, write) {
+          if (write.mutation.kind === 'calendar')
+            throw Error('wrong partition');
+          return sql.commitMutation(writer, {
+            ...write,
+            mutation: write.mutation,
+          });
         },
-        async readExactCommit() {
-          return 'unknown';
+        async readExactCommit(writer, write) {
+          if (write.mutation.kind === 'calendar') return 'unknown';
+          return sql.readExactCommit(writer, {
+            ...write,
+            mutation: write.mutation,
+          });
         },
       };
       const controller = createNativeScheduleV2Controller(
@@ -176,49 +207,102 @@ suite(
           source,
           store,
           async hostFactory({ backend }) {
+            const ops = createNativeScheduleV2HostOperations(
+              () => ctx.schedule,
+              NativeScheduleOnceError,
+            );
+            const restored = new Set<string>();
+            ctx.provide('storage', { backend: { get: () => backend } });
+            ctx.provide(
+              'storageDomain',
+              new domain.DomainFacility(ctx, { backend: 'isolated-pg' }),
+            );
+            ctx.provide('agents', {
+              get() {},
+              withoutInitiator(work: () => unknown) {
+                return work();
+              },
+            });
+            ctx.provide('sessions', {
+              async flush(session: { id: string }) {
+                await hooks.beforeFlush?.(session.id);
+                return true;
+              },
+            });
+            ctx.provide('sessionPersistence', {
+              async stat(id: string) {
+                return restored.has(id) ? { header: { id } } : undefined;
+              },
+            });
+            ctx.on('schedule/resolve-agent', (id: string) => {
+              if (!restored.has(id)) throw Error('unknown control Session');
+              return {
+                id,
+                session: { id },
+                status: 'idle',
+                inbox: { nextStep: [], nextTurn: [] },
+                async whenIdle() {},
+                followup(message: { id: string }) {
+                  deliveries.push({ sessionId: id, messageId: message.id });
+                },
+              };
+            });
             return {
               async boot() {},
               async initializeSession() {
                 throw Error('unexpected Session allocation');
               },
-              async resumeSession() {},
+              async resumeSession(id) {
+                restored.add(id);
+              },
               decodeTask: codec.decodeControlTask,
-              async createOnce() {
-                throw Error('unexpected creation');
-              },
-              async deleteOnce() {
-                throw Error('unexpected deletion');
-              },
-              async catalog() {
-                throw Error('read-only rehearsal encountered a command');
+              createOnce: (id, at) => ops.create(id, { kind: 'at', at }),
+              catalog: ops.catalog,
+              async deleteOnce(id, task) {
+                hooks.beforeDelete?.();
+                await ops.delete(id, task);
               },
               async mountSchedule() {
-                if (domain) {
-                  const unit = await new domain.DomainFacility(
-                    { storage: { backend: { get: () => backend } } },
-                    { backend: 'isolated-pg' },
-                  ).open(schedule.scheduleDomain);
-                  closeDomain = () => unit.close();
-                  tasks = Object.fromEntries(unit.table('tasks').entries());
-                } else {
-                  const unit = await backend.kv!.open(scheduleV2Descriptor);
-                  closeDomain = () => unit.close();
-                  tasks = (await unit.loadAll()).tables.tasks!;
-                }
+                await verifyNativeOnceControlHistory(
+                  source.reference,
+                  [...restored].map((id) => ({
+                    controlSessionId: id,
+                    sessionState: 'ready',
+                  })),
+                  controlPorts,
+                );
+                await hooks.beforeMount?.();
+                const fiber = ctx.plugin(schedule.default, {});
+                stop = () => fiber.dispose();
+                await fiber.await();
+                await ctx.schedule.catalog();
               },
               async close() {
-                await closeDomain?.();
+                await stop?.();
+                await ctx.fiber.dispose();
                 hostDrained = true;
               },
             };
           },
         },
-        { codec, deletion: sql },
+        { codec, deletion: sql, loadTaskSnapshot: sql.loadTaskSnapshot },
       );
       return {
         controller,
         sql,
-        tasks: () => tasks,
+        tasks: async () =>
+          Object.fromEntries(
+            (await ctx.schedule.catalog()).map(
+              (entry: { id: string; scheduledAt: string }) => [
+                entry.id,
+                {
+                  ...entry,
+                  record: { id: entry.id, scheduledAt: entry.scheduledAt },
+                },
+              ],
+            ),
+          ),
+        deliveries,
         writer: () => activeWriter,
       };
     }
@@ -324,7 +408,7 @@ suite(
       try {
         await v2.controller.tick();
         expect(v2.writer()?.epoch).toBe(Number(final!.epoch) + 1);
-        expect(v2.tasks()[before!.native_task_id]).toMatchObject({
+        expect((await v2.tasks())[before!.native_task_id]).toMatchObject({
           status: 'ended',
           target: { kind: 'session', sessionId: before!.control_session_id },
           lastDelivery: {
@@ -492,7 +576,7 @@ suite(
           ownerId: randomUUID(),
           reference: source.reference,
           readiness: () => activation,
-          decodeTask: (await scheduleV2Rehearsal()).codec.decodeControlTask,
+          decodeTask: rc.codec.decodeControlTask,
           lockAdmission: lockNativeOnceAdmissions,
           async proveClosed(w) {
             return {
@@ -514,7 +598,7 @@ suite(
           await fixture.db`select native_task_id, control_session_id, snapshot, snapshot_version
           from allrice_native_once_controls where automation_id=${created.id}`;
         expect(after).toEqual(before);
-        expect(v2.tasks()[before!.native_task_id]).toMatchObject({
+        expect((await v2.tasks())[before!.native_task_id]).toMatchObject({
           record: { id: before!.native_task_id, scheduledAt: runAt },
           target: { kind: 'session', sessionId: before!.control_session_id },
           status: 'active',
@@ -525,6 +609,40 @@ suite(
         });
       } finally {
         await v2.controller.stop();
+      }
+    });
+    it('MET-309 10 denies the actual serialized schedule response when target access vanishes at publication', async () => {
+      const sourceWorkspace = randomUUID();
+      const sourceMembership = randomUUID();
+      const membership = fixture.context.memberships[0]!;
+      const marker = 'TARGET-SCHEDULE-' + randomUUID();
+      await fixture.db.begin(async (tx) => {
+        await tx`insert into allrice_workspaces (id,organization_id,slug,name)
+          values(${sourceWorkspace},${fixture.organizationId},'schedule-source','Schedule source')`;
+        await tx`insert into allrice_memberships (id,organization_id,workspace_id,user_id,role)
+          values(${sourceMembership},${fixture.organizationId},${sourceWorkspace},${fixture.ownerId},'admin')`;
+      });
+      try {
+        await rehearseScheduleDisclosure({
+          source: { ...fixture.context, workspaceId: sourceWorkspace },
+          targetWorkspace: fixture.workspaceId,
+          targetEmployee: fixture.assignmentId,
+          marker,
+          async assertWorkspace(workspaceId) {
+            if (
+              !(await readContentPrincipal(
+                { ...fixture.context, workspaceId },
+                fixture.db,
+              ))
+            )
+              throw new DataAccessError('authorization_denied');
+          },
+          async revokeTarget() {
+            await fixture.db`update allrice_memberships set active=false where id=${membership.id}`;
+          },
+        });
+      } finally {
+        await fixture.db`update allrice_memberships set active=true where id=${membership.id}`;
       }
     });
     it('the pre-stop release check reads every control history through the current primary and refuses a missing one', async () => {
@@ -548,5 +666,137 @@ suite(
         await rename(sessions + '.moved', sessions);
       }
     });
+    it('MET-309 RC driver preserves a cold pause, a late receipt and a queued job across Writer exit', async () => {
+      const trigger = Date.now() + 12_000;
+      const seed = async (label: string, delay: number) => {
+        const session = await createChatSession(fixture.context, {
+          workspaceId: fixture.workspaceId,
+          employeeAssignmentId: fixture.assignmentId,
+          title: label,
+        });
+        const task = await createOnceTask(fixture.context, session.id, {
+          clientRequestId: randomUUID(),
+          name: label,
+          prompt: 'Synthetic fixture',
+          runAt: new Date(trigger + delay).toISOString(),
+          timezone: 'UTC',
+        });
+        return { sessionId: session.id, id: task.id };
+      };
+      const cold = await seed('Cold pause', 0);
+      const queued = await seed('Queued replay', 0);
+      const late = await seed('Receipt in flight', 1000);
+      const v1 = runtime();
+      try {
+        await v1.tick();
+      } finally {
+        await v1.stop();
+      }
+      const controls = await fixture.db<
+        {
+          automation_id: string;
+          native_task_id: string;
+          control_session_id: string;
+        }[]
+      >`
+        select automation_id,native_task_id,control_session_id from allrice_native_once_controls
+        where automation_id in ${fixture.db([cold.id, queued.id, late.id])}`;
+      const map = (id: string) => controls.find((c) => c.automation_id === id)!;
+      expect(controls.every((c) => c.native_task_id)).toBe(true);
+      let inflight = false;
+      let release!: () => void;
+      const flush = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const host = await isolatedV2Reader({
+        async beforeMount() {
+          // This commits after the Writer's initial control read and before
+          // native Schedule opens, without relying on scheduler timing.
+          await cancelOnceTask(fixture.context, cold.sessionId, cold.id);
+        },
+        async beforeFlush(id) {
+          if (id !== map(late.id).control_session_id) return;
+          await cancelOnceTask(fixture.context, late.sessionId, late.id);
+          inflight = true;
+          await flush;
+        },
+        beforeDelete: release,
+      });
+      const occurrences = async () => fixture.db<
+        {
+          automation_id: string;
+          outbox_state: string;
+          business_binding: unknown;
+          payload: { receipt: { messageId: string } };
+        }[]
+      >`
+        select automation_id,outbox_state,business_binding,payload from allrice_native_once_occurrences
+        where automation_id in ${fixture.db([cold.id, queued.id, late.id])} order by automation_id`;
+      try {
+        await host.controller.tick();
+        expect((await host.tasks())[map(cold.id).native_task_id]).toMatchObject(
+          { status: 'paused' },
+        );
+        await vi.waitFor(() => expect(inflight).toBe(true), {
+          timeout: 22_000,
+          interval: 50,
+        });
+        // Refresh observes the committed delete commands before entering the
+        // real V2 edit. Its entry releases the already delivered native receipt.
+        await host.controller.tick();
+        expect(host.deliveries.map((e) => e.sessionId).sort()).toEqual(
+          [
+            map(queued.id).control_session_id,
+            map(late.id).control_session_id,
+          ].sort(),
+        );
+        const nativeRows = await occurrences();
+        expect(nativeRows).toHaveLength(2);
+        expect(
+          nativeRows.find((r) => r.automation_id === late.id),
+        ).toMatchObject({
+          outbox_state: 'blocked',
+          business_binding: null,
+          payload: {
+            receipt: {
+              messageId: host.deliveries.find(
+                (e) => e.sessionId === map(late.id).control_session_id,
+              )?.messageId,
+            },
+          },
+        });
+        expect(await dispatchNextNativeOnceOccurrence(randomUUID())).toBe(true);
+        expect(await dispatchNextNativeOnceOccurrence(randomUUID())).toBe(
+          false,
+        );
+      } finally {
+        release();
+        await host.controller.stop();
+      }
+      const before = await occurrences();
+      const [job] =
+        await fixture.db`select j.id,j.status from allrice_automation_runs ar
+        join allrice_jobs j on j.run_id=ar.run_id where ar.automation_id=${queued.id}`;
+      expect(job?.status).toBe('queued');
+      const reopened = await isolatedV2Reader();
+      try {
+        await reopened.controller.tick();
+        expect(reopened.writer()?.epoch).toBe(host.writer()!.epoch + 1);
+        expect(
+          (await reopened.tasks())[map(queued.id).native_task_id],
+        ).toMatchObject({ status: 'ended' });
+        expect(await dispatchNextNativeOnceOccurrence(randomUUID())).toBe(
+          false,
+        );
+        expect(reopened.deliveries).toEqual([]);
+        expect(await occurrences()).toEqual(before);
+        expect(
+          await fixture.db`select j.id,j.status from allrice_automation_runs ar
+          join allrice_jobs j on j.run_id=ar.run_id where ar.automation_id=${queued.id}`,
+        ).toEqual([job]);
+      } finally {
+        await reopened.controller.stop();
+      }
+    }, 60_000);
   },
 );

@@ -88,6 +88,7 @@ import type { NativeSessionLeaseInput } from './conversation/native-session-bind
 import type { NativeRootOrigin } from './conversation/native-root-origin.ts';
 import { nativeBindingDescriptor } from './native-session-binding.fixture.ts';
 import { scheduleV2Rehearsal } from '../../../apps/worker/test/native-schedule-v2-rehearsal.fixture.ts';
+import { readContentPrincipal } from './content-maintenance.ts';
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -1420,19 +1421,21 @@ suite(
         select snapshot from allrice_native_once_controls
           where control_id in ${f.db(inputs.map(({ c }) => c.controlId))} order by control_id`;
       const before = await snapshot();
-      const saved = await deletion.loadTaskRecords(writer);
+      const { records: saved, pausedIds } =
+        await deletion.loadTaskSnapshot(writer);
+      expect(pausedIds).toHaveLength(9);
       for (const { c, raw } of inputs) {
         expect(saved[raw.record.id]).toEqual(raw);
         expect(
           codec.project(
             codec.decodeControlTask(saved[raw.record.id]),
-            false,
+            pausedIds.includes(raw.record.id),
             false,
           ),
         ).toMatchObject({
           record: raw.record,
           target: { kind: 'session', sessionId: c.controlSessionId },
-          status: 'active',
+          status: raw === inputs.at(-1)!.raw ? 'active' : 'paused',
         });
       }
       expect(await snapshot()).toEqual(before);
@@ -1502,9 +1505,27 @@ suite(
         const sqlCounts: number[] = [];
         for (const sameTransaction of sizes) {
           statements = 0;
-          expect(
-            await viaOneConnection.commitDeleteBatch(writer, sameTransaction),
-          ).toBe('committed');
+          if (sameTransaction.length === 1) {
+            expect(
+              await viaOneConnection.commitDeleteBatch(writer, sameTransaction),
+            ).toBe('committed');
+          } else {
+            const original = counted.begin.bind(counted);
+            const lost = Error('lost real batch COMMIT ACK');
+            const intercept = vi
+              .spyOn(counted, 'begin')
+              .mockImplementation((async (...args: unknown[]) => {
+                await Reflect.apply(original, counted, args);
+                throw lost;
+              }) as typeof counted.begin);
+            try {
+              await expect(
+                viaOneConnection.commitDeleteBatch(writer, sameTransaction),
+              ).rejects.toBe(lost);
+            } finally {
+              intercept.mockRestore();
+            }
+          }
           sqlCounts.push(statements);
           expect(
             await viaOneConnection.readExactDeleteBatch(
@@ -1524,6 +1545,18 @@ suite(
           { ...allowed[1]!, commandId: randomUUID() },
         ]),
       ).toBe('unknown');
+      expect(await deletion.readExactDeleteBatch(writer, allowed)).toBe(
+        'unknown',
+      );
+      expect(
+        await deletion.readExactDeleteBatch(writer, sizes[1]!.slice(0, 1)),
+      ).toBe('unknown');
+      expect(
+        await deletion.readExactDeleteBatch(writer, [allowed[0]!, allowed[1]!]),
+      ).toBe('unknown');
+      expect(await deletion.commitDeleteBatch(writer, allowed)).toBe(
+        'rejected',
+      );
       const after = await snapshot();
       expect(
         after.filter(({ snapshot }) => snapshot.control.taskDeleted),
@@ -1591,19 +1624,27 @@ suite(
         await cloud(true);
       }
     });
-    it('MET-309 10 prevents dispatch and disclosure after the target workspace is revoked', async () => {
-      const { codec } = await scheduleV2Rehearsal();
+    it('MET-309 10 blocks dispatch while the source Workspace remains authorized after the target workspace is revoked', async () => {
       const marker = `PRIVATE-WORKSPACE-${randomUUID()}`;
       const a = await task(undefined, marker);
-      const { write } = await receipt(a.task.id);
+      await receipt(a.task.id);
       const membership = f.context.memberships[0]!;
-      await f.db`delete from allrice_memberships where id=${membership.id}`;
+      const sourceWorkspace = randomUUID();
+      const sourceMembership = randomUUID();
+      await f.db.begin(async (tx) => {
+        await tx`insert into allrice_workspaces (id,organization_id,slug,name)
+          values(${sourceWorkspace},${f.organizationId},'schedule-source','Schedule source')`;
+        await tx`insert into allrice_memberships (id,organization_id,workspace_id,user_id,role)
+          values(${sourceMembership},${f.organizationId},${sourceWorkspace},${f.ownerId},'admin')`;
+      });
       try {
-        if (write.mutation.kind !== 'put_task') throw Error('receipt fixture');
-        const native = codec.decodeControlTask(write.mutation.task);
+        await f.db`update allrice_memberships set active=false where id=${membership.id}`;
         expect(
-          JSON.stringify(codec.project(native, false, false)),
-        ).not.toContain(marker);
+          await readContentPrincipal(
+            { ...f.context, workspaceId: sourceWorkspace },
+            f.db,
+          ),
+        ).toBeTruthy();
         const before = await counts();
         expect(await dispatchNextNativeOnceOccurrence(randomUUID())).toBe(true);
         expect(await counts()).toEqual(before);
@@ -1618,8 +1659,7 @@ suite(
           code: expect.stringMatching(/denied|not_found/),
         });
       } finally {
-        await f.db`insert into allrice_memberships (id, organization_id, workspace_id, user_id, role)
-          values(${membership.id},${f.organizationId},${f.workspaceId},${f.ownerId},${membership.role})`;
+        await f.db`update allrice_memberships set active=true where id=${membership.id}`;
       }
     });
     it('rechecks queued work at start and running work at heartbeat through ordinary cancellation', async () => {

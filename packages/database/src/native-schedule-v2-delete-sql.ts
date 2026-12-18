@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { isDeepStrictEqual as equal } from 'node:util';
 import type { TransactionSql } from 'postgres';
 import {
@@ -44,6 +45,20 @@ export type NativeScheduleV2Deletion = {
   write: { writeId: string; digest: string; mutation: DeleteMutation };
 };
 type Evidence = 'committed' | 'absent' | 'unknown';
+type BatchProof = { count: number; digest: string };
+function batchProof(batch: readonly NativeScheduleV2Deletion[]): BatchProof {
+  const members = batch.map(({ commandId, write }) => [
+    write.writeId,
+    write.digest,
+    commandId,
+  ]);
+  return {
+    count: members.length,
+    digest:
+      'sha256:' +
+      createHash('sha256').update(JSON.stringify(members)).digest('hex'),
+  };
+}
 type Fence = Pick<
   ReturnType<typeof createNativeScheduleControlSqlStore>,
   'bounded' | 'partition' | 'requireActive' | 'readiness' | 'asWriterRow'
@@ -178,6 +193,7 @@ export function createNativeScheduleV2DeleteSql(options: {
     if (rows.length !== batch.length) return 'unknown';
     const byWrite = new Map(rows.map((row) => [row.write_id, row]));
     const fence = identity(w);
+    const proof = batchProof(batch);
     for (const { commandId, write } of batch) {
       const row = byWrite.get(write.writeId);
       const mutation = write.mutation;
@@ -191,7 +207,8 @@ export function createNativeScheduleV2DeleteSql(options: {
         row.writer_token_digest !== fence.tokenDigest ||
         !equal(row.reference, reference) ||
         !equal(row.partition_reference, reference) ||
-        row.after_digest !== nativeOnceDigest(row.after_snapshot)
+        row.after_digest !== nativeOnceDigest(row.after_snapshot) ||
+        !equal((row.journal as { batch?: BatchProof }).batch, proof)
       )
         return 'unknown';
       const c = row.after_snapshot.control;
@@ -323,6 +340,7 @@ export function createNativeScheduleV2DeleteSql(options: {
           if (prior === 'committed') return prior;
           if (prior !== 'absent') invalid();
           const now = await base.requireActive(tx, partition, writer);
+          const proof = batchProof(batch);
           const ids = [
             ...new Set(batch.map(({ write }) => write.mutation.controlId)),
           ];
@@ -435,6 +453,7 @@ export function createNativeScheduleV2DeleteSql(options: {
                 after_digest: afterDigest,
                 retirement,
                 journal: {
+                  batch: proof,
                   writer: identity(writer),
                   reference,
                   write,
@@ -482,7 +501,7 @@ export function createNativeScheduleV2DeleteSql(options: {
               ...prepared,
               after_snapshot: planned.after,
               after_digest: planned.journal.afterDigest,
-              journal: planned.journal,
+              journal: { ...planned.journal, batch: proof },
             };
           });
           const tombstones = plans.filter((plan) => !plan.retirement);

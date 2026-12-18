@@ -72,10 +72,11 @@ export function createNativeRecurringSqlStore(
 export function createNativeRecurringV2SqlStore(
   options: NativeRecurringSqlOptions,
 ) {
-  const { store, base, reference, partitionId } =
+  const { store, base, reference, partitionId, readTasks } =
     nativeRecurringSqlStore(options);
   return {
     ...store,
+    loadTaskSnapshot: (writer: NativeOnceWriter) => readTasks(writer, true),
     ...createNativeScheduleV2DeleteSql({
       partitionId,
       reference,
@@ -358,6 +359,101 @@ function nativeRecurringSqlStore(options: NativeRecurringSqlOptions) {
       throw error;
     }
   }
+  async function readTasks(writer: NativeOnceWriter, v2 = false) {
+    return base.bounded(async (tx) => {
+      const p = await base.partition(tx, 'share');
+      await base.requireActive(tx, p, writer);
+      const records: Record<string, unknown> = Object.create(null);
+      const pausedIds: string[] = [];
+      for (const row of await controls(tx))
+        if (row.kind === 'recurring' && row.snapshot.task !== null) {
+          const task = validateRecurringTask(
+            row.snapshot.control,
+            row.snapshot.task,
+            options.decodeTask,
+          );
+          // Retained receipts must already have exact SQL evidence. An
+          // in-flight delivery after pause is native audit only; it must not
+          // be reconstructed as a business occurrence during cold loading.
+          const history =
+            task.deliveryHistory?.records ??
+            (task.lastDelivery ? [task.lastDelivery] : []);
+          for (const receipt of history) {
+            const [o] = await tx<
+              { payload: { receipt: unknown }; payload_digest: string }[]
+            >`select payload,payload_digest from allrice_native_recurring_occurrences
+              where partition_id=${partitionId} and control_id=${row.control_id} and payload->>'nativeTaskId'=${task.record.id}
+                and payload->'receipt'->>'scheduledAt'=${receipt.scheduledAt} and payload->'receipt'->>'messageId'=${receipt.messageId}`;
+            if (o) {
+              if (
+                !isDeepStrictEqual(o.payload.receipt, receipt) ||
+                nativeOnceDigest(o.payload) !== o.payload_digest
+              )
+                deny('receipt_missing');
+              continue;
+            }
+            const [audit] = await tx<
+              {
+                write_digest: string;
+                mutation: NativeRecurringWrite['mutation'];
+                journal: ReturnType<
+                  typeof prepareNativeRecurringMutation
+                >['journal'];
+                after_snapshot: NativeRecurringSnapshot;
+                after_digest: string;
+              }[]
+            >`select write_digest,mutation,journal,after_snapshot,after_digest
+                from allrice_native_recurring_journal where partition_id=${partitionId} and control_id=${row.control_id}
+                  and mutation->>'kind'='put_task' and mutation->'task'->'record'->>'id'=${task.record.id}
+                  and journal->'unprojectedReceipts' @> ${json(tx, [{ receipt }])}::jsonb
+                limit 1`;
+            if (
+              'consumer' in row.snapshot.control.dispatch ||
+              !audit ||
+              audit.mutation.kind !== 'put_task' ||
+              audit.write_digest !== nativeOnceDigest(audit.mutation) ||
+              !isDeepStrictEqual(
+                audit.journal.write.mutation,
+                audit.mutation,
+              ) ||
+              !isDeepStrictEqual(
+                audit.after_snapshot.task,
+                audit.mutation.task,
+              ) ||
+              !isDeepStrictEqual(
+                audit.journal.identity,
+                row.immutable_identity,
+              ) ||
+              nativeOnceDigest(audit.after_snapshot) !== audit.after_digest ||
+              audit.journal.afterDigest !== audit.after_digest ||
+              !audit.journal.unprojectedReceipts?.some(
+                (fact) =>
+                  ['paused_or_deleted', 'before_resume_watermark'].includes(
+                    fact.reason,
+                  ) && isDeepStrictEqual(fact.receipt, receipt),
+              )
+            )
+              deny('receipt_missing');
+          }
+          if (v2 && row.snapshot.control.command.kind === 'delete')
+            pausedIds.push(task.record.id);
+          records[task.record.id] = structuredClone(task);
+        }
+      if (calendar)
+        for (const [id, task] of Object.entries(
+          await calendar.loadTaskRecordsInTransaction(
+            tx,
+            v2 ? pausedIds : undefined,
+          ),
+        )) {
+          if (Object.hasOwn(records, id)) deny('task_conflict');
+          records[id] = structuredClone(task);
+        }
+      if (Object.keys(records).length > 10_000) deny('task_limit');
+      await base.requireActive(tx, p, writer);
+      return { records, pausedIds };
+    }, v2);
+  }
   const store = {
     acquireWriter: base.acquireWriter,
     takeoverRefusal: base.takeoverRefusal,
@@ -368,93 +464,7 @@ function nativeRecurringSqlStore(options: NativeRecurringSqlOptions) {
     commitWorkspaceWrite: base.commitWorkspaceWrite,
     releaseClosedWriter: base.releaseClosedWriter,
     async loadTaskRecords(writer: NativeOnceWriter) {
-      return base.bounded(async (tx) => {
-        const p = await base.partition(tx, 'share');
-        await base.requireActive(tx, p, writer);
-        const records: Record<string, unknown> = Object.create(null);
-        for (const row of await controls(tx))
-          if (row.kind === 'recurring' && row.snapshot.task !== null) {
-            const task = validateRecurringTask(
-              row.snapshot.control,
-              row.snapshot.task,
-              options.decodeTask,
-            );
-            // Retained receipts must already have exact SQL evidence. An
-            // in-flight delivery after pause is native audit only; it must not
-            // be reconstructed as a business occurrence during cold loading.
-            const history =
-              task.deliveryHistory?.records ??
-              (task.lastDelivery ? [task.lastDelivery] : []);
-            for (const receipt of history) {
-              const [o] = await tx<
-                { payload: { receipt: unknown }; payload_digest: string }[]
-              >`select payload,payload_digest from allrice_native_recurring_occurrences
-              where partition_id=${partitionId} and control_id=${row.control_id} and payload->>'nativeTaskId'=${task.record.id}
-                and payload->'receipt'->>'scheduledAt'=${receipt.scheduledAt} and payload->'receipt'->>'messageId'=${receipt.messageId}`;
-              if (o) {
-                if (
-                  !isDeepStrictEqual(o.payload.receipt, receipt) ||
-                  nativeOnceDigest(o.payload) !== o.payload_digest
-                )
-                  deny('receipt_missing');
-                continue;
-              }
-              const [audit] = await tx<
-                {
-                  write_digest: string;
-                  mutation: NativeRecurringWrite['mutation'];
-                  journal: ReturnType<
-                    typeof prepareNativeRecurringMutation
-                  >['journal'];
-                  after_snapshot: NativeRecurringSnapshot;
-                  after_digest: string;
-                }[]
-              >`select write_digest,mutation,journal,after_snapshot,after_digest
-                from allrice_native_recurring_journal where partition_id=${partitionId} and control_id=${row.control_id}
-                  and mutation->>'kind'='put_task' and mutation->'task'->'record'->>'id'=${task.record.id}
-                  and journal->'unprojectedReceipts' @> ${json(tx, [{ receipt }])}::jsonb
-                limit 1`;
-              if (
-                'consumer' in row.snapshot.control.dispatch ||
-                !audit ||
-                audit.mutation.kind !== 'put_task' ||
-                audit.write_digest !== nativeOnceDigest(audit.mutation) ||
-                !isDeepStrictEqual(
-                  audit.journal.write.mutation,
-                  audit.mutation,
-                ) ||
-                !isDeepStrictEqual(
-                  audit.after_snapshot.task,
-                  audit.mutation.task,
-                ) ||
-                !isDeepStrictEqual(
-                  audit.journal.identity,
-                  row.immutable_identity,
-                ) ||
-                nativeOnceDigest(audit.after_snapshot) !== audit.after_digest ||
-                audit.journal.afterDigest !== audit.after_digest ||
-                !audit.journal.unprojectedReceipts?.some(
-                  (fact) =>
-                    ['paused_or_deleted', 'before_resume_watermark'].includes(
-                      fact.reason,
-                    ) && isDeepStrictEqual(fact.receipt, receipt),
-                )
-              )
-                deny('receipt_missing');
-            }
-            records[task.record.id] = structuredClone(task);
-          }
-        if (calendar)
-          for (const [id, task] of Object.entries(
-            await calendar.loadTaskRecordsInTransaction(tx),
-          )) {
-            if (Object.hasOwn(records, id)) deny('task_conflict');
-            records[id] = structuredClone(task);
-          }
-        if (Object.keys(records).length > 10_000) deny('task_limit');
-        await base.requireActive(tx, p, writer);
-        return records;
-      });
+      return (await readTasks(writer)).records;
     },
     commitMutation,
     /** Format operations only. Lifecycle remains the common base above. */
@@ -494,5 +504,5 @@ function nativeRecurringSqlStore(options: NativeRecurringSqlOptions) {
       }
     },
   };
-  return { store, base, reference, partitionId };
+  return { store, base, reference, partitionId, readTasks };
 }

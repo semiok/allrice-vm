@@ -164,6 +164,11 @@ type V2Deletion = {
 };
 interface NativeScheduleV2Boundary {
   codec: NativeScheduleV2Codec;
+  /** Both facts come from the same primary snapshot under the Writer fence. */
+  loadTaskSnapshot(writer: NativeScheduleWriter): Promise<{
+    records: Record<string, unknown>;
+    pausedIds: readonly string[];
+  }>;
   deletion: {
     commitDeleteBatch(
       writer: NativeScheduleWriter,
@@ -1173,17 +1178,22 @@ function createNativeScheduleController(
             loadAll: () =>
               operation(async () => {
                 await fenced(g);
-                const rows = await options.store.loadTaskRecords(g.writer);
+                const snapshot =
+                  scheduleV2 && (await scheduleV2.loadTaskSnapshot(g.writer));
+                const rows = snapshot
+                  ? snapshot.records
+                  : await options.store.loadTaskRecords(g.writer);
                 if (Object.keys(rows).length > MAX_CONTROLS)
                   failure('task_invalid');
                 const projected: Record<string, unknown> | undefined =
                   scheduleV2 ? Object.create(null) : undefined;
+                const paused = new Set(snapshot?.pausedIds);
                 for (const [id, value] of Object.entries(rows)) {
                   const { task, control } = taskControl(g, id, value, true);
                   if (scheduleV2 && projected)
                     projected[id] = scheduleV2.codec.project(
                       task,
-                      suppressed(id, task, control, true),
+                      paused.has(id),
                       control.kind === 'calendar',
                     );
                 }
@@ -1210,7 +1220,13 @@ function createNativeScheduleController(
                     ? scheduleV2.codec.fromDomainWrite(value)
                     : value;
                   const { task, control } = taskControl(g, id, stored, false);
-                  if (scheduleV2 && suppressed(id, task, control, false))
+                  // Pause stops the timer. A receipt already delivered to
+                  // this exact binding still belongs in PG's audit path.
+                  if (
+                    scheduleV2 &&
+                    !task.lastDelivery &&
+                    suppressed(id, task, control, false)
+                  )
                     failure('task_invalid');
                   if (control.kind === 'calendar') {
                     const calendar = g.calendar;

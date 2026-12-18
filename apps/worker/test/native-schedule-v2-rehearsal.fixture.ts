@@ -1,5 +1,10 @@
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readFile, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+import { afterAll } from 'vitest';
 import { createNativeScheduleV2Codec } from '../src/native-schedule-v2-storage.ts';
 import type { NativeScheduleV2Descriptor } from '../src/native-schedule-v2-storage.ts';
 
@@ -19,30 +24,67 @@ class FixtureStorageError extends Error {
   }
 }
 
-/** CI is pinned to V1. The fixture describes the public V2 wire projection.
- * For the isolated RC leg use a package.json from a disposable rc.4 install.
- * Setting the path is fail-loud: a missing or wrong RC never uses the fixture. */
-export async function scheduleV2Rehearsal() {
-  const moduleBase = process.env.ALLRICE_SCHEDULE_V2_RC_MODULE_BASE;
+const version = '0.3.0-rc.4';
+const packages = [
+  'dsh-schedule',
+  'dsh-storage',
+  'dsh-storage-domain',
+  'dsh-util-time',
+].map((name) => `@deepseek-ai/${name}`);
+let release: string | undefined;
+let installation: Promise<string> | undefined;
+afterAll(async () => {
+  if (release) await rm(release, { recursive: true, force: true });
+});
+async function installRelease() {
+  const temporary = resolve('.local');
+  await mkdir(temporary, { recursive: true });
+  release = await mkdtemp(join(temporary, 'allrice-schedule-v2-'));
+  // Each DB suite owns this external npm prefix. The workspace and its pnpm
+  // lock stay pinned to rc.2. Imports start only after npm exits successfully.
+  await promisify(execFile)(
+    'npm',
+    [
+      'install',
+      '--prefix',
+      release,
+      '--registry',
+      'https://registry.npmjs.org',
+      '--no-package-lock',
+      '--ignore-scripts',
+      '--no-fund',
+      '--no-audit',
+      ...packages.map((name) => `${name}@${version}`),
+    ],
+    { cwd: release, timeout: 90_000 },
+  );
+  return join(release, 'package.json');
+}
+
+/** The optional static leg is for unit callers. Real database/driver cases pass
+ * required=true, so CI acquires the RC or fails without a substitute. */
+export async function scheduleV2Rehearsal(required = false) {
+  const moduleBase =
+    process.env.ALLRICE_SCHEDULE_V2_RC_MODULE_BASE ??
+    (required ? await (installation ??= installRelease()) : undefined);
   if (moduleBase) {
     const require = createRequire(moduleBase);
-    const packages = [
-      'dsh-schedule',
-      'dsh-storage',
-      'dsh-storage-domain',
-      'dsh-util-time',
-    ].map((name) => `@deepseek-ai/${name}`);
-    const actual = await Promise.all(
-      packages.map((name) => import(pathToFileURL(require.resolve(name)).href)),
-    );
-    for (const name of ['dsh-schedule', 'dsh-util-time'])
-      if (require(`@deepseek-ai/${name}/package.json`).version !== '0.3.0-rc.4')
+    for (const name of packages) {
+      const manifest = join(dirname(require.resolve(name)), '../package.json');
+      if (JSON.parse(await readFile(manifest, 'utf8')).version !== version)
         throw Error('Wrong Schedule V2 rehearsal version');
-    const [schedule, storage, domain, time] = actual;
+    }
+    const actual = await Promise.all(
+      [...packages, '@deepseek-ai/cordis'].map(
+        (name) => import(pathToFileURL(require.resolve(name)).href),
+      ),
+    );
+    const [schedule, storage, domain, time, cordis] = actual;
     return {
       schedule,
       domain,
       time,
+      cordis,
       codec: createNativeScheduleV2Codec({
         scheduleDomain: schedule.scheduleDomain,
         StorageError: storage.StorageError,

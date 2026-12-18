@@ -925,35 +925,41 @@ suite(
         ),
       ).toBe(false);
     });
-    it('MET-309 02/04 projects a retained weekly target, its DST successor and a durable pause', async () => {
-      const { codec, schedule, time } = await scheduleV2Rehearsal();
-      const rule = {
-        kind: 'weekly' as const,
-        weekdays: [7],
-        time: '09:30:05',
-        timezone: 'America/New_York',
-      };
-      const scheduledAt = '2027-03-07T14:30:05.000Z';
-      const following = '2027-03-14T13:30:05.000Z';
-      const t = await task('Synthetic weekly plan', rule, {
-        prepareNative: false,
-      });
-      await prepareNativeTask(t.id, scheduledAt);
-      const before = await snapshot(t.id);
-      const retained = codec.decodeControlTask(before.task);
-      const active = codec.project(retained, false, false);
-      expect(active).toMatchObject({
-        status: 'active',
-        target: { kind: 'session', sessionId: before.control.controlSessionId },
-        record: {
-          kind: 'weekly',
+    it(
+      'MET-309 02/04 projects a retained weekly target, its DST successor and a durable pause',
+      { timeout: 120_000 },
+      async () => {
+        const { codec, schedule, time } = await scheduleV2Rehearsal(true);
+        if (!schedule || !time) throw Error('Real RC recurrence missing');
+        const rule = {
+          kind: 'weekly' as const,
           weekdays: [7],
-          time: '09:30:05.000',
-          timeZone: rule.timezone,
-          scheduledAt,
-        },
-      });
-      if (time) {
+          time: '09:30:05',
+          timezone: 'America/New_York',
+        };
+        const scheduledAt = '2027-03-07T14:30:05.000Z';
+        const following = '2027-03-14T13:30:05.000Z';
+        const t = await task('Synthetic weekly plan', rule, {
+          prepareNative: false,
+        });
+        await prepareNativeTask(t.id, scheduledAt);
+        const before = await snapshot(t.id);
+        const retained = codec.decodeControlTask(before.task);
+        const active = codec.project(retained, false, false);
+        expect(active).toMatchObject({
+          status: 'active',
+          target: {
+            kind: 'session',
+            sessionId: before.control.controlSessionId,
+          },
+          record: {
+            kind: 'weekly',
+            weekdays: [7],
+            time: '09:30:05.000',
+            timeZone: rule.timezone,
+            scheduledAt,
+          },
+        });
         const rrule =
           'DTSTART;TZID=America/New_York:20270307T093005\nRRULE:FREQ=WEEKLY;BYDAY=SU';
         const parsed = time.RRule.parse(rrule);
@@ -986,30 +992,30 @@ suite(
         expect(() =>
           codec.fromDomainWrite({ ...active, record: expressionRecord }),
         ).toThrow('CONTROL_TASK_INVALID');
-      }
-      expect(await snapshot(t.id)).toEqual(before);
-      await changeRecurringTask(f.context, t.sessionId, t.id, {
-        operationId: randomUUID(),
-        expectedRevision: 1,
-        action: 'pause',
-      });
-      const paused = await snapshot(t.id);
-      expect(paused.control.command).toMatchObject({
-        kind: 'delete',
-        status: 'pending',
-      });
-      expect(
-        codec.project(codec.decodeControlTask(paused.task), true, false),
-      ).toEqual({
-        ...active,
-        status: 'paused',
-      });
-      await confirmNativeDelete(t.id);
-      expect(await snapshot(t.id)).toMatchObject({
-        task: null,
-        control: { taskDeleted: true },
-      });
-    });
+        expect(await snapshot(t.id)).toEqual(before);
+        await changeRecurringTask(f.context, t.sessionId, t.id, {
+          operationId: randomUUID(),
+          expectedRevision: 1,
+          action: 'pause',
+        });
+        const paused = await snapshot(t.id);
+        expect(paused.control.command).toMatchObject({
+          kind: 'delete',
+          status: 'pending',
+        });
+        expect(
+          codec.project(codec.decodeControlTask(paused.task), true, false),
+        ).toEqual({
+          ...active,
+          status: 'paused',
+        });
+        await confirmNativeDelete(t.id);
+        expect(await snapshot(t.id)).toMatchObject({
+          task: null,
+          control: { taskDeleted: true },
+        });
+      },
+    );
     it('hands a weekly receipt to the same ordinary queue exactly once and keeps original history after pause', async () => {
       const rule = {
         kind: 'weekly' as const,

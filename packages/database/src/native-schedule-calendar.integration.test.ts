@@ -1045,9 +1045,20 @@ suite(
       const [intent] =
         await f.db`select retirement_id from allrice_native_calendar_retirement_intents where arm_id=${a.armId}`;
       expect(intent?.retirement_id).toBeTruthy();
+      const receiptAfterClosure = put(calendarTask);
+      expect(await combined.commitMutation(writer, receiptAfterClosure)).toBe(
+        'committed',
+      );
+      const [audit] = await f.db`select journal->'unprojectedReceipt' as receipt
+        from allrice_native_recurring_journal where write_id=${receiptAfterClosure.writeId}`;
+      expect(audit?.receipt).toMatchObject({
+        reason: 'paused_or_deleted',
+        receipt: { messageId: calendarTask.lastDelivery?.messageId },
+      });
       const retire = {
         ...forged,
         retirementId: intent!.retirement_id as string,
+        expectedArmVersion: a.snapshotVersion + 1,
       };
       const batch = [
         fixedWrite,
