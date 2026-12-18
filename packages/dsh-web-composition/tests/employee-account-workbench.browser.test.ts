@@ -6067,6 +6067,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await editor(roots[0]!).fill('供后续会话往返验收的独立草稿');
           async function reopenFirstEmployee() {
             await waitForThreadAddress(threadId);
+            const beforeTeamRead = calls.length;
             await clickSidebarSession(/数据分析.*个工作/, pendingB.threadId);
             await editor(roots[1]!)
               .waitFor()
@@ -6088,6 +6089,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
             // The composer can mount before the Host confirms the history entry.
             await waitForThreadAddress(pendingB.threadId);
+            // Finish the selected root's Team read before navigating away.
+            await vi.waitFor(
+              () =>
+                expect(calls.slice(beforeTeamRead)).toContainEqual(
+                  expect.objectContaining({
+                    method: 'allrice-delegation/access',
+                    status: 200,
+                    wireOk: true,
+                    details: expect.objectContaining({
+                      sessionId: roots[1]!.nativeSessionId,
+                    }),
+                  }),
+                ),
+              { timeout: 7_000 },
+            );
             await page.evaluate(() => history.back());
             await editor(roots[0]!).waitFor();
           }
