@@ -10,6 +10,7 @@ import {
   createDEntryAccountReadBudget,
   getDatabase,
   withDatabaseShortRead,
+  withDEntryChildBirthObservation,
   waitForDEntryAccountRead,
   type DEntryAccountReadBudget,
 } from '@allrice/database';
@@ -569,27 +570,38 @@ export function createAccountHostReverseService(
             },
           }),
           dispatch(response, active) {
-            return dispatchCapability(
-              {
-                entry,
-                job,
-                body,
-                origin,
-                batchSessions,
-                context,
-                id,
-                personId,
-                organizationId,
-                receivedAt: received,
-                grantBudget,
-                readWithCurrentHost,
-                logGuestReadFailure,
-                guestReadFailure,
-                verify,
-              },
-              response,
-              active,
-            );
+            const dispatch = () =>
+              dispatchCapability(
+                {
+                  entry,
+                  job,
+                  body,
+                  origin,
+                  batchSessions,
+                  context,
+                  id,
+                  personId,
+                  organizationId,
+                  receivedAt: received,
+                  grantBudget,
+                  readWithCurrentHost,
+                  logGuestReadFailure,
+                  guestReadFailure,
+                  verify,
+                },
+                response,
+                active,
+              );
+            return body.command === 'register-child' &&
+              origin &&
+              entry.runtimeArtifact
+              ? withDEntryChildBirthObservation(
+                  origin.binding,
+                  body.args.id,
+                  entry.runtimeArtifact,
+                  dispatch,
+                )
+              : dispatch();
           },
         };
       } finally {

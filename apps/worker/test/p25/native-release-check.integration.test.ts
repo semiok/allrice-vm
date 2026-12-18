@@ -1,12 +1,20 @@
 /** MET-221 PR2b: deploy-dev's pre-stop check of a release candidate
  * (scripts/dev-release/verify-native-retention.mjs wraps this function).
  * Owned PostgreSQL schemas before and after 0218; no Dev services are used. */
-import { randomUUID } from 'node:crypto';
-import { mkdtemp, realpath, rm } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
+import type * as ContractExports from '@allrice/contracts';
+import {
+  DSH_INSTALLED_DISTRIBUTION,
+  dEntryEmployeeAgentPresetId,
+} from '@allrice/contracts';
+import { Context } from '@deepseek-ai/cordis';
+import * as persistence from '@deepseek-ai/dsh-session-persistence-jsonl';
+import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session';
+import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import {
   runtimeTaskFixture,
@@ -14,8 +22,44 @@ import {
 } from '../../../../packages/database/src/runtime.fixture.ts';
 import { initializeNativeOncePartition } from '../../../../packages/database/src/native-schedule-once-product.ts';
 import { NATIVE_JOURNAL_CONTRACT_KEY } from '../../../../packages/database/src/native-journal-contract-store.ts';
+import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
+import {
+  authenticateSession,
+  createSession,
+} from '../../../../packages/database/src/identity.ts';
+import { createEmployeeInstance } from '../../../../packages/database/src/employees/employee-instances.ts';
+import { createChatSession } from '../../../../packages/database/src/workspace/service.ts';
+import {
+  claimDEntryEmployeeSessionRoot,
+  pinDEntryEmployeeSession,
+  readDEntryEmployeeSessionOrigin,
+} from '../../../../packages/database/src/d-entry-employee-session.ts';
+import { readDEntryNativeRetentionManifest } from '../../../../packages/database/src/d-entry-native-root.ts';
+import { nativeRootDigest } from '../../../../packages/database/src/conversation/current-execution-binding.ts';
+import * as NativeArtifact from '../../src/harness/dsh-native-artifact.js';
 import { checkNativeReleaseCandidate } from '../../src/harness/dsh-native-release-check.js';
 
+const olderBirth = vi.hoisted(() => 'dsh-0.2.0-2222222');
+vi.mock('@allrice/contracts', async (importOriginal) => {
+  const original = await importOriginal<typeof ContractExports>();
+  return {
+    ...original,
+    DSH_INSTALLED_DISTRIBUTION: {
+      ...original.DSH_INSTALLED_DISTRIBUTION,
+      nativeSessionCompatibility: [
+        {
+          birthGeneration: olderBirth,
+          runtimeGeneration: original.DSH_INSTALLED_DISTRIBUTION.generation,
+          profileId: 'account',
+          journalContract: 1,
+          replayEvidence: 'sha256:' + 'e'.repeat(64),
+        },
+      ],
+    },
+  };
+});
+const digest = (text: string) =>
+  'sha256:' + createHash('sha256').update(text).digest('hex');
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
     ? describe.sequential
@@ -89,6 +133,7 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           controlSessionsVerified: 0,
           controlSessionsInitializing: 0,
         },
+        dEntry: { sessions: [], incompatible: 0, verified: 0 },
         ignoredSettings: [
           'ALLRICE_DSH_NEW_ROOT_ARTIFACT_ID',
           'ALLRICE_CHECKED_DELIVERY_ARTIFACT_IDS',
@@ -139,6 +184,14 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
           where key=${NATIVE_JOURNAL_CONTRACT_KEY}`,
               ),
             ).rejects.toThrow('DSH_NATIVE_JOURNAL_CONTRACT_REGRESSION');
+            await expect(
+              tx.savepoint(
+                (sp) => sp`
+              update allrice_runtime_metadata set value='{"highWater":1}'::jsonb
+              where key=${NATIVE_JOURNAL_CONTRACT_KEY}
+            `,
+              ),
+            ).rejects.toThrow('DSH_NATIVE_JOURNAL_CONTRACT_REGRESSION');
           }
           throw rollback;
         }),
@@ -181,6 +234,251 @@ suite.each(['0217_brand_content_feedback.sql', undefined] as const)(
       await fixture.db`update allrice_chat_sessions set archived_at=now() where id=${chat}`;
       expect((await check()).contexts.incompatibleChats).toBe(0);
     });
+
+    it.skipIf(throughMigration !== undefined)(
+      'validates exact 0262 root and child journals from VM storage, with fenced historical births',
+      async () => {
+        const { db } = fixture;
+        const f = await createRunAuthorityFixture(db, { configure: false });
+        await db`update allrice_chat_sessions set archived_at=now() where id=${f.session}`;
+        const login = await createSession(f.user);
+        const context = (await authenticateSession(login.token, {
+          organizationId: f.org,
+          workspaceId: f.workspace,
+        }))!;
+        const employee = await createEmployeeInstance(context, {
+          expectedOwnerId: f.user,
+          workspaceId: f.workspace,
+          requestId: randomUUID(),
+          profile: { name: 'Native retention fixture' },
+        });
+        const thread = await createChatSession(
+          context,
+          {
+            workspaceId: f.workspace,
+            employeeInstanceId: employee.id,
+            title: 'Retained account chat',
+          },
+          { executionGeneration: '4.0' },
+        );
+        const vmId = randomUUID();
+        const target = {
+          organizationId: f.org,
+          workspaceId: f.workspace,
+          personId: f.user,
+          vmId,
+          threadId: thread.id,
+          employeeInstanceId: employee.id,
+          nativeWorkspaceId: randomUUID(),
+          cwd: '/work/employees/' + employee.id,
+        };
+        const preset = {
+          agentPreset: dEntryEmployeeAgentPresetId(
+            employee.id,
+            employee.revision,
+            employee.source.employeeVersionId,
+          ),
+          employeeRevision: employee.revision,
+          employeeVersionId: employee.source.employeeVersionId,
+        };
+        const root = {
+          ...target,
+          preset,
+          nativeSessionId: randomUUID(),
+          parentNativeSessionId: null,
+        };
+        const child = {
+          ...root,
+          nativeSessionId: randomUUID(),
+          parentNativeSessionId: root.nativeSessionId,
+        };
+        const artifact = {
+          birthGeneration: olderBirth,
+          artifactId: digest('historical verified Guest artifact fixture'),
+        };
+        await db`insert into person_virtual_machines
+          (person_id,organization_id,vm_id,phase,disk_tier)
+          values (${f.user},${f.org},${vmId},'stopped','warm')`;
+        await db.begin(async (tx) => {
+          expect(
+            await claimDEntryEmployeeSessionRoot(tx, target, {
+              ...preset,
+              instructions: 'Immutable test instructions',
+            }),
+          ).toBeTruthy();
+          await pinDEntryEmployeeSession(tx, root, artifact);
+          // A pre-0290 child still has no persisted birth artifact.
+          await pinDEntryEmployeeSession(tx, child);
+        });
+        await expect(
+          readDEntryEmployeeSessionOrigin(
+            {
+              ...root,
+              organizationId: randomUUID(),
+            },
+            db,
+          ),
+        ).resolves.toBeNull();
+        await expect(db`update allrice_d_entry_employee_sessions set birth_artifact=${db.json(artifact)}
+          where vm_id=${vmId} and native_session_id=${child.nativeSessionId}`).rejects.toThrow(
+          'D entry employee origin is immutable',
+        );
+
+        const vmRoot = join(runtimeRoot, vmId);
+        const ref = JSON.stringify({
+          vmId,
+          organizationId: f.org,
+          personId: f.user,
+          launch: { workDisk: { inode: '123' } },
+        });
+        await mkdir(join(vmRoot, 'microsandbox'), { recursive: true });
+        await writeFile(
+          join(vmRoot, 'microsandbox/allrice-readonly-dsh.json'),
+          ref,
+        );
+        const artifactSha256 = artifact.artifactId.slice(7);
+        const descriptor = JSON.stringify({
+          kind: 'allrice-dsh-readonly-directory-v2',
+          dshVersion: '0.2.0',
+          artifactSha256,
+          guestDirectory: '/opt/allrice/dsh/' + artifactSha256,
+        });
+        const originalVmReference = JSON.stringify({
+          vmId,
+          organizationId: f.org,
+          personId: f.user,
+          artifactSha256,
+          descriptorSha256: digest(descriptor).slice(7),
+        });
+        const birthProof = join(vmRoot, 'birth', artifactSha256);
+        await mkdir(birthProof, { recursive: true });
+        await writeFile(
+          join(birthProof, 'allrice-readonly-dsh.json'),
+          originalVmReference,
+        );
+        await writeFile(join(birthProof, 'descriptor.json'), descriptor);
+        const readerRoot = join(
+          vmRoot,
+          'work/.allrice-host-private/dsh/sessions',
+        );
+        const ctx = new Context();
+        try {
+          await ctx.plugin(persistence, { root: readerRoot }).await();
+          const journal = ctx.get('sessionPersistence') as SessionPersistence;
+          for (const item of [root, child]) {
+            await using writer = await journal.create({
+              id: SessionId(item.nativeSessionId),
+              cwd: item.cwd,
+              agentPreset: preset.agentPreset,
+              createdAt: Date.now(),
+              version: SESSION_FORMAT_VERSION,
+              isSeeded: false,
+              ...(item.parentNativeSessionId && {
+                parentSession: SessionId(item.parentNativeSessionId),
+              }),
+            });
+            await writer.flush();
+          }
+        } finally {
+          await ctx.fiber.dispose();
+        }
+        const launch = vi
+          .spyOn(NativeArtifact, 'currentDshNativeLaunch')
+          .mockReturnValue({
+            ...primary,
+            version: DSH_INSTALLED_DISTRIBUTION.version,
+            command: process.execPath,
+            args: [
+              join(
+                import.meta.dirname,
+                '../../dsh/allrice-jsonrpc-runtime.mjs',
+              ),
+            ],
+            profile: '',
+          });
+        try {
+          const inspect = async (
+            originDigest: string,
+            organizationId = f.org,
+            provenGeneration: string = olderBirth,
+          ) => {
+            const bytes = JSON.stringify({
+              schemaVersion: 1,
+              vms: [
+                {
+                  vmId,
+                  organizationId,
+                  personId: f.user,
+                  referenceDigest: digest(ref),
+                  recoveredBirths: [
+                    {
+                      ...artifact,
+                      originDigest,
+                      birthGeneration: provenGeneration,
+                      vmReferenceDigest: digest(originalVmReference),
+                    },
+                  ],
+                },
+              ],
+            });
+            const receipt = join(runtimeRoot, 'vm-capture.json');
+            await writeFile(receipt, bytes);
+            expect(() =>
+              readDEntryNativeRetentionManifest(
+                receipt,
+                digest('changed manifest'),
+              ),
+            ).toThrow('DSH_NATIVE_D_ENTRY_RETENTION_MANIFEST_DIGEST');
+            return checkNativeReleaseCandidate(primary, {
+              sql: db,
+              dEntryRetention: readDEntryNativeRetentionManifest(
+                receipt,
+                digest(bytes),
+              ),
+              verifyControlHistory,
+            });
+          };
+          await expect(inspect(digest('unrelated origin'))).rejects.toThrow(
+            'missing_birth_generation',
+          );
+          await expect(
+            inspect(nativeRootDigest(child), randomUUID()),
+          ).rejects.toThrow('DSH_NATIVE_D_ENTRY_BIRTH_ARTIFACT_MISMATCH');
+          await expect(
+            inspect(nativeRootDigest(child), f.org, primary.generation),
+          ).rejects.toThrow('DSH_NATIVE_D_ENTRY_BIRTH_GENERATION_MISMATCH');
+          const receipt = await inspect(nativeRootDigest(child));
+          expect(receipt.contexts.incompatibleChats).toBe(0);
+          expect(receipt.dEntry).toMatchObject({
+            incompatible: 0,
+            verified: 2,
+          });
+          expect(receipt.dEntry.sessions).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({
+                nativeSessionId: child.nativeSessionId,
+                parentNativeSessionId: root.nativeSessionId,
+                birthGeneration: olderBirth,
+                runtimeGeneration: primary.generation,
+                checks: expect.objectContaining({
+                  nativeHistory: true,
+                  vmStorageRoot: true,
+                  parentNativeSession: true,
+                }),
+              }),
+            ]),
+          );
+          await rm(readerRoot, { recursive: true });
+          await expect(inspect(nativeRootDigest(child))).rejects.toThrow(
+            'vm_storage_unreadable',
+          );
+        } finally {
+          launch.mockRestore();
+          await db`update allrice_chat_sessions set archived_at=now() where id=${thread.id}`;
+        }
+      },
+      30_000,
+    );
 
     it('verifies each control partition with the candidate and refuses a missing state root', async () => {
       stateRoot = await realpath(

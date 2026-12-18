@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import {
   assertDEntryAccountHostWriter,
   authenticateSession,
@@ -10,8 +11,10 @@ import {
   createSession,
   dEntryReleasePolicyKey,
   openDEntryAccountThread,
+  observeDEntryChildBirth,
   readDEntryEmployeeSessionOrigin,
   revokeSession,
+  withDEntryChildBirthObservation,
 } from '@allrice/database';
 import {
   createDEntryEmployeeSessionGate,
@@ -26,6 +29,7 @@ import { dEntryHttpProblem } from '../d-entry/http.js';
 import {
   createEmployeeSessionAuthority,
   NativePromptReprepare,
+  type EmployeeSessionNativePort,
 } from './employee-session-authority.js';
 import { createNativeEmployeeSessionPort } from './employee-session-native.js';
 
@@ -151,7 +155,9 @@ function gate() {
   return { promise, resolve };
 }
 
-function nativeFixture() {
+function nativeFixture(
+  runtimeArtifact?: EmployeeSessionNativePort['runtimeArtifact'],
+) {
   const sessions = new Map<
     string,
     Awaited<ReturnType<DEntryEmployeeSessionNativePort['inspect']>>
@@ -177,7 +183,7 @@ function nativeFixture() {
         started: false,
         subagent: false,
       });
-      return { sessionId, agentPreset };
+      return { sessionId, agentPreset, freshBirth: true };
     },
   );
   const select = vi.fn<DEntryEmployeeSessionNativePort['selectBlankPreset']>(
@@ -191,7 +197,8 @@ function nativeFixture() {
       });
     },
   );
-  const port: DEntryEmployeeSessionNativePort = {
+  const port: EmployeeSessionNativePort = {
+    runtimeArtifact,
     ensurePreset: preset,
     create,
     inspect: async (id) => sessions.get(id)!,
@@ -252,7 +259,11 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         leaseEpoch: 1,
       };
 
-      const n = nativeFixture();
+      const vmArtifact = {
+        runtimeGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
+        artifactId: 'sha256:' + 'c'.repeat(64),
+      };
+      const n = nativeFixture(vmArtifact);
       const signal = new AbortController().signal;
       const employee = (name: string) =>
         createEmployeeInstance(context, {
@@ -294,6 +305,16 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
       const targetB = await thread(employeeB);
       const a = await n.authority.open(context, host, targetA, signal);
       const b = await n.authority.open(context, host, targetB, signal);
+      const birthArtifactOf = async (nativeSessionId: string) => {
+        const [stored] =
+          await db`select birth_artifact from allrice_d_entry_employee_sessions
+          where vm_id=${host.vmId} and native_session_id=${nativeSessionId}`;
+        return stored?.birth_artifact;
+      };
+      expect(await birthArtifactOf(a.nativeSessionId)).toEqual({
+        birthGeneration: vmArtifact.runtimeGeneration,
+        artifactId: vmArtifact.artifactId,
+      });
       expect(a.preset.agentPreset).not.toBe(b.preset.agentPreset);
       await expect(
         n.authority.prepareDispatch(
@@ -397,6 +418,45 @@ suite('MET-299 account Host employee origin on real PostgreSQL', () => {
         signal,
       );
       expect(child.preset).toEqual(a.preset);
+      expect(await birthArtifactOf(child.nativeSessionId)).toBeNull();
+      const observedChildId = randomUUID();
+      const freshChild = {
+        ...observedA,
+        nativeSessionId: observedChildId,
+        parentNativeSessionId: a.nativeSessionId,
+        subagent: true,
+      };
+      n.sessions.set(observedChildId, freshChild);
+      const inspectFreshChild = vi
+        .spyOn(n.port, 'inspect')
+        .mockImplementation(async (id) => {
+          const observed = n.sessions.get(id)!;
+          if (id === observedChildId)
+            observeDEntryChildBirth(vmArtifact, observed);
+          return observed;
+        });
+      try {
+        await withDEntryChildBirthObservation(
+          a,
+          observedChildId,
+          vmArtifact,
+          () =>
+            n.authority.inherit(
+              context,
+              host,
+              targetA,
+              a.nativeSessionId,
+              observedChildId,
+              signal,
+            ),
+        );
+        expect(await birthArtifactOf(observedChildId)).toEqual({
+          birthGeneration: vmArtifact.runtimeGeneration,
+          artifactId: vmArtifact.artifactId,
+        });
+      } finally {
+        inspectFreshChild.mockRestore();
+      }
       const nativeInspect = vi.spyOn(n.port, 'inspect');
       const presetCalls = n.preset.mock.calls.length;
       await expect(

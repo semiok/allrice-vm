@@ -1021,6 +1021,7 @@ export function createReadonlyDshDiskVerifier() {
       );
       return {
         descriptorSha256: directory.sealedManifestSha256,
+        dshVersion: source.dshVersion,
         sandboxSha256: source.bubblewrapElfSha256,
         cliSha256: receipt.cliSha256,
       };
@@ -1195,7 +1196,11 @@ export async function verifyReadonlyDshDirectory(
       ? await verifiedSandboxSha256(c, descriptor.sandboxBackend, signal)
       : undefined;
     signal.throwIfAborted();
-    return { descriptorSha256: sealedHash, sandboxSha256 };
+    return {
+      descriptorSha256: sealedHash,
+      sandboxSha256,
+      dshVersion: descriptor.dshVersion,
+    };
   } catch (error) {
     if (error instanceof PersonVmAccountAttestationFailed) throw error;
     invalid();

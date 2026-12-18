@@ -170,6 +170,7 @@ export interface StageAAccountControlPort {
       scope: PersonVmStartingScope;
       mount: string;
       job: PersonVmManagedJob;
+      seal?: Awaited<ReturnType<Native['attestAccountGuest']>>;
     }>,
   ): Promise<Extract<DEntryAccountHostStop, { kind: 'job-joined' }> | void>;
   /** Local lookup. The caller must prove the exact binding from PG. */
@@ -969,17 +970,17 @@ export function createStageAAccountRuntime(input: {
                   stage: 'host-start',
                 },
               );
-            if (nativeTracksAttest) await attestRetained();
-            else
-              await measurePersonVmStartupTiming(
-                attestRetained,
-                (durationMs) => ({
-                  phase: 'attest',
-                  durationMs,
-                  stage: 'host-start',
-                }),
-                input.onStartupTiming,
-              );
+            const seal = nativeTracksAttest
+              ? await attestRetained()
+              : await measurePersonVmStartupTiming(
+                  attestRetained,
+                  (durationMs) => ({
+                    phase: 'attest',
+                    durationMs,
+                    stage: 'host-start',
+                  }),
+                  input.onStartupTiming,
+                );
             const job = await attach(retained, jobId, mount).catch(
               (error: unknown) => {
                 if (
@@ -990,7 +991,7 @@ export function createStageAAccountRuntime(input: {
                 throw error;
               },
             );
-            return { scope: physicalScope(key, lifetime), mount, job };
+            return { scope: physicalScope(key, lifetime), mount, job, seal };
           },
         );
         if (recovery) trackOpeningSignal(key, recovery, { keepExisting: true });

@@ -21,25 +21,20 @@ import { readContentPrincipal } from './content-maintenance.ts';
 import { readCurrentPersonVmWakeEmployee } from './capabilities/person-vm-scheduled-wake.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
 import { joinCallerSave } from './business-runtime/caller-transaction.ts';
+import {
+  assertDEntryNativeDistribution,
+  dEntryChildBirthArtifact,
+  DEntryNativeBirthArtifactSchema,
+  projectDEntryEmployeeOrigin,
+  type DEntryEmployeeOriginRow,
+  type DEntryNativeBirthArtifact,
+} from './d-entry-native-root.ts';
 
 function deny(): never {
   throw new DataAccessError('authorization_denied');
 }
 
-type OriginRow = {
-  organization_id: string;
-  person_id: string;
-  vm_id: string;
-  workspace_id: string;
-  employee_instance_id: string;
-  thread_id: string;
-  native_workspace_id: string;
-  cwd: string;
-  native_session_id: string;
-  parent_native_session_id: string | null;
-  preset_id: string;
-  employee_revision: number;
-  employee_version_id: string;
+type OriginRow = DEntryEmployeeOriginRow & {
   instructions: string;
 };
 
@@ -48,23 +43,7 @@ type OriginWithRootRow = OriginRow & {
 };
 
 export function parseOriginRow(row: OriginRow) {
-  const binding = DEntryEmployeeSessionBindingSchema.parse({
-    organizationId: row.organization_id,
-    personId: row.person_id,
-    vmId: row.vm_id,
-    workspaceId: row.workspace_id,
-    employeeInstanceId: row.employee_instance_id,
-    threadId: row.thread_id,
-    nativeWorkspaceId: row.native_workspace_id,
-    cwd: row.cwd,
-    nativeSessionId: row.native_session_id,
-    parentNativeSessionId: row.parent_native_session_id,
-    preset: {
-      agentPreset: row.preset_id,
-      employeeRevision: row.employee_revision,
-      employeeVersionId: row.employee_version_id,
-    },
-  });
+  const binding = projectDEntryEmployeeOrigin(row);
   return {
     binding,
     preset: { ...binding.preset, instructions: row.instructions },
@@ -82,7 +61,10 @@ export async function readDEntryEmployeeSessionOrigin(
     join allrice_d_entry_employee_presets p on p.id=s.preset_id
     where s.vm_id=${address.vmId} and s.native_session_id=${address.nativeSessionId}
       and s.organization_id=${address.organizationId} and s.person_id=${address.personId}`;
-  return row ? parseOriginRow(row) : null;
+  if (!row) return null;
+  const checked = parseOriginRow(row);
+  assertDEntryNativeDistribution(checked.binding, row.birth_artifact);
+  return checked;
 }
 
 /** Trusted Host lookup that resolves both the session origin and its immutable
@@ -110,12 +92,10 @@ export async function readDEntryEmployeeSessionOriginWithRoot(
      and r.parent_native_session_id is null
     where s.vm_id=${address.vmId} and s.native_session_id=${address.nativeSessionId}
       and s.organization_id=${address.organizationId} and s.person_id=${address.personId}`;
-  return row
-    ? {
-        ...parseOriginRow(row),
-        rootNativeSessionId: row.root_native_session_id,
-      }
-    : null;
+  if (!row) return null;
+  const checked = parseOriginRow(row);
+  assertDEntryNativeDistribution(checked.binding, row.birth_artifact);
+  return { ...checked, rootNativeSessionId: row.root_native_session_id };
 }
 
 /** Batch variant of readDEntryEmployeeSessionOriginWithRoot using = any($1::text[]). */
@@ -147,11 +127,14 @@ export async function readDEntryEmployeeSessionOriginsWithRoots(
      and r.parent_native_session_id is null
     where s.vm_id=${scope.vmId} and s.native_session_id=any(${unique}::text[])
       and s.organization_id=${scope.organizationId} and s.person_id=${scope.personId}`;
-  for (const row of rows)
+  for (const row of rows) {
+    const checked = parseOriginRow(row);
+    assertDEntryNativeDistribution(checked.binding, row.birth_artifact);
     results.set(row.native_session_id, {
-      ...parseOriginRow(row),
+      ...checked,
       rootNativeSessionId: row.root_native_session_id,
     });
+  }
   return results;
 }
 
@@ -274,7 +257,10 @@ export async function readDEntryEmployeeSessionRoot(
     where s.thread_id=${target.threadId} and s.vm_id=${target.vmId}
       and s.organization_id=${target.organizationId} and s.person_id=${target.personId}
       and s.parent_native_session_id is null`;
-  return row ? parseOriginRow(row) : null;
+  if (!row) return null;
+  const checked = parseOriginRow(row);
+  assertDEntryNativeDistribution(checked.binding, row.birth_artifact);
+  return checked;
 }
 
 /** The caller receives its exclusive dispatch right only after commit ACK. */
@@ -477,9 +463,14 @@ export async function releaseUnsentDEntryEmployeeSessionRoot(
 export async function pinDEntryEmployeeSession(
   tx: TransactionSql,
   proposed: DEntryEmployeeSessionBinding,
+  birth?: DEntryNativeBirthArtifact,
 ) {
   const pin = DEntryEmployeeSessionBindingSchema.parse(proposed);
   const { preset } = pin;
+  birth ??= dEntryChildBirthArtifact(pin);
+  const birthArtifact = birth
+    ? tx.json(DEntryNativeBirthArtifactSchema.parse(birth))
+    : null;
   // Targetless ON CONFLICT DO NOTHING lets PostgreSQL arbitrate pkey(vm_id, native_session_id),
   // the composite superkey, and the partial one_root(thread_id, vm_id) unique index during concurrent pins.
   // For root pins, guard against delayed pins to a purged VM (while letting already-pinned
@@ -512,10 +503,10 @@ export async function pinDEntryEmployeeSession(
       )
       insert into allrice_d_entry_employee_sessions
         (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,
-          native_workspace_id,cwd,preset_id,parent_native_session_id)
+          native_workspace_id,cwd,preset_id,parent_native_session_id${birth ? tx`, birth_artifact` : tx``})
       select ${pin.vmId},${pin.nativeSessionId},${pin.organizationId},${pin.workspaceId},${pin.personId},
         ${pin.employeeInstanceId},${pin.threadId},${pin.nativeWorkspaceId},${pin.cwd},${preset.agentPreset},
-        ${pin.parentNativeSessionId}
+        ${pin.parentNativeSessionId}${birth ? tx`, ${birthArtifact}` : tx``}
       from guard
       where not exists (
         select 1 from allrice_d_entry_employee_sessions existing
@@ -560,10 +551,10 @@ export async function pinDEntryEmployeeSession(
   } else {
     await tx`insert into allrice_d_entry_employee_sessions
       (vm_id,native_session_id,organization_id,workspace_id,person_id,employee_instance_id,thread_id,
-        native_workspace_id,cwd,preset_id,parent_native_session_id)
+        native_workspace_id,cwd,preset_id,parent_native_session_id${birth ? tx`, birth_artifact` : tx``})
       values (${pin.vmId},${pin.nativeSessionId},${pin.organizationId},${pin.workspaceId},${pin.personId},
         ${pin.employeeInstanceId},${pin.threadId},${pin.nativeWorkspaceId},${pin.cwd},${preset.agentPreset},
-        ${pin.parentNativeSessionId})
+        ${pin.parentNativeSessionId}${birth ? tx`, ${birthArtifact}` : tx``})
       on conflict do nothing`;
   }
 

@@ -27,6 +27,8 @@ import {
   releaseUnsentDEntryEmployeeSessionRoot,
   withDEntryEmployeeSessionAuthority,
   type DEntryAccountHostStore,
+  type DEntryNativeBirthArtifact,
+  type DEntryNativeRuntimeArtifact,
 } from '@allrice/database';
 import {
   createDEntryEmployeeSessionGate,
@@ -58,6 +60,10 @@ type InboxGuest = {
   assertAttached(signal: AbortSignal): Promise<void>;
 };
 
+export type EmployeeSessionNativePort = DEntryEmployeeSessionNativePort & {
+  readonly runtimeArtifact?: DEntryNativeRuntimeArtifact;
+};
+
 function assertRevision(
   preset: DEntryEmployeePresetRevision,
   current: Pick<DEntryIdentity, 'employeeRevision' | 'employeeVersionId'>,
@@ -72,7 +78,7 @@ function assertRevision(
 /** A8 composes this per running account Host, with an authenticated native
  * port and a server-selected Workspace. UI values cannot supply either. */
 export function createEmployeeSessionAuthority(
-  native: DEntryEmployeeSessionNativePort,
+  native: EmployeeSessionNativePort,
   accountHost?: DEntryAccountHostKey,
   requireCutover = false,
   inboxGuest?: InboxGuest,
@@ -296,7 +302,23 @@ export function createEmployeeSessionAuthority(
       // Dispatch and pin still require the current employee and login.
       const { snapshot, operationId, fresh, currentPreset } = plan;
       let dispatched = false;
-      const binding = await gate
+      let birth: DEntryNativeBirthArtifact | undefined;
+      const runtime = native.runtimeArtifact;
+      const create = runtime
+        ? createDEntryEmployeeSessionGate({
+            ...native,
+            async create(args) {
+              const reply = await native.create(args);
+              if ('freshBirth' in reply && reply.freshBirth === true)
+                birth = {
+                  birthGeneration: runtime.runtimeGeneration,
+                  artifactId: runtime.artifactId,
+                };
+              return reply;
+            },
+          })
+        : gate;
+      const binding = await create
         .create(
           target,
           snapshot,
@@ -348,7 +370,7 @@ export function createEmployeeSessionAuthority(
         async (tx, current, active) => {
           assertRevision(currentPreset, current);
           active.throwIfAborted();
-          return pinDEntryEmployeeSession(tx, binding);
+          return pinDEntryEmployeeSession(tx, binding, birth);
         },
       );
     },

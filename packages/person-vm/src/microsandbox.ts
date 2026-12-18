@@ -866,6 +866,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     return {
       sandboxSha256: artifact?.sandboxSha256,
       cliSha256: artifact?.cliSha256,
+      dshVersion: artifact?.dshVersion,
       disk,
       launch,
     };
@@ -2569,6 +2570,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
           runtimeDigest,
           bwrapSha256: artifact.sandboxSha256,
           cliSha256: artifact.cliSha256,
+          ...(artifact.dshVersion && { dshVersion: artifact.dshVersion }),
         };
       },
       (durationMs) => ({

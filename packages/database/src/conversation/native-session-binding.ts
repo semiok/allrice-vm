@@ -5,7 +5,6 @@ import {
   EmployeeManifestSchema,
   PlatformEmployeeRuntimeProfileSchema,
   UuidSchema,
-  DSH_INSTALLED_DISTRIBUTION,
 } from '@allrice/contracts';
 import {
   assertNativeRootOrigin,
@@ -17,6 +16,8 @@ import {
 import {
   assertCurrentEmployeeChatOrigin,
   assertEmployeeRunExecutionBinding,
+  checkDshGenerationCompatibility,
+  DshDistributionGenerationSchema,
   freezeEmployeeRunExecutionBinding,
   type EmployeeRunExecutionBinding,
 } from './current-execution-binding.ts';
@@ -47,7 +48,7 @@ export const NativeSessionDescriptorSchema = z
       .regex(/^dsh-[a-zA-Z0-9._:-]+$/),
     artifactId: digest,
     artifactManifestDigest: digest,
-    distributionGeneration: z.literal(DSH_INSTALLED_DISTRIBUTION.generation),
+    distributionGeneration: DshDistributionGenerationSchema,
     profileId: z.enum(['restricted', 'technical']),
     storageContextKey: z.string().min(1).max(100),
     storageNamespace: z.string().min(1).max(4096),
@@ -165,7 +166,7 @@ export async function readChatNativeRootOrigin(
     manifest.schemaVersion !== 2 ||
     !manifest.runtimePackage ||
     manifest.runtimePackage.runtimeManifest.distributionGeneration !==
-      newNativeGeneration
+      effective.distributionGeneration
   )
     return deny();
   return assertNativeRootOrigin(
@@ -537,11 +538,12 @@ export async function bindLeasedNativeSession(
       input.workerId,
     );
   if (
-    // MET-221: a context binds to its generation, profile and root seed. The
-    // descriptor's artifact is the release primary; the origin's is provenance.
-    // A context without a business origin has no executor on this release.
     !origin ||
-    d.distributionGeneration !== origin.distributionGeneration ||
+    checkDshGenerationCompatibility({
+      birthGeneration: origin.distributionGeneration,
+      runtimeGeneration: newNativeGeneration,
+      profileId: d.profileId,
+    }) !== 'compatible' ||
     d.profileId !== origin.profileId ||
     key !== origin.rootSeed
   )
@@ -626,9 +628,10 @@ export async function bindLeasedNativeSession(
     (native_session_id,organization_id,workspace_id,owner_id,context_kind,context_id,
       storage_context_key,storage_namespace,artifact_id,artifact_manifest_digest,distribution_generation,profile_id,
       first_run_id,first_job_id,first_attempt,binding_basis,root_origin_digest)
-    values(${d.nativeSessionId},${job.organization_id},${job.workspace_id},${job.owner_id},${s.kind},${s.id},
+    select ${d.nativeSessionId},${job.organization_id},${job.workspace_id},${job.owner_id},${s.kind},${s.id},
       ${key},${d.storageNamespace},${d.artifactId},${d.artifactManifestDigest},${d.distributionGeneration},${d.profileId},
-      ${job.run_id},${job.id},${job.attempt},${bindingBasis},${rootOriginDigest}) on conflict(native_session_id) do nothing`;
+      ${job.run_id},${job.id},${job.attempt}::integer,${bindingBasis},${rootOriginDigest}
+    where ${d.distributionGeneration === newNativeGeneration} on conflict(native_session_id) do nothing`;
   const [pin] =
     await tx`select * from allrice_native_session_bindings where native_session_id=${d.nativeSessionId}`;
   const equal =
@@ -640,9 +643,16 @@ export async function bindLeasedNativeSession(
     pin.context_id === s.id &&
     pin.storage_context_key === key &&
     pin.storage_namespace === d.storageNamespace &&
-    // artifact_id stays the first writer (provenance); any later release's
-    // primary of the same generation continues the context.
-    pin.distribution_generation === d.distributionGeneration &&
+    // A historical descriptor can only name an existing pin. A current
+    // launch can also bind the same identity after a concurrent first bind.
+    (d.distributionGeneration === newNativeGeneration ||
+      (pin.distribution_generation === d.distributionGeneration &&
+        pin.artifact_id === d.artifactId)) &&
+    checkDshGenerationCompatibility({
+      birthGeneration: pin.distribution_generation,
+      runtimeGeneration: newNativeGeneration,
+      profileId: d.profileId,
+    }) === 'compatible' &&
     pin.profile_id === d.profileId &&
     pin.binding_basis === bindingBasis &&
     pin.root_origin_digest === rootOriginDigest;

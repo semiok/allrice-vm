@@ -28,6 +28,7 @@ import {
 import {
   assertCurrentEmployeeChatOrigin,
   assertEmployeeRunExecutionBinding,
+  checkDshGenerationCompatibility,
   CurrentEmployeeChatOriginSchema,
   EmployeeExecutionSourceSchema,
   EmployeeExecutionSourcePolicySchema,
@@ -45,6 +46,51 @@ import {
 
 const artifact = `sha256:${'a'.repeat(64)}`;
 const timestamp = '2026-10-01T00:00:00.000Z';
+
+it('requires a direct, exact-profile journal replay edge and a proven birth', () => {
+  const g2 = 'dsh-0.2.1-rc.2-687f282';
+  const g3 = 'dsh-0.3.0-3333333';
+  const g4 = 'dsh-0.4.0-4444444';
+  const g5 = 'dsh-0.5.0-5555555';
+  for (const profileId of ['restricted', 'account'] as const) {
+    const edge = (birthGeneration: string, runtimeGeneration: string) => ({
+      birthGeneration,
+      runtimeGeneration,
+      profileId,
+      journalContract: 2,
+      replayEvidence: artifact,
+    });
+    const reviews = [edge(g2, g3), edge(g3, g4), edge(g4, g5)];
+    const check = (
+      birthGeneration: string | null,
+      runtimeGeneration: string,
+      journalContract = 2,
+    ) =>
+      checkDshGenerationCompatibility(
+        { birthGeneration, runtimeGeneration, profileId, journalContract },
+        reviews,
+      );
+    expect(check(g2, g3)).toBe('compatible');
+    expect(check(g3, g4)).toBe('compatible');
+    expect(check(g4, g3)).toBe('unreviewed_generation_transition');
+    expect(check(g3, g5)).toBe('unreviewed_generation_transition');
+    expect(check(g3, g4, 3)).toBe('unreviewed_generation_transition');
+    expect(check(null, g4)).toBe('missing_birth_generation');
+    expect(check('4.0', g4)).toBe('missing_birth_generation');
+    expect(check(randomUUID(), g4)).toBe('missing_birth_generation');
+    expect(
+      checkDshGenerationCompatibility(
+        {
+          birthGeneration: g3,
+          runtimeGeneration: g4,
+          profileId: 'technical',
+          journalContract: 2,
+        },
+        reviews,
+      ),
+    ).toBe('unreviewed_generation_transition');
+  }
+});
 beforeEach(() => {
   vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', artifact);
 });

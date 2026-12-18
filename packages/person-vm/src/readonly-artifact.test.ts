@@ -220,7 +220,10 @@ it('trusted release pins sealed bytes and tree version; config is frozen and all
     config = checkedReadonlyDshDirectory(c);
   await expect(
     verifyReadonlyDshDirectory(config, image, signal()),
-  ).resolves.toEqual({ descriptorSha256: c.sealedManifestSha256 });
+  ).resolves.toEqual({
+    descriptorSha256: c.sealedManifestSha256,
+    dshVersion: '0.2.1-rc.2',
+  });
   expect(Object.isFrozen(config)).toBe(true);
   c.hostDirectory = '/different';
   expect(config.hostDirectory).not.toBe(c.hostDirectory);
@@ -236,7 +239,10 @@ it('runtime hashes only sealed manifest; trusted published payload and original 
   await chmod(join(dirname(f.c.hostDirectory), 'manifest.json'), 0o000);
   await expect(
     verifyReadonlyDshDirectory(f.c, image, signal()),
-  ).resolves.toEqual({ descriptorSha256: f.c.sealedManifestSha256 });
+  ).resolves.toEqual({
+    descriptorSha256: f.c.sealedManifestSha256,
+    dshVersion: '0.2.1-rc.2',
+  });
 });
 it('separates a verified manifest mismatch from a failed read', async () => {
   const { c } = await fixture();
@@ -284,6 +290,7 @@ it('accepts only the sealed, exclusively occupied read-only sandbox directory an
   ).resolves.toEqual({
     descriptorSha256: f.c.sealedManifestSha256,
     sandboxSha256: sandboxBackend.sha256,
+    dshVersion: '0.2.1-rc.2',
   });
   await f.changeSeal(
     { sandboxBackend: { ...sandboxBackend, path: 'node_modules/bwrap' } },
@@ -592,6 +599,7 @@ it('validates the exact disk receipt, OCI base and bytes, and detects changes af
   const check = () => verify(disk, f.c, image, signal());
   await expect(check()).resolves.toEqual({
     descriptorSha256: f.c.sealedManifestSha256,
+    dshVersion: '0.2.1-rc.2',
     sandboxSha256: receipt.source.bubblewrapElfSha256,
     cliSha256: receipt.cliSha256,
   });

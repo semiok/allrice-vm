@@ -2,11 +2,12 @@ import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
 import { randomUUID } from 'node:crypto';
 import {
   readContentPrincipal,
+  observeDEntryChildBirth,
   readPersonVmWakeRoster,
   requireDEntryNativeIdentity,
   type DEntryAccountMetadataAdmission,
 } from '@allrice/database';
-import type { DEntryEmployeeSessionNativePort } from '@allrice/d-entry-principal/policy';
+import type { EmployeeSessionNativePort } from '../employee-session-authority.js';
 import {
   createLinkedAbortSignal,
   type PersonVmManagedJob,
@@ -54,6 +55,7 @@ export function createAccountHostInbox(
         liveAgentPreset: nativeId.nullish(),
         started: z.boolean(),
         subagent: z.boolean(),
+        freshChildBirth: z.literal(true).optional(),
       })
       .transform((value) => ({
         ...value,
@@ -62,7 +64,8 @@ export function createAccountHostInbox(
         agentPreset: value.agentPreset,
         liveAgentPreset: value.liveAgentPreset,
       }));
-    const sessions: DEntryEmployeeSessionNativePort = {
+    const sessions: EmployeeSessionNativePort = {
+      runtimeArtifact: entry.runtimeArtifact,
       async ensurePreset(preset, signal = owner.revoked) {
         z.null().parse(await invoke('ensure-preset', { preset }, signal));
       },
@@ -71,6 +74,7 @@ export function createAccountHostInbox(
           .object({
             sessionId: nativeId,
             agentPreset: nativeId.optional(),
+            freshBirth: z.literal(true).optional(),
             observation: observation.optional(),
           })
           .parse(await invoke('create-session', args, owner.revoked));
@@ -84,7 +88,10 @@ export function createAccountHostInbox(
           owner,
           assertCurrent,
         );
-        return observation.parse(raw);
+        const observed = observation.parse(raw);
+        if (observed.freshChildBirth)
+          observeDEntryChildBirth(entry.runtimeArtifact, observed);
+        return observed;
       },
       async selectBlankPreset(id, preset, signal = owner.revoked) {
         z.null().parse(

@@ -1,4 +1,14 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomUUID } from 'node:crypto';
+import {
+  closeSync,
+  constants,
+  fstatSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+} from 'node:fs';
+import { dirname, isAbsolute, resolve } from 'node:path';
 import { z } from 'zod';
 import type { TransactionSql } from 'postgres';
 import {
@@ -7,6 +17,8 @@ import {
 } from '@allrice/person-vm';
 import {
   ChatSessionSchema,
+  DEntryEmployeeSessionBindingSchema,
+  DSH_INSTALLED_DISTRIBUTION,
   DEntryIdentitySchema,
   DEntrySelectionInputSchema,
   dEntryNewSessionTitle,
@@ -16,6 +28,7 @@ import {
   sameDEntryIdentity,
   type DEntryAccountHostKey,
   type DEntryIdentity,
+  type DEntryEmployeeSessionBinding,
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase, withDatabaseShortRead } from './core/client.ts';
@@ -49,6 +62,326 @@ import {
   assertDEntryAccountHostReader,
   assertDEntryAccountHostWriter,
 } from './d-entry-account-host.ts';
+import {
+  checkDshGenerationCompatibility,
+  DshDistributionGenerationSchema,
+  nativeRootDigest,
+} from './conversation/current-execution-binding.ts';
+
+export { checkDshGenerationCompatibility };
+
+const originalDEntryDistribution = 'dsh-0.2.1-rc.2-687f282';
+const artifactDigest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
+export const DEntryNativeBirthArtifactSchema = z.strictObject({
+  birthGeneration: DshDistributionGenerationSchema,
+  artifactId: artifactDigest,
+});
+export type DEntryNativeBirthArtifact = z.infer<
+  typeof DEntryNativeBirthArtifactSchema
+>;
+
+/** The VM verifier reports the version of the actual mounted artifact. The
+ * original publisher's exact generation is independent of later installs. */
+export function dEntryRuntimeArtifactFromVerifiedGuest(
+  dshVersion: string | undefined,
+  runtimeDigest: string,
+): { runtimeGeneration: string; artifactId: string } | undefined {
+  if (dshVersion === undefined) return;
+  const runtimeGeneration =
+    dshVersion === '0.2.1-rc.2'
+      ? originalDEntryDistribution
+      : dshVersion === DSH_INSTALLED_DISTRIBUTION.version
+        ? DSH_INSTALLED_DISTRIBUTION.generation
+        : undefined;
+  if (runtimeGeneration !== DSH_INSTALLED_DISTRIBUTION.generation)
+    throw Error('DSH_NATIVE_D_ENTRY_RUNTIME_ARTIFACT_UNAPPROVED');
+  return {
+    runtimeGeneration,
+    artifactId: artifactDigest.parse('sha256:' + runtimeDigest),
+  };
+}
+export type DEntryNativeRuntimeArtifact = NonNullable<
+  ReturnType<typeof dEntryRuntimeArtifactFromVerifiedGuest>
+>;
+
+const childBirth = new AsyncLocalStorage<{
+  expected: DEntryEmployeeSessionBinding;
+  runtime: DEntryNativeRuntimeArtifact;
+  observed: boolean;
+}>();
+
+/** Join the fresh-child observation from the exact authenticated Guest to the
+ * existing registration transaction. No observation survives the RPC. */
+export function withDEntryChildBirthObservation<T>(
+  parent: DEntryEmployeeSessionBinding,
+  childId: string,
+  runtime: DEntryNativeRuntimeArtifact,
+  register: () => Promise<T>,
+) {
+  const receipt = {
+    expected: {
+      ...parent,
+      nativeSessionId: childId,
+      parentNativeSessionId: parent.nativeSessionId,
+    },
+    runtime,
+    observed: false,
+  };
+  return childBirth.run(receipt, async () => {
+    try {
+      return await register();
+    } finally {
+      receipt.observed = false;
+    }
+  });
+}
+
+export function observeDEntryChildBirth(
+  runtime: DEntryNativeRuntimeArtifact | undefined,
+  observed: {
+    nativeSessionId: string;
+    parentNativeSessionId: string | null;
+    nativeWorkspaceId?: string;
+    cwd?: string;
+    agentPreset?: string;
+  },
+) {
+  const receipt = childBirth.getStore();
+  if (!receipt || receipt.runtime !== runtime) return;
+  const expected = receipt.expected;
+  receipt.observed =
+    observed.nativeSessionId === expected.nativeSessionId &&
+    observed.parentNativeSessionId === expected.parentNativeSessionId &&
+    observed.nativeWorkspaceId === expected.nativeWorkspaceId &&
+    observed.cwd === expected.cwd &&
+    observed.agentPreset === expected.preset.agentPreset;
+}
+
+export function dEntryChildBirthArtifact(
+  binding: DEntryEmployeeSessionBinding,
+): DEntryNativeBirthArtifact | undefined {
+  const receipt = childBirth.getStore();
+  if (
+    !receipt?.observed ||
+    nativeRootDigest(binding) !== nativeRootDigest(receipt.expected)
+  )
+    return;
+  return {
+    birthGeneration: receipt.runtime.runtimeGeneration,
+    artifactId: receipt.runtime.artifactId,
+  };
+}
+
+const retentionManifestSchema = z.strictObject({
+  schemaVersion: z.literal(1),
+  vms: z.array(
+    z.strictObject({
+      organizationId: UuidSchema,
+      personId: UuidSchema,
+      vmId: UuidSchema,
+      referenceDigest: artifactDigest,
+      recoveredBirths: z.array(
+        DEntryNativeBirthArtifactSchema.extend({
+          originDigest: artifactDigest,
+          vmReferenceDigest: artifactDigest,
+        }),
+      ),
+    }),
+  ),
+});
+
+function readDEntryEvidence(path: string, expected: string, limit: number) {
+  if (
+    !isAbsolute(path) ||
+    realpathSync(path) !== path ||
+    !artifactDigest.safeParse(expected).success
+  )
+    throw Error('DSH_NATIVE_D_ENTRY_RETENTION_MANIFEST_INVALID');
+  const file = openSync(
+    path,
+    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
+  );
+  let bytes: Buffer;
+  try {
+    const stat = fstatSync(file);
+    if (!stat.isFile() || stat.size > limit)
+      throw Error('DSH_NATIVE_D_ENTRY_RETENTION_MANIFEST_INVALID');
+    bytes = readFileSync(file);
+    if (
+      bytes.length !== stat.size ||
+      'sha256:' + createHash('sha256').update(bytes).digest('hex') !== expected
+    )
+      throw Error('DSH_NATIVE_D_ENTRY_RETENTION_MANIFEST_DIGEST');
+  } finally {
+    closeSync(file);
+  }
+  return JSON.parse(bytes.toString('utf8')) as unknown;
+}
+
+const historicalVmReference = z.object({
+  vmId: UuidSchema,
+  organizationId: UuidSchema.optional(),
+  personId: UuidSchema,
+  artifactSha256: z.string().regex(/^[a-f0-9]{64}$/),
+  descriptorSha256: z.string().regex(/^[a-f0-9]{64}$/),
+});
+const historicalDshDescriptor = z.object({
+  kind: z.literal('allrice-dsh-readonly-directory-v2'),
+  dshVersion: z.string(),
+  artifactSha256: z.string(),
+  guestDirectory: z.string(),
+});
+
+/** The independently approved manifest maps exact birth bindings to preserved
+ * original VM references. Recheck the historical descriptor's sealed bytes
+ * before accepting any claimed DSH generation. */
+export function readDEntryNativeRetentionManifest(
+  path = process.env.ALLRICE_DSH_D_ENTRY_RETENTION_MANIFEST,
+  expected = process.env.ALLRICE_DSH_D_ENTRY_RETENTION_SHA256,
+) {
+  if (!path && !expected) return null;
+  if (!path || !expected)
+    throw Error('DSH_NATIVE_D_ENTRY_RETENTION_MANIFEST_INVALID');
+  const manifest = retentionManifestSchema.parse(
+    readDEntryEvidence(path, expected, 16 * 1024 * 1024),
+  );
+  const vms = new Map(
+    manifest.vms.map((vm) => {
+      const root = resolve(dirname(path), vm.vmId);
+      const versions = new Map<string, string>();
+      const recoveredBirths = new Map(
+        vm.recoveredBirths.map(
+          ({
+            originDigest,
+            artifactId,
+            birthGeneration,
+            vmReferenceDigest,
+          }) => {
+            const key = artifactId + '/' + vmReferenceDigest;
+            let version = versions.get(key);
+            if (!version) {
+              const preserved = resolve(root, 'birth', artifactId.slice(7));
+              const reference = historicalVmReference.parse(
+                readDEntryEvidence(
+                  resolve(preserved, 'allrice-readonly-dsh.json'),
+                  vmReferenceDigest,
+                  1024 * 1024,
+                ),
+              );
+              const descriptor = historicalDshDescriptor.parse(
+                readDEntryEvidence(
+                  resolve(preserved, 'descriptor.json'),
+                  'sha256:' + reference.descriptorSha256,
+                  1024 * 1024,
+                ),
+              );
+              if (
+                reference.vmId !== vm.vmId ||
+                reference.personId !== vm.personId ||
+                (reference.organizationId !== undefined &&
+                  reference.organizationId !== vm.organizationId) ||
+                artifactId !== 'sha256:' + reference.artifactSha256 ||
+                descriptor.artifactSha256 !== reference.artifactSha256 ||
+                descriptor.guestDirectory !==
+                  '/opt/allrice/dsh/' + reference.artifactSha256
+              )
+                throw Error('DSH_NATIVE_D_ENTRY_BIRTH_ARTIFACT_MISMATCH');
+              version = descriptor.dshVersion;
+              versions.set(key, version);
+            }
+            if (
+              birthGeneration.slice(4, -8) !== version ||
+              (version === '0.2.1-rc.2' &&
+                birthGeneration !== originalDEntryDistribution)
+            )
+              throw Error('DSH_NATIVE_D_ENTRY_BIRTH_GENERATION_MISMATCH');
+            return [originDigest, { artifactId, birthGeneration }] as const;
+          },
+        ),
+      );
+      if (recoveredBirths.size !== vm.recoveredBirths.length)
+        throw Error('DSH_NATIVE_D_ENTRY_RETENTION_MANIFEST_DUPLICATE');
+      return [
+        vm.vmId,
+        {
+          organizationId: vm.organizationId,
+          personId: vm.personId,
+          vmId: vm.vmId,
+          referenceDigest: vm.referenceDigest,
+          root,
+          recoveredBirths,
+        },
+      ] as const;
+    }),
+  );
+  if (vms.size !== manifest.vms.length)
+    throw Error('DSH_NATIVE_D_ENTRY_RETENTION_MANIFEST_DUPLICATE');
+  return vms;
+}
+
+// At process initialization, outside PG transactions and before any admission.
+export const dEntryNativeRetentionManifest =
+  readDEntryNativeRetentionManifest();
+
+export function resolveDEntryNativeBirth(
+  origin: DEntryEmployeeSessionBinding,
+  persisted: unknown,
+  inventory = dEntryNativeRetentionManifest,
+) {
+  return resolveDEntryNativeBirthDigest(
+    origin,
+    nativeRootDigest(origin),
+    persisted,
+    inventory,
+  );
+}
+
+export function resolveDEntryNativeBirthDigest(
+  origin: { vmId: string; organizationId: string; personId: string },
+  originDigest: string,
+  persisted: unknown,
+  inventory = dEntryNativeRetentionManifest,
+) {
+  const vm = inventory?.get(origin.vmId);
+  const historical =
+    vm?.organizationId === origin.organizationId &&
+    vm.personId === origin.personId
+      ? vm.recoveredBirths.get(originDigest)
+      : undefined;
+  if (persisted == null) return historical;
+  const recorded = DEntryNativeBirthArtifactSchema.parse(persisted);
+  if (
+    historical &&
+    (historical.artifactId !== recorded.artifactId ||
+      historical.birthGeneration !== recorded.birthGeneration)
+  )
+    throw Error('DSH_NATIVE_D_ENTRY_BIRTH_EVIDENCE_CONFLICT');
+  return recorded;
+}
+
+export function assertDEntryNativeDistribution(
+  origin: DEntryEmployeeSessionBinding,
+  persisted: unknown,
+) {
+  const birth = resolveDEntryNativeBirth(origin, persisted);
+  assertDEntryBirthGeneration(birth?.birthGeneration);
+}
+
+function assertDEntryBirthGeneration(birthGeneration?: string) {
+  const runtimeGeneration = DSH_INSTALLED_DISTRIBUTION.generation as string;
+  // The existing, pre-transition runtime is still available to old rows
+  // awaiting recovery. It does not issue a compatibility or birth attestation.
+  if (!birthGeneration && runtimeGeneration === originalDEntryDistribution)
+    return;
+  if (
+    checkDshGenerationCompatibility({
+      birthGeneration,
+      runtimeGeneration,
+      profileId: 'account',
+    }) !== 'compatible'
+  )
+    throw Error('DSH_NATIVE_D_ENTRY_CONTEXT_INCOMPATIBLE');
+}
 
 const hostSchema = z
   .object({
@@ -100,6 +433,207 @@ const deny = (): never => {
   throw new DataAccessError('authorization_denied');
 };
 type Sql = ReturnType<typeof getDatabase>;
+
+export type DEntryEmployeeOriginRow = {
+  organization_id: string;
+  person_id: string;
+  vm_id: string;
+  workspace_id: string;
+  employee_instance_id: string;
+  thread_id: string;
+  native_workspace_id: string;
+  cwd: string;
+  native_session_id: string;
+  parent_native_session_id: string | null;
+  preset_id: string;
+  employee_revision: number | null;
+  employee_version_id: string | null;
+  birth_artifact: unknown;
+};
+
+export function projectDEntryEmployeeOrigin(row: DEntryEmployeeOriginRow) {
+  return DEntryEmployeeSessionBindingSchema.parse({
+    organizationId: row.organization_id,
+    personId: row.person_id,
+    vmId: row.vm_id,
+    workspaceId: row.workspace_id,
+    employeeInstanceId: row.employee_instance_id,
+    threadId: row.thread_id,
+    nativeWorkspaceId: row.native_workspace_id,
+    cwd: row.cwd,
+    nativeSessionId: row.native_session_id,
+    parentNativeSessionId: row.parent_native_session_id,
+    preset: {
+      agentPreset: row.preset_id,
+      employeeRevision: row.employee_revision,
+      employeeVersionId: row.employee_version_id,
+    },
+  });
+}
+
+/** Release inventory reads every retained 0262 session, including children.
+ * LEFT JOINs surface missing or differently scoped references as failed checks. */
+export async function inspectDEntryNativeSessions(tx: TransactionSql) {
+  const rows = await tx<
+    (DEntryEmployeeOriginRow & {
+      organization: boolean;
+      workspace: boolean;
+      person: boolean;
+      employee_instance: boolean;
+      thread: boolean;
+      preset: boolean;
+      parent: boolean;
+      root: boolean;
+      vm: boolean;
+      purged: boolean;
+    })[]
+  >`
+    select n.*,
+      p.employee_revision, p.employee_version_id,
+      o.id is not null as organization, w.id is not null as workspace,
+      u.id is not null as person, i.id is not null as employee_instance,
+      coalesce(t.organization_id=n.organization_id and t.workspace_id=n.workspace_id
+        and t.owner_id=n.person_id and t.employee_instance_id=n.employee_instance_id
+        and t.execution_generation='4.0' and t.visibility='private'
+        and t.native_root_origin is null,false) as thread,
+      p.id is not null and pv.id is not null as preset,
+      (n.parent_native_session_id is null or parent.native_session_id is not null) as parent,
+      root.native_session_id is not null and c.thread_id is not null as root,
+      coalesce(vm.disk_retained and vm.phase<>'deleted',false) as vm,
+      exists (
+        select 1 from person_vm_audit a where a.vm_id=n.vm_id and a.person_id=n.person_id
+          and a.organization_id=n.organization_id and a.action='delete-disk' and a.result='succeeded'
+        union all
+        select 1 from allrice_audit_events a where a.resource_id=n.vm_id and a.organization_id=n.organization_id
+          and a.resource_type='person_vm' and a.action='person_vm.platform.purge-disk.succeeded'
+          and a.metadata @> jsonb_build_object('personId',n.person_id::text)
+      ) as purged
+    from allrice_d_entry_employee_sessions n
+    join allrice_chat_sessions t on t.id=n.thread_id and t.archived_at is null
+    left join allrice_organizations o on o.id=n.organization_id
+    left join allrice_workspaces w on w.id=n.workspace_id and w.organization_id=n.organization_id
+    left join allrice_users u on u.id=n.person_id
+    left join allrice_employee_instances i on i.id=n.employee_instance_id
+      and i.organization_id=n.organization_id and i.workspace_id=n.workspace_id and i.owner_id=n.person_id
+    left join allrice_employee_assignments a on a.id=i.assignment_id
+      and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id and a.user_id=i.owner_id
+    left join allrice_d_entry_employee_presets p on p.id=n.preset_id
+      and p.organization_id=n.organization_id and p.workspace_id=n.workspace_id
+      and p.person_id=n.person_id and p.employee_instance_id=n.employee_instance_id
+    left join allrice_employee_versions pv on pv.id=p.employee_version_id
+      and pv.organization_id=n.organization_id and pv.workspace_id=n.workspace_id and pv.employee_id=a.employee_id
+    left join allrice_d_entry_employee_sessions parent on parent.vm_id=n.vm_id
+      and parent.native_session_id=n.parent_native_session_id and parent.thread_id=n.thread_id
+      and parent.organization_id=n.organization_id and parent.workspace_id=n.workspace_id
+      and parent.person_id=n.person_id and parent.employee_instance_id=n.employee_instance_id
+      and parent.native_workspace_id=n.native_workspace_id and parent.preset_id=n.preset_id
+    left join allrice_d_entry_employee_sessions root on root.vm_id=n.vm_id and root.thread_id=n.thread_id
+      and root.parent_native_session_id is null and root.organization_id=n.organization_id
+      and root.workspace_id=n.workspace_id and root.person_id=n.person_id and root.employee_instance_id=n.employee_instance_id
+      and root.native_workspace_id=n.native_workspace_id and root.preset_id=n.preset_id
+    left join allrice_d_entry_employee_root_claims c on c.thread_id=root.thread_id and c.vm_id=root.vm_id
+      and c.native_workspace_id=root.native_workspace_id and c.preset_id=root.preset_id
+    left join person_virtual_machines vm on vm.vm_id=n.vm_id
+      and vm.organization_id=n.organization_id and vm.person_id=n.person_id
+    order by n.vm_id,n.native_session_id`;
+  return rows.map((row) => {
+    let origin: DEntryEmployeeSessionBinding | undefined;
+    if (row.preset) {
+      try {
+        origin = projectDEntryEmployeeOrigin(row);
+      } catch (error) {
+        if (!(error instanceof z.ZodError)) throw error;
+      }
+    }
+    return {
+      lane: 'account' as const,
+      organizationId: row.organization_id,
+      workspaceId: row.workspace_id,
+      personId: row.person_id,
+      employeeInstanceId: row.employee_instance_id,
+      threadId: row.thread_id,
+      vmId: row.vm_id,
+      nativeSessionId: row.native_session_id,
+      nativeWorkspaceId: row.native_workspace_id,
+      parentNativeSessionId: row.parent_native_session_id,
+      presetId: row.preset_id,
+      cwd: row.cwd,
+      checks: {
+        organization: row.organization,
+        workspace: row.workspace,
+        person: row.person,
+        employeeInstance: row.employee_instance,
+        thread: row.thread,
+        preset: row.preset,
+        parentNativeSession: row.parent,
+        rootClaim: row.root,
+        retainedVm: row.vm,
+      },
+      purged: row.purged && !row.vm,
+      birthArtifact: row.birth_artifact,
+      originDigest: origin ? nativeRootDigest(origin) : null,
+    };
+  });
+}
+
+export async function inspectDEntryLegacyRoots(tx: TransactionSql) {
+  const rows = await tx<
+    {
+      id: string;
+      organization_id: string;
+      workspace_id: string;
+      owner_id: string;
+      employee: string;
+      pin: unknown;
+      claim_matches: boolean;
+      retained_vm: boolean;
+    }[]
+  >`
+    select s.id,s.organization_id,s.workspace_id,s.owner_id,
+      coalesce(s.employee_instance_id,s.employee_assignment_id) as employee,
+      s.d_entry_native_root as pin,
+      s.d_entry_native_root_claim = s.d_entry_native_root - 'nativeSessionId' as claim_matches,
+      exists (
+        select 1 from person_virtual_machines v where v.person_id=s.owner_id
+          and v.organization_id=s.organization_id and v.vm_id::text=s.d_entry_native_root#>>'{host,binding,vmId}'
+          and v.disk_retained and v.phase<>'deleted'
+      ) as retained_vm
+    from allrice_chat_sessions s
+    where s.archived_at is null and s.execution_generation='4.0' and s.d_entry_native_root is not null
+    order by s.id`;
+  return rows.map((row) => {
+    const identity = {
+      organizationId: row.organization_id,
+      workspaceId: row.workspace_id,
+      personId: row.owner_id,
+      employeeInstanceId: row.employee,
+      threadId: row.id,
+    };
+    let pin;
+    try {
+      pin = projectPin(row.pin, identity);
+    } catch {
+      /* Report the rejected scope. */
+    }
+    return {
+      ...identity,
+      lane: 'legacy' as const,
+      nativeSessionId: pin?.rootNativeSessionId ?? '',
+      vmId: pin?.vmId ?? '',
+      cwd: '/work/employees/' + row.employee,
+      presetId: null,
+      parentNativeSessionId: pin?.forkedFromNativeSessionId ?? null,
+      birthArtifact: null,
+      originDigest: pin?.rootOriginDigest ?? null,
+      purged: false,
+      checks: {
+        threadScope: !!pin,
+        rootClaim: row.claim_matches === true,
+        retainedVm: row.retained_vm,
+      },
+    };
+  });
+}
 
 export function projectPin<
   T extends Pick<
@@ -158,9 +692,17 @@ async function readPin(
       and (not ${privateOnly} or visibility='private')
     ${lock ? sql`for share` : sql``}`;
   if (!row) return deny();
-  return row.d_entry_native_root == null
-    ? null
-    : projectPin(row.d_entry_native_root, identity);
+  if (row.d_entry_native_root == null) return null;
+  const pin = projectPin(row.d_entry_native_root, identity);
+  if (!history)
+    assertDEntryBirthGeneration(
+      resolveDEntryNativeBirthDigest(
+        { ...identity, vmId: pin.vmId },
+        pin.rootOriginDigest,
+        null,
+      )?.birthGeneration,
+    );
+  return pin;
 }
 
 /** Private evidence reader. The caller supplies its already locked identity. */
@@ -216,6 +758,13 @@ async function readScheduledPin(
     threadId: rows[0]!.id,
   });
   if (pin.vmId !== binding.vmId) return deny();
+  assertDEntryBirthGeneration(
+    resolveDEntryNativeBirthDigest(
+      { ...pin.identity, vmId: pin.vmId },
+      pin.rootOriginDigest,
+      null,
+    )?.birthGeneration,
+  );
   return vm.published ? pin : null;
 }
 
