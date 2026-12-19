@@ -70,14 +70,13 @@ import {
   listOnceTasks,
   lockNativeOnceAdmissions,
 } from '../native-schedule-once-product.ts';
-import { createNativeOnceSqlStore } from '../native-schedule-once-sql.ts';
+import { createNativeOnceV2SqlStore } from '../native-schedule-once-sql.ts';
 import {
   nativeOnceDigest,
   type NativeOnceControl,
   type NativeOnceMutation,
   type NativeOnceReference,
   type NativeOnceSnapshot,
-  type NativeOnceTask,
   type NativeOnceWriter,
 } from '../native-schedule-once-state.ts';
 import { getBrandContentBoard, listBrandContentBrands } from './reads.ts';
@@ -1823,9 +1822,9 @@ suite(
     describe.sequential(
       'brand native once SQL receipts, not a public Host timer acceptance',
       () => {
-        let store: ReturnType<typeof createNativeOnceSqlStore>;
+        let store: ReturnType<typeof createNativeOnceV2SqlStore>;
         let writer: NativeOnceWriter;
-        let publicTaskSchema: { parse(value: unknown): NativeOnceTask };
+        let codec: import('../../../../apps/worker/src/native-schedule-v2-storage.ts').NativeScheduleV2Codec;
         const ready = {
           enabled: true,
           storageReady: true,
@@ -1865,19 +1864,31 @@ suite(
           const workerRequire = createRequire(
             new URL('../../../../apps/worker/package.json', import.meta.url),
           );
-          const schedule = await import(
-            pathToFileURL(workerRequire.resolve('@deepseek-ai/dsh-schedule'))
-              .href
-          );
-          publicTaskSchema = schedule.scheduleDomain.tables.tasks.valueSchema;
-          store = createNativeOnceSqlStore({
+          const [schedule, storage, { createNativeScheduleV2Codec }] =
+            await Promise.all([
+              import(
+                pathToFileURL(
+                  workerRequire.resolve('@deepseek-ai/dsh-schedule'),
+                ).href
+              ),
+              import(
+                pathToFileURL(workerRequire.resolve('@deepseek-ai/dsh-storage'))
+                  .href
+              ),
+              import('../../../../apps/worker/src/native-schedule-v2-storage.ts'),
+            ]);
+          codec = createNativeScheduleV2Codec({
+            scheduleDomain: schedule.scheduleDomain,
+            StorageError: storage.StorageError,
+          });
+          store = createNativeOnceV2SqlStore({
             db: fixture.db,
             partitionId: 'allrice-once-v1',
             ownerId: randomUUID(),
             reference,
             ttlMs: 300_000,
             readiness: () => ready,
-            decodeTask: (value) => publicTaskSchema.parse(value),
+            decodeTask: codec.decodeControlTask,
             lockAdmission: lockNativeOnceAdmissions,
             proveClosed: async () => null,
           });
@@ -1996,8 +2007,8 @@ suite(
         async function preparedClock(f: Enrolled) {
           const c = await control(f.registered.automationId);
           await readySession(c);
-          const task = publicTaskSchema.parse({
-            sessionId: c.controlSessionId,
+          const task = codec.fromDomainWrite({
+            target: { kind: 'session', sessionId: c.controlSessionId },
             record: {
               id: randomUUID(),
               kind: 'at',
@@ -2033,9 +2044,9 @@ suite(
             deliveredAt: now!.now.toISOString(),
             messageId: randomUUID(),
           };
-          const task = publicTaskSchema.parse({
-            ...clock.task,
-            status: 'inactive',
+          const task = codec.fromDomainWrite({
+            ...codec.project(clock.task, false, false),
+            status: 'ended',
             lastDelivery: receipt,
             deliveryHistory: {
               records: [{ ...receipt, prompt: clock.task.record.prompt }],
