@@ -1279,6 +1279,8 @@ it('attests each exact resource in independent native graph orders and rejects a
     ).rejects.toHaveProperty('graphRule', 'entries[0].url/rev/topology');
 
     const local = await hostFixture(issue('execute'), true, null);
+    await loadFixtureToolRuntime(local.host);
+    await local.host.plugin(AgentRegistry).await();
     const neighbor = await hostFixture(issue('execute'));
     const control = createDEntryPrincipalControl(local.node, {
       carrier: lifetime,
