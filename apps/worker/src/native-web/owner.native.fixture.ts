@@ -546,11 +546,11 @@ export async function setupNativeWebFixture(
        import { assertNativeEmployeeAgent, createNativeEmployeeSessionPort, installNativeEmployeeExecutionAuthority } from ${JSON.stringify(accountModuleUrl('employee-session-native.js'))};
        export const inject = ['tools', 'fs', 'sessionProjections', 'sessionQuery', 'workingDirectory', 'shellEnv', 'userQuestions', 'allricePrincipal',
          ...(${isolated.accountGoalEnabled === true} ? ['goals'] : []),
-         ...(${Boolean(isolated.accountGoalEnabled || isolated.accountBrandMedia || isolated.accountSubagentControl || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
+         ...(${Boolean(isolated.nativeMemoryEnabled || isolated.accountGoalEnabled || isolated.accountBrandMedia || isolated.accountSubagentControl || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
          'skills',
          ...(${Boolean(managedModel?.vocationalTools?.length || isolated.accountVocationalControl)} ? ['connection'] : []),
          ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['fileUploads'] : []),
-         ...(${Boolean(managedModel?.vocationalTools?.length || isolated.accountSubagentControl || isolated.accountBrandMedia === 'production-control')} ? ['agents'] : []),
+         ...(${Boolean(isolated.nativeMemoryEnabled || managedModel?.vocationalTools?.length || isolated.accountSubagentControl || isolated.accountBrandMedia === 'production-control')} ? ['agents'] : []),
          ...(${isolated.accountBrandMedia === 'production-control' || isolated.accountVocationalControl === true} ? ['agentPresets'] : []),
          ...(${isolated.accountVocationalControl === true} ? ['sessionController', 'sessionPersistence', 'sessions', 'storageDomain', 'workspaceRegistry'] : []),
          ...(${isolated.accountSubagentControl === true} ? ['subagents'] : [])];

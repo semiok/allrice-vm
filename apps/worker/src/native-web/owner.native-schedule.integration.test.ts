@@ -717,12 +717,24 @@ it.skipIf(!cli).each([
           }
           if (scheduledArmed && request.url === '/v1/reference') {
             const wanted = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            if (denyScheduledModel && refusedScheduledReference) {
+              response.writeHead(403).end();
+              return;
+            }
             try {
               const scheduleOwner = await readScheduleOwner();
-              const attempt = await scheduleOwner.readNativeAttemptFor(
-                context,
-                { kind: 'session', sessionId: SessionId(wanted.sessionId) },
-                signal,
+              const attempt = await vi.waitFor(
+                async () => {
+                  const observation = await scheduleOwner.readNativeAttemptFor(
+                    context,
+                    { kind: 'session', sessionId: SessionId(wanted.sessionId) },
+                    signal,
+                  );
+                  if (observation?.recipient !== wanted.recipient)
+                    throw Error('The scheduled attempt is not observable yet');
+                  return observation;
+                },
+                { interval: 40, timeout: 1500 },
               );
               expect(attempt?.prompts).toEqual([]);
               expect(attempt?.recipient).toBe(wanted.recipient);

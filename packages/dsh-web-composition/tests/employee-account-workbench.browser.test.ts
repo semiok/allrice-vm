@@ -10930,11 +10930,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .waitFor();
             expect(await editedTask.inputValue()).toBe(label);
             await editedTask.fill('');
-            await automationPanel
-              .getByRole('button', { name: '保存修改', exact: true })
-              .click();
+            expect(
+              await automationPanel
+                .getByRole('button', { name: '保存修改', exact: true })
+                .isDisabled(),
+            ).toBe(true);
             await page
-              .getByText('请输入不超过 120 个字符的任务名称', { exact: true })
+              .getByText('请输入1至120个字符的任务名称', { exact: true })
               .waitFor();
             denyRefresh = true;
             emitScheduleChange();
