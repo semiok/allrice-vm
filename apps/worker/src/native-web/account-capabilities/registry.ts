@@ -16,6 +16,7 @@ import {
   accountEmployeeDispatchTools,
   accountEmployeeToolUnavailable as unavailable,
 } from './native-proof.js';
+import { refreshVocationalPolicy } from './vocational-policy.js';
 
 export type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 export type CordisPlugin = Parameters<Context['plugin']>[0];
@@ -472,6 +473,27 @@ export function createAccountVocationalTools(
       return (await refreshVocational(agent, signal, prepared)).changed;
     },
   };
+  ctx.on(
+    'agent/created',
+    async ({ agent, signal }) => {
+      if (
+        mountVocational &&
+        catalog.size &&
+        !agent.session.header.parentSession
+      ) {
+        // RC.4 captures the first native ToolStep before prompt assembly.
+        const active = AbortSignal.any([lifetime, ...(signal ? [signal] : [])]);
+        await refreshVocationalPolicy(
+          vocationalRegistration,
+          agent,
+          active,
+          'projection',
+        );
+      }
+      return undefined;
+    },
+    { global: true },
+  );
   return {
     registration: vocationalRegistration,
     tools: {

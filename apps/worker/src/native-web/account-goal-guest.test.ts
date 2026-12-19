@@ -12,6 +12,7 @@ import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { SubagentRunId } from '@deepseek-ai/dsh-subagent';
 import type {} from '@deepseek-ai/dsh-tool-skill';
+import { ToolStep } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
 import { createAccountGoalGuestFixture as fixture } from '../../test/account-goal-guest.fixture.js';
 import { createFixtureSession } from '../../test/native-session.fixture.js';
@@ -70,7 +71,10 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
     });
     const assemble = () =>
       ctx.agents.withInitiator(agent, () =>
-        ctx.systemPrompt.assemble(assembleContextFor(agent, signal)),
+        ctx.systemPrompt.assemble({
+          ...assembleContextFor(agent, signal),
+          toolStep: ToolStep.capture(ctx.tools, agent),
+        }),
       );
     native.emit('agent/inbox/claimed', { message, turn: 1 });
     native.emit('agent/inbox/claimed', {

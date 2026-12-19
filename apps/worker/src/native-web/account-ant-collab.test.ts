@@ -1066,6 +1066,18 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
         }),
       },
     );
+    const teamPolicy = 'Agent Teams is available in this session';
+    const teamToolNames = [
+      'team_task_create',
+      'team_task_get',
+      'team_task_list',
+      'team_task_update',
+    ];
+    const offeredTeamTools = (request?: GatewayModelInput) =>
+      request?.tools
+        ?.map(({ name }) => name)
+        .filter(isAccountAntCollabTool)
+        .sort() ?? [];
     const employeeInstanceId = randomUUID();
     const binding = {
       organizationId: randomUUID(),
@@ -1194,18 +1206,15 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
       failRead = true;
       await team.restore(memberId);
       expect(team.read(memberId).enabled).toBe(false);
+      await team.restore(memberId);
       await send('请团队帮我整理调研材料。');
       expect(calls).toHaveLength(1);
-      expect(
-        calls[0]?.tools?.filter(({ name }) => isAccountAntCollabTool(name)),
-      ).toHaveLength(9);
+      expect(offeredTeamTools(calls[0])).toEqual(teamToolNames);
       expect(epochs).toEqual([epoch]);
-      expect(JSON.stringify(calls[0]?.messages)).toContain(
-        'You are the Team Lead',
-      );
+      expect(JSON.stringify(calls[0]?.messages)).toContain(teamPolicy);
       const prior = agent.session.requestHeader()!;
       const oldTools = [...prior.tools!];
-      expect(oldTools).toHaveLength(9);
+      expect(oldTools.map(({ name }) => name).sort()).toEqual(teamToolNames);
       async function compact() {
         for await (const chunk of ctx.llm.stream({
           ...prior.config,
@@ -1221,9 +1230,7 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
         const summary = calls.pop()!;
         expect(summary.purpose).toBe('compaction');
         expect(summary.tools).toEqual([]);
-        expect(JSON.stringify(summary.messages)).not.toContain(
-          'You are the Team Lead',
-        );
+        expect(JSON.stringify(summary.messages)).not.toContain(teamPolicy);
         return epochs.pop();
       }
       const renewed = randomUUID();
@@ -1247,13 +1254,10 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
         calls[1]?.tools?.filter(({ name }) => isAccountAntCollabTool(name)) ??
           [],
       ).toEqual([]);
-      expect(JSON.stringify(calls[1]?.messages)).not.toContain(
-        'You are the Team Lead',
-      );
+      expect(JSON.stringify(calls[1]?.messages)).not.toContain(teamPolicy);
+      await team.restore(memberId);
       await send('再核对一次。');
-      expect(
-        calls[2]?.tools?.filter(({ name }) => isAccountAntCollabTool(name)),
-      ).toHaveLength(9);
+      expect(offeredTeamTools(calls[2])).toEqual(teamToolNames);
 
       const oldStep = new AbortController().signal;
       await ctx.systemPrompt.assemble({ scope: agent, agent, signal: oldStep });
@@ -1298,9 +1302,7 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
         last.tools?.filter(({ name }) => isAccountAntCollabTool(name)) ?? [],
       ).toEqual([]);
       expect(JSON.stringify(last.toolHistory)).not.toContain('spawn_teammate');
-      expect(JSON.stringify(last.messages)).not.toContain(
-        'You are the Team Lead',
-      );
+      expect(JSON.stringify(last.messages)).not.toContain(teamPolicy);
       expect(JSON.stringify(last.messages)).not.toContain(
         'Agent Teams is available',
       );
@@ -1312,7 +1314,7 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
         '这段普通上下文需要继续提供给模型。',
       );
       expect(JSON.stringify(agent.session.deriveMessages())).toContain(
-        'You are the Team Lead',
+        teamPolicy,
       );
 
       grant = epoch;
@@ -1345,9 +1347,7 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
         expect(epochs.at(-1)).toBeUndefined();
         const goal = calls.at(-1)!;
         expect(goal.tools?.map(({ name }) => name)).toEqual([goalTool]);
-        expect(JSON.stringify(goal.messages)).not.toContain(
-          'You are the Team Lead',
-        );
+        expect(JSON.stringify(goal.messages)).not.toContain(teamPolicy);
         expect(JSON.stringify(goal.messages)).not.toContain(
           'Agent Teams is available',
         );
@@ -1376,9 +1376,7 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
         await send('请团队继续整理已经核对过的资料。');
         expect(epochs.at(-1)).toBe(epoch);
         const tools = calls.at(-1)?.tools ?? [];
-        expect(
-          tools.filter(({ name }) => isAccountAntCollabTool(name)),
-        ).toHaveLength(9);
+        expect(offeredTeamTools(calls.at(-1))).toEqual(teamToolNames);
         expect(tools.find(({ name }) => name === 'web_search')).toBeDefined();
 
         grant = null;
@@ -1392,7 +1390,7 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
           afterRevocation.find(({ name }) => name === 'web_search'),
         ).toBeDefined();
         expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
-          'You are the Team Lead',
+          teamPolicy,
         );
       } finally {
         ordinary.delete(webSearch.name);
@@ -3177,6 +3175,15 @@ it(
   55_000,
 );
 
+function currentUserInputs(calls: readonly GatewayModelInput[]) {
+  return calls.map(
+    ({ messages }) =>
+      messages.findLast(
+        ({ role, source }) => role === 'user' && source?.kind === 'user',
+      )?.id,
+  );
+}
+
 async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
   const path = await mkdtemp(join(tmpdir(), 'allrice-team-lease-jitter-'));
   const ctx = new Context();
@@ -3513,15 +3520,13 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
     const agent = owner.agent;
     const session = agent.session;
     const runTurn = async (text: string) => {
-      agent.send(
-        createUserMessage({
-          content: [{ type: 'text', text }],
-          source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
-        }),
-        'next-turn',
-        true,
-      );
+      const message = createUserMessage({
+        content: [{ type: 'text', text }],
+        source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
+      });
+      agent.send(message, 'next-turn', true);
       await agent.whenIdle();
+      return message.id;
     };
 
     try {
@@ -3622,7 +3627,7 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
       // turn fails safely with AccountToolLeaseUnconfirmedError, ZERO amputated LLM call!
       liveMode = 'timeout';
       const beforeOutageCalls = calls.length;
-      await runTurn('Attempt during total authority outage');
+      const retained = await runTurn('Attempt during total authority outage');
       expect(calls).toHaveLength(beforeOutageCalls);
       const outageTurnEnd = session
         .snapshotEvents()
@@ -3640,8 +3645,11 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
       liveMode = 'granted';
       streamMode = 'open';
       nextReply = 'Recovered cleanly';
-      await runTurn('Resume after outage recovery');
-      expect(calls).toHaveLength(beforeOutageCalls + 1);
+      const resumed = await runTurn('Resume after outage recovery');
+      expect(currentUserInputs(calls.slice(beforeOutageCalls))).toEqual([
+        retained,
+        resumed,
+      ]);
       expect(JSON.stringify(calls.at(-1)?.messages)).toContain(secretColleague);
       expect(calls.at(-1)?.tools?.map(({ name }) => name)).toContain(
         DEntryDelegationToolName,
@@ -3653,7 +3661,7 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
       await vi.waitFor(() => expect(ant.mountGrant(agent)).toBeUndefined());
       nextReply = 'Post-revocation ordinary reply';
       await runTurn('Chat after explicit revocation');
-      expect(calls).toHaveLength(beforeOutageCalls + 2);
+      expect(calls).toHaveLength(beforeOutageCalls + 3);
       expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
         secretColleague,
       );
@@ -3669,7 +3677,7 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
       nextReply =
         'Ordinary chat succeeds despite outage when Team is already revoked';
       await runTurn('Ordinary chat while revoked during lease outage');
-      expect(calls).toHaveLength(beforeOutageCalls + 3);
+      expect(calls).toHaveLength(beforeOutageCalls + 4);
       expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
         secretColleague,
       );
@@ -3819,16 +3827,39 @@ it('handles partial lease frames per capability, isolates concurrent coalesced w
       { signal: lifetime.signal, readGrant: liveTeamReads },
     );
 
+    const childId = SessionId(randomUUID());
+    ctx.provide('subagents', {
+      rootOf: (agent: Agent) => agent,
+      listDescendants: async () => [
+        {
+          kind: 'child',
+          mode: 'continuable',
+          parentId: sessionId,
+          depth: 1,
+          id: childId,
+          path: secretSubagent,
+          activity: 'inactive',
+          hasChildren: false,
+          label: 'Fixture child',
+        },
+      ],
+    });
     const nativeList = defineTool({
       name: 'list_agents',
       description: 'List ordinary native subagents.',
       parameters: {},
       output: {
-        schema: { type: 'string' },
-        render: (_args, value) => [{ type: 'text', text: value }],
+        schema: { type: 'object' },
+        render: (_args, value) => [
+          { type: 'text', text: JSON.stringify(value) },
+        ],
       },
       async execute() {
-        return secretSubagent;
+        return {
+          running: 0,
+          limit: 4,
+          agents: [{ name: secretSubagent, status: 'inactive' }],
+        };
       },
     });
     const removeNativeList = ctx.tools.register(nativeList);
@@ -4384,15 +4415,13 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
     });
     const agent = owner.agent;
     const runTurn = async (text: string) => {
-      agent.send(
-        createUserMessage({
-          content: [{ type: 'text', text }],
-          source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
-        }),
-        'next-turn',
-        true,
-      );
+      const message = createUserMessage({
+        content: [{ type: 'text', text }],
+        source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
+      });
+      agent.send(message, 'next-turn', true);
       await agent.whenIdle();
+      return message.id;
     };
     const toolChurnEvents = () =>
       agent.session
@@ -4428,7 +4457,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       leaseMode = 'outage';
       liveMode = 'timeout';
       const beforeColdOutage = calls.length;
-      await runTurn('Chat during cold-start transient 503');
+      const cold = await runTurn('Chat during cold-start transient 503');
       expect(calls).toHaveLength(beforeColdOutage);
       expect(toolChurnEvents()).toEqual([]);
       expect(
@@ -4446,7 +4475,9 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       // MUST fail closed with AccountToolLeaseUnconfirmedError, ZERO tool-removal churn!
       leaseMode = 'slow-mounting';
       liveMode = 'granted';
-      await runTurn('Chat while valid Team frame is still mounting');
+      const mounting = await runTurn(
+        'Chat while valid Team frame is still mounting',
+      );
       expect(calls).toHaveLength(beforeColdOutage);
       expect(toolChurnEvents()).toEqual([]);
       expect(
@@ -4557,8 +4588,12 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       expect(ant.mountGrant(agent)?.epoch).toBe(teamEpoch);
       leaseMode = 'healthy';
       nextReply = 'Recovered cleanly after cold mount';
-      await runTurn('Resume after mount finishes');
-      expect(calls).toHaveLength(beforeColdOutage + 1);
+      const resumed = await runTurn('Resume after mount finishes');
+      expect(currentUserInputs(calls.slice(beforeColdOutage))).toEqual([
+        cold,
+        mounting,
+        resumed,
+      ]);
       expect(toolChurnEvents()).toEqual([]);
       expect(JSON.stringify(calls.at(-1)?.messages)).toContain(secretColleague);
       expect(calls.at(-1)?.tools?.map(({ name }) => name)).toContain(
@@ -4614,7 +4649,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       liveMode = 'timeout';
       const beforeRotatedOutage = calls.length;
       const beforeRotatedChurn = toolChurnEvents().length;
-      await runTurn(
+      const rotated = await runTurn(
         'Chat under disabled-E1 history + enabled-E2 header during 503',
       );
       expect(calls).toHaveLength(beforeRotatedOutage);
@@ -4645,8 +4680,17 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       const beforeDisabledOutage = calls.length;
       nextReply =
         'Ordinary chat succeeds while locally disabled during SSE 503';
-      await runTurn('Chat after locally disabling Team during SSE 503');
-      expect(calls).toHaveLength(beforeDisabledOutage + 1);
+      const disabled = await runTurn(
+        'Chat after locally disabling Team during SSE 503',
+      );
+      const recovered = calls.slice(beforeDisabledOutage);
+      expect(currentUserInputs(recovered)).toEqual([rotated, disabled]);
+      for (const request of recovered) {
+        expect(JSON.stringify(request.messages)).not.toContain(secretColleague);
+        expect(request.tools?.map(({ name }) => name) ?? []).not.toContain(
+          DEntryDelegationToolName,
+        );
+      }
       expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
         secretColleague,
       );

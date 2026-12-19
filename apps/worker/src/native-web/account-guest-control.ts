@@ -1344,7 +1344,7 @@ export async function apply(ctx: Context, config: Configuration) {
     config.modelSelection && installAccountModelWriteFence(ctx);
   const commands = {
     ...(turnContext && {
-      [accountStageTurnPreparation](input: unknown, signal: AbortSignal) {
+      async [accountStageTurnPreparation](input: unknown, signal: AbortSignal) {
         const candidate = turnPreparationCandidate.parse(input);
         if (managedCarrier && !('authority' in candidate))
           throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
@@ -1359,7 +1359,18 @@ export async function apply(ctx: Context, config: Configuration) {
         }
         const { sessionId, scopeId } = candidate.locator;
         const agent = ctx.agents.get(sessionId as SessionId);
-        return { scopeId, staged: turnContext.stage(agent, candidate, signal) };
+        const staged = turnContext.stage(agent, candidate, signal);
+        const prepared = candidate.preparation.sessionBinding.vocational;
+        if (staged && agent?.status === 'idle' && prepared?.length) {
+          // Reuse the authorized preparation before the native declaration
+          // snapshot. Assembly and dispatch still recheck current authority.
+          await vocational.registration
+            .refresh(agent, signal, prepared)
+            .catch(() => {
+              signal.throwIfAborted();
+            });
+        }
+        return { scopeId, staged };
       },
       [accountDiscardTurnPreparation](input: unknown, signal: AbortSignal) {
         signal.throwIfAborted();
