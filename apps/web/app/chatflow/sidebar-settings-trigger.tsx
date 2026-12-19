@@ -28,16 +28,18 @@ export function SidebarSettingsButton({
   expanded,
   onOpen,
   dialog = true,
+  className,
 }: {
   collapsed: boolean;
   expanded?: boolean;
   onOpen: () => void;
   dialog?: boolean;
+  className?: string | undefined;
 }) {
   return (
     <button
       type="button"
-      className={`${native.trigger} ${collapsed ? native.rail : ''}`}
+      className={`${native.trigger} ${collapsed ? native.rail : ''} ${className ?? ''}`}
       aria-label="设置"
       title="设置"
       aria-haspopup={dialog ? 'dialog' : undefined}

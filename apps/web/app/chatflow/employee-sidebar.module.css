@@ -45,7 +45,7 @@
   .employeeCard:hover {
     background: var(--allrice-sidebar-hover);
   }
-  .info:hover {
+  .header .info:hover {
     background: var(--allrice-session-selected);
     color: var(--dsw-alias-label-primary);
   }
@@ -126,13 +126,14 @@
   font-weight: 400;
   line-height: 18px;
 }
-.more {
+.sessions > .more {
   border: 0;
   background: transparent;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
   display: inline-block;
   height: auto;
+  font-family: inherit;
   line-height: normal;
 }
 .sessions {
@@ -178,7 +179,7 @@
   padding: 8px 8px 8px 12px;
   line-height: 20px;
 }
-.more {
+.sessions > .more {
   padding: 6px 12px;
   font-size: 12px;
 }
@@ -251,7 +252,7 @@
   pointer-events: auto;
 }
 @media (hover: none) {
-  .info {
+  .header .info {
     min-width: 44px;
     min-height: 44px;
   }
@@ -282,7 +283,7 @@
   cursor: pointer;
   font: inherit;
 }
-.newChat:hover {
+.header .newChat:hover {
   background: var(--ar-surface-hover);
   color: var(--dsw-alias-label-primary);
 }
@@ -300,7 +301,7 @@
     height: 44px;
   }
 
-  .info {
+  .header .info {
     min-width: 44px;
     min-height: 44px;
   }

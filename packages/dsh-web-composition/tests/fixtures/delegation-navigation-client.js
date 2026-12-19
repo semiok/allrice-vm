@@ -19,7 +19,7 @@ window.__ModuleLoader__.load({
       if (window.__delegationNavigation.trackHeader) {
         const React = require('react');
         const { Button } = require('@deepseek-ai/dsh-client-ui-primitives');
-        const name = 'conversation.session.header.actions';
+        const name = 'conversation.session.header.utilities';
         // The fixture omits the independent business panels. Put native
         // buttons at the same order as the production panel contribution.
         ctx.slots.inject(name, () =>

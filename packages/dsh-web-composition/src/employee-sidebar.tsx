@@ -446,6 +446,7 @@ export function AllRiceSettingsLauncher({
   return (
     <SidebarSettingsButton
       collapsed={!wide}
+      className={wide ? mobileCss.nativeSettingsButton : undefined}
       expanded={settingsOpen}
       onOpen={openSettings}
     />

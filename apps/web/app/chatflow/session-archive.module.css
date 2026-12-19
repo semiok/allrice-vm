@@ -16,6 +16,7 @@
   border-radius: 11px 0 0 11px;
   gap: 6px;
   padding: 8px 16px;
+  background: var(--dsw-alias-button-elevated-fill);
   font-size: 14px;
   line-height: 22px;
 }
@@ -32,8 +33,8 @@
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
 }
-.archiveButton:hover,
-.archiveButton[aria-pressed='true'] {
+.newWorkActions .archiveButton:hover,
+.newWorkActions .archiveButton[aria-pressed='true'] {
   background: var(--dsw-alias-button-floating-hover);
   color: var(--dsw-alias-label-primary);
 }
@@ -148,7 +149,7 @@
   .newWorkActions .newWorkButton {
     min-height: 44px;
   }
-  .archiveButton {
+  .newWorkActions .archiveButton {
     width: 44px;
   }
 }

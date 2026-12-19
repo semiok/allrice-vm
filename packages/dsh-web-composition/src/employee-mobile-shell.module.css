@@ -471,3 +471,8 @@
   ) {
   display: none;
 }
+@media (min-width: 768px) {
+  .nativeSettingsButton.nativeSettingsButton {
+    margin-inline: -2px;
+  }
+}

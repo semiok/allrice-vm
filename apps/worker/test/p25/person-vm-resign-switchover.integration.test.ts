@@ -88,6 +88,8 @@ const oldGeneration = 'dsh-0.2.1-rc.2-687f282';
 const { generation: newGeneration, version: newVersion } =
   DSH_INSTALLED_DISTRIBUTION;
 const sealInputs = process.env.ALLRICE_MET309_RESIGN_SEALS;
+const previousProviderPath =
+  process.env.ALLRICE_MET309_RESIGN_PREVIOUS_PROVIDER;
 const ext4Tools = process.env.ALLRICE_MET309_EXT4_TOOLS;
 const nativeTools = process.env.ALLRICE_MET309_RESIGN_MSB_DIR;
 const manual = 'manual:ALLRICE_MET309_RESIGN_MSB_DIR';
@@ -352,6 +354,23 @@ for (const lane of ['legacy', 'account'] as const) {
         );
         const old = original.directory;
         const next = candidate.directory;
+        if (!previousProviderPath)
+          throw Error(
+            'ALLRICE_MET309_RESIGN_PREVIOUS_PROVIDER must name the built RC.2 Person VM package entry',
+          );
+        const previousProviderEntry = await realpath(previousProviderPath);
+        const previousContracts = createRequire(previousProviderEntry).resolve(
+          '@allrice/contracts',
+        );
+        const previousDistribution = await import(
+          pathToFileURL(previousContracts).href
+        );
+        expect(previousDistribution.DSH_INSTALLED_DISTRIBUTION.generation).toBe(
+          oldGeneration,
+        );
+        const { MicrosandboxPersonVm: PreviousPersonVm } = (await import(
+          pathToFileURL(previousProviderEntry).href
+        )) as { MicrosandboxPersonVm: typeof MicrosandboxPersonVm };
         const birth = {
           birthGeneration: oldGeneration,
           artifactId: 'sha256:' + old.artifactSha256,
@@ -1082,7 +1101,9 @@ for (const lane of ['legacy', 'account'] as const) {
           mount = await disks.attach(disk, signal);
           const config = artifact === old ? originalNative : native;
           const accountLaunch = native.accountLaunch!;
-          const provider = new MicrosandboxPersonVm({
+          const Provider =
+            artifact === old ? PreviousPersonVm : MicrosandboxPersonVm;
+          const provider = new Provider({
             ...config,
             memoryMiB,
             finalizedJournalHighWater: highWater,

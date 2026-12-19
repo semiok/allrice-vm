@@ -368,7 +368,10 @@ export function ChatSidebarFrame({
                     </span>
                   </>
                 ) : (
-                  <span aria-hidden="true" className={styles.sidebarToggle}>
+                  <span
+                    aria-hidden="true"
+                    className={`${styles.sidebarToggle} ${styles.sidebarToggleExpanded}`}
+                  >
                     ‹
                   </span>
                 )}

@@ -203,6 +203,10 @@
   composes: fallbackBrandName from './dsh-upstream/SidebarRoot.module.css';
 }
 
+.sidebarToggleExpanded {
+  color: var(--dsw-alias-label-secondary);
+}
+
 .automationNavigation.automationNavigation {
   display: flex;
   align-items: center;
