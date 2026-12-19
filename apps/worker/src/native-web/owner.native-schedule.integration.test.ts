@@ -99,6 +99,7 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     let puts = 0;
     const otherAgent = {
       id: otherSessionId,
+      options: {},
       status: 'idle',
       session: otherSession,
     } as unknown as Agent;

@@ -612,6 +612,14 @@ export async function apply(ctx, { cliPath, ...selection }) {
                 { id: 'llm-pi-ai', disabled: true },
                 { id: 'schedule', inject: ['allriceManagedScheduleReady'] },
                 { id: 'web-search-deepseek', disabled: true },
+                { id: 'web-deepseek-api', disabled: true },
+                {
+                  id: 'web',
+                  config: {
+                    searchProvider: 'deepseek-official',
+                    ...(!config.account && { fetchProvider: 'http' }),
+                  },
+                },
                 ...(config.account && modelAdapter.accountModelSelection
                   ? [
                       { id: 'agent-default-model', disabled: true },

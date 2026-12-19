@@ -401,10 +401,19 @@ export async function setupNativeWebFixture(
           // rc.2 skips mismatched names instead of replacing the package.
           // Assert the effective launch, before changing it for macOS.
           const composed = composeEntries([...nativeWebBundlePatches(), patch]);
-          for (const id of ['subprocess', 'attachment-local'])
+          for (const id of [
+            'subprocess',
+            'attachment-local',
+            'web-search-deepseek',
+            'web-deepseek-api',
+            'web-fetch-http',
+          ])
             expect(composed.find((entry) => entry.id === id)?.disabled).toBe(
               true,
             );
+          expect(composed.find((entry) => entry.id === 'web')?.config).toEqual({
+            searchProvider: 'deepseek-official',
+          });
           if (
             isolated.nativeMemoryEnabled ||
             isolated.timeContextRefreshMs !== undefined ||
@@ -874,6 +883,24 @@ export async function setupNativeWebFixture(
                if (!response.ok) throw Error('Fixture unavailable');
                return (await response.json()).tools;
              });
+           if (vocational && !${isolated.accountVocationalControl === true}) {
+             ctx.connection.fetch.register({
+               path: '/api/allrice-account/control', methods: ['POST'], requestBody: 'buffered',
+               async fetch(request) {
+                 const { command, generation, args } = await request.json();
+                 if (request.headers.get('x-allrice-account-control') !== config.secret ||
+                     generation !== config.host.generation ||
+                     command !== 'fixture-prepare-vocational')
+                   return new Response(null, { status: 404 });
+                 const result = await ctx.sessionController.resolveAgent(args.id);
+                 if ('error' in result || result.agent.session.header.parentSession)
+                   return new Response(null, { status: 404 });
+                 // Match the Host's pre-offer preparation for RC.4 ToolStep.
+                 await vocational.registration.refresh(result.agent, request.signal, 'projection');
+                 return Response.json({ value: true });
+               },
+             });
+           }
            if (${Boolean(isolated.accountBrandMedia)}) {
              ({ joinContextSections } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-system-prompt')).href)}));
              const { z } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod')).href)});

@@ -1834,10 +1834,12 @@ export async function apply(ctx: Context, config: Configuration) {
         binding,
         receipts,
         prepareTeamStep,
+        prepareVocationalStep,
       }: {
         binding: DEntryEmployeeSessionBinding;
         receipts: string[];
         prepareTeamStep?: true;
+        prepareVocationalStep?: true;
       },
       signal: AbortSignal,
     ) => {
@@ -1852,6 +1854,8 @@ export async function apply(ctx: Context, config: Configuration) {
         binding.vmId !== host.vmId ||
         binding.parentNativeSessionId !== null ||
         (prepareTeamStep !== undefined && prepareTeamStep !== true) ||
+        (prepareVocationalStep !== undefined &&
+          prepareVocationalStep !== true) ||
         !Array.isArray(receipts) ||
         receipts.length > 32 ||
         !receipts.every(
@@ -1860,10 +1864,11 @@ export async function apply(ctx: Context, config: Configuration) {
       )
         throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
       signal.throwIfAborted();
+      const prepareTools = prepareTeamStep || prepareVocationalStep;
       let live = ctx.agents.get(sessionId);
       // Inline images can have no staged receipts. There is still an exact
-      // employee Agent whose lease must arrive before the first ToolStep.
-      if (!live && prepareTeamStep && !receipts.length) {
+      // employee Agent whose tools must be prepared before the first ToolStep.
+      if (!live && prepareTools && !receipts.length) {
         const result = await ctx.sessionController.resolveAgent(sessionId);
         if ('error' in result) throw result.error;
         live = result.agent;
@@ -1880,12 +1885,14 @@ export async function apply(ctx: Context, config: Configuration) {
           ),
         );
       if (!hasReceipts(live)) return false;
-      if (prepareTeamStep && !delegationFence.blocks(live)) {
+      if (!prepareTools || delegationFence.blocks(live)) return true;
+      if (prepareTeamStep)
         await prepareAccountTeamTools(toolLeases, live, signal);
-        assertNativeEmployeeAgent(ctx, live, binding);
-        return hasReceipts(live);
-      }
-      return true;
+      if (prepareVocationalStep)
+        await vocational.registration.refresh(live, signal, 'projection');
+      signal.throwIfAborted();
+      assertNativeEmployeeAgent(ctx, live, binding);
+      return hasReceipts(live);
     },
     'recover-delegation-inbox': async (
       { id, ...wanted }: NativeDelegationInboxLookup & { id: string },

@@ -1453,6 +1453,30 @@ if (process.platform !== 'darwin')
                     self.assertEqual(self.read_plist(self.live_plist(role))
                                      ['EnvironmentVariables']['ALLRICE_RELEASE_SHA'], sha)
 
+    def test_managed_vm_owner_proof_requires_exact_open_candidate_host(self):
+        with open(os.path.join(self.initial_release, '.local/dev-build-identity.json')) as f:
+            identity = json.load(f)
+        boot = '661e00de-c0fc-45e6-a1db-bfd158aedad8'
+        identity.update(bootId=boot, service='worker', mode='production')
+        command = [sys.executable, os.path.join(HERE, 'service_target.py'), 'ready',
+                   'worker', self.initial_release, '73001', 'open']
+        for state, quiescing, pid, expected in (
+            ('host-ready', False, 73001, boot + ' host-ready'),
+            ('wake-ready', False, 73001, boot + ' wake-ready'),
+            ('uninstalled', False, 73001, ''),
+            ('drain-required', False, 73001, ''),
+            ('host-ready', True, 73001, ''),
+            ('host-ready', None, 73001, ''),
+            ('host-ready', False, 73002, ''),
+        ):
+            with self.subTest(state=state, quiescing=quiescing, pid=pid):
+                result = subprocess.run(command, input=json.dumps({
+                    'status': 'ready', 'identity': identity,
+                    'personVmRecovery': {'state': state, 'pid': pid, 'upgradeQuiescing': quiescing},
+                }), capture_output=True, text=True, check=True,
+                    env=dict(os.environ, HOME=self.home))
+                self.assertEqual(result.stdout.strip(), expected)
+
     def test_managed_vm_failed_candidate_web_stays_closed_when_its_worker_refuses_drain(self):
         write(os.path.join(self.initial_release, '.local/person-vm-host.json'), '{}', 0o600)
         manifest = os.path.join(self.initial_release, '.local/dev-build-identity.json')

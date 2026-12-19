@@ -324,7 +324,9 @@ def main():
                                 and isinstance(boot, str)
                                 and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', boot)
                                 and proof.get('state') in ('uninstalled', 'host-ready', 'wake-ready', 'drain-required')
-                                and (len(recovery) == 1 or proof.get('upgradeQuiescing') is False)):
+                                and (len(recovery) == 1 or (
+                                    proof['state'] in ('host-ready', 'wake-ready')
+                                    and proof.get('upgradeQuiescing') is False))):
                             print(boot, proof['state'])
             except ValueError:
                 pass

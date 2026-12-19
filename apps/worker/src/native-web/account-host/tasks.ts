@@ -1192,13 +1192,14 @@ export function createAccountHostTaskRuntime(
           );
           const confirmAttachments = async (
             active: AbortSignal,
-            prepareTeamStep = false,
+            tools?: { team: boolean; vocational: boolean },
           ) => {
             // Native staged receipts are one-use and live-Session scoped. Loss
             // during queueing requires a fresh upload. No prompt was dispatched.
-            const count = prepareTeamStep
-              ? Math.max(1, receipts.length)
-              : receipts.length;
+            const count =
+              tools?.team || tools?.vocational
+                ? Math.max(1, receipts.length)
+                : receipts.length;
             for (let offset = 0; offset < count; offset += 32) {
               const staged = z.boolean().parse(
                 await call(
@@ -1207,8 +1208,10 @@ export function createAccountHostTaskRuntime(
                   {
                     binding,
                     receipts: receipts.slice(offset, offset + 32),
-                    ...(prepareTeamStep &&
-                      offset === 0 && { prepareTeamStep: true }),
+                    ...(offset === 0 && {
+                      ...(tools?.team && { prepareTeamStep: true }),
+                      ...(tools?.vocational && { prepareVocationalStep: true }),
+                    }),
                   },
                   active,
                   owner,
@@ -1713,21 +1716,30 @@ export function createAccountHostTaskRuntime(
               }
               stage = 'attachment-receipts';
               // The native offer freezes its tool declarations. Attached
-              // prompts keep their own model and receipt preparation and join
-              // the same Team lease here, before the final Queue write gate.
-              const prepareTeamStep =
+              // prompts keep their own model and receipt setup. Prepare their
+              // currently authorized tools before the final Queue write gate.
+              const prepareAttachedTools =
                 !prepareTurn &&
                 source === 'prompt' &&
                 !task.input.brandMediaAi &&
-                !report &&
-                Boolean(
-                  readBuiltInDelegationEvidence(task.input, binding, task) ??
-                  readDEntryAdmittedTeamIntent(
-                    task.input,
-                    binding.nativeSessionId,
-                  )?.enabled,
-                );
-              if (!(await confirmAttachments(preparing, prepareTeamStep)))
+                !report;
+              const attachedTools = prepareAttachedTools
+                ? {
+                    team: Boolean(
+                      readBuiltInDelegationEvidence(
+                        task.input,
+                        binding,
+                        task,
+                      ) ??
+                      readDEntryAdmittedTeamIntent(
+                        task.input,
+                        binding.nativeSessionId,
+                      )?.enabled,
+                    ),
+                    vocational: Boolean(entry.adapter?.vocationalTools?.length),
+                  }
+                : undefined;
+              if (!(await confirmAttachments(preparing, attachedTools)))
                 throw denied();
               if (source === 'delegation') {
                 // This tags the exact, still unoffered occurrence in the Guest.

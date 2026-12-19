@@ -744,8 +744,19 @@ it.skipIf(!cli)(
     const root = await f.owner.createRootFor(f.context, {}, signal);
     if (!root.ok) throw Error('Native account root unavailable');
     selected.sessionId = root.value.sessionId;
-    async function invoke(id: string, receipts: string[] = [], image?: string) {
+    async function invoke(id: string, receipts: string[] = []) {
       const sessionId = selected.sessionId;
+      await expect(
+        captured.at(-1)!.readAccountControl(
+          '3'.repeat(64),
+          JSON.stringify({
+            generation: f.accountHost!.generation,
+            command: 'fixture-prepare-vocational',
+            args: { id: sessionId },
+          }),
+          signal,
+        ),
+      ).resolves.toEqual({ value: true });
       const issue = promptIssue(f, sessionId);
       const dispatch = new AbortController();
       const active = AbortSignal.any([signal, dispatch.signal]);
@@ -777,15 +788,6 @@ it.skipIf(!cli)(
                         type: 'file',
                         receiptId,
                       })),
-                      ...(image
-                        ? [
-                            {
-                              type: 'image',
-                              mediaType: 'image/png',
-                              data: image,
-                            },
-                          ]
-                        : []),
                     ],
                     mode: 'queue',
                   },
