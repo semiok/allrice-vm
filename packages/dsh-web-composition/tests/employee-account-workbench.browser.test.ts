@@ -456,9 +456,43 @@ suite('A6 account workbench with the stock DSH AppFrame', () => {
           });
           const docRequests: string[] = [];
           const sockets: string[] = [];
-          page.on('websocket', (socket) =>
-            sockets.push(new URL(socket.url()).pathname),
-          );
+          let lastBrandCheckpoint: string | undefined;
+          const socketTimeline: unknown[] = [];
+          await page.addInitScript(() => {
+            const close = WebSocket.prototype.close;
+            WebSocket.prototype.close = function (code, reason) {
+              if (new URL(this.url).pathname === '/api/v1/d-entry/account-mux')
+                console.debug(
+                  'A8 account mux close',
+                  code,
+                  reason,
+                  new Error().stack,
+                );
+              return close.call(this, code, reason);
+            };
+          });
+          page.on('console', (message) => {
+            if (message.text().startsWith('A8 account mux close'))
+              socketTimeline.push({
+                clientClose: message.text(),
+                lastBrandCheckpoint,
+              });
+          });
+          page.on('framenavigated', (frame) => {
+            if (frame === page.mainFrame())
+              socketTimeline.push({
+                navigation: new URL(frame.url()).pathname,
+                lastBrandCheckpoint,
+              });
+          });
+          page.on('websocket', (socket) => {
+            sockets.push(new URL(socket.url()).pathname);
+            const connection = sockets.length;
+            socketTimeline.push({ opened: connection, lastBrandCheckpoint });
+            socket.on('close', () =>
+              socketTimeline.push({ closed: connection, lastBrandCheckpoint }),
+            );
+          });
           page.on('request', (request) => {
             if (
               request.isNavigationRequest() &&
@@ -6888,7 +6922,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             url.searchParams.get('operation') === 'bootstrap';
           const brandThread = (request: PlaywrightRequest) =>
             new URL(request.url()).searchParams.get('threadId');
-          let lastBrandCheckpoint: string | undefined;
           await exerciseAccountBrandMedia({
             page,
             editor: editor(roots[1]!),
@@ -9523,7 +9556,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await aiRunner.close();
           brandAi = undefined;
           await enterprise.revoke();
-          expect(sockets).toEqual(['/api/v1/d-entry/account-mux']);
+          expect(sockets, JSON.stringify(socketTimeline.slice(-20))).toEqual([
+            '/api/v1/d-entry/account-mux',
+          ]);
           expect(await page.locator('iframe').count()).toBe(0);
           expect(wire).toBeDefined();
           const reconnectEditor = editor(roots[1]!);

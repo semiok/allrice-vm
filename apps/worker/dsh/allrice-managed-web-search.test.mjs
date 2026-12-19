@@ -1,6 +1,7 @@
 import { TextDecoder } from 'node:util';
 import { Context } from '@deepseek-ai/cordis';
-import AgentRegistry from '@deepseek-ai/dsh-agent';
+import AgentRegistry, { agentEvents } from '@deepseek-ai/dsh-agent';
+import { createScope } from '@deepseek-ai/dsh-scope';
 import Web, { WebError } from '@deepseek-ai/dsh-web';
 import * as NativeWeb from '@deepseek-ai/dsh-tool-web';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -174,7 +175,22 @@ it('runs native web_search with the unchanged DeepSeek provider selection and ou
     );
     await apply({ web: ctx.web }, settings, WebError);
     await ctx.plugin(NativeWeb, { fetch: false }).await();
-    const assembly = await ctx.systemPrompt.assemble();
+    const agent = {
+      ...execution('ready').agent,
+      model: { current: () => ({ provider: 'fixture', model: 'fixture' }) },
+    };
+    await ctx
+      .plugin({
+        inject: ['tools'],
+        apply(scope) {
+          agent.ctx = createScope(scope, agent).ctx;
+        },
+      })
+      .await();
+    await agentEvents(ctx, agent).serial('agent/created', {
+      source: 'startup',
+    });
+    const assembly = await ctx.systemPrompt.assemble({ scope: agent, agent });
     expect(limitManagedSearchRequest(assembly).tools).toContainEqual(
       expect.objectContaining({
         name: 'web_search',
@@ -191,6 +207,7 @@ it('runs native web_search with the unchanged DeepSeek provider selection and ou
     const attempt = (callId, queries) =>
       executeNativeTool(ctx.tools, {
         ...execution(callId),
+        agent,
         arguments: { queries },
       });
     for (const [query, limit] of [
