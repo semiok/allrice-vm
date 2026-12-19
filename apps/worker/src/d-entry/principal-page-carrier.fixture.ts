@@ -640,7 +640,6 @@ export async function fixture(
         args: {
           request: {
             address: { kind: 'session', sessionId: 'root' },
-            throughSeq: 0,
           },
         },
       },

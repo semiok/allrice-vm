@@ -15,6 +15,7 @@ import { networkInterfaces, tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
+import AgentRegistry from '@deepseek-ai/dsh-agent';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import {
   deferred,
@@ -27,6 +28,7 @@ import {
   DSH_INSTALLED_DISTRIBUTION,
 } from '@allrice/contracts';
 import { expect, it, vi } from 'vitest';
+import { loadFixtureToolRuntime } from '../../test/native-tool-call.fixture.js';
 import { holdReleasedProfile } from './released-profile.js';
 
 const nativeFrontendFiles = [
@@ -151,6 +153,8 @@ async function observerFixture(options?: {
 }) {
   const directory = await mkdtemp(join(tmpdir(), 'allrice-observer-'));
   const local = await hostFixture(issue('execute'), true, null);
+  await loadFixtureToolRuntime(local.host);
+  await local.host.plugin(AgentRegistry).await();
   const nativeWorkspaceId = randomUUID();
   const workspaceSessions = ['already-attached'];
   const attachSession = vi.fn(async (id: string) => {
