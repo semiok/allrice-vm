@@ -11,6 +11,12 @@ type PromptConfig = {
 };
 
 const toolDeclarations = new WeakMap<Assembly, readonly ToolSchema[]>();
+const assemblySources = new WeakMap<object, object>();
+
+/** Recover the exact input that entered an active native prompt assembly. */
+export function accountPromptAssemblySource(context: object): object {
+  return assemblySources.get(context) ?? context;
+}
 
 /** Record the declarations admitted after the account assembly checks. */
 export function admitAccountPromptTools(
@@ -56,6 +62,7 @@ export function accountSystemPrompt(
       if (this.assembling.has(input)) return super.assemble(input);
       const context = { ...input };
       this.assembling.add(context);
+      assemblySources.set(context, accountPromptAssemblySource(input));
       try {
         const prompt = await super.assemble(context);
         context.signal?.throwIfAborted();
@@ -79,6 +86,7 @@ export function accountSystemPrompt(
         this.guarded.add(checked);
         return checked;
       } finally {
+        assemblySources.delete(context);
         toolDeclarations.delete(context);
         this.assembling.delete(context);
       }

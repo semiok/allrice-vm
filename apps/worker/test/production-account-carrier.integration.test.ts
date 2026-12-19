@@ -17,8 +17,7 @@ import { TYPERT_REMOTE as Principal } from '@allrice/d-entry-principal/remote';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import AgentDefaultModel from '@deepseek-ai/dsh-agent-default-model';
-import { SessionController } from '@deepseek-ai/dsh-api-session-controller';
+import { mountFixtureSessionController } from './native-session-controller.fixture.js';
 import type {
   SessionControlFrame,
   SessionFollowRequest,
@@ -34,13 +33,11 @@ import LlmRuntime, {
 import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
-import SqliteSessionQueryEngine from '@deepseek-ai/dsh-session-query-sqlite';
 import { pluginRecordOf, SessionStore } from '@deepseek-ai/dsh-session-store';
 import { SessionLogOffset } from '@deepseek-ai/dsh-session';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
-import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
   dEntryMemberCancelRecord,
@@ -303,15 +300,6 @@ async function startNativeMemberTurn(
   await ctx.plugin(NativeTools).await();
   await ctx.plugin(LlmRuntime);
   await ctx.plugin(AgentLoop, {});
-  await ctx.plugin(TypertRegistry);
-  await ctx.plugin(AgentDefaultModel, { provider: 'fixture', model: 'test' });
-  await ctx.plugin(SqliteSessionQueryEngine, {
-    path: ':memory:',
-    openAt: 'never',
-  });
-  ctx.provide('fileUploads', {
-    registerAgentResolver: () => () => {},
-  } as unknown as typeof ctx.fileUploads);
   fixture.host.provide('workspaceRegistry', {
     archivedSessionIds: [],
   } as unknown as typeof ctx.workspaceRegistry);
@@ -319,7 +307,7 @@ async function startNativeMemberTurn(
     permits: async (target) =>
       target.employeeInstanceId === identity.employeeInstanceId,
   });
-  const controller = new SessionController(ctx, {});
+  const controller = await mountFixtureSessionController(ctx, journal);
   fixture.host.provide('agents', ctx.agents);
   fixture.host.provide('sessionQuery', ctx.sessionQuery);
   Object.assign(fixture.catalog, {
@@ -2372,7 +2360,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const foreign = randomUUID();
       const running = new Set<string>();
       let reconnecting = false;
-      const { ctx: nativeContext }: { ctx: Context } = await subagentHost({
+      const {
+        ctx: nativeContext,
+        directory,
+      }: { ctx: Context; directory: string } = await subagentHost({
         rootId: initial.nativeSessionId,
         model: async ({ sessionId }: GenerateOptions) => {
           if (!sessionId) throw Error('Fixture model has no session');
@@ -2381,15 +2372,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           return [{ type: 'text', text: '验证并行终态完成' }];
         },
       });
-      if (!nativeContext.get('typert'))
-        await nativeContext.plugin(TypertRegistry);
-      if (!nativeContext.get('fileUploads'))
-        nativeContext.provide('fileUploads', {
-          registerAgentResolver: () => () => {},
-        } as unknown as Context['fileUploads']);
-      const controller =
-        nativeContext.get('sessionController') ??
-        new SessionController(nativeContext, {});
+      const controller = await mountFixtureSessionController(
+        nativeContext,
+        directory,
+      );
       const terminalFrames = new Map<string, SessionControlFrame>();
       cleanup.push(
         nativeContext.sessionProjections.onChanged(

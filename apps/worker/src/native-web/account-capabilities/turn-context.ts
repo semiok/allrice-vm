@@ -5,6 +5,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { LlmFailure } from '@deepseek-ai/dsh-llm';
 import type { LlmRetryEventData } from '@deepseek-ai/dsh-llm-retry';
 import type { SessionEvent, UserMessage } from '@deepseek-ai/dsh-session';
+import { accountPromptAssemblySource } from '../account-system-prompt.js';
 import type { AccountPickerReceipt } from './model-wire.js';
 import { isNativeTurnAdvisory } from './tool-disclosure.js';
 import {
@@ -143,7 +144,7 @@ export function createGuestTurnContext(input: {
     active: AbortSignal,
   ): Promise<Binding>;
 }) {
-  const prep = new WeakMap<Assembly, Preparation>();
+  const prep = new WeakMap<object, Preparation>();
   const legacyTurns = new WeakMap<
     AbortSignal,
     Pick<Turn, 'agent' | 'session'>
@@ -645,7 +646,8 @@ export function createGuestTurnContext(input: {
       const { agent, scope, signal } = context;
       if (!agent || scope !== agent || !signal || !input.eligible(agent))
         return assemble();
-      const enclosing = prep.get(context);
+      const source = accountPromptAssemblySource(context);
+      const enclosing = prep.get(source);
       if (enclosing) {
         assertAssembly(enclosing, context);
         assertPushed(enclosing, enclosing.pushed);
@@ -744,7 +746,7 @@ export function createGuestTurnContext(input: {
       input.assertBinding(agent, binding);
       if (pushed && 'authority' in pushed.candidate)
         input.watchBinding?.(binding);
-      prep.set(context, {
+      prep.set(source, {
         ...turn,
         binding,
         value,
@@ -759,11 +761,11 @@ export function createGuestTurnContext(input: {
         input.assertBinding(agent, binding);
         return result;
       } finally {
-        prep.delete(context);
+        prep.delete(source);
       }
     },
     prepFor(context: Assembly) {
-      const outcome = prep.get(context);
+      const outcome = prep.get(accountPromptAssemblySource(context));
       if (!outcome) return;
       assertAssembly(outcome, context);
       assertPushed(outcome, outcome.pushed);
@@ -774,7 +776,7 @@ export function createGuestTurnContext(input: {
       );
     },
     assemblyReadSignal(context: Assembly) {
-      const turn = prep.get(context);
+      const turn = prep.get(accountPromptAssemblySource(context));
       if (!turn) return;
       assertAssembly(turn, context);
       assertPushed(turn, turn.pushed);

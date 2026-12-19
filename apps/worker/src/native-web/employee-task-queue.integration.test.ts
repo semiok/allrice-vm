@@ -176,8 +176,7 @@ import AgentRegistry, {
   type Agent,
 } from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
-import AgentDefaultModel from '@deepseek-ai/dsh-agent-default-model';
-import { SessionController } from '@deepseek-ai/dsh-api-session-controller';
+import { mountFixtureSessionController } from '../../test/native-session-controller.fixture.js';
 import type { createSessionControlStream as createNativeSessionControlStream } from '@deepseek-ai/dsh-api-session-controller/client';
 import { WorkspaceRegistry } from '@deepseek-ai/dsh-workspace';
 import * as PrincipalHost from '@allrice/d-entry-principal/host';
@@ -213,7 +212,6 @@ import Subagents, {
 } from '@deepseek-ai/dsh-subagent';
 import UserQuestions from '@deepseek-ai/dsh-user-questions';
 import SessionQuery from '@deepseek-ai/dsh-session-query';
-import SqliteSessionQueryEngine from '@deepseek-ai/dsh-session-query-sqlite';
 import * as RepeatToolReminder from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import {
@@ -240,7 +238,6 @@ import ToolRuntime, {
   type ToolDispatchExecution,
 } from '@deepseek-ai/dsh-tools';
 import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
-import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import {
   afterAll,
   beforeAll,
@@ -986,24 +983,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await ctx.plugin(NativeTools).await();
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
-    await ctx.plugin(TypertRegistry);
-    ctx.provide('fileUploads', {
-      registerAgentResolver: () => () => {},
-      retirePrompt() {},
-      bindPrompt: () => ({ commit() {}, [Symbol.dispose]() {} }),
-    } as unknown as Context['fileUploads']);
-    ctx.provide('attachments', {
-      async admitPromptContent(content: unknown) {
-        return content;
-      },
-    } as unknown as Context['attachments']);
+    const sessionController = await mountFixtureSessionController(ctx, root);
     const id = SessionId(nativeSessionId);
     const { agent } = await ctx.agents.create({
       sessionId: id,
       meta: { cwd: root },
       agentOptions: { provider: 'fixture', model: 'unused' },
     });
-    const sessionController = new SessionController(ctx, {});
     const journal = () => readNativeDelegationJournal(ctx, id, test.signal);
     return {
       journal,
@@ -4476,20 +4462,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           thresholds: [3, 5, 8, 12],
           include: [name],
         });
-        await ctx.plugin(TypertRegistry);
-        await ctx.plugin(AgentDefaultModel, {
-          provider: 'fixture',
-          model: 'test',
-        });
-        await ctx.plugin(SqliteSessionQueryEngine, {
-          path: ':memory:',
-          openAt: 'never',
-        });
-        ctx.provide('fileUploads', {
-          registerAgentResolver: () => () => {},
-        } as unknown as Context['fileUploads']);
         if (!highWatermark) installAccountEmployeeDispatchProof(ctx);
-        return new SessionController(ctx, {});
+        return mountFixtureSessionController(ctx, path);
       }
       try {
         const originalDisk = join(root, 'original');
