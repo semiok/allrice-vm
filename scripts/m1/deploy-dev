@@ -57,6 +57,7 @@ SYSTEM_PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 export PATH="$HOME/.local/opt/node-24.22.3/bin:$SYSTEM_PATH"
 RESULT_FILE=""; RESULT_ID=""
 DRAIN_SOCKET=""; RELEASE_STOP_ATTEMPTED=""; RELEASE_STOP_UNCONFIRMED=""
+MANAGED_BOOT_UNCONFIRMED=""
 KEEP_RELEASES=3; BLOG=""; FAIL_REASON=""; INFLIGHT_MINE=""; LOCKED=""; BUILD_DIR=""; BUILT=""; PLIST_STAGE=""
 WEB_LABEL=ai.bplabs.allrice40-dev-web; WORKER_LABEL=ai.bplabs.allrice40-dev-worker
 WEB_PLIST="$HOME/Library/LaunchAgents/$WEB_LABEL.plist"
@@ -882,6 +883,9 @@ on_exit() { # rc
       log_deploy kind failed phase "$phase" reason "${FAIL_REASON:-exit $rc}" restored untouched log "$BLOG" || true
       rm -rf -- "$INFLIGHT"
       INFLIGHT_MINE=""
+    elif [ -n "$MANAGED_BOOT_UNCONFIRMED" ]; then
+      log_deploy kind failed phase "$phase" reason "${FAIL_REASON:-exit $rc}" restored unconfirmed log "$BLOG" || true
+      say "Candidate Worker continuity unconfirmed. Saved recovery state: $INFLIGHT. After checking the candidate: $DEPLOY_COMMAND --release-manager --recover"
     elif restore; then
       local restored=yes
       if [ "${RECOVERY_TARGET:-previous}" = candidate ]; then restored=forward; fi
@@ -1361,13 +1365,16 @@ deploy() {
   start_both_on "${start_args[@]}" || die "${sha:0:8} did not become healthy"
   local downtime=$(( $(date +%s) - down_at ))
   if [ "$resign" = 1 ]; then
-    local candidate_process boot
+    local candidate_process boot smoke_rc=0
     candidate_process=$(job_state "$WORKER_LABEL" "$WORKER_PLIST" "$rel") &&
       boot=$(wait_for_managed_vm_owner "$rel" no "$candidate_process") ||
       die "candidate Person VM Host readiness is unconfirmed"
-    deploy_smoke "$rel" "$sha" "$smoke_out" || die "managed release smoke failed. See $smoke_out/result.json" "$?"
+    MANAGED_BOOT_UNCONFIRMED=1
+    deploy_smoke "$rel" "$sha" "$smoke_out" || smoke_rc=$?
     verify_restored_vm_owner "$rel" no "$candidate_process" managed "$boot" >/dev/null ||
-      die "candidate Person VM Host readiness changed during smoke"
+      die "candidate Person VM Host readiness changed during smoke. See $smoke_out/result.json" "$((smoke_rc == 0 ? 1 : smoke_rc))"
+    MANAGED_BOOT_UNCONFIRMED=""
+    [ "$smoke_rc" = 0 ] || die "managed release smoke failed. See $smoke_out/result.json" "$smoke_rc"
   fi
   # Records first, then clear the in-flight state, then release the lock.
   log_deploy kind deploy fromRelease "$cur_rel" fromSha "$cur_sha" fromArtifact "$cur_art" toRelease "$rel" toSha "$sha" toArtifact "$art" ref "$ref" downtimeSeconds "$downtime"

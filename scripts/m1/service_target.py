@@ -23,7 +23,8 @@ SHA = re.compile(r'[a-f0-9]{40}')
 DIGEST = re.compile(r'sha256:[a-f0-9]{64}')
 CONTROLLERS = ('ONCE', 'RECURRING')
 CONTROLLER_KEYS = tuple(f'ALLRICE_NATIVE_{kind}_{key}' for kind in CONTROLLERS for key in ('ENABLED', 'REFERENCE'))
-RELEASE_NODE_VERSIONS = {'>=22.0.0': '22.23.2', '>=24.22.3': '24.22.3'}
+LEGACY_RELEASE_NODE_VERSION = '22.23.2'
+RELEASE_NODE_VERSIONS = {'>=22.0.0': LEGACY_RELEASE_NODE_VERSION, '>=24.22.3': '24.22.3'}
 
 
 def pinned_node_bin(version):
@@ -267,8 +268,9 @@ def _service_config(plist, label, port_key, port, database, tools, worker_port, 
 
     if not args or not Path(args[0]).is_absolute() or Path(args[0]).name != 'node':
         return None
-    if pin_node and Path(args[0]) != release_node_bin(release) / 'node':
-        return None
+    if pin_node or release_node_version(release) != LEGACY_RELEASE_NODE_VERSION:
+        if Path(args[0]) != release_node_bin(release) / 'node':
+            return None
     args = args[1:]
     if args and args[0].startswith('--env-file='):
         if not allow_env_file or args[0] != '--env-file=' + str(env_path):
@@ -324,8 +326,10 @@ def main():
             try:
                 doc = json.load(sys.stdin)
                 if ready_identity(doc, role, identity):
-                    if pin_node and doc['identity'].get('nodeVersion') != 'v' + release_node_version(path):
-                        return
+                    version = release_node_version(path)
+                    if pin_node or version != LEGACY_RELEASE_NODE_VERSION:
+                        if doc['identity'].get('nodeVersion') != 'v' + version:
+                            return
                     if not recovery:
                         print(identity['sourceSha'])
                     elif role == 'worker' and (len(recovery) == 1 or recovery[1:] == ['open']):

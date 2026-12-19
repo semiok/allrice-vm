@@ -1192,13 +1192,16 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
                 [ "$3 $4" = 'running 73001 managed' ] && [ "$(contract_row)" = row:2 ] || return 99
                 [ -z "${5:-}" ] || [ "$5" = 661e00de-c0fc-45e6-a1db-bfd158aedad8 ] || return 99
                 echo owner >> "$TRACE"
+                if [ -n "${5:-}" ]; then
+                    case "$CASE" in boot-changed|boot-and-smoke) return 1 ;; esac
+                fi
                 echo 661e00de-c0fc-45e6-a1db-bfd158aedad8
             }
             job_state() { echo 'running 73001'; }
             deploy_smoke() {
                 [ -f "$INFLIGHT/person-vm-resign.json" ] || return 99
                 echo smoke >> "$TRACE"
-                [ "$CASE" != smoke ] || return 5
+                case "$CASE" in smoke|boot-and-smoke) return 5 ;; esac
             }
             release_lock() { echo unlock >> "$TRACE"; }
             deploy --resign-retained-person-vms
@@ -1212,7 +1215,9 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
             ('verify', ['stop:restore'] + reverse[1:], 4),
             ('startup-early', ['start:bbbbbbbb'] + reverse, 1),
             ('startup-late', ['start:bbbbbbbb', 'forward'], 1),
-            ('smoke', ['start:bbbbbbbb', 'owner', 'smoke', 'forward'], 5),
+            ('smoke', ['start:bbbbbbbb', 'owner', 'smoke', 'owner', 'forward'], 5),
+            ('boot-changed', ['start:bbbbbbbb', 'owner', 'smoke', 'owner'], 1),
+            ('boot-and-smoke', ['start:bbbbbbbb', 'owner', 'smoke', 'owner'], 5),
         ):
             with self.subTest(failure=failure):
                 self.remove_deploy_build()
@@ -1225,7 +1230,14 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
                 with open(trace) as f:
                     self.assertEqual(f.read().splitlines(),
                                      initial + expected + (['unlock', 'unlock'] if failure == 'none' else ['unlock']))
-                self.assertFalse(os.path.exists(os.path.join(self.home, 'allrice40-dev/qa/deploy-inflight')))
+                inflight = os.path.join(self.home, 'allrice40-dev/qa/deploy-inflight')
+                if failure.startswith('boot-'):
+                    self.assertIn('Candidate Worker continuity unconfirmed', result.stdout)
+                    self.assertTrue(os.path.isfile(os.path.join(inflight, 'person-vm-resign.json')))
+                    self.assertTrue(os.path.isfile(os.path.join(inflight, 'worker.plist')))
+                    shutil.rmtree(inflight)
+                else:
+                    self.assertFalse(os.path.exists(inflight))
                 self.remove_deploy_build()
 
     def managed_vm_cli_fixture(self):
@@ -1511,6 +1523,30 @@ if (process.platform !== 'darwin')
             'status': 'ready', 'identity': identity, 'personVmRecovery': proof,
         }), capture_output=True, text=True, check=True, env=dict(os.environ, HOME=self.home))
         self.assertEqual(result.stdout, '')
+
+    def test_ordinary_release_requires_new_node_in_plists_and_health(self):
+        write(os.path.join(self.initial_release, 'package.json'), '{"engines":{"node":">=24.22.3"}}')
+        with open(os.path.join(self.initial_release, '.local/dev-build-identity.json')) as f:
+            identity = json.load(f)
+        identity.update(bootId='661e00de-c0fc-45e6-a1db-bfd158aedad8', mode='production')
+        checker = [sys.executable, os.path.join(HERE, 'service_target.py')]
+        env = dict(os.environ, HOME=self.home)
+        for role, port_key, port in (('web', 'ALLRICE_WEB_PORT', '3311'),
+                                     ('worker', 'ALLRICE_WORKER_PORT', '3312')):
+            plist = self.plist(role)
+            for version, valid in (('24.22.3', True), ('22.23.2', False)):
+                with self.subTest(role=role, version=version):
+                    plist['ProgramArguments'][0] = os.path.join(self.home, f'.local/opt/node-{version}/bin/node')
+                    with open(self.live_plist(role), 'wb') as f:
+                        plistlib.dump(plist, f)
+                    configured = subprocess.run(checker + [self.live_plist(role), plist['Label'],
+                                                port_key, port, 'allrice40_dev'], env=env, capture_output=True)
+                    self.assertEqual(configured.returncode == 0, valid, configured.stderr)
+                    ready = subprocess.run(checker + ['ready', role, self.initial_release], env=env,
+                                           input=json.dumps({'status': 'ready', 'identity': dict(
+                                               identity, service=role, nodeVersion='v' + version)}),
+                                           check=True, capture_output=True, text=True)
+                    self.assertEqual(ready.stdout.strip(), identity['sourceSha'] if valid else '')
 
     def test_managed_vm_failed_candidate_web_stays_closed_when_its_worker_refuses_drain(self):
         write(os.path.join(self.initial_release, '.local/person-vm-host.json'), '{}', 0o600)

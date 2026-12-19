@@ -12060,8 +12060,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               refusedPrompt
             )
               return route.fallback();
-            refusedPrompt = route.request();
             const { request } = JSON.parse(body.envelope).payload.args;
+            if (
+              request.sessionId !==
+              explicitCreates[creationsBeforeOff]?.nativeSessionId
+            )
+              return route.fallback();
+            refusedPrompt = route.request();
             const refused = await route.fetch({
               postData: {
                 ...body,
@@ -12121,6 +12126,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(new URL(page.url()).searchParams.get('threadId')).not.toBe(
               replayAttempts[0],
             );
+          } catch (error) {
+            console.error('A8 draft replay RPCs', {
+              replayAttempts,
+              refusedPrompt: !!refusedPrompt,
+              rpc: calls.filter((call) => call.phase === phase),
+            });
+            throw error;
           } finally {
             await page.unroute(selectUrl, denyFirst);
           }

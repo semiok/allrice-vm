@@ -489,6 +489,28 @@ it.skipIf(!cli)(
     ]);
     let expectFiles = false;
     let readFiles = false;
+    const skillSource = {
+      name: 'scientific-analysis',
+      revision: 'sha256:' + '7'.repeat(64),
+    };
+    vi.spyOn(SkillSource, 'nativeWebSkillSource').mockReturnValue({
+      read: async (request) =>
+        request.kind === 'list'
+          ? {
+              kind: 'catalog',
+              fence: 'sha256:' + '8'.repeat(64),
+              entries: [
+                {
+                  ...skillSource,
+                  description: 'Read the verified analysis workflow.',
+                  userInvocable: true,
+                  modelInvocable: true,
+                },
+              ],
+            }
+          : { kind: 'unavailable' },
+      watch: async () => ({ close: () => true, throughCommit: async () => {} }),
+    });
 
     const failure = deferred<never>();
     void failure.promise.catch(() => {});
@@ -546,7 +568,6 @@ it.skipIf(!cli)(
     const selected = { sessionId: '', refs: [] as string[], offered: false };
     const witnesses = new Map<string, string>();
     const arrived = new Set<string>();
-    let lastToolResults: unknown[] = [];
     const server = createServer((request, response) => {
       void (async () => {
         const bytes: Buffer[] = [];
@@ -662,7 +683,13 @@ it.skipIf(!cli)(
                 expect(data?.value).toEqual(offer.args);
                 expect(witnesses.has(offer.callId)).toBe(false);
                 witnesses.set(offer.callId, offer.ref);
-                return { outcome: 'result', text: 'voc-qa:' + offer.callId };
+                const result = {
+                  outcome: 'result' as const,
+                  text: 'voc-qa:' + offer.callId,
+                };
+                return offer.ref === 'workspace.skill.read'
+                  ? { ...result, skillSource }
+                  : result;
               } catch (error) {
                 failure.reject(error);
                 throw error;
@@ -679,9 +706,6 @@ it.skipIf(!cli)(
           return;
         }
         expect(request.url).toBe('/v1/stream');
-        lastToolResults = (body.messages ?? []).filter(
-          ({ role }: { role: string }) => role === 'tool',
-        );
         const reference = String(
           request.headers['x-allrice-model-call-reference'],
         );
@@ -814,10 +838,7 @@ it.skipIf(!cli)(
       const previous = witnesses.size;
       await invoke(randomUUID());
       expect(witnesses.size - previous).toBe(requiredToolRefs.length);
-      expect(
-        [...witnesses].filter(([id]) => !arrived.has(id)),
-        JSON.stringify({ requiredToolRefs, lastToolResults }),
-      ).toEqual([]);
+      expect([...witnesses].filter(([id]) => !arrived.has(id))).toEqual([]);
     }
     expect(new Set(witnesses.values())).toEqual(new Set(testArguments.keys()));
     const transport = captured.at(-1)!;
