@@ -482,7 +482,7 @@ export function EmployeePanelsHeader({
   ctx,
   binding,
   sessionId,
-}: PropsRuntime<'conversation.session.header.actions'> & {
+}: PropsRuntime<'conversation.session.header.utilities'> & {
   ctx: Context;
   binding: EmployeePanelsBinding;
 }) {
@@ -1829,14 +1829,14 @@ export function apply(ctx: Context) {
           );
         registerBody(scope);
       }
-      scope.slots.inject('conversation.session.header.actions', () =>
+      scope.slots.inject('conversation.session.header.utilities', () =>
         scope.slots.register(
           {
-            name: 'conversation.session.header.actions',
+            name: 'conversation.session.header.utilities',
             id: 'allrice-employee-panels.header',
             order: 20,
           },
-          (props: PropsRuntime<'conversation.session.header.actions'>) => (
+          (props: PropsRuntime<'conversation.session.header.utilities'>) => (
             <EmployeePanelsHeader {...props} ctx={scope} binding={binding} />
           ),
         ),

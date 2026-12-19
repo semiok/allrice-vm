@@ -835,7 +835,7 @@ describe('public native settings assembly', () => {
     expect(set).toHaveBeenCalledExactlyOnceWith('busyEnter', 'queue');
 
     await plugin.dispose();
-    expect(nativeIds()).toContain('composer-enter');
+    expect(ctx.slots.entriesOfSlot(interaction)[0]?.component).toBe(native);
   });
 
   it('hides native QueueDock only when Account Workbench owns the queue dock', async () => {

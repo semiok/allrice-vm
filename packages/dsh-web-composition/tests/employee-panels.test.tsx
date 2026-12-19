@@ -124,7 +124,7 @@ function setup() {
             },
           },
         },
-        'conversation.session.header.actions': {
+        'conversation.session.header.utilities': {
           kind: 'list',
           scope: 'session',
         },
@@ -133,7 +133,9 @@ function setup() {
     ({
       renderSlot,
     }: PropsRenderSlots<
-      'main' | 'sidebar.right.pane.tab' | 'conversation.session.header.actions'
+      | 'main'
+      | 'sidebar.right.pane.tab'
+      | 'conversation.session.header.utilities'
     >) => {
       // Declarer-only fixture; it does not render a native Frame/Host.
       void renderSlot;
@@ -186,7 +188,7 @@ describe('public registration and owner lifetime', () => {
         .map((entry) => entry.options.key);
     expect(paneKeys()).toEqual(Object.values(employeePanelKinds));
     expect(
-      ctx.slots.entries('conversation.session.header.actions'),
+      ctx.slots.entries('conversation.session.header.utilities'),
     ).toHaveLength(1);
     const binding = ctx.allriceEmployeePanels;
     await installed.dispose();
@@ -194,7 +196,7 @@ describe('public registration and owner lifetime', () => {
     expect(definitions.size).toBe(0);
     expect(ctx.slots.entries('sidebar.right.pane.tab')).toHaveLength(0);
     expect(
-      ctx.slots.entries('conversation.session.header.actions'),
+      ctx.slots.entries('conversation.session.header.utilities'),
     ).toHaveLength(0);
     const replacement = bindEmployeePanels(ctx, owner.port);
     await replacement;

@@ -275,7 +275,7 @@ suite('installed AllRice native Web composition', () => {
         .first();
       await composer.fill('请读取当前工作区的测试文件。');
       await composer.press('Enter');
-      const running = page.getByText(/正在分析请求|正在思考下一步/);
+      const running = page.locator('[data-chat-running]');
       await running.waitFor();
       await writeFile(join(host.root, 'fixture-plugin', 'issue-tool'), '');
       await page
@@ -370,7 +370,7 @@ suite('installed AllRice native Web composition', () => {
         expect(backgrounds.size).toBe(palette.length);
       }
       console.info('EMPLOYEE_BUBBLE_CONTRAST', JSON.stringify(contrasts));
-      const status = page.locator('[data-chat-running]');
+      const status = running;
       expect(await status.getByRole('status').textContent()).toBe('思考中');
       expect(await status.locator('svg:visible').count()).toBe(0);
       for (const width of [1440, 390])

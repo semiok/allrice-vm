@@ -43,6 +43,10 @@ function setup() {
       name: 'root',
       children: {
         [name]: { kind: 'list', scope: 'session' },
+        'conversation.session.header.utilities': {
+          kind: 'list',
+          scope: 'session',
+        },
         'conversation.composer': { kind: 'chain', scope: 'session' },
         'sidebar.right.pane.tab': { kind: 'keyed', scope: 'session' },
         'sidebar.right.pane.tab.title': { kind: 'keyed', scope: 'session' },
@@ -72,9 +76,9 @@ it('removes the preset label and keeps the employee panel actions', async () => 
     entries.find((entry) => entry.options.id === 'agent-preset')?.component(),
   ).toBeNull();
   expect(
-    entries.some(
-      (entry) => entry.options.id === 'allrice-employee-panels.header',
-    ),
+    ctx.slots
+      .entriesOfSlot('conversation.session.header.utilities')
+      .some((entry) => entry.options.id === 'allrice-employee-panels.header'),
   ).toBe(true);
 });
 

@@ -226,13 +226,15 @@ function registerParallelCompletion() {
               const frame = JSON.parse(String(raw));
               const delta = frame.value;
               route.send(raw);
-              if (
+              const timing =
                 delta?.type === 'projection' &&
-                delta.key === 'subagentTiming'
-              ) {
+                delta.changes?.find(
+                  ({ key }: { key: string }) => key === 'subagentTiming',
+                )?.val;
+              if (timing) {
                 priorTiming.set(delta.sessionId, frame);
                 const old = replayAfterTerminal.get(delta.sessionId);
-                if (old && delta.value.lastTurnCompleted === true) {
+                if (old && timing.lastTurnCompleted === true) {
                   replayAfterTerminal.delete(delta.sessionId);
                   route.send(JSON.stringify(old));
                   replayed.add(delta.sessionId);
