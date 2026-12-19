@@ -11974,6 +11974,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await taskForBrowserRpc.close();
           }
           phase = 'warm-idle-new-session';
+          const draftReads: { endpoint: string; status: number }[] = [];
+          const observeDraftReads = (response: PlaywrightResponse) => {
+            if (
+              response.url().startsWith(origin + '/api/v1/me/native-task-queue')
+            ) {
+              draftReads.push({
+                endpoint: 'prompt-receipt',
+                status: response.status(),
+              });
+            } else if (response.url() === teamRpcUrl) {
+              const request = response.request().postDataJSON();
+              if (request?.endpoint === accountDraftModelCatalogEndpoint)
+                draftReads.push({
+                  endpoint: accountDraftModelCatalogEndpoint,
+                  status: response.status(),
+                });
+            }
+          };
+          page.on('response', observeDraftReads);
           // Exercise the local draft from several idle historical roots.
           const measureDistribution =
             process.env.ALLRICE_RUN_IDLE_OPEN_SAMPLES === '1';
@@ -12017,7 +12036,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const offText = '请单独整理这份资料，保留每条记录的来源。';
           await offDraft.getByRole('textbox').fill(offText);
           const offModel = offDraft.getByLabel('选择模型', { exact: true });
-          await expect.poll(() => offModel.isEnabled()).toBe(true);
+          try {
+            await expect.poll(() => offModel.isEnabled()).toBe(true);
+          } catch (error) {
+            throw Error(
+              JSON.stringify({
+                modelButton: await offModel.getAttribute('title'),
+                formBusy: await offDraft
+                  .locator('form')
+                  .getAttribute('aria-busy'),
+                draftReads,
+              }),
+              { cause: error },
+            );
+          } finally {
+            page.off('response', observeDraftReads);
+          }
           await offModel.click();
           await page
             .getByRole('option', { name: /GPT-6\.2 Sol.*OpenAI API/ })

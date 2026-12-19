@@ -206,7 +206,7 @@ export function apply(ctx) {
     const { agent, signal } = request;
     const activation = await ctx.subagents.startActivation({
       provider: 'spawn', label: 'fixture child', delivery: 'parent', signal,
-      request: { parent: agent, prompt: [{ type: 'text', text: 'CHILD_JOB_HOLD_77' }] },
+      parent: agent, prompt: [{ type: 'text', text: 'CHILD_JOB_HOLD_77' }],
     });
     void activation.result.catch(() => {});
     return next();
@@ -1033,7 +1033,7 @@ describe('detach failure and ingress interleavings on the real host', () => {
       await expect(h.server.closeRoot(h.sessionId)).rejects.toBe(closeFailure);
       // The production shutdown coordinator always attempts root disposal,
       // even when SDK shutdown failed; no cleanup success receipt is invented.
-      await h.ctx.root.fiber.dispose();
+      await h.ctx.fiber.dispose();
       await h.agent.whenIdle();
       expect(h.server.phase).toBe('failed');
       expect(h.server.pendingUserQuestions.has(h.sessionId)).toBe(false);
