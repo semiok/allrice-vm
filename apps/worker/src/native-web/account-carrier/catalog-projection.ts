@@ -2,6 +2,7 @@ import type {} from '@deepseek-ai/dsh-token-meter';
 import {
   dEntryModelProjectionKeys,
   dEntryProjectionChanges,
+  isDEntryHostReadingEndpoint,
   type DEntryAccountDirectory,
 } from '@allrice/contracts';
 import { type DEntryAccountPublicationSource } from '@allrice/database';
@@ -470,11 +471,13 @@ export function projectAccountCatalog(
       const grant = jsonObject.parse(raw);
       if (!allowed(grant.resource)) return undefined;
       if (!Array.isArray(grant.actions)) return grant;
-      // Account A1 does not expose session/fork; strip it from remoteAccess
-      // snapshots so native fork buttons stay aligned with the backend allowlist.
+      // Align the advertised grant with the account's native gateway.
       return {
         ...grant,
-        actions: grant.actions.filter((action) => action !== 'session/fork'),
+        actions: grant.actions.filter(
+          (action) =>
+            action !== 'session/fork' && !isDEntryHostReadingEndpoint(action),
+        ),
       };
     };
     if (frame.type === 'baseline' && frame.owner === false)

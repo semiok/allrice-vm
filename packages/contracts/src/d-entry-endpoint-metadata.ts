@@ -160,6 +160,12 @@ export function dEntryEndpointDescription(
     : undefined;
 }
 
+/** RC.4 reminders describe the entire native Peer. Managed account pages
+ * keep their existing authorized activity projections. */
+export function isDEntryHostReadingEndpoint(endpoint: unknown): boolean {
+  return typeof endpoint === 'string' && endpoint.startsWith('sessionStatus/');
+}
+
 /** Browser write-fence classification. Unknown calls take the write path. */
 export function isDEntryBrowserRead(endpoint: string): boolean {
   return dEntryEndpointDescription(endpoint)?.browserRead === true;

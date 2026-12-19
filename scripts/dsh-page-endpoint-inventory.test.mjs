@@ -74,6 +74,12 @@ it('groups new methods by managed DSH capability and leaves the peer snapshot an
   expect(sensitivePageCapability(endpoint('account', 'newSignIn'))).toBe(
     'native-identity',
   );
+  expect(sensitivePageCapability(endpoint('sessionStatus', 'follow'))).toBe(
+    'session-reading',
+  );
+  expect(sensitivePageCapability(endpoint('sessionStatus', 'mark'))).toBe(
+    'session-reading',
+  );
   expect(
     sensitivePageCapability(endpoint('addon', 'activate', 'pluginManager')),
   ).toBe('plugin-management');

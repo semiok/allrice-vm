@@ -51,6 +51,7 @@ import {
   accountNativeProfileRestrictions,
   dEntryEmployeeAgentPresetId,
   dEntryNewSessionTitle,
+  isDEntryHostReadingEndpoint,
 } from '@allrice/contracts';
 import type {
   DEntryPageInput,
@@ -4106,6 +4107,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         frame.endpoint === 'workspace/follow' ||
                         frame.endpoint === 'session/control' ||
                         frame.endpoint === 'workspaceFiles/changes' ||
+                        isDEntryHostReadingEndpoint(frame.endpoint) ||
                         frame.endpoint.startsWith('terminal/')
                       )
                         streams.add(frame.streamId);
@@ -10351,6 +10353,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               method === 'sessionReferenceResolver/candidates',
           );
           expect(legacyMentionReplies.length).toBeGreaterThan(0);
+          expect(
+            calls.filter(({ method }) => isDEntryHostReadingEndpoint(method)),
+          ).toEqual([]);
           expect(
             legacyMentionReplies.every(({ status }) => status === 404),
           ).toBe(true);

@@ -1489,7 +1489,16 @@ describe('account browser directory', () => {
             { ...grant, resource: { kind: 'session', id: foreignId } },
             {
               ...grant,
-              actions: ['session/follow', 'session/fork', 'session/events'],
+              actions: [
+                'session/follow',
+                'session/fork',
+                'sessionStatus/mark',
+                'session/events',
+              ],
+            },
+            {
+              resource: { kind: 'global' },
+              actions: ['sessionStatus/follow', 'models/catalog'],
             },
           ],
         },
@@ -1498,7 +1507,10 @@ describe('account browser directory', () => {
     ).toEqual({
       type: 'baseline',
       owner: false,
-      grants: [{ ...grant, actions: ['session/follow', 'session/events'] }],
+      grants: [
+        { ...grant, actions: ['session/follow', 'session/events'] },
+        { resource: { kind: 'global' }, actions: ['models/catalog'] },
+      ],
     });
     expect(
       projectAccountCatalog(
@@ -1507,7 +1519,7 @@ describe('account browser directory', () => {
           type: 'upsert',
           grant: {
             ...grant,
-            actions: ['session/events', 'session/fork'],
+            actions: ['session/events', 'session/fork', 'sessionStatus/mark'],
           },
         },
         allowed,
