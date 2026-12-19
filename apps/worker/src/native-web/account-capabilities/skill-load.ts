@@ -27,6 +27,7 @@ import {
   scheduleContentFields,
   skillContentDigest as digest,
   skillHistorySource,
+  skillScheduleCatalogDigest,
   type AppendSkillHistory,
   type SkillInputAdmission,
   type SkillLoadProof,
@@ -110,7 +111,10 @@ export function installSkillLoadGuard(
           version: 1,
           phase: 'catalog',
           callId: exec.callId,
-          digest: digest(result.content),
+          digest:
+            exec.name === 'schedule_list' || exec.name === 'schedule_edit'
+              ? skillScheduleCatalogDigest(session.id, result.content)
+              : digest(result.content),
           ...(replaySafe && { replaySession: session.id }),
         });
         return;

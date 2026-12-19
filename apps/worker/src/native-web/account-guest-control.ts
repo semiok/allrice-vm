@@ -127,6 +127,7 @@ import {
 import {
   createAccountDelegationToolFence,
   createAccountToolLeases,
+  prepareAccountTeamTools,
 } from './account-capabilities/team-lease.js';
 import {
   accountTurnBindingMismatch,
@@ -1022,6 +1023,36 @@ export async function apply(ctx: Context, config: Configuration) {
     }
     toolLeases.watch(agent);
   };
+  function retainedHumanPrompt(message: Agent['inbox']['nextTurn'][number]) {
+    return (
+      message.source.kind === 'user' &&
+      'principal' in message.source &&
+      message.source.principal?.kind === 'allrice-d-entry' &&
+      'scopeId' in message.source.principal
+    );
+  }
+
+  // Native AgentLoop holds the retained inbox until this hook joins.
+  ctx.on(
+    'agent/created',
+    async ({ agent, signal }) => {
+      if (
+        agent.session.header.parentSession === undefined &&
+        (agent.inbox.nextTurn.some(retainedHumanPrompt) ||
+          agent.inbox.nextStep.some(retainedHumanPrompt))
+      ) {
+        // A retained Team return can legitimately have a blocked lease.
+        await prepareAccountTeamTools(
+          toolLeases,
+          agent,
+          signal ?? closing.signal,
+          false,
+        );
+      }
+      return undefined;
+    },
+    { global: true },
+  );
   if (turnContext)
     ctx.on(
       'agent/inbox/inserted',
@@ -1358,9 +1389,23 @@ export async function apply(ctx: Context, config: Configuration) {
             throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
         }
         const { sessionId, scopeId } = candidate.locator;
-        const agent = ctx.agents.get(sessionId as SessionId);
+        const { teamIntent, sessionBinding } = candidate.preparation;
+        const anticipatesTeam =
+          teamIntent && ('kind' in teamIntent || teamIntent.enabled);
+        let agent = ctx.agents.get(sessionId as SessionId);
+        if (anticipatesTeam && !agent) {
+          const result = await ctx.sessionController.resolveAgent(
+            sessionId as SessionId,
+          );
+          if ('error' in result) throw result.error;
+          agent = result.agent;
+        }
+        if (anticipatesTeam && agent && !delegationFence.blocks(agent)) {
+          assertNativeEmployeeAgent(ctx, agent, sessionBinding.binding);
+          await prepareAccountTeamTools(toolLeases, agent, signal);
+        }
         const staged = turnContext.stage(agent, candidate, signal);
-        const prepared = candidate.preparation.sessionBinding.vocational;
+        const prepared = sessionBinding.vocational;
         if (staged && agent?.status === 'idle' && prepared?.length) {
           // Reuse the authorized preparation before the native declaration
           // snapshot. Assembly and dispatch still recheck current authority.
@@ -1602,6 +1647,8 @@ export async function apply(ctx: Context, config: Configuration) {
           proof.message.id,
           teamReturnProof.optional().parse(args.teamReturn),
         );
+      else if (retainedHumanPrompt(proof.message))
+        await prepareAccountTeamTools(toolLeases, agent, signal);
       const messageId = await activatePendingAccountRecovery(
         agent,
         proof.message,
@@ -1984,34 +2031,30 @@ export async function apply(ctx: Context, config: Configuration) {
 
       // Phase A (async, zero inbox writes): validate content parts, model image
       // modality, staged file receipts, and admit attachments into store.
-      const allowedImageTypes = new Set([
-        'image/png',
-        'image/jpeg',
-        'image/webp',
-        'image/gif',
-      ]);
-      const receiptIds = new Set<string>();
-      let hasImage = false;
-      const resolvedParts: Record<string, unknown>[] = [];
+      type ReceiptId = Parameters<Context['fileUploads']['resolve']>[1];
+      type AdmissionPart = Parameters<
+        Context['attachments']['admitPromptContent']
+      >[0][number];
+      const receiptIds = new Set<ReceiptId>();
+      const resolvedParts: AdmissionPart[] = [];
+      const invalidAttachment = {
+        kind: 'not-steered',
+        reason: 'attachment_invalid',
+      } as const;
       for (const part of content) {
         if (!part || typeof part !== 'object' || Array.isArray(part))
-          return {
-            kind: 'not-steered' as const,
-            reason: 'attachment_invalid' as const,
-          };
+          return invalidAttachment;
         const record = part as Record<string, unknown>;
         if (record.type === 'text' && typeof record.text === 'string') {
           resolvedParts.push({ type: 'text', text: record.text });
-        } else if (
-          record.type === 'image' &&
-          typeof record.mediaType === 'string' &&
-          allowedImageTypes.has(record.mediaType) &&
-          typeof record.data === 'string'
-        ) {
-          hasImage = true;
+        } else if (record.type === 'image' && typeof record.data === 'string') {
+          const mediaType = attachments.imageLimits.mediaTypes.find(
+            (allowed) => allowed === record.mediaType,
+          );
+          if (!mediaType) return invalidAttachment;
           resolvedParts.push({
             type: 'image',
-            mediaType: record.mediaType,
+            mediaType,
             data: record.data,
             ...(typeof record.name === 'string' && { name: record.name }),
           });
@@ -2021,49 +2064,17 @@ export async function apply(ctx: Context, config: Configuration) {
           record.receiptId.length > 0 &&
           record.receiptId.length <= 256
         ) {
-          const attachment = ctx.fileUploads.resolve(
-            agent,
-            record.receiptId as Parameters<
-              Context['fileUploads']['resolve']
-            >[1],
-          );
-          if (attachment === undefined)
-            return {
-              kind: 'not-steered' as const,
-              reason: 'attachment_invalid' as const,
-            };
-          receiptIds.add(record.receiptId);
-          resolvedParts.push({ type: 'file', attachment });
-        } else {
-          return {
-            kind: 'not-steered' as const,
-            reason: 'attachment_invalid' as const,
-          };
-        }
+          const receiptId = record.receiptId as ReceiptId;
+          const staged = ctx.fileUploads.resolve(agent, receiptId);
+          if (!staged) return invalidAttachment;
+          receiptIds.add(receiptId);
+          resolvedParts.push(staged);
+        } else return invalidAttachment;
       }
-
-      if (hasImage) {
-        const llm = ctx.get('llm') as
-          | {
-              resolveModelInfo(
-                provider: string,
-                model: string,
-              ): Promise<{ inputModalities?: readonly string[] }>;
-            }
-          | undefined;
-        const selection = ctx.sessionProjections.snapshot(agent.session, [
-          'modelSelection',
-        ]).values.modelSelection;
-        const installed = (
-          ctx.agents as unknown as {
-            selectionFor?: (a: Agent) => {
-              current?: { provider?: string; model?: string } | null;
-            };
-          }
-        ).selectionFor?.(agent)?.current;
-        const activeModel = installed ?? selection?.next ?? selection?.lastUsed;
-        if (llm && activeModel?.provider && activeModel?.model) {
-          const model = await llm.resolveModelInfo(
+      if (resolvedParts.some((part) => part.type === 'image')) {
+        const activeModel = agent.model.current();
+        if (activeModel) {
+          const model = await ctx.llm.resolveModelInfo(
             activeModel.provider,
             activeModel.model,
           );
@@ -2072,20 +2083,13 @@ export async function apply(ctx: Context, config: Configuration) {
             model.inputModalities !== undefined &&
             !model.inputModalities.includes('image')
           )
-            return {
-              kind: 'not-steered' as const,
-              reason: 'attachment_invalid' as const,
-            };
+            return invalidAttachment;
         }
       }
 
       let admittedContent: Parameters<typeof createUserMessage>[0]['content'];
       try {
-        admittedContent = await ctx.attachments.admitPromptContent(
-          resolvedParts as unknown as Parameters<
-            Context['attachments']['admitPromptContent']
-          >[0],
-        );
+        admittedContent = await attachments.admitPromptContent(resolvedParts);
       } catch (error) {
         signal.throwIfAborted();
         if (
@@ -2138,29 +2142,12 @@ export async function apply(ctx: Context, config: Configuration) {
           kind: 'not-steered' as const,
           reason: 'steer_unavailable' as const,
         };
-      for (const receipt of receiptIds) {
-        if (
-          ctx.fileUploads.resolve(
-            agent,
-            receipt as Parameters<Context['fileUploads']['resolve']>[1],
-          ) === undefined
-        )
-          return {
-            kind: 'not-steered' as const,
-            reason: 'attachment_invalid' as const,
-          };
-      }
+      for (const receipt of receiptIds)
+        if (!ctx.fileUploads.resolve(agent, receipt)) return invalidAttachment;
 
-      const uploadBinding =
-        receiptIds.size > 0
-          ? ctx.fileUploads.bindPrompt(
-              agent,
-              [...receiptIds] as unknown as Parameters<
-                Context['fileUploads']['bindPrompt']
-              >[1],
-              requestId,
-            )
-          : undefined;
+      const uploadBinding = receiptIds.size
+        ? ctx.fileUploads.bindPrompt(agent, [...receiptIds], requestId)
+        : undefined;
       let cursor: number;
       try {
         agent.steer(message);
@@ -2577,7 +2564,12 @@ export async function apply(ctx: Context, config: Configuration) {
       const id = query.get('sessionId');
       const name = query.get('name');
       const operationId = query.get('operationId');
+      const mediaType = query.get('mediaType');
       if (
+        (mediaType !== null &&
+          !attachments.imageLimits.mediaTypes.some(
+            (allowed) => allowed === mediaType,
+          )) ||
         !id ||
         id.length > 256 ||
         (name !== null && name.length > 255) ||
@@ -2599,6 +2591,14 @@ export async function apply(ctx: Context, config: Configuration) {
       }
       if (!origin || origin.binding.parentNativeSessionId !== null)
         return reply(404, 'guest-admission', 'session-denied');
+      const maxBytes =
+        mediaType === null
+          ? config.attachmentUploadMaxBytes
+          : Math.min(
+              config.attachmentUploadMaxBytes,
+              attachments.imageLimits.maxImageBytes,
+              attachments.imageLimits.maxMessageImageBytes,
+            );
       async function* chunks(body: ReadableStream<Uint8Array>) {
         const reader = body.getReader();
         let bytes = 0;
@@ -2613,7 +2613,7 @@ export async function apply(ctx: Context, config: Configuration) {
             signal.throwIfAborted();
             if (piece.done) return;
             bytes += piece.value.length;
-            if (bytes > config.attachmentUploadMaxBytes)
+            if (bytes > maxBytes)
               throw new AccountAttachmentFailure('byte-limit', 413);
             yield piece.value;
           }
@@ -2651,12 +2651,16 @@ export async function apply(ctx: Context, config: Configuration) {
       try {
         await observeAttachmentWrite('begin-attachment', signal);
         stage = 'guest-native-upload';
-        const value = await ctx.fileUploads.uploadStream({
+        const input = {
           sessionId: id as SessionId,
           data: chunks(request.body),
           signal,
           ...(name === null ? {} : { name }),
-        });
+        };
+        const value =
+          mediaType === null
+            ? await ctx.fileUploads.uploadStream(input)
+            : await ctx.fileUploads.uploadImageStream({ ...input, mediaType });
         stage = 'guest-publish';
         const current = await readSession(id, signal);
         if (
@@ -2666,11 +2670,11 @@ export async function apply(ctx: Context, config: Configuration) {
         )
           outcome = reply(404, stage, 'session-denied');
         else {
-          await attachments.publish(
-            value.file,
-            () => observeAttachmentWrite('publish-attachment', signal),
-            signal,
-          );
+          const authorize = () =>
+            observeAttachmentWrite('publish-attachment', signal);
+          if ('file' in value)
+            await attachments.publish(value.file, authorize, signal);
+          else await authorize();
           outcome = Response.json({ ok: true, value });
         }
       } catch (error) {

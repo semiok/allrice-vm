@@ -17,6 +17,7 @@ import {
   accountEmployeeToolUnavailable as unavailable,
 } from './native-proof.js';
 import { refreshVocationalPolicy } from './vocational-policy.js';
+import type { ScheduleListFormat } from './schedule-policy.js';
 
 export type ShellExecutorClass = abstract new (ctx: Context) => ShellExecutor;
 export type CordisPlugin = Parameters<Context['plugin']>[0];
@@ -133,6 +134,7 @@ export type AccountEmployeeToolModules = {
   shell: ShellExecutorClass;
   HarnessError: typeof HarnessError;
   renderSkillContent: typeof renderSkillContent;
+  scheduleList: ScheduleListFormat;
   delegationDepthOf(agent: Agent): number;
   tools: ReadonlyMap<NativeToolPackage, CordisPlugin>;
 };
@@ -173,25 +175,40 @@ export async function loadAccountEmployeeToolModules(
   const toolRequire = createRequire(
     skillRequire.resolve('@deepseek-ai/dsh-tools'),
   );
-  const [{ delegationDepthOf }, { HarnessError }, { renderSkillContent }] =
-    await Promise.all([
-      import(
-        pathToFileURL(scheduleRequire.resolve('@deepseek-ai/dsh-subagent')).href
-      ) as Promise<Pick<AccountEmployeeToolModules, 'delegationDepthOf'>>,
-      import(
-        pathToFileURL(toolRequire.resolve('@deepseek-ai/dsh-llm')).href
-      ) as Promise<Pick<AccountEmployeeToolModules, 'HarnessError'>>,
-      import(
-        pathToFileURL(skillRequire.resolve('@deepseek-ai/dsh-skill')).href
-      ) as Promise<Pick<AccountEmployeeToolModules, 'renderSkillContent'>>,
-    ]);
+  const [
+    { delegationDepthOf },
+    { HarnessError },
+    { renderSkillContent },
+    scheduleList,
+  ] = await Promise.all([
+    import(
+      pathToFileURL(scheduleRequire.resolve('@deepseek-ai/dsh-subagent')).href
+    ) as Promise<Pick<AccountEmployeeToolModules, 'delegationDepthOf'>>,
+    import(
+      pathToFileURL(toolRequire.resolve('@deepseek-ai/dsh-llm')).href
+    ) as Promise<Pick<AccountEmployeeToolModules, 'HarnessError'>>,
+    import(
+      pathToFileURL(skillRequire.resolve('@deepseek-ai/dsh-skill')).href
+    ) as Promise<Pick<AccountEmployeeToolModules, 'renderSkillContent'>>,
+    import(
+      pathToFileURL(scheduleRequire.resolve('@deepseek-ai/dsh-schedule')).href
+    ) as Promise<ScheduleListFormat>,
+  ]);
   if (
     typeof delegationDepthOf !== 'function' ||
     typeof HarnessError !== 'function' ||
-    typeof renderSkillContent !== 'function'
+    typeof renderSkillContent !== 'function' ||
+    typeof scheduleList.formatScheduleLocalTime !== 'function'
   )
     throw Error(unavailable);
-  return { shell, tools, delegationDepthOf, HarnessError, renderSkillContent };
+  return {
+    shell,
+    tools,
+    delegationDepthOf,
+    HarnessError,
+    renderSkillContent,
+    scheduleList,
+  };
 }
 
 const computerUseTools = [

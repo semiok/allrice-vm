@@ -140,7 +140,7 @@ class DeployDevMigrations(unittest.TestCase):
             'sourceSha': sha, 'sourceTree': 'd' * 40, 'manifestDigest': 'sha256:' + 'e' * 64, 'files': [],
         }))
 
-    def release(self, files=FILES, archived=ARCHIVED, module=None, store=True, sha='a' * 40):
+    def release(self, files=FILES, archived=ARCHIVED, module=None, store=True, sha='a' * 40, journal_current=2):
         os.makedirs(self.releases, exist_ok=True)
         rel = tempfile.mkdtemp(prefix='rel-', dir=self.releases)
         self.seed_identity(rel, sha)
@@ -164,6 +164,8 @@ class DeployDevMigrations(unittest.TestCase):
         write(os.path.join(db, 'dist/migrate.js'), 'throw new Error("migrate.js was imported");\n')
         if store:  # releases from MET-221 PR2b-1 on know the journal contract high water
             write(os.path.join(db, 'dist/native-journal-contract-store.js'), 'export {};\n')
+            write(os.path.join(rel, 'packages/contracts/dist/native-journal-contract.js'),
+                  f'export const NATIVE_JOURNAL_CONTRACT = {{ current: {journal_current}, readsFrom: 1 }};\n')
         return rel
 
     def remove_deploy_build(self):
@@ -575,6 +577,7 @@ class DeployDevMigrations(unittest.TestCase):
         old, new = self.release(store=False), self.release()
         self.assertIn('predates the journal contract', self.contract(old, 'row:2'))
         self.assertEqual(self.contract(new, 'row:2'), 'OK')
+        self.assertIn('reads journal contracts 1-1', self.contract(self.release(journal_current=1), 'row:2'))
         for row in ('', 'row:1'):  # no row yet, or the PR2b-1 baseline
             with self.subTest(row=row):
                 self.assertEqual(self.contract(old, row), 'OK')
@@ -1142,6 +1145,8 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
     def test_managed_vm_switch_keeps_recovery_through_start_and_smoke(self):
         config = os.path.join(self.home, 'allrice40-dev/config/person-vm-host.json')
         write(config, '{}', 0o600)
+        write(os.path.join(self.initial_release, 'packages/contracts/dist/native-journal-contract.js'),
+              'export const NATIVE_JOURNAL_CONTRACT = { current: 1, readsFrom: 1 };\n')
         stubs, smoke = self.successful_deploy_stubs()
         stubs += r"""
             precheck() {
@@ -1154,16 +1159,28 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
             }
             take_lock() { echo lock >> "$TRACE"; }
             stop_both() { echo "stop:$1" >> "$TRACE"; RELEASE_STOP_ATTEMPTED=1; }
-            pre_migrate_snapshot() { echo snapshot >> "$TRACE"; }
+            pre_migrate_snapshot() { [ "$3" = 1 ] && echo snapshot >> "$TRACE"; }
             run_managed_resign() {
                 [ -f "$INFLIGHT/person-vm-resign.json" ] || return 99
                 [ ! -f "$WORKER_PLIST" ] || return 98
                 echo "resign:$1" >> "$TRACE"
                 if [ "$1" = rollback ]; then echo restored; fi
             }
+            verify_managed_resign_startup() {
+                [ "$(contract_row)" = row:1 ] || return 99
+                echo verify >> "$TRACE"
+                [ "$CASE" != verify ]
+            }
             start_both_on() {
                 echo "start:${1:0:8}" >> "$TRACE"
-                [ "$CASE" != startup ] || [ "${1:0:8}" = aaaaaaaa ]
+                [ "${1:0:8}" != aaaaaaaa ] || { [ "$(contract_row)" = row:1 ]; return; }
+                [ "$CASE" != startup-early ] || return 1
+                printf row:2 > "$CONTRACT_FILE"
+                [ "$CASE" != startup-late ]
+            }
+            resume_managed_resign_candidate() {
+                [ "$(contract_row)" = row:2 ] || return 99
+                echo forward >> "$TRACE"
             }
             deploy_smoke() {
                 [ -f "$INFLIGHT/person-vm-resign.json" ] || return 99
@@ -1175,23 +1192,26 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
         """
         trace = os.path.join(self.tmp, 'resign.trace')
         initial = ['resign-source', 'resign-plan', 'lock', 'stop:release',
-                   'snapshot', 'resign:apply', 'start:bbbbbbbb']
-        for failure in ('none', 'startup', 'smoke'):
+                   'snapshot', 'resign:apply', 'verify']
+        reverse = ['stop:resign-restore', 'resign:rollback', 'stopped', 'start:aaaaaaaa']
+        for failure, expected, rc in (
+            ('none', ['start:bbbbbbbb', 'smoke'], 0),
+            ('verify', ['stop:restore'] + reverse[1:], 4),
+            ('startup-early', ['start:bbbbbbbb'] + reverse, 1),
+            ('startup-late', ['start:bbbbbbbb', 'forward'], 1),
+            ('smoke', ['start:bbbbbbbb', 'smoke', 'forward'], 5),
+        ):
             with self.subTest(failure=failure):
+                self.remove_deploy_build()
                 self.seed_legacy_plists()
                 write(trace, '')
                 result = self.run_dd(stubs, FILES + ARCHIVED, CONTRACT='row:1',
                                      CANDIDATE=self.release(sha='b' * 40), SMOKE=smoke,
                                      ART='sha256:' + 'b' * 64, TRACE=trace, CASE=failure)
-                expected = initial[:]
-                if failure != 'startup':
-                    expected.append('smoke')
-                if failure != 'none':
-                    expected.extend(['stop:resign-restore', 'resign:rollback', 'stopped', 'start:aaaaaaaa'])
-                self.assertEqual(result.returncode, {'none': 0, 'startup': 1, 'smoke': 5}[failure],
-                                 result.stdout + result.stderr)
+                self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
                 with open(trace) as f:
-                    self.assertEqual(f.read().splitlines(), expected + (['unlock', 'unlock'] if failure == 'none' else ['unlock']))
+                    self.assertEqual(f.read().splitlines(),
+                                     initial + expected + (['unlock', 'unlock'] if failure == 'none' else ['unlock']))
                 self.assertFalse(os.path.exists(os.path.join(self.home, 'allrice40-dev/qa/deploy-inflight')))
                 self.remove_deploy_build()
 
@@ -1460,15 +1480,19 @@ if (process.platform !== 'darwin')
         seed = os.path.join(self.tmp, 'private-config-seed')
         write(seed, '{"private_fixture":"not logged"}', 0o600)
         os.makedirs(os.path.dirname(config))
-        for timing in ('absent', 'before build', 'during build'):
+        for timing in ('absent', 'before build', 'during build', 'isolated candidate'):
             with self.subTest(timing=timing):
                 build_stubs = stubs
+                extra = ''
                 if timing == 'before build':
                     write(config, '{"private_fixture":"not logged"}', 0o600)
                 elif timing == 'during build':
                     build_stubs += 'pnpm() { [ "$1" != install ] || cp -p "$CONFIG_SEED" "$CONFIG"; }; '
+                if timing == 'isolated candidate':
+                    write(config, '{}', 0o600)
+                    extra = ' --person-vm-config "$CONFIG_SEED"'
                 result = self.run_dd(
-                    build_stubs + 'deploy --skip-smoke',
+                    build_stubs + 'deploy --skip-smoke' + extra,
                     FILES + ARCHIVED, CONTRACT='row:1', CANDIDATE=candidate,
                     ART='sha256:' + 'c' * 64, SMOKE=smoke, IDENTITY_ARGS_FILE=identity_args,
                     CONFIG=config, CONFIG_SEED=seed,
@@ -1478,7 +1502,11 @@ if (process.platform !== 'darwin')
                     args = f.read().splitlines()
                 release = self.read_plist(self.live_plist('worker'))['WorkingDirectory']
                 expected = ['--root=' + release, '--release-sha=' + sha]
-                if timing != 'absent':
+                if timing == 'isolated candidate':
+                    expected.append('--person-vm-config=' + seed)
+                    with open(config) as f:
+                        self.assertEqual(f.read(), '{}')
+                elif timing != 'absent':
                     expected.append('--person-vm-config=' + config)
                     os.unlink(config)
                 self.assertEqual(args, expected)

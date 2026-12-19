@@ -1,7 +1,4 @@
-import {
-  scheduleDomain,
-  type ScheduleCatalogEntry,
-} from '@deepseek-ai/dsh-schedule';
+import { scheduleDomain } from '@deepseek-ai/dsh-schedule';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-schedule/remote';
 import { z } from 'zod';
 
@@ -16,20 +13,7 @@ const snapshot = z.strictObject({
   }),
 });
 
-/** Browser and wake surfaces are authorized for fixed Session tasks. */
-export function isFixedSessionSchedule<
-  T extends Pick<ScheduleCatalogEntry, 'target' | 'involvedSessionIds'>,
->(
-  row: T,
-): row is T & {
-  target: Extract<ScheduleCatalogEntry['target'], { kind: 'session' }>;
-} {
-  return (
-    row.target.kind === 'session' &&
-    row.involvedSessionIds.length === 1 &&
-    row.involvedSessionIds[0] === row.target.sessionId
-  );
-}
+export { isFixedSessionSchedule } from '../native-web/account-capabilities/schedule-wire.js';
 
 /** Native V2 owns validation and reads the retained V1 storage shape. */
 export function projectNativeScheduleSnapshot(document: unknown) {

@@ -59,6 +59,7 @@ import {
   AccountToolLeaseUnconfirmedError,
   createAccountDelegationToolFence,
   createAccountToolLeases,
+  prepareAccountTeamTools,
 } from './account-capabilities/team-lease.js';
 import {
   accountSubagentGrantRevoked,
@@ -6376,24 +6377,33 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
       agentOptions: { provider: 'fixture', model: 'model' },
     });
     try {
-      toolLeases.watch(owner.agent);
+      // Restore an enabled Team on a cold root. Hold the grant frame until
+      // admission is waiting and observe the first real provider request.
+      records.set(teamEpoch, { enabled: true, revision: 1 });
+      const first = (async () => {
+        await prepareAccountTeamTools(toolLeases, owner.agent, lifetime.signal);
+        owner.agent.send(
+          createUserMessage({
+            content: [{ type: 'text', text: '请委派团队处理任务。' }],
+            source: { kind: 'user' },
+          }),
+          'next-turn',
+          true,
+        );
+        await owner.agent.whenIdle();
+      })();
+      await leaseOpened.promise;
+      expect(ant.mountGrant(owner.agent)).toBeUndefined();
+      expect(outboundRequests).toEqual([]);
       await pushLease({
         team: activeTeamEpoch,
         subagent: activeSubagentEpoch,
         delegationActive: false,
       });
-      await ant.set(id, { enabled: true, revision: 0 }, teamEpoch);
-
-      // Turn 1: human turn establishing Team + Subagent + Memory tools.
-      owner.agent.send(
-        createUserMessage({
-          content: [{ type: 'text', text: '请委派团队处理任务。' }],
-          source: { kind: 'user' },
-        }),
-        'next-turn',
-        true,
+      await first;
+      expect(outboundRequests[0]?.tools?.map(({ name }) => name)).toContain(
+        DEntryDelegationToolName,
       );
-      await owner.agent.whenIdle();
       const afterTurn1Seq = owner.agent.session.seq;
       const turn1HeaderNames = (
         owner.agent.session.requestHeader()?.tools ?? []

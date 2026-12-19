@@ -3448,6 +3448,11 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
   let steerFallsIntoNextTurn = false;
   let imageSupported = true;
   let stagedReceipts = new Set<string>(['receipt-ok']);
+  const fileRef = {
+    attachmentId: 'sha256:' + 'a'.repeat(64),
+    name: 'doc.pdf',
+    bytes: 128,
+  };
   const nextStep: Array<{ id: string; source: unknown }> = [];
   const nextTurn: Array<{ id: string; source: unknown }> = [];
   const events: SessionEvent[] = [
@@ -3484,6 +3489,7 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
       return currentStatus;
     },
     options: { preset: binding.preset.agentPreset },
+    model: { current: () => ({ provider: 'openai-codex', model: 'gpt-5' }) },
     session,
     inbox: {
       nextStep,
@@ -3596,12 +3602,13 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
       workspaceRegistry: { archivedSessionIds: [], list: () => [] },
       attachments: {
         publish() {},
+        imageLimits: { mediaTypes: ['image/png'] },
         admitPromptContent: async (parts: unknown[]) => parts,
       },
       fileUploads: {
         resolve: (_agent: unknown, receipt: string) =>
           stagedReceipts.has(receipt)
-            ? { attachmentId: `att-${receipt}`, name: 'doc.pdf', bytes: 128 }
+            ? { type: 'file', attachment: fileRef }
             : undefined,
         bindPrompt: () => ({
           commit() {},
@@ -3682,6 +3689,10 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
     });
     expect(nextStep).toHaveLength(1);
     expect(nextStep[0]).toMatchObject({
+      content: [
+        { type: 'text', text: '先跳过第二章' },
+        { type: 'file', attachment: fileRef },
+      ],
       source: {
         principal: { scopeId: scope1, steerTargetMessageId: rootOccurrence.id },
       },

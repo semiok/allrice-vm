@@ -9,6 +9,7 @@ import {
 } from './d-entry.ts';
 import { EmployeeAccentColorSchema } from './employee-colors.ts';
 import { UuidSchema } from './common.ts';
+import { ImageMediaTypeSchema } from './storage.ts';
 import { DEntryAccountWorkbenchRootSchema } from './d-entry-employee-session.ts';
 import {
   DEntryDraftModelSchema,
@@ -181,7 +182,11 @@ export const accountAttachmentMaxBytes = 50 * 1024 * 1024;
 export const accountAttachmentQuerySchema = z.strictObject({
   sessionId: z.string().min(1).max(256),
   name: z.string().max(255).optional(),
+  mediaType: ImageMediaTypeSchema.optional(),
 });
+export type AccountAttachmentQuery = z.infer<
+  typeof accountAttachmentQuerySchema
+>;
 
 const accountUnaryMaxEnvelopeBytes = 1024 * 1024;
 export const accountPromptImageBytes = 5 * 1024 * 1024;

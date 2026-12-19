@@ -76,3 +76,19 @@ any later publication behind the existing owner's review and release process.
 
 See the [OCI image manifest specification](https://github.com/opencontainers/image-spec/blob/v1.1.1/manifest.md)
 for the image layout descriptor and digest semantics.
+
+## Managed cross-generation release
+
+Stage the candidate Host configuration at a separate private absolute path
+and pass it with `deploy-dev --resign-retained-person-vms --person-vm-config`.
+The release keeps the original Host configuration sealed with the previous
+release. The managed switch snapshots PostgreSQL and the service state while
+stopped, verifies the target image and runtime disk, and validates the
+candidate Worker and Web entrypoints before starting producers.
+
+If validation fails while the journal high-water is still 1, the stopped
+switch can restore the previous system image and Node 22 launcher using the
+saved seal. Once the Worker records high-water 2, recovery resumes the sealed
+Node 24 release. A failed write-producing smoke remains a release failure.
+Its recovery preserves the current disk and PostgreSQL data with the new
+journal contract.

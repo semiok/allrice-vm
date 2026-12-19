@@ -1768,11 +1768,7 @@ export async function openNativeWebOwner(input: {
        * Join old scoped invocations before sampling work for replacement. */
       uploadAccountAttachment(
         secret: string,
-        request: {
-          sessionId: string;
-          operationId: string;
-          name?: string | undefined;
-        },
+        request: Parameters<typeof transport.uploadAccountAttachment>[1],
         bytes: Parameters<typeof transport.uploadAccountAttachment>[2],
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,

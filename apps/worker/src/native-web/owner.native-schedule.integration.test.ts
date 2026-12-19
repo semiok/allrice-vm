@@ -79,8 +79,10 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     const ctx = new Context();
     cleanup.push(async () => ctx.fiber.dispose());
     const nativeSessionId = SessionId(randomUUID());
+    const otherSessionId = SessionId(randomUUID());
     const lifetime = new AbortController();
     const session = await createDetachedFixtureSession(nativeSessionId);
+    const otherSession = await createDetachedFixtureSession(otherSessionId);
     const agent = {
       id: nativeSessionId,
       options: {},
@@ -95,8 +97,19 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     const queued = deferredPromptFact<void>();
     const tasks = new Map<string, object>();
     let puts = 0;
+    const agents = new Map([
+      [nativeSessionId, agent],
+      [
+        otherSessionId,
+        {
+          id: otherSessionId,
+          status: 'idle',
+          session: otherSession,
+        } as unknown as Agent,
+      ],
+    ]);
     ctx.provide('agents', {
-      get: (id: string) => (id === nativeSessionId ? agent : undefined),
+      get: (id: SessionId) => agents.get(id),
       withoutInitiator: (work: () => Promise<void>) => work(),
     } as unknown as Context['agents']);
     ctx.provide('sessions', {} as Context['sessions']);
@@ -133,9 +146,13 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     await ctx
       .plugin(modules.tools.get('@deepseek-ai/dsh-tool-schedule')!, {})
       .await();
-    const mutations = ['schedule_create', 'schedule_edit'];
+    const toolsAvailable = [
+      'schedule_create',
+      'schedule_edit',
+      'schedule_list',
+    ];
     const admitted = new Map(
-      mutations.map((name) => [name, ctx.tools.get(name)!]),
+      toolsAvailable.map((name) => [name, ctx.tools.get(name)!]),
     );
     const binding: DEntryEmployeeSessionBinding = {
       organizationId: randomUUID(),
@@ -167,6 +184,7 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     let discarded = 0;
     installAccountEmployeeToolGuard(ctx, {
       admitted: () => admitted,
+      scheduleList: modules.scheduleList,
       delegationDepthOf: () => 0,
       current: new AsyncLocalStorage(),
       lifetime: lifetime.signal,
@@ -200,7 +218,7 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
       signal: lifetime.signal,
     });
     expect(tools.map(({ name }) => name)).toEqual(
-      expect.arrayContaining(mutations),
+      expect.arrayContaining(toolsAvailable),
     );
     const request = {
       title: 'Earlier reminder',
@@ -302,6 +320,65 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     expect(await ctx.schedule.catalog()).toEqual([
       expect.objectContaining({ id: (await previous).id }),
     ]);
+
+    if (kind === 'goal') return;
+    const foreign = await ctx.schedule.create({
+      title: 'Other root reminder',
+      prompt: 'Other root private prompt',
+      timing: { kind: 'rrule', rrule: request.rrule },
+      target: { kind: 'session', sessionId: otherSessionId },
+    });
+    const own = await previous;
+    for (const offset of [0, 1]) {
+      const result = await executeNativeTool(ctx.tools, {
+        name: 'schedule_list',
+        agent,
+        callId: randomUUID() as ToolExecutionInput['callId'],
+        arguments: { limit: 1, offset },
+        signal: lifetime.signal,
+      });
+      expect(result).toMatchObject({
+        value: {
+          items: offset === 0 ? [expect.objectContaining({ id: own.id })] : [],
+          shown: 1 - offset,
+          total: 1,
+          limit: 1,
+          offset,
+        },
+      });
+      expect(JSON.stringify(result)).not.toContain(foreign.id);
+      expect(JSON.stringify(result)).not.toContain(otherSessionId);
+    }
+    for (const action of ['update', 'delete'] as const) {
+      const editId = randomUUID() as ToolExecutionInput['callId'];
+      const args = {
+        id: foreign.id,
+        action,
+        ...(action === 'update' && { title: 'Denied' }),
+      };
+      publish(
+        session.append('tool/call', {
+          turn: 1,
+          step: 1,
+          name: 'schedule_edit',
+          callId: editId,
+          arguments: JSON.stringify(args),
+        }),
+      );
+      await expect(
+        executeNativeTool(ctx.tools, {
+          name: 'schedule_edit',
+          agent,
+          callId: editId,
+          arguments: args,
+          signal: lifetime.signal,
+        }),
+      ).resolves.toMatchObject({
+        value: { id: foreign.id, code: 'schedule_not_found' },
+      });
+      expect(puts).toBe(2);
+      expect(await ctx.schedule.view({ id: foreign.id })).toEqual(foreign);
+    }
   },
 );
 

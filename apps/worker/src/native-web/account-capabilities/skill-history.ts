@@ -100,6 +100,11 @@ export type AppendSkillHistory = (session: Session, record: Proof) => void;
 export const skillContentDigest = (value: unknown) =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+export const skillScheduleCatalogDigest = (
+  sessionId: string,
+  content: unknown,
+) => skillContentDigest(['schedule-session-catalog-v1', sessionId, content]);
+
 export function skillHistorySource(
   name: string,
   revision: string,
@@ -689,6 +694,22 @@ function indexSkillHistory(
             : undefined;
         const catalogReceipt = catalogReceipts.get(message.toolCallId);
         catalogReceipts.delete(message.toolCallId);
+        const contentDigest =
+          catalogReceipt && skillContentDigest(message.content);
+        const catalogVerified =
+          catalogReceipt &&
+          (catalogTool === 'schedule_list' || catalogTool === 'schedule_edit'
+            ? sessionId !== undefined &&
+              (catalogReceipt.digest ===
+                skillScheduleCatalogDigest(sessionId, message.content) ||
+                // Old DSH returned a session-scoped list as a JSON array.
+                (catalogTool === 'schedule_list' &&
+                  catalogReceipt.replaySession === sessionId &&
+                  catalogReceipt.digest === contentDigest &&
+                  message.content.length === 1 &&
+                  message.content[0]?.type === 'text' &&
+                  message.content[0].text.trimStart().startsWith('[')))
+            : catalogReceipt.digest === contentDigest);
         const sequence =
           event.sourceEventSeqs?.length === 1
             ? event.sourceEventSeqs[0]
@@ -741,11 +762,12 @@ function indexSkillHistory(
           !message.isError &&
           sessionId &&
           catalogReceipt?.replaySession === sessionId &&
-          catalogReceipt.digest === skillContentDigest(message.content)
+          catalogVerified &&
+          contentDigest
         )
           replayableSchedules.set(message.id, {
             assistantId: nativeCall.assistantId,
-            digest: catalogReceipt.digest,
+            digest: contentDigest,
           });
         const fixedDenial =
           message.isError &&
@@ -754,10 +776,7 @@ function indexSkillHistory(
           message.content[0].text ===
             'Error: ' + accountEmployeeToolUnavailable;
         const unprovenCatalog =
-          catalogTool &&
-          !correction &&
-          !fixedDenial &&
-          catalogReceipt?.digest !== skillContentDigest(message.content);
+          catalogTool && !correction && !fixedDenial && !catalogVerified;
         const skillSources =
           name || (resource && !message.isError)
             ? [

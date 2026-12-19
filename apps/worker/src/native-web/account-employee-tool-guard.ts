@@ -126,6 +126,8 @@ import {
   keepsAccountScheduleTarget,
   installAccountScheduleToolAuthority,
   isScheduleMutation,
+  usesAccountScheduleDefinition,
+  type ScheduleListFormat,
   type AccountEmployeeWriteObservation,
 } from './account-capabilities/schedule-policy.js';
 import {
@@ -230,6 +232,7 @@ export function installAccountEmployeeToolGuard(
     skillLoads?: ReturnType<typeof installSkillLoadGuard>;
     shellInputError?: typeof HarnessError;
     writes?: AccountEmployeeWriteObservation;
+    scheduleList?: ScheduleListFormat;
   } & AssemblyReads,
 ) {
   const failures =
@@ -246,10 +249,12 @@ export function installAccountEmployeeToolGuard(
             finish: writes.finish,
           },
           options.readToolTurn,
+          options.scheduleList,
         )
       : undefined;
   function managedDefinition(agent: Agent, name: string) {
-    return scheduleDefinition && isScheduleMutation(name)
+    return scheduleDefinition &&
+      usesAccountScheduleDefinition(name, options?.scheduleList)
       ? scheduleDefinition(agent, name)
       : options?.admitted().get(name);
   }
@@ -1143,6 +1148,17 @@ export function installAccountEmployeeToolGuard(
         options.antCollab?.permitsTurnTools?.(agent, grant.epoch) !== false
           ? grant.definitions
           : undefined;
+      const step = context.toolStep;
+      if (
+        humanTools &&
+        team &&
+        step &&
+        step.agent === agent &&
+        [...team.values()].some(
+          (definition) => !step.declarations.includes(definition),
+        )
+      )
+        throw new AccountToolLeaseUnconfirmedError();
       const declared =
         context.toolStep?.agent === agent
           ? context.toolStep.declarations
@@ -3166,6 +3182,7 @@ export async function installAccountEmployeeTools(
     writes: input.writes,
     skillLoads,
     shellInputError: input.modules.HarnessError,
+    scheduleList: input.modules.scheduleList,
   });
   await ctx.plugin(
     createAccountShellExecutor(

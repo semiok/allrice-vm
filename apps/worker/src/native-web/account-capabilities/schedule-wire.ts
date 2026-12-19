@@ -1,3 +1,20 @@
+import type { ScheduleCatalogEntry } from '@deepseek-ai/dsh-schedule';
+
+/** Account schedule readers and writers use fixed Session tasks. */
+export function isFixedSessionSchedule<
+  T extends Pick<ScheduleCatalogEntry, 'target' | 'involvedSessionIds'>,
+>(
+  row: T,
+): row is T & {
+  target: Extract<ScheduleCatalogEntry['target'], { kind: 'session' }>;
+} {
+  return (
+    row.target.kind === 'session' &&
+    row.involvedSessionIds.length === 1 &&
+    row.involvedSessionIds[0] === row.target.sessionId
+  );
+}
+
 export const accountScheduleRegistrationMs = 3_000;
 export const accountScheduleRegistrationHeader =
   'x-allrice-schedule-registration-ms';

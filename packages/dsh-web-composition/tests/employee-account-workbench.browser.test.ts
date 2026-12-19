@@ -3546,12 +3546,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     signal: AbortSignal,
                   ) {
                     signal.throwIfAborted();
-                    if (id !== roots[0]!.nativeSessionId)
+                    if (
+                      id !== roots[0]!.nativeSessionId &&
+                      !explicitCreates.some(
+                        (root) => root.nativeSessionId === id,
+                      )
+                    )
                       throw Error('Unexpected fixture upload root');
                   },
                   async uploadAttachment(
                     _login: typeof context,
-                    { sessionId, name }: { sessionId: string; name?: string },
+                    {
+                      sessionId,
+                      name,
+                      mediaType,
+                    }: {
+                      sessionId: string;
+                      name?: string;
+                      mediaType?: string;
+                    },
                     data: (intake: AbortSignal) => AsyncIterable<Uint8Array>,
                     signal: AbortSignal,
                   ) {
@@ -3564,6 +3577,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                     url.searchParams.set('sessionId', sessionId);
                     if (name !== undefined) url.searchParams.set('name', name);
+                    if (mediaType !== undefined)
+                      url.searchParams.set('mediaType', mediaType);
                     const reply = await page.request.post(url.toString(), {
                       headers: {
                         'content-type': 'application/octet-stream',
@@ -11074,6 +11089,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 )
                 .toBe(true);
               await local.getByRole('textbox').fill(text);
+              await local.locator('input[type="file"]').setInputFiles({
+                name: 'cold-first.png',
+                mimeType: 'image/png',
+                buffer: Buffer.from(
+                  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+                  'base64',
+                ),
+              });
               await local.getByRole('button', { name: '发送消息' }).click();
               const recheck = local.getByRole('button', {
                 name: '核对状态',
@@ -11115,7 +11138,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   return;
                 }
                 nativePrompts++;
-                expect(request.content).toEqual([{ type: 'text', text }]);
+                expect(request.content).toEqual([
+                  { type: 'text', text },
+                  { type: 'file', receiptId: expect.any(String) },
+                ]);
                 expect(body).not.toHaveProperty('draftTeam');
                 expect(retiredTeamRequests).toEqual([]);
                 expect(teamAccessRoots).not.toContain(
@@ -11137,6 +11163,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               };
               await page.route(teamRpcUrl, holdFirst);
               try {
+                const staged = page.waitForResponse((reply) => {
+                  const url = new URL(reply.url());
+                  return (
+                    url.pathname === '/api/v1/d-entry/account/attachment' &&
+                    url.searchParams.get('sessionId') ===
+                      recovered.nativeSessionId &&
+                    url.searchParams.get('mediaType') === 'image/png'
+                  );
+                });
                 await page.evaluate(() => {
                   Object.defineProperty(document, 'visibilityState', {
                     value: 'hidden',
@@ -11170,6 +11205,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     { cause },
                   );
                 });
+                const upload = await staged;
+                expect(upload.status()).toBe(200);
+                const imageReceipt = await upload.json();
+                expect(imageReceipt).toMatchObject({
+                  ok: true,
+                  value: {
+                    image: { mediaType: 'image/png', width: 1, height: 1 },
+                  },
+                });
+                expect(
+                  JSON.parse(heldPrompt.request().postDataJSON().envelope)
+                    .payload.args.request.content[1].receiptId,
+                ).toBe(imageReceipt.value.receiptId);
                 expect(await page.evaluate(() => document.hidden)).toBe(true);
                 await local
                   .locator('[data-allrice-draft-pending]')

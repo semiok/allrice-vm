@@ -828,16 +828,32 @@ it.skipIf(!cli)(
       );
       receipts.push(uploaded.value.receiptId);
     }
+    const stagedImage = await transport.uploadAccountAttachment(
+      '3'.repeat(64),
+      {
+        name: 'native-first.png',
+        mediaType: 'image/png',
+        sessionId: selected.sessionId,
+        operationId: randomUUID(),
+      },
+      async function* () {
+        yield Buffer.from(
+          'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+          'base64',
+        );
+      },
+      signal,
+    );
+    expect(stagedImage.value).toMatchObject({
+      image: { mediaType: 'image/png', width: 1, height: 1 },
+    });
+    receipts.push(stagedImage.value.receiptId);
     selected.refs = catalog.skills.find(
       ({ name }) => name === 'business-reconciliation',
     )!.requiredToolRefs;
     selected.offered = false;
     expectFiles = true;
-    await invoke(
-      randomUUID(),
-      receipts,
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
-    );
+    await invoke(randomUUID(), receipts);
     expect(readFiles).toBe(true);
     expectFiles = false;
 

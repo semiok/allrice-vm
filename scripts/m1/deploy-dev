@@ -6,6 +6,7 @@
 #                                                        build, check, switch, restart, smoke
 #              [--resign-retained-person-vms]            managed stopped DSH seal switch, with smoke
 #              [--require-person-vm-config]             refuse if the private Host file is missing
+#              [--person-vm-config <absolute-path>]      seal a separate private Host configuration
 #              [--person-vm-drain-socket=/private/…/owner]  current Worker socket; pass an admin session on fd 3
 #   deploy-dev --release-manager --rollback [<release-dir>]   back to the release before the current one
 #   deploy-dev --release-manager --recover                    restore after a deploy that could not finish
@@ -29,13 +30,14 @@
 #    .env and both launchd files into qa/pre-migrate/<release>/ (newest two kept; restore:
 #    docs/runbooks/m1-database.md); `pnpm db:prepare` (migrate, sync platform content,
 #    verify); point launchd at the new release; start Worker then Web and confirm both
-#    report the new source SHA.
+#    report the new source SHA. Managed resign always snapshots and verifies
+#    both candidate entrypoints before opening the journal writer.
 #    The previous launchd files are saved in qa/deploy-inflight/ first. However this run
 #    ends before success (a failed step, set -e, INT/TERM/HUP) it checks migration and
 #    journal compatibility, puts them back, then restarts both services and checks the previous
-#    version. If killed outright, `--recover` does the same. Committed migrations are
-#    never reverted: an incompatible previous version stays stopped, with the saved
-#    files retained for snapshot recovery or a forward fix.
+#    version. If killed outright, `--recover` does the same. Managed resign
+#    resumes the sealed candidate once the journal high-water excludes the
+#    previous release. Committed migrations and journal fences are monotonic.
 # 4. The managed switch keeps the deploy lock and rollback state through smoke.
 #    Ordinary deploys run smoke after releasing the lock.
 set -euo pipefail
@@ -124,6 +126,26 @@ preflight_smoke() { # staged release, sha, result directory
   "$node_bin/node" "$BIN/smoke-test.mjs" --preflight \
     --creds "$STATE/smoke-cred.json" --release-root "$release" \
     --expect-sha "$sha" --out "$out"
+}
+
+verify_managed_resign_startup() { # release, sha, sealed native artifact
+  local rel=$1 sha=$2 art=$3 role directory entry node_bin output
+  node_bin=$(release_node_bin "$rel") || return 1
+  for role in worker web; do
+    directory=$rel
+    entry=apps/worker/dist/index.js
+    if [ "$role" = web ]; then directory=$rel/apps/web; entry=server.mjs; fi
+    if ! output=$(cd "$directory" && "$BIN/with-env" "$role" env \
+        PATH="$node_bin:$SYSTEM_PATH" ALLRICE_RELEASE_SHA="$sha" \
+        ALLRICE_DSH_NATIVE_ARTIFACT_ID="$art" \
+        ALLRICE_DSH_CORDIS_CONFIG="$rel/apps/worker/dsh/allrice-restricted.cordis.yml" \
+        "$node_bin/node" "$entry" --verify-managed-resign-startup 2>>"$BLOG"); then
+      printf '%s\n' "$output" >> "$BLOG"
+      return 1
+    fi
+    printf '%s\n' "$output" >> "$BLOG"
+    grep -Fxq "verified-managed-resign $role $sha" <<<"$output" || return 1
+  done
 }
 
 deploy_smoke() { # release, sha, evidence directory
@@ -492,6 +514,9 @@ snapshot() ( # name -> 0 when $SNAPSHOTS/<name> is complete
   "$BIN/with-env" worker env PATH="$PATH" sh -c 'pg_dump -Fp --no-owner --no-privileges "$DATABASE_URL"' | gzip -6 > "$dir.tmp/allrice40_dev.sql.gz" || exit 1
   for d in $M1_DEV_BACKUP_DIRS; do [ ! -e "$L/$d" ] || cp -c -pR "$L/$d" "$dir.tmp/$d" || exit 1; done
   cp -p "$HOME/allrice40-dev/.env" "$dir.tmp/env" && cp -p "$(dev_plist web)" "$dir.tmp/web.plist" && cp -p "$(dev_plist worker)" "$dir.tmp/worker.plist" || exit 1
+  [ -s "$dir.tmp/allrice40_dev.sql.gz" ] && gzip -t "$dir.tmp/allrice40_dev.sql.gz" &&
+    cmp -s "$(dev_plist web)" "$dir.tmp/web.plist" &&
+    cmp -s "$(dev_plist worker)" "$dir.tmp/worker.plist" || exit 1
   mv "$dir.tmp" "$dir" || exit 1
   # Pruning is best effort: the new snapshot is complete either way.
   ls -1d "$SNAPSHOTS"/2*/ | grep -v '\.tmp/$' | sort -r | tail -n +$((KEEP_SNAPSHOTS + 1)) \
@@ -644,9 +669,38 @@ resume_restored_web() { # preserve the already running original Worker
   esac
   wait_ready "http://127.0.0.1:$(web_port)/api/health/ready" "$sha" 120 web "$rel"
 }
-# Put the saved launchd files back, restart both and check they are healthy on the
-# previous SHA. Every step is checked: on any failure the saved files stay for a person.
+# After the journal fence is committed, resume the sealed candidate on its own
+# plists. A live exact Worker stays in custody even when the full smoke fails.
+resume_managed_resign_candidate() {
+  local target rel sha art state
+  target=$("$M1_PY" -c 'import json,re,sys
+d=json.load(open(sys.argv[1]))
+assert d["root"].startswith("/") and re.fullmatch("[0-9a-f]{40}",d["sha"])
+assert re.fullmatch("sha256:[0-9a-f]{64}",d["artifactId"])
+print(d["root"],d["sha"],d["artifactId"],sep="\n")' "$INFLIGHT/person-vm-resign.json") || return 1
+  { IFS= read -r rel && IFS= read -r sha && IFS= read -r art; } <<<"$target" || return 1
+  [ "$(release_of "$WORKER_PLIST")" = "$rel" ] &&
+    [ "$(penv "$WORKER_PLIST" ALLRICE_DSH_NATIVE_ARTIFACT_ID)" = "$art" ] &&
+    recovery_pair "$WEB_PLIST" "$WORKER_PLIST" "$sha" &&
+    dev_release_config "$rel" "$sha" &&
+    check_migrations_known "$rel" && check_contract_known "$rel" || return 1
+  state=$(job_state "$WORKER_LABEL" "$WORKER_PLIST" "$rel") || return 1
+  case "$state" in
+    gone) start_job "$WORKER_LABEL" "$WORKER_PLIST" || return 1 ;;
+    loaded) "$M1_LAUNCHCTL" kickstart "gui/$M1_UID/$WORKER_LABEL" || return 1 ;;
+    running\ *) ;;
+    *) return 1 ;;
+  esac
+  wait_ready "http://127.0.0.1:$(worker_port)/health/ready" "$sha" 180 worker "$rel" &&
+    resume_restored_web "$sha" "$rel" || return 1
+  log_deploy kind managed-resign-forward toRelease "$rel" toSha "$sha" toArtifact "$art" log "$BLOG"
+  say "candidate ${sha:0:8} is healthy after journal activation"
+}
+
+# Put the saved launchd files back while compatible. Preserve the recovery
+# evidence whenever an exact service target cannot be brought up.
 restore() {
+  RECOVERY_TARGET=previous
   local prev; prev=$(sed -n 2p "$INFLIGHT/state" 2>/dev/null) && [ -n "$prev" ] || { say "no saved previous version to restore"; return 1; }
   local why rel phase; rel=$(release_of "$INFLIGHT/worker.plist") || return 1
   phase=$(sed -n 1p "$INFLIGHT/state") || return 1
@@ -664,6 +718,17 @@ print(op)' "$INFLIGHT/person-vm-resign.json" "$rel" "$prev") || return 1
     fi
   fi
   recovery_pair "$INFLIGHT/web.plist" "$INFLIGHT/worker.plist" "$prev" && dev_plist_pair || return 1
+  if [ "$managed" = 1 ] && [ "$phase" = resign-writer ]; then
+    local compatibility=0
+    why=$(check_contract_known "$rel") || compatibility=$?
+    if [ "$compatibility" = 2 ]; then
+      RECOVERY_TARGET=candidate
+      say "$why. Recovering the active journal generation."
+      resume_managed_resign_candidate
+      return
+    fi
+    [ "$compatibility" = 0 ] || { say "$why"; return 1; }
+  fi
   say "restoring the previous version ${prev:0:8}"
   local mode=release need_wake=no process proof
   if ! verify_no_committed_vm_wakes; then need_wake=yes; fi
@@ -769,7 +834,9 @@ on_exit() { # rc
       rm -rf -- "$INFLIGHT"
       INFLIGHT_MINE=""
     elif restore; then
-      log_deploy kind failed phase "$phase" reason "${FAIL_REASON:-exit $rc}" restored yes log "$BLOG" || true
+      local restored=yes
+      if [ "${RECOVERY_TARGET:-previous}" = candidate ]; then restored=forward; fi
+      log_deploy kind failed phase "$phase" reason "${FAIL_REASON:-exit $rc}" restored "$restored" log "$BLOG" || true
       inflight_end
     else
       log_deploy kind failed phase "$phase" reason "${FAIL_REASON:-exit $rc}" restored no log "$BLOG" || true
@@ -964,8 +1031,10 @@ recover() {
   take_lock || die "deploy lock is held; $("$BIN/deploy-lock" status)" 3
   [ -f "$INFLIGHT/state" ] || die "nothing to recover (no unfinished deploy recorded)"
   local phase; phase=$(sed -n 1p "$INFLIGHT/state")
-  restore || die "recovery did not bring the previous version back; see above"
-  log_deploy kind recover phase "$phase" restored yes
+  restore || die "recovery did not bring a compatible release back; see above"
+  local restored=yes
+  if [ "${RECOVERY_TARGET:-previous}" = candidate ]; then restored=forward; fi
+  log_deploy kind recover phase "$phase" restored "$restored"
   inflight_end
   say "recovered"
 }
@@ -1023,13 +1092,24 @@ contract_row() { # "row:<highWater>", "row:invalid <value>" when it is not a JSO
   dev_sql "select 'row:' || $CONTRACT_HW from allrice_runtime_metadata where key='dsh-journal-contract'"
 }
 CONTRACT_HW="case when jsonb_typeof(value->'highWater') = 'number' then value->>'highWater' else 'invalid ' || value::text end"
-check_contract_known() { # release -> 0; prints why and exits 2 when it predates the contract reached, 1 when unreadable
-  local row hw
+check_contract_known() { # release -> 2 when incompatible, 1 when unverifiable
+  local row hw bounds current reads_from
   row=$(contract_row) || { echo "cannot read the journal contract high water"; return 1; }
-  hw=${row#row:}; [ -n "$row" ] || hw=1 # no row yet: every journal is contract 1
+  hw=${row#row:}; [ -n "$row" ] || hw=1
   [[ "$hw" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "unreadable journal contract row: ${hw:0:120}"; return 1; }
-  [ "$hw" -le 1 ] || [ -f "$1/packages/database/dist/native-journal-contract-store.js" ] \
-    || { echo "the journals reach contract $hw and $(basename "$1") predates the journal contract (no native-journal-contract-store.js)"; return 2; }
+  if [ ! -f "$1/packages/database/dist/native-journal-contract-store.js" ]; then
+    [ "$hw" -le 1 ] && return 0
+    echo "the journals reach contract $hw and $(basename "$1") predates the journal contract (no native-journal-contract-store.js)"
+    return 2
+  fi
+  bounds=$(sed -nE 's/^export const NATIVE_JOURNAL_CONTRACT = \{ current: ([1-9][0-9]{0,8}), readsFrom: ([1-9][0-9]{0,8}) \};$/\1 \2/p' "$1/packages/contracts/dist/native-journal-contract.js") ||
+    { echo "cannot read the release journal contract"; return 1; }
+  [[ "$bounds" =~ ^[1-9][0-9]{0,8}\ [1-9][0-9]{0,8}$ ]] ||
+    { echo "unreadable release journal contract"; return 1; }
+  read -r current reads_from <<<"$bounds"
+  [ "$reads_from" -le "$current" ] || { echo "invalid release journal contract"; return 1; }
+  [ "$reads_from" -le "$hw" ] && [ "$hw" -le "$current" ] ||
+    { echo "release $(basename "$1") reads journal contracts $reads_from-$current; database high water is $hw"; return 2; }
 }
 # With both services stopped and before db:prepare: snapshot when migrations are pending
 # (they may be one-way) or when forced.
@@ -1093,9 +1173,11 @@ rollback() { # [release-dir]
 }
 
 person_vm_config_arg() {
-  "$M1_PY" - "$HOME/allrice40-dev/config/person-vm-host.json" "$1" <<'PY'
+  "$M1_PY" - "${2:-$HOME/allrice40-dev/config/person-vm-host.json}" "$1" <<'PY'
 import os, stat, sys
 path, required = sys.argv[1:]
+if not os.path.isabs(path):
+    sys.exit('person VM host configuration requires an absolute path')
 try:
     entry = os.lstat(path)
 except FileNotFoundError:
@@ -1113,18 +1195,19 @@ PY
 }
 
 deploy() {
-  local ref=origin/main force=0 smoke=1 snap=0 require_vm_config=0 resign=0
+  local ref=origin/main force=0 smoke=1 snap=0 require_vm_config=0 resign=0 vm_config=""
   while [ $# -gt 0 ]; do case "$1" in
     --ref) ref=${2:?}; shift 2 ;; --force) force=1; shift ;; --skip-smoke) smoke=0; shift ;;
     --force-snapshot) snap=1; shift ;;
     --require-person-vm-config) require_vm_config=1; shift ;;
+    --person-vm-config) vm_config=${2:?}; require_vm_config=1; shift 2 ;;
     --resign-retained-person-vms) resign=1; require_vm_config=1; shift ;;
     *) die "unknown option $1" 2 ;; esac; done
   if [ "$resign" = 1 ] && [ "$smoke" != 1 ]; then
     die "a managed Person VM switch requires release smoke" 2
   fi
   local vm_config_arg
-  vm_config_arg=$(person_vm_config_arg "$require_vm_config") || die "person VM host configuration check failed. Dev untouched." 2
+  vm_config_arg=$(person_vm_config_arg "$require_vm_config" "$vm_config") || die "person VM host configuration check failed. Dev untouched." 2
   if [ -n "$vm_config_arg" ]; then require_vm_config=1; fi
   local t0; t0=$(date +%s)
   ! lock_held "$LOCK" || die "a deploy is in progress ($("$BIN/deploy-lock" status)); stop and retry later" 3
@@ -1155,7 +1238,7 @@ deploy() {
     || { log_deploy kind failed phase artifact sha "$sha" log "$BLOG"; die "native artifact preparation failed; see $BLOG (Dev untouched)"; }
   # The operator may supply the file while the build runs. Refuse if a
   # previously selected file disappears instead of sealing without it.
-  vm_config_arg=$(person_vm_config_arg "$require_vm_config") \
+  vm_config_arg=$(person_vm_config_arg "$require_vm_config" "$vm_config") \
     || { log_deploy kind failed phase identity sha "$sha" log "$BLOG"; die "person VM host configuration check failed. Dev untouched." 2; }
   ( cd "$rel" || exit 1
     set -- --root="$rel" --release-sha="$sha"
@@ -1201,7 +1284,7 @@ deploy() {
   if [ "$resign" = 1 ]; then
     # Keep logins from loading the old launch agents during an interrupted seal switch.
     park_plists || die "could not park stopped launch agents"
-    pre_migrate_snapshot "$(basename "$rel")" "$pending" "$snap"
+    pre_migrate_snapshot "$(basename "$rel")" "$pending" 1
     record_managed_resign "$rel" "$sha" "$art" "$previous_generation" "$cur_rel" "$cur_sha" || die "could not save the VM switch transaction"
     inflight_phase resigning
     sync_resign_recovery_state || die "could not sync the VM switch transaction"
@@ -1215,7 +1298,17 @@ deploy() {
   say "db:prepare (migrate, sync platform content, verify)"
   ( cd "$rel" && "$BIN/with-env" worker env PATH="$node_bin:$SYSTEM_PATH" "$node_bin/pnpm" db:prepare ) >> "$BLOG" 2>&1 || die "db:prepare failed; see $BLOG"
   inflight_phase switching
+  if [ "$resign" = 1 ]; then
+    verify_managed_resign_startup "$rel" "$sha" "$art" ||
+      die "managed release startup verification failed before journal activation; see $BLOG" 4
+  fi
   activate_plists
+  if [ "$resign" = 1 ]; then
+    # The candidate may raise the monotonic journal fence as soon as its
+    # normal Worker starts. A later failure can only resume that generation.
+    inflight_phase resign-writer
+    sync_resign_recovery_state || die "could not sync the journal activation phase"
+  fi
   start_both_on "$sha" || die "${sha:0:8} did not become healthy"
   local downtime=$(( $(date +%s) - down_at ))
   if [ "$resign" = 1 ]; then
