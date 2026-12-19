@@ -339,6 +339,7 @@ for (const lane of ['legacy', 'account'] as const) {
         const inputs = JSON.parse(await readFile(sealInputs, 'utf8')) as {
           previous: PublishedGuest;
           candidate: PublishedGuest;
+          accountProbe: { path: string; sha256: string };
         };
         const original = await readSealedGuest(
           inputs.previous,
@@ -590,26 +591,31 @@ for (const lane of ['legacy', 'account'] as const) {
         let launchSeal: LaunchSeal | undefined;
         if (lane === 'account') {
           const artifacts = join(root, 'account-artifacts');
-          const probeDisk = join(root, 'probe.ext4');
           const empty = join(root, 'empty');
           await mkdir(empty);
-          await createExt4(probeDisk, empty);
-          const probe = await readFile(probeDisk);
-          const probeSha256 = hash(probe);
+          if (!inputs.accountProbe)
+            throw Error('The verified Account mount-probe volume is required');
+          const { sha256: probeSha256 } = inputs.accountProbe;
+          const probe = await readFile(inputs.accountProbe.path);
+          expect(hash(probe)).toBe(probeSha256);
           const probeParent = join(artifacts, '.mount-probe', probeSha256);
           await mkdir(probeParent, { recursive: true });
           await writeFile(join(probeParent, 'volume.ext4'), probe, {
             mode: 0o444,
           });
           const templatePath = join(artifacts, 'empty-work.ext4');
-          await writeFile(templatePath, probe, { mode: 0o444 });
+          await createExt4(templatePath, empty);
+          await chmod(templatePath, 0o444);
           const workPath = join(mount, 'work-4.1.ext4');
           await createExt4(workPath, join(captureRoot, 'work'));
           await chmod(workPath, 0o600);
           native.accountLaunch = {
             artifactRoot: artifacts,
             probeSha256,
-            workTemplate: { path: templatePath, sha256: probeSha256 },
+            workTemplate: {
+              path: templatePath,
+              sha256: hash(await readFile(templatePath)),
+            },
             imageProof: JSON.parse(
               await readFile(join(nativeTools!, 'image-proof.json'), 'utf8'),
             ),

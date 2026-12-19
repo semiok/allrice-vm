@@ -96,7 +96,7 @@ function ChildTaskText({ ctx, props }: { ctx: Context; props: UserText }) {
     address.childSessionId === sessionId &&
     identity?.mode === 'continuable' &&
     (row?.kind === 'user' || row?.kind === 'steering') &&
-    identity.seq < row.data.seq
+    identity.seq < row.anchorSeq
   ) {
     const { entries, hasMore } = binding.eventSource.getSnapshot();
     const prompt = entries.find(
@@ -107,7 +107,7 @@ function ChildTaskText({ ctx, props }: { ctx: Context; props: UserText }) {
     if (
       (!hasMore || (entries[0]?.event.seq ?? Infinity) <= identity.seq) &&
       prompt?.type === 'user/message' &&
-      prompt.seq === row.data.seq &&
+      prompt.seq === row.anchorSeq &&
       prompt.data.source.kind === 'user'
     ) {
       const content = prompt.data.content;

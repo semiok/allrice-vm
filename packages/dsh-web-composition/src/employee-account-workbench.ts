@@ -2669,6 +2669,11 @@ export function bindEmployeeAccountWorkbench(
             currentIntent() &&
             activeRoot();
           restoringComposer = Boolean(retained);
+          // Install the retry panel before releasing a failed startup open.
+          // RC.4 can otherwise remount the stock main view during the release
+          // and open the same failed history stream a second time.
+          if (recover && !localDraft && currentIntent())
+            native.layout.selectPanel(retryPanel);
           current.abort();
           if (retained) {
             const { workspaceId, employeeInstanceId, threadId } =
@@ -2695,8 +2700,6 @@ export function bindEmployeeAccountWorkbench(
               void confirmation.then(release, release);
             } else releaseComposer();
           }
-          if (recover && !localDraft && currentIntent())
-            native.layout.selectPanel(retryPanel);
           publish();
         };
         function waitForCatalog() {

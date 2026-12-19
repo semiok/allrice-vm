@@ -179,6 +179,14 @@ function Conversation({
     (listener) => session.subscribe(listener),
     () => session.getSnapshot(),
   );
+  const chat =
+    running && !removed
+      ? binding.ctx.get('uiConversation')?.binding(binding).target('chat')
+      : undefined;
+  const hasMessages = useSyncExternalStore(
+    (listener) => chat?.subscribe(listener) ?? (() => {}),
+    () => (chat?.getSnapshot()?.order.length ?? 0) > 0,
+  );
   const noProgressStop = useNoProgressStop(binding);
   if (removed) return <ConversationStatus>{withdrawnText}</ConversationStatus>;
   if (openState === 'error')
@@ -196,9 +204,7 @@ function Conversation({
           {noProgressStopText}
         </p>
       )}
-      {/* RC.4 materializes Chat nodes only while its view is mounted. The
-          authorized session state is available before mounting that view. */}
-      {running && blank ? (
+      {running && (blank || !hasMessages) ? (
         <ConversationStatus loading>
           同事正在处理，消息尚未到达。
         </ConversationStatus>
