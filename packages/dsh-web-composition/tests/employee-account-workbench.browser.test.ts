@@ -10916,6 +10916,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           // Use a real tool result and Turn tail before testing catalog edits.
           const turnRoot = pendingB;
           const turnTitle = '会话定时任务验收';
+          const beforeTurnCard = page.url();
           expect(
             await guestRpc('session/prompt', {
               request: {
@@ -10992,10 +10993,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await taskPane
               .getByRole('heading', { name: turnTitle, exact: true })
               .waitFor();
-            await page.evaluate(() =>
-              window.__a6Observed!.closeForegroundTabs(),
-            );
-            await backToSaved();
+            // A blank conversation leaves the sidebar when focus moves away.
+            // Return through its existing address with the task pane still open.
+            await navigateTo(beforeTurnCard);
+            await waitForFocusedRoot(created);
             await card.waitFor({ state: 'hidden' });
             expect(await taskPane.count()).toBe(0);
           } finally {
