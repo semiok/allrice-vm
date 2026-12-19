@@ -7,7 +7,11 @@ import type { LlmRetryEventData } from '@deepseek-ai/dsh-llm-retry';
 import type { SessionEvent, UserMessage } from '@deepseek-ai/dsh-session';
 import type { z as Zod } from 'zod';
 import { accountPromptAssemblySource } from '../account-system-prompt.js';
-import type { AccountPickerReceipt } from './model-wire.js';
+import {
+  accountModelReadFailureHeader,
+  accountModelResponseError,
+  type AccountPickerReceipt,
+} from './model-wire.js';
 import { isNativeTurnAdvisory } from './tool-disclosure.js';
 import {
   accountTurnBindingPending,
@@ -87,6 +91,30 @@ export const accountTurnBindingMismatch =
   'D_ENTRY_ACCOUNT_TURN_BINDING_MISMATCH';
 export class AccountTurnAdmissionError extends Error {}
 
+export async function readAccountTurnRefusal(
+  reply: Response,
+  z: typeof Zod,
+  selectingModel = false,
+) {
+  if (reply.status !== 403) return;
+  if (
+    selectingModel &&
+    reply.headers.get(accountModelReadFailureHeader) === 'denied'
+  ) {
+    const cause = accountModelResponseError(reply);
+    return new AccountTurnAdmissionError(cause.message, { cause });
+  }
+  const refusal = z
+    .object({ code: z.enum(['DENIED', 'STALE_BINDING']) })
+    .safeParse(await reply.json().catch(() => null));
+  if (refusal.success)
+    return new AccountTurnAdmissionError(
+      refusal.data.code === 'STALE_BINDING'
+        ? accountTurnBindingMismatch
+        : 'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+    );
+}
+
 export async function readAccountTurnClaimBinding(
   reply: Response,
   signal: AbortSignal,
@@ -101,16 +129,9 @@ export async function readAccountTurnClaimBinding(
       signal.throwIfAborted();
       if (!('status' in current)) return current.sessionBinding.binding;
     } else if (reply.status === 403) {
-      const denial = z
-        .object({ code: z.enum(['DENIED', 'STALE_BINDING']) })
-        .safeParse(await reply.json());
+      const denial = await readAccountTurnRefusal(reply, z);
       signal.throwIfAborted();
-      if (denial.success)
-        throw new AccountTurnAdmissionError(
-          denial.data.code === 'STALE_BINDING'
-            ? accountTurnBindingMismatch
-            : 'D_ENTRY_ACCOUNT_GUEST_REVOKED',
-        );
+      if (denial) throw denial;
     } else await reply.body?.cancel();
   } catch (error) {
     signal.throwIfAborted();
@@ -272,7 +293,8 @@ export function createGuestTurnContext(input: {
   async function readCurrentBinding(turn: Turn) {
     const current = await input.readLegacyBinding(turn.session.id, turn.active);
     assertTurn(turn);
-    if (!current) throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+    if (!current)
+      throw new AccountTurnAdmissionError('D_ENTRY_ACCOUNT_GUEST_REVOKED');
     input.assertBinding(turn.agent, current.binding);
     return current;
   }
@@ -747,7 +769,7 @@ export function createGuestTurnContext(input: {
               recoveredBinding.binding,
             )
           )
-            throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+            throw new AccountTurnAdmissionError(accountTurnBindingMismatch);
         }
       }
       const unconfirmed = receipt === accountTurnProtocolUnconfirmed;
@@ -756,15 +778,15 @@ export function createGuestTurnContext(input: {
           ? undefined
           : receipt;
       if (pushed && afterStep !== undefined) {
+        if (!value || (includePicker && (!value.picker || !value.modelRoute)))
+          throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
         if (
-          !value ||
-          (includePicker && (!value.picker || !value.modelRoute)) ||
           !isDeepStrictEqual(
             pushed.candidate.preparation.sessionBinding.binding,
             value.sessionBinding.binding,
           )
         )
-          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+          throw new AccountTurnAdmissionError(accountTurnBindingMismatch);
         pushed.next = { afterStep, caller: signal, value };
       }
       legacyTurns.delete(signal);

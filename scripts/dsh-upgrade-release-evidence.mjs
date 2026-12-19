@@ -6,8 +6,10 @@ import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   digestCaptureFile as digest,
   u4BaselineHead as baselineHead,
+  u4ProfileArtifactIdentity,
   u4ProfileInstallation,
   u4SourceIdentity,
+  verifyU4WorkerStage,
 } from './dsh-upgrade-capture-identity.mjs';
 import { source as guestSource } from './person-vm-image/verify.mjs';
 
@@ -32,6 +34,11 @@ const profileNames = [
 ];
 const nativeModelHeader = (name) =>
   name.startsWith('x-') || name === 'authorization';
+const u4ModelPurposes = new Set([
+  'employee-turn',
+  'session-title',
+  'compaction',
+]);
 const compare = (left, right, message) =>
   assert.deepEqual(left, right, message);
 
@@ -48,9 +55,11 @@ export function summarizeU4ModelTraffic(profile, requests) {
       'unexpected model route',
     );
     const id = managed ? 'allrice-profile-model-gateway' : 'llm-deepseek';
-    const purpose =
-      request.purpose ??
-      (request.fields.includes('tools') ? 'employee-turn' : 'session-title');
+    const { purpose } = request;
+    assert(
+      u4ModelPurposes.has(purpose),
+      'missing or unverified native model purpose',
+    );
     const key = JSON.stringify([id, purpose]);
     let group = groups.get(key);
     if (!group) {
@@ -79,6 +88,56 @@ export function summarizeU4ModelTraffic(profile, requests) {
     ...row,
     fields: [...fields].sort(),
   }));
+}
+
+export function verifyU4ModelRequestCorrelation(
+  requests,
+  { http, nativeCalls },
+) {
+  const invocationPurposes = new Map();
+  for (const { invocationId, purpose } of nativeCalls) {
+    assert(
+      invocationId && !invocationPurposes.has(invocationId),
+      'unique native model invocation',
+    );
+    assert(
+      u4ModelPurposes.has(purpose),
+      'missing or unverified native model purpose',
+    );
+    invocationPurposes.set(invocationId, purpose);
+  }
+  const requestsSeen = new Set();
+  const identity = ({ requestId, invocationId, purpose, method, path }) => {
+    assert(
+      requestId && !requestsSeen.has(requestId),
+      'unique HTTP request receipt',
+    );
+    requestsSeen.add(requestId);
+    assert.equal(
+      purpose,
+      invocationPurposes.get(invocationId),
+      'original native invocation purpose',
+    );
+    assert(
+      u4ModelPurposes.has(purpose),
+      'missing or unverified native model purpose',
+    );
+    return [requestId, invocationId, purpose, method, path];
+  };
+  const originals = http.map((sample) => {
+    assert.equal(
+      new URL(sample.origin).hostname,
+      '127.0.0.1',
+      'unexpected request destination',
+    );
+    return identity(sample);
+  });
+  requestsSeen.clear();
+  compare(
+    requests.map(identity).sort(),
+    originals.sort(),
+    'individual loopback receiver receipts',
+  );
 }
 
 export function verifyU4ModelTraffic(profile, requests, observations) {
@@ -136,7 +195,7 @@ export async function verifyU4ReleaseEvidence({
     execFileSync('git', ['-C', workspace, ...args], { encoding: 'utf8' });
   assert.equal(git('status', '--porcelain'), '', 'candidate must be clean');
   const manifest = await readJson(resolve(releaseEvidence));
-  assert.equal(manifest.schemaVersion, 1, 'release evidence version');
+  assert.equal(manifest.schemaVersion, 2, 'release evidence version');
   compare(
     [manifest.head, manifest.tree, manifest.base],
     [
@@ -240,6 +299,8 @@ export async function verifyU4ReleaseEvidence({
     candidateSource.tree,
     'worker build source tree',
   );
+  const workerStage = await verifyU4WorkerStage(workspace);
+  compare(build.workerStage, workerStage, 'production Worker staging receipt');
   const principal = await readJson(loadedArtifacts.principal);
   const web = await readJson(loadedArtifacts['web-client']);
   for (const [manifestPath, description] of [
@@ -260,11 +321,17 @@ export async function verifyU4ReleaseEvidence({
     [runtime.guest.sha256, runtime['person-vm'].sha256],
     'sealed artifact and runtime disk',
   );
-  compare(
-    [vm.source.baseImage, vm.source.nodeVersion],
-    [guestSource.baseImage, guestSource.nodeVersion],
-    'sealed guest image and Node version',
-  );
+  compare(vm.source, guestSource, 'pinned sealed Guest identity');
+  const guestRelease = dirname(loadedArtifacts.guest);
+  for (const [file, sha256] of [
+    ['descriptor.json', guestSource.descriptorSha256],
+    ['manifest.json', guestSource.manifestSha256],
+  ]) {
+    await readBoundFile({
+      path: relative(workspace, resolve(guestRelease, file)),
+      sha256,
+    });
+  }
   compare(
     [principal.dshVersion, web.nativeRelease.version, vm.source.dshVersion],
     [versions[1], versions[1], versions[1]],
@@ -285,6 +352,12 @@ export async function verifyU4ReleaseEvidence({
   assert.equal(web.profileRuntime.candidateSha256, manifest.sealedVm.sha256);
   const sources = [u4SourceIdentity(workspace, baselineHead), candidateSource];
   const installations = [root, workspace];
+  const artifactSha256 = Object.fromEntries(
+    Object.entries(manifest.artifacts).map(([name, { sha256 }]) => [
+      name,
+      sha256,
+    ]),
+  );
   const runIds = new Set();
   for (const [index, side] of ['reference', 'candidate'].entries()) {
     const actual = side === 'reference' ? current.reference : current;
@@ -312,6 +385,10 @@ export async function verifyU4ReleaseEvidence({
           schemaVersion: 1,
           profile,
           source: sources[index],
+          artifacts:
+            index === 0
+              ? {}
+              : u4ProfileArtifactIdentity(profile, artifactSha256, workerStage),
           installation: await u4ProfileInstallation(
             installations[index],
             profile,
@@ -385,11 +462,6 @@ export async function verifyU4ReleaseEvidence({
       const outbound = actual.outbound.observations.filter(
         (row) => row.profile === profile && row.state !== 'disabled',
       );
-      assert.equal(
-        network.http.length,
-        requests.length,
-        'record the entire request sample',
-      );
       assert(
         network.sockets.every(
           ({ host, unix }) =>
@@ -397,19 +469,7 @@ export async function verifyU4ReleaseEvidence({
         ),
         'unexpected socket destination',
       );
-      const paths = network.http.map(({ origin, path }) => {
-        assert.equal(
-          new URL(origin).hostname,
-          '127.0.0.1',
-          'unexpected request destination',
-        );
-        return path;
-      });
-      compare(
-        requests.map(({ path }) => path),
-        paths,
-        'loopback receiver receipts',
-      );
+      verifyU4ModelRequestCorrelation(requests, network);
       verifyU4ModelTraffic(profile, requests, outbound);
     }
   }

@@ -15,6 +15,7 @@ import { parse, parseDocument, stringify } from 'yaml';
 import {
   summarizeU4ModelTraffic,
   verifyU4CaptureBinding,
+  verifyU4ModelRequestCorrelation,
   verifyU4ModelTraffic,
 } from './dsh-upgrade-release-evidence.mjs';
 import {
@@ -1214,6 +1215,46 @@ it('matches repeated requests by observation group without leaving unmatched rec
       { ...retry, fields: [...retry.fields, 'dsh_plugin_packages'] },
     ]),
   ).toThrow('observed plugin inventory egress');
+});
+
+it('uses each native invocation to distinguish requests that have the same HTTP fields', () => {
+  const purposes = ['employee-turn', 'session-title', 'compaction'];
+  const nativeCalls = purposes.map((purpose, index) => ({
+    invocationId: 'call-' + index,
+    purpose,
+  }));
+  const requests = nativeCalls.map((call, index) => ({
+    ...call,
+    requestId: 'request-' + index,
+    method: 'POST',
+    path: '/v1/messages',
+    fields: ['messages'],
+    headers: ['x-api-key'],
+  }));
+  const http = requests.map((row) => ({ ...row, origin: 'http://127.0.0.1' }));
+  expect(() =>
+    verifyU4ModelRequestCorrelation(requests, { http, nativeCalls }),
+  ).not.toThrow();
+  expect(
+    summarizeU4ModelTraffic('worker', requests).map(({ purpose }) => purpose),
+  ).toEqual(purposes);
+
+  const [ordinary, ...rest] = requests;
+  expect(() =>
+    summarizeU4ModelTraffic('worker', [{ ...ordinary, purpose: undefined }]),
+  ).toThrow('missing or unverified native model purpose');
+  expect(() =>
+    verifyU4ModelRequestCorrelation(
+      [{ ...ordinary, purpose: 'session-title' }, ...rest],
+      { http, nativeCalls },
+    ),
+  ).toThrow('original native invocation purpose');
+  expect(() =>
+    verifyU4ModelRequestCorrelation([ordinary, ordinary, ...rest], {
+      http,
+      nativeCalls,
+    }),
+  ).toThrow('unique HTTP request receipt');
 });
 
 it('blocks a plugin inventory field even when the outbound observation labels it as a model request', async () => {

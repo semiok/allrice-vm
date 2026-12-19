@@ -715,7 +715,16 @@ export async function apply(ctx: Context, config: Configuration) {
           binding.vmId !== host.vmId
         )
           throw new AccountTurnAdmissionError('D_ENTRY_ACCOUNT_GUEST_REVOKED');
-        assertNativeEmployeeAgent(ctx, agent, binding);
+        try {
+          assertNativeEmployeeAgent(ctx, agent, binding);
+        } catch (cause) {
+          if (
+            cause instanceof Error &&
+            cause.message === 'PRINCIPAL_EMPLOYEE_SESSION_DENIED'
+          )
+            throw new AccountTurnAdmissionError(cause.message, { cause });
+          throw cause;
+        }
       },
       assertCarrier(candidate) {
         if (
@@ -764,8 +773,15 @@ export async function apply(ctx: Context, config: Configuration) {
         }
       },
       async readLegacyBinding(id, signal) {
-        const session = await readSession(id, signal);
-        return session && !session.revoked.aborted ? session : null;
+        try {
+          const session = await readSession(id, signal);
+          return session && !session.revoked.aborted ? session : null;
+        } catch (cause) {
+          signal.throwIfAborted();
+          if (cause instanceof AccountGuestReadError && cause.code === 'DENIED')
+            throw new AccountTurnAdmissionError(cause.message, { cause });
+          throw cause;
+        }
       },
     });
   const { appendPluginRecord, pluginRecordOf } = (await import(

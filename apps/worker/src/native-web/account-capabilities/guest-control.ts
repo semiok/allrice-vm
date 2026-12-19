@@ -29,6 +29,7 @@ import {
 } from './model-wire.js';
 import { accountToolGrantReadTimeoutMs } from './team-lease-wire.js';
 import { accountBrandMediaGrantReceipt } from './brand-media-wire.js';
+import { readAccountTurnRefusal } from './turn-context.js';
 import {
   accountTurnContextReceipts,
   accountTurnProtocolHeader,
@@ -186,8 +187,7 @@ export function createAccountGuestTurnReader(
             )
               return accountTurnProtocolUnconfirmed;
           }
-          if (model) throw accountModelResponseError(response);
-          throwAccountTurnReadFailure(response);
+          throw await turnReadFailure(response, model);
         },
       );
     },
@@ -203,16 +203,22 @@ export function createAccountGuestTurnReader(
         { id, model, ...(picker && { picker }) },
         caller,
         async (response) => {
-          if (!response.ok) {
-            if (model) throw accountModelResponseError(response);
-            throwAccountTurnReadFailure(response);
-          }
+          if (!response.ok) throw await turnReadFailure(response, model);
           const value = receipts.dispatchReply.parse(await response.json());
           return 'status' in value ? undefined : value;
         },
       );
     },
   };
+
+  async function turnReadFailure(response: Response, model: boolean) {
+    return (
+      (await readAccountTurnRefusal(response, z, model)) ??
+      (model
+        ? accountModelResponseError(response)
+        : Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE'))
+    );
+  }
 }
 
 function accountGuestConnectRefused(error: unknown) {
@@ -223,14 +229,6 @@ function accountGuestConnectRefused(error: unknown) {
     cause.code === 'ECONNREFUSED' &&
     'syscall' in cause &&
     cause.syscall === 'connect'
-  );
-}
-
-function throwAccountTurnReadFailure(response: Response): never {
-  throw Error(
-    response.status >= 500
-      ? 'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE'
-      : 'D_ENTRY_ACCOUNT_GUEST_REVOKED',
   );
 }
 

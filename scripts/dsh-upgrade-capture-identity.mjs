@@ -5,6 +5,7 @@ import { createReadStream } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { relative, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const u4BaselineHead = 'f9c7afb07b4a09e56d343abfc893ce6bae5c4c31';
 export const u4CaptureIdentityKey = Symbol.for('allrice.dsh-upgrade.capture');
@@ -26,6 +27,125 @@ export function u4SourceIdentity(workspace, ref = 'HEAD') {
   };
 }
 
+const workerBuildRoot = 'apps/worker/';
+const workerGuestLoader =
+  workerBuildRoot + 'dist/native-web/account-guest-artifacts.js';
+const workerEntry = workerBuildRoot + 'dist/index.js';
+const workerProfile = (profile) =>
+  ['allrice-restricted', 'technical-employee', 'worker'].includes(profile);
+
+/** Read the exact staged bytes with the production loader, including the
+ * package exports it resolves outside the Worker output directory. */
+export async function u4WorkerStage(workspace, check = () => {}) {
+  const claim = (file, contents) => {
+    const path = relative(workspace, file);
+    check(path, contents);
+    return {
+      path,
+      sha256: createHash('sha256').update(contents).digest('hex'),
+    };
+  };
+  const at = (path) => resolve(workspace, path);
+  const claims = [];
+  for (const path of [workerGuestLoader, workerEntry])
+    claims.push(claim(at(path), await readFile(at(path), 'utf8')));
+  const { readStageAAccountGuestFiles, readNativeOwnerModules } = await import(
+    pathToFileURL(at(workerGuestLoader)).href
+  );
+  const staged = await readStageAAccountGuestFiles(
+    '/account-guest',
+    (url, bytes) => claims.push(claim(fileURLToPath(url), bytes)),
+  );
+  for (const [name, path] of [
+    ['allrice-native-web-owner.mjs', 'guest-native-web-owner.mjs'],
+    ...(await readNativeOwnerModules('/account-guest', true)).map(
+      ({ path }) => {
+        const name = relative('/account-guest', path);
+        return [name, name];
+      },
+    ),
+  ]) {
+    const built = await readFile(at(workerBuildRoot + 'dist/' + path), 'utf8');
+    assert.equal(
+      built,
+      await readFile(at(workerBuildRoot + 'dsh/' + name), 'utf8'),
+      'released native owner member differs from Git source: ' + path,
+    );
+    claims.push(claim(at(workerBuildRoot + 'dist/' + path), built));
+  }
+  return {
+    inputs: claims.sort((left, right) =>
+      left.path.localeCompare(right.path, 'en'),
+    ),
+    stagedSha256: createHash('sha256')
+      .update(JSON.stringify(staged))
+      .digest('hex'),
+  };
+}
+
+/** Emit to memory under the production TypeScript configuration. A build
+ * receipt for another file cannot attest to the account modules launch reads. */
+export async function verifyU4WorkerStage(workspace) {
+  const load = createRequire(resolve(workspace, 'package.json'));
+  const ts = load('typescript');
+  const config = resolve(workspace, workerBuildRoot, 'tsconfig.build.json');
+  const build = ts.getParsedCommandLineOfConfigFile(
+    config,
+    {},
+    {
+      ...ts.sys,
+      onUnRecoverableConfigFileDiagnostic(diagnostic) {
+        throw Error(
+          ts.flattenDiagnosticMessageText(diagnostic.messageText, '\n'),
+        );
+      },
+    },
+  );
+  assert(
+    build && build.errors.length === 0,
+    'Worker production TS configuration',
+  );
+  const program = ts.createProgram(build.fileNames, build.options);
+  return u4WorkerStage(workspace, (path, contents) => {
+    if (!path.startsWith(workerBuildRoot + 'dist/') || !path.endsWith('.js'))
+      return;
+    const source = resolve(
+      workspace,
+      path.replace('/dist/', '/src/').replace(/\.js$/u, '.ts'),
+    );
+    const input = program.getSourceFile(source);
+    assert(input, 'Worker build source for ' + path);
+    let emitted;
+    const output = program.emit(input, (file, data) => {
+      if (relative(workspace, file) === path) emitted = data;
+    });
+    assert(
+      !output.emitSkipped && emitted === contents,
+      'Worker output does not match independent source emit: ' + path,
+    );
+  });
+}
+
+export function u4ReleaseProfileRoles(profile) {
+  if (profile === 'upstream-default') return [];
+  return workerProfile(profile)
+    ? ['worker']
+    : ['principal', 'web-client', 'guest', 'person-vm'];
+}
+
+export function u4ProfileArtifactIdentity(profile, claims, stage) {
+  const roles = u4ReleaseProfileRoles(profile);
+  return {
+    ...Object.fromEntries(roles.map((role) => [role, claims[role]])),
+    ...(roles.length &&
+      profile !== 'web-client' && {
+        workerStage: createHash('sha256')
+          .update(JSON.stringify(stage))
+          .digest('hex'),
+      }),
+  };
+}
+
 /** Fingerprint the package instance and entry paths selected by the capture's
  * own resolver. The same pinned package can exist in several installations. */
 export async function u4ProfileInstallation(installation, profile) {
@@ -43,11 +163,7 @@ export async function u4ProfileInstallation(installation, profile) {
       sha256: await digestCaptureFile(path),
     };
   };
-  const worker = [
-    'allrice-restricted',
-    'technical-employee',
-    'worker',
-  ].includes(profile);
+  const worker = workerProfile(profile);
   const managed = profile !== 'upstream-default';
   const files = {
     lockfile: resolve(root, 'pnpm-lock.yaml'),

@@ -4,7 +4,9 @@ import {
   loadFixtureToolRuntime,
 } from '../../test/native-tool-call.fixture.js';
 import { randomBytes, randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -55,7 +57,16 @@ import { z } from 'zod';
 import { z as storageZod } from 'zod-dsh';
 import { describe, expect, it, vi } from 'vitest';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
-import { readAccountTurnClaimBinding } from './account-capabilities/turn-context.js';
+import { createAccountGuestTurnReader } from './account-capabilities/guest-control.js';
+import { accountModelReadFailureHeader } from './account-capabilities/model-wire.js';
+import {
+  createGuestTurnContext,
+  readAccountTurnClaimBinding,
+} from './account-capabilities/turn-context.js';
+import {
+  accountTurnContextCommands,
+  accountTurnProtocolHeader,
+} from './account-capabilities/turn-context-wire.js';
 import {
   AccountToolLeaseUnconfirmedError,
   createAccountDelegationToolFence,
@@ -1132,9 +1143,13 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
     let teamCompaction = false;
     const epochs: (string | undefined)[] = [];
     const calls: GatewayModelInput[] = [];
+    const fetchLoopback = globalThis.fetch;
+    let turnOrigin: string | undefined;
     vi.stubGlobal(
       'fetch',
       vi.fn(async (_url, init) => {
+        if (turnOrigin && String(_url).startsWith(turnOrigin + '/'))
+          return fetchLoopback(_url, init);
         calls.push(JSON.parse(init.body));
         const onDispatch = onModelDispatch;
         onModelDispatch = undefined;
@@ -1436,6 +1451,125 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
       expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
         '入队后被拒收的第二步输入。',
       );
+
+      const commands = z.discriminatedUnion(
+        'command',
+        accountTurnContextCommands(z),
+      );
+      const host = {
+        personId: binding.personId,
+        organizationId: binding.organizationId,
+        vmId: binding.vmId,
+        generation: randomUUID(),
+        instanceId: randomUUID(),
+        leaseEpoch: 1,
+      };
+      const reads: { command: string; denied: boolean }[] = [];
+      let refusePreparation = false;
+      const reverse = createServer(async (request, response) => {
+        try {
+          const chunks: Buffer[] = [];
+          for await (const part of request) chunks.push(Buffer.from(part));
+          const body = commands.parse(
+            JSON.parse(Buffer.concat(chunks).toString()),
+          );
+          expect(body.generation).toBe(host.generation);
+          expect(body.args).toMatchObject({ id: memberId, model: true });
+          expect(request.url).toBe('/v1/account-control');
+          expect(body.command).toBe('read-turn-prep');
+          reads.push({ command: body.command, denied: refusePreparation });
+          response.setHeader(accountTurnProtocolHeader, '1');
+          if (refusePreparation) {
+            response.writeHead(403, {
+              [accountModelReadFailureHeader]: 'denied',
+            });
+            response.end();
+          } else {
+            response.writeHead(200, { 'content-type': 'application/json' });
+            response.end(
+              JSON.stringify({
+                sessionBinding: { binding, peerEmployeeIds: [] },
+                modelRoute: null,
+                brandMediaGrant: null,
+              }),
+            );
+          }
+        } catch {
+          response.writeHead(500).end();
+        }
+      });
+      await once(reverse.listen(0, '127.0.0.1'), 'listening');
+      const address = reverse.address();
+      if (!address || typeof address === 'string') throw Error('Missing port');
+      turnOrigin = 'http://127.0.0.1:' + address.port;
+      const reader = createAccountGuestTurnReader(
+        {
+          host,
+          reverseOrigin: turnOrigin,
+          secret: 'fixture',
+          egressCapability: 'fixture',
+          modelSelection: true,
+        },
+        z,
+      );
+      const context = createGuestTurnContext({
+        lifetime: lifetime.signal,
+        modelSelection: true,
+        eligible: (target) => target === agent,
+        assertBinding(target, current) {
+          expect(target).toBe(agent);
+          expect(current).toEqual(binding);
+        },
+        readPrep: (id, signal, model, picker) =>
+          reader.readPrep(id, signal, false, model, picker),
+        readDispatch: reader.readDispatch,
+        async readLegacyBinding() {
+          throw Error('Unexpected legacy read');
+        },
+        async readClaimBinding() {
+          throw Error('Unexpected staged claim');
+        },
+      });
+      const stopPrep = ctx.on(
+        'system-prompt/assemble',
+        (_assembly, source, next) => context.withPrep(source, next),
+        { global: true, prepend: true },
+      );
+      try {
+        const rejected = createUserMessage({
+          content: [{ type: 'text', text: '准备阶段被拒的第二步。' }],
+          source: { kind: 'user' },
+        });
+        const before = calls.length;
+        onModelDispatch = async () => {
+          agent.steer(rejected);
+          expect(
+            agent.inbox.nextStep.some(({ id }) => id === rejected.id),
+          ).toBe(true);
+          refusePreparation = true;
+        };
+        await send('首步已进入模型。');
+        expect(reads).toEqual([
+          { command: 'read-turn-prep', denied: false },
+          { command: 'read-turn-prep', denied: true },
+        ]);
+        expect(calls).toHaveLength(before + 1);
+        expect(agent.inbox.nextTurn.some(({ id }) => id === rejected.id)).toBe(
+          false,
+        );
+        refusePreparation = false;
+        await send('准备拒收后的新请求。');
+        expect(calls).toHaveLength(before + 2);
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+          '准备阶段被拒的第二步。',
+        );
+      } finally {
+        stopPrep();
+        const closed = once(reverse, 'close');
+        reverse.close();
+        reverse.closeAllConnections();
+        await closed;
+      }
     } finally {
       releaseReference();
       await team.close();
