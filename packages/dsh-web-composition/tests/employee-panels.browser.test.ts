@@ -624,6 +624,12 @@ suite('installed native employee panels with synthetic business owner', () => {
     // its body-inline token layer would override the original reference globals.
     referenceHost = await startInstalledProfile(fixture, {
       referenceOnly: true,
+      historicalInstallation: join(
+        process.env.ALLRICE_PANELS_REV2_ARTIFACT_DIR ??
+          '.local/dsh-browser-baselines',
+        'rc2-host',
+      ),
+      expectedDshVersion: '0.2.1-rc.2',
     });
     browser = await chromium.launch({
       headless: true,

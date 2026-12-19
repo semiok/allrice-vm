@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, renameSync, rmSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 
 // The original comparison assets depend on the RC.2 client, including hooks
@@ -51,6 +51,7 @@ try {
       stdio: 'inherit',
     },
   );
+  renameSync(checkout, join(output, 'rc2-host'));
 } finally {
   rmSync(staging, { recursive: true, force: true });
 }
