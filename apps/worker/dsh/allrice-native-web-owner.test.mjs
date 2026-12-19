@@ -26,6 +26,7 @@ import LlmRuntime, {
   IMAGE_OFFLOAD_REQUIRED_CODE,
   LlmAdapter,
   ToolCallId,
+  createMessage,
   createUserMessage,
   isAgentLoopRequest,
 } from '@deepseek-ai/dsh-llm';
@@ -2981,11 +2982,8 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
     }
   }
 
-  // Case 9 (P1-1): Production systemPromptUpdate: 'in-history' route with a
-  // historical in-history system/message (index >= 1). When startsSeries is
-  // true on Step 1, dsh-agent-loop clears that in-history system/message in
-  // place before llm/stream; resolveDeferredCompactionSpan maps the replaced
-  // slot cleanly so deferred compaction STILL executes instead of skipping!
+  // A retained legacy system message makes RC.4 rebuild the existing
+  // system slots before the deferred compaction consumes its captured span.
   {
     const dir = await mkdtemp(
       join(tmpdir(), 'allrice-deferred-compaction-inhistory-'),
@@ -3123,8 +3121,7 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
           true,
         );
         await agent.whenIdle();
-        // Turn 2: change system prompt to v2 -> under systemPromptUpdate: 'in-history',
-        // dsh-agent-loop appends a second system/message at surface index >= 1!
+        // A section change adds a system message after the first turn.
         promptRevision = 'v2';
         agent.send(
           humanMessage('ih-2', `Turn 2: ${'beta '.repeat(280)}`),
@@ -3132,6 +3129,21 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
           true,
         );
         await agent.whenIdle();
+        currentSession.append(
+          'system/message',
+          {
+            turn: 2,
+            step: 1,
+            message: createMessage({
+              role: 'system',
+              content: [
+                { type: 'text', text: 'Earlier whole-prompt instructions.' },
+              ],
+              source: { kind: 'system-prompt' },
+            }),
+          },
+          { surfaceOp: 'append' },
+        );
         const inHistorySystemBefore = currentSession.surface.nodes
           .slice(1)
           .find(
@@ -3141,15 +3153,12 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
         calls.length = 0;
         compactionOrigins.length = 0;
 
-        // Turn 3 (Goal + tool change -> startsSeries: true): Step 1 replaces
-        // inHistorySystemBefore in place with empty system/message BEFORE
-        // llm/stream triggers deferred compaction. Deferred compaction MUST
-        // resolve the replaced slot and compact cleanly!
+        // The next Goal rebuilds the old system slot before the model call.
         promptRevision = 'v3';
         const removeGoalTool = ctx.tools.register(
           defineTool({
             name: 'goal_probe_tool',
-            description: 'Changes tool list to force startsSeries=true.',
+            description: 'Represents the newly admitted Goal tool.',
             parameters: {},
             output: {
               schema: { type: 'string' },

@@ -87,6 +87,7 @@ import {
 } from './employee-account-navigation-panels';
 import { bindEmployeeAutomations } from './employee-automations';
 import {
+  getSchedulePresentation,
   getScheduleSnapshot,
   hasAccountScheduleDirectory,
   subscribeScheduleDirectory,
@@ -524,10 +525,10 @@ export function bindEmployeeAccountWorkbench(
         );
       const nativeSelection = trackEmployeePluginSelection(native);
       const observedDrafts = new WeakMap<AccountWorkbenchRoot, boolean>();
-      const scheduleSeat = 'sidebar.session.row.leading';
       type ScheduleSource = HostObservable<{
         settled: boolean;
         status: 'loading' | 'ready' | 'error';
+        readRequest: number;
         records: readonly {
           status: string;
           target:
@@ -539,6 +540,8 @@ export function bindEmployeeAccountWorkbench(
         }[];
       }>;
       let scheduleSource: ScheduleSource | undefined;
+      let retrySchedule: ((since: number) => Promise<void>) | undefined;
+      let hadAuthorizedSchedule = false;
       let scheduleReady = !hasAccountScheduleDirectory();
       let sidebarScheduleKnown = scheduleReady;
       let scheduled = new Set<string>();
@@ -2782,19 +2785,41 @@ export function bindEmployeeAccountWorkbench(
       const offStatus = sidebarStatus.subscribe(publish);
       let offSchedule: (() => void) | undefined;
       function updateSchedule() {
-        const native = scheduleSource?.getSnapshot();
+        const observation = scheduleSource?.getSnapshot();
         const account = hasAccountScheduleDirectory();
         const catalog = getScheduleSnapshot()?.catalog;
+        const withdrawn = hadAuthorizedSchedule && !catalog;
+        hadAuthorizedSchedule = !!catalog;
+        const retry = retrySchedule;
+        // A directory change can withdraw the authorized pair without a Host
+        // schedule event. Ask the passive native catalog to read it again.
+        if (
+          account &&
+          withdrawn &&
+          observation?.status === 'ready' &&
+          !getSchedulePresentation().refreshing &&
+          retry
+        ) {
+          queueMicrotask(() => {
+            if (
+              !active.aborted &&
+              retrySchedule === retry &&
+              !getScheduleSnapshot()?.catalog
+            )
+              void retry(observation.readRequest).catch(() => {});
+          });
+        }
         scheduleReady =
-          (!account && !native) ||
-          (native?.status === 'ready' &&
-            native.settled &&
+          (!account && !observation) ||
+          (observation?.status === 'ready' &&
+            observation.settled &&
             (!account || !!catalog));
         // An authorized pair still describes the sidebar during revalidation.
         // Reuse additionally requires the current native read to have settled.
         sidebarScheduleKnown =
-          scheduleReady || (native?.status === 'loading' && !!catalog);
-        const records = catalog?.records ?? (account ? [] : native?.records);
+          scheduleReady || (observation?.status === 'loading' && !!catalog);
+        const records =
+          catalog?.records ?? (account ? [] : observation?.records);
         scheduled = new Set(
           records?.flatMap(({ status, target }) =>
             status === 'active' && target.kind !== 'new'
@@ -2807,20 +2832,24 @@ export function bindEmployeeAccountWorkbench(
       const offScheduleDirectory = subscribeScheduleDirectory(updateSchedule);
       function syncScheduleSource() {
         const entry = native.slots
-          .entriesOfSlot(scheduleSeat)
-          .find(({ options }) => options.id === 'schedule-mark');
-        const next = (
-          entry?.inject?.() as
-            { hooks?: { catalog?: ScheduleSource } } | undefined
-        )?.hooks?.catalog;
-        if (next === scheduleSource) return;
+          .entriesOfSlot('main')
+          .find(({ options }) => options.key === 'schedules');
+        const props = entry?.inject?.() as
+          | {
+              readonly hooks: { readonly catalog: ScheduleSource };
+              readonly onRetry: (since: number) => Promise<void>;
+            }
+          | undefined;
+        const next = props?.hooks.catalog;
+        if (next === scheduleSource && props?.onRetry === retrySchedule) return;
         offSchedule?.();
         scheduleSource = next;
+        retrySchedule = props?.onRetry;
         offSchedule = next?.subscribe(updateSchedule);
         updateSchedule();
       }
       const offScheduleSlot = native.on('slots/changed', (name) => {
-        if (name === scheduleSeat) syncScheduleSource();
+        if (name === 'main') syncScheduleSource();
       });
       active.addEventListener(
         'abort',
