@@ -195,7 +195,7 @@ suite('installed employee topbar and native Start', () => {
         {
           browser: browser.version(),
           node: process.version,
-          nativeVersion: '0.2.1-rc.2',
+          nativeVersion: host.dshVersion,
           dpr: 1,
           clock: panelsClock,
           reducedMotion: 'reduce',

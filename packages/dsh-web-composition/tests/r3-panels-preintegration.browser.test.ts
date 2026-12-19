@@ -178,7 +178,7 @@ suite('R3 preintegration through the installed workbench', () => {
               await readFile(new URL('../dist/client.js', import.meta.url)),
             )
             .digest('hex'),
-          nativeVersion: '0.2.1-rc.2',
+          nativeVersion: host.dshVersion,
           data: 'synthetic BFF replies, actual installed production owners',
           views: [1440, 390],
         },

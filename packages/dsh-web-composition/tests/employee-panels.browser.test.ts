@@ -649,7 +649,7 @@ suite('installed native employee panels with synthetic business owner', () => {
         {
           browser: browser.version(),
           node: process.version,
-          nativeVersion: '0.2.1-rc.2',
+          nativeVersion: host.dshVersion,
           dpr: 1,
           clock: panelsClock,
           reducedMotion: 'reduce',

@@ -523,7 +523,7 @@ export async function startInstalledProfile(
         },
       );
     }
-    return { root, origin, authUrl, close };
+    return { root, origin, authUrl, close, dshVersion: expectedDshVersion };
   } catch (error) {
     await close();
     throw error;
