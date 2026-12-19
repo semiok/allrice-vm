@@ -1340,6 +1340,15 @@ it('keeps the model configuration and rejects competing or non-text input for th
     );
   const initial = observe([header, start, user]);
   expect(initial.firstMemoryAttempt).toBe(true);
+  expect(initial.memoryWriteText).toEqual(['original input']);
+  expect(
+    observe([
+      header,
+      start,
+      user,
+      { seq: 3, type: 'tool/call', data: { name: 'schedule_create' } },
+    ]),
+  ).toMatchObject({ human: initial.human, memoryWriteText: null });
   expect(
     observe([
       header,

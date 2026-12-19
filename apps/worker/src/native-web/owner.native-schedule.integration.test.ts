@@ -1,7 +1,9 @@
 import {
   executeNativeTool,
   loadFixtureToolRuntime,
+  scheduleFixtureRrule,
 } from '../../test/native-tool-call.fixture.js';
+import { createDetachedFixtureSession } from '../../test/native-session.fixture.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readFile, rm } from 'node:fs/promises';
@@ -50,15 +52,6 @@ const wireArguments = z.record(z.string(), z.json());
 const roots: string[] = [];
 const cleanup: (() => Promise<void>)[] = [];
 
-function onceRrule(timestamp: number) {
-  const utc = new Date(timestamp)
-    .toISOString()
-    .slice(0, 19)
-    .replaceAll('-', '')
-    .replaceAll(':', '');
-  return `DTSTART:${utc}Z\nRRULE:FREQ=DAILY;COUNT=1`;
-}
-
 afterEach(async () => {
   const failures: unknown[] = [];
   for (const close of cleanup.splice(0).reverse()) {
@@ -85,7 +78,7 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     const agent = {
       id: nativeSessionId,
       options: {},
-      session: { id: nativeSessionId, header: {} },
+      session: await createDetachedFixtureSession(nativeSessionId),
       status: 'running',
     } as unknown as Agent;
     const scope = createScope(ctx, agent);
@@ -235,7 +228,7 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     const request = {
       title: 'Earlier reminder',
       prompt: 'Earlier reminder',
-      rrule: onceRrule(Date.now() + 86_400_000),
+      rrule: scheduleFixtureRrule(Date.now() + 86_400_000),
       target: 'this_session',
     };
     const previous = ctx.schedule.create({
@@ -832,7 +825,7 @@ it.skipIf(!cli).each([
                   argumentsDelta: JSON.stringify({
                     title,
                     prompt,
-                    rrule: onceRrule(Date.now() + 600_000),
+                    rrule: scheduleFixtureRrule(Date.now() + 600_000),
                     target: 'this_session',
                   }),
                 }
@@ -1441,7 +1434,6 @@ it.skipIf(!cli).each([
     ).toMatchObject({ ok: true, value: { id: task.id, records: [] } });
     expect(
       await invoke('schedule/history', {
-        boundSessionId,
         request: { ...selector, limit: 10 },
       }),
     ).toMatchObject({ id: task.id, records: [] });
@@ -1452,7 +1444,6 @@ it.skipIf(!cli).each([
       scheduledArmed = !coldDelivery;
       expect(
         await invoke('schedule/edit', {
-          boundSessionId,
           request: {
             ...selector,
             action: 'update',
@@ -1595,7 +1586,6 @@ it.skipIf(!cli).each([
       ).toMatchObject({ messageId: messages[0]!.messageId });
       expect(
         await invoke('schedule/edit', {
-          boundSessionId,
           request: { ...selector, action: 'delete' },
         }),
       ).toMatchObject({ deleted: true });
@@ -1645,11 +1635,19 @@ it.skipIf(!cli).each([
     const other = await owner.createRootFor(context, {}, signal);
     if (!other.ok) throw Error('Second native root unavailable');
     expect(
-      await invoke('schedule/edit', {
-        boundSessionId: other.value.sessionId,
-        request: { ...selector, action: 'delete' },
-      }),
-    ).toEqual({ id: task.id, code: 'schedule_not_found' });
+      await owner.runSchedule(
+        'schedule/edit',
+        {
+          boundSessionId: other.value.sessionId,
+          request: { ...selector, action: 'delete' },
+        },
+        assertCurrent,
+        signal,
+      ),
+    ).toMatchObject({
+      ok: true,
+      value: { id: task.id, code: 'schedule_not_found' },
+    });
     expect(await hostCatalog()).toEqual(updated);
     expect(
       await owner.runSchedule(

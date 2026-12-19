@@ -1835,9 +1835,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const title = (sessionId: string, seq: number) => ({
         type: 'projection',
         sessionId,
-        key: 'title',
         seq,
-        value: '控制帧中的标题提示',
+        changes: [{ key: 'title', val: '控制帧中的标题提示' }],
       });
       const workspace = {
         workspaceId: initial.nativeWorkspaceId,
@@ -2608,8 +2607,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const ordinaryProjection = {
         type: 'projection',
         sessionId: other.nativeSessionId,
-        key: 'tokenUsage',
-        value: tokenUsage,
+        changes: [{ key: 'tokenUsage', val: tokenUsage }],
         seq: 1,
       };
       const invokePage = vi.fn(
@@ -2819,8 +2817,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         value: {
                           type: 'projection',
                           sessionId: leaf,
-                          key: 'tokenUsage',
-                          value: tokenUsage,
+                          changes: [{ key: 'tokenUsage', val: tokenUsage }],
                           seq: sequence,
                         },
                       };
@@ -3167,9 +3164,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         type Delta = {
           type: 'projection';
           sessionId: string;
-          key: string;
           seq: number;
-          value: unknown;
+          changes: { key: string; val: unknown }[];
         };
         let count = 0;
         const baselines: Baseline[] = [];
@@ -3267,8 +3263,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         value: expect.objectContaining({
           type: 'projection',
           sessionId: initial.nativeSessionId,
-          key: 'modelSelection',
-          value: { next: { model, provider, reasoningEffort }, lastUsed: null },
+          changes: [
+            {
+              key: 'modelSelection',
+              val: {
+                next: { model, provider, reasoningEffort },
+                lastUsed: null,
+              },
+            },
+          ],
         }),
       });
       await expect.poll(() => frames).toContainEqual(expectedModel('control'));
@@ -3386,9 +3389,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           value: {
             type: 'projection',
             sessionId: leaf,
-            key: 'tokenUsage',
             seq: 19,
-            value: { ...tokenUsage, outputTokens: 32 },
+            changes: [
+              { key: 'tokenUsage', val: { ...tokenUsage, outputTokens: 32 } },
+            ],
           },
         });
       await parallelRunningPublished.promise;
@@ -3564,8 +3568,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         type: 'projection',
         sessionId: leaf,
         seq: sequence,
-        key: 'tokenUsage',
-        value: { ...tokenUsage, outputTokens: 32 },
+        changes: [
+          { key: 'tokenUsage', val: { ...tokenUsage, outputTokens: 32 } },
+        ],
       });
       await expect
         .poll(scheduleInvalidations)

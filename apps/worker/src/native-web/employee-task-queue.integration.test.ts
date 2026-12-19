@@ -1,7 +1,10 @@
 import { isFixedSessionSchedule } from '../d-entry/schedule-snapshot.js';
 import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc';
 import { createFixtureSession } from '../../test/native-session.fixture.js';
-import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
+import {
+  executeNativeTool,
+  scheduleFixtureRrule,
+} from '../../test/native-tool-call.fixture.js';
 import type * as Contracts from '@allrice/contracts';
 import type { createGuestTurnContext } from './account-capabilities/turn-context.js';
 import {
@@ -6059,7 +6062,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                     argumentsDelta: JSON.stringify({
                       title,
                       prompt: '确认这条测试提醒。',
-                      after_seconds: 7200,
+                      rrule: scheduleFixtureRrule(Date.now() + 7_200_000),
+                      target: 'this_session',
                     }),
                   }
                 : { type: 'text-delta', index: 0, text: '已创建提醒。' },
@@ -14441,7 +14445,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   argumentsDelta: JSON.stringify({
                     title: 'Isolated recurring reminder',
                     prompt: recurringPrompt,
-                    every_seconds: 60,
+                    rrule: scheduleFixtureRrule(
+                      Date.now() + 60_000,
+                      'FREQ=MINUTELY',
+                    ),
+                    target: 'this_session',
                   }),
                 };
               } else if (list) {
@@ -14454,7 +14462,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                   );
                   const names = input.tools?.map(({ name }) => name);
                   expect(names).not.toContain('schedule_create');
-                  expect(names).not.toContain('schedule_update');
+                  expect(names).not.toContain('schedule_edit');
                   expect(names).not.toContain('web_search');
                 }
                 // The native repeat-tool-reminder carries its chain over
@@ -21991,20 +21999,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
       const baseline = { records, projections };
       async function* changes() {
-        for (const key of keys)
-          yield {
-            type: 'projection',
-            sessionId: id,
-            key,
-            seq: projections.asOfSeq,
-            value: projections.values[key],
-          };
         yield {
           type: 'projection',
           sessionId: id,
-          key: 'title',
+          seq: projections.asOfSeq,
+          changes: keys.map((key) => ({ key, val: projections.values[key] })),
+        };
+        yield {
+          type: 'projection',
+          sessionId: id,
           seq: projections.asOfSeq + 1,
-          value: 'Native control remains live',
+          changes: [{ key: 'title', val: 'Native control remains live' }],
         };
       }
       inFlight = followModelInWorkbench(f, changes, signal, browser, {
@@ -22313,27 +22318,33 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         const frame = {
           type: 'projection',
           seq: projected.asOfSeq,
-          key: 'userQuestions',
-          value: projected.values.userQuestions,
+          changes: [
+            { key: 'userQuestions', val: projected.values.userQuestions },
+          ],
         };
         const proof = await history.read(fork.id, frame, signal);
         const result = proof
           ? projectDEntryModelHistory(frame, proof, await visibilityFor(proof))
           : frame;
         expect(result).toMatchObject({
-          value: {
-            active: [],
-            settled: localRestricted
-              ? []
-              : [
-                  {
-                    callId: reusedQuestion,
-                    answers: [{ custom: ownAnswer }],
-                  },
-                ],
-          },
+          changes: [
+            {
+              key: 'userQuestions',
+              val: {
+                active: [],
+                settled: localRestricted
+                  ? []
+                  : [
+                      {
+                        callId: reusedQuestion,
+                        answers: [{ custom: ownAnswer }],
+                      },
+                    ],
+              },
+            },
+          ],
         });
-        expect((result as typeof frame).value?.settled).toHaveLength(
+        expect((result as typeof frame).changes[0]?.val?.settled).toHaveLength(
           localRestricted ? 0 : 1,
         );
       }
@@ -24160,9 +24171,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           await readDisclosure(
             {
               type: 'projection',
-              key: 'todos',
               seq: nextTodoSeq,
-              value: nextTodo,
+              changes: [{ key: 'todos', val: nextTodo }],
             },
             active,
           ),

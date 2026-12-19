@@ -46,6 +46,8 @@ const scheduleMutationTools = new Set([
   'schedule_update',
   'schedule_delete',
 ]);
+export const isNativeScheduleMutation = (name) =>
+  scheduleMutationTools.has(name);
 const memoryCallUnavailable = 'Native memory call unavailable';
 const vocationalCallUnavailable = 'Native vocational call unavailable';
 
@@ -500,7 +502,7 @@ export function nativeToolExecution({
             attempt.assistant.data.message.content.some(
               (block) =>
                 block.type === 'tool-call' &&
-                scheduleMutationTools.has(block.name),
+                isNativeScheduleMutation(block.name),
             ))
         )
           return inHost

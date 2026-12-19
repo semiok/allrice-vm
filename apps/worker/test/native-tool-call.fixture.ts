@@ -7,6 +7,18 @@ import ToolRuntime from '@deepseek-ai/dsh-tools';
 import type { ToolExecutionInput } from '@deepseek-ai/dsh-tools';
 import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 
+export function scheduleFixtureRrule(
+  timestamp: number,
+  recurrence = 'FREQ=DAILY;COUNT=1',
+) {
+  const utc = new Date(timestamp)
+    .toISOString()
+    .slice(0, 19)
+    .replaceAll('-', '')
+    .replaceAll(':', '');
+  return `DTSTART:${utc}Z\nRRULE:${recurrence}`;
+}
+
 /** Mount the public direct registry and its data services for isolated tools. */
 export async function loadFixtureToolRuntime(ctx: Context) {
   if (!ctx.get('sessionData')) await ctx.plugin(SessionData).await();

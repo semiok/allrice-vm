@@ -2895,16 +2895,14 @@ it('relays same-VM projection updates for other Sessions without filtering', asy
           yield {
             type: 'projection',
             sessionId: 'other',
-            key: 'fixture',
             seq: 1,
-            value: 'unrelated',
+            changes: [{ key: 'fixture', val: 'unrelated' }],
           };
           yield {
             type: 'projection',
             sessionId: 'root',
-            key: 'fixture',
             seq: 2,
-            value: 'current',
+            changes: [{ key: 'fixture', val: 'current' }],
           };
         }
       },
@@ -2929,12 +2927,17 @@ it('relays same-VM projection updates for other Sessions without filtering', asy
       type: 'projection',
       sessionId: 'other',
       seq: 1,
-      value: 'unrelated',
+      changes: [{ key: 'fixture', val: 'unrelated' }],
     },
   });
   expect(await next()).toMatchObject({
     type: 'item',
-    value: { type: 'projection', sessionId: 'root', seq: 2, value: 'current' },
+    value: {
+      type: 'projection',
+      sessionId: 'root',
+      seq: 2,
+      changes: [{ key: 'fixture', val: 'current' }],
+    },
   });
   expect((await f.invoke(life.scopeId)).status).toBe(200);
   closePage(life.peer);

@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { scheduleFixtureRrule } from '../../test/native-tool-call.fixture.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -999,7 +1000,8 @@ it
                 argumentsDelta: JSON.stringify({
                   title: 'Original schedule for a lost receipt',
                   prompt: 'Synthetic reminder',
-                  after_seconds: 600,
+                  rrule: scheduleFixtureRrule(Date.now() + 600_000),
+                  target: 'this_session',
                 }),
               }
             : { type: 'text-delta', index: 0, text: 'Fixture reply.' },

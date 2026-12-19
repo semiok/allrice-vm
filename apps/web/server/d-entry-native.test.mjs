@@ -426,12 +426,12 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
     projections: [[['todos'], 0]],
   };
   for (const current of [false, true]) {
+    const value = [{ content: 'withdrawn Team todo', status: 'pending' }];
     const projection = {
       type: 'projection',
       sessionId: disclosure.sourceNativeSessionId,
-      key: 'todos',
       seq: 9,
-      value: [{ content: 'withdrawn Team todo', status: 'pending' }],
+      changes: [{ key: 'todos', val: value }],
     };
     f.publishAccount.mockImplementationOnce(
       async (scope, _token, signal, write) => {
@@ -456,7 +456,10 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
     expect(JSON.parse(String(bytes))).toEqual({
       type: 'item',
       streamId: 'control',
-      value: { ...projection, value: current ? projection.value : null },
+      value: {
+        ...projection,
+        changes: [{ key: 'todos', val: current ? value : null }],
+      },
     });
   }
   const jobRows = {

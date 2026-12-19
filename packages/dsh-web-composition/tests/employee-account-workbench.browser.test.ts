@@ -3765,9 +3765,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ({ id }) => id === target.threadId,
             )!;
             directory.workspace.sessions.push({
-              ...previous,
               id: threadId,
+              ownerId: previous.ownerId,
+              employeeAssignmentId: previous.employeeAssignmentId,
+              employeeInstanceId: target.employeeInstanceId,
+              employeeVersionId: previous.employeeVersionId,
               title: dEntryNewSessionTitle,
+              visibility: 'private',
+              updatedAt: new Date().toISOString(),
+              archivedAt: null,
               ...(draft && { awaitingFirstPrompt: true as const }),
             });
             directory.roots.push(root);

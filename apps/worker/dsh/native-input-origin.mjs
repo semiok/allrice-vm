@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isNativeRuntimeContext } from './allrice-native-run-journal.mjs';
 import { isNativeOrdinaryRoot, original } from './native-object-identity.mjs';
+import { isNativeScheduleMutation } from './native-tool-proof.mjs';
 
 function nativeOriginInput(source) {
   return ['user', 'agent-message', 'subagent-settled'].includes(source?.kind);
@@ -527,9 +528,12 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
   );
   let group = [];
   let cleanMemoryTurn = true;
+  let lastScheduleCall = -1;
   let originalGroup;
   let latestGroup;
   for (const event of currentTurn) {
+    if (event.type === 'tool/call' && isNativeScheduleMutation(event.data.name))
+      lastScheduleCall = event.seq;
     if (event.type === 'step/start') {
       if (group.length) {
         originalGroup ??= group;
@@ -582,7 +586,12 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
     ...empty,
     human: latest?.proof ?? null,
     memoryWriteText:
-      cleanMemoryTurn && latest?.textOnly && originalHuman ? latest.text : null,
+      cleanMemoryTurn &&
+      latest?.textOnly &&
+      originalHuman &&
+      latest.proof.sequence > lastScheduleCall
+        ? latest.text
+        : null,
     vocationalFiles,
     originalHuman: latest?.textOnly === false ? null : originalHuman,
     firstMemoryAttempt:
