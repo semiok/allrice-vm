@@ -509,7 +509,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       resource: { kind: 'session', id: root.nativeSessionId },
                       actions: [
                         'session/follow',
-                        'session/page',
+                        'session/events',
                         'session/fork',
                       ],
                     },
@@ -1779,7 +1779,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
         expect(f.guestPreviewReads).toHaveBeenCalledTimes(guestCallsBefore);
 
-        const officeCrossWorkspace = await f.rpc('officeToPdf/render', {
+        const officeCrossWorkspace = await f.rpc('officeKit/render', {
           workspaceFileScopeId: f.root.nativeSessionId,
           path: `/work/employees/${f.foreignWorkspaceEmployee.id}/deck.pptx`,
           priority: 'foreground',
@@ -1789,7 +1789,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
 
         // 6. Office preview explicitly reports gateway/invocation-unavailable instead of silent 404.
-        const officeGen = await f.rpc('officeToPdf/generation', {});
+        const officeGen = await f.rpc('officeKit/generation', {});
         expect(officeGen.status).toBe(200);
         expect(await officeGen.json()).toMatchObject({
           result: {
@@ -1797,7 +1797,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             error: { code: 'gateway/invocation-unavailable' },
           },
         });
-        const officeRender = await f.rpc('officeToPdf/render', {
+        const officeRender = await f.rpc('officeKit/render', {
           workspaceFileScopeId: f.root.nativeSessionId,
           path: 'deck.pptx',
           priority: 'foreground',
@@ -1811,7 +1811,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
 
         // 7. Root archival and login expiry between Worker read and Web send leak 0 bytes;
-        // officeToPdf/generation still returns explicit gateway/invocation-unavailable when selection is archived.
+        // officeKit/generation still returns explicit gateway/invocation-unavailable when selection is archived.
         f.setBeforeBrowserWrite(async () => {
           f.setBeforeBrowserWrite(undefined);
           await f.db`update allrice_chat_sessions set archived_at=clock_timestamp() where id=${f.root.threadId}`;
@@ -1825,7 +1825,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(await archivedRoot.text()).not.toContain(
           'hello from account preview',
         );
-        const officeGenArchived = await f.rpc('officeToPdf/generation', {});
+        const officeGenArchived = await f.rpc('officeKit/generation', {});
         expect(officeGenArchived.status).toBe(200);
         expect(await officeGenArchived.json()).toMatchObject({
           result: {
@@ -2031,7 +2031,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               grants: [
                 {
                   resource: { kind: 'session', id: f.root.nativeSessionId },
-                  actions: ['session/follow', 'session/page'],
+                  actions: ['session/follow', 'session/events'],
                 },
               ],
             },

@@ -118,7 +118,7 @@ export async function collectProfileArtifacts({
         '/node_modules/@deepseek-ai/dsh-client-ui-layout/lib/client.js',
       ) ||
       sha256(await readFile(layoutEntry)) !==
-        '686fb83c91c8ff8d03c365bb666ef34dacc3dd110eb768deacbc7998b885c8c1'
+        'd6648aaaf9cca96387c3b835c7fbd1d9eddcfe4751336b50b59597756023b9ec'
     )
       throw new Error('Profile did not select the pinned native layout');
     if (web.host !== host)

@@ -154,9 +154,9 @@ class M5Test(unittest.TestCase):
         self.git('commit', '-qm', 'first')
         self.sha = self.git('rev-parse', 'HEAD').strip()
         for home in (self.m1, self.m5):
-            write(os.path.join(home, '.local/opt/node-22.23.2/bin/pnpm'), PNPM, 0o755)
-            write(os.path.join(home, '.local/opt/node-22.23.2/bin/vitest'), VITEST, 0o755)
-            write(os.path.join(home, '.local/opt/node-22.23.2/bin/node'), NODE, 0o755)
+            write(os.path.join(home, '.local/opt/node-24.22.3/bin/pnpm'), PNPM, 0o755)
+            write(os.path.join(home, '.local/opt/node-24.22.3/bin/vitest'), VITEST, 0o755)
+            write(os.path.join(home, '.local/opt/node-24.22.3/bin/node'), NODE, 0o755)
         write(os.path.join(self.m1, '.local/bin/codex'), CODEX, 0o755)
         self.codex = os.path.join(self.m5, 'codex')
         write(self.codex, CODEX, 0o755)
@@ -171,8 +171,8 @@ class M5Test(unittest.TestCase):
         self.ssh = os.path.join(self.bin, 'ssh')
         write(self.ssh, SSH, 0o755)
         # m5-test sets its own PATH, which starts with the Node directory: stubs go there.
-        write(os.path.join(self.m1, '.local/opt/node-22.23.2/bin/sysctl'), SYSCTL, 0o755)
-        write(os.path.join(self.m1, '.local/opt/node-22.23.2/bin/vm_stat'), VM_STAT, 0o755)
+        write(os.path.join(self.m1, '.local/opt/node-24.22.3/bin/sysctl'), SYSCTL, 0o755)
+        write(os.path.join(self.m1, '.local/opt/node-24.22.3/bin/vm_stat'), VM_STAT, 0o755)
         self.leases = os.path.join(self.m1, 'allrice-dev/qa/m5-test/leases')
         self.th = os.path.join(self.base, 'home')  # HOME of installs, builds, tests and Codex's commands on M5
 
@@ -387,7 +387,7 @@ class M5Test(unittest.TestCase):
             shutil.copy2(Path(HERE, name), isolated / name)
         lib = isolated / 'lib.sh'
         original = lib.read_text()
-        fake_mv = Path(self.m1, '.local/opt/node-22.23.2/bin/mv')
+        fake_mv = Path(self.m1, '.local/opt/node-24.22.3/bin/mv')
         for broken in ('lock', 'rename'):
             with self.subTest(broken=broken):
                 lib.write_text(original + ('\nflock_fd() { return 1; }\n' if broken == 'lock' else ''))
@@ -469,7 +469,7 @@ class M5Test(unittest.TestCase):
     def test_processes_left_in_a_slot_are_stopped_first(self):
         self.assertEqual(self.run_m5('--', 'l.test.ts').returncode, 0)
         wt = os.path.join(self.base, 'slots/slot-1')
-        node = os.path.join(self.m5, '.local/opt/node-22.23.2/bin/node')  # "our" Node, standing in
+        node = os.path.join(self.m5, '.local/opt/node-24.22.3/bin/node')  # "our" Node, standing in
         write(node, NODE, 0o755)
         # test processes that outlived their run (no lock descriptor): one working in the worktree,
         # one elsewhere naming it, and a child of one; a user's process there is left alone
@@ -490,7 +490,7 @@ class M5Test(unittest.TestCase):
     def test_left_node_started_by_name_is_found(self):
         self.assertEqual(self.run_m5('--', 'l.test.ts').returncode, 0)
         wt = os.path.join(self.base, 'slots/slot-1')
-        node = os.path.join(self.m5, '.local/opt/node-22.23.2/bin/node')
+        node = os.path.join(self.m5, '.local/opt/node-24.22.3/bin/node')
         os.unlink(node)  # This one test needs a real Node, only for execution.
         os.symlink(os.path.realpath(shutil.which('node')), node)
         # "exec node …" from a pnpm shim: argv[0] is just "node", the command line names no path of ours
@@ -525,7 +525,7 @@ class M5Test(unittest.TestCase):
                                (['run', '--maxWorkers', '9', 'a'], 'exec vitest run a --maxWorkers=4'),
                                (['run', 'a'], 'exec vitest run a --maxWorkers=4')):
             with self.subTest(args=args):
-                path = os.path.join(self.m5, '.local/opt/node-22.23.2/bin') + ':' + os.environ['PATH']
+                path = os.path.join(self.m5, '.local/opt/node-24.22.3/bin') + ':' + os.environ['PATH']
                 subprocess.run([vitest] + args, env=dict(os.environ, HOME=self.th, PATH=path, M5T_VITEST_CAP='4'), check=True,
                                capture_output=True, cwd=os.path.dirname(vitest))
                 self.assertEqual(self.calls(self.th)[-1][0], expected)

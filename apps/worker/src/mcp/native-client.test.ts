@@ -1,8 +1,10 @@
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../../test/native-tool-call.fixture.js';
 import { Context } from '@deepseek-ai/cordis';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime from '@deepseek-ai/dsh-tools';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
-import { apply } from '@deepseek-ai/dsh-mcp-client';
+import { apply, Config } from '@deepseek-ai/dsh-mcp-client';
 import { expect, it } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { connectorInputDigest } from '@allrice/database';
@@ -14,22 +16,24 @@ it('reuses the published DSH client for anonymous discovery and real HTTP execut
   const server = await startMcpAcceptanceService({ anonymous: true });
   const ctx = new Context();
   try {
-    await ctx.plugin(SystemPrompt);
-    await ctx.plugin(ToolRuntime);
-    await apply(ctx, {
-      transport: 'streamable-http',
-      serverName: 'app',
-      url: server.target,
-      headers: {},
-      toolCallTimeoutMs: 10_000,
-      failOnStartupError: true,
-      reconnect: { enabled: false },
-    });
+    await loadFixtureToolRuntime(ctx);
+    await apply(
+      ctx,
+      Config({
+        transport: 'streamable-http',
+        serverName: 'app',
+        url: server.target,
+        headers: {},
+        toolCallTimeoutMs: 10_000,
+        failOnStartupError: true,
+        reconnect: { enabled: false },
+      }),
+    );
     const tool = ctx.tools
-      .schemas()
+      .getAll()
       .find((t) => t.description === 'Read synthetic records');
     expect(tool?.name).toMatch(/^mcp__app__records_list_/);
-    const result = await ctx.tools.execute({
+    const result = await executeNativeTool(ctx.tools, {
       signal: new AbortController().signal,
       callId: ToolCallId('native-baseline'),
       name: tool!.name,

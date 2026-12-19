@@ -44,7 +44,6 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     const host = await startInstalledProfile(
       new URL('./fixtures/sidebar-status-client.js', import.meta.url),
       {
-        expectedDshVersion: '0.2.1-rc.2',
         stockLayout: true,
         hostFixture: {
           source: new URL(

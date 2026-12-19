@@ -47,7 +47,7 @@ describe('native resource projection is bounded by the original root and access'
     const values = projectSessions(selected, rows);
     expect(
       values
-        .filter((binding) => binding.role.actions.includes('session/page'))
+        .filter((binding) => binding.role.actions.includes('session/events'))
         .map((binding) => binding.resource),
     ).toEqual([
       { kind: 'session', id: 'root' },
@@ -76,7 +76,7 @@ describe('native resource projection is bounded by the original root and access'
     };
     expect(
       projectSessions(forkIssue, rows)
-        .filter((binding) => binding.role.actions.includes('session/page'))
+        .filter((binding) => binding.role.actions.includes('session/events'))
         .map((binding) => binding.resource),
     ).toEqual([
       { kind: 'session', id: 'fork' },

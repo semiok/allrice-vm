@@ -32,23 +32,13 @@ export const accountNativeProfileRestrictions = Object.freeze([
     'bash-sandbox',
     'workspace-changes',
     'file-reference-local',
-    'office-to-pdf',
+    'office-kit',
     'mcp-resources',
     'ui-settings-shell',
     'cordis-client-runner',
     'ui-cordis',
     'tool-subagent-control',
-    'tool-subagent-list-agents',
   ].map((id) => Object.freeze({ id, disabled: true })),
-  {
-    insert: [
-      { id: 'agent-team', name: '@deepseek-ai/dsh-experimental-agent-team' },
-      {
-        id: 'ui-agent-team',
-        name: '@deepseek-ai/dsh-experimental-client-ui-agent-team',
-      },
-    ],
-  },
 ]);
 
 const employeeVersion = z.object({
@@ -282,7 +272,7 @@ export const accountRpcSchema = z
   .refine(
     ({ endpoint, teamThreadId }) =>
       teamThreadId === undefined ||
-      endpoint === 'session/page' ||
+      endpoint === 'session/events' ||
       endpoint === 'session/attachment' ||
       endpoint === 'session/cancel',
   )

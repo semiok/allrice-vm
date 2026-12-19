@@ -55,8 +55,9 @@ export function installNativeWeb(ctx, broker) {
         ctx,
         WEB_SEARCH_MAX_RESULTS,
         WEB_SEARCH_MAX_QUERIES,
+        800,
         DEFAULT_WEB_TOOL_TIMEOUT_MS,
-        tools.has('web.fetch'),
+        () => tools.has('web.fetch'),
       );
       registered.add('web.search');
     }

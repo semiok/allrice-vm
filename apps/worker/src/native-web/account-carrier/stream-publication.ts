@@ -1,4 +1,5 @@
 import {
+  dEntryProjectionChanges,
   type DEntryAccountDirectory,
   type RequestContext,
 } from '@allrice/contracts';
@@ -141,11 +142,16 @@ export function createAccountStreamPublication({
     const removal = event === 'api-session/removed';
     const control = endpoint === 'session/control';
     const baseline = control && frame.type === 'baseline';
-    const key = frame.key;
-    const childProjection =
-      key === 'tokenUsage' ||
-      key === 'subagentTiming' ||
-      key === 'subagentCatalog';
+    const childChanges = new Set(
+      control && frame.type === 'projection'
+        ? dEntryProjectionChanges.parse(frame.changes).map(({ key }) => key)
+        : [],
+    );
+    const childProjection = [
+      'tokenUsage',
+      'subagentTiming',
+      'subagentCatalog',
+    ].some((key) => childChanges.has(key));
     if (
       !catalog &&
       (control
@@ -271,19 +277,18 @@ export function createAccountStreamPublication({
           const { asOfSeq, values: projected } = projection;
           // On a terminal edge send usage and timing from the same native
           // cut, including when the earlier usage delta missed this mux.
-          const entries =
-            baseline || terminalSeq !== undefined
-              ? Object.entries(projected)
-              : childProjection && projected[key] !== undefined
-                ? [[key, projected[key]] as const]
-                : [];
-          for (const [key, value] of entries)
+          const changes = Object.entries(projected)
+            .filter(
+              ([key]) =>
+                baseline || terminalSeq !== undefined || childChanges.has(key),
+            )
+            .map(([key, val]) => ({ key, val }));
+          if (changes.length)
             values.push({
               type: 'projection',
               sessionId: row.sessionId,
               seq: asOfSeq,
-              key,
-              value,
+              changes,
             });
         }
       }

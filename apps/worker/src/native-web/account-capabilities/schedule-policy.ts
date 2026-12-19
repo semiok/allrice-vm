@@ -26,11 +26,7 @@ export type AccountEmployeeWriteObservation = Readonly<{
   finish(nativeSessionId: string, operationId: string): Promise<void>;
 }>;
 
-const scheduleMutations = [
-  'schedule_create',
-  'schedule_update',
-  'schedule_delete',
-] as const;
+const scheduleMutations = ['schedule_create', 'schedule_edit'] as const;
 type ScheduleMutation = (typeof scheduleMutations)[number];
 
 export function isScheduleMutation(name: string): name is ScheduleMutation {
@@ -46,6 +42,8 @@ const nativeScheduleRejections = new Set([
   'time_out_of_range',
   'frequency_too_high',
   'subagent_session',
+  'schedule_not_found',
+  'schedule_conflict',
 ]);
 
 export function committedScheduleId(
@@ -56,12 +54,24 @@ export function committedScheduleId(
   if (
     value &&
     typeof value === 'object' &&
+    !('code' in value) &&
     'id' in value &&
     typeof value.id === 'string' &&
     value.id.length &&
     (name === 'schedule_create' || value.id === expected)
   )
     return value.id;
+}
+
+export function keepsAccountScheduleTarget(
+  name: ScheduleMutation,
+  args: unknown,
+): boolean {
+  if (!args || typeof args !== 'object') return false;
+  const target = 'target' in args ? args.target : undefined;
+  return name === 'schedule_create'
+    ? target === 'this_session'
+    : target === undefined;
 }
 
 /** The stock scheduler calls the supplied signal at its persistence boundary,

@@ -481,9 +481,11 @@ export class GatewayLlmAdapter extends LlmAdapter {
           (error instanceof TypeError &&
             isModelConnectionFailure(undefined, error.message)))
       )
-        throw new LlmError(
-          modelConnectionInterruptedCopy,
-          'CONNECTION_CLOSED',
+        throw LlmError.fromFailure(
+          {
+            message: modelConnectionInterruptedCopy,
+            code: 'CONNECTION_CLOSED',
+          },
           { cause: error },
         );
       throw error;
@@ -544,13 +546,11 @@ export class GatewayLlmAdapter extends LlmAdapter {
     });
     if (response.status === 413) {
       await response.body?.cancel();
-      throw new LlmError(
-        'Model request exceeds the maximum input size',
-        'INPUT_TOO_LARGE',
-        {
-          status: 413,
-        },
-      );
+      throw LlmError.fromFailure({
+        message: 'Model request exceeds the maximum input size',
+        code: 'INPUT_TOO_LARGE',
+        status: 413,
+      });
     }
     if (!response.body)
       throw new LlmError('Host gateway returned no stream', 'TRANSPORT', {
@@ -637,7 +637,10 @@ export class GatewayLlmAdapter extends LlmAdapter {
         }
       }
       if (!terminal && response.ok)
-        throw new LlmError(modelConnectionInterruptedCopy, 'CONNECTION_CLOSED');
+        throw LlmError.fromFailure({
+          message: modelConnectionInterruptedCopy,
+          code: 'CONNECTION_CLOSED',
+        });
       if (buffer.trim() || !terminal)
         throw new LlmError(
           'Host gateway stream ended without terminal',

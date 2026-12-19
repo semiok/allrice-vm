@@ -30,7 +30,8 @@ import LlmRuntime, {
   isAgentLoopRequest,
 } from '@deepseek-ai/dsh-llm';
 import * as LlmRetry from '@deepseek-ai/dsh-llm-retry';
-import SessionStore, { SessionId } from '@deepseek-ai/dsh-session';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import { SessionId } from '@deepseek-ai/dsh-session';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';

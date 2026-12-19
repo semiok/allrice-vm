@@ -1,3 +1,4 @@
+import { hasDirectNativeParent } from './allrice-agent-tree.mjs';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isNativeRuntimeContext } from './allrice-native-run-journal.mjs';
@@ -775,10 +776,22 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       const child = liveAgent(id);
       const parentId = child?.session.header.parentSession;
       const parent = parentId && liveAgent(parentId);
-      if (!parent || !scope.agents.isOwnedBy(id, parent)) return;
-      const team = scope.get?.('agentTeams')?.tryMembership(child);
-      const teamMember =
-        team?.role === 'teammate' && original(team.root) === parent;
+      if (!hasDirectNativeParent(scope, child, parent)) return;
+      try {
+        const runtime = scope.get?.('subagents');
+        if (!runtime || runtime.rootOf(child) !== runtime.rootOf(parent))
+          return;
+      } catch {
+        return;
+      }
+      const account = scope.get?.('allriceAccountGuestReady');
+      const teamMount = account?.teamMountSignal?.(child);
+      const teamMember = Boolean(
+        teamMount &&
+        !teamMount.aborted &&
+        scope.get?.('agentTeams')?.isEnabled(child) &&
+        runtimeRoot(child) === parent,
+      );
       const subagentEpoch = teamMember
         ? undefined
         : scope.get?.('allriceAccountGuestReady')?.subagentChildEpoch?.(id);
@@ -838,6 +851,13 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     },
     global,
   );
+  function runtimeRoot(agent) {
+    try {
+      return original(scope.get?.('subagents')?.rootOf(agent));
+    } catch {
+      return undefined;
+    }
+  }
   function sameNativeTeam(sender, receiver, from, to) {
     const lead = from?.child === sender ? from.parent : sender;
     if (
@@ -847,13 +867,11 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     )
       return false;
     const teams = scope.get?.('agentTeams');
-    const first = teams?.tryMembership(sender);
-    const second = teams?.tryMembership(receiver);
     return (
-      first?.role === (sender === lead ? 'lead' : 'teammate') &&
-      second?.role === (receiver === lead ? 'lead' : 'teammate') &&
-      original(first.root) === lead &&
-      original(second.root) === lead
+      runtimeRoot(sender) === lead &&
+      runtimeRoot(receiver) === lead &&
+      teams?.isEnabled(sender) &&
+      teams.isEnabled(receiver)
     );
   }
 

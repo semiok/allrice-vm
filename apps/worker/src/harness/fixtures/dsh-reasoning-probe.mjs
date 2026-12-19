@@ -20,5 +20,5 @@ try {
     'PROBE_RESULT=' + JSON.stringify({ codex: codex.reasoning, networkCalls }),
   );
 } finally {
-  await ctx.root.fiber.dispose();
+  await ctx.fiber.dispose();
 }

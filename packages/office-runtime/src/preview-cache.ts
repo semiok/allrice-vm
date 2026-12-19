@@ -11,7 +11,7 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import { join } from 'node:path';
-import type { OfficeToPdfResult } from '@deepseek-ai/dsh-office-to-pdf';
+import type { OfficeKitResult } from '@deepseek-ai/dsh-office-kit';
 
 const MiB = 1024 * 1024;
 const maxPdfBytes = 100 * MiB; // DSH's completed PDF limit.
@@ -38,7 +38,7 @@ export function officePreviewCacheKey(
   );
 }
 
-type Metadata = Omit<OfficeToPdfResult, 'pdf'> & {
+type Metadata = Omit<OfficeKitResult, 'pdf'> & {
   byteLength: number;
   cachedAt: number;
   sha256: string;
@@ -147,7 +147,7 @@ export class OfficePreviewCache {
   async read(
     key: string,
     signal?: AbortSignal,
-  ): Promise<OfficeToPdfResult | undefined> {
+  ): Promise<OfficeKitResult | undefined> {
     if (!entryName.test(key)) return;
     try {
       const entry = join(this.directory, key);
@@ -200,7 +200,7 @@ export class OfficePreviewCache {
     }
   }
 
-  write(key: string, result: OfficeToPdfResult) {
+  write(key: string, result: OfficeKitResult) {
     // DSH already coalesces conversions. Bound copies waiting for a slow disk.
     const bytes = result.pdf.byteLength;
     if (
@@ -228,7 +228,7 @@ export class OfficePreviewCache {
     await this.trimming;
   }
 
-  private async publish(key: string, pdf: Buffer, result: OfficeToPdfResult) {
+  private async publish(key: string, pdf: Buffer, result: OfficeKitResult) {
     await mkdir(this.directory, { recursive: true, mode: 0o700 });
     if (!(await this.ownsDirectory())) return;
     const meta = JSON.stringify({

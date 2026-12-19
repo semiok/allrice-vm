@@ -1,3 +1,5 @@
+import type { ScheduleCatalogEntry } from '@deepseek-ai/dsh-schedule';
+import { isFixedSessionSchedule } from './schedule-snapshot.js';
 import {
   sameDEntryIdentity,
   type RequestContext,
@@ -26,8 +28,7 @@ import type { DEntryNativeDataPort } from './native-data.js';
 export const scheduleEndpoints = [
   'schedule/catalog',
   'schedule/history',
-  'schedule/update',
-  'schedule/delete',
+  'schedule/edit',
 ] as const;
 export type NativeScheduleAction = (typeof scheduleEndpoints)[number];
 
@@ -90,6 +91,10 @@ function unalias(value: string, local: string) {
       .min(1)
       .parse(value.slice(separator + 1)),
   };
+}
+
+function isFixedScheduleReply(value: object): value is ScheduleCatalogEntry {
+  return 'target' in value && 'involvedSessionIds' in value;
 }
 
 async function joinAll<T>(work: Promise<T>[]) {
@@ -229,7 +234,8 @@ export function createDEntryScheduleReader(
         if (transientNativeFailure(error)) throw new DEntryNativeUnavailable();
         throw error;
       });
-      const ids = [...new Set(records.map(({ sessionId }) => sessionId))];
+      const scoped = records.filter(isFixedSessionSchedule);
+      const ids = [...new Set(scoped.map(({ target }) => target.sessionId))];
       const links = new Map(
         await joinAll(
           ids.map(async (nativeId) => {
@@ -269,12 +275,15 @@ export function createDEntryScheduleReader(
       return {
         employee: { ...employee, available: true },
         authorize,
-        rows: records.map((record) => {
+        rows: scoped.flatMap((record) => {
+          const { sessionId } = record.target;
+          const link = links.get(sessionId);
+          if (!link) return [];
           // Reserve the adapter namespace, even for local IDs that require
           // no translation. Never let a guest create a cross-owner alias.
           if (
             record.id.startsWith(aliasPrefix) ||
-            record.sessionId.startsWith(aliasPrefix)
+            sessionId.startsWith(aliasPrefix)
           )
             throw new DEntryNativeUnavailable();
           const translated =
@@ -283,19 +292,30 @@ export function createDEntryScheduleReader(
               : {
                   ...record,
                   id: alias(employee, record.id),
-                  sessionId: alias(employee, record.sessionId),
+                  target: {
+                    kind: 'session' as const,
+                    sessionId: alias(employee, sessionId),
+                  },
+                  involvedSessionIds: [alias(employee, sessionId)],
+                  ...(record.lastDelivery && {
+                    lastDelivery: {
+                      ...record.lastDelivery,
+                      targetSessionId: alias(employee, sessionId),
+                    },
+                  }),
                 };
-          const link = links.get(record.sessionId);
-          return {
-            record: translated,
-            fact: {
-              id: translated.id,
-              sessionId: translated.sessionId,
-              employeeId: employee.id,
-              threadId: link?.threadId,
-              sessionTitle: link?.sessionTitle,
+          return [
+            {
+              record: translated,
+              fact: {
+                id: translated.id,
+                sessionId: translated.target.sessionId,
+                employeeId: employee.id,
+                threadId: link?.threadId,
+                sessionTitle: link.sessionTitle,
+              },
             },
-          };
+          ];
         }),
       };
     } catch (error) {
@@ -367,29 +387,11 @@ export function createDEntryScheduleReader(
     const method = TYPERT_REMOTE.methods[endpoint];
     const { request } = method.input({ strict: true }).create().parse(args);
     const id = unalias(request.id, local);
-    const session = unalias(request.sessionId, local);
-    if (id.employee !== session.employee)
-      throw new DataAccessError('authorization_denied');
     const employee = (await readDirectory(signal)).find(
       ({ id: employeeId }) => employeeId === id.employee,
     );
     if (!employee) throw new DataAccessError('authorization_denied');
-    const native: Record<string, unknown> = {
-      ...request,
-      id: id.value,
-      sessionId: session.value,
-    };
-    if (endpoint === 'schedule/update') {
-      const {
-        request: { expected },
-      } = TYPERT_REMOTE.methods[endpoint]
-        .input({ strict: true })
-        .create()
-        .parse(args);
-      if (expected.id !== request.id)
-        throw new DataAccessError('authorization_denied');
-      native.expected = { ...expected, id: id.value };
-    }
+    const native = { ...request, id: id.value };
     const selection = await identifyTarget(employee, signal);
     let target;
     try {
@@ -416,9 +418,35 @@ export function createDEntryScheduleReader(
         authorize: source.assertCurrent,
       };
     }
+    const catalog = await target.run('schedule/catalog', {}, target.signal);
+    if (!catalog.ok) throw new DEntryNativeUnavailable();
+    const task = TYPERT_REMOTE.methods['schedule/catalog'].result
+      .create()
+      .parse(catalog.value)
+      .find((row) => row.id === id.value);
+    if (!task || !isFixedSessionSchedule(task))
+      throw new DataAccessError('authorization_denied');
+    const expectedRoot = task.target.sessionId;
+    const root = await findRoot(
+      selection.context,
+      selection.identity,
+      source.binding.vmId,
+      expectedRoot,
+    );
+    if (
+      !root ||
+      root.rootNativeSessionId !== expectedRoot ||
+      root.vmId !== source.binding.vmId ||
+      !sameDEntryIdentity(root.identity, {
+        ...selection.identity,
+        threadId: root.identity.threadId,
+      })
+    )
+      throw new DataAccessError('authorization_denied');
+    await target.authorize(target.signal);
     const result = await target.run(
       endpoint,
-      { request: native },
+      { request: native, boundSessionId: expectedRoot },
       target.signal,
     );
     if (!result.ok || id.employee === local)
@@ -432,8 +460,24 @@ export function createDEntryScheduleReader(
             ? {
                 ...value,
                 id: request.id,
-                ...('record' in value && {
-                  record: { ...value.record, id: request.id },
+                ...(isFixedScheduleReply(value) && {
+                  target: {
+                    kind: 'session',
+                    sessionId: alias(employee, expectedRoot),
+                  },
+                  involvedSessionIds: [alias(employee, expectedRoot)],
+                  ...(value.lastDelivery && {
+                    lastDelivery: {
+                      ...value.lastDelivery,
+                      targetSessionId: alias(employee, expectedRoot),
+                    },
+                  }),
+                }),
+                ...('records' in value && {
+                  records: value.records.map((row) => ({
+                    ...row,
+                    targetSessionId: alias(employee, row.targetSessionId),
+                  })),
                 }),
               }
             : value,

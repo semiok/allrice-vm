@@ -1,3 +1,4 @@
+import { hasDirectNativeParent } from './allrice-agent-tree.mjs';
 /* global AbortController */
 import { realpath } from 'node:fs/promises';
 import { isAbsolute, relative } from 'node:path';
@@ -18,7 +19,7 @@ export function installRunAdmission(host) {
     host.assertRoot(binding.record, binding.record.agent.id);
     return binding;
   }
-  function identity(agent) {
+  function identity(agent, preparing = false) {
     const state = current();
     const root = state.record.agent;
     const seen = new Set();
@@ -29,14 +30,12 @@ export function installRunAdmission(host) {
       seen.add(cursor);
       const header = cursor.session.header;
       const parent = ctx.agents.get(header.parentSession);
-      if (
-        header.origin !== 'subagent' ||
-        !parent ||
-        !ctx.agents.isOwnedBy(cursor.id, parent)
-      )
+      if (!hasDirectNativeParent(ctx, cursor, parent))
         throw Error('RUN_SESSION_DENIED');
       cursor = parent;
     }
+    if (!preparing && agent !== root && ctx.subagents.rootOf(agent) !== root)
+      throw Error('RUN_SESSION_DENIED');
     return {
       runId: state.runId,
       nativeSessionId: agent.id,
@@ -66,13 +65,18 @@ export function installRunAdmission(host) {
     if (!identities.has(agent.id)) throw Error('RUN_SESSION_DENIED');
     return value;
   }
-  ctx.on('subagent/start', (info) => {
-    if (info.local) announce(ctx.agents.get(info.id));
-  });
+  ctx.on(
+    'subagent/start',
+    (info) => {
+      if (info.local) announce(ctx.agents.get(info.id));
+    },
+    { global: true },
+  );
   ctx.on('agent/created', async ({ agent, signal }) => {
     if (agent.session.header.origin !== 'subagent') return;
-    identity(agent);
+    identity(agent, true);
     await checkDirectory(agent, signal);
+    identity(agent, true);
     host.employeeDocuments?.bindChild(agent, current().record.agent);
   });
   ctx.on(

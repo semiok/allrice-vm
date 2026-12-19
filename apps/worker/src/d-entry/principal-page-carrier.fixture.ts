@@ -635,7 +635,7 @@ export async function fixture(
       selection: pageSelection,
       scopeId,
       rpcId: '',
-      endpoint: 'session/page',
+      endpoint: 'session/events',
       payload: {
         args: {
           request: {

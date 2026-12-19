@@ -10,6 +10,7 @@ import {
   updateEmployeeInstance,
 } from '@allrice/database';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-schedule/remote';
+import { SessionId } from '@deepseek-ai/dsh-session';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../packages/database/src/run-authority.fixture.ts';
@@ -141,7 +142,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         values (${host.personId},${host.organizationId},${host.vmId},${host.instanceId},1,
           ${host.generation},'running',${randomUUID()},clock_timestamp())`;
       const selector = {
-        sessionId: root.nativeSessionId,
+        sessionId: SessionId(root.nativeSessionId),
         id: 'schedule-' + randomUUID(),
       };
       const directory = vi.fn(async () => {
@@ -153,17 +154,27 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     // The test Guest can delay the offer ACK or the exact operation. The
     // account root, admission transaction and all PG lock telemetry are real.
     function owner(
+      selector: Awaited<ReturnType<typeof setup>>['selector'],
       afterMarker: () => Promise<void>,
       nativeDelete: () => Promise<boolean>,
       afterAdmission: () => void | Promise<void> = () => {},
     ) {
       return {
+        resolveScheduleTarget: vi.fn<NativeWebOwner['resolveScheduleTarget']>(
+          async (id, current, caller) => {
+            await current(caller);
+            expect(id).toBe(selector.id);
+            return selector.sessionId;
+          },
+        ),
         runSchedule: vi.fn<NativeWebOwner['runSchedule']>(
           async (endpoint, args, current, caller, admit) => {
-            if (endpoint !== 'schedule/delete' || !admit)
+            if (endpoint !== 'schedule/edit' || !admit)
               throw Error(
                 'Unexpected full Guest catalog or missing write admission',
               );
+            const { boundSessionId, ...nativeArgs } = args;
+            expect(boundSessionId).toBe(selector.sessionId);
             await current(caller);
             await afterMarker();
             let offered: Promise<boolean> | undefined;
@@ -178,13 +189,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const { request } = TYPERT_REMOTE.methods[endpoint]
               .input()
               .create()
-              .parse(args);
+              .parse(nativeArgs);
+            expect(request).toEqual({ id: selector.id, action: 'delete' });
             const value = TYPERT_REMOTE.methods[endpoint].result.create().parse(
               deleted
                 ? { id: request.id, deleted }
                 : {
                     id: request.id,
-                    deleted,
                     code: 'schedule_not_found',
                   },
             );
@@ -248,15 +259,20 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await confirm.promise;
         return true;
       });
-      const guest = owner(async () => {}, nativeDelete, admitted.resolve);
+      const guest = owner(
+        f.selector,
+        async () => {},
+        nativeDelete,
+        admitted.resolve,
+      );
       const result = readProductionAccountSchedule(
         {
           ...f,
           owner: guest,
           assertCurrent: async (active) => active.throwIfAborted(),
         },
-        'schedule/delete',
-        { request: f.selector },
+        'schedule/edit',
+        { request: { id: f.selector.id, action: 'delete' } },
         signal,
       );
       void offered.promise.catch(() => {});
@@ -271,8 +287,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await noGuestWaitLocks(f.db, 'waiting for exact delete');
         expect(f.directory).not.toHaveBeenCalled();
         expect(guest.runSchedule.mock.calls.map(([method]) => method)).toEqual([
-          'schedule/delete',
+          'schedule/edit',
         ]);
+        expect(guest.resolveScheduleTarget).toHaveBeenCalledTimes(1);
       } finally {
         releaseShared.resolve();
         confirm.resolve();
@@ -290,18 +307,22 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const waiting = deferredPromptFact<void>();
       const acknowledge = deferredPromptFact<void>();
       const nativeDelete = vi.fn(async () => true);
-      const guest = owner(async () => {
-        waiting.resolve();
-        await acknowledge.promise;
-      }, nativeDelete);
+      const guest = owner(
+        f.selector,
+        async () => {
+          waiting.resolve();
+          await acknowledge.promise;
+        },
+        nativeDelete,
+      );
       const result = readProductionAccountSchedule(
         {
           ...f,
           owner: guest,
           assertCurrent: async (active) => active.throwIfAborted(),
         },
-        'schedule/delete',
-        { request: f.selector },
+        'schedule/edit',
+        { request: { id: f.selector.id, action: 'delete' } },
         signal,
       );
       void result.catch(waiting.reject);
@@ -322,18 +343,22 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const f = await setup();
       const { priorWrite, releaseShared } = await holdSharedFirstWrite(f);
       const nativeDelete = vi.fn(async () => true);
-      const guest = owner(async () => {
-        await f.db`update allrice_sessions set expires_at=clock_timestamp() + interval '300ms'
+      const guest = owner(
+        f.selector,
+        async () => {
+          await f.db`update allrice_sessions set expires_at=clock_timestamp() + interval '300ms'
           where id=${f.context.sessionId}`;
-      }, nativeDelete);
+        },
+        nativeDelete,
+      );
       const result = readProductionAccountSchedule(
         {
           ...f,
           owner: guest,
           assertCurrent: async (active) => active.throwIfAborted(),
         },
-        'schedule/delete',
-        { request: f.selector },
+        'schedule/edit',
+        { request: { id: f.selector.id, action: 'delete' } },
         signal,
       );
       void result.catch(() => {});
@@ -372,11 +397,16 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const result = readProductionAccountSchedule(
         {
           ...f,
-          owner: owner(async () => {}, nativeDelete, admitted.resolve),
+          owner: owner(
+            f.selector,
+            async () => {},
+            nativeDelete,
+            admitted.resolve,
+          ),
           assertCurrent: async (active) => active.throwIfAborted(),
         },
-        'schedule/delete',
-        { request: f.selector },
+        'schedule/edit',
+        { request: { id: f.selector.id, action: 'delete' } },
         signal,
       );
       void result.catch(offered.reject);
@@ -414,6 +444,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         return true;
       });
       const guest = owner(
+        f.selector,
         async () => {},
         nativeDelete,
         () => revoke,
@@ -424,8 +455,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           owner: guest,
           assertCurrent: async (active) => active.throwIfAborted(),
         },
-        'schedule/delete',
-        { request: f.selector },
+        'schedule/edit',
+        { request: { id: f.selector.id, action: 'delete' } },
         signal,
       );
       void result.catch(offered.reject);
@@ -470,7 +501,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     it('denies foreign scope and preserves the denial for a sibling or missing native task', async () => {
       const f = await setup();
       const nativeDelete = vi.fn(async () => false);
-      const guest = owner(async () => {}, nativeDelete);
+      const guest = owner(f.selector, async () => {}, nativeDelete);
       const input = {
         ...f,
         owner: guest,
@@ -479,8 +510,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const invoke = (context: typeof f.context) =>
         readProductionAccountSchedule(
           { ...input, context },
-          'schedule/delete',
-          { request: f.selector },
+          'schedule/edit',
+          { request: { id: f.selector.id, action: 'delete' } },
           signal,
         );
       await expect(

@@ -1,3 +1,5 @@
+import { inspectNativeSession } from '../history-checkpoint.js';
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc';
 import type {
   DEntryModelDisclosure,
   DEntryModelDisclosureProof,
@@ -11,8 +13,8 @@ import type { Context } from '@deepseek-ai/cordis';
 import type {
   appendPluginRecord,
   pluginRecordOf,
-  Session,
-} from '@deepseek-ai/dsh-session';
+} from '@deepseek-ai/dsh-session-store';
+import type { Session } from '@deepseek-ai/dsh-session';
 import type {
   SessionEvent,
   SessionId,
@@ -1280,6 +1282,9 @@ function followPartSchema(z: typeof Zod) {
   return z.object({
     type: z.string().optional(),
     key: z.string().optional(),
+    changes: z
+      .array(z.object({ key: z.string(), val: z.unknown() }))
+      .optional(),
     cursor: z.int().min(-1).optional(),
     seq: z.int().optional(),
     asOfSeq: z.int().optional(),
@@ -1489,7 +1494,7 @@ export function installModelDisclosureHistory(
       const index = loaded
         ? liveIndex(loaded)
         : await (async () => {
-            const snapshot = await ctx.sessionController.inspect(id, signal);
+            const snapshot = await inspectNativeSession(ctx, id, signal);
             signal.throwIfAborted();
             return buildIndex(
               snapshot.events,
@@ -1628,9 +1633,13 @@ export function installModelDisclosureHistory(
         }
       }
       const snapshotCut = frame.type === 'snapshot' ? frame.cursor : undefined;
-      if (frame.type === 'projection' && isDEntryModelProjectionKey(frame.key))
-        project(frame.key, frame.value, frame.seq, frame.seq, true);
-      else if (projectionCut)
+      if (frame.type === 'projection') {
+        for (const { key, val } of frame.changes ?? [
+          { key: frame.key, val: frame.value },
+        ])
+          if (isDEntryModelProjectionKey(key))
+            project(key, val, frame.seq, frame.seq, true);
+      } else if (projectionCut)
         for (const key of dEntryModelProjectionKeys)
           project(
             key,

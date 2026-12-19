@@ -36,7 +36,6 @@ import { SelectField } from '../../components/select-field';
 import { createPortal } from 'react-dom';
 import {
   IconClockOutlineRegular,
-  useAnchoredPosition,
   useDismissOnOutsidePointer,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
@@ -254,14 +253,7 @@ function OnceTasksMenu({
   const url = sessionId
     ? '/api/v1/sessions/' + encodeURIComponent(sessionId) + '/once-tasks'
     : null;
-  const position = useAnchoredPosition({
-    open,
-    anchorRef: trigger,
-    panelRef: panel,
-    side: 'bottom',
-    gap: 5,
-    margin: 16,
-  });
+  const anchorName = `--allrice-once-task-${id.replace(/[^\w-]/g, '')}`;
   useDismissOnOutsidePointer(root, open, setOpen, panel);
 
   const invalidateRead = useCallback(() => {
@@ -753,6 +745,7 @@ function OnceTasksMenu({
         ref={trigger}
         type="button"
         className={css.trigger}
+        style={{ anchorName }}
         aria-label="定时任务"
         aria-haspopup="dialog"
         aria-expanded={open}
@@ -775,7 +768,7 @@ function OnceTasksMenu({
             role="dialog"
             aria-label="定时任务"
             tabIndex={-1}
-            style={position ?? { visibility: 'hidden', left: 0, top: 0 }}
+            style={{ positionAnchor: anchorName }}
             onKeyDown={onKeyDown}
           >
             <div className={css.heading}>

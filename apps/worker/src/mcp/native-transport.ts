@@ -1,7 +1,10 @@
 import { createHash } from 'node:crypto';
 import { Context } from '@deepseek-ai/cordis';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
+import SessionProjections from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import { createMcpToolDefinition } from '@deepseek-ai/dsh-mcp-client';
 import {
@@ -121,8 +124,11 @@ export function createNativeMcpTransport(
     input.signal.addEventListener('abort', stop, { once: true });
     try {
       input.signal.throwIfAborted();
-      await ctx.plugin(SystemPrompt);
-      await ctx.plugin(ToolRuntime);
+      await ctx.plugin(SessionData).await();
+      await ctx.plugin(SessionProjections).await();
+      await ctx.plugin(SystemPrompt).await();
+      await ctx.plugin(ToolRuntime).await();
+      await ctx.plugin(NativeToolRegistry).await();
       if (provider && input.oauth?.data.authorizationCode) {
         await auth(provider, {
           serverUrl: input.endpoint,
@@ -218,13 +224,13 @@ export function createNativeMcpTransport(
     return McpDiscoveredToolSchema.array()
       .max(128)
       .parse(
-        ctx.tools.schemas().map((tool) =>
+        ctx.tools.getAll().map((tool) =>
           redactMcpValue(
             {
               name: tool.name,
               description: tool.description ?? '',
               inputSchema: tool.parameters,
-              outputSchema: ctx.tools.get(tool.name)?.output.schema ?? null,
+              outputSchema: tool.output.schema ?? null,
             },
             secret,
           ),
@@ -267,13 +273,26 @@ export function createNativeMcpTransport(
               await input.assertAuthorized();
               input.signal.throwIfAborted();
               dispatched = true;
-              const result = await ctx.tools.execute({
+              const callId = ToolCallId('managed-mcp');
+              const batch = await ctx.tools.execute({
                 signal: input.signal,
-                callId: ToolCallId('managed-mcp'),
-                name: live.name,
-                arguments: input.arguments,
+                calls: [
+                  {
+                    type: 'tool-call',
+                    id: callId,
+                    name: live.name,
+                    arguments: JSON.stringify(input.arguments),
+                  },
+                ],
               });
-              if (!received()) throw new McpError('MCP_UNKNOWN');
+              const outcome = batch.results[0];
+              if (
+                batch.results.length !== 1 ||
+                outcome?.callId !== callId ||
+                !received()
+              )
+                throw new McpError('MCP_UNKNOWN');
+              const { result } = outcome;
               const safe = redactMcpValue(
                 result,
                 typeof input.oauth?.data.tokens?.access_token === 'string'

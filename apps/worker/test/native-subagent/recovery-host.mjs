@@ -77,10 +77,8 @@ try {
       label: 'crash child',
       delivery: 'parent',
       signal: new AbortController().signal,
-      request: {
-        parent: root,
-        prompt: [{ type: 'text', text: '崩溃前的子任务' }],
-      },
+      parent: root,
+      prompt: [{ type: 'text', text: '崩溃前的子任务' }],
     });
     await childStarted;
     await ctx.sessions.flush(root.session);
@@ -120,7 +118,12 @@ try {
 } catch (error) {
   process.send({ error: { name: error.name, message: error.message } });
 } finally {
-  if (ctx) await ctx.subagents.drainDescendants(ctx.agents.roots());
+  if (ctx)
+    await ctx.subagents.drainDescendants(
+      ctx.agents
+        .list()
+        .filter((agent) => ctx.subagents.rootOf(agent) === agent),
+    );
   if (server) await server.shutdown();
   if (ctx) await ctx.fiber.dispose();
   process.disconnect();

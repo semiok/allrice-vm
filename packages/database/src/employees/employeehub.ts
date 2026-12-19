@@ -26,7 +26,10 @@ import {
   employeeAccessTransaction,
 } from './employee-access-cancellation.ts';
 import { assertSessionReferencesReadable } from '../workspace/session-references.ts';
-import { assertEmployeeRunExecutionBinding } from '../conversation/current-execution-binding.ts';
+import {
+  assertEmployeeRunExecutionBinding,
+  nativeSessionVersionCompatible,
+} from '../conversation/current-execution-binding.ts';
 import { readEmployeeOrganizationContext } from './organization-context.ts';
 import { projectEmployeeTaskSuggestions } from './task-suggestions.ts';
 import { freezeManagedPythonBinding } from './managed-python-binding.ts';
@@ -1191,7 +1194,7 @@ export async function manageEmployeeAssignments(
           and assignment.workspace_id = ${workspaceId}
           and assignment.employee_id = ${employee.id}
           and assignment.active
-          and allrice_native_session_version_compatible(session.native_root_origin, version.manifest)
+          and ${nativeSessionVersionCompatible(transaction, transaction`session.native_root_origin`, transaction`version.manifest`)}
           and session.organization_id = assignment.organization_id
           and session.workspace_id = assignment.workspace_id
           and session.employee_version_id <> assignment.employee_version_id
@@ -1434,7 +1437,7 @@ export async function assignEmployeeVersion(
           and session.workspace_id = ${workspaceId}
           and session.employee_assignment_id = ${assignmentId}
           and session.employee_version_id <> ${update.employeeVersionId}
-          and allrice_native_session_version_compatible(session.native_root_origin, version.manifest)
+          and ${nativeSessionVersionCompatible(transaction, transaction`session.native_root_origin`, transaction`version.manifest`)}
         order by session.id
         for no key update of session
       )

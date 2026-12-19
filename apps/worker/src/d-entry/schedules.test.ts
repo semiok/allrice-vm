@@ -29,19 +29,35 @@ function setup() {
     scheduledAt: '2028-01-01T00:00:00.000Z',
   };
   const nativeSession = 'shared-native-root';
-  const record = { ...task, sessionId: nativeSession, status: 'active' };
+  const record = {
+    ...task,
+    target: { kind: 'session', sessionId: nativeSession },
+    involvedSessionIds: [nativeSession],
+    status: 'active',
+    updatedAt: '2027-12-31T12:00:00.000Z',
+  };
   const runLocal = vi.fn<NonNullable<ResolvedDEntryNativeOwner['runSchedule']>>(
     async () => ({ ok: true, value: [record] }),
   );
   const runTarget = vi.fn<
     NonNullable<ResolvedDEntryNativeOwner['runSchedule']>
-  >(async (endpoint) =>
-    endpoint === 'schedule/catalog'
-      ? { ok: true, value: [record] }
-      : endpoint === 'schedule/update'
-        ? { ok: true, value: { id: task.id, updated: true, record: task } }
-        : { ok: true, value: { id: task.id, deleted: true } },
-  );
+  >(async (endpoint, args) => {
+    if (endpoint === 'schedule/catalog') return { ok: true, value: [record] };
+    if (endpoint === 'schedule/edit') {
+      const { request } = TYPERT_REMOTE.methods['schedule/edit']
+        .input()
+        .create()
+        .parse({ request: args.request });
+      return {
+        ok: true,
+        value:
+          request.action === 'update'
+            ? { ...record, ...request.patch }
+            : { id: task.id, deleted: true },
+      };
+    }
+    throw Error('Unexpected Schedule endpoint ' + endpoint);
+  });
   let allowed = true;
   const target = {
     ...f.identity,
@@ -148,7 +164,7 @@ function setup() {
   };
 }
 
-it('distinguishes equal native IDs and restores raw title and compare record for writes', async () => {
+it('distinguishes equal native IDs and keeps the native revision and exact Session binding for writes', async () => {
   const f = setup();
   const catalog = await f.invoke('schedule/catalog', {}, f.signal);
   const [local, foreign] = catalog.directory!.tasks;
@@ -166,21 +182,17 @@ it('distinguishes equal native IDs and restores raw title and compare record for
   await catalog.authorize(f.signal);
   const request = {
     id: foreign!.id,
-    sessionId: foreign!.sessionId,
-    expected: { ...f.task, id: foreign!.id },
-    title: '修改后的任务',
+    action: 'update',
+    expectedUpdatedAt: f.record.updatedAt,
+    patch: { title: '修改后的任务' },
   };
-  const updated = await f.invoke('schedule/update', { request }, f.signal);
+  const updated = await f.invoke('schedule/edit', { request }, f.signal);
   await updated.authorize(f.signal);
   expect(f.runTarget).toHaveBeenLastCalledWith(
-    'schedule/update',
+    'schedule/edit',
     {
-      request: {
-        id: f.task.id,
-        sessionId: f.nativeSession,
-        expected: f.task,
-        title: '修改后的任务',
-      },
+      request: { ...request, id: f.task.id },
+      boundSessionId: f.nativeSession,
     },
     expect.any(AbortSignal),
   );
@@ -190,11 +202,16 @@ it('distinguishes equal native IDs and restores raw title and compare record for
     value: { id: foreign!.id },
   });
 
+  const readRoot = f.findRoot.getMockImplementation()!;
+  f.findRoot.mockImplementationOnce(async (...args) => ({
+    ...(await readRoot(...args))!,
+    rootNativeSessionId: 'foreign-native-root',
+  }));
   await expect(
     f.invoke(
-      'schedule/delete',
+      'schedule/edit',
       {
-        request: { id: foreign!.id, sessionId: f.nativeSession },
+        request: { id: foreign!.id, action: 'delete' },
       },
       f.signal,
     ),
@@ -202,9 +219,9 @@ it('distinguishes equal native IDs and restores raw title and compare record for
   f.archive();
   await expect(
     f.invoke(
-      'schedule/delete',
+      'schedule/edit',
       {
-        request: { id: foreign!.id, sessionId: foreign!.sessionId },
+        request: { id: foreign!.id, action: 'delete' },
       },
       f.signal,
     ),
@@ -212,7 +229,9 @@ it('distinguishes equal native IDs and restores raw title and compare record for
   await expect(catalog.authorize(f.signal)).rejects.toMatchObject({
     code: 'authorization_denied',
   });
-  expect(f.runTarget).toHaveBeenCalledTimes(2);
+  expect(
+    f.runTarget.mock.calls.filter(([endpoint]) => endpoint === 'schedule/edit'),
+  ).toHaveLength(1);
 });
 
 it('marks a missing owner explicitly and does not dispatch to a different user', async () => {
@@ -276,9 +295,9 @@ it('reads a cold target without occupying a slot, retries, and hot-starts only o
   const foreign = retry.directory!.tasks[1]!;
   const remove = () =>
     f.invoke(
-      'schedule/delete',
+      'schedule/edit',
       {
-        request: { id: foreign.id, sessionId: foreign.sessionId },
+        request: { id: foreign.id, action: 'delete' },
       },
       f.signal,
     );
@@ -286,7 +305,7 @@ it('reads a cold target without occupying a slot, retries, and hot-starts only o
   const history = await f.invoke(
     'schedule/history',
     {
-      request: { id: foreign.id, sessionId: foreign.sessionId, limit: 10 },
+      request: { id: foreign.id, limit: 10 },
     },
     f.signal,
   );
@@ -317,11 +336,18 @@ it('reads a cold target without occupying a slot, retries, and hot-starts only o
   const removed = await remove();
   expect(removed.result).toMatchObject({ ok: true, value: { deleted: true } });
   expect(f.prepareOwner).toHaveBeenCalledTimes(2);
-  expect(f.runTarget).toHaveBeenCalledExactlyOnceWith(
-    'schedule/delete',
-    { request: { id: f.record.id, sessionId: f.record.sessionId } },
+  expect(f.runTarget).toHaveBeenLastCalledWith(
+    'schedule/edit',
+    {
+      request: { id: f.record.id, action: 'delete' },
+      boundSessionId: f.nativeSession,
+    },
     expect.any(AbortSignal),
   );
+  expect(f.runTarget.mock.calls.map(([endpoint]) => endpoint)).toEqual([
+    'schedule/catalog',
+    'schedule/edit',
+  ]);
 });
 
 it('never starts a foreign VM generation or dispatches a malformed schedule write', async () => {
@@ -350,20 +376,19 @@ it('never starts a foreign VM generation or dispatches a malformed schedule writ
   expect(f.runTarget).not.toHaveBeenCalled();
 
   const prefix = 'allrice-schedule:' + f.target.employeeInstanceId + ':';
-  await expect(
-    f.invoke(
-      'schedule/update',
-      {
-        request: {
-          id: prefix + f.task.id,
-          sessionId: prefix + f.nativeSession,
-          expected: f.task,
-          title: '无效请求',
-        },
+  const rejected = await f.invoke(
+    'schedule/edit',
+    {
+      request: {
+        id: prefix + f.task.id,
+        action: 'update',
+        patch: { title: '无效请求' },
       },
-      f.signal,
-    ),
-  ).rejects.toMatchObject({ code: 'authorization_denied' });
+    },
+    f.signal,
+  );
+  expect(rejected.result).toMatchObject({ ok: false });
+  expect(f.runTarget).not.toHaveBeenCalled();
   expect(f.prepareOwner).not.toHaveBeenCalled();
 });
 

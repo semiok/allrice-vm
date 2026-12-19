@@ -825,6 +825,7 @@ export const nativeFailure = (code: string): StreamChunk => ({
   type: 'finish',
   reason: {
     kind: 'error',
-    failure: new LlmError('Synthetic failure', code).failure,
+    failure: LlmError.fromFailure({ code, message: 'Synthetic failure' })
+      .failure,
   },
 });

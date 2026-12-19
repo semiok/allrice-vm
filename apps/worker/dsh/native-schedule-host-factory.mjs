@@ -8,6 +8,18 @@ export const nativeScheduleModuleMap = {
   cordis: { specifier: '@deepseek-ai/cordis', anchor: 'factory' },
   llm: { specifier: '@deepseek-ai/dsh-llm', anchor: 'factory' },
   sessions: { specifier: '@deepseek-ai/dsh-session', anchor: 'factory' },
+  sessionStore: {
+    specifier: '@deepseek-ai/dsh-session-store',
+    anchor: 'factory',
+  },
+  sessionData: {
+    specifier: '@deepseek-ai/dsh-session-data-persisted',
+    anchor: 'factory',
+  },
+  nativeTools: {
+    specifier: '@deepseek-ai/dsh-tool-registry-native',
+    anchor: 'factory',
+  },
   projections: {
     specifier: '@deepseek-ai/dsh-session-projection',
     anchor: 'factory',
@@ -88,7 +100,7 @@ async function openControlHost(
   v2Codec,
 ) {
   const m = await source.loadModules();
-  if (v2Codec && m.schedule.scheduleDomain.version !== 2)
+  if (Boolean(v2Codec) !== (m.schedule.scheduleDomain.version === 2))
     throw new NativeScheduleOnceError('binding_invalid');
   const ctx = new m.cordis.Context();
   let server;
@@ -198,22 +210,24 @@ async function openControlHost(
         await mkdir(root, { recursive: true, mode: 0o700 });
         live();
         await ctx.plugin(m.llm.default);
-        await ctx.plugin(m.sessions.default);
+        await ctx.plugin(v2 ? m.sessionStore.default : m.sessions.default);
+        await ctx.plugin(m.jsonl, {
+          root: join(root, 'sessions'),
+          compression: 'none',
+        });
+        if (v2) await ctx.plugin(m.sessionData.default);
         await ctx.plugin(m.projections.default);
         await ctx.plugin(m.systemPrompt.default, {});
         await ctx.plugin(m.files.default);
         await ctx.plugin(m.directory.default);
         await ctx.plugin(m.tools.default, {});
+        if (v2) await ctx.plugin(m.nativeTools, { allow: [] });
         ctx.tools.guard(() => {
           stats.toolDenials++;
           return 'NATIVE_SCHEDULE_CONTROL_TOOLS_DENIED';
         });
         await ctx.plugin(m.agents.default);
         await ctx.plugin(m.loop.default, { agents: [] });
-        await ctx.plugin(m.jsonl, {
-          root: join(root, 'sessions'),
-          compression: 'none',
-        });
         live();
         await ctx.plugin(m.storage.default);
         ctx.storage.backend.register(BACKEND, backend);

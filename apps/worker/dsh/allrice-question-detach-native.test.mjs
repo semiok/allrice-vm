@@ -18,7 +18,7 @@ import { join, resolve } from 'node:path';
 import { zstdDecompressSync } from 'node:zlib';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context } from '@deepseek-ai/cordis';
-import SessionStore from '@deepseek-ai/dsh-session';
+import SessionStore from '@deepseek-ai/dsh-session-store';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import { createAllRiceRuntime } from './allrice-jsonrpc-implementation.mjs';
 import { readStoredDshSession } from './allrice-session-compatibility.mjs';

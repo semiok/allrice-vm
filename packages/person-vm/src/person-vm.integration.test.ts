@@ -2138,7 +2138,7 @@ suite(
       });
       try {
         const baseImage =
-          'docker.io/library/node@sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
+          'docker.io/library/node@sha256:ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903';
         const baseImageDigest = baseImage.slice(baseImage.indexOf('@') + 1);
         const launchProfile = checkedPersonVmLaunchProfile({
           imageRef: baseImage,
@@ -2187,8 +2187,8 @@ suite(
             artifactSha256,
             manifestSha256: '1'.repeat(64),
             treeSha256: '2'.repeat(64),
-            dshVersion: '0.2.1-rc.2',
-            nodeVersion: '22.23.2',
+            dshVersion: '0.3.0-rc.4',
+            nodeVersion: '24.22.3',
             publisherSha256: '3'.repeat(64),
             gateSha256: '4'.repeat(64),
             sandboxBackend: {

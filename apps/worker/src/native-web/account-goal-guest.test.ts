@@ -1,3 +1,4 @@
+import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 import { randomUUID } from 'node:crypto';
 import { Writable } from 'node:stream';
 import type { Context } from '@deepseek-ai/cordis';
@@ -5,7 +6,7 @@ import { assembleContextFor, type Agent } from '@deepseek-ai/dsh-agent';
 import { CompactionId } from '@deepseek-ai/dsh-compaction';
 import { GoalService } from '@deepseek-ai/dsh-goal';
 import { HarnessError, createUserMessage } from '@deepseek-ai/dsh-llm';
-import { LlmAttemptId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import { LlmAttemptId, ToolCallId } from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import { SessionId } from '@deepseek-ai/dsh-session';
@@ -141,7 +142,7 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
     session.append('user/message', message, { surfaceOp: 'append' });
     const finish = (goalId: string = value.id, revision = value.revision) =>
       ctx.agents.withInitiator(agent, () =>
-        ctx.tools.execute({
+        executeNativeTool(ctx.tools, {
           agent,
           name: 'update_goal',
           callId: ToolCallId(randomUUID()),

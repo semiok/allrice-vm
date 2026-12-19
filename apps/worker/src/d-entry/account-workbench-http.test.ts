@@ -1072,7 +1072,7 @@ it('uses the same account ID and exact original login for directory and native R
   expect(
     (
       await f.post('rpc', {
-        endpoint: 'session/page',
+        endpoint: 'session/events',
         envelope: JSON.stringify({
           type: 'client-request',
           method: 'session/prompt',
@@ -1874,7 +1874,7 @@ it('joins a stalled upload when access to its document is withdrawn', async (t) 
 
 it('admits large prompt envelopes while keeping the ordinary RPC budget', async (t) => {
   const f = await fixture(t);
-  function post(endpoint: 'session/prompt' | 'session/page') {
+  function post(endpoint: 'session/prompt' | 'session/events') {
     const request = {
       sessionId: randomUUID(),
       requestId: randomUUID(),
@@ -1897,14 +1897,14 @@ it('admits large prompt envelopes while keeping the ordinary RPC budget', async 
     });
   }
   expect((await post('session/prompt')).status).toBe(200);
-  expect((await post('session/page')).status).toBe(400);
+  expect((await post('session/events')).status).toBe(400);
   expect(f.rpc).toHaveBeenCalledOnce();
 });
 
 it.each([
   'workspaceFiles/readBytes',
   'session/list',
-  'session/page',
+  'session/events',
   'session/attachment',
 ])(
   'drops buffered %s bytes when authority is lost before publication',
@@ -2440,7 +2440,7 @@ it.each([
       release: teamRelease,
     });
     f.rpc.mockResolvedValueOnce(teamReply);
-    const blocked = await postPreview('session/page');
+    const blocked = await postPreview('session/events');
     expect(blocked.status).toBe(404);
     expect(teamRelease).toHaveBeenCalledOnce();
   },
@@ -2721,7 +2721,7 @@ it('publishes batched mux frames through one publishAccount transaction and reje
   expect(didPublishDirectory).not.toHaveBeenCalled();
 }, 15_000);
 
-it.each(['session/page', 'session/attachment'] as const)(
+it.each(['session/events', 'session/attachment'] as const)(
   'publishes %s Team read-only downstream history under captured delegation receipt and fails closed without a2WriteOpen',
   async (endpoint) => {
     const f = await fixture({ onTestFinished });

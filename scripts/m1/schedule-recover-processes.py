@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import NamedTuple
 from urllib.parse import unquote, urlsplit
 
-from service_target import canonical, dotenv_environment, service_config
+from service_target import RELEASE_NODE_VERSIONS, canonical, dotenv_environment, pinned_node_bin, service_config
 
 # Options whose values do not choose code or its loader. Everything else is opaque.
 VALUE_OPTIONS = {
@@ -31,7 +31,6 @@ WEB_OPTIONS = {'--hostname': r'127\.0\.0\.1|0\.0\.0\.0|localhost|::1?', '--port'
 BSD_INFO = struct.Struct('=12I16s32s6IQQ')  # Darwin proc_bsdinfo, including start time
 SOCKET_FDINFO_SIZE = 792  # Darwin struct socket_fdinfo from <sys/proc_info.h>
 UNIX_SOCKET_FLAVOR = 3  # PROC_PIDFDSOCKETINFO
-PINNED_NODE = Path.home() / '.local/opt/node-22.23.2/bin/node'
 LOADER_PREFIXES = ('DYLD_', 'LD_', 'NODE_')
 LOADER_SETTINGS = {'OPENSSL_CONF', 'OPENSSL_MODULES', 'OPENSSL_ENGINES'}
 ENV_UNAVAILABLE = '无法读取进程启动环境。请按 PID 核查该进程的所属服务与启动环境可见性。'
@@ -220,7 +219,7 @@ def loader_categories(environment, *, neutral_settings=()):
     return sorted(categories)
 
 
-def effective_environment(start, inherited, files):
+def effective_environment(start, inherited, files, node):
     environment = {}
     for path in files:
         # A missing or replaced file, including --env-file-if-exists, cannot
@@ -245,7 +244,7 @@ def effective_environment(start, inherited, files):
                 raise ValueError
         except ValueError:
             raise UnverifiedStartup('环境文件编码无法核实。请核查 --env-file 使用 UTF-8 文本且无 NUL 字节。') from None
-        environment.update(dotenv_environment(contents, PINNED_NODE))
+        environment.update(dotenv_environment(contents, node))
     environment.update(inherited)
     if node_options_kind(environment.get('NODE_OPTIONS', '')) == 'unverified' or loader_categories(environment):
         raise ValueError('unverified Node startup environment')
@@ -656,7 +655,10 @@ def scan_processes(db, roots, known_tree, *web_settings):
                     return True, '可读的普通 Node 启动未见目标库、5434、目标路径或额外代码来源。'
         if builtin_access:
             return False, 'Node 启用了内置模块访问，尚未核实其启动范围与恢复目标分离。'
-        if Path(observed).resolve() != PINNED_NODE.resolve():
+        executable = Path(observed).resolve()
+        pinned = [pinned_node_bin(version) / 'node' for version in RELEASE_NODE_VERSIONS.values()]
+        parser = next((path for path in pinned if os.access(path, os.X_OK) and path.resolve() == executable), None)
+        if parser is None:
             return False, 'Node 使用其他运行时且无法凭可读的启动证据排除归属。请按 PID 核查。'
         if (script.suffix not in ('.js', '.mjs', '.cjs') or not canonical(script)
                 or not launch_file(script.stat(), start)):
@@ -664,7 +666,7 @@ def scan_processes(db, roots, known_tree, *web_settings):
         if not ordinary_script_arguments(script, args[index + 2:]):
             return False, 'Node 入口后的参数不属于已核实的启动方式。请按 PID 核查入口后的参数。'
         try:
-            environment = effective_environment(start, inherited, env_files)
+            environment = effective_environment(start, inherited, env_files, parser)
         except UnverifiedStartup:
             raise
         except (ValueError, OSError, subprocess.SubprocessError):

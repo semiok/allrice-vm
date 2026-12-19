@@ -298,6 +298,7 @@ export function bindEmployeePluginCarrier(
             moduleId: string;
             dialog?: Element | null;
             main?: HTMLElement | null;
+            bounds?: HTMLElement | null;
             Shell?: EmployeePluginRegistration['Opening'];
             onBack?: () => void;
             focusBack?: boolean;
@@ -323,6 +324,7 @@ export function bindEmployeePluginCarrier(
         const dialog = state?.dialog?.isConnected ? state.dialog : undefined;
         const header = dialog?.querySelector(':scope > header');
         const main = state?.main?.isConnected ? state.main : undefined;
+        const bounds = state?.bounds?.isConnected ? state.bounds : main;
         useLayoutEffect(() => {
           if (!layer.current) return;
           const covered = (dialog ? [...dialog.children] : [main]).filter(
@@ -344,12 +346,12 @@ export function bindEmployeePluginCarrier(
         useLayoutEffect(() => {
           const element = layer.current;
           const parent = element?.offsetParent;
-          if (!main || !element || !parent) return;
+          if (!bounds || !element || !parent) return;
           // The shell is in DSH's overlay slot. Match the mounted source
           // panel's bounds while the native sidebar or viewport changes.
           const position = () => {
             const outer = parent.getBoundingClientRect();
-            const inner = main.getBoundingClientRect();
+            const inner = bounds.getBoundingClientRect();
             element.style.inset = [
               inner.top - outer.top,
               outer.right - inner.right,
@@ -361,13 +363,13 @@ export function bindEmployeePluginCarrier(
           };
           position();
           const resize = new ResizeObserver(position);
-          resize.observe(main);
+          resize.observe(bounds);
           resize.observe(parent);
           return () => {
             resize.disconnect();
             element.style.removeProperty('inset');
           };
-        }, [main, state]);
+        }, [bounds, state]);
         if (!state) return null;
         if (state.failure)
           return createElement(Toast, {
@@ -602,6 +604,8 @@ export function bindEmployeePluginCarrier(
             signal,
             dialog,
             main: main || undefined,
+            bounds:
+              closeDialog && shelf?.getClientRects().length ? shelf : undefined,
             Shell,
             focusBack: !!closeDialog,
             onBack() {

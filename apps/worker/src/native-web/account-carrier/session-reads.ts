@@ -39,7 +39,7 @@ import type { CarrierInput } from './types.js';
 
 export const delegationHistoryReads = new Set([
   'session/follow',
-  'session/page',
+  'session/events',
   'session/attachment',
 ]);
 

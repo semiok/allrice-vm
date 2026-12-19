@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { symbols, type Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import type {} from '@deepseek-ai/dsh-subagent';
 import type { SessionId } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import type { ToolExecution } from '@deepseek-ai/dsh-tools';
@@ -227,6 +228,26 @@ type CatalogObservation = {
   cwd?: string;
   publication?: PrincipalSkillObservation;
 };
+
+/** The immutable direct creator and exact live instances precede the native
+ * activation check. A shared runtime root does not authorize sibling access. */
+function isDirectSubagent(ctx: Context, child: Agent, parent: Agent) {
+  if (
+    child.session.header.origin !== 'subagent' ||
+    child.session.header.parentSession !== parent.id ||
+    ctx.agents.get(child.id) !== child ||
+    ctx.agents.get(parent.id) !== parent
+  )
+    return false;
+  const runtime = ctx.get('subagents');
+  if (!runtime) return false;
+  try {
+    const root = runtime.rootOf(child);
+    return root !== child && root === runtime.rootOf(parent);
+  } catch {
+    return false;
+  }
+}
 
 function nativeAgent(agent: Agent): Agent {
   return (
@@ -573,7 +594,9 @@ export function installPrincipalSkillProvider(
         target.agents.get(parentSession);
       if (!parent) return;
       const creator = nativeAgent(parent);
-      if (!target.agents.isOwnedBy(agent.id, creator)) return;
+      // The registry publishes creation before native activation. This is a
+      // candidate for input attribution only. pre-step proves activation.
+      if (target.agents.get(agent.id) !== nativeAgent(agent)) return;
       // Child creation invalidates the native session projection for refresh.
       // Capture the exact live parent's scope now and join its refresh before
       // registry lookup. The same scoped Worker reader reauthorizes it.
@@ -590,7 +613,7 @@ export function installPrincipalSkillProvider(
         const visibleParent = target.agents.get(parentSession);
         if (!visibleParent) return;
         const parent = nativeAgent(visibleParent);
-        if (!target.agents.isOwnedBy(agent.id, parent)) return;
+        if (target.agents.get(agent.id) !== agent) return;
 
         const source = message.source;
         const initial = childAdmissions.get(agent);
@@ -655,7 +678,7 @@ export function installPrincipalSkillProvider(
             if (
               inherited &&
               target.agents.get(inherited.parent.id) === inherited.parent &&
-              target.agents.isOwnedBy(agent.id, inherited.parent)
+              isDirectSubagent(target, agent, inherited.parent)
             )
               return liveScope(inherited.scope);
             const scopeId = sourceScope(message);
@@ -669,7 +692,7 @@ export function installPrincipalSkillProvider(
             if (
               rootId === agent.id ||
               (rootAgent &&
-                target.agents.isOwnedBy(agent.id, nativeAgent(rootAgent)))
+                isDirectSubagent(target, agent, nativeAgent(rootAgent)))
             )
               return scope;
             const source = message.source;

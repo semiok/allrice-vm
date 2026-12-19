@@ -1,3 +1,4 @@
+import { createDetachedFixtureSession } from '../../test/native-session.fixture.js';
 import { expect, it, vi } from 'vitest';
 import { mkdtemp, readdir, readFile, stat, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -5,11 +6,7 @@ import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { Context } from '@deepseek-ai/cordis';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
-import {
-  Session,
-  SessionId,
-  SESSION_FORMAT_VERSION,
-} from '@deepseek-ai/dsh-session';
+import { SessionId, SESSION_FORMAT_VERSION } from '@deepseek-ai/dsh-session';
 import {
   createAssistantMessage,
   expandAssistantStream,
@@ -331,7 +328,7 @@ it('uses a real current public JSONL read handle, preserves bytes/mtime, and doe
       createdAt: 100,
       isSeeded: false,
     } as const;
-    const session = Session.create(id, [], header);
+    const session = await createDetachedFixtureSession(header);
     session.append('turn/start', { turn: 1 });
     session.append('step/start', { turn: 1, step: 1 });
     session.append(

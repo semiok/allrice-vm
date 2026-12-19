@@ -1,3 +1,4 @@
+import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context } from '@deepseek-ai/cordis';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
@@ -40,7 +41,7 @@ async function registeredTool(timeoutMs = python.timeoutMs) {
     }),
   );
   const caller = new AbortController();
-  const result = ctx.tools.execute({
+  const result = executeNativeTool(ctx.tools, {
     name: python.wireName,
     callId: 'synthetic-timeout-call' as ToolExecutionInput['callId'],
     arguments: {},

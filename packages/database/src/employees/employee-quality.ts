@@ -1,3 +1,4 @@
+import { nativeSessionVersionCompatible } from '../conversation/current-execution-binding.ts';
 import {
   cancelEmployeeAccessRuns,
   employeeAccessTransaction,
@@ -512,7 +513,7 @@ export async function updateEmployeeRelease(
             and session.organization_id = assignment.organization_id
             and session.workspace_id = assignment.workspace_id
             and session.employee_version_id <> assignment.employee_version_id
-            and allrice_native_session_version_compatible(session.native_root_origin,version.manifest)
+            and ${nativeSessionVersionCompatible(transaction, transaction`session.native_root_origin`, transaction`version.manifest`)}
           order by session.id
           for no key update of session
         )

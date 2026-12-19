@@ -122,7 +122,7 @@ function prepareShutdown() {
         'rootDisposed',
         () => {
           if (!ownedContext) throw new Error('ROOT_NOT_CREATED');
-          return ownedContext.root.fiber.dispose();
+          return ownedContext.fiber.dispose();
         },
       ],
       ['priorFramesFlushed', () => transport.flush()],

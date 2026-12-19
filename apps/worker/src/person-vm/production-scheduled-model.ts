@@ -1,3 +1,4 @@
+import { isFixedSessionSchedule } from '../d-entry/schedule-snapshot.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { setTimeout as wait } from 'node:timers/promises';
@@ -39,17 +40,21 @@ export function checkScheduledDelivery(
       const record = tasks.get(id);
       if (
         !record ||
-        record.sessionId !== sessionId ||
+        !isFixedSessionSchedule(record) ||
+        record.target.sessionId !== sessionId ||
         record.status !== 'active' ||
         !isRecurringScheduleRecord(record)
       )
         return deny();
       const saved = history.get(JSON.stringify([id, message.messageId]));
-      const occurrenceAt =
-        saved?.scheduledAt ??
-        (record.lastDelivery?.messageId === message.messageId
-          ? record.lastDelivery.scheduledAt
-          : undefined);
+      const last = record.lastDelivery;
+      const receipt = last?.messageId === message.messageId ? last : undefined;
+      if (
+        (saved && saved.targetSessionId !== sessionId) ||
+        (receipt && receipt.targetSessionId !== sessionId)
+      )
+        return deny();
+      const occurrenceAt = saved?.scheduledAt ?? receipt?.scheduledAt;
       if (!occurrenceAt) {
         pending = true;
         continue;

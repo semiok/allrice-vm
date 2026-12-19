@@ -535,7 +535,7 @@ export async function setupNativeWebFixture(
       `import { AsyncLocalStorage } from 'node:async_hooks';
        import { mkdir } from 'node:fs/promises';
        import { join } from 'node:path';
-       import { appendPluginRecord, pluginRecordOf } from ${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-session')).href)};
+       import { appendPluginRecord, pluginRecordOf } from ${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('@deepseek-ai/dsh-session-store')).href)};
        import {accountEmployeePresetTools,createAccountShellExecutor,createAccountSubagentAuthority,installAccountEmployeeTools,loadAccountEmployeeToolModules} from ${JSON.stringify(accountModuleUrl('account-employee-tool-guard.js'))};
        import { accountHistoryRecord } from ${JSON.stringify(accountModuleUrl('account-capabilities/team-history.js'))};
        import { skillHistoryRecord } from ${JSON.stringify(accountModuleUrl('account-capabilities/skill-history.js'))};
@@ -664,7 +664,7 @@ export async function setupNativeWebFixture(
                  },
                }));
              }
-             const preferences = createAccountAntCollabPreferenceStore(ctx, z);
+             const preferences = createAccountAntCollabPreferenceStore(ctx);
              await preferences.ensureAvailable();
              antCollab = createAccountAntCollab(ctx, {
                createScope,

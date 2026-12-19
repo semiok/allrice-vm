@@ -48,10 +48,6 @@
     selectedDefault: standard
 - id: ui-settings-agent-loop
   disabled: true
-- id: ui-settings-plugins
-  disabled: true
-- id: ui-settings-plugin-inventory
-  disabled: true
 - id: ui-settings-shell
   disabled: true
 - id: ui-settings-subagent
@@ -103,5 +99,37 @@
 # The installed employee profile publishes a single immutable release graph.
 - id: client-hmr
   disabled: true
-# MET-309: when the candidate ships default CUA and cross-device pairing,
-# apply cordis.upgrade-deny.patch.yml to the isolated candidate composition.
+
+# MET-309. Explicitly block the RC.4 default computer-use and outbound surfaces.
+- id: ui-cua
+  disabled: true
+- id: cua-runtime
+  disabled: true
+- id: device-hub
+  disabled: true
+- id: ui-device-info
+  disabled: true
+- id: remote-connection
+  disabled: true
+- id: shared-texture
+  name: '@deepseek-ai/dsh-shared-texture'
+  disabled: true
+- id: authentication-token
+  name: '@deepseek-ai/dsh-host-authentication-token'
+  disabled: true
+- id: desktop-product-telemetry
+  disabled: true
+- id: product-analytics
+  disabled: true
+- id: session-telemetry-otel
+  disabled: true
+- id: mcp-manager
+  disabled: true
+- id: mcp-account
+  disabled: true
+- id: ui-connector-account
+  disabled: true
+- id: deepseek-chat-import
+  disabled: true
+- id: tool-agent-team
+  disabled: true

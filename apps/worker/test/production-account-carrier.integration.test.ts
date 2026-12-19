@@ -34,11 +34,8 @@ import LlmRuntime, {
 import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SqliteSessionQueryEngine from '@deepseek-ai/dsh-session-query-sqlite';
-import {
-  pluginRecordOf,
-  SessionLogOffset,
-  SessionStore,
-} from '@deepseek-ai/dsh-session';
+import { pluginRecordOf, SessionStore } from '@deepseek-ai/dsh-session-store';
+import { SessionLogOffset } from '@deepseek-ai/dsh-session';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry';

@@ -12,7 +12,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { OfficeToPdfResult } from '@deepseek-ai/dsh-office-to-pdf';
+import type { OfficeKitResult } from '@deepseek-ai/dsh-office-kit';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import {
   configuredOfficePreviewCache,
@@ -28,11 +28,11 @@ const source = {
 };
 const key = (object = source) =>
   officePreviewCacheKey(object, 'engine-one', 'font-roots-one');
-const pdf = (text: string): OfficeToPdfResult => ({
+const pdf = (text: string): OfficeKitResult => ({
   pdf: Buffer.from(`%PDF-1.7\n${text}\n%%EOF\n`),
   missingFonts: [text],
-  cacheKey: 'dsh-content-key' as OfficeToPdfResult['cacheKey'],
-  generation: 'dsh-generation' as OfficeToPdfResult['generation'],
+  cacheKey: 'dsh-content-key' as OfficeKitResult['cacheKey'],
+  generation: 'dsh-generation' as OfficeKitResult['generation'],
 });
 let directory: string;
 beforeEach(async () => {

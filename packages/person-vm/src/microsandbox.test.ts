@@ -293,7 +293,7 @@ save();
 }
 
 const readonlyImage =
-  'docker.io/library/node@sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
+  'docker.io/library/node@sha256:ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903';
 async function readonlyFixture(withSandbox = false) {
   const root = await directory(),
     artifactSha256 = createHash('sha256')
@@ -365,8 +365,8 @@ async function readonlyFixture(withSandbox = false) {
     manifestBytes: Buffer.byteLength(manifest),
     archiveBytes: 512,
     baseImage: readonlyImage,
-    dshVersion: '0.2.1-rc.2',
-    nodeVersion: '22.23.2',
+    dshVersion: '0.3.0-rc.4',
+    nodeVersion: '24.22.3',
     publisherSha256: 'a'.repeat(64),
     gateSha256: 'b'.repeat(64),
     ...(withSandbox && {
@@ -3251,8 +3251,8 @@ async function runtimeDiskFixture() {
     platform: 'linux/arm64',
     source: {
       baseImage: readonlyImage,
-      dshVersion: '0.2.1-rc.2',
-      nodeVersion: '22.23.2',
+      dshVersion: '0.3.0-rc.4',
+      nodeVersion: '24.22.3',
       artifactSha256: dsh.artifactSha256,
       manifestSha256: dsh.manifestSha256,
       treeSha256: dsh.treeSha256,

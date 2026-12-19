@@ -9,9 +9,26 @@ const nextConfig: NextConfig = {
     // the JSON envelope too; the publication handler enforces the file cap.
     proxyClientMaxBodySize: 70_100_000,
   },
+  // The RC.4 package roots are Host entries. Next statically renders
+  // these public React exports from the upstream client source entries,
+  // the same resolution upstream uses for Node-based consumers.
+  turbopack: {
+    resolveAlias: {
+      '@deepseek-ai/dsh-client-ui-primitives':
+        '@deepseek-ai/dsh-client-ui-primitives/src/client/index.ts',
+      '@deepseek-ai/dsh-client-ui-primitives/client':
+        '@deepseek-ai/dsh-client-ui-primitives/src/client/index.ts',
+      '@deepseek-ai/dsh-client-ui-dockkit':
+        '@deepseek-ai/dsh-client-ui-dockkit/src/client/index.ts',
+    },
+  },
+  transpilePackages: [
+    '@deepseek-ai/dsh-client-ui-primitives',
+    '@deepseek-ai/dsh-client-ui-dockkit',
+  ],
   serverExternalPackages: [
     '@allrice/office-runtime',
-    '@deepseek-ai/dsh-office-to-pdf',
+    '@deepseek-ai/dsh-office-kit',
     '@deepseek-ai/libreoffice-kit',
     '@deepseek-ai/cordis',
   ],

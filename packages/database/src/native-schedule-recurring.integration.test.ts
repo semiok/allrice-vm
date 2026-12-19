@@ -929,8 +929,7 @@ suite(
       'MET-309 02/04 projects a retained weekly target, its DST successor and a durable pause',
       { timeout: 120_000 },
       async () => {
-        const { codec, schedule, time } = await scheduleV2Rehearsal(true);
-        if (!schedule || !time) throw Error('Real RC recurrence missing');
+        const { codec, schedule, time } = scheduleV2Rehearsal();
         const rule = {
           kind: 'weekly' as const,
           weekdays: [7],
@@ -964,9 +963,14 @@ suite(
           'DTSTART;TZID=America/New_York:20270307T093005\nRRULE:FREQ=WEEKLY;BYDAY=SU';
         const parsed = time.RRule.parse(rrule);
         expect(parsed.kind).toBe('accepted');
+        if (parsed.kind !== 'accepted') {
+          throw new Error('Native RRule parser rejected the fixture');
+        }
         expect(parsed.rule.timeZone).toBe(rule.timezone);
         expect(parsed.rule.next(Date.parse(scheduledAt) - 1)).toBe(scheduledAt);
         expect(parsed.rule.next(Date.parse(scheduledAt))).toBe(following);
+        if (active.record.kind !== 'weekly')
+          throw Error('Stored weekly task was not preserved');
         expect(
           schedule.resolveRecurringOccurrence(
             active.record,
@@ -981,6 +985,8 @@ suite(
             ...active,
             record: { id, title, prompt, scheduledAt, kind: 'rrule', rrule },
           }).record;
+        if (expressionRecord.kind !== 'rrule')
+          throw Error('Public parser did not decode the RRule task');
         expect(
           schedule.resolveRecurringOccurrence(
             expressionRecord,

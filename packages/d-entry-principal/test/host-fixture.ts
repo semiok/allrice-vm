@@ -39,6 +39,7 @@ import type {
   SessionProjectionsValue,
   SessionRenameRequest,
   SessionRenameValue,
+  SessionEventsPage,
   SessionPage,
   SessionPageRequest,
   SessionPromptRequest,
@@ -152,7 +153,7 @@ class Credentials extends CredentialProvider {
   }
 }
 /** Native catalog content is an explicit fixture. Peers, invocation scopes,
- * RemoteAccess snapshots/follow, event ready, codecs and carriers are real rc.2. */
+ * RemoteAccess snapshots/follow, event ready, codecs and carriers use the installed generation. */
 class Catalog extends TypertRemoteService {
   static inject = ['remoteAccess'];
   items = [summary('root'), summary('child', 'root'), summary('other')];
@@ -309,31 +310,47 @@ class Catalog extends TypertRemoteService {
     if (!this.onRename) throw Error('No fixture title writer');
     return this.onRename(request);
   }
-  @Remote({
-    name: 'page',
-    resources: {
-      session: (request: SessionPageRequest) =>
-        request.address.kind === 'session'
-          ? request.address.sessionId
-          : request.address.childSessionId,
-    },
-  })
-  page(request: SessionPageRequest): SessionPage {
-    void request;
+  @Remote
+  events({
+    address,
+    throughSeq,
+    beforeSeq,
+  }: SessionPageRequest): SessionEventsPage {
     const invocation = this.ctx.invocation;
     if (!invocation) throw Error('fixture native invocation missing');
+    const sessionId =
+      address.kind === 'session' ? address.sessionId : address.childSessionId;
+    const item = this.items.find((entry) => entry.sessionId === sessionId);
+    if (
+      !item ||
+      (address.kind === 'session'
+        ? item.origin === 'subagent'
+        : item.origin !== 'subagent' ||
+          item.parentSessionId !== address.parentSessionId)
+    )
+      throw new RemoteError('session/not-found', 'No fixture history', {
+        sessionId,
+      });
     this.pages.push(invocation.peer);
-    return { records: this.pageRecords, hasMore: false };
+    const records = this.snapshotRecords?.(sessionId) ?? this.pageRecords;
+    const latest = records.at(-1)?.event.seq ?? -1;
+    const cursor = throughSeq ?? latest;
+    if (cursor > latest)
+      throw new RemoteError(
+        'gateway/bad-request',
+        'History cut exceeds log end',
+        {},
+      );
+    return {
+      cursor,
+      records: records.filter(
+        ({ event }) =>
+          event.seq <= cursor && event.seq < (beforeSeq ?? cursor + 1),
+      ),
+      hasMore: false,
+    };
   }
-  @Remote({
-    mode: 'stream',
-    resources: {
-      session: (request: SessionFollowRequest) =>
-        request.address.kind === 'session'
-          ? request.address.sessionId
-          : request.address.childSessionId,
-    },
-  })
+  @Remote({ mode: 'stream' })
   async *follow(
     request: SessionFollowRequest,
     signal: AbortSignal,
@@ -399,7 +416,27 @@ export async function hostFixture(
   contribution(NativeMetadata);
   host.typert.register(AccessMetadata);
   host.typert.register(NativeMetadata);
-  host.typert.resources.register('session', { field: 'sessionId' });
+  host.typert.resources.register('session', {
+    resolve({ args, parameters }) {
+      const session = parameters.find(({ wire }) => wire === 'sessionId');
+      if (session) return args[session.wire] as SessionId | undefined;
+      const request = args.request as
+        | {
+            sessionId?: SessionId;
+            address?: SessionPageRequest['address'];
+          }
+        | undefined;
+      if (request?.sessionId !== undefined && request.address !== undefined)
+        throw Error('Ambiguous fixture Session address');
+      const address = request?.address;
+      return (
+        request?.sessionId ??
+        (address?.kind === 'session'
+          ? address.sessionId
+          : address?.childSessionId)
+      );
+    },
+  });
   await host.plugin(RemoteAccess);
   await host.plugin(Gateway);
   await host.plugin(Catalog);

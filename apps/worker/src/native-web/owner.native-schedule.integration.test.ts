@@ -1,3 +1,4 @@
+import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readFile, rm } from 'node:fs/promises';
@@ -226,7 +227,7 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     const previous = ctx.schedule.create(nativeSessionId, request);
     try {
       await occupying.promise;
-      const mutation = ctx.tools.execute({
+      const mutation = executeNativeTool(ctx.tools, {
         name: 'schedule_create',
         agent,
         callId,

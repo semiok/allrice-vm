@@ -17,8 +17,8 @@ const workRoot = '/work/employees';
 const employeeId = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/;
 
 const officePreviewEndpoints = new Set([
-  'officeToPdf/generation',
-  'officeToPdf/render',
+  'officeKit/generation',
+  'officeKit/render',
 ]);
 const officePreviewGenerationRequest = z.strictObject({
   args: z.strictObject({}),
@@ -39,15 +39,15 @@ export function isAccountPreviewEndpoint(
 
 export function isAccountOfficePreviewEndpoint(
   endpoint: string,
-): endpoint is 'officeToPdf/generation' | 'officeToPdf/render' {
+): endpoint is 'officeKit/generation' | 'officeKit/render' {
   return officePreviewEndpoints.has(endpoint);
 }
 
 export function accountOfficePreviewRequest(
-  method: 'officeToPdf/generation' | 'officeToPdf/render',
+  method: 'officeKit/generation' | 'officeKit/render',
   payload: unknown,
 ) {
-  if (method === 'officeToPdf/generation') {
+  if (method === 'officeKit/generation') {
     officePreviewGenerationRequest.parse(payload);
     return { method } as const;
   }

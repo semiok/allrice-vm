@@ -186,7 +186,7 @@ directory = qa / task
 task_lock = qa / ('.task-' + task + '.lock')
 db = 'allrice_qa_' + task.replace('-', '_')
 agents = home / 'Library/LaunchAgents'
-bin_dir = home / '.local/opt/node-22.23.2/bin'
+bin_dir = home / '.local/opt/node-24.22.3/bin'
 
 def allocate():
     records = [json.loads(p.read_text()) for p in qa.glob('*/instance.json') if not p.parent.name.startswith('.')]
@@ -254,7 +254,7 @@ class QaInstanceBuildIdentity(unittest.TestCase):
         Path(self.tmp, 'sitecustomize.py').write_text(SYSTEM_STUB)
         self.legacy_script = Path(self.tmp, 'legacy-qa-instance.py')
         self.legacy_script.write_text(LEGACY_QA)
-        node_bin = os.path.join(self.home, '.local/opt/node-22.23.2/bin')
+        node_bin = os.path.join(self.home, '.local/opt/node-24.22.3/bin')
         os.makedirs(node_bin)
         self.db_dir.mkdir()
         self.jobs.mkdir()

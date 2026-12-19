@@ -68,7 +68,7 @@ const requireOffice = createRequire(
   new URL('../../packages/office-runtime/package.json', import.meta.url),
 );
 const requireProvider = createRequire(
-  requireOffice.resolve('@deepseek-ai/dsh-office-to-pdf'),
+  requireOffice.resolve('@deepseek-ai/dsh-office-kit'),
 );
 const kitEntry = requireProvider.resolve('@deepseek-ai/libreoffice-kit');
 const requireKit = createRequire(kitEntry);

@@ -13,6 +13,7 @@ window.__ModuleLoader__.load({
       'connection',
       'conversation',
       'remote',
+      'remote.models',
       'remote.session',
     ],
     apply(ctx) {
@@ -112,7 +113,7 @@ window.__ModuleLoader__.load({
             ctx.layout.beginNavigation();
           },
           async readModelCatalog() {
-            const reply = await ctx.remote.session.modelCatalog();
+            const reply = await ctx.remote.models.catalog();
             return reply.ok;
           },
           get replacementNavigationAborted() {

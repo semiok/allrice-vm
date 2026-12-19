@@ -1,3 +1,4 @@
+import { executeNativeTool } from '../../../test/native-tool-call.fixture.js';
 import { createRequire } from 'node:module';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -478,7 +479,7 @@ it('strips dsh-tool-present from standard/nested presets, mounts and admits pres
       );
 
       // Subagent calling `present` directly is blocked by tool guard.
-      const childExec = await ctx.tools.execute({
+      const childExec = await executeNativeTool(ctx.tools, {
         name: 'present',
         arguments: { files: [{ path: 'report.md' }] },
         callId: 'subagent-present-call' as never,

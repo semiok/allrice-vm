@@ -5,3 +5,11 @@ export function createRequire(): never {
     'Node module loading is unavailable in this browser document',
   );
 }
+
+export default new Proxy(Object.freeze({}), {
+  get(_target, name) {
+    throw new Error(
+      `Node API ${String(name)} is unavailable in this browser document`,
+    );
+  },
+});

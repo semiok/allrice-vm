@@ -123,11 +123,9 @@ const manifestSchema = z.object({
   }),
   managedEntry: z.literal('managed/employee-web-entry.js'),
 });
-const nativeAliases = new Set([
-  'assets/index-CN7NIWNw.js',
-  'assets/vendor-DcuzkuQH.js',
-  'assets/vendor-DV2921Zo.css',
-  'assets/index-BxpfOGf3.css',
+const nativeAliases = new Set<string>([
+  DSH_INSTALLED_DISTRIBUTION.webFrontend.script,
+  ...DSH_INSTALLED_DISTRIBUTION.webFrontend.styles,
 ]);
 const mime = new Map([
   ['.css', 'text/css; charset=utf-8'],
@@ -428,8 +426,9 @@ function topology({
   inject,
   immediately,
   external,
+  config,
 }: Graph['entries'][number]) {
-  return { id, inject, immediately, external };
+  return { id, inject, immediately, external, config };
 }
 
 function rc2Resource(ids: readonly string[], rev: string, map: boolean) {

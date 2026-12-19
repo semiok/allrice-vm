@@ -1,3 +1,5 @@
+import type {} from '@deepseek-ai/dsh-tool-registry-ptc';
+import { inspectNativeSession } from '../history-checkpoint.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DEntryModelDisclosureProof } from '@allrice/contracts';
 import type { Agent } from '@deepseek-ai/dsh-agent';
@@ -992,7 +994,7 @@ export function observeAccountTeamHistory(
         { global: true },
       );
     try {
-      const restored = await ctx.sessionController.inspect(id, signal);
+      const restored = await inspectNativeSession(ctx, id, signal);
       signal.throwIfAborted();
       const root = restored.meta.parentSession ?? id;
       const known = readReturnNotices?.(root);

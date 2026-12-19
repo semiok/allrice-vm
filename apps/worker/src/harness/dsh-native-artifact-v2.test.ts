@@ -152,7 +152,7 @@ async function fixture(version: string = DSH_INSTALLED_DISTRIBUTION.version) {
     const path = 'node_modules/@deepseek-ai/' + name;
     await put(root, path + '/package.json', {
       name: '@deepseek-ai/' + name,
-      version: name === 'cordis' ? '4.0.5' : version,
+      version: name === 'cordis' ? '4.2.1' : version,
       type: 'module',
       exports: {
         '.': { import: './esm.js', require: './cjs.cjs' },
@@ -767,7 +767,7 @@ describe('native artifact v2: closed runtime boundary', () => {
     const path = controllerPath + '/node_modules/@deepseek-ai/cordis';
     await put(root, path + '/package.json', {
       name: '@deepseek-ai/cordis',
-      version: '4.0.5',
+      version: '4.2.1',
       main: 'split.cjs',
     });
     await put(root, path + '/split.cjs', 'module.exports = {};');

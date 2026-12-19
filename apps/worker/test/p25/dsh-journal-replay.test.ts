@@ -182,7 +182,14 @@ async function replay(corpus: Corpus, id: string, text: string, meta: object) {
       const last = latestTaskMessage(request!)?.content;
       return {
         sent: JSON.stringify(request!.messages),
-        last: typeof last === 'string' ? last : JSON.stringify(last),
+        last:
+          typeof last === 'string'
+            ? last
+            : Array.isArray(last)
+              ? last
+                  .flatMap((part) => (part.type === 'text' ? [part.text] : []))
+                  .join('\n')
+              : undefined,
       };
     };
     // A later process must read back what this build appended.

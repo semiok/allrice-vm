@@ -31,7 +31,7 @@ import type {
   SessionProjectionsValue,
   SessionSummary,
 } from '@deepseek-ai/dsh-api-session-controller/types';
-import { appendPluginRecord } from '@deepseek-ai/dsh-session';
+import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
 import { TYPERT_REMOTE as Access } from '@deepseek-ai/dsh-api-remote-access/remote';
 import {
@@ -45,6 +45,7 @@ import { TYPERT, TYPERT_REMOTE } from '#principal-artifacts';
 import {
   dEntryScopedUnaryEndpoints,
   DEntryModelDisclosureSchema,
+  dEntryProjectionChanges,
   UuidSchema,
   dEntryMemberCancelRecord,
   isDEntryModelProjectionKey,
@@ -629,10 +630,14 @@ class Scope implements Projection {
         ...('managedTurn' in issue &&
           issue.managedTurn === 2 && { managedTurn: 2 }),
       });
-      this.peer = parent.ctx.connection.createPeer({
-        principal,
-        interactions: 'answer',
+      await parent.ctx.inject(['connection'], (scope) => {
+        this.abort.signal.throwIfAborted();
+        this.peer = scope.connection.createPeer({
+          principal,
+          interactions: 'answer',
+        });
       });
+      this.abort.signal.throwIfAborted();
       await this.refresh();
     });
     void this.ready.catch(() => {});
@@ -2198,7 +2203,7 @@ class PrincipalService extends TypertRemoteService {
             endpoint: key,
             value: Native.methods[key].result.create().parse(value),
           };
-        case 'session/page':
+        case 'session/events':
           return {
             endpoint: key,
             value: Native.methods[key].result.create().parse(value),
@@ -2436,13 +2441,35 @@ class PrincipalService extends TypertRemoteService {
               );
         const encoded = encodePageNativeResult(descriptor, visible);
         let modelDisclosure: JsonValue | undefined;
-        if (endpoint === 'session/page' && encoded.value !== undefined) {
+        if (endpoint === 'session/events' && encoded.value !== undefined) {
           const {
-            request: { address },
+            request: { address, throughSeq, beforeSeq },
           } = Native.methods[endpoint]
             .input({ strict: true })
             .create()
             .parse(args);
+          const page = Native.methods[endpoint].result
+            .create()
+            .parse(encoded.value);
+          const cut = page.cursor;
+          const end = Math.min(cut + 1, beforeSeq ?? cut + 1);
+          const start = end - page.records.length;
+          if (
+            !Number.isSafeInteger(cut) ||
+            cut < -1 ||
+            (throughSeq !== undefined && throughSeq !== cut) ||
+            start < 0 ||
+            (end > 0 && !page.records.length) ||
+            page.hasMore !== start > 0 ||
+            page.records.some(({ event }, index) => event.seq !== start + index)
+          )
+            throw new RemoteError(
+              'gateway/bad-request',
+              'Invalid Session history cut',
+              {},
+            );
+          // The scoped native invocation resolved this exact address before
+          // producing the page. Observe disclosure for the same Session.
           modelDisclosure = await this.readModelDisclosure(
             address.kind === 'session'
               ? address.sessionId
@@ -2942,8 +2969,7 @@ class PrincipalService extends TypertRemoteService {
                     type: 'projection',
                     sessionId: id,
                     seq: block.asOfSeq,
-                    key,
-                    value,
+                    changes: [{ key, val: value }],
                   },
                   modelDisclosure: z.json().parse({
                     sourceNativeSessionId: id,
@@ -2965,7 +2991,9 @@ class PrincipalService extends TypertRemoteService {
           }
           const modelDisclosure =
             control?.type === 'projection' &&
-            isDEntryModelProjectionKey(control.key) &&
+            dEntryProjectionChanges
+              .parse(control.changes)
+              .some(({ key }) => isDEntryModelProjectionKey(key)) &&
             typeof control.sessionId === 'string'
               ? await this.readModelDisclosure(
                   control.sessionId as SessionId,

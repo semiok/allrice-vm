@@ -84,9 +84,8 @@ import LlmRuntime, {
 } from '@deepseek-ai/dsh-llm';
 import SessionStore, {
   appendPluginRecord,
-  SessionId,
-  SessionLogOffset,
-} from '@deepseek-ai/dsh-session';
+} from '@deepseek-ai/dsh-session-store';
+import { SessionId, SessionLogOffset } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';

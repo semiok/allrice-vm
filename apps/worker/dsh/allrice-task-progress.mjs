@@ -121,7 +121,13 @@ export function installTaskProgress(ctx, send, configuration = {}) {
   function rootFor(agent) {
     if (configuration.rootFor) return configuration.rootFor(agent);
     for (let depth = 0; depth < 32; depth++) {
-      if (ctx.agents.roots().includes(agent)) return agent;
+      if (
+        ctx.agents
+          .list()
+          .filter((root) => root.session.header.origin !== 'subagent')
+          .includes(agent)
+      )
+        return agent;
       agent = ctx.agents.get(agent?.session?.header?.parentSession);
       if (!agent) break;
     }

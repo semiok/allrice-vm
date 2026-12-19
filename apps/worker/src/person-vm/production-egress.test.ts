@@ -844,7 +844,7 @@ it('the actual native provider mounts both sealed directories and bootstraps the
   const copied: { target: string; contents: string; mode: number }[] = [];
   const commands: string[][] = [];
   const image =
-    'docker.io/library/node@sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
+    'docker.io/library/node@sha256:ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903';
   const original = f.loaded.configuration.native.readonlyDshDirectory;
   const release = join(await fs.realpath(f.root), original.artifactSha256);
   const dsh = {
@@ -857,8 +857,8 @@ it('the actual native provider mounts both sealed directories and bootstraps the
     ...dsh,
     kind: 'allrice-dsh-readonly-directory-v2',
     baseImage: image,
-    dshVersion: '0.2.1-rc.2',
-    nodeVersion: '22.23.2',
+    dshVersion: '0.3.0-rc.4',
+    nodeVersion: '24.22.3',
     publisherSha256: 'a'.repeat(64),
     gateSha256: 'b'.repeat(64),
   });

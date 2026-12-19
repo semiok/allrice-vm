@@ -20,16 +20,16 @@ it('loads the measured current-platform binary from the helper rather than a pub
     const entry=createRequire(cordis.resolve('node-addon-require-builtin'));
     const helper=createRequire(entry.resolve('node-addon-native-custom-loader'));
     const info=cordis('node-addon-require-builtin').getBindingInfo();
-    assert.equal(entry('node-addon-require-builtin/package.json').version,'0.1.9');
+    assert.equal(entry('node-addon-require-builtin/package.json').version,'0.1.10');
     const pkg=dirname(helper.resolve(info.optionalPackageName));
-    assert.equal(JSON.parse(readFileSync(join(pkg,'package.json'))).version,'0.1.9');
+    assert.equal(JSON.parse(readFileSync(join(pkg,'package.json'))).version,'0.1.10');
     const hash=p=>createHash('sha256').update(readFileSync(p)).digest('hex');
     assert.equal(hash(info.bindingPath),hash(join(pkg,info.optionalBinaryRelativePath)));
     assert.ok(cordis('node-addon-require-builtin').requireBuiltin('internal/modules/esm/loader'));
-    console.log(JSON.stringify({passed:true,platformPackage:info.optionalPackageName,version:'0.1.9'}));
+    console.log(JSON.stringify({passed:true,platformPackage:info.optionalPackageName,version:'0.1.10'}));
   `,
     ],
     { cwd: root, encoding: 'utf8', timeout: 15000 },
   );
-  expect(JSON.parse(result)).toMatchObject({ passed: true, version: '0.1.9' });
+  expect(JSON.parse(result)).toMatchObject({ passed: true, version: '0.1.10' });
 });

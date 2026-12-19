@@ -58,7 +58,7 @@ const nativeUnaryByteLimits: Partial<Record<NativeOwnedUnary, number>> = {
 
 export type NativeOwnedUnary =
   | 'session/create'
-  | 'session/modelCatalog'
+  | 'models/catalog'
   | 'session/list'
   | 'session/projections'
   | 'workspace/create'
@@ -66,8 +66,8 @@ export type NativeOwnedUnary =
   | 'terminal/list'
   | 'schedule/catalog'
   | 'schedule/history'
-  | 'schedule/update'
-  | 'schedule/delete';
+  | 'schedule/edit'
+  | 'schedule/view';
 
 export type NativeWebSocketTiming = {
   connectedMs: number;

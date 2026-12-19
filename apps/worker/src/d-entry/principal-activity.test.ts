@@ -114,7 +114,7 @@ describe('catalog owned activity fences and actual child join', () => {
       await second!.invoke(
         {
           scopeId: otherIssue.scopeId,
-          endpoint: 'session/page',
+          endpoint: 'session/events',
           args: {
             request: {
               address: { kind: 'session', sessionId: SessionId('root') },
@@ -124,7 +124,7 @@ describe('catalog owned activity fences and actual child join', () => {
         },
         carrier.signal,
       ),
-    ).toMatchObject({ endpoint: 'session/page' });
+    ).toMatchObject({ endpoint: 'session/events' });
     await group.close();
     expect(owned[0]!.close).toHaveBeenCalledOnce();
     expect(owned[1]!.close).toHaveBeenCalledOnce();
@@ -275,7 +275,7 @@ describe('catalog owned activity fences and actual child join', () => {
             await scope.invoke(
               {
                 scopeId: fixture.selected.scopeId,
-                endpoint: 'session/page',
+                endpoint: 'session/events',
                 args: {
                   request: {
                     address: { kind: 'session', sessionId: SessionId('root') },
@@ -344,7 +344,7 @@ describe('catalog owned activity fences and actual child join', () => {
         await otherScope.invoke(
           {
             scopeId: otherIssue.scopeId,
-            endpoint: 'session/page',
+            endpoint: 'session/events',
             args: {
               request: {
                 address: { kind: 'session', sessionId: SessionId('root') },
@@ -354,7 +354,7 @@ describe('catalog owned activity fences and actual child join', () => {
           },
           request.signal,
         ),
-      ).toMatchObject({ endpoint: 'session/page' });
+      ).toMatchObject({ endpoint: 'session/events' });
       await other.close();
       if (terminal === 'joined') await control.close();
       else {

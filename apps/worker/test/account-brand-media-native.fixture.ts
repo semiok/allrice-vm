@@ -16,7 +16,7 @@ import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect } from 'vitest';
 import type { GatewayProvider } from '@allrice/model-gateway';
-import { ReasoningEffortId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import { ReasoningEffortId, ToolCallId } from '@deepseek-ai/dsh-llm';
 import { z } from 'zod';
 import {
   closeServer,

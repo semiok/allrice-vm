@@ -1,3 +1,4 @@
+import { hasDirectNativeParent } from './allrice-agent-tree.mjs';
 import { Buffer } from 'node:buffer';
 import { ReadableStream } from 'node:stream/web';
 import { TextEncoder } from 'node:util';
@@ -79,7 +80,7 @@ export function observeNativePrompts(
       // Cold resume owns the inbox before it announces subagent/start.
       const parent =
         parentSessionId && original(scope.agents.get(parentSessionId));
-      if (!parent || !scope.agents.isOwnedBy(session.id, parent))
+      if (!hasDirectNativeParent(scope, original(agent), parent))
         return undefined;
     }
     return sourceKey(

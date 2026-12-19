@@ -35,14 +35,14 @@ export type VocationalRegistration = {
 const scheduleTools = [
   'schedule_create',
   'schedule_list',
-  'schedule_update',
-  'schedule_delete',
+  'schedule_edit',
 ] as const;
+const nativeScheduleTools = [...scheduleTools, 'schedule_view'] as const;
 const nativeTools = [
   ['@deepseek-ai/dsh-tool-bash', ['bash']],
   ['@deepseek-ai/dsh-tool-todo', ['todo_write']],
   ['@deepseek-ai/dsh-tool-skill', ['skill']],
-  ['@deepseek-ai/dsh-tool-schedule', scheduleTools],
+  ['@deepseek-ai/dsh-tool-schedule', nativeScheduleTools],
   ['@deepseek-ai/dsh-tool-web', ['web_search']],
   ['@deepseek-ai/dsh-tool-present', ['present']],
 ] as const;
@@ -50,9 +50,8 @@ const subagentTools = [
   ['@deepseek-ai/dsh-tool-subagent', ['subagent']],
   [
     '@deepseek-ai/dsh-tool-subagent-control',
-    ['send_message', 'interrupt_agent'],
+    ['send_message', 'interrupt_agent', 'list_agents'],
   ],
-  ['@deepseek-ai/dsh-tool-subagent-control/list-agents', ['list_agents']],
 ] as const;
 // DSH rc.2 gateway restricts forwarded interactive question answers to owner
 // Peers (`dsh-api-gateway` GW:965/1011). Account workbench Peers are non-owner
@@ -194,7 +193,34 @@ export async function loadAccountEmployeeToolModules(
   return { shell, tools, delegationDepthOf, HarnessError, renderSkillContent };
 }
 
+const computerUseTools = [
+  'cua',
+  'cua_run_code',
+  'cua_get_api_reference',
+  'cua_reset',
+];
+
 export function createAccountEmployeeToolRegistry(ctx: Context) {
+  function assertNoComputerUseTool() {
+    if (computerUseTools.some((name) => ctx.tools.get(name)))
+      throw Error(unavailable);
+  }
+  assertNoComputerUseTool();
+  ctx.tools.guard(({ name }) =>
+    computerUseTools.includes(name) || name === 'schedule_view'
+      ? unavailable
+      : undefined,
+  );
+  ctx.on(
+    'agent/created',
+    ({ agent }) => {
+      agent.ctx.tools.restrict({
+        deny: [...computerUseTools, 'schedule_view'],
+      });
+      return undefined;
+    },
+    { global: true },
+  );
   const admitted = new Map<string, ToolDefinition>();
   const subagentDefinitions = new Map<string, ToolDefinition>();
   const memoryNames = [
@@ -205,6 +231,7 @@ export function createAccountEmployeeToolRegistry(ctx: Context) {
   ctx.on(
     'tools/change',
     () => {
+      assertNoComputerUseTool();
       for (const name of dynamicAdmittedNames) {
         const definition = admitted.get(name);
         if (definition && ctx.tools.get(name) !== definition)
@@ -234,23 +261,28 @@ export function createAccountEmployeeToolRegistry(ctx: Context) {
         names.some((name) => ctx.tools.get(name))
       )
         throw Error(unavailable);
-      await scope.plugin(
-        plugin,
-        pkg === '@deepseek-ai/dsh-tool-bash'
-          ? {
-              ...source?.config,
-              enableRunInBackground: false,
-              promoteOnTimeout: false,
-            }
-          : pkg === '@deepseek-ai/dsh-tool-web'
-            ? { ...source?.config, search: true, fetch: false }
-            : pkg === '@deepseek-ai/dsh-tool-subagent'
-              ? { provider: 'spawn', toolName: 'subagent', maxDepth: 1 }
-              : source?.config,
-      );
+      await scope
+        .plugin(
+          plugin,
+          pkg === '@deepseek-ai/dsh-tool-bash'
+            ? {
+                ...source?.config,
+                enableRunInBackground: false,
+                promoteOnTimeout: false,
+              }
+            : pkg === '@deepseek-ai/dsh-tool-web'
+              ? { ...source?.config, search: true, fetch: false }
+              : pkg === '@deepseek-ai/dsh-tool-subagent'
+                ? { provider: 'spawn', toolName: 'subagent', maxDepth: 1 }
+                : source?.config,
+        )
+        .await();
       for (const name of names) {
         const actual = ctx.tools.get(name);
         if (!actual) throw Error(unavailable);
+        // DSH registers view alongside its existing management tools. Keep
+        // the model on the admitted catalog, with no new read surface.
+        if (name === 'schedule_view') continue;
         definitions.set(name, actual);
       }
       scope.effect(() => () => {

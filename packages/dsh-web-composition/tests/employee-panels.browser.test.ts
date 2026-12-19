@@ -2285,7 +2285,7 @@ suite('installed native employee panels with synthetic business owner', () => {
           index >= start &&
           request.page === pageId &&
           request.method === 'POST' &&
-          new URL(request.url).pathname === '/api/session/page',
+          new URL(request.url).pathname === '/api/session/events',
       );
     await command('openSession', sessions[1]!);
     const card = page

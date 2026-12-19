@@ -1029,6 +1029,9 @@ async function checkGuideSidebarResize(page: Page, grid: Locator) {
       // Read in the same task as the resize, before AppFrame's deferred layout solve.
       node.style.width = '390px';
       return {
+        sidebarTrack: Number.parseFloat(
+          getComputedStyle(node).gridTemplateColumns,
+        ),
         apps: node
           .querySelector('[data-guide-page="apps"]')!
           .getBoundingClientRect().x,
@@ -1038,10 +1041,19 @@ async function checkGuideSidebarResize(page: Page, grid: Locator) {
       };
     });
     await waitForGuideSidebar(page, true);
+    await frame.and(page.locator('[data-sidebar-drawer]')).waitFor();
+    const collapsedTrack = await frame.evaluate((node) =>
+      Number.parseFloat(getComputedStyle(node).gridTemplateColumns),
+    );
     const after = await readGuideHomeLayout(grid);
+    expect(before.sidebarTrack).toBeGreaterThan(0);
+    expect(collapsedTrack).toBe(0);
     expect(before.apps).toBeCloseTo(before.composer, 0);
     expect(after.apps!.x).toBeCloseTo(after.composer.x, 0);
-    expect(before.composer - after.apps!.x).toBeCloseTo(224, 0);
+    expect(before.composer - after.apps!.x).toBeCloseTo(
+      before.sidebarTrack - collapsedTrack,
+      0,
+    );
     console.info('A8 guide sidebar resize', {
       before,
       after: { apps: after.apps!.x, composer: after.composer.x },

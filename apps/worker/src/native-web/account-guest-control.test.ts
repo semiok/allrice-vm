@@ -1,3 +1,4 @@
+import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 import { nativeDispatchInboxOutcome } from './account-capabilities/native-proof.js';
 import { getEventListeners, once } from 'node:events';
 import { randomUUID } from 'node:crypto';
@@ -31,11 +32,11 @@ import LlmRuntime, {
   createUserMessage,
   type GenerateOptions,
 } from '@deepseek-ai/dsh-llm';
+import { SessionStore } from '@deepseek-ai/dsh-session-store';
 import {
   SessionId,
   SessionLogOffset,
   SessionSeq,
-  SessionStore,
 } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -985,7 +986,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     // Forced direct invocation is denied on both root and child without touching userQuestions.
     for (const target of [agent, child]) {
       expect(
-        await ctx.tools.execute({
+        await executeNativeTool(ctx.tools, {
           name: 'ask_user_question',
           arguments: { questions: [{ id: 'q1', question: 'Proceed?' }] },
           callId: 'direct-ask' as ToolExecutionInput['callId'],
@@ -997,7 +998,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
         error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
       });
       expect(
-        await ctx.tools.execute({
+        await executeNativeTool(ctx.tools, {
           name: 'exit_plan_mode',
           arguments: { plan: '# Plan\n- step 1' },
           callId: 'direct-plan' as ToolExecutionInput['callId'],
@@ -3266,7 +3267,7 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
 
       // Execution guard still blocks vocational tool execution during teamReturnToLead.
       expect(
-        await ctx.tools.execute({
+        await executeNativeTool(ctx.tools, {
           name: vocationalToolName,
           arguments: { symbol: 'AAPL' },
           callId: 'blocked-return-vocational' as ToolExecutionInput['callId'],

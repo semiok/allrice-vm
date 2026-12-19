@@ -2,13 +2,13 @@ import { createRequire } from 'node:module';
 import { setImmediate } from 'node:timers/promises';
 import { Context } from '@deepseek-ai/cordis';
 import {
-  OfficeToPdf,
-  OfficeToPdfError,
+  OfficeKit,
+  OfficeKitError,
   OfficeSourceKey,
   type OfficeExtension,
-  type OfficeToPdfPriority,
-  type OfficeToPdfResult,
-} from '@deepseek-ai/dsh-office-to-pdf';
+  type OfficeKitPriority,
+  type OfficeKitResult,
+} from '@deepseek-ai/dsh-office-kit';
 import {
   officePreviewFontDirectories,
   officePreviewFontKey,
@@ -30,7 +30,7 @@ type PreviewInput = {
   format: OfficeExtension;
   read: (signal: AbortSignal, maximum: number) => Promise<Uint8Array>;
   signal?: AbortSignal;
-  priority?: OfficeToPdfPriority;
+  priority?: OfficeKitPriority;
 };
 
 type PreviewRuntime = {
@@ -41,7 +41,7 @@ type PreviewRuntime = {
   cacheIdentity?: Promise<
     { engineVersion: string; fontDirsKey: string } | undefined
   >;
-  provider?: Promise<{ service: OfficeToPdf; dispose: () => Promise<void> }>;
+  provider?: Promise<{ service: OfficeKit; dispose: () => Promise<void> }>;
   warmup?: Promise<void>;
   closing?: Promise<void>;
 };
@@ -68,9 +68,9 @@ function fontDirectories(state: PreviewRuntime) {
 async function persistentIdentity(state: PreviewRuntime) {
   const require = createRequire(import.meta.url);
   const fromProvider = createRequire(
-    require.resolve('@deepseek-ai/dsh-office-to-pdf'),
+    require.resolve('@deepseek-ai/dsh-office-kit'),
   );
-  const provider = require('@deepseek-ai/dsh-office-to-pdf/package.json');
+  const provider = require('@deepseek-ai/dsh-office-kit/package.json');
   const kit = fromProvider('@deepseek-ai/libreoffice-kit/package.json');
   return {
     engineVersion: JSON.stringify([
@@ -96,7 +96,7 @@ function provider(state: PreviewRuntime) {
     const fonts = await fontDirectories(state);
     state.lifetime.signal.throwIfAborted();
     const context = new Context();
-    const plugin = context.plugin(OfficeToPdf, {
+    const plugin = context.plugin(OfficeKit, {
       fontDirectories: fonts,
       maxCachedEntries: 32,
       maxCachedBytes: 256 * 1024 * 1024,
@@ -109,7 +109,7 @@ function provider(state: PreviewRuntime) {
       await plugin.dispose().catch(() => {});
       throw error;
     }
-    return { service: context.officeToPdf, dispose: plugin.dispose };
+    return { service: context.officeKit, dispose: plugin.dispose };
   })().catch((error) => {
     state.provider = undefined;
     throw error;
@@ -121,12 +121,12 @@ function provider(state: PreviewRuntime) {
  * is still required. DSH owns conversion queues and independent cancellation. */
 export async function previewOfficePdf(
   input: PreviewInput,
-): Promise<OfficeToPdfResult> {
+): Promise<OfficeKitResult> {
   const state = runtime();
   state.lifetime.signal.throwIfAborted();
   input.signal?.throwIfAborted();
   if (input.sizeBytes > maxInputBytes)
-    throw new OfficeToPdfError(
+    throw new OfficeKitError(
       'input-too-large',
       'The Office source exceeds maxInputBytes.',
     );
@@ -195,7 +195,7 @@ export function warmOfficePreviewRuntime(): Promise<void> {
   })().catch((error) => {
     if (!state.lifetime.signal.aborted)
       console.warn('[office-preview] warmup failed', {
-        code: error instanceof OfficeToPdfError ? error.code : 'unavailable',
+        code: error instanceof OfficeKitError ? error.code : 'unavailable',
       });
   }));
 }

@@ -144,6 +144,15 @@
   overscroll-behavior-y: contain;
 }
 
+/* RC.4 keeps the composer in the chat scroller. Give the guide the flexible
+ * space above the composer so changing cards never moves the composer. */
+.workbenchShell :global([data-composer-seat]:has([data-allrice-guide-scroll])),
+.workbenchShell
+  :global([data-composer-seat] div:has([data-allrice-guide-scroll])) {
+  flex: 1;
+  min-height: 0;
+}
+
 .workbenchShell
   :global(
     [data-conversation-content][data-content-phase='hero']
@@ -435,9 +444,6 @@
   .panelMenuBar .menuButton.menuButton {
     margin-inline-end: 0;
   }
-}
-.workbenchShell :global([data-allrice-child-catalog]) {
-  display: contents;
 }
 
 .workbenchShell

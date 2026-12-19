@@ -1,3 +1,4 @@
+import { inspectNativeSession } from './history-checkpoint.js';
 import { installModelDisclosureHistory } from './account-capabilities/model-disclosure.js';
 import { isTeamReturnVocationalToolName } from './account-delegation-wire.js';
 import type { z as Zod } from 'zod';
@@ -21,6 +22,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type * as NativeCommands from '@deepseek-ai/dsh-commands';
 import type * as NativeScope from '@deepseek-ai/dsh-scope';
+import type * as NativeStore from '@deepseek-ai/dsh-session-store';
 import type * as NativeSession from '@deepseek-ai/dsh-session';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import { skillHistoryRecord } from './account-capabilities/skill-history.js';
@@ -768,8 +770,8 @@ export async function apply(ctx: Context, config: Configuration) {
       },
     });
   const { appendPluginRecord, pluginRecordOf } = (await import(
-    pathToFileURL(nativeRequire.resolve('@deepseek-ai/dsh-session')).href
-  )) as typeof NativeSession;
+    pathToFileURL(nativeRequire.resolve('@deepseek-ai/dsh-session-store')).href
+  )) as typeof NativeStore;
   const subagentAuthority = createAccountSubagentAuthority(
     ctx,
     (id, signal, forExecution, returnProjection) =>
@@ -818,16 +820,18 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   const goal = config.goalEnabled === true ? await enableGoal() : undefined;
   async function enableGoal() {
-    // rc.2 cannot prove disposal of an external child rolled back before it
-    // publishes its lifecycle events. The sealed account profile uses only
-    // continuable in-process providers for Goal families.
+    // The sealed profile's selected in-process providers must expose
+    // continuable Agents. Reject any later external activation provider.
     const subagents = ctx.get('subagents');
-    if (
-      subagents
-        ?.list()
-        .some((name) => !subagents.getProvider(name)?.prepareContinuable)
-    )
-      throw Error('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
+    for (const name of ['spawn', 'fork']) {
+      const provider = subagents?.getProvider(name);
+      if (provider && !provider.continuable)
+        throw Error('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
+    }
+    ctx.on('subagent/provider-added', (provider) => {
+      if (!provider.continuable)
+        throw Error('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
+    });
     const fromCli = createRequire(config.cliPath);
     const commands: typeof NativeCommands = await import(
       pathToFileURL(fromCli.resolve('@deepseek-ai/dsh-commands')).href
@@ -923,7 +927,7 @@ export async function apply(ctx: Context, config: Configuration) {
   const { joinContextSections } = (await import(
     pathToFileURL(sdk.resolve('@deepseek-ai/dsh-system-prompt')).href
   )) as Pick<typeof NativeSystemPrompt, 'joinContextSections'>;
-  const preferences = createAccountAntCollabPreferenceStore(ctx, z, true);
+  const preferences = createAccountAntCollabPreferenceStore(ctx, true);
   await preferences.ensureAvailable().catch(() => {
     ctx.logger.warn('Native Team preference storage unavailable');
   });
@@ -1295,7 +1299,7 @@ export async function apply(ctx: Context, config: Configuration) {
       return null;
     const id = nativeSessionId as SessionId;
     const live = ctx.sessions.get(id);
-    const inspection = await ctx.sessionController.inspect(id, signal);
+    const inspection = await inspectNativeSession(ctx, id, signal);
     const proof = readPendingAccountRecovery(inspection, wanted);
     if (!proof) return null;
     if (
@@ -1683,7 +1687,7 @@ export async function apply(ctx: Context, config: Configuration) {
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw Error('D_ENTRY_DELEGATION_DENIED');
       return nativeDelegationResult(
-        await ctx.sessionController.inspect(id as SessionId, signal),
+        await inspectNativeSession(ctx, id as SessionId, signal),
         messageId,
         requestId,
         forTeamReturn === true,
@@ -1733,10 +1737,7 @@ export async function apply(ctx: Context, config: Configuration) {
               return { ok: false, error: 'D_ENTRY_DELEGATION_DENIED' };
             try {
               const result = nativeDelegationResult(
-                await ctx.sessionController.inspect(
-                  item.id as SessionId,
-                  signal,
-                ),
+                await inspectNativeSession(ctx, item.id as SessionId, signal),
                 item.messageId,
                 item.requestId,
                 item.forTeamReturn === true,

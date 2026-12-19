@@ -1,3 +1,4 @@
+import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -27,6 +28,8 @@ import LlmRuntime, {
 } from '@deepseek-ai/dsh-llm';
 import SessionStore, {
   appendPluginRecord,
+} from '@deepseek-ai/dsh-session-store';
+import {
   buildForkSeed,
   SessionId,
   SessionLogOffset,
@@ -47,7 +50,7 @@ import ToolRuntime, {
   type ToolDefinition,
 } from '@deepseek-ai/dsh-tools';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { TeamService } from '@deepseek-ai/dsh-experimental-agent-team';
+import type { TeamService } from '@deepseek-ai/dsh-agent-team';
 import Storage from '@deepseek-ai/dsh-storage';
 import * as domainPlugin from '@deepseek-ai/dsh-storage-domain';
 import { z } from 'zod';
@@ -118,7 +121,7 @@ it('isolates restored preferences, CAS and lost write acknowledgements by native
       list: () => [{ id: 'employee', sessionIds }],
     });
     ctx.provide('agents', { get: () => undefined });
-    const legacy = await openAccountAntCollabPreferences(ctx, z);
+    const legacy = await openAccountAntCollabPreferences(ctx);
     await legacy
       .table('sessions')
       .put('a', { enabled: true, revision: 8, grantEpoch: epoch });
@@ -130,7 +133,7 @@ it('isolates restored preferences, CAS and lost write acknowledgements by native
     });
     await legacy.close();
 
-    const store = createAccountAntCollabPreferenceStore(ctx, z);
+    const store = createAccountAntCollabPreferenceStore(ctx);
     vi.spyOn(ctx.storageDomain, 'open').mockRejectedValueOnce(
       Error('startup offline'),
     );
@@ -194,7 +197,7 @@ it('isolates restored preferences, CAS and lost write acknowledgements by native
       store.compareAndSet('a', epoch, 10, { enabled: true, revision: 11 }),
     ).rejects.toThrow('ANT_COLLAB_REVISION_CHANGED');
     await store.close();
-    const reopened = createAccountAntCollabPreferenceStore(ctx, z);
+    const reopened = createAccountAntCollabPreferenceStore(ctx);
     try {
       await reopened.ensureAvailable();
       expect(reopened.get('a', epoch)).toEqual({
@@ -1241,7 +1244,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       holdReference = false;
 
       const list = (signal: AbortSignal) =>
-        ctx.tools.execute({
+        executeNativeTool(ctx.tools, {
           agent,
           signal,
           name: 'team_task_list',
@@ -3069,7 +3072,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
         signal: step,
       });
       const execute = (signal: AbortSignal) =>
-        ctx.tools.execute({
+        executeNativeTool(ctx.tools, {
           agent: owner.agent,
           signal,
           name: DEntryDelegationToolName,

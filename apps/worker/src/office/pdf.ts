@@ -183,7 +183,7 @@ export async function generateOfficePdfExport(
       : [],
     nativeConversion: {
       status: 'converted' as const,
-      provider: `@deepseek-ai/dsh-office-to-pdf@${DSH_INSTALLED_DISTRIBUTION.version}`,
+      provider: `@deepseek-ai/dsh-office-kit@${DSH_INSTALLED_DISTRIBUTION.version}`,
       backend: 'platform-dsh-provider',
       sourceFormat: format,
       executionLocation: 'cloud' as const,

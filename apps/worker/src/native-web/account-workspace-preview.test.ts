@@ -118,19 +118,19 @@ it('requires the actual regular base file receipt before resolving relative reso
 });
 
 it('recognizes and strictly validates office preview endpoints', () => {
-  expect(isAccountOfficePreviewEndpoint('officeToPdf/generation')).toBe(true);
-  expect(isAccountOfficePreviewEndpoint('officeToPdf/render')).toBe(true);
+  expect(isAccountOfficePreviewEndpoint('officeKit/generation')).toBe(true);
+  expect(isAccountOfficePreviewEndpoint('officeKit/render')).toBe(true);
   expect(isAccountOfficePreviewEndpoint('workspaceFiles/read')).toBe(false);
   expect(
-    accountOfficePreviewRequest('officeToPdf/generation', { args: {} }),
-  ).toEqual({ method: 'officeToPdf/generation' });
+    accountOfficePreviewRequest('officeKit/generation', { args: {} }),
+  ).toEqual({ method: 'officeKit/generation' });
   expect(() =>
-    accountOfficePreviewRequest('officeToPdf/generation', {
+    accountOfficePreviewRequest('officeKit/generation', {
       args: { extra: true },
     }),
   ).toThrow();
   expect(
-    accountOfficePreviewRequest('officeToPdf/render', {
+    accountOfficePreviewRequest('officeKit/render', {
       args: {
         workspaceFileScopeId: 'root-session',
         path: 'report.docx',
@@ -138,12 +138,12 @@ it('recognizes and strictly validates office preview endpoints', () => {
       },
     }),
   ).toEqual({
-    method: 'officeToPdf/render',
+    method: 'officeKit/render',
     sessionId: 'root-session',
     path: 'report.docx',
   });
   expect(() =>
-    accountOfficePreviewRequest('officeToPdf/render', {
+    accountOfficePreviewRequest('officeKit/render', {
       args: {
         workspaceFileScopeId: 'root-session',
         path: 'report.docx',

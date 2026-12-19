@@ -575,7 +575,11 @@ export const COMMAND_MEMORY_CONTROL_FILES = Object.freeze([
 ] as const);
 export const COMMAND_MEMORY_STATE_ROOT = '/run/allrice-command-memory';
 const BASE =
+  'docker.io/library/node@sha256:ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903';
+const LEGACY_BASE =
   'docker.io/library/node@sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
+const LEGACY_NODE_VERSION = '22.23.2';
+const LEGACY_DSH_VERSION = '0.2.1-rc.2';
 const MANIFEST_BYTES = 16832328;
 const SANDBOX_BIN_DIRECTORY = 'sandbox-bin';
 const SANDBOX_BWRAP_PATH = SANDBOX_BIN_DIRECTORY + '/bwrap';
@@ -995,10 +999,11 @@ export function createReadonlyDshDiskVerifier(
       if (
         receipt.schemaVersion !== 1 ||
         receipt.platform !== 'linux/arm64' ||
-        image !== BASE ||
+        (dshVersion === LEGACY_DSH_VERSION
+          ? image !== LEGACY_BASE || source.nodeVersion !== LEGACY_NODE_VERSION
+          : image !== BASE || source.nodeVersion !== '24.22.3') ||
         source.baseImage !== image ||
         source.dshVersion !== dshVersion ||
-        source.nodeVersion !== '22.23.2' ||
         source.artifactSha256 !== directory.artifactSha256 ||
         source.manifestSha256 !== directory.manifestSha256 ||
         source.descriptorSha256 !== directory.sealedManifestSha256 ||
@@ -1194,7 +1199,10 @@ export async function verifyReadonlyDshDirectory(
       throw new PersonVmAccountAttestationFailed();
     const descriptor = object(JSON.parse(bytes.toString('utf8')));
     if (
-      image !== BASE ||
+      (dshVersion === LEGACY_DSH_VERSION
+        ? image !== LEGACY_BASE ||
+          descriptor.nodeVersion !== LEGACY_NODE_VERSION
+        : image !== BASE || descriptor.nodeVersion !== '24.22.3') ||
       descriptor.kind !== 'allrice-dsh-readonly-directory-v2' ||
       descriptor.baseImage !== image ||
       descriptor.hostDirectory !== c.hostDirectory ||
@@ -1203,7 +1211,6 @@ export async function verifyReadonlyDshDirectory(
       descriptor.manifestSha256 !== c.manifestSha256 ||
       descriptor.treeSha256 !== c.treeSha256 ||
       descriptor.dshVersion !== dshVersion ||
-      descriptor.nodeVersion !== '22.23.2' ||
       !digest(descriptor.publisherSha256) ||
       !digest(descriptor.gateSha256)
     )

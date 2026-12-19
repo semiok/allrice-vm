@@ -142,6 +142,8 @@ function NativeSidebarFixture() {
         collapsed={collapsed}
         width={collapsed ? 56 : 300}
         renderSlot={() => null}
+        drawer={false}
+        animating={false}
       />
     </main>
   );

@@ -38,6 +38,7 @@ const readOnlyVocationalTools = new Set(
 );
 const scheduleMutationTools = new Set([
   'schedule_create',
+  'schedule_edit',
   'schedule_update',
   'schedule_delete',
 ]);

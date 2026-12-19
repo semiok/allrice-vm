@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import { Readable } from 'node:stream';
 import { pathToFileURL } from 'node:url';
 import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
-import type { Context } from '@deepseek-ai/cordis';
+import { Context } from '@deepseek-ai/cordis';
 import type {
   SubprocessRuntime,
   SubprocessTerminalHandle,
@@ -29,17 +29,17 @@ export const accountGuestProviderProof =
   'account-attachment-a2-terminal-team-follow-goal-profile-v13';
 
 export function hasAccountTerminalProvider(ctx: Context) {
-  return providers.has(ctx.root);
+  return providers.has(ctx[Context.root]);
 }
 
 export function installAccountTerminalBroker(
   ctx: Context,
   broker: TerminalBroker,
 ) {
-  if (brokers.has(ctx.root)) throw denied();
-  brokers.set(ctx.root, broker);
+  if (brokers.has(ctx[Context.root])) throw denied();
+  brokers.set(ctx[Context.root], broker);
   ctx.effect(() => () => {
-    brokers.delete(ctx.root);
+    brokers.delete(ctx[Context.root]);
   });
 }
 
@@ -172,14 +172,14 @@ export async function apply(ctx: Context, config: { cliPath: string }) {
     class AccountSubprocess extends LocalSubprocessRuntime {
       constructor(scope: Context) {
         super(scope);
-        providers.add(scope.root);
+        providers.add(scope[Context.root]);
         scope.effect(() => () => {
-          providers.delete(scope.root);
+          providers.delete(scope[Context.root]);
         });
       }
 
       override spawnTerminal = async (spec: SubprocessTerminalSpawnSpec) => {
-        const broker = brokers.get(ctx.root);
+        const broker = brokers.get(ctx[Context.root]);
         if (!broker) throw denied();
         return spawnAccountTerminal(broker, spec);
       };

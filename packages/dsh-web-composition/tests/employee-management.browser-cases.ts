@@ -82,7 +82,6 @@ async function startEmployeeProfile() {
     });`,
     );
     return await startInstalledProfile(pathToFileURL(target), {
-      expectedDshVersion: '0.2.1-rc.2',
       stockLayout: true,
     });
   } finally {

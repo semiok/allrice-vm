@@ -1,3 +1,4 @@
+import { hasDirectNativeParent } from './allrice-agent-tree.mjs';
 /* global AbortController, AbortSignal */
 import { NativeSubagentControlWireSchema } from '@allrice/contracts/native-runtime';
 import { remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol';
@@ -58,19 +59,43 @@ export async function controlNativeSubagent(host, params) {
   try {
     const signal = AbortSignal.any([window.signal, expiry.signal]);
     signal.throwIfAborted();
+    const parent = host.ctx.agents.get(input.parentSessionId);
+    const child = host.ctx.agents.get(input.childSessionId);
+    const runtime = host.ctx.subagents;
+    if (
+      child &&
+      (!hasDirectNativeParent(host.ctx, child, parent) ||
+        runtime.rootOf(child) !== runtime.rootOf(parent))
+    )
+      throw Error('NATIVE_CONTROL_CHILD_UNVERIFIED');
     if (input.kind === 'interrupt') {
-      return {
-        kind: 'interrupt',
-        ...host.ctx.subagents.interruptByParent(
-          input.childSessionId,
-          input.parentSessionId,
-          input.mode,
-        ),
-      };
+      if (child)
+        runtime.interrupt(child.id, { kind: 'ancestor', agent: parent });
+      return { kind: 'interrupt', accepted: true };
     }
-    const { kind, ...prompt } = input;
-    // Do not check cancellation after acceptance or turn a lost ACK into retry.
-    return { kind, ...(await host.ctx.subagents.prompt(prompt, signal)) };
+    const {
+      kind,
+      requestId,
+      childSessionId,
+      delivery,
+      content,
+      clientTimeZone,
+    } = input;
+    // The native request no longer takes a parent. AllRice checked the
+    // durable direct edge independently before invoking its exact child.
+    return {
+      kind,
+      ...(await runtime.prompt(
+        {
+          requestId,
+          childSessionId,
+          delivery,
+          content,
+          ...(clientTimeZone && { clientTimeZone }),
+        },
+        signal,
+      )),
+    };
   } catch (error) {
     // SDK error frames discard native codes. Preserve only public, definite
     // admission refusals as a result; cancellation/internal remain unknown.

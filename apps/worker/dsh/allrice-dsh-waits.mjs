@@ -109,7 +109,7 @@ export async function checkpointNativeQuestion(server, sessionId, questionId) {
   if (!canPark()) return null;
   // Registry absence is only a fast rejection check. Public DSH wait also
   // joins creation, disposal and delivery already in flight, never the blocked root.
-  await server.ctx.subagents?.waitForChildren(agent);
+  await server.ctx.subagents?.waitForTreeWork(agent);
   if (!canPark()) return null;
   await server.taskProgress?.flush();
   await Promise.allSettled(question.inputDeliveries ?? []);

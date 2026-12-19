@@ -1,3 +1,4 @@
+import { isFixedSessionSchedule } from '../d-entry/schedule-snapshot.js';
 import type {
   DEntryAccountDirectory,
   DEntryAccountHostKey,
@@ -100,7 +101,7 @@ export async function lockAccountSchedules(
 export async function readProductionAccountSchedule(
   input: {
     host: DEntryAccountHostKey;
-    owner: Pick<NativeWebOwner, 'runSchedule'>;
+    owner: Pick<NativeWebOwner, 'resolveScheduleTarget' | 'runSchedule'>;
     context: RequestContext;
     directory(
       signal: AbortSignal,
@@ -127,10 +128,11 @@ export async function readProductionAccountSchedule(
     if (!result.ok) return { result };
     const catalog = TYPERT_REMOTE.methods[endpoint].result
       .create()
-      .parse(result.value);
+      .parse(result.value)
+      .filter(isFixedSessionSchedule);
     const visible = await directory(
       signal,
-      catalog.map(({ sessionId }) => sessionId),
+      catalog.map(({ target }) => target.sessionId),
     );
     const { workspace } = visible;
     const known = new Map(
@@ -139,7 +141,9 @@ export async function readProductionAccountSchedule(
     const titles = new Map(
       workspace.sessions.map(({ id, title }) => [id, title]),
     );
-    const filtered = catalog.filter(({ sessionId }) => known.has(sessionId));
+    const filtered = catalog.filter(({ target }) =>
+      known.has(target.sessionId),
+    );
     await assertCurrent(signal);
     return {
       result: { ok: true as const, value: filtered },
@@ -152,7 +156,7 @@ export async function readProductionAccountSchedule(
             available: true,
           }),
         ),
-        tasks: filtered.map(({ id, sessionId }) => {
+        tasks: filtered.map(({ id, target: { sessionId } }) => {
           const root = known.get(sessionId)!;
           return {
             id,
@@ -169,7 +173,7 @@ export async function readProductionAccountSchedule(
     .input({ strict: true })
     .create()
     .parse(args);
-  const { sessionId, id } = parsed.request;
+  const { id } = parsed.request;
   if (
     context.actor.type !== 'user' ||
     context.actor.id !== host.personId ||
@@ -178,6 +182,12 @@ export async function readProductionAccountSchedule(
   )
     throw denied();
   signal.throwIfAborted();
+  const sessionId = await owner.resolveScheduleTarget(
+    id,
+    assertCurrent,
+    signal,
+  );
+  if (!sessionId) throw denied();
   const origin = (
     await readDEntryEmployeeSessionOrigin({
       organizationId: host.organizationId,
@@ -234,12 +244,12 @@ export async function readProductionAccountSchedule(
     );
   };
 
-  // rc.2 history and mutation RPCs address the exact record, verifying its
-  // Session in the native store. Update also verifies the observed version.
+  // Recheck the exact native task and Session immediately before operating.
+  // An edit also verifies the observed version.
   // Pin the employee revision across admission and browser publication.
   const result = await owner.runSchedule(
     endpoint,
-    parsed,
+    { ...parsed, boundSessionId: sessionId },
     async (active) => {
       const current = await prove(active);
       revision ??= current;

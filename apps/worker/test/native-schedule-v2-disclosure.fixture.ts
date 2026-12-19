@@ -62,7 +62,9 @@ export async function rehearseScheduleDisclosure(input: {
         value: [
           {
             id: 'scoped-schedule',
-            sessionId: 'dsh-root',
+            target: { kind: 'session', sessionId: 'dsh-root' },
+            involvedSessionIds: ['dsh-root'],
+            updatedAt: '2089-12-31T00:00:00.000Z',
             kind: 'every',
             everySeconds: 60,
             scheduledAt: '2090-01-01T00:00:00.000Z',
@@ -112,7 +114,19 @@ export async function rehearseScheduleDisclosure(input: {
         name: 'Target',
       },
     ],
-    async () => undefined,
+    async (_context, identity, vmId, nativeSessionId) => {
+      if (
+        identity.employeeInstanceId !== target.employeeInstanceId ||
+        identity.workspaceId !== target.workspaceId ||
+        vmId !== source.binding.vmId ||
+        nativeSessionId !== 'dsh-root'
+      )
+        return;
+      return {
+        ...(await source.deps.root()),
+        identity: { ...target, threadId: source.identity.threadId! },
+      };
+    },
   );
   let revokeOnPublish = false;
   const stop = new AbortController();

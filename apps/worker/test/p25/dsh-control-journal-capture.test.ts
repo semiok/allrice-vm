@@ -35,6 +35,7 @@ import {
   type NativeOnceLoaderTestPorts,
 } from '../../src/native-schedule-once-loader.js';
 import { createNativeOnceWorkerRuntime } from '../../src/native-schedule-once-runtime.js';
+import { createNativeScheduleV2Codec } from '../../src/native-schedule-v2-storage.js';
 import {
   captureControlStore,
   controlCorpusDir,
@@ -201,6 +202,10 @@ capture(
         // The production store, as the runtime configures it; this writer is
         // never released, the schema is dropped with the fixture.
         const modules = await source.loadModules();
+        const codec = createNativeScheduleV2Codec({
+          scheduleDomain: modules.schedule.scheduleDomain,
+          StorageError: modules.storage.StorageError,
+        });
         const options = {
           db: database.getDatabase(),
           partitionId,
@@ -212,10 +217,7 @@ capture(
             legacyClockExcluded: true,
             controlArtifactApproved: true,
           }),
-          decodeTask: (value: unknown) =>
-            modules.schedule.scheduleDomain.tables.tasks.valueSchema.parse(
-              value,
-            ) as never,
+          decodeTask: codec.decodeControlTask,
           lockAdmission: database.lockNativeOnceAdmissions,
           proveClosed: async () => null,
         };

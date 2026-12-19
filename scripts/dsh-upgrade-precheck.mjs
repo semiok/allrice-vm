@@ -98,8 +98,6 @@ const originalDisabled = [
   'ui-agent-preset',
   'ui-permission',
   'ui-settings-agent-loop',
-  'ui-settings-plugins',
-  'ui-settings-plugin-inventory',
   'ui-settings-shell',
   'ui-settings-subagent',
   'ui-settings-web-search',
@@ -129,6 +127,7 @@ const upgradeDisabled = [
   'remote-connection',
   'shared-texture',
   'authentication-token',
+  'mcp-manager',
 ];
 
 const surfacePatterns = {
@@ -625,8 +624,15 @@ async function composeProfiles(
   // Use the pinned installation's native Cordis patch algorithm on data.
   // Candidate JS and !!js expressions are never evaluated.
   const require = createRequire(join(root, web, 'package.json'));
-  const { composeEntries, PROFILE_TEMPLATES, resolveTelemetryPatch } =
-    await import(pathToFileURL(require.resolve('@deepseek-ai/dsh-app-boot')));
+  const { composeEntries, resolveTelemetryPatch } = await import(
+    pathToFileURL(require.resolve('@deepseek-ai/dsh-app-boot'))
+  );
+  const fromBoot = createRequire(
+    require.resolve('@deepseek-ai/dsh-app-boot/package.json'),
+  );
+  const { PROFILE_TEMPLATES } = await import(
+    pathToFileURL(fromBoot.resolve('@deepseek-ai/dsh-official-bundles'))
+  );
   const profile = await json(
     join(root, web, 'profiles/allrice-web/package.json'),
   );
@@ -1235,15 +1241,13 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
   const patch = supplied
     ? patchChecks(current.patch, requiredTargets(upstream, legacyTarget))
     : installedPatch;
-  const candidateDisables = supplied
-    ? patchChecks(
-        current.patch,
-        requiredTargets(
-          upstream,
-          (row) => upgradeDisabled.includes(row.id) || deniedPluginSurface(row),
-        ),
-      )
-    : {};
+  const candidateDisables = patchChecks(
+    supplied ? current.patch : baseline.patch,
+    requiredTargets(
+      upstream,
+      (row) => upgradeDisabled.includes(row.id) || deniedPluginSurface(row),
+    ),
+  );
   for (const [id, disabled] of entries(patch))
     if (!disabled) blocks.push({ code: 'required-plugin-disable-missing', id });
   for (const [id, disabled] of entries(candidateDisables))

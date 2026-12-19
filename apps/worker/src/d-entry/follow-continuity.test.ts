@@ -11,7 +11,7 @@ import { TYPERT_REMOTE } from '@allrice/d-entry-principal/remote';
 import type { DEntryAuthorityObservation } from '@allrice/database';
 import { openFollowAuthority } from './follow-authority.js';
 import type { SessionFollowFrame } from '@deepseek-ai/dsh-api-session-controller/types';
-import { LlmAttemptId } from '@deepseek-ai/dsh-llm/brand';
+import { LlmAttemptId } from '@deepseek-ai/dsh-llm';
 import {
   deferred,
   summary,

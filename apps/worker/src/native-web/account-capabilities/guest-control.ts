@@ -1,3 +1,4 @@
+import { inspectNativeSession } from '../history-checkpoint.js';
 import type { ReadMaterialHistory } from './history-projection.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { addAbortListener } from 'node:events';
@@ -980,7 +981,7 @@ export function createAccountGuestDelegationTool(
         AbortSignal.timeout(12_000),
       ]);
       const messageId = nativeDelegationIssuer(
-        await ctx.sessionController.inspect(agent.id, active),
+        await inspectNativeSession(ctx, agent.id, active),
         callId,
       );
       const proof = input.readOrigin(agent.id);

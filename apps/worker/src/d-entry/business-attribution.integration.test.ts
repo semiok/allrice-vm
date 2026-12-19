@@ -21,7 +21,7 @@ import {
   PostgresPersonVmStore,
   type PersonVmManagedJob,
 } from '@allrice/person-vm';
-import { LlmAttemptId } from '@deepseek-ai/dsh-llm/brand';
+import { LlmAttemptId } from '@deepseek-ai/dsh-llm';
 import { SessionSeq } from '@deepseek-ai/dsh-session/types';
 import {
   authenticateSession,

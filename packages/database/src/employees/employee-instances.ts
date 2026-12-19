@@ -1,3 +1,4 @@
+import { nativeSessionVersionCompatible } from '../conversation/current-execution-binding.ts';
 import { notifyNativeRosterInsert } from './native-roster-notification.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -1764,7 +1765,7 @@ async function sessionEmployeeInstance(
 ) {
   await getEmployeeInstance(context, instanceId, sql);
   const rows = await sql<InstanceRow[]>`
-    select i.*,case when allrice_native_session_version_compatible(c.native_root_origin,v.manifest)
+    select i.*,case when ${nativeSessionVersionCompatible(sql, sql`c.native_root_origin`, sql`v.manifest`)}
       then a.employee_version_id else c.employee_version_id end current_version_id
     from allrice_employee_instances i
     join allrice_employee_assignments a on a.id=i.assignment_id

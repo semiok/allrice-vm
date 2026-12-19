@@ -34,7 +34,7 @@ try {
   result = { outcome: 'host_failed', errorType: 'host_or_credential' };
 } finally {
   try {
-    await ctx?.root.fiber.dispose();
+    await ctx?.fiber.dispose();
   } catch {
     result = { outcome: 'host_cleanup_failed', errorType: 'host_cleanup' };
   }

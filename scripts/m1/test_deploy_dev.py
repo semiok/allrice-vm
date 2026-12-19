@@ -51,6 +51,16 @@ class DeployDevMigrations(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home = os.path.join(self.tmp, 'home')
         self.releases = os.path.join(self.home, 'allrice40-dev-releases')
+        self.node22 = os.path.join(self.home, '.local/opt/node-22.23.2/bin/node')
+        for version in ('22.23.2', '24.22.3'):
+            executable = os.path.join(self.home, f'.local/opt/node-{version}/bin/node')
+            # Some cases replace this executable with a fake launcher.
+            # Never let a fixture write through to the M1 toolchain.
+            real_node = os.path.expanduser(f'~/.local/opt/node-{version}/bin/node')
+            target = real_node if os.access(real_node, os.X_OK) else NODE
+            write(executable, '#!/bin/sh\nexec ' + shlex.quote(target) + ' "$@"\n', 0o755)
+            write(os.path.join(os.path.dirname(executable), 'pnpm'),
+                  '#!/bin/sh\necho "DB_PREPARE:$*"\n', 0o755)
         self.initial_release = self.release()
         local = os.path.join(self.home, 'allrice40-dev/.local')
         self.once_reference = json.dumps({'artifactId': 'provenance', 'stateRoot': local + '/native-once-control-m1'})
@@ -122,6 +132,7 @@ class DeployDevMigrations(unittest.TestCase):
         self.assertFalse(any(key.startswith('ALLRICE_DSH_ORIGIN_READER_') for key in env))
 
     def seed_identity(self, rel, sha):
+        write(os.path.join(rel, 'package.json'), '{"engines":{"node":">=22.0.0"}}')
         for entry in ('apps/web/server.mjs', 'apps/worker/dist/index.js'):
             write(os.path.join(rel, entry), '')
         write(os.path.join(rel, '.local/dev-build-identity.json'), json.dumps({
@@ -133,6 +144,11 @@ class DeployDevMigrations(unittest.TestCase):
         os.makedirs(self.releases, exist_ok=True)
         rel = tempfile.mkdtemp(prefix='rel-', dir=self.releases)
         self.seed_identity(rel, sha)
+        write(os.path.join(rel, 'apps/worker/scripts/prepare-native-artifact.mjs'),
+              'console.log(JSON.stringify({artifactId: process.env.ART ?? "sha256:' + 'c' * 64 + '"}));\n')
+        write(os.path.join(rel, 'scripts/dev-release/prepare-identity.mjs'),
+              'import { writeFileSync } from "node:fs";'
+              'if (process.env.IDENTITY_ARGS_FILE) writeFileSync(process.env.IDENTITY_ARGS_FILE, process.argv.slice(2).join("\\n") + "\\n");\n')
         write(os.path.join(rel, 'scripts/dev-release/verify-native-retention.mjs'),
               'console.log(process.env.ALLRICE_NATIVE_RETENTION_PHASE ?? "pre-stop");\n')
         db = os.path.join(rel, 'packages/database')
@@ -175,6 +191,19 @@ class DeployDevMigrations(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         verdict, _, printed = p.stdout.strip().partition(' ')
         return verdict == 'OK', printed
+
+    def test_release_node_pin_selects_new_generation_and_old_rollback(self):
+        upgrade = self.release(sha='b' * 40)
+        write(os.path.join(upgrade, 'package.json'), '{"engines":{"node":">=24.22.3"}}')
+        result = self.run_dd(
+            'release_node_bin "$UPGRADE" && release_node_bin "$ROLLBACK"',
+            FILES, UPGRADE=upgrade, ROLLBACK=self.initial_release,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            os.path.join(self.home, '.local/opt/node-24.22.3/bin'),
+            os.path.join(self.home, '.local/opt/node-22.23.2/bin'),
+        ])
 
     def test_drain_cli_accepts_no_socket_hint_under_bash_nounset(self):
         p = self.run_dd(r"""
@@ -506,6 +535,11 @@ class DeployDevMigrations(unittest.TestCase):
 
     def precheck(self, output, earlier=''):
         rel = self.release()
+        write(os.path.join(rel, 'apps/worker/scripts/prepare-native-artifact.mjs'),
+              'console.log(JSON.stringify({artifactId: process.env.ART ?? "sha256:' + 'c' * 64 + '"}));\n')
+        write(os.path.join(rel, 'scripts/dev-release/prepare-identity.mjs'),
+              'import { writeFileSync } from "node:fs";'
+              'if (process.env.IDENTITY_ARGS_FILE) writeFileSync(process.env.IDENTITY_ARGS_FILE, process.argv.slice(2).join("\\n") + "\\n");\n')
         write(os.path.join(rel, 'scripts/dev-release/verify-native-retention.mjs'),
               'console.error(%s); process.exit(1);\n' % json.dumps(output))
         log = os.path.join(self.tmp, 'deploy.log')
@@ -801,13 +835,18 @@ class DeployDevMigrations(unittest.TestCase):
                     self.assertEqual(env['UNRELATED_SETTING'], 'keep')
                     self.assertEqual(env['ALLRICE_DSH_CORDIS_CONFIG'], rel + '/apps/worker/dsh/allrice-restricted.cordis.yml')
                     self.assertEqual(value['WorkingDirectory'], rel + '/apps/web' if role == 'web' else rel)
-                    self.assertEqual(value['ProgramArguments'], [os.path.join(HERE, 'with-env'), role, NODE,
+                    self.assertEqual(value['ProgramArguments'], [os.path.join(HERE, 'with-env'), role, self.node22,
                                      rel + ('/apps/web/server.mjs' if role == 'web' else '/apps/worker/dist/index.js')])
                     self.assertEqual(value['KeepAlive'], {'SuccessfulExit': False} if role == 'worker' else True)
                     self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
     def test_precheck_only_overrides_the_seal_and_profile(self):
         rel = self.release()
+        write(os.path.join(rel, 'apps/worker/scripts/prepare-native-artifact.mjs'),
+              'console.log(JSON.stringify({artifactId: process.env.ART ?? "sha256:' + 'c' * 64 + '"}));\n')
+        write(os.path.join(rel, 'scripts/dev-release/prepare-identity.mjs'),
+              'import { writeFileSync } from "node:fs";'
+              'if (process.env.IDENTITY_ARGS_FILE) writeFileSync(process.env.IDENTITY_ARGS_FILE, process.argv.slice(2).join("\\n") + "\\n");\n')
         write(os.path.join(rel, 'scripts/dev-release/verify-native-retention.mjs'),
               'console.log(JSON.stringify(process.env));\n')
         log = os.path.join(self.tmp, 'precheck.log')
@@ -910,7 +949,7 @@ class DeployDevMigrations(unittest.TestCase):
                    workerPlist=self.live_plist('worker'), envFile=env_file)
         from unittest.mock import patch
         with patch.dict(os.environ, HOME=self.home):
-            self.assertEqual(monitor['derive_m1'](cfg)['node'], NODE)
+            self.assertEqual(monitor['derive_m1'](cfg)['node'], self.node22)
 
     def write_qa_plists(self, task='tool-test'):
         with open(os.path.join(HERE, 'qa-instance')) as f:
@@ -927,7 +966,7 @@ class DeployDevMigrations(unittest.TestCase):
             databaseClaim=QA_DATABASE_CLAIM, plistClaims={},
             worktree=dict(name=os.path.basename(release), device=entry.st_dev, inode=entry.st_ino))))
         p = self.run_dd('task=$QA_TASK; dir=$QA_DIR; release=$QA_RELEASE; db=$QA_DATABASE; web=3200; worker=3201; '
-                        'sha=$SHA; artifact=new-art;\n' + script, [],
+                        'sha=$SHA; artifact=new-art; release_bin=$(release_node_bin "$release");\n' + script, [],
                         QA_TASK=task, QA_DIR=directory, QA_RELEASE=release, QA_DATABASE=database, SHA='b' * 40, USER='tester')
         self.assertEqual(p.returncode, 0, p.stderr)
         return directory
@@ -1438,7 +1477,7 @@ if (process.platform !== 'darwin')
                 with open(identity_args) as f:
                     args = f.read().splitlines()
                 release = self.read_plist(self.live_plist('worker'))['WorkingDirectory']
-                expected = ['scripts/dev-release/prepare-identity.mjs', '--root=' + release, '--release-sha=' + sha]
+                expected = ['--root=' + release, '--release-sha=' + sha]
                 if timing != 'absent':
                     expected.append('--person-vm-config=' + config)
                     os.unlink(config)
@@ -1951,7 +1990,7 @@ if (process.platform !== 'darwin')
             shutil.copyfile(os.path.join(qa, role + '.plist'),
                             os.path.join(agents, 'ai.bplabs.allrice40-qa-%s-%s.plist' % (task, role)))
         probe = os.path.join(self.tmp, 'smoke-args.json')
-        write(os.path.join(self.home, '.local/opt/node-22.23.2/bin/node'), '#!' + sys.executable + '\n'
+        write(os.path.join(self.home, '.local/opt/node-24.22.3/bin/node'), '#!' + sys.executable + '\n'
               'import json,os,sys\nargs=sys.argv[2:]; out=args[args.index("--out")+1]\n'
               'json.dump(args,open(os.environ["PROBE"],"w")); os.makedirs(out,exist_ok=True)\n'
               'json.dump({"results":[]},open(out+"/result.json","w"))\n', 0o755)
@@ -2014,10 +2053,6 @@ if (process.platform !== 'darwin')
         if name == 'schedule-recover':
             script = script.replace('PG=/opt/homebrew/opt/postgresql@17/bin', 'PG="$TEST_STUBS"')
             shutil.copyfile(os.path.join(HERE, 'qa-lease.py'), os.path.join(directory, 'qa-lease.py'))
-            node = os.path.join(self.home, '.local/opt/node-22.23.2/bin/node')
-            os.makedirs(os.path.dirname(node), exist_ok=True)
-            if not os.path.exists(node):
-                os.symlink(NODE, node)
             with open(os.path.join(HERE, 'schedule-recover-processes.py')) as f:
                 source = f.read()
             source = source.replace('def observe_process(pid):', 'def native_observe_process(pid):', 1)
@@ -2167,7 +2202,7 @@ def observe_unix_socket(pid, file):
     def test_smoke_dev_reads_parked_ports_and_artifact(self):
         self.assertEqual(self.run_dd('park_plists', []).returncode, 0)
         probe = os.path.join(self.tmp, 'smoke-args.json')
-        write(os.path.join(self.home, '.local/opt/node-22.23.2/bin/node'), '#!' + sys.executable + '\n'
+        write(os.path.join(self.home, '.local/opt/node-24.22.3/bin/node'), '#!' + sys.executable + '\n'
               'import json,os,sys\nargs=sys.argv[2:]; out=args[args.index("--out")+1]\n'
               'json.dump(args,open(os.environ["PROBE"],"w")); os.makedirs(out,exist_ok=True)\n'
               'json.dump({"results":[]},open(out+"/result.json","w"))\n', 0o755)
@@ -2568,10 +2603,11 @@ def observe_unix_socket(pid, file):
         self.assertFalse(os.path.exists(proof))
 
     def check_recovery_scan(self, task, rows, name, args, cwd, allowed, *, environment=None, started=None,
-                            web_pid='', observed=True, job_plist=None, executable=NODE, env_visible=True,
+                            web_pid='', observed=True, job_plist=None, executable=None, env_visible=True,
                             worker_parent=False, listed=True, reason=None, secret=None,
                             file_sets=(), lsof_exit=0, lsof_warning='', unix_sockets=None):
         proof = os.path.join(self.tmp, 'scan-proof-' + name.replace(' ', '-'))
+        executable = executable or self.node22
         started = started or time.time_ns()
         environment = dict(HOME=self.home, **(environment or {})) if env_visible else {}
         snapshot = dict(executable=executable, args=args, environment=environment, started=started) if observed else None

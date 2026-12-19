@@ -157,7 +157,7 @@ stop_job() {
 migration_diff() {
   local db="$1/packages/database" files archived applied
   files=$(ls "$db/migrations" 2>/dev/null | grep '\.sql$' | LC_ALL=C sort) || { echo "no migrations in $db/migrations"; return 1; }
-  archived=$(node --input-type=module -e 'import { pathToFileURL } from "node:url";
+  archived=$("${2:-node}" --input-type=module -e 'import { pathToFileURL } from "node:url";
 const names = (await import(pathToFileURL(process.argv[1]).href)).archivedMigrationNames;
 if (!Array.isArray(names) || !names.every((n) => /^[\w.-]+\.sql$/.test(n))) throw Error("no archivedMigrationNames list");
 for (const n of names) console.log(n);' "$db/dist/migration-compatibility.js" 2>/dev/null) \

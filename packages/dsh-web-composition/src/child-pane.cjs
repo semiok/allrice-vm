@@ -1,4 +1,4 @@
-/* global exports, window, URL, URLSearchParams, queueMicrotask, MutationObserver, setTimeout, clearTimeout */
+/* global exports, window, URL, URLSearchParams, queueMicrotask */
 /**
  * MET-278: native child catalog/body; only navigation, read-only presentation and
  * live title change. The authenticated Host must enforce MET-271 separately.
@@ -6,155 +6,89 @@
  * @param {typeof import('react')} React
  */
 exports.registerChildPane = function registerChildPane(ctx, React) {
-  const name = 'conversation.session.header.actions';
-  // A declaration can precede ui-subagent's own entry. Follow the public
-  // registration lifecycle, including native unload/reload, without cloning it.
-  ctx.slots.inject(name, () => {
-    let active = true;
-    let queued = false;
-    /** @type {ReturnType<typeof ctx.slots.entries>[number] | undefined} */
-    let source;
-    /** @type {(() => void) | undefined} */
-    let remove;
-    /** @type {ReturnType<typeof ctx.slots.entries>[number] | undefined} */
-    let replacement;
-    const reconcile = () => {
-      queued = false;
-      if (!active) return;
-      const native = ctx.slots
-        .entries(name)
-        .find(
-          (entry) =>
-            entry !== replacement && entry.options.id === 'subagent-catalog',
-        );
-      if (native === source) return;
-      source = native;
-      remove?.();
-      remove = undefined;
-      replacement = undefined;
-      if (!native) return;
-      if (native.locale !== 'subagent' || typeof native.inject !== 'function')
-        throw new Error('Native subagent catalog contract changed');
-      const catalogInject =
-        /** @type {(id: import('@deepseek-ai/dsh-subagent/client').SubagentAddress['parentSessionId']) => import('@deepseek-ai/dsh-client-ui-subagent/client').SubagentCatalogInjected} */ (
-          /** @type {unknown} */ (native.inject)
-        );
-      /** @param {import('@deepseek-ai/dsh-subagent/client').SubagentAddress} address */
-      const open = (address) => {
-        const query = new URLSearchParams({
-          parent: address.parentSessionId,
-          mode: address.mode,
-        });
-        const kind =
-          typeof window !== 'undefined' && window.__ALLRICE_ACCOUNT_WORKBENCH__
-            ? 'allrice-subagent-history'
-            : 'subagentchat';
-        ctx.sidebarRight.openResource(
-          `dsh-resource://${kind}/session/${encodeURIComponent(address.childSessionId)}?${query}`,
-          { kind, preferNewPane: false },
-        );
-      };
-      const Catalog =
-        /** @type {import('@deepseek-ai/dsh-client-ui-slots').SlotComponent<import('@deepseek-ai/dsh-client-ui-subagent/client').SubagentCatalogActionProps>} */ (
-          native.component
-        );
-      remove = ctx.slots.register(
-        {
-          ...native.options,
-          name,
-          id: 'subagent-catalog',
-          priority: -300,
-          order: 10,
-          locale: native.locale,
-          inject: (
-            /** @type {import('@deepseek-ai/dsh-subagent/client').SubagentAddress['parentSessionId']} */ sessionId,
-          ) => ({
-            ...catalogInject(sessionId),
-            openChild: open,
-            openChildAside: open,
-          }),
-        },
-        function EmployeeChildCatalog(props) {
-          const seat = React.useRef(
-            /** @type {HTMLSpanElement | null} */ (null),
-          );
-          React.useEffect(() => {
-            const root = seat.current;
-            if (!root) return;
-            // The sealed control stream is root-only. While the native tree
-            // is open, refresh its one authorized summary list in place.
-            let open = false;
-            let reading = false;
-            let disposed = false;
-            /** @type {ReturnType<typeof setTimeout> | undefined} */
-            let timer;
-            const refresh = async () => {
-              if (disposed || !open || reading) return;
-              reading = true;
-              try {
-                await ctx.sessions.refresh();
-              } catch {
-                // The native catalog retains its last valid snapshot.
-              } finally {
-                reading = false;
-                if (open && !disposed) timer = setTimeout(refresh, 2000);
-              }
-            };
-            const observe = () => {
-              const next = !!root.querySelector(
-                '[aria-haspopup="tree"][aria-expanded="true"]',
-              );
-              if (next === open) return;
-              open = next;
-              clearTimeout(timer);
-              if (open) void refresh();
-            };
-            const observer = new MutationObserver(observe);
-            observer.observe(root, {
-              subtree: true,
-              childList: true,
-              attributes: true,
-              attributeFilter: ['aria-expanded'],
-            });
-            observe();
-            return () => {
-              disposed = true;
-              observer.disconnect();
-              clearTimeout(timer);
-            };
-          }, [props.sessionId]);
-          return React.createElement(
-            'span',
-            {
-              ref: seat,
-              'data-allrice-child-catalog': '',
-            },
-            React.createElement(Catalog, props),
-          );
-        },
-      );
-      replacement = ctx.slots
-        .entries(name)
-        .find(
-          (entry) =>
-            entry !== native && entry.options.id === 'subagent-catalog',
-        );
-    };
-    const schedule = () => {
-      if (queued || !active) return;
-      queued = true;
-      queueMicrotask(reconcile);
-    };
-    const off = ctx.on('slots/changed', (key) => {
-      if (key === name) schedule();
+  /** @param {import('@deepseek-ai/dsh-subagent/client').SubagentAddress} address */
+  const open = (address) => {
+    const query = new URLSearchParams({
+      parent: address.parentSessionId,
+      mode: address.mode,
     });
-    schedule();
-    return () => {
-      active = false;
-      off();
-      remove?.();
-    };
-  });
+    const kind =
+      typeof window !== 'undefined' && window.__ALLRICE_ACCOUNT_WORKBENCH__
+        ? 'allrice-subagent-history'
+        : 'subagentchat';
+    ctx.sidebarRight.openResource(
+      `dsh-resource://${kind}/session/${encodeURIComponent(address.childSessionId)}?${query}`,
+      { kind, preferNewPane: false },
+    );
+  };
+
+  // Preserve DSH's lineage and activity components, routing their navigation
+  // through the same read-only child pane as direct employee links.
+  const navigationSlots = /** @type {const} */ ([
+    'conversation.session.header.lineage',
+    'conversation.session.panel.activity.item.actions',
+  ]);
+  for (const name of navigationSlots) {
+    ctx.slots.inject(name, () => {
+      let active = true;
+      let queued = false;
+      /** @type {ReturnType<typeof ctx.slots.entries>[number] | undefined} */
+      let source;
+      /** @type {(() => void) | undefined} */
+      let remove;
+      const id = 'allrice-subagent-history-navigation';
+      const reconcile = () => {
+        queued = false;
+        if (!active) return;
+        const native = ctx.slots
+          .entries(name)
+          .find(
+            (entry) => entry.options.id !== id && entry.locale === 'subagent',
+          );
+        if (native === source) return;
+        source = native;
+        remove?.();
+        remove = undefined;
+        if (!native || typeof native.inject !== 'function') return;
+        const nativeInject = native.inject;
+        const options = {
+          name,
+          ...native.options,
+          id,
+          priority: -300,
+          locale: native.locale,
+          inject: (/** @type {unknown[]} */ ...args) => {
+            const navigation = Reflect.apply(nativeInject, undefined, args);
+            return {
+              ...navigation,
+              ...('openChild' in navigation && { openChild: open }),
+              openChildAside: open,
+            };
+          },
+        };
+        // The registry stores heterogeneous entries. Reuse this entry's
+        // component with the options from the same slot and locale.
+        remove = Reflect.apply(ctx.slots.register, ctx.slots, [
+          options,
+          native.component,
+        ]);
+      };
+      const schedule = () => {
+        if (queued || !active) return;
+        queued = true;
+        queueMicrotask(reconcile);
+      };
+      const off = ctx.on('slots/changed', (key) => {
+        if (key === name) schedule();
+      });
+      schedule();
+      return () => {
+        active = false;
+        off();
+        remove?.();
+      };
+    });
+  }
 
   ctx.slots.inject('conversation.composer', () =>
     ctx.slots.register(

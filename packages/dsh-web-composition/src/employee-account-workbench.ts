@@ -432,9 +432,11 @@ export function bindEmployeeAccountWorkbench(
       'workspaces',
       'uiWorkspace',
       'uiSession',
+      'uiSession.sessionStatus',
       'conversation',
       'remote',
       'remote.session',
+      'remote.models',
       'sidebarRight',
       'sidebarRightTabs',
       'layout',
@@ -526,7 +528,15 @@ export function bindEmployeeAccountWorkbench(
       type ScheduleSource = HostObservable<{
         settled: boolean;
         status: 'loading' | 'ready' | 'error';
-        records: readonly { sessionId: string; status: string }[];
+        records: readonly {
+          status: string;
+          target:
+            | { kind: 'new' }
+            | {
+                kind: 'session' | 'new_once';
+                sessionId: string;
+              };
+        }[];
       }>;
       let scheduleSource: ScheduleSource | undefined;
       let scheduleReady = !hasAccountScheduleDirectory();
@@ -962,7 +972,7 @@ export function bindEmployeeAccountWorkbench(
 
       async function readDraftModels(signal: AbortSignal) {
         signal.throwIfAborted();
-        const result = await native.remote.session.modelCatalog();
+        const result = await native.remote.models.catalog();
         if (!result.ok || signal.aborted) return;
         const options: DraftModel[] = result.value.groups.flatMap((group) =>
           group.models.map((model) => ({
@@ -1088,8 +1098,8 @@ export function bindEmployeeAccountWorkbench(
           ]);
           const queue = taskQueue;
           if (!queue) throw Error('Draft queue unavailable');
-          attachments = conversation.createDrafts(id, input.files);
-          const files = attachments.filter(({ kind }) => kind === 'file');
+          attachments = conversation.createDrafts(id, input.files, true);
+          const files = attachments;
           const [, , catalog] = await Promise.all([
             waitForDraftSnapshot(
               () => (queue.ready(root) ? true : undefined),
@@ -2849,9 +2859,11 @@ export function bindEmployeeAccountWorkbench(
           scheduleReady || (native?.status === 'loading' && !!catalog);
         const records = catalog?.records ?? (account ? [] : native?.records);
         scheduled = new Set(
-          records
-            ?.filter(({ status }) => status === 'active')
-            .map(({ sessionId }) => sessionId),
+          records?.flatMap(({ status, target }) =>
+            status === 'active' && target.kind !== 'new'
+              ? [target.sessionId]
+              : [],
+          ),
         );
         publish();
       }

@@ -1,3 +1,4 @@
+import { inspectNativeSession } from './history-checkpoint.js';
 import { projectAccountBrandMediaRequest } from './account-capabilities/history-projection.js';
 import {
   hasSkillName,
@@ -637,10 +638,9 @@ export function createAccountBrandMedia(
         ((assembly && assembly.agent.id === request.sessionId
           ? assembly.agent.session?.snapshotEvents?.()
           : undefined) ??
-          (
-            await ctx
-              .get('sessionController')
-              ?.inspect(request.sessionId, signal)
+          (ctx.get('sessionQuery')
+            ? await inspectNativeSession(ctx, request.sessionId, signal)
+            : undefined
           )?.events);
       signal.throwIfAborted();
       const disclosure = history

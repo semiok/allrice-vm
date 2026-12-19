@@ -64,6 +64,7 @@ import {
   assertDEntryAccountHostReader,
   assertDEntryBrandMediaCutoverAdmission,
   authenticateSession,
+  authorizeDEntryAccountPreviewTransaction,
   changeEmployeeInstanceLifecycle,
   claimDEntryEmployeeSessionRoot,
   closeDEntryAuthorityFeeds,
@@ -86,6 +87,7 @@ import {
   subscribeDEntryEmployeeArchive,
   subscribeDEntryTaskWakeups,
   prepareDEntryAccountThread,
+  type DEntryAccountPublicationSource,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
 import { preparePersonNativeWebRoster } from '../../database/src/employees/native-web-roster';
@@ -383,7 +385,7 @@ suite('Account document presentation', () => {
   }, 30_000);
 });
 
-suite('A6 account workbench with the stock rc.2 AppFrame', () => {
+suite('A6 account workbench with the stock DSH AppFrame', () => {
   it(
     'uses one native document and mux, switches real sessions and survives reconnect',
     { timeout: 120_000 },
@@ -391,7 +393,6 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
       const host = await startInstalledProfile(
         new URL('./fixtures/account-workbench-client.js', import.meta.url),
         {
-          expectedDshVersion: '0.2.1-rc.2',
           stockLayout: true,
           hostFixture: {
             source: new URL(
@@ -1371,7 +1372,7 @@ function visibleText(page: Page, text: string) {
     .waitFor();
 }
 
-suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
+suite('Authored Skill cards in the stock DSH AppFrame', () => {
   it(
     'shows native Skill and Team cards in the same conversation and filters all three Skill sources',
     { timeout: 120_000 },
@@ -1379,7 +1380,6 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
       const host = await startInstalledProfile(
         new URL('./fixtures/account-workbench-client.js', import.meta.url),
         {
-          expectedDshVersion: '0.2.1-rc.2',
           stockLayout: true,
           hostFixture: {
             source: new URL(
@@ -2468,12 +2468,12 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
 });
 
 suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
-  'A8 managed account transport with genuine rc.2 and PostgreSQL',
+  'A8 managed account transport with the pinned DSH and PostgreSQL',
   () => {
     const brandMediaBenchmark =
       process.env.ALLRICE_RUN_BRAND_MEDIA_BENCHMARK === '1';
     it(
-      'joins the Web gateway and Worker account owner to one rc.2 socket and withdraws on authority loss',
+      'joins the Web gateway and Worker account owner to one native socket and withdraws on authority loss',
       { timeout: 360_000 },
       async ({ onTestFinished }) => {
         let hostOpening: ReturnType<typeof startInstalledProfile> | undefined;
@@ -3385,6 +3385,50 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             connectionId,
             openAiSolHigh: () => offerOfficialApi,
           };
+          async function authorizeFixturePreview(
+            login: typeof context,
+            id: string,
+            { path }: { path: string },
+            signal: AbortSignal,
+          ) {
+            const root = directory.roots.find(
+              ({ nativeSessionId }) => nativeSessionId === id,
+            );
+            const loginSessionId = login.sessionId;
+            const name = basename(path);
+            const absolute = join(
+              host.root,
+              'fixture-plugin',
+              'employee-a',
+              name,
+            );
+            if (
+              !root ||
+              id !== roots[0]!.nativeSessionId ||
+              !loginSessionId ||
+              path !== absolute ||
+              !['second-note.txt', 'pixel.png'].includes(name)
+            )
+              throw new DataAccessError('authorization_denied');
+            signal.throwIfAborted();
+            const { sources } = await db.begin((tx) =>
+              authorizeDEntryAccountPreviewTransaction(
+                tx,
+                {
+                  organizationId,
+                  workspaceId,
+                  personId: viewerId,
+                  loginSessionId,
+                  rootEmployeeInstanceId: root.employeeInstanceId,
+                  rootThreadId: root.threadId,
+                  rootNativeSessionId: root.nativeSessionId,
+                  employeeIds: [root.employeeInstanceId],
+                },
+                signal,
+              ),
+            );
+            return { absolute, sources };
+          }
           try {
             assertOpen();
             carrierOpening = createProductionAccountCarrier(
@@ -3450,38 +3494,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                     return result.value;
                   },
-                  async authorizePreview(
-                    _login: typeof context,
-                    _id: string,
-                    { path }: { path: string },
-                  ) {
-                    return {
-                      absolute: join(
-                        host.root,
-                        'fixture-plugin',
-                        'employee-a',
-                        basename(path),
-                      ),
-                    };
-                  },
+                  authorizePreview: authorizeFixturePreview,
                   async readWorkspacePreview(
-                    _login: typeof context,
+                    login: typeof context,
                     id: string,
                     { path, mode }: { path: string; mode: string },
                     signal: AbortSignal,
+                    options?: {
+                      onAuthorized?: (
+                        sources: readonly DEntryAccountPublicationSource[],
+                      ) => void;
+                    },
                   ) {
-                    signal.throwIfAborted();
-                    if (
-                      id !== roots[0]!.nativeSessionId ||
-                      !['second-note.txt', 'pixel.png'].includes(basename(path))
-                    )
-                      return null;
-                    const absolutePath = join(
-                      host.root,
-                      'fixture-plugin',
-                      'employee-a',
-                      basename(path),
+                    const input = await authorizeFixturePreview(
+                      login,
+                      id,
+                      { path },
+                      signal,
                     );
+                    options?.onAuthorized?.(input.sources);
+                    const absolutePath = input.absolute;
                     const bytes = await readFile(absolutePath, { signal });
                     const header = Buffer.from(
                       JSON.stringify({
@@ -4626,7 +4658,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .safeParse(reply.data.result.value).data?.epoch,
               };
             }
-            if (endpoint === 'session/modelCatalog' && reply.success)
+            if (endpoint === 'models/catalog' && reply.success)
               browserModelCatalog = reply.data.result;
             if (!reply.success) call.wireFailure = 'bad-envelope';
             else if (!reply.data.result.ok) {
@@ -4655,8 +4687,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .safeParse(reply.data.result.value).success);
           }
           page.on('pageerror', (error) => errors.push(error.message));
+          const failedResponses: { status: number; path: string }[] = [];
+          const bootWarnings: string[] = [];
+          page.on('response', (response) => {
+            if (response.status() >= 400)
+              failedResponses.push({
+                status: response.status(),
+                path: new URL(response.url()).pathname,
+              });
+          });
           page.on('console', (message) => {
             if (message.type() === 'error') consoleErrors.push(message.text());
+            if (
+              message.type() === 'warning' &&
+              message.text().startsWith('web boot:')
+            )
+              bootWarnings.push(message.text());
           });
           await guestRpc('session/selectModel', {
             request: {
@@ -4733,7 +4779,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 throw Error(
                   JSON.stringify({
                     errors,
+                    consoleErrors,
+                    bootWarnings,
+                    failedResponses,
                     ui: await page.locator('body').ariaSnapshot(),
+                    hasAccountFixture: await page.evaluate(() =>
+                      Boolean(window.__a6Observed),
+                    ),
                     sockets,
                     exchanges,
                   }),
@@ -6026,10 +6078,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
 
           offerOfficialApi = false;
-          const refreshedCatalog = await requestModel(
-            'session/modelCatalog',
-            {},
-          );
+          const refreshedCatalog = await requestModel('models/catalog', {});
           const catalog = await refreshedCatalog.json();
           expect(catalog).toMatchObject({ result: { ok: true } });
           expect(JSON.stringify(catalog)).not.toContain(
@@ -6210,7 +6259,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(
             sendNativeRpc.mock.calls.some(
               ([call]) =>
-                call.endpoint === 'session/modelCatalog' &&
+                call.endpoint === 'models/catalog' &&
                 Object.keys(call.args).length === 0,
             ),
           ).toBe(true);
@@ -6222,7 +6271,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               requestModel(endpoint, args),
             );
           await expect(
-            requestRejectedRpc('session/modelCatalog', { unexpected: true }),
+            requestRejectedRpc('models/catalog', { unexpected: true }),
           ).rejects.toThrow();
           for (const choice of [
             { model: 'gpt-6-luna' },
@@ -6295,7 +6344,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
             }),
             nativeRpcProbe.run(liveCatalogCalls, () =>
-              requestModel('session/modelCatalog', {}),
+              requestModel('models/catalog', {}),
             ),
           ]);
           expect(await foreignModel.json()).toMatchObject({
@@ -6306,7 +6355,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           expect(
             liveCatalogCalls.map(({ endpoint, args }) => ({ endpoint, args })),
-          ).toEqual([{ endpoint: 'session/modelCatalog', args: {} }]);
+          ).toEqual([{ endpoint: 'models/catalog', args: {} }]);
           const fallbackChoice = {
             model: 'gpt-6.1-sol',
             reasoningEffort: 'high',
@@ -6683,24 +6732,38 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: /^(?:员工)?记忆(?:，|$)/ })
               .count(),
           ).toBe(0);
-          for (const name of ['企业资料', '交付成果']) {
-            await page
-              .getByRole('button', { name: new RegExp(name) })
-              .waitFor()
-              .catch(async (cause: unknown) => {
-                throw Error(
-                  JSON.stringify({
-                    name,
-                    consoleErrors,
-                    ui: await page.locator('body').ariaSnapshot(),
-                    native: await page.evaluate(() =>
-                      window.__a6Observed?.inspect(),
-                    ),
-                  }),
-                  { cause },
-                );
-              });
+          // The cancelled first prompt leaves a blank conversation. Verify
+          // both panel actions through the guide that this phase displays.
+          const cancelledSessionGuide = blankSessionGuide(page);
+          await cancelledSessionGuide
+            .getByRole('button', { name: /^使用指南/ })
+            .click();
+          for (const [guideItem, panelName] of [
+            ['企业资料', '企业资料'],
+            ['交付资料', '交付成果'],
+          ]) {
+            await cancelledSessionGuide
+              .getByRole('button', { name: new RegExp('^' + guideItem) })
+              .click();
+            const example = page.getByRole('dialog', {
+              name: guideItem,
+              exact: true,
+            });
+            await example
+              .getByRole('button', { name: '打开' + panelName, exact: true })
+              .click();
+            await example.waitFor({ state: 'hidden' });
+            const tab = page.getByRole('tab', {
+              name: new RegExp('^' + panelName),
+            });
+            await tab
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+            await tab.waitFor({ state: 'hidden' });
           }
+          await cancelledSessionGuide
+            .getByRole('button', { name: '返回新会话', exact: true })
+            .click();
           const artifacts = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
           if (artifacts) {
             const viewport = page.viewportSize()!;
@@ -6825,6 +6888,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             url.searchParams.get('operation') === 'bootstrap';
           const brandThread = (request: PlaywrightRequest) =>
             new URL(request.url()).searchParams.get('threadId');
+          let lastBrandCheckpoint: string | undefined;
           await exerciseAccountBrandMedia({
             page,
             editor: editor(roots[1]!),
@@ -9288,6 +9352,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .click();
             },
             async capture(state) {
+              lastBrandCheckpoint = state;
               if (!brandArtifacts) return;
               for (const width of [1440, 390]) {
                 await page.setViewportSize({
@@ -9420,6 +9485,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             throw Error(
               JSON.stringify({
                 browser: browser?.version(),
+                lastBrandCheckpoint,
                 ui: await page.locator('body').ariaSnapshot(),
                 exchanges,
                 consoleErrors,

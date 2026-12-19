@@ -23,6 +23,23 @@ SHA = re.compile(r'[a-f0-9]{40}')
 DIGEST = re.compile(r'sha256:[a-f0-9]{64}')
 CONTROLLERS = ('ONCE', 'RECURRING')
 CONTROLLER_KEYS = tuple(f'ALLRICE_NATIVE_{kind}_{key}' for kind in CONTROLLERS for key in ('ENABLED', 'REFERENCE'))
+RELEASE_NODE_VERSIONS = {'>=22.0.0': '22.23.2', '>=24.22.3': '24.22.3'}
+
+
+def pinned_node_bin(version):
+    return Path.home() / '.local/opt' / ('node-' + version) / 'bin'
+
+
+def release_node_bin(release):
+    """Use the target release's pinned Node for build, verification and launch."""
+    package = json.loads((Path(release) / 'package.json').read_text())
+    version = RELEASE_NODE_VERSIONS.get(package['engines']['node'])
+    if version is None:
+        raise ValueError('Unsupported release Node engine')
+    directory = pinned_node_bin(version)
+    if not os.access(directory / 'node', os.X_OK):
+        raise ValueError('Pinned release Node is unavailable: ' + version)
+    return directory
 
 
 def database_matches(dsn, database=DEV_DATABASE, port=5434):
@@ -138,8 +155,9 @@ def controller_settings(env, loaded_env_file):
     if loaded_env_file and missing:
         dotenv = loaded_env_file.read_bytes()
         if any(key.encode() in dotenv for key in missing):
-            pinned = Path.home() / '.local/opt/node-22.23.2/bin/node'
-            node = shutil.which(str(pinned)) or shutil.which('node') or shutil.which('node', path='/opt/homebrew/bin:/usr/local/bin')
+            pinned = Path.home() / '.local/opt/node-24.22.3/bin/node'
+            legacy = Path.home() / '.local/opt/node-22.23.2/bin/node'
+            node = shutil.which(str(pinned)) or shutil.which(str(legacy)) or shutil.which('node') or shutil.which('node', path='/opt/homebrew/bin:/usr/local/bin')
             if not node:
                 raise ValueError('Node is required to read the controller environment')
             defaults = dotenv_environment(dotenv, node, missing)
@@ -265,6 +283,12 @@ def _service_config(plist, label, port_key, port, database, tools, worker_port):
 
 
 def main():
+    if sys.argv[1] == 'release-node-bin':
+        try:
+            print(release_node_bin(sys.argv[2]))
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            sys.exit(str(error))
+        return
     if sys.argv[1] in ('qa-owned', 'qa-worktree', 'qa-database'):
         try:
             data = qa_instance_data(Path(sys.argv[2]))

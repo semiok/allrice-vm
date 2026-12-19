@@ -1,4 +1,4 @@
-import { isAppendSurfaceEvent } from '@deepseek-ai/dsh-session/surface';
+import { isAppendSurfaceEvent } from '@deepseek-ai/dsh-session';
 import { visibleNativeText } from './allrice-native-display.mjs';
 
 const text = (event) =>

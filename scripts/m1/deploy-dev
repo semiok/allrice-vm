@@ -51,7 +51,8 @@ REPO="$HOME/allrice40-repo"; RELEASES="$HOME/allrice40-dev-releases"
 STATE="$HOME/allrice40-dev/qa"; LOG="$STATE/deploys.jsonl"; INFLIGHT="$STATE/deploy-inflight"
 DISABLED="$M1_DEV_DISABLED"
 LOCK="$HOME/allrice40-dev/.local/deploy.lock"; SNAPSHOTS="$STATE/pre-migrate"; KEEP_SNAPSHOTS=2
-export PATH="$HOME/.local/opt/node-22.23.2/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+SYSTEM_PATH=/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+export PATH="$HOME/.local/opt/node-24.22.3/bin:$SYSTEM_PATH"
 RESULT_FILE=""; RESULT_ID=""
 DRAIN_SOCKET=""; RELEASE_STOP_ATTEMPTED=""; RELEASE_STOP_UNCONFIRMED=""
 KEEP_RELEASES=3; BLOG=""; FAIL_REASON=""; INFLIGHT_MINE=""; LOCKED=""; BUILD_DIR=""; BUILT=""; PLIST_STAGE=""
@@ -60,6 +61,8 @@ WEB_PLIST="$HOME/Library/LaunchAgents/$WEB_LABEL.plist"
 WORKER_PLIST="$HOME/Library/LaunchAgents/$WORKER_LABEL.plist"
 DEPLOY_COMMAND='~/allrice40-dev/bin/deploy-dev'
 RECOVERY_HINT="Restore the pre-migration snapshot according to docs/runbooks/m1-database.md or fix forward (move $INFLIGHT aside first if it exists; keep $DISABLED for the next deploy); manual intervention required."
+
+release_node_bin() { "$M1_PY" "$M1_TOOLS/service_target.py" release-node-bin "$1"; }
 
 say() { echo "[deploy-dev $(date +%H:%M:%S)] $*"; }
 die() { FAIL_REASON=$1; echo "[deploy-dev] FAILED: $1" >&2; exit "${2:-1}"; }
@@ -114,10 +117,11 @@ wait_for_worker_admission() {
 }
 wait_ready() { # url sha seconds role release
   local i; for i in $(seq 1 "$3"); do [ "$(ready_sha "$1" "$4" "$5")" = "$2" ] && return 0; sleep 1; done; return 1; }
-dev_sql() { "$BIN/with-env" worker sh -c 'psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -At -F " " -c "$1"' sh "$1"; }
+dev_sql() { "$BIN/with-env" worker env PATH="$PATH" sh -c 'psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -At -F " " -c "$1"' sh "$1"; }
 preflight_smoke() { # staged release, sha, result directory
   local release=$1 sha=$2 out=$3
-  node "$BIN/smoke-test.mjs" --preflight \
+  local node_bin; node_bin=$(release_node_bin "$release") || return 1
+  "$node_bin/node" "$BIN/smoke-test.mjs" --preflight \
     --creds "$STATE/smoke-cred.json" --release-root "$release" \
     --expect-sha "$sha" --out "$out"
 }
@@ -485,7 +489,7 @@ snapshot() ( # name -> 0 when $SNAPSHOTS/<name> is complete
   trap 'rm -rf -- "$dir.tmp"' EXIT # a partial snapshot is never left behind
   # Under the deploy lock no other snapshot runs: any *.tmp is left over from a killed run.
   mkdir -p "$SNAPSHOTS" && rm -rf -- "$SNAPSHOTS"/*.tmp && mkdir "$dir.tmp" || exit 1
-  "$BIN/with-env" worker sh -c 'pg_dump -Fp --no-owner --no-privileges "$DATABASE_URL"' | gzip -6 > "$dir.tmp/allrice40_dev.sql.gz" || exit 1
+  "$BIN/with-env" worker env PATH="$PATH" sh -c 'pg_dump -Fp --no-owner --no-privileges "$DATABASE_URL"' | gzip -6 > "$dir.tmp/allrice40_dev.sql.gz" || exit 1
   for d in $M1_DEV_BACKUP_DIRS; do [ ! -e "$L/$d" ] || cp -c -pR "$L/$d" "$dir.tmp/$d" || exit 1; done
   cp -p "$HOME/allrice40-dev/.env" "$dir.tmp/env" && cp -p "$(dev_plist web)" "$dir.tmp/web.plist" && cp -p "$(dev_plist worker)" "$dir.tmp/worker.plist" || exit 1
   mv "$dir.tmp" "$dir" || exit 1
@@ -518,7 +522,8 @@ point_plists() { # release sha artifact stage-dir
 import os,plistlib,sys
 out,rel,sha,art,web_src,worker_src,loader,tools=sys.argv[1:]
 sys.path.insert(0,tools)
-from service_target import DEV_DATABASE, DEV_PORTS, service_config
+from service_target import DEV_DATABASE, DEV_PORTS, release_node_bin, service_config
+node_bin=release_node_bin(rel)
 plists={}
 for role,src in (('web',web_src),('worker',worker_src)):
     d=plistlib.load(open(src,'rb')); e=d['EnvironmentVariables']
@@ -528,6 +533,8 @@ for role,src in (('web',web_src),('worker',worker_src)):
     args=d['ProgramArguments']
     if os.path.basename(args[0]) == 'with-env': args=args[2:] # a previous deploy, possibly with older tools
     if args[1].startswith('--env-file='): del args[1]
+    args[0]=str(node_bin/'node')
+    e['PATH']=str(node_bin)+':/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin'
     args[1]=f'{rel}/apps/web/server.mjs' if role=='web' else f'{rel}/apps/worker/dist/index.js'
     d['ProgramArguments']=[loader,role,*args]
     if 'Program' in d:
@@ -777,7 +784,8 @@ trap 'exit 130' INT TERM HUP
 
 # Runs the target's native verifier with its release identity and the Dev database.
 precheck() { # rel sha art log [phase] [previous generation or capture path] [previous root or capture digest] [previous sha]
-  local phase="${5:-pre-stop}" env_args=(-u ALLRICE_NATIVE_RETENTION_PHASE) cli_args=()
+  local phase="${5:-pre-stop}" env_args=(-u ALLRICE_NATIVE_RETENTION_PHASE) cli_args=() node_bin
+  node_bin=$(release_node_bin "$1") || return 1
   if [ "$phase" = stopped ]; then
     env_args=(ALLRICE_NATIVE_RETENTION_PHASE=stopped)
     if [ -n "${6:-}" ]; then
@@ -788,8 +796,8 @@ precheck() { # rel sha art log [phase] [previous generation or capture path] [pr
   fi
   local from; from=$(( $([ -f "$4" ] && wc -l < "$4" || echo 0) + 1 )) # read only this check's output
   if ( cd "$1" && "$BIN/with-env" worker env "${env_args[@]}" ALLRICE_DSH_NATIVE_ARTIFACT_ID="$3" \
-         ALLRICE_DSH_CORDIS_CONFIG="$1/apps/worker/dsh/allrice-restricted.cordis.yml" \
-         node scripts/dev-release/verify-native-retention.mjs --root="$1" --release-sha="$2" ${cli_args[@]+"${cli_args[@]}"} ) >> "$4" 2>&1; then
+         ALLRICE_DSH_CORDIS_CONFIG="$1/apps/worker/dsh/allrice-restricted.cordis.yml" PATH="$node_bin:$SYSTEM_PATH" \
+         "$node_bin/node" scripts/dev-release/verify-native-retention.mjs --root="$1" --release-sha="$2" ${cli_args[@]+"${cli_args[@]}"} ) >> "$4" 2>&1; then
     if [ "$phase" = resign-source ] || [ "$phase" = resign-plan ]; then
       tail -n "+$from" "$4" | "$M1_PY" -c '
 import json, sys
@@ -871,7 +879,7 @@ PYTHON
 }
 
 run_managed_resign() { # apply | rollback [allow no-write restore], under deploy lock
-  local action=$1 no_write=${2:-} log=$BLOG target out rel sha art operation cli_args=()
+  local action=$1 no_write=${2:-} log=$BLOG target out rel sha art operation cli_args=() node_bin
   if [ "$action" = rollback ] && [ "$no_write" = yes ]; then
     cli_args=(--allow-no-write-restore=yes)
   fi
@@ -886,9 +894,10 @@ print(d["root"], d["sha"], d["artifactId"], d["operationId"], sep="\n")' "$INFLI
   dev_release_config "$rel" "$sha" || return 1
   [ "$(job_state "$WEB_LABEL")" = gone ] && [ "$(job_state "$WORKER_LABEL")" = gone ] &&
     port_closed "$(web_port)" && port_closed "$(worker_port)" || return 1
-  if ! out=$(cd "$rel" && "$BIN/with-env" worker env ALLRICE_NATIVE_RETENTION_PHASE=stopped \
+  node_bin=$(release_node_bin "$rel") || return 1
+  if ! out=$(cd "$rel" && "$BIN/with-env" worker env PATH="$node_bin:$SYSTEM_PATH" ALLRICE_NATIVE_RETENTION_PHASE=stopped \
       ALLRICE_DSH_NATIVE_ARTIFACT_ID="$art" ALLRICE_DSH_CORDIS_CONFIG="$rel/apps/worker/dsh/allrice-restricted.cordis.yml" \
-      node scripts/dev-release/verify-native-retention.mjs --root="$rel" --release-sha="$sha" --resign="$action" ${cli_args[@]+"${cli_args[@]}"} 2>>"$log"); then
+      "$node_bin/node" scripts/dev-release/verify-native-retention.mjs --root="$rel" --release-sha="$sha" --resign="$action" ${cli_args[@]+"${cli_args[@]}"} 2>>"$log"); then
     echo "managed Person VM $action failed; evidence: $log"
     return 1
   fi
@@ -990,10 +999,11 @@ PY
 
 # What the database has applied against what a release knows: migration_diff (lib.sh).
 migrations_vs() { # release -> "unknown|pending <name>" lines; on failure prints the reason, exit 1
-  local applied
+  local applied node_bin
+  node_bin=$(release_node_bin "$1") || return 1
   applied=$(dev_sql "select name from allrice_schema_migrations order by name") || { echo "cannot read allrice_schema_migrations"; return 1; }
   [ -n "$applied" ] || { echo "allrice_schema_migrations is empty"; return 1; }
-  printf '%s\n' "$applied" | migration_diff "$1"
+  printf '%s\n' "$applied" | migration_diff "$1" "$node_bin/node"
 }
 # An older binary refuses a database with migrations it does not know (db:verify): the
 # rollback gate. A deploy uses the same diff to learn what db:prepare is going to run.
@@ -1136,11 +1146,12 @@ deploy() {
   say "building ${sha:0:8} ($ref) in $(basename "$rel"); log: $BLOG"
   git -C "$REPO" worktree add -q --detach "$rel" "$sha"
   BUILD_DIR=$rel
-  ( cd "$rel" && pnpm install --frozen-lockfile && \
+  local node_bin; node_bin=$(release_node_bin "$rel") || die "target release Node is unavailable. Dev untouched."
+  ( cd "$rel" && export PATH="$node_bin:$SYSTEM_PATH" && pnpm install --frozen-lockfile && \
     pnpm -r --workspace-concurrency=1 --filter '@allrice/worker...' --filter '@allrice/web...' --if-present run build ) > "$BLOG" 2>&1 \
     || { log_deploy kind failed phase build sha "$sha" log "$BLOG"; die "build failed; see $BLOG (Dev untouched)"; }
   local art
-  art=$(cd "$rel" && node apps/worker/scripts/prepare-native-artifact.mjs --root="$PWD" 2>>"$BLOG" | tail -1 | "$M1_PY" -c 'import json,sys;print(json.load(sys.stdin)["artifactId"])') \
+  art=$(cd "$rel" && PATH="$node_bin:$SYSTEM_PATH" "$node_bin/node" apps/worker/scripts/prepare-native-artifact.mjs --root="$PWD" 2>>"$BLOG" | tail -1 | "$M1_PY" -c 'import json,sys;print(json.load(sys.stdin)["artifactId"])') \
     || { log_deploy kind failed phase artifact sha "$sha" log "$BLOG"; die "native artifact preparation failed; see $BLOG (Dev untouched)"; }
   # The operator may supply the file while the build runs. Refuse if a
   # previously selected file disappears instead of sealing without it.
@@ -1149,7 +1160,7 @@ deploy() {
   ( cd "$rel" || exit 1
     set -- --root="$rel" --release-sha="$sha"
     if [ -n "$vm_config_arg" ]; then set -- "$@" "$vm_config_arg"; fi
-    node scripts/dev-release/prepare-identity.mjs "$@"
+    PATH="$node_bin:$SYSTEM_PATH" "$node_bin/node" scripts/dev-release/prepare-identity.mjs "$@"
   ) >> "$BLOG" 2>&1 \
     || { log_deploy kind failed phase identity sha "$sha" log "$BLOG"; die "build identity failed; see $BLOG (Dev untouched). Versions before PR #533 cannot seal identity on M1."; }
   dev_release_config "$rel" "$sha" || die "refusing an invalid 4.0 release" 2
@@ -1202,7 +1213,7 @@ deploy() {
   fi
   inflight_phase migrating
   say "db:prepare (migrate, sync platform content, verify)"
-  ( cd "$rel" && "$BIN/with-env" worker pnpm db:prepare ) >> "$BLOG" 2>&1 || die "db:prepare failed; see $BLOG"
+  ( cd "$rel" && "$BIN/with-env" worker env PATH="$node_bin:$SYSTEM_PATH" "$node_bin/pnpm" db:prepare ) >> "$BLOG" 2>&1 || die "db:prepare failed; see $BLOG"
   inflight_phase switching
   activate_plists
   start_both_on "$sha" || die "${sha:0:8} did not become healthy"

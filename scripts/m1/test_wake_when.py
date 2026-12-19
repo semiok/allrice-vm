@@ -745,8 +745,8 @@ print(json.dumps(dict(id=7 if mode == 'wrong-id' else 43868459286,
                         M5_TEST_SSH=fixture.ssh, M5_TEST_REPO=fixture.repo, **m5.GIT_ENV)
         gated = m5.PNPM.replace('  exec)', '  exec) touch "$HOME/wake-running"; '
                                'while [ ! -e "$HOME/wake-release" ]; do sleep .05; done;')
-        m5.write(str(self.home / '.local/opt/node-22.23.2/bin/pnpm'), gated, 0o755)
-        m5.write(str(Path(fixture.m5) / '.local/opt/node-22.23.2/bin/pnpm'), gated, 0o755)
+        m5.write(str(self.home / '.local/opt/node-24.22.3/bin/pnpm'), gated, 0o755)
+        m5.write(str(Path(fixture.m5) / '.local/opt/node-24.22.3/bin/pnpm'), gated, 0o755)
         for exit_code in [0, 1]:
             with self.subTest(exit_code=exit_code):
                 test_home = Path(fixture.th)

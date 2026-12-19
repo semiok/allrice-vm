@@ -1,5 +1,10 @@
 import { isDeepStrictEqual } from 'node:util';
-import type { ScheduleTask } from '@deepseek-ai/dsh-schedule';
+import type {
+  ScheduleDeliveryReceipt,
+  ScheduleDeliveryRecord,
+  ScheduleTask,
+} from '@deepseek-ai/dsh-schedule';
+import type { SessionId } from '@deepseek-ai/dsh-session';
 
 // Public Schedule / Storage Domain contract measured against 0.3.0-rc.4.
 // This is independent of AllRice's workspace KV unitVersion, control profile,
@@ -45,7 +50,22 @@ type ProjectedTask = {
   };
   pendingDelivery?: unknown;
 };
-type ControlTask = ScheduleTask & { createdAt?: string; updatedAt?: string };
+// Stable workspace and PG shape. The native V2 shape is produced only
+// at the storage boundary so older releases keep readable Task documents.
+type ControlReceipt = Omit<ScheduleDeliveryRecord, 'targetSessionId'>;
+export type ControlTask = {
+  sessionId: SessionId;
+  record: ScheduleTask['record'];
+  status: 'active' | 'inactive';
+  createdAt?: string;
+  updatedAt?: string;
+  lastDelivery?: Omit<ScheduleDeliveryReceipt, 'targetSessionId'>;
+  deliveryHistory?: {
+    records: ControlReceipt[];
+    earlierRecordsUnavailable: boolean;
+    earlierRecordsPruned?: boolean;
+  };
+};
 
 /** Resolve from the same approved V2 artifact as the Host. The public schema
  * owns legacy normalization, receipt defaults, time zones and RRULE parsing. */
@@ -99,7 +119,7 @@ export function createNativeScheduleV2Codec(upstream: {
       return retained;
     }
     return {
-      sessionId: id as ScheduleTask['sessionId'],
+      sessionId: id as SessionId,
       record: task.record as ScheduleTask['record'],
       status: task.status === 'ended' ? 'inactive' : 'active',
       ...(task.createdAt === undefined ? {} : { createdAt: task.createdAt }),

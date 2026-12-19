@@ -1,4 +1,3 @@
-import type { SessionController } from '@deepseek-ai/dsh-api-session-controller';
 import {
   isAppendSurfaceEvent,
   SESSION_FORMAT_VERSION,
@@ -6,6 +5,7 @@ import {
   TOOL_NOT_STARTED,
   TOOL_OUTCOME_UNKNOWN,
   type SessionEvent,
+  type SessionHeader,
 } from '@deepseek-ai/dsh-session';
 import {
   DSH_INSTALLED_DISTRIBUTION,
@@ -51,13 +51,21 @@ function callKey(turn: number, step: number, callId: string) {
   return JSON.stringify([turn, step, callId]);
 }
 
-/** Native inspect is a non-activating public API in locked rc.2. Its owner
+/** The native query cut is non-activating. Its owner
  * supplies canonical attached or cold-read events (including native closers).
  * This adapter does not restore, repair, resolveAgent, prompt, retry or replay. */
 export async function captureHostHistory(input: {
   binding: HostHistoryBinding;
-  native: Pick<SessionController, 'inspect'> & {
+  native: {
     readonly binding: HostHistoryBinding;
+    inspect(
+      id: SessionId,
+      signal: AbortSignal,
+    ): Promise<{
+      meta: SessionHeader;
+      events: readonly SessionEvent[];
+      inheritedEventCount: number;
+    }>;
   };
   /** Current host root admission from the runtime/identity owner, independent
    * of guest headers/descriptors. Rechecked before publishing; no stored grant. */

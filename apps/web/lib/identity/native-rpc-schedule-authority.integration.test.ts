@@ -71,6 +71,10 @@ suite('browser Schedule publication with real workspace authority', () => {
     kind: 'every',
     everySeconds: 60,
     scheduledAt: '2090-01-01T00:00:00.000Z',
+    target: { kind: 'session', sessionId: nativeTarget },
+    involvedSessionIds: [nativeTarget],
+    updatedAt: '2089-12-31T00:00:00.000Z',
+    status: 'active',
   };
 
   beforeAll(async () => {
@@ -213,18 +217,25 @@ suite('browser Schedule publication with real workspace authority', () => {
                 if (method === 'schedule/catalog')
                   return {
                     ok: true,
-                    value: [
-                      { ...record, sessionId: nativeTarget, status: 'active' },
-                    ],
+                    value: [record],
                   };
                 expect(args).toMatchObject({
-                  request: { id: record.id, sessionId: nativeTarget },
+                  request: { id: record.id },
+                  boundSessionId: nativeTarget,
                 });
-                if (method === 'schedule/update') {
-                  expect(args).toMatchObject({ request: { expected: record } });
+                if (
+                  method === 'schedule/edit' &&
+                  (args.request as { action?: string }).action === 'update'
+                ) {
+                  expect(args).toMatchObject({
+                    request: {
+                      expectedUpdatedAt: record.updatedAt,
+                      patch: { title: 'Authorized update' },
+                    },
+                  });
                   return {
                     ok: true,
-                    value: { id: record.id, updated: true, record },
+                    value: { ...record, title: 'Authorized update' },
                   };
                 }
                 if (method === 'schedule/history')
@@ -238,6 +249,7 @@ suite('browser Schedule publication with real workspace authority', () => {
                           scheduledAt: record.scheduledAt,
                           deliveredAt: record.scheduledAt,
                           messageId: 'fixture-receipt',
+                          targetSessionId: nativeTarget,
                         },
                       ],
                       earlierRecordsUnavailable: false,
@@ -245,7 +257,13 @@ suite('browser Schedule publication with real workspace authority', () => {
                       retention: { days: 30, records: 100 },
                     },
                   };
-                expect(method).toBe('schedule/delete');
+                expect(method).toBe('schedule/edit');
+                expect(args).toMatchObject({
+                  request: {
+                    action: 'delete',
+                    expectedUpdatedAt: record.updatedAt,
+                  },
+                });
                 return { ok: true, value: { id: record.id, deleted: true } };
               },
             };
@@ -333,19 +351,25 @@ suite('browser Schedule publication with real workspace authority', () => {
       const origin = 'https://allrice.test';
       const rpcId = randomUUID();
       const id = `allrice-schedule:${targetEmployee}:${record.id}`;
-      const sessionId = `allrice-schedule:${targetEmployee}:${nativeTarget}`;
+      const endpoint =
+        method === 'catalog' || method === 'history'
+          ? `schedule/${method}`
+          : 'schedule/edit';
       const args =
         method === 'catalog'
           ? {}
           : {
               request: {
                 id,
-                sessionId,
-                ...(method === 'history' && { limit: 10 }),
-                ...(method === 'update' && {
-                  expected: { ...record, id },
-                  title: 'Authorized update',
-                }),
+                ...(method === 'history'
+                  ? { limit: 10 }
+                  : {
+                      action: method,
+                      expectedUpdatedAt: record.updatedAt,
+                      ...(method === 'update' && {
+                        patch: { title: 'Authorized update' },
+                      }),
+                    }),
               },
             };
       const revoke = async () =>
@@ -425,7 +449,7 @@ suite('browser Schedule publication with real workspace authority', () => {
                 selection,
                 scopeId,
                 rpcId,
-                endpoint: `schedule/${method}`,
+                endpoint,
                 payload: { args },
               }),
             }),

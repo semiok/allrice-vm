@@ -1,3 +1,7 @@
+import {
+  isDirectCreator,
+  isLiveDirectSubagent,
+} from './account-capabilities/subagent-policy.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
@@ -865,13 +869,14 @@ export function installAccountGoalGuest(
     return command;
   }
 
-  function family(agent: Agent | undefined) {
+  function family(agent: Agent | undefined, preparing = false) {
     while (agent) {
       const state = currentActivation(agent.id);
       if (state?.agent === agent) return state;
       const parentId = agent.session.header.parentSession;
       const parent = parentId && ctx.agents.get(parentId);
-      if (!parent || !ctx.agents.isOwnedBy(agent.id, parent)) break;
+      const provesParent = preparing ? isDirectCreator : isLiveDirectSubagent;
+      if (!parent || !provesParent(ctx, agent, parent)) break;
       agent = parent;
     }
   }
@@ -1014,7 +1019,7 @@ export function installAccountGoalGuest(
   ctx.on(
     'agent/created',
     ({ agent }) => {
-      const state = family(agent);
+      const state = family(agent, true);
       if (state && state.agent !== agent) {
         state.childRegistrations.add(agent.id);
         state.stop.signal.throwIfAborted();
@@ -1511,19 +1516,28 @@ export function installAccountGoalGuest(
 
   function drainGoalChildren(state: Activation, agent: Agent) {
     const subagents = ctx.get('subagents');
-    const children = [...childRuns.values()]
-      .filter((child) => child.parent === agent && child.activation === state)
-      .map(({ id }) => id);
-    if (subagents && children.length && !state.childDrain) {
-      // Native selected release joins those subtrees without closing future
-      // delegation on the parent Agent after this Goal is gone.
-      state.childDrain = subagents.drainChildren(agent, children);
-      // rc.2 removes a resident child after failed handle disposal too.
-      // Keep the first unknown join even after the registry entry disappears.
-      void state.childDrain.catch(() => {
-        state.joinUnconfirmed = true;
-      });
-    }
+    const children = [...childRuns.values()].filter(
+      (child) => child.activation === state,
+    );
+    if (!subagents || !children.length || state.childDrain) return;
+    state.childDrain = (async () => {
+      // The native root stays available for later turns. Cancel only the
+      // exact live Goal-owned children, then join native settlement.
+      for (const { id, parent } of children) {
+        const child = ctx.agents.get(id);
+        if (!child) continue;
+        if (
+          !isLiveDirectSubagent(ctx, child, parent) ||
+          subagents.rootOf(child) !== agent
+        )
+          throw denied();
+        child.cancel({ kind: 'parent' });
+      }
+      await subagents.waitForTreeWork(agent);
+    })();
+    void state.childDrain.catch(() => {
+      state.joinUnconfirmed = true;
+    });
   }
 
   function childJoinConfirmed(state: Activation, agent: Agent) {
@@ -1605,7 +1619,7 @@ export function installAccountGoalGuest(
         const agent = ownAgent(retiring);
         await Promise.all([agent.whenIdle(), retiring.childDrain]);
         const subagents = ctx.get('subagents');
-        await subagents?.waitForChildren(agent);
+        await subagents?.waitForTreeWork(agent);
         // The native idle observation leaves parked children resident.
         // Join their exact handles before issuing an A4 release receipt.
         drainGoalChildren(retiring, agent);

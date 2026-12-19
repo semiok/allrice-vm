@@ -1,3 +1,4 @@
+import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
@@ -379,7 +380,7 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
         '/work/employees/emp-b/subdir',
       ]) {
         results.push(
-          await ctx.tools.execute({
+          await executeNativeTool(ctx.tools, {
             agent,
             signal: new AbortController().signal,
             name: 'present',
@@ -588,7 +589,7 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
       try {
         // 1. Ack path: real /proc/self/fd file bytes read and acked.
         emitCallObservation(1, 2, 'linux-present-ack');
-        const ackCall = ctx.tools.execute({
+        const ackCall = executeNativeTool(ctx.tools, {
           agent,
           signal: lifetime.signal,
           name: 'present',
@@ -619,7 +620,7 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
 
         // 2. Science L1 delivery-reject path.
         emitCallObservation(2, 6, 'linux-present-reject');
-        const rejectCall = ctx.tools.execute({
+        const rejectCall = executeNativeTool(ctx.tools, {
           agent,
           signal: lifetime.signal,
           name: 'present',
@@ -648,7 +649,7 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
 
         // 3. Revocation mid-delivery immediately drops offer & fails closed.
         emitCallObservation(3, 10, 'linux-present-revoke');
-        const revokeCall = ctx.tools.execute({
+        const revokeCall = executeNativeTool(ctx.tools, {
           agent,
           signal: lifetime.signal,
           name: 'present',

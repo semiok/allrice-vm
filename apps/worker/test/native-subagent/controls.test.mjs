@@ -280,7 +280,7 @@ it.each(['completed-before-grant', 'completed-during-grant', 'parked-idle'])(
     await expect.poll(() => childCalls).toBe(2);
     if (state === 'parked-idle') {
       h.inject(aAgent, '保留的材料');
-      h.ctx.subagents.interruptByParent(a.childId, h.root.id, 'continuable');
+      h.ctx.subagents.interrupt(a.childId, { kind: 'ancestor', agent: h.root });
       await aAgent.whenIdle();
     } else if (state === 'completed-before-grant') {
       aRelease.resolve();

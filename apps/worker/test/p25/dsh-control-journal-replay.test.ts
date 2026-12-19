@@ -12,7 +12,6 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
-import type { ScheduleTask } from '@deepseek-ai/dsh-schedule';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 
@@ -36,7 +35,9 @@ import { runtimePolicyDigest } from '../../../../packages/database/src/runtime-p
 import { applyNativeOnceWorkspaceWrite } from '../../../../packages/database/src/native-schedule-workspace-state.ts';
 import { measureDshNativeArtifact } from '../../src/harness/dsh-native-artifact.js';
 import {
-  createNativeScheduleOnceController,
+  createNativeScheduleV2Controller,
+  openPublicNativeScheduleOnceHost,
+  type NativeScheduleV2Boundary,
   type NativeScheduleAnyControl,
   type NativeScheduleControl,
   type NativeScheduleControlReference,
@@ -45,6 +46,7 @@ import {
   type NativeScheduleWrite,
   type NativeScheduleWriter,
 } from '../../src/native-schedule-once.js';
+import { createNativeScheduleV2Codec } from '../../src/native-schedule-v2-storage.js';
 import {
   createNativeOnceControlSource,
   verifyNativeOnceControlHistory,
@@ -59,6 +61,9 @@ import {
 } from './control-corpus.js';
 import { corpusRoot, projectKey } from './journal-corpus.js';
 
+type ScheduleTask = ReturnType<
+  NativeScheduleV2Boundary['codec']['decodeControlTask']
+>;
 const { current, readsFrom } = NATIVE_JOURNAL_CONTRACT;
 const corpora = await Promise.all(
   (await readdir(corpusRoot))
@@ -269,6 +274,46 @@ function memoryStore(
       released.push(writer.epoch);
     },
   };
+  const loadTaskSnapshot: NativeScheduleV2Boundary['loadTaskSnapshot'] = async (
+    writer,
+  ) => {
+    if (!live(writer)) throw Error('fixture writer expired');
+    return {
+      records: await store.loadTaskRecords(writer),
+      pausedIds: [...snapshots.values()].flatMap(({ control, task }) =>
+        task && control.nativeTaskId && control.command.kind === 'delete'
+          ? [control.nativeTaskId]
+          : [],
+      ),
+    };
+  };
+  const deletion: NativeScheduleV2Boundary['deletion'] = {
+    async readCalendarRetirementBatch() {
+      throw Error('the frozen corpus has no calendar retirements');
+    },
+    async commitDeleteBatch(writer, batch) {
+      const before = new Map(snapshots);
+      const writeCount = writes.length;
+      const receiptCount = occurrences.length;
+      for (const { write } of batch) {
+        if ((await store.commitMutation(writer, write)) !== 'committed') {
+          snapshots.clear();
+          for (const [id, snapshot] of before) snapshots.set(id, snapshot);
+          writes.length = writeCount;
+          occurrences.length = receiptCount;
+          return 'rejected';
+        }
+      }
+      return 'committed';
+    },
+    async readExactDeleteBatch(writer, batch) {
+      const read = await Promise.all(
+        batch.map(({ write }) => store.readExactCommit(writer, write)),
+      );
+      if (read.every((item) => item === 'committed')) return 'committed';
+      return read.every((item) => item === 'absent') ? 'absent' : 'unknown';
+    },
+  };
   const puts = () =>
     writes.flatMap(({ mutation }) =>
       mutation.kind === 'put_task' ? [mutation] : [],
@@ -280,6 +325,8 @@ function memoryStore(
     };
   return {
     store,
+    loadTaskSnapshot,
+    deletion,
     writes,
     occurrences,
     rejections,
@@ -342,13 +389,13 @@ async function replay(
           }),
       ),
     );
-    const { schedule } = await createNativeOnceControlSource(
-      reference,
-      controlPorts,
-    ).loadModules();
-    const memory = memoryStore(image, reference, (value) =>
-      schedule.scheduleDomain.tables.tasks.valueSchema.parse(value),
-    );
+    const source = createNativeOnceControlSource(reference, controlPorts);
+    const { schedule, storage } = await source.loadModules();
+    const codec = createNativeScheduleV2Codec({
+      scheduleDomain: schedule.scheduleDomain,
+      StorageError: storage.StorageError,
+    });
+    const memory = memoryStore(image, reference, codec.decodeControlTask);
     // Inspect each physical journal independently so a bad or unreadable
     // prefix cannot hide deliveries already observed in other journals.
     const reminderFacts = async () => {
@@ -378,14 +425,26 @@ async function replay(
                     ({ source }) =>
                       (source?.kind as string | undefined) === 'schedule',
                   )
-                  .map((message) => ({
-                    id: message.id,
-                    at: [
-                      ...JSON.stringify(message.content).matchAll(
-                        /occurrence_at\\?"?:\s*\\?"?([0-9T:.-]+Z)/g,
-                      ),
-                    ].map((match) => match[1]!),
-                  }));
+                  .flatMap((message) => {
+                    const text = message.content
+                      .flatMap((part) =>
+                        part.type === 'text' ? [part.text] : [],
+                      )
+                      .join('\n');
+                    // V2 commits separate, non-waking management notices.
+                    // Count every other schedule message as a delivery.
+                    if (text.startsWith('[SCHEDULE CHANGE]\n')) return [];
+                    return [
+                      {
+                        id: message.id,
+                        at: [
+                          ...text.matchAll(
+                            /occurrence_at"?:\s*"?([0-9T:.-]+Z)/g,
+                          ),
+                        ].map((match) => match[1]!),
+                      },
+                    ];
+                  });
               } catch (error) {
                 failures.push(error);
                 return [];
@@ -421,11 +480,19 @@ async function replay(
       },
       // A new process: a new controller and Host over the same root and rows.
       open() {
-        const controller = createNativeScheduleOnceController({
-          enabled: true,
-          store: memory.store,
-          source: createNativeOnceControlSource(reference, controlPorts),
-        });
+        const controller = createNativeScheduleV2Controller(
+          {
+            enabled: true,
+            store: memory.store,
+            source,
+            hostFactory: openPublicNativeScheduleOnceHost,
+          },
+          {
+            codec,
+            loadTaskSnapshot: memory.loadTaskSnapshot,
+            deletion: memory.deletion,
+          },
+        );
         controllers.push(controller);
         return controller;
       },
@@ -469,7 +536,7 @@ async function replay(
 }
 type Run = Awaited<ReturnType<typeof replay>>;
 
-type Controller = ReturnType<typeof createNativeScheduleOnceController>;
+type Controller = ReturnType<typeof createNativeScheduleV2Controller>;
 type Memory = ReturnType<typeof memoryStore>;
 /** Real Schedule timers fire on their own; ticks renew the lease. */
 async function tickUntil(

@@ -1,3 +1,4 @@
+import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, IncomingMessage } from 'node:http';
@@ -563,7 +564,7 @@ it.each([false, true])(
       expect(assembled.tools.map(({ name }) => name).sort()).toEqual(
         webSearchEnabled ? ['web_fetch', 'web_search'] : ['web_fetch'],
       );
-      const fetch = await ctx.tools.execute({
+      const fetch = await executeNativeTool(ctx.tools, {
         callId: ToolCallId('fixture-fetch'),
         name: 'web_fetch',
         arguments: { url: 'https://example.test/' },

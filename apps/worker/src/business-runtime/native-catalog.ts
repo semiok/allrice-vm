@@ -294,11 +294,7 @@ export function createDEntryNativeCatalogPort(input: {
                   },
                   active,
                 );
-                if (
-                  result.ok &&
-                  (endpoint === 'schedule/update' ||
-                    endpoint === 'schedule/delete')
-                )
+                if (result.ok && endpoint === 'schedule/edit')
                   notifyScheduleChange(
                     view.receipt.binding,
                     identity.employeeInstanceId,

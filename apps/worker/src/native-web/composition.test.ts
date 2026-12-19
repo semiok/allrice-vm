@@ -272,7 +272,8 @@ it('replaces only the idle employee owner after a committed profile revision', a
   let holdRetire = false;
   const schedule = {
     id: ScheduleId('persona-schedule'),
-    sessionId: SessionId('original'),
+    target: { kind: 'session' as const, sessionId: SessionId('original') },
+    involvedSessionIds: [SessionId('original')],
     title: 'Fixture schedule',
     prompt: 'Fixture reminder',
     kind: 'every' as const,
@@ -2376,8 +2377,9 @@ it('stages the existing governed Bash overlay for every employee from the same p
       expect.objectContaining({ id: 'skill-filesystem', disabled: true }),
       expect.objectContaining({ id: 'tool-skill' }),
     ]);
-    // The sealed minimal preset does not have a Goal or filesystem Skill plugin.
-    const nativeMinimal = composeEntries(nativeWebBundlePatches()).find(
+    // These two native presets carry no filesystem Skill or Goal plugin.
+    const nativePresets = composeEntries(nativeWebBundlePatches());
+    const nativeMinimal = nativePresets.find(
       ({ id }) => id === 'preset-minimal',
     );
     expect(nativeMinimal?.config?.plugins).toEqual(
@@ -2420,12 +2422,13 @@ it('stages the existing governed Bash overlay for every employee from the same p
         },
         ...[
           'preset-standard',
+          'preset-chat',
           'preset-ptc',
           'preset-minimal',
           'preset-cordis',
         ].map((id) => ({
           id,
-          ...(id !== 'preset-minimal' && {
+          ...(!['preset-minimal', 'preset-chat'].includes(id) && {
             config: { plugins: governedSkillPlugins },
           }),
         })),
@@ -2449,9 +2452,10 @@ it('stages the existing governed Bash overlay for every employee from the same p
         },
         ...disabledIds.map((id) => ({ id, disabled: true })),
       ]);
-      expect(overlay.find(({ id }) => id === 'preset-minimal')?.config).toEqual(
-        nativeMinimal?.config,
-      );
+      for (const id of ['preset-minimal', 'preset-chat'])
+        expect(overlay.find((entry) => entry.id === id)?.config).toEqual(
+          nativePresets.find((entry) => entry.id === id)?.config,
+        );
       const composed = composeEntries([
         [
           {

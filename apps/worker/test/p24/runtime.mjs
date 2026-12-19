@@ -204,7 +204,7 @@ async function request(method, p) {
       await handle.dispose();
     }
     setImmediate(async () => {
-      await ctx.root.fiber.dispose();
+      await ctx.fiber.dispose();
       process.exit(0);
     });
     return { stopped: true };

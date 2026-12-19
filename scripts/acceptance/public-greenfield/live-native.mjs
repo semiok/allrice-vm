@@ -3,7 +3,7 @@ import { isId, requireFact } from './contracts.mjs';
 
 export const nativeReadMethods = new Set([
   'session/attachment',
-  'session/page',
+  'session/events',
   'session/projections',
   'skills/list',
 ]);

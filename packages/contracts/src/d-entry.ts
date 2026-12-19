@@ -262,6 +262,9 @@ const profileEntry = z.strictObject({
   inject: z.array(z.string()).optional(),
   immediately: z.boolean().optional(),
   external: z.array(z.string()).optional(),
+  // The public DSH boot graph carries only browser-synced config values.
+  // The release reader also checks these bytes against the approved graph.
+  config: z.record(z.string(), z.json()).optional(),
 });
 export const DEntryProfileGraphSchema = z.strictObject({
   rev: profileToken,

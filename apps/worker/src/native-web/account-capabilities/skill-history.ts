@@ -126,18 +126,22 @@ const readManagedName = (message: Pick<Message, 'content'>) => {
 
 const noSources: readonly string[] = [];
 export const scheduleContentFields = ['title', 'prompt'] as const;
-type CatalogTool = 'list_agents' | 'schedule_list' | 'schedule_update';
+type CatalogTool =
+  'list_agents' | 'schedule_list' | 'schedule_update' | 'schedule_edit';
 const catalogArgumentHelp: Record<CatalogTool, string> = {
   list_agents: 'scope 只能是 children 或 descendants，也可以省略。',
-  schedule_list: 'schedule_list 不需要参数，请传入空对象。',
+  schedule_list:
+    'schedule_list 可传入空对象，也可指定 active、limit 或 offset。',
   schedule_update:
     'id 必须是当前提醒的字符串 ID。title 和 prompt 若提供必须是字符串，最多指定一种定时方式。',
+  schedule_edit: '请提供当前提醒的 id，action 为 update 或 delete。',
 };
 function isCatalogTool(name: string): name is CatalogTool {
   return (
     name === 'list_agents' ||
     name === 'schedule_list' ||
-    name === 'schedule_update'
+    name === 'schedule_update' ||
+    name === 'schedule_edit'
   );
 }
 type StoredContent = { digest: string; sources: readonly string[] };
@@ -179,6 +183,16 @@ export function nativeScheduleView(value: unknown) {
 
 export function scheduleArgumentMatches(value: unknown, stored: string) {
   return typeof value === 'string' && value.trim() === stored;
+}
+
+export function isScheduleContentUpdate(
+  name: string,
+  args: Record<string, unknown> | undefined,
+) {
+  return (
+    name === 'schedule_update' ||
+    (name === 'schedule_edit' && args?.action === 'update')
+  );
 }
 
 export function coversStoredSkill(
@@ -773,7 +787,8 @@ function indexSkillHistory(
           !message.isError &&
           nativeCall &&
           (nativeCall.name === 'schedule_create' ||
-            nativeCall.name === 'schedule_update') &&
+            nativeCall.name === 'schedule_update' ||
+            nativeCall.name === 'schedule_edit') &&
           message.content.length === 1 &&
           message.content[0]?.type === 'text'
         ) {
@@ -785,7 +800,9 @@ function indexSkillHistory(
             if (
               written &&
               args &&
-              (nativeCall.name === 'schedule_create' || args.id === written.id)
+              (nativeCall.name === 'schedule_create' ||
+                (isScheduleContentUpdate(nativeCall.name, args) &&
+                  args.id === written.id))
             ) {
               const fields = schedules.get(written.id) ?? {};
               for (const field of scheduleContentFields) {

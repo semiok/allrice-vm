@@ -1,3 +1,4 @@
+import { executeNativeTool } from '../test/native-tool-call.fixture.js';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -367,7 +368,7 @@ describe('AllRice worker tool manifest contract', () => {
       const nativeFetch = ctx.tools.get('web_fetch');
       expect(nativeFetch).toBeDefined();
       expect(ctx.tools.get('web_search')).toBeUndefined();
-      const result = await ctx.tools.execute({
+      const result = await executeNativeTool(ctx.tools, {
         name: nativeFetch!.name,
         arguments: { url: 'https://example.com/' },
         callId: ToolCallId('manifest-fetch'),

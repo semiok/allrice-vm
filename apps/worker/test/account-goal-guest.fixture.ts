@@ -12,10 +12,8 @@ import { turnBoundaryProjectionDefinition } from '@deepseek-ai/dsh-agent-loop';
 import CommandRuntime, { parseCommand } from '@deepseek-ai/dsh-commands';
 import { GoalService } from '@deepseek-ai/dsh-goal';
 import { carrierKeyOf, createScope } from '@deepseek-ai/dsh-scope';
-import SessionStore, {
-  SessionId,
-  type SessionEvent,
-} from '@deepseek-ai/dsh-session';
+import SessionStore from '@deepseek-ai/dsh-session-store';
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';

@@ -115,22 +115,38 @@ async function readVisualReference(
   signal: AbortSignal,
 ): Promise<RequestImageAttachment> {
   const { ref, data } = image;
-  const maxBytes = Math.min(target.maxBytes, ref.bytes);
+  const maxBytes = Math.min(target.maxImageBytes, ref.bytes);
+  const preferredBytes = Math.min(target.imageTargetBytes, maxBytes);
   const scale = Math.min(
     1,
     target.width / ref.width,
     target.height / ref.height,
   );
   const raster =
-    scale === 1 && ref.bytes <= maxBytes
+    scale === 1 && ref.bytes <= preferredBytes
       ? image
       : await prepareRaster(
           data,
           ref.mediaType,
           Math.max(1, Math.floor(Math.max(ref.width, ref.height) * scale)),
-          maxBytes,
+          preferredBytes,
           signal,
-        );
+        ).catch((error: unknown) => {
+          signal.throwIfAborted();
+          if (
+            preferredBytes === maxBytes ||
+            !(error instanceof ModelGatewayError) ||
+            error.code !== 'REFERENCE_VISUAL_LIMIT'
+          )
+            throw error;
+          return prepareRaster(
+            data,
+            ref.mediaType,
+            Math.max(1, Math.floor(Math.max(ref.width, ref.height) * scale)),
+            maxBytes,
+            signal,
+          );
+        });
   const { width, height, mediaType, bytes } = raster.ref;
   if (width > target.width || height > target.height)
     throw new ModelGatewayError('REFERENCE_VISUAL_LIMIT');
@@ -144,7 +160,10 @@ async function readVisualReference(
     mediaType,
     bytes,
     hasAlpha,
-    variantId: requestImageVariantId(ref, target),
+    variantId: requestImageVariantId(ref, target, {
+      minShrinkFactor: 1.1,
+      byteHeadroom: 0.95,
+    }),
     depth: 'uchar',
     space: 'srgb',
   };
@@ -301,7 +320,7 @@ export function decodeProductionModelImage(
   const image = imageWire.parse(parsed);
   if (
     !sameImage(image.attachment, ref) ||
-    image.bytes > target.maxBytes ||
+    image.bytes > target.maxImageBytes ||
     image.width > Math.min(target.width, ref.width) ||
     image.height > Math.min(target.height, ref.height)
   )

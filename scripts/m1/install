@@ -26,7 +26,7 @@ if [ ! -d "$dest" ]; then
   for f in $FILES; do install -m 644 "$src/$f" "$dest.tmp/$f"; done
   printf '%s %s\n' "$sha" "$(date '+%Y-%m-%dT%H:%M:%S%z')" > "$dest.tmp/TOOLS_VERSION"
   for f in $SCRIPTS lib.sh m5-run; do /bin/bash -n "$dest.tmp/$f"; done
-  for f in qa-bootstrap.mjs smoke-test.mjs smoke-reply.mjs smoke-entry.mjs; do "$HOME/.local/opt/node-22.23.2/bin/node" --check "$dest.tmp/$f"; done
+  for f in qa-bootstrap.mjs smoke-test.mjs smoke-reply.mjs smoke-entry.mjs; do "$HOME/.local/opt/node-24.22.3/bin/node" --check "$dest.tmp/$f"; done
   for f in $PYTOOLS; do "$M1_PY" "$dest.tmp/$f" --help >/dev/null; done # loads every import
   # CI runs these on a newer Python; launchd runs the monitor with this one (3.9).
   "$M1_PY" -m unittest discover -s "$src" -p 'test_*.py' >/dev/null 2>&1 || { echo "install: the M1 tool unit tests (scripts/m1/test_*.py) fail under $M1_PY" >&2; exit 2; }

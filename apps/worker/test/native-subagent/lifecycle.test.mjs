@@ -114,11 +114,7 @@ describe('PR0 pinned DSH lifecycle on the Worker host', () => {
       await entered.promise;
       const child = h.ctx.agents.get(activation.childId);
       if (queued) h.inject(child, '下个 step 再处理');
-      await h.ctx.subagents.interruptByParent(
-        child.id,
-        h.root.id,
-        'continuable',
-      );
+      h.ctx.subagents.interrupt(child.id, { kind: 'ancestor', agent: h.root });
       await child.whenIdle();
       await h.wait();
       expect(noRunningDescendants(h.root)).toBe(true);
@@ -144,11 +140,10 @@ describe('PR0 pinned DSH lifecycle on the Worker host', () => {
         await expect(h.spawn()).rejects.toMatchObject({
           code: 'ACTIVATION_LIMIT_REACHED',
         });
-        await h.ctx.subagents.interruptByParent(
-          child.id,
-          h.root.id,
-          'continuable',
-        );
+        h.ctx.subagents.interrupt(child.id, {
+          kind: 'ancestor',
+          agent: h.root,
+        });
         expect(child.inbox.nextStep).toHaveLength(1);
         held = false;
         await h.ctx.subagents.sendMessage(h.root, child.id, text('继续'), {
@@ -184,11 +179,10 @@ describe('PR0 pinned DSH lifecycle on the Worker host', () => {
     await expect.poll(() => h.calls.length).toBe(2);
     const parkedAgent = h.ctx.agents.get(parked.childId);
     h.inject(parkedAgent, '待续消息');
-    await h.ctx.subagents.interruptByParent(
-      parked.childId,
-      h.root.id,
-      'continuable',
-    );
+    h.ctx.subagents.interrupt(parked.childId, {
+      kind: 'ancestor',
+      agent: h.root,
+    });
     await parkedAgent.whenIdle();
     await h.ctx.subagents.drainDescendants([h.root]);
     await Promise.all([running.result, parked.result]);

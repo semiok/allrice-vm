@@ -33,7 +33,7 @@ const providerVersion = JSON.parse(
     ),
     'utf8',
   ),
-).dependencies['@deepseek-ai/dsh-office-to-pdf'];
+).dependencies['@deepseek-ai/dsh-office-kit'];
 const pdfBytes = Uint8Array.from(
   Buffer.from('%PDF-1.7\noriginal DSH PDF bytes\n%%EOF'),
 );
@@ -151,7 +151,7 @@ describe('original Office bytes through the existing DSH PDF provider', () => {
       expect(generated).not.toHaveProperty('quality');
       expect(generated.nativeConversion).toMatchObject({
         status: 'converted',
-        provider: `@deepseek-ai/dsh-office-to-pdf@${providerVersion}`,
+        provider: `@deepseek-ai/dsh-office-kit@${providerVersion}`,
         backend: 'platform-dsh-provider',
         executionLocation: 'cloud',
         executionReason: 'local_unsupported',

@@ -1,7 +1,9 @@
+import { validateSessionLog } from '@deepseek-ai/dsh-session-store';
+import type { Context } from '@deepseek-ai/cordis';
+import type {} from '@deepseek-ai/dsh-session-query';
 import { addAbortListener } from 'node:events';
 import { z } from 'zod';
 import {
-  Session,
   SessionId,
   SessionLogOffset,
   type SessionEvent,
@@ -28,6 +30,25 @@ import {
   type HostHistorySourceStore,
 } from '@allrice/storage';
 import { captureHostHistory } from '../harness/host-history.js';
+
+/** Borrow the native live or prepared cut without activating or resuming an Agent. */
+export async function inspectNativeSession(
+  ctx: Pick<Context, 'sessionQuery'>,
+  id: SessionId,
+  signal?: AbortSignal,
+) {
+  using cut = await ctx.sessionQuery.observeSession(id, {
+    signal,
+    projectionMode: 'none',
+  });
+  signal?.throwIfAborted();
+  if (cut.header.id !== id) throw new HostHistoryIntegrityError();
+  return {
+    meta: cut.header,
+    events: cut.events,
+    inheritedEventCount: cut.inheritedEventCount,
+  };
+}
 
 type Capture = Parameters<typeof captureHostHistory>[0];
 type Endpoint = PersonVmWebEndpointReceipt['endpoints'][number];
@@ -93,12 +114,11 @@ function decodeCut(text: string): NativeHistoryCut {
       // Native restoration may append an in-memory end-seed/resume marker to
       // its detached log. Use it ONLY for validation: never return that log or
       // a derived projection as the observed source prefix.
-      Session.fromRestore(
-        SessionId(row.meta.id),
-        row.events as SessionEvent[],
+      validateSessionLog(
         row.meta as unknown as SessionHeader,
+        row.events as SessionEvent[],
         SessionLogOffset(row.inheritedEventCount),
-        'detached',
+        undefined,
         currentSessionMessageProjections,
       );
       if (

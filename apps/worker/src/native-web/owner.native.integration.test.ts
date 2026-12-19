@@ -23,7 +23,10 @@ import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import { z } from 'zod';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
-import type { ImageAttachmentRef } from '@deepseek-ai/dsh-attachment';
+import type {
+  ImageAttachmentRef,
+  ImageRequestTarget,
+} from '@deepseek-ai/dsh-attachment';
 import type WebSocket from 'ws';
 import { hostFixture } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import { bootstrapMicrosandbox } from '../../../../packages/person-vm/src/microsandbox-bootstrap.ts';
@@ -3855,7 +3858,7 @@ it.skipIf(!cli)(
     readImage.resolve(async (requested, ref) => {
       const read = (
         reference: ImageAttachmentRef,
-        target: { width: number; height: number; maxBytes: number } | null,
+        target: ImageRequestTarget | null,
       ) =>
         f.owner.readManagedModelImageFor(
           f.context,
@@ -3873,7 +3876,12 @@ it.skipIf(!cli)(
       ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
       const original = await read(ref, null);
       expect(original.data.byteLength).toBe(ref.bytes);
-      const variant = await read(ref, { width: 1, height: 1, maxBytes: 4096 });
+      const variant = await read(ref, {
+        width: 1,
+        height: 1,
+        maxImageBytes: 4096,
+        imageTargetBytes: 2048,
+      });
       expect(variant).toMatchObject({
         attachment: ref,
         width: 1,
@@ -4807,7 +4815,7 @@ it.skipIf(!cli)(
     expect(result.ok).toBe(true);
     if (!result.ok) throw Error('actual native model catalog was unavailable');
     expect(
-      NATIVE_REMOTE.methods['session/modelCatalog'].result
+      NATIVE_REMOTE.methods['models/catalog'].result
         .create()
         .parse(result.value),
     ).toEqual(result.value);
@@ -4867,8 +4875,7 @@ it.skipIf(!cli).each(['caller-cancel', 'owner-close'] as const)(
             const response = await transport.fetch(...request);
             if (
               first &&
-              new URL(request[0], args[0]).pathname ===
-                '/api/session/modelCatalog'
+              new URL(request[0], args[0]).pathname === '/api/models/catalog'
             ) {
               first = false;
               if (typeof request[1].body !== 'string')
@@ -4902,7 +4909,7 @@ it.skipIf(!cli).each(['caller-cancel', 'owner-close'] as const)(
     expect(actual.body).toEqual({
       type: 'client-request',
       rpcId: expect.any(String),
-      method: 'session/modelCatalog',
+      method: 'models/catalog',
       payload: { args: {} },
     });
     const cancelled = Error('fixture-only single raw read cancelled');
@@ -5021,7 +5028,7 @@ it.skipIf(!cli).each(['normal', 'lost-then-exact-stop'] as const)(
       await secondScope.invoke(
         {
           scopeId: secondIssue.scopeId,
-          endpoint: 'session/page',
+          endpoint: 'session/events',
           args: {
             request: {
               address: { kind: 'session', sessionId: created.sessionId },
@@ -5031,7 +5038,7 @@ it.skipIf(!cli).each(['normal', 'lost-then-exact-stop'] as const)(
         },
         new AbortController().signal,
       ),
-    ).toMatchObject({ endpoint: 'session/page' });
+    ).toMatchObject({ endpoint: 'session/events' });
     if (mode === 'normal') {
       const entered = latch();
       f.current.mockImplementationOnce(async (_context, _binding, checking) => {

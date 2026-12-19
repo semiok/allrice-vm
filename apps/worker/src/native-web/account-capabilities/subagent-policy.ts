@@ -12,6 +12,39 @@ import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type {} from '@deepseek-ai/dsh-goal';
 import type {} from '@deepseek-ai/dsh-subagent';
 import type { SessionId } from '@deepseek-ai/dsh-session';
+import { z } from 'zod';
+
+/** Creator attribution may precede the activation event. Execution requires
+ * the second check, which proves current native membership as well. */
+export function isDirectCreator(
+  ctx: Pick<Context, 'agents'>,
+  child: Agent,
+  parent: Agent,
+) {
+  return (
+    child !== parent &&
+    child.session.header.origin === 'subagent' &&
+    child.session.header.parentSession === parent.id &&
+    ctx.agents.get(child.id) === child &&
+    ctx.agents.get(parent.id) === parent
+  );
+}
+
+export function isLiveDirectSubagent(
+  ctx: Pick<Context, 'agents' | 'get'>,
+  child: Agent,
+  parent: Agent,
+) {
+  if (!isDirectCreator(ctx, child, parent)) return false;
+  const runtime = ctx.get('subagents');
+  if (!runtime) return false;
+  try {
+    const root = runtime.rootOf(child);
+    return root !== child && root === runtime.rootOf(parent);
+  } catch {
+    return false;
+  }
+}
 
 /** An ordinary activation carries its original grant only for the lifetime
  * of the exact live native child. Team mounts have their own authority. */
@@ -51,7 +84,7 @@ export function createAccountSubagentAuthority(
       const parentId = child?.session.header.parentSession;
       const parent = parentId && ctx.agents.get(parentId);
       const epoch = parent && spawningEpoch(parent.id);
-      if (child && parent && epoch && ctx.agents.isOwnedBy(id, parent))
+      if (child && parent && epoch && isLiveDirectSubagent(ctx, child, parent))
         children.set(id, {
           runId,
           epoch,
@@ -83,7 +116,7 @@ export function createAccountSubagentAuthority(
       if (
         call?.tool === 'subagent' &&
         recipient.session.header.parentSession === call.agent.id &&
-        ctx.agents.isOwnedBy(recipient.id, call.agent)
+        isDirectCreator(ctx, recipient, call.agent)
       )
         return { sender: call.agent, claims: { subagentEpoch: call.epoch } };
     },
@@ -116,7 +149,7 @@ export function createAccountSubagentAuthority(
         call?.tool === 'send_message' &&
         call.agent.id === senderId &&
         recipient.session.header.parentSession === senderId &&
-        ctx.agents.isOwnedBy(recipient.id, call.agent)
+        isDirectCreator(ctx, recipient, call.agent)
       )
         return { sender: call.agent, claims: { subagentEpoch: call.epoch } };
     },
@@ -195,4 +228,88 @@ export async function projectSubagentLabels(
       return { ...row, label: '子智能体' };
     }),
   );
+}
+
+const nativeCatalog = z.strictObject({
+  running: z.int().nonnegative(),
+  limit: z.int().positive(),
+  agents: z.array(
+    z.strictObject({
+      name: z.string().min(1),
+      status: z.enum([
+        'running',
+        'inactive',
+        'corrupt',
+        'unsupported',
+        'unavailable',
+      ]),
+      description: z.string().optional(),
+    }),
+  ),
+});
+
+/** The native catalog now sees the entire tree. Employee delegation can
+ * publish only children proved by the caller's own catalog edges. */
+export async function projectNativeSubagentCatalog(
+  ctx: Context,
+  agent: Agent,
+  value: unknown,
+  signal: AbortSignal,
+  projectLabels: (
+    rows: ToolExecutionSuccess['value'][],
+  ) => Promise<ToolExecutionSuccess['value'][]>,
+) {
+  const tree = ctx.subagents.rootOf(agent);
+  const catalog = nativeCatalog.parse(value);
+  const children = new Map(
+    (await ctx.subagents.listDescendants(tree.id, signal))
+      .filter((entry) => entry.parentId === agent.id)
+      .map((entry) => [entry.path ?? entry.id, entry]),
+  );
+  const rows = catalog.agents.flatMap((row) => {
+    const child = children.get(row.name);
+    if (!child) return [];
+    if (child.kind === 'diagnostic') {
+      if (row.status !== child.reason) return [];
+      return [{ row, label: undefined, id: child.id }];
+    }
+    if (child.mode !== 'continuable') return [];
+    return [
+      {
+        row: { name: row.name, status: row.status },
+        label: row.description === child.label ? child.label : undefined,
+        id: child.id,
+      },
+    ];
+  });
+  const labels = await projectLabels(
+    rows.map(({ id, label }) => ({
+      kind: 'child',
+      id,
+      ...(label !== undefined && { label }),
+    })),
+  );
+  signal.throwIfAborted();
+  if (
+    ctx.agents.get(agent.id) !== agent ||
+    ctx.subagents.rootOf(agent) !== tree
+  )
+    throw Error('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
+  return {
+    ...catalog,
+    agents: rows.map(({ row, label }, index) => {
+      const projected = labels[index];
+      return {
+        name: row.name,
+        status: row.status,
+        ...(label !== undefined &&
+          projected &&
+          typeof projected === 'object' &&
+          'label' in projected &&
+          typeof projected.label === 'string' && {
+            description: projected.label,
+          }),
+      };
+    }),
+  };
 }

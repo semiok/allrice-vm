@@ -340,11 +340,7 @@ it('real beginRun updates resident children and fork current PERSONA while nativ
   );
   const park = async () => {
     h.inject(resident, '待续本人任务');
-    await h.ctx.subagents.interruptByParent(
-      resident.id,
-      h.root.id,
-      'continuable',
-    );
+    h.ctx.subagents.interrupt(resident.id, { kind: 'ancestor', agent: h.root });
     await resident.whenIdle();
     await h.wait();
     expect(h.ctx.agents.get(child.childId)).toBe(resident);

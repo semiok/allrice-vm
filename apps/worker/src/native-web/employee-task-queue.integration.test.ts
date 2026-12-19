@@ -1,3 +1,5 @@
+import { createFixtureSession } from '../../test/native-session.fixture.js';
+import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 import type * as Contracts from '@allrice/contracts';
 import type { createGuestTurnContext } from './account-capabilities/turn-context.js';
 import {
@@ -192,7 +194,7 @@ import LlmRuntime, {
   type StreamChunk,
   type UserMessage,
 } from '@deepseek-ai/dsh-llm';
-import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import { MessageId, ToolCallId } from '@deepseek-ai/dsh-llm';
 import { CompactionId } from '@deepseek-ai/dsh-compaction';
 import ToolResultPruner, {
   PRUNE_MARKER,
@@ -217,10 +219,12 @@ import {
 import {
   appendPluginRecord,
   pluginRecordOf,
+  SessionStore,
+} from '@deepseek-ai/dsh-session-store';
+import {
   SessionId,
   SessionLogOffset,
   SessionSeq,
-  SessionStore,
 } from '@deepseek-ai/dsh-session';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
@@ -2208,7 +2212,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       pluginRecordOf,
     });
     const id = SessionId(f.a.nativeSessionId);
-    const session = ctx.sessions.create(id, {});
+    const session = await createFixtureSession(ctx, id, {});
     session.append('turn/start', { turn: 1 });
     const older = session.append('step/start', { turn: 1, step: 1 });
     const legacyRecord = {
@@ -3582,7 +3586,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           surfaceOp: 'append',
         });
         const result = await ctx.agents.withInitiator(agent, () =>
-          ctx.tools.execute({
+          executeNativeTool(ctx.tools, {
             agent,
             name: 'update_goal',
             callId: ToolCallId(randomUUID()),
@@ -21168,7 +21172,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       });
       await ctx.plugin(outline);
 
-      const session = ctx.sessions.create(id, {});
+      const session = await createFixtureSession(ctx, id, {});
       const history = installModelDisclosureHistory(ctx, z, {
         appendPluginRecord,
         pluginRecordOf,
@@ -21516,7 +21520,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       modelEvents.push(
         session.append('user/message', relay, { surfaceOp: 'append' }),
       );
-      const child = ctx.sessions.create(protectedChild, {
+      const child = await createFixtureSession(ctx, protectedChild, {
         meta: { parentSession: id, origin: 'subagent' },
       });
       const initial = tell(restricted + ' child prompt');
@@ -21560,7 +21564,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ).not.toContain(restricted);
       const relayFile = await seedHistoryFile(f, leadPrompt.id);
       const relayFileProofId = relayFile.fileProof;
-      const fileSender = ctx.sessions.create(SessionId(randomUUID()), {});
+      const fileSender = await createFixtureSession(
+        ctx,
+        SessionId(randomUUID()),
+        {},
+      );
       fileSender.append('turn/start', { turn: 1 });
       const fileStep = fileSender.append('step/start', { turn: 1, step: 1 });
       history.record(
@@ -21569,9 +21577,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         'assistant',
         { id: randomUUID(), cursor: fileStep.seq },
       );
-      const fileChild = ctx.sessions.create(SessionId(randomUUID()), {
-        meta: { parentSession: fileSender.id, origin: 'subagent' },
-      });
+      const fileChild = await createFixtureSession(
+        ctx,
+        SessionId(randomUUID()),
+        {
+          meta: { parentSession: fileSender.id, origin: 'subagent' },
+        },
+      );
       const filePrompt = tell('forwarded file-only text');
       const splice = fileChild.append('agent/inbox/spliced', {
         target: 'next-turn',
@@ -21694,9 +21706,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           .messages,
       ).toEqual([]);
       for (const legacyStamp of [true, false]) {
-        const legacyChild = ctx.sessions.create(SessionId(randomUUID()), {
-          meta: { parentSession: fileSender.id, origin: 'subagent' },
-        });
+        const legacyChild = await createFixtureSession(
+          ctx,
+          SessionId(randomUUID()),
+          {
+            meta: { parentSession: fileSender.id, origin: 'subagent' },
+          },
+        );
         const legacyPrompt = tell('relay without a durable source witness');
         const legacyOutput = 'legacy relay derived output';
         const newOutput = 'ordinary after dropping the legacy relay';
@@ -21945,7 +21961,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       expect(JSON.stringify(root)).toContain(id);
       for (const key of keys)
         expect(JSON.stringify(projections.values[key])).toContain(restricted);
-      const { records } = NativeSession.methods['session/page'].result
+      const { records } = NativeSession.methods['session/events'].result
         .create()
         .parse({
           records: session
@@ -22235,7 +22251,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         target.append('turn/end', { turn, reason: { kind: 'completed' } });
       }
       for (const localRestricted of [true, false]) {
-        const prefix = ctx.sessions.create(SessionId(randomUUID()), {});
+        const prefix = await createFixtureSession(
+          ctx,
+          SessionId(randomUUID()),
+          {},
+        );
         settleQuestion(prefix, 1, 'Inherited settled answer', !localRestricted);
         const fork = ctx.sessions.fork(
           prefix,
@@ -22400,7 +22420,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           name,
           arguments: JSON.stringify(args),
         });
-        const result = await ctx.tools.execute({
+        const result = await executeNativeTool(ctx.tools, {
           name,
           arguments: args,
           callId,
@@ -22488,7 +22508,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         asOfSeq: snapshot.asOfSeq,
         values: z.record(z.string(), z.json()).parse(snapshot.values),
       };
-      const { records } = NativeSession.methods['session/page'].result
+      const { records } = NativeSession.methods['session/events'].result
         .create()
         .parse({
           records: session
@@ -22962,8 +22982,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           appendPluginRecord,
           pluginRecordOf,
         });
-        const parent = ctx.sessions.create(SessionId(f.a.nativeSessionId), {});
-        const child = ctx.sessions.create(SessionId(randomUUID()), {
+        const parent = await createFixtureSession(
+          ctx,
+          SessionId(f.a.nativeSessionId),
+          {},
+        );
+        const child = await createFixtureSession(ctx, SessionId(randomUUID()), {
           meta: { parentSession: parent.id, origin: 'subagent' },
         });
         const oldSelection = {
@@ -23298,7 +23322,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(gateway.body.length).toBeGreaterThan(0);
         await ctx.plugin(SessionStore);
         const id = SessionId(f.a.nativeSessionId);
-        const session = ctx.sessions.create(id, {});
+        const session = await createFixtureSession(ctx, id, {});
         const history = installModelDisclosureHistory(ctx, z, {
           appendPluginRecord,
           pluginRecordOf,
@@ -23462,7 +23486,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await ctx.plugin(SessionStore);
       ctx.provide('tokenMeter', { estimateMessage: () => 1 });
       const id = SessionId(f.a.nativeSessionId);
-      const session = ctx.sessions.create(id, {});
+      const session = await createFixtureSession(ctx, id, {});
       const history = installModelDisclosureHistory(ctx, z, {
         appendPluginRecord,
         pluginRecordOf,
@@ -26871,7 +26895,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
         const entered = deferred();
         const release = deferred();
-        const { records } = NativeSession.methods['session/page'].result
+        const { records } = NativeSession.methods['session/events'].result
           .create()
           .parse({
             records: nativeJournal.map((event) => ({ type: 'event', event })),
@@ -27540,7 +27564,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       pluginRecordOf,
     });
     const id = SessionId(f.a.nativeSessionId);
-    const session = ctx.sessions.create(id, {});
+    const session = await createFixtureSession(ctx, id, {});
     session.append('turn/start', { turn: 1 });
     const { seq } = session.append('step/start', { turn: 1, step: 1 });
     const attemptId = `${id}:1`;

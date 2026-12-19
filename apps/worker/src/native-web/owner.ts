@@ -1,4 +1,9 @@
-import { projectNativeScheduleSnapshot } from '../d-entry/schedule-snapshot.js';
+import type { ModelCatalog } from '@deepseek-ai/dsh-api-settings-controller/types';
+import { TYPERT_REMOTE as ModelsRemote } from '@deepseek-ai/dsh-api-settings-controller/remote';
+import {
+  isFixedSessionSchedule,
+  projectNativeScheduleSnapshot,
+} from '../d-entry/schedule-snapshot.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
@@ -46,7 +51,6 @@ import {
   getDEntryPageNativeRoot,
 } from '@allrice/database';
 import type {
-  ModelCatalog,
   SessionFollowFrame,
   SessionAddress,
   SessionCreateRequest,
@@ -1304,14 +1308,35 @@ export async function openNativeWebOwner(input: {
     }
   }
   const scheduleSelector = z.object({
-    request: z.object({ sessionId: z.string(), id: z.string() }),
+    request: z.object({ id: z.string().min(1) }),
   });
+  async function readFixedSchedule(id: string, signal: AbortSignal) {
+    const method = SCHEDULE_REMOTE.methods['schedule/view'];
+    const args = method
+      .input({ strict: true })
+      .create()
+      .parse({ request: { id } });
+    const result = await readUnaryReply('schedule/view', args, signal);
+    const row = method.result.create().parse(replyValue(result));
+    if (row.id === id && !('code' in row) && isFixedSessionSchedule(row))
+      return row;
+  }
+  async function fixedSchedule(
+    id: string,
+    sessionId: string,
+    signal: AbortSignal,
+  ) {
+    const row = await readFixedSchedule(id, signal);
+    if (!row || row.target.sessionId !== sessionId)
+      throw new PersonVmError('AUTHORIZATION_DENIED');
+    return row;
+  }
   type ScheduleWriteAdmission = (
     signal: AbortSignal,
     offer: () => void,
   ) => Promise<void>;
   async function mutateSchedule<T>(
-    { sessionId, id }: z.infer<typeof scheduleSelector>['request'],
+    { sessionId, id }: { sessionId: string; id: string },
     caller: AbortSignal,
     deadline: AbortSignal,
     current: AbortSignal,
@@ -1494,10 +1519,10 @@ export async function openNativeWebOwner(input: {
         () =>
           editorRead('editor-model-catalog', () =>
             readCurrent(active, guard, async (signal) => {
-              const method = TYPERT_REMOTE.methods['session/modelCatalog'];
+              const method = ModelsRemote.methods['models/catalog'];
               const args = method.input({ strict: true }).create().parse({});
               const result = await readUnaryReply(
-                'session/modelCatalog',
+                'models/catalog',
                 args,
                 signal,
               );
@@ -1703,7 +1728,9 @@ export async function openNativeWebOwner(input: {
             const frame = next.value;
             if (
               frame.type === 'projection' &&
-              isNativeActivityProjection(frame.key, frame.value)
+              frame.changes.some(({ key, val }) =>
+                isNativeActivityProjection(key, val),
+              )
             )
               activityRevision++;
           }
@@ -2065,12 +2092,11 @@ export async function openNativeWebOwner(input: {
                 if (call.endpoint === 'subagents/prompt') {
                   if (issue.access !== 'page')
                     throw new PersonVmError('AUTHORIZATION_DENIED');
-                  const { childSessionId, parentSessionId } = call.args.request;
+                  const { childSessionId } = call.args.request;
                   ({ rootSessionId, child } = await childTarget(
                     context,
                     childSessionId,
                     active,
-                    parentSessionId,
                   ));
                 } else {
                   rootSessionId = call.args.request.sessionId;
@@ -2345,6 +2371,21 @@ export async function openNativeWebOwner(input: {
           return parsed;
         });
       },
+      async resolveScheduleTarget(
+        id: string,
+        assertCurrent: (signal: AbortSignal) => Promise<void>,
+        caller: AbortSignal,
+      ) {
+        using currentLink = createLinkedAbortSignal([caller], {
+          timeoutMs: input.launch.auth.timeoutMs,
+        });
+        return await readCurrent(
+          currentLink.signal,
+          assertCurrent,
+          async (active) =>
+            (await readFixedSchedule(id, active))?.target.sessionId,
+        );
+      },
       async readScheduleDelivery(
         sessionId: string,
         id: string,
@@ -2358,6 +2399,7 @@ export async function openNativeWebOwner(input: {
         });
         const current = currentLink.signal;
         return await readCurrent(current, assertCurrent, async (active) => {
+          await fixedSchedule(id, sessionId, active);
           const seen = new Set<string>();
           let before: string | undefined;
           do {
@@ -2367,7 +2409,6 @@ export async function openNativeWebOwner(input: {
               .create()
               .parse({
                 request: {
-                  sessionId,
                   id,
                   limit: 16,
                   ...(before && { before }),
@@ -2383,6 +2424,8 @@ export async function openNativeWebOwner(input: {
             if (page.id !== id || !isDeepStrictEqual(value, page))
               throw new PersonVmError('PROVIDER_FAILED');
             if (!('records' in page)) return;
+            if (page.records.some((row) => row.targetSessionId !== sessionId))
+              throw new PersonVmError('AUTHORIZATION_DENIED');
             const receipt = page.records.find(
               (row) => row.messageId === messageId,
             );
@@ -2444,14 +2487,20 @@ export async function openNativeWebOwner(input: {
         caller: AbortSignal,
         admitWrite?: ScheduleWriteAdmission,
       ) {
+        const { boundSessionId, ...nativeArgs } = args;
         const method = SCHEDULE_REMOTE.methods[endpoint];
-        const parsed = method.input({ strict: true }).create().parse(args);
+        const parsed = method
+          .input({ strict: true })
+          .create()
+          .parse(nativeArgs);
         const selector =
           endpoint === 'schedule/catalog'
             ? undefined
-            : scheduleSelector.parse(parsed).request;
-        const write =
-          endpoint === 'schedule/update' || endpoint === 'schedule/delete';
+            : {
+                ...scheduleSelector.parse(parsed).request,
+                sessionId: z.string().min(1).parse(boundSessionId),
+              };
+        const write = endpoint === 'schedule/edit';
         using deadlineLink = createLinkedAbortSignal([], {
           timeoutMs: input.launch.auth.timeoutMs,
         });
@@ -2459,17 +2508,58 @@ export async function openNativeWebOwner(input: {
         using currentLink = createLinkedAbortSignal([caller, deadline]);
         const current = currentLink.signal;
         return await readCurrent(current, assertCurrent, async (active) => {
+          const snapshot =
+            selector &&
+            (await fixedSchedule(selector.id, selector.sessionId, active));
+          const wire =
+            write && snapshot
+              ? (() => {
+                  const { request } = SCHEDULE_REMOTE.methods['schedule/edit']
+                    .input({ strict: true })
+                    .create()
+                    .parse(nativeArgs);
+                  if (
+                    request.action === 'update' &&
+                    request.patch.target !== undefined
+                  )
+                    throw new PersonVmError('AUTHORIZATION_DENIED');
+                  return {
+                    request: {
+                      ...request,
+                      expectedUpdatedAt:
+                        request.expectedUpdatedAt === undefined
+                          ? (snapshot.updatedAt ?? null)
+                          : request.expectedUpdatedAt,
+                    },
+                  };
+                })()
+              : parsed;
           const read = async (signal: AbortSignal) => {
             const reply = await readUnaryReply(
               endpoint,
-              parsed,
+              wire,
               signal,
               nativePageRpcByteLimit,
             );
             if (!reply.ok) return reply;
             const value = method.result.create().parse(reply.value);
-            if (selector && 'id' in value && value.id !== selector.id)
-              throw new PersonVmError('PROVIDER_FAILED');
+            if (selector) {
+              if ('id' in value && value.id !== selector.id)
+                throw new PersonVmError('PROVIDER_FAILED');
+              if (
+                'records' in value &&
+                value.records.some(
+                  (record) => record.targetSessionId !== selector.sessionId,
+                )
+              )
+                throw new PersonVmError('AUTHORIZATION_DENIED');
+              if (
+                'target' in value &&
+                (!isFixedSessionSchedule(value) ||
+                  value.target.sessionId !== selector.sessionId)
+              )
+                throw new PersonVmError('AUTHORIZATION_DENIED');
+            }
             return { ok: true as const, value };
           };
           return write
@@ -3218,7 +3308,7 @@ export async function openNativeWebOwner(input: {
             if (!ready || closing) throw new PersonVmError('RUNTIME_NOT_READY');
             await input.vm.assertCurrentBinding(context, binding, current);
             current.throwIfAborted();
-            const result = await root.remote.session.modelCatalog();
+            const result = await root.remote.models.catalog();
             // Join the actual zero-argument Promise before withholding cancelled output.
             current.throwIfAborted();
             await input.vm.assertCurrentBinding(context, binding, current);
