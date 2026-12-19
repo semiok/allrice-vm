@@ -5550,16 +5550,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ));
           const retiredTeamRequests: string[] = [];
           const teamAccessRoots: string[] = [];
+          const teamAccessSession = (request: PlaywrightRequest) => {
+            if (request.url() !== teamRpcUrl || request.method() !== 'POST')
+              return undefined;
+            const body = request.postDataJSON();
+            if (body?.endpoint !== 'allrice-delegation/access')
+              return undefined;
+            return z
+              .string()
+              .parse(JSON.parse(body.envelope).payload.args.sessionId);
+          };
           page.on('request', (request) => {
             if (isRetiredTeamRequest(request))
               retiredTeamRequests.push(request.url());
-            if (request.url() !== teamRpcUrl || request.method() !== 'POST')
-              return;
-            const body = request.postDataJSON();
-            if (body?.endpoint === 'allrice-delegation/access')
-              teamAccessRoots.push(
-                JSON.parse(body.envelope).payload.args.sessionId,
-              );
+            const session = teamAccessSession(request);
+            if (session) teamAccessRoots.push(session);
           });
           const vocational = page.getByRole('region', { name: '职业技能' });
           const teamCard = vocational.getByRole('article', {
@@ -12167,6 +12172,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(retiredTeamRequests).toEqual([]);
           await page.unroute(teamRpcUrl, rejectStaleModel);
           await offRuntime.close();
+          await waitForFocusedRoot(offRoot);
           phase = 'draft-zero-history';
           const zeroName = '新入职科研助理';
           const zero = await createEmployeeInstance(context, {
@@ -12188,7 +12194,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             versions: [zeroVersion],
           });
           directory.revision++;
+          // A roster update refreshes Team access on the current root.
+          // Observe that exact authorized reply before opening the draft or
+          // changing the shared fixture's authority from a second page.
+          const rosterTeam = page.waitForResponse(
+            (reply) =>
+              teamAccessSession(reply.request()) === offRoot.nativeSessionId,
+            { timeout: 15_000 },
+          );
+          void rosterTeam.catch(() => {});
           await publishFixtureDirectory!(browserDirectory());
+          const rosterReply = await rosterTeam;
+          expect(rosterReply.status()).toBe(200);
+          expect(await rosterReply.json()).toMatchObject({
+            result: { ok: true },
+          });
           const zeroPlus = page.getByRole('button', {
             name: `和 ${zeroName} 开新会话`,
           });
@@ -12319,7 +12339,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .addCookies(await page.context().cookies(origin));
             const coldTeamRequests: string[] = [];
             coldPage.on('request', (request) => {
-              if (isRetiredTeamRequest(request))
+              if (isRetiredTeamRequest(request) || teamAccessSession(request))
                 coldTeamRequests.push(request.url());
             });
             const draftUrl = new URL(createdUrl);
@@ -12559,6 +12579,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ({ method, status }) =>
                 method === 'allrice-delegation/access' && status === 404,
             ),
+            JSON.stringify({
+              previousRoot: offRoot.nativeSessionId,
+              withdrawnEmployeeRoot: pendingB.nativeSessionId,
+            }),
           ).toEqual([staleTeamReceipt]);
           expect(errors).toEqual([]);
         } finally {
