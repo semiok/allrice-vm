@@ -712,8 +712,15 @@ it.skipIf(!cli)(
         const entry = wire.get(reference);
         wire.delete(reference);
         expect(entry).toBeDefined();
-        const tools = (body.tools ?? [])
-          .map(({ name }: { name: string }) => name)
+        expect(body.tools).toBeInstanceOf(Array);
+        const toolNames = body.tools.map(({ name }: { name: string }) => name);
+        expect(toolNames.length).toBeGreaterThan(0);
+        expect(
+          toolNames.filter((name: string) =>
+            /^(?:cua|computer(?:_use)?)(?:_|$)/.test(name),
+          ),
+        ).toEqual([]);
+        const tools = toolNames
           .filter((name: string) =>
             name.startsWith('mcp__allrice__vocational_'),
           )
@@ -2052,7 +2059,7 @@ it.skipIf(!cli)(
 );
 
 it.skipIf(!cli)(
-  'keeps the real rc.2 session controller at Ready under account profile restrictions',
+  'keeps the real RC.4 session controller at Ready under account profile restrictions',
   { tags: [tag], timeout: 30000 },
   async () => {
     const f = await setupNativeWebFixture(cli, roots, cleanup, undefined, {
@@ -2083,6 +2090,13 @@ it.skipIf(!cli)(
     expect(plugins).not.toContain(
       '@deepseek-ai/dsh-client-ui-settings-session-log',
     );
+    expect(
+      plugins.filter((id) =>
+        /(?:^|[/:-])(?:cua|computer-use|app-cast|frame-forwarding|action-cards|plugin-recommendations|creation-recommendations|entry-customization|plugin-package-inventory-deepseek)(?:$|[-/:])/.test(
+          id,
+        ),
+      ),
+    ).toEqual([]);
     const root = await f.owner.createRootFor(f.context, {}, signal);
     const sessions = await f.owner.readSessions(signal);
     if (!sessions.ok) throw Error('Account profile did not expose sessions');
