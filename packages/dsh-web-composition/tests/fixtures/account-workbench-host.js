@@ -211,8 +211,13 @@ export function apply(
         callId === 'fixture-schedule-call'
       ) {
         if (callId === 'fixture-schedule-call') {
-          const { items } = await ctx.schedule.list({ sessionId });
-          const task = items.find(({ title }) => title === '会话定时任务验收');
+          const { items } = await ctx.schedule.list();
+          const task = items.find(
+            ({ title, target }) =>
+              title === '会话定时任务验收' &&
+              target.kind === 'session' &&
+              target.sessionId === sessionId,
+          );
           if (!task) throw Error('The native schedule was not created');
           await publish('schedule-turn-task.json', task);
         }

@@ -195,6 +195,29 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               pageHistory: { ...pageHistory, rootBindingRef: randomUUID() },
             }),
           ).rejects.toMatchObject({ code: 'authorization_denied' });
+          const foreignDisclosure = {
+            sourceNativeSessionId: 'other-native-root',
+            proofs: [{ liveLoginIds: [login.id] }],
+            records: [[4, 0]] as [number, number][],
+          };
+          await expect(
+            publishDEntryAccountOutput(
+              {
+                ...publication,
+                modelDisclosure: foreignDisclosure,
+                pageHistory: {
+                  ...pageHistory,
+                  modelDisclosure: foreignDisclosure,
+                },
+              },
+              login.token,
+              AbortSignal.timeout(2000),
+              send,
+              db,
+            ),
+          ).rejects.toMatchObject({
+            issues: [expect.objectContaining({ path: ['pageHistory'] })],
+          });
           await revokeSession(login.token);
           await expect(publish()).rejects.toMatchObject({
             code: 'authentication_required',
