@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ToolSchema } from '@deepseek-ai/dsh-llm';
 import type SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
+import type { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 
 type Assembly = NonNullable<Parameters<SystemPrompt['assemble']>[0]>;
@@ -26,7 +26,10 @@ export function refreshAccountPromptToolStep(
   const declared = new Map(step.declarations.map((tool) => [tool.name, tool]));
   for (const definition of definitions)
     declared.set(definition.name, definition);
-  const refreshed = ToolStep.capture(
+  // Use the Agent's native class. This file runs on the retained work disk,
+  // outside the sealed CLI's package tree.
+  const NativeStep = step.constructor as typeof ToolStep;
+  const refreshed = NativeStep.capture(
     { getAll: () => [...declared.values()] },
     step.agent,
   );
