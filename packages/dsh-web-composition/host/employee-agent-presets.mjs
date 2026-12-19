@@ -1,6 +1,7 @@
-import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry';
+import { createRequire } from 'node:module';
+import { pathToFileURL } from 'node:url';
 
-/** @typedef {Parameters<AgentPresetRegistry['register']>[0]} Preset */
+/** @typedef {import('@deepseek-ai/dsh-agent-preset-registry').PresetDefinition} Preset */
 
 /**
  * @param {Preset['plugins']} plugins
@@ -20,13 +21,35 @@ function managedPlugins(plugins) {
     });
 }
 
-/** Apply the employee tool boundary before the native registry mounts presets. */
-export default class EmployeeAgentPresets extends AgentPresetRegistry {
-  /** @override @param {Preset} definition */
-  register(definition) {
-    return super.register({
-      ...definition,
-      plugins: managedPlugins(definition.plugins),
-    });
+export const inject = ['profileContext'];
+
+/**
+ * @param {import('@deepseek-ai/cordis').Context & { profileContext: import('@deepseek-ai/dsh-app-boot').ProfileContext }} ctx
+ * @param {{ default?: string, selectedDefault?: string }} config
+ */
+export async function apply(ctx, config) {
+  // Native scope identities belong to the Host's module instance, even when
+  // the employee profile resides in a separate pnpm installation.
+  const host = createRequire(ctx.profileContext.installAnchor);
+  const base = createRequire(
+    host.resolve('@deepseek-ai/dsh-base/package.json'),
+  );
+  const { default: AgentPresetRegistry } =
+    /** @type {typeof import('@deepseek-ai/dsh-agent-preset-registry')} */ (
+      await import(
+        pathToFileURL(base.resolve('@deepseek-ai/dsh-agent-preset-registry'))
+          .href
+      )
+    );
+
+  class EmployeeAgentPresets extends AgentPresetRegistry {
+    /** @override @param {Preset} definition */
+    register(definition) {
+      return super.register({
+        ...definition,
+        plugins: managedPlugins(definition.plugins),
+      });
+    }
   }
+  await ctx.plugin(EmployeeAgentPresets, config).await();
 }
