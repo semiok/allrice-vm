@@ -38,7 +38,6 @@ import {
   type WorkbenchQueryScope,
 } from '@allrice/ui/workbench';
 import {
-  IconPlusOutlineRegular,
   IconLinkOutlineRegular,
   IconEllipsisOutlineRegular,
   IconEditOutlineRegular,
@@ -46,6 +45,7 @@ import {
   IconDownloadOutlineRegular,
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives';
+import { WorkbenchInlineIcon } from '../../components/workbench-inline-icon';
 import {
   type MaterialsCatalogSchema,
   type EmployeePanelDataClient,
@@ -743,7 +743,7 @@ export function EnterpriseMaterialsPanel(props: {
     const reason = quoteUnavailable(r);
     return iconAction(
       '引用到对话',
-      <IconPlusOutlineRegular size={inList ? 15 : 16} />,
+      <WorkbenchInlineIcon icon="plus" size={inList ? 15 : 16} />,
       () => void quote(r),
       Boolean(reason),
       inList ? nativeFiles.tool : undefined,
@@ -930,7 +930,9 @@ export function EnterpriseMaterialsPanel(props: {
                           variant="outline"
                           size="sm"
                           className={files.detailActionButton}
-                          startIcon={<IconPlusOutlineRegular size={16} />}
+                          startIcon={
+                            <WorkbenchInlineIcon icon="plus" size={16} />
+                          }
                           aria-description={detailQuoteUnavailable}
                           disabled={Boolean(detailQuoteUnavailable)}
                           focusableWhenDisabled={Boolean(
