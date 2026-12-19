@@ -10964,6 +10964,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await expandComposerSidebar();
             await clickSidebarSession(/数据分析.*个工作/, turnRoot.threadId);
             await waitForFocusedRoot(turnRoot);
+            // The journal card can arrive before the independently authorized
+            // Schedule catalog. Wait for this exact task and root to be published.
+            await page.waitForFunction(
+              ({ id, sessionId }) =>
+                Reflect.get(
+                  document,
+                  Symbol.for('allrice.d-entry.schedule-directory'),
+                )?.directory.tasks.some(
+                  (task: { id: string; sessionId: string }) =>
+                    task.id === id && task.sessionId === sessionId,
+                ) === true,
+              { id: nativeTask.id, sessionId: turnRoot.nativeSessionId },
+              { timeout: 7000 },
+            );
             const card = page
               .locator('[data-tool="schedule_create"]')
               .filter({ hasText: turnTitle });
@@ -10971,15 +10985,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               name: '打开任务详情：' + turnTitle,
             });
             await detail.click();
-            const title = page.getByRole('textbox', { name: '自动化任务名称' });
-            await title.waitFor();
-            expect(await title.inputValue()).toBe(turnTitle);
+            const taskPane = page.getByRole('complementary', {
+              name: '任务详情',
+              exact: true,
+            });
+            await taskPane
+              .getByRole('heading', { name: turnTitle, exact: true })
+              .waitFor();
             await page.evaluate(() =>
               window.__a6Observed!.closeForegroundTabs(),
             );
             await backToSaved();
             await card.waitFor({ state: 'hidden' });
-            expect(await title.count()).toBe(0);
+            expect(await taskPane.count()).toBe(0);
           } finally {
             scheduledTasks = [];
             emitScheduleChange();
