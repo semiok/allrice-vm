@@ -1235,16 +1235,12 @@ export async function setupNativeWebFixture(
             /cannot get required service "(?:tools|systemPrompt)" in inactive context|Account Goal startup flag does not match the fixture/,
           );
           if (startupFailure) diagnostics.add(startupFailure[0]);
-          if (!report) return;
-          const start = visible.indexOf('Native web auth publication failed');
-          if (start < 0) return;
-          const message = visible.slice(start);
-          const safe =
-            !visible.includes(root) &&
-            /^Native web auth publication failed \[(readiness|workspace|mux|artifact)\/(FAILED|E[A-Z]+)\]$/.test(
-              message,
-            );
-          report(safe ? message : '<invalid auth diagnostic>');
+          if (!visible.includes('Native web auth publication failed')) return;
+          const safe = visible.match(
+            /^Native web auth publication failed \[(readiness|model|workspace|mux|artifact)\/(FAILED|E[A-Z]+)\]$/,
+          );
+          if (safe) diagnostics.add(safe[0]);
+          report?.(safe?.[0] ?? '<invalid auth diagnostic>');
         });
       }
       if (child.stdout && captureStartup) {
