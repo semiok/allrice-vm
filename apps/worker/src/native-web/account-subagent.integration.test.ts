@@ -368,6 +368,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         rootCalls: 0,
         childCalls: 0,
         listId: '',
+        childListId: ToolCallId(randomUUID()),
         childRelayed: deferred(),
         finishChild: deferred(),
         result: deferred<number>(),
@@ -982,13 +983,25 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       message: '热重装子级中继：4',
                     }),
                   ];
-                } else {
-                  expect(phase.childCalls).toBe(2);
+                } else if (phase.childCalls === 2) {
                   expect(messages).toContain('热重装子级中继：4');
                   phase.childRelayed.resolve();
                   await waitForPromptFact(
                     phase.finishChild.promise,
                     AbortSignal.any([active, AbortSignal.timeout(15_000)]),
+                  );
+                  // The RC.4 settlement omits a repeat answer when a relay
+                  // was the last tool action. Follow the progress relay with
+                  // a real catalog check before returning the final result.
+                  chunks = [toolCall('list_agents', {}, phase.childListId)];
+                } else {
+                  expect(phase.childCalls).toBe(3);
+                  expect(input.messages).toContainEqual(
+                    expect.objectContaining({
+                      role: 'tool',
+                      toolCallId: phase.childListId,
+                      isError: false,
+                    }),
                   );
                   chunks = [
                     { type: 'text-delta', index: 0, text: '热重装子级完成：4' },
@@ -1850,7 +1863,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const restoredChild = childCalls.filter(
         ({ native }) => native.sessionId === reinstallation.childId,
       );
-      expect(restoredChild).toHaveLength(2);
+      expect(restoredChild).toHaveLength(3);
       expect(
         await db`select origin->'source' source from allrice_d_entry_business_run_origins
           where run_id=${restoredChild[0]!.execution.runId}`,

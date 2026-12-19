@@ -30,6 +30,7 @@ import {
   skillContentDigest,
   skillHistoryRecord,
   skillHistorySource,
+  skillScheduleCatalogDigest,
 } from './skill-history.js';
 import { installSkillLoadGuard } from './skill-load.js';
 import { accountEmployeeToolUnavailable } from './native-proof.js';
@@ -984,16 +985,24 @@ it('checks catalog disclosures and standalone resources without discarding nativ
       isError: false,
       content: [{ type: 'text', text: 'Current schedule details.' }],
     });
+    const dispatch = session.append('tool/call', {
+      turn: 2,
+      step: 1,
+      callId: scheduleListCall,
+      name: 'schedule_list',
+      arguments: '{}',
+    });
     appendPluginRecord(session, skillHistoryRecord, {
       version: 1,
       phase: 'catalog',
       callId: scheduleListCall,
-      digest: skillContentDigest(scheduleResult.content),
+      digest: skillScheduleCatalogDigest(session.id, scheduleResult.content),
+      replaySession: session.id,
     });
     session.append(
       'tool/result',
       { message: scheduleResult, turn: 2, step: 1 },
-      { surfaceOp: 'append' },
+      { surfaceOp: 'append', sourceEventSeqs: [dispatch.seq] },
     );
     session.append('step/end', { turn: 2, step: 1 });
     session.append('step/start', { turn: 2, step: 2 });
