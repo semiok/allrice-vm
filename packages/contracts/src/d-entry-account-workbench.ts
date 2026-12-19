@@ -334,6 +334,52 @@ export const accountPresentationMutationArgs = z.discriminatedUnion('ns', [
   }),
 ]);
 
+type ProfileGraph = z.infer<typeof DEntryProfileGraphSchema>;
+
+const nativePresentationNamespaces: Readonly<Record<string, string>> = {
+  '@deepseek-ai/dsh-client-ui-theme': 'ui-theme',
+  '@deepseek-ai/dsh-client-ui-chat': 'ui-chat',
+  '@deepseek-ai/dsh-client-ui-conversation': 'ui-conversation',
+  '@deepseek-ai/dsh-client-ui-settings': 'ui-settings',
+};
+
+/** Retain every code, routing, and configuration value outside the admitted
+ * presentation fields. Retained steer may be read; the Page only writes queue. */
+export function dEntryProfileArtifactEntry(
+  entry: ProfileGraph['entries'][number],
+): ProfileGraph['entries'][number] {
+  if (!entry.config || !Object.hasOwn(nativePresentationNamespaces, entry.id)) {
+    return entry;
+  }
+  const { config, ...metadata } = entry;
+  const ns = nativePresentationNamespaces[entry.id];
+  const artifactConfig = Object.fromEntries(
+    Object.entries(config).filter(
+      ([field, value]) =>
+        !(
+          ns === 'ui-conversation' &&
+          field === 'busyEnter' &&
+          value === 'steer'
+        ) &&
+        !accountPresentationMutationArgs.safeParse({
+          ns,
+          ops: [{ op: 'set', path: [field], value }],
+        }).success,
+    ),
+  );
+  return Object.keys(artifactConfig).length
+    ? { ...metadata, config: artifactConfig }
+    : metadata;
+}
+
+export function dEntryProfileArtifactGraph({
+  entries,
+  release,
+  batches,
+}: ProfileGraph) {
+  return { entries: entries.map(dEntryProfileArtifactEntry), release, batches };
+}
+
 export const accountPromptPendingSchema = z.strictObject({
   taskId: UuidSchema.optional(),
   requestId: z.string().min(1).max(256),

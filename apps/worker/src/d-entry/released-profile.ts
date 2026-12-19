@@ -14,6 +14,8 @@ import {
   DSH_INSTALLED_DISTRIBUTION,
   DEntryProfileGraphSchema,
   DEntryProfileInjectionSchema,
+  dEntryProfileArtifactEntry,
+  dEntryProfileArtifactGraph,
 } from '@allrice/contracts';
 import {
   DataAccessError,
@@ -421,13 +423,9 @@ async function verifyReleaseBytes(
 
 const parserModule = '@deepseek-ai/dsh-client-modules';
 
-function topology({
-  id,
-  inject,
-  immediately,
-  external,
-  config,
-}: Graph['entries'][number]) {
+function topology(entry: Graph['entries'][number]) {
+  const { id, inject, immediately, external, config } =
+    dEntryProfileArtifactEntry(entry);
   return { id, inject, immediately, external, config };
 }
 
@@ -760,7 +758,16 @@ export async function holdReleasedProfile(
       await source.readImmutableGraph(current),
     );
     current.throwIfAborted();
-    if (!isDeepStrictEqual(actual, graph)) throw new DEntryNativeUnavailable();
+    if (isDeepStrictEqual(actual, graph)) return;
+    assertNativeGraph(actual, sealedGraph);
+    if (
+      !isDeepStrictEqual(
+        dEntryProfileArtifactGraph(actual),
+        dEntryProfileArtifactGraph(graph),
+      )
+    ) {
+      throw new DEntryNativeUnavailable();
+    }
   }
   function assertCurrent(caller: AbortSignal) {
     return withLinkedAbortSignal([...sources, caller], assertGraph);

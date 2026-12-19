@@ -167,6 +167,7 @@ it.each([false, true])(
       await expect(change('ui-theme')).resolves.toMatchObject({
         value: { ns: 'ui-theme', value: { preference: 'light' } },
       });
+      await profile.assertCurrent(signal);
       await expect(change('agent-preset-registry')).rejects.toThrow();
     } finally {
       await native.close();
@@ -891,10 +892,16 @@ it(
                 const agent = resumed.agent;
                 const session = agent.session;
                 const restored = effective(session);
-                const invoke = args => agent.ctx.tools.execute({
-                  name: 'bash', arguments: args, agent,
-                  callId: randomUUID(), signal: AbortSignal.timeout(10_000),
-                });
+                const invoke = async args => {
+                  const id = randomUUID();
+                  const batch = await agent.ctx.tools.execute({
+                    agent, signal: AbortSignal.timeout(10_000),
+                    calls: [{ type: 'tool-call', id, name: 'bash', arguments: JSON.stringify(args) }],
+                  });
+                  if (batch.results.length !== 1 || batch.results[0].callId !== id)
+                    throw Error('Missing exact Bash tool receipt');
+                  return batch.results[0].result;
+                };
                 session.append('turn/start', { turn: 1 });
                 const normal = await invoke({ command: "printf '%s' ok > inside" });
                 const normalAsks = take(session, 'approval/asked').length;

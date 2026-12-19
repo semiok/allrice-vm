@@ -1474,17 +1474,30 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }),
             `Root model calls: ${rootTools.length}, registered children: ${children.size}, child model calls: ${childCalls.length}`,
           ).resolves.toBe(expected.value);
-        if (terminalReason !== 'aborted' && (!expected || expected.persisted))
-          await Promise.race([
-            expect.poll(readTurn, { timeout: 8_000 }).toMatchObject({
-              reason: { kind: terminalReason },
-              reply:
-                terminalReason === 'completed'
-                  ? (expected?.persisted?.reply ?? ordinaryReply)
-                  : null,
-            }),
-            error.promise,
-          ]);
+        if (terminalReason !== 'aborted' && (!expected || expected.persisted)) {
+          try {
+            await Promise.race([
+              expect.poll(readTurn, { timeout: 8_000 }).toMatchObject({
+                reason: { kind: terminalReason },
+                reply:
+                  terminalReason === 'completed'
+                    ? (expected?.persisted?.reply ?? ordinaryReply)
+                    : null,
+              }),
+              error.promise,
+            ]);
+          } catch (cause) {
+            const journal = await readControl(
+              'fixture-subagent-turn',
+              { id, inspect: true },
+              signal,
+            );
+            throw new Error(
+              `Missing turn result for ${ack.messageId}: ${JSON.stringify(journal)}`,
+              { cause },
+            );
+          }
+        }
         expect(
           rootTools.length > rootRequests,
           JSON.stringify({

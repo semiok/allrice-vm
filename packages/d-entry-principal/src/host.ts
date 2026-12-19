@@ -1,6 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises';
 import { randomUUID } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import {
   PrincipalSkillClient,
   installPrincipalSkillProvider,
@@ -45,6 +46,8 @@ import { TYPERT, TYPERT_REMOTE } from '#principal-artifacts';
 import {
   dEntryScopedUnaryEndpoints,
   DEntryModelDisclosureSchema,
+  DEntryProfileGraphSchema,
+  dEntryProfileArtifactGraph,
   dEntryProjectionChanges,
   UuidSchema,
   dEntryMemberCancelRecord,
@@ -1590,6 +1593,7 @@ class PrincipalService extends TypertRemoteService {
   ) {
     if (this.stopped || this.graphObserver) throw closed();
     let retiring: Promise<void> | undefined;
+    let visibleGraph: ReturnType<typeof source.graph> | undefined;
     const graphClosures = new Set<Promise<void>>();
     const observer = {
       ready: false,
@@ -1630,6 +1634,22 @@ class PrincipalService extends TypertRemoteService {
         void observer.close().catch(() => {});
         return;
       }
+      const previous = visibleGraph;
+      visibleGraph = source.graph();
+      if (previous && previous.rev !== visibleGraph.rev) {
+        const before = DEntryProfileGraphSchema.safeParse(previous);
+        const after = DEntryProfileGraphSchema.safeParse(visibleGraph);
+        if (
+          before.success &&
+          after.success &&
+          isDeepStrictEqual(
+            dEntryProfileArtifactGraph(before.data),
+            dEntryProfileArtifactGraph(after.data),
+          )
+        ) {
+          return;
+        }
+      }
       const fenced = this.closeScopes();
       graphClosures.add(fenced);
       void fenced.then(
@@ -1656,6 +1676,7 @@ class PrincipalService extends TypertRemoteService {
       assertObserver();
       await owner?.publish();
       assertObserver();
+      visibleGraph = source.graph();
       observer.ready = true;
     });
     return { ready, close: observer.close };

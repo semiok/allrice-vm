@@ -761,6 +761,11 @@ export async function setupNativeWebFixture(
                  if (${isolated.accountSubagentControl === true} && body.command === 'fixture-subagent-turn') {
                    const journal = await readNativeDelegationJournal(ctx, id, signal);
                    const events = journal.events.slice(journal.inheritedEventCount);
+                   if (body.args.inspect === true) return Response.json({ value: events.slice(-18).map(event => ({
+                     type: event.type, seq: event.seq,
+                     ...(event.type === 'turn/end' && { reason: event.data.reason }),
+                     ...(event.type === 'user/message' && { id: event.data.id, source: event.data.source.kind }),
+                   })) });
                    const anchor = events.findIndex(event =>
                      body.args.toolCallId
                        ? event.type === 'tool/result' && event.data.message.toolCallId === body.args.toolCallId &&

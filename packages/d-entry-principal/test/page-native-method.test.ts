@@ -1,3 +1,4 @@
+import { dEntryProfileArtifactEntry } from '@allrice/contracts';
 import type { InvocationDescriptor } from '@deepseek-ai/dsh-typert-protocol';
 import { expect, it } from 'vitest';
 import { z } from 'zod';
@@ -243,6 +244,40 @@ it('admits audited presentation mutations without opening other settings writes'
       new Set(),
     ),
   ).toThrow('此操作由平台管理');
+});
+
+it('retains every code identity and unadmitted config value in profile attestation', () => {
+  const entry = {
+    id: '@deepseek-ai/dsh-client-ui-theme',
+    url: 'plugins/??@deepseek-ai/dsh-client-ui-theme/client.js&rev=4dcde001',
+    rev: '4dcde001',
+    config: { fontSize: 15, exportedTenantSettings: true },
+  };
+  const compare = dEntryProfileArtifactEntry(entry);
+  expect(compare).toEqual({
+    ...entry,
+    config: { exportedTenantSettings: true },
+  });
+  expect(
+    dEntryProfileArtifactEntry({
+      ...entry,
+      config: { ...entry.config, fontSize: 18 },
+    }),
+  ).toEqual(compare);
+  expect(
+    dEntryProfileArtifactEntry({
+      ...entry,
+      config: { ...entry.config, fontSize: 100 },
+    }),
+  ).not.toEqual(compare);
+  expect(dEntryProfileArtifactEntry({ ...entry, rev: '6d01e721' })).not.toEqual(
+    compare,
+  );
+  const unknown = {
+    ...entry,
+    id: '@deepseek-ai/dsh-client-ui-settings-agent-loop',
+  };
+  expect(dEntryProfileArtifactEntry(unknown)).toEqual(unknown);
 });
 
 it('keeps sensitive Host effects and file preview unavailable even when registered', () => {

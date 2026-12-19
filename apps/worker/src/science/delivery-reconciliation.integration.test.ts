@@ -51,8 +51,11 @@ import {
 } from '@allrice/database';
 import * as database from '@allrice/database';
 import { Context } from '@deepseek-ai/cordis';
-import type { Agent } from '@deepseek-ai/dsh-agent';
+import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
+import SessionProjections from '@deepseek-ai/dsh-session-projection';
+import SessionStore from '@deepseek-ai/dsh-session-store';
 import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
@@ -994,6 +997,7 @@ suite(
 
     async function seedAccountHostFixture(options: {
       readonly enableMaterialsPack: boolean;
+      readonly acceptedCursor?: number;
     }) {
       const { db } = fixture;
       const signal = new AbortController().signal;
@@ -1148,7 +1152,7 @@ suite(
       expect(claim?.id).toBe(taskId);
       const armed = (await queue.arm(key, claim!, 'dispatch'))!;
       const messageId = armed.attempt!.attemptId;
-      const acceptedCursor = SessionSeq(7);
+      const acceptedCursor = SessionSeq(options.acceptedCursor ?? 7);
       expect(
         await queue.accepted(key, armed, {
           receiptId: randomUUID(),
@@ -1700,6 +1704,7 @@ suite(
 
         const env = await seedAccountHostFixture({
           enableMaterialsPack: true,
+          acceptedCursor: 0,
         });
         const guestCwd = process.platform === 'linux' ? deliveryRoot : env.cwd;
         const fakeGuestPath = join(guestCwd, 'fake-doi-report.md');
@@ -1716,31 +1721,53 @@ suite(
         expect(sessionRow?.d_entry_native_root).toBeNull();
 
         const ctx = new Context();
+        await ctx.plugin(SessionStore).await();
+        await ctx.plugin(SessionData).await();
+        await ctx.plugin(SessionProjections).await();
+        await ctx.plugin(AgentRegistry).await();
         await ctx.plugin(SystemPrompt, {});
         await ctx.plugin(ToolRuntime, {});
         await ctx.plugin(NativeToolRegistry, {});
-        ctx.provide('sessionProjections', {
-          register: () => () => {},
-          stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
-        } as unknown as Context['sessionProjections']);
         await ctx.plugin(SkillRegistry, {});
 
         const lifetime = new AbortController();
         const sessionRevoked = new AbortController();
         const appended: Array<{ type: string; data: unknown }> = [];
-        const session = {
-          id: env.address.nativeSessionId as SessionId,
-          seq: env.acceptedCursor,
-          header: { id: env.address.nativeSessionId, cwd: guestCwd },
-          append: vi.fn((type: string, data: unknown) => {
-            appended.push({ type, data });
-          }),
-        };
+        const data = await ctx.sessionData.create(
+          env.address.nativeSessionId as SessionId,
+          { cwd: guestCwd },
+        );
+        const session = ctx.sessions.prepare(data, { mode: 'create' });
+        ctx.effect(() => {
+          const detach = ctx.sessions.enter(session);
+          ctx.sessions.announce(session);
+          return async () => {
+            detach();
+            await data.close();
+          };
+        });
+        session.append('turn/start', { turn: 1 });
+        expect(ctx.agents.turnBoundaryOf(session).openTurnStartSeq).toBe(
+          env.acceptedCursor,
+        );
         const agent = {
           id: env.address.nativeSessionId as SessionId,
           options: {},
+          ctx,
           session,
         } as unknown as Agent;
+        ctx.effect(() => ctx.agents.enter(agent));
+        ctx.on(
+          'session/event',
+          (subject, event) => {
+            if (
+              subject.id === session.id &&
+              event.type === 'deliverables/presented'
+            )
+              appended.push({ type: event.type, data: event.data });
+          },
+          { global: true },
+        );
 
         ctx.provide('shellEnv', { collect: () => ({}) });
         ctx.provide('workingDirectory', {
@@ -1753,14 +1780,6 @@ suite(
           ask: vi.fn(),
           askTimed: vi.fn(),
         } as unknown as Context['userQuestions']);
-        ctx.provide(
-          'agents',
-          new Map([[session.id, agent]]) as unknown as Context['agents'],
-        );
-        ctx.provide(
-          'sessions',
-          new Map([[session.id, session]]) as unknown as never,
-        );
         ctx.provide('fs', {
           lstat: async (p: string) => {
             const s = await stat(toDiskPath(p), { bigint: true }).catch(
@@ -1847,8 +1866,7 @@ suite(
           ) => {
             // observeNativeDeliveries computes cursor = session.seq - 1 on
             // agent/assistant-stream start, and requires assistant.seq < callSequence.
-            const assistantSeq = env.acceptedCursor + 1;
-            session.seq = assistantSeq;
+            const assistantSeq = session.seq;
             emitEvent('agent/assistant-stream', {
               agent,
               frame: { type: 'start', step, turn: 1, attemptId: env.attemptId },
