@@ -2089,6 +2089,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       async readScheduleDelivery() {
         return undefined;
       },
+      async readScheduleDeliveries() {
+        return new Map();
+      },
       async readManagedModelImageFor() {
         throw Error('No fixture image');
       },
@@ -16650,9 +16653,17 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             return () => !pendingEdit && scheduleRevision === seen;
           },
           async readScheduleDelivery() {
+            return savedDelivery;
+          },
+          async readScheduleDeliveries() {
             historyReads += 1;
             await waitForHistory?.();
-            return savedDelivery;
+            return new Map(
+              native.scheduleIds.map((id) => [
+                JSON.stringify([id, savedDelivery.messageId]),
+                savedDelivery,
+              ]),
+            );
           },
           async readManagedModelImageFor() {
             throw Error('No image in the fixture');
@@ -17162,6 +17173,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           async readScheduleDelivery() {
             return undefined;
           },
+          async readScheduleDeliveries() {
+            return new Map();
+          },
           async readManagedModelImageFor() {
             throw Error('No image in the fixture');
           },
@@ -17430,6 +17444,23 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               ...scaleSchedule.catalog[0]!.lastDelivery!,
               prompt: scaleSchedule.catalog[0]!.prompt,
             };
+          },
+          async readScheduleDeliveries() {
+            return new Map(
+              scaleSchedule.catalog.flatMap((record) =>
+                record.lastDelivery
+                  ? [
+                      [
+                        JSON.stringify([
+                          record.id,
+                          record.lastDelivery.messageId,
+                        ]),
+                        { ...record.lastDelivery, prompt: record.prompt },
+                      ],
+                    ]
+                  : [],
+              ),
+            );
           },
           async readManagedModelImageFor() {
             throw Error('No image in scale fixture');
@@ -24954,6 +24985,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       async readScheduleDelivery() {
         return undefined;
       },
+      async readScheduleDeliveries() {
+        return new Map();
+      },
       async readManagedModelImageFor() {
         throw Error('unused');
       },
@@ -27459,6 +27493,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
       async readScheduleDelivery() {
         return undefined;
+      },
+      async readScheduleDeliveries() {
+        return new Map();
       },
       async readManagedModelImageFor() {
         throw Error('No fixture image');
