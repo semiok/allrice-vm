@@ -305,7 +305,7 @@ it.each([false, true])(
     await child.whenIdle();
     await h.wait();
     const calls = h.calls.length;
-    const create = vi.spyOn(h.ctx.sessions, 'create');
+    const create = vi.spyOn(h.ctx.sessionData, 'create');
     const ensure = vi.spyOn(h.server, 'ensureRoot');
     const before = child.session.snapshotEvents();
     expect((await query(h, h.root.id, liveOnly)).descendants[0]).toMatchObject({

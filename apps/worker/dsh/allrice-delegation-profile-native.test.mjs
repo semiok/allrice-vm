@@ -45,7 +45,7 @@ it('the sealed production composition exposes all five tools and uses native chi
         }
         if (childCalls === 2)
           return call('send_message', {
-            agent_id: h.root.id,
+            agent: 'lead',
             message: '子级已原生续接',
           });
         return text('子级最终结果');
@@ -54,16 +54,17 @@ it('the sealed production composition exposes all five tools and uses native chi
       if (rootCalls === 1)
         return call('subagent', {
           description: '控制验收',
+          name: 'audit-child',
           prompt: '完成独立核对',
         });
       if (rootCalls === 2) return call('list_agents', {});
       if (rootCalls === 3) {
         await entered.promise;
-        return call('interrupt_agent', { agent_id: childId });
+        return call('interrupt_agent', { agent: 'audit-child' });
       }
       if (rootCalls === 4)
         return call('send_message', {
-          agent_id: childId,
+          agent: 'audit-child',
           message: '请继续并回父级',
         });
       return text('已汇总结果');

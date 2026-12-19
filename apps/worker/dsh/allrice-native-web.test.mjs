@@ -1,5 +1,9 @@
 /* global AbortController */
 import { Context } from '@deepseek-ai/cordis';
+import AgentRegistry from '@deepseek-ai/dsh-agent';
+import AgentLoop from '@deepseek-ai/dsh-agent-loop';
+import LlmRuntime from '@deepseek-ai/dsh-llm';
+import SessionStore from '@deepseek-ai/dsh-session-store';
 import Web from '@deepseek-ai/dsh-web';
 import * as Timeout from '@deepseek-ai/dsh-tool-call-timeout-policy';
 import * as NativeWeb from '@deepseek-ai/dsh-tool-web';
@@ -20,16 +24,27 @@ afterEach(async () => {
   vi.useRealTimers();
   for (const ctx of contexts.splice(0)) await ctx.fiber.dispose();
 });
-async function fixture(broker, enabled = ['web.search', 'web.fetch']) {
+async function webRuntime() {
   const ctx = new Context();
   contexts.push(ctx);
   await loadFixtureToolRuntime(ctx);
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(AgentRegistry).await();
+  await ctx.plugin(LlmRuntime).await();
+  await ctx.plugin(AgentLoop, {}).await();
   await ctx.plugin(Web, {}).await();
   await ctx.plugin(Timeout).await();
+  return ctx;
+}
+
+async function fixture(broker, enabled = ['web.search', 'web.fetch']) {
+  const ctx = await webRuntime();
   installNativeWeb(ctx, broker)(new Set(enabled));
+  const root = (await ctx.agents.create({ sessionId: 'root' })).agent;
   return {
     ctx,
-    call: (
+    root,
+    call: async (
       name,
       args,
       id = 'call',
@@ -40,10 +55,27 @@ async function fixture(broker, enabled = ['web.search', 'web.fetch']) {
         name,
         arguments: args,
         callId: id,
-        agent: { id: agent },
+        agent:
+          ctx.agents.get(agent) ??
+          (await ctx.agents.create({ sessionId: agent })).agent,
         signal,
       }),
   };
+}
+
+async function upstreamFixture(config) {
+  const ctx = await webRuntime();
+  const provider = { id: 'local-test', available: () => true };
+  const unexpected = () => {
+    throw Error('Upstream schema comparison made a network request');
+  };
+  ctx.web.registerSearchProvider({ ...provider, search: unexpected });
+  ctx.web.registerFetchProvider({ ...provider, fetch: unexpected });
+  await ctx
+    .plugin(NativeWeb, { ...config, fetchMaxOutputChars: 12000 })
+    .await();
+  const root = (await ctx.agents.create({ sessionId: 'root' })).agent;
+  return ctx.systemPrompt.assemble({ scope: root, agent: root });
 }
 const text = (result) =>
   result.content
@@ -57,32 +89,24 @@ const reply = (value) => ({
 
 it('uses upstream schemas, guidance and budgets; only the frozen tools are registered', async () => {
   const f = await fixture(vi.fn(), ['web.fetch']);
-  const upstream = new Context();
-  contexts.push(upstream);
-  await loadFixtureToolRuntime(upstream);
-  await upstream.plugin(Web, {});
-  await upstream.plugin(NativeWeb, {
-    search: false,
-    fetchMaxOutputChars: 12000,
+  const upstream = await upstreamFixture({ search: false });
+  const actual = await f.ctx.systemPrompt.assemble({
+    scope: f.root,
+    agent: f.root,
   });
-  expect((await f.ctx.systemPrompt.assemble()).tools).toEqual(
-    (await upstream.systemPrompt.assemble()).tools,
-  );
-  expect(f.ctx.tools.get('web_fetch').timeoutMs).toBe(30000);
-  expect(f.ctx.tools.get('web_search')).toBeUndefined();
+  expect(actual.tools).toEqual(upstream.tools);
+  expect(f.ctx.tools.get('web_fetch', f.root).timeoutMs).toBe(30000);
+  expect(f.ctx.tools.get('web_search', f.root)).toBeUndefined();
 });
 
 it('assembles visible native web tools and guidance after Skill dedup', async () => {
   const broker = vi.fn();
   const f = await fixture(broker);
-  const upstream = new Context();
-  contexts.push(upstream);
-  await loadFixtureToolRuntime(upstream);
-  await upstream.plugin(Web, {});
-  await upstream.plugin(Timeout);
-  await upstream.plugin(NativeWeb, { fetchMaxOutputChars: 12000 });
-  const actual = await f.ctx.systemPrompt.assemble();
-  const expected = await upstream.systemPrompt.assemble();
+  const actual = await f.ctx.systemPrompt.assemble({
+    scope: f.root,
+    agent: f.root,
+  });
+  const expected = await upstreamFixture({});
   expect(actual.tools.map((tool) => tool.name).sort()).toEqual([
     'web_fetch',
     'web_search',
@@ -123,7 +147,7 @@ it('keeps >12k search summaries/snippets intact; native count cap and renderer o
     nativeSessionId: 'root',
     toolCallId: 'call:0',
     name: 'web.search',
-    arguments: { query: 'query', maxResults: 8 },
+    arguments: { query: 'query', maxResults: NativeWeb.WEB_SEARCH_MAX_RESULTS },
   });
 });
 

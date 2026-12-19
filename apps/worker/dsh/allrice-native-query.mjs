@@ -14,7 +14,10 @@ import {
   NativeSubagentSummarySchema,
   nativeChildViewLimits as limits,
 } from '@allrice/contracts/native-runtime';
-import { visibleNativeText } from './allrice-native-display.mjs';
+import {
+  readNativeChildTask,
+  visibleNativeText,
+} from './allrice-native-display.mjs';
 import './allrice-dsh-inputs.mjs';
 import './allrice-dsh-waits.mjs';
 
@@ -234,18 +237,7 @@ export async function readNativeSubagentSummary(
           agent?.session === session
             ? agent.status
             : undefined;
-        // RC.4 prefixes the initial task with native sender attribution.
-        // Require that exact creator and only use the child's initial input.
-        const initial = own.find((e) => e.type === 'user/message')?.data;
-        const sender = initial?.source;
-        const task =
-          sender?.kind === 'agent-message' &&
-          sender.form === 'relay' &&
-          sender.senderSessionId === row.parentId
-            ? initial.content[1]
-            : sender?.kind === 'user' && sender.rpcId === undefined
-              ? initial.content[0]
-              : undefined;
+        const task = readNativeChildTask(own, row.parentId);
         const summary = {
           kind: 'child',
           id: row.id,
@@ -257,7 +249,7 @@ export async function readNativeSubagentSummary(
           running:
             status === 'running' ? true : status === 'idle' ? false : null,
           title: foldSessionTitle(own)?.title,
-          task: task?.type === 'text' ? task.text : undefined,
+          task: task?.text,
           activity: root.source === 'live' ? row.activity : 'unknown',
           observation: cut(child),
           timing: values.subagentTiming,
