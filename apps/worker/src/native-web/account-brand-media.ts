@@ -299,7 +299,7 @@ export function createAccountBrandMedia(
   }
 
   function mountWriter(agent: Agent) {
-    if (!writeTool || !isAiRoot(agent) || writers.has(agent)) return false;
+    if (!writeTool || writers.has(agent)) return false;
     const tools = agent.ctx.get('tools');
     if (!tools || ctx.tools.get(writeTool.name, agent))
       throw accountBrandMediaUnavailable('tool-registration');
@@ -328,6 +328,24 @@ export function createAccountBrandMedia(
     writers.set(agent, definition);
     return true;
   }
+
+  // The native loop freezes tool identities immediately after claiming an
+  // input. Stage definitions for the root; only a checked grant selects a
+  // declaration, skill listing, or executable capability for this step.
+  ctx.on(
+    'agent/inbox/claimed',
+    ({ agent, message }) => {
+      if (
+        agent.session.header.parentSession !== undefined ||
+        message.source?.kind !== 'user'
+      )
+        return;
+      const kind = authority.rootKind?.(agent);
+      if (kind !== 'brand-media') mount(agent);
+      if (kind === 'brand-media' || kind === 'unconfirmed') mountWriter(agent);
+    },
+    { global: true },
+  );
 
   return {
     isAiRoot,

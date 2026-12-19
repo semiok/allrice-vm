@@ -1,3 +1,4 @@
+import { provideFixtureSessionQuery } from '../../test/native-session.fixture.js';
 import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -50,7 +51,7 @@ import ToolRuntime, {
   type ToolDefinition,
 } from '@deepseek-ai/dsh-tools';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { TeamService } from '@deepseek-ai/dsh-agent-team';
+import type { TeamService, TeamTaskView } from '@deepseek-ai/dsh-agent-team';
 import Storage from '@deepseek-ai/dsh-storage';
 import * as domainPlugin from '@deepseek-ai/dsh-storage-domain';
 import { z } from 'zod';
@@ -236,11 +237,18 @@ function teamFixture(admittedTurns?: true) {
   const live = new Set([a, b, sibling]);
   const views: TeamService[] = [];
   const scopes: Context[] = [];
-  ctx.provide('agents', { list: () => [...live] });
+  const findAgent = (id: SessionId) =>
+    [...live].find((agent) => agent.id === id);
+  const rootOf = vi.fn((agent: Agent) => {
+    if (findAgent(agent.id) !== agent) throw Error('Unowned fixture agent');
+    return agent;
+  });
+  ctx.provide('agents', { get: findAgent, list: () => [...live] });
+  ctx.provide('subagents', { rootOf });
   const byAgent = new Map<Agent, object>();
   ctx.provide('tools', {
     get: (name: string, agent: Agent) =>
-      name === 'spawn_teammate' ? byAgent.get(agent) : undefined,
+      name === 'team_task_create' ? byAgent.get(agent) : undefined,
   });
   const finish = vi.fn(async () => {});
   const assertExecution = vi.fn(
@@ -249,23 +257,38 @@ function teamFixture(admittedTurns?: true) {
       finish,
     }),
   );
-  const spawnTeammate = vi.fn(async () => ({ member: 'spawned' }));
-  const sendMessage = vi.fn(async () => ({ messageId: 'native-receipt' }));
-  const tryMembership = vi.fn((agent: Agent) =>
-    live.has(agent) ? { root: agent, role: 'lead' } : undefined,
-  );
-  ctx.provide('agentTeams', {
-    tryMembership,
-    spawnTeammate,
-    sendMessage,
-    listMembers: () => [{ id: 'child', name: 'child' }],
-    waitForChange(_agent: Agent, _timeout: number, signal: AbortSignal) {
-      return new Promise((_, reject) => {
-        signal.addEventListener('abort', () => reject(signal.reason), {
-          once: true,
-        });
+  const task: TeamTaskView = {
+    id: randomUUID() as TeamTaskView['id'],
+    revision: 1,
+    subject: 'Fixture task',
+    description: 'Fixture detail',
+    status: 'pending',
+    blockedBy: [],
+    writeScopes: [],
+    ready: true,
+    writeScopeWarnings: [],
+  };
+  const createTask = vi.fn<TeamService['createTask']>(async () => task);
+  const updateTask = vi.fn<TeamService['updateTask']>(async () => task);
+  const waitForAbort: TeamService['updateTask'] = async (
+    _agent,
+    _request,
+    signal,
+  ) => {
+    if (!signal) throw Error('Missing scoped Team signal');
+    signal.throwIfAborted();
+    return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), {
+        once: true,
       });
-    },
+    });
+  };
+  ctx.provide('agentTeams', {
+    isEnabled: (agent: Agent) => live.has(agent),
+    async setEnabled() {},
+    createTask,
+    updateTask,
+    listTasks: () => [task],
   });
   function control(owner: Context) {
     const records = new Map<
@@ -304,7 +327,7 @@ function teamFixture(admittedTurns?: true) {
           scopes.push(scope);
           const registered = new Map<Agent, object>();
           for (const agent of live) {
-            if (!scope.agentTeams.tryMembership(agent)) continue;
+            if (!scope.agentTeams.isEnabled(agent)) continue;
             const definition = {};
             registered.set(agent, definition);
             byAgent.set(agent, definition);
@@ -338,19 +361,8 @@ function teamFixture(admittedTurns?: true) {
       },
     );
     const signals = {
-      spawn: {
-        name: 'child',
-        description: 'Fixture',
-        prompt: [],
-        provider: 'spawn',
-        context: 'fresh' as const,
-        signal: new AbortController().signal,
-      },
-      relay: {
-        target: 'child',
-        content: [],
-        signal: new AbortController().signal,
-      },
+      create: new AbortController().signal,
+      update: new AbortController().signal,
     };
     return {
       a,
@@ -369,9 +381,18 @@ function teamFixture(admittedTurns?: true) {
       records,
       generation,
       service,
-      sendMessage,
-      spawnTeammate,
-      tryMembership,
+      createTask,
+      updateTask,
+      rootOf,
+      task,
+      waitForAbort,
+      create: { subject: task.subject, description: task.description },
+      update: {
+        taskId: task.id,
+        expectedRevision: task.revision,
+        action: 'edit' as const,
+        subject: 'New subject',
+      },
       views,
       scopes,
       signals,
@@ -397,33 +418,33 @@ describe('scoped native Ant Collaboration composition', () => {
       await f.service.set(f.a.id, { enabled: true, revision: 0 }, f.epoch);
       await f.service.set(f.b.id, { enabled: true, revision: 0 }, f.otherEpoch);
       expect(f.views).toHaveLength(2);
-      expect(f.views[0]!.tryMembership(f.b)).toBeUndefined();
-      expect(f.views[1]!.tryMembership(f.a)).toBeUndefined();
+      expect(f.views[0]!.isEnabled(f.b)).toBe(false);
+      expect(f.views[1]!.isEnabled(f.a)).toBe(false);
       const toolsA = f.scopes[0]!.fiber;
       const toolsB = f.scopes[1]!.fiber;
       const providerA = toolsA.parent.fiber;
       const providerB = toolsB.parent.fiber;
 
       await f.service.set(f.a.id, { enabled: false, revision: 1 }, f.epoch);
-      expect(owner.agentTeams.tryMembership(f.a)?.root.id).toBe(f.a.id);
+      expect(owner.agentTeams.isEnabled(f.a)).toBe(true);
       expect(owner.tools.get).toBeTypeOf('function');
       expect(toolsA.uid).toBeNull();
       expect(providerA.uid).toBeNull();
       expect(toolsB.uid).not.toBeNull();
       expect(providerB.uid).not.toBeNull();
       expect(f.byAgent.has(f.a)).toBe(false);
-      expect(f.service.definition(f.b, 'spawn_teammate')).toBeDefined();
+      expect(f.service.definition(f.b, 'team_task_create')).toBeDefined();
 
       await f.service.set(
         f.b.id,
         { enabled: false, revision: 1 },
         f.otherEpoch,
       );
-      expect(owner.agentTeams.listMembers(f.b)).toEqual(
-        originalTeams.listMembers(f.b),
+      expect(owner.agentTeams.listTasks(f.b)).toEqual(
+        originalTeams.listTasks(f.b),
       );
       await f.service.set(f.a.id, { enabled: true, revision: 2 }, f.epoch);
-      expect(f.service.definition(f.a, 'spawn_teammate')).toBeDefined();
+      expect(f.service.definition(f.a, 'team_task_create')).toBeDefined();
     } finally {
       await f.service.close();
       await ctx.fiber.dispose();
@@ -438,12 +459,13 @@ describe('scoped native Ant Collaboration composition', () => {
         f.a,
         f.generation.signal,
       );
-      expect(restored?.has('spawn_teammate')).toBe(true);
+      expect(restored?.has('team_task_create')).toBe(true);
 
-      // A pending native wait joins as soon as the model-side permission check
+      // A pending native task edit joins as soon as the model-side permission check
       // sees withdrawal. A missing grant must not affect another employee.
       await f.service.set(f.b.id, { enabled: true, revision: 0 }, f.otherEpoch);
-      const wait = f.views[0]!.waitForChange(f.a, 60_000, f.generation.signal);
+      f.updateTask.mockImplementationOnce(f.waitForAbort);
+      const wait = f.views[0]!.updateTask(f.a, f.update, f.generation.signal);
       const outcome = expect(wait).rejects.toMatchObject({
         name: 'AbortError',
       });
@@ -453,8 +475,8 @@ describe('scoped native Ant Collaboration composition', () => {
       await expect(
         f.service.liveDefinitions(f.a, f.generation.signal),
       ).resolves.toBeUndefined();
-      expect(f.service.definition(f.a, 'spawn_teammate')).toBeUndefined();
-      expect(f.service.definition(f.b, 'spawn_teammate')).toBeDefined();
+      expect(f.service.definition(f.a, 'team_task_create')).toBeUndefined();
+      expect(f.service.definition(f.b, 'team_task_create')).toBeDefined();
       await outcome;
 
       const fresh = randomUUID();
@@ -467,7 +489,7 @@ describe('scoped native Ant Collaboration composition', () => {
       await expect(
         f.service.set(f.a.id, { enabled: true, revision: 1 }, f.epoch),
       ).rejects.toThrow();
-      expect(f.service.definition(f.a, 'spawn_teammate')).toBeUndefined();
+      expect(f.service.definition(f.a, 'team_task_create')).toBeUndefined();
       await f.service.set(f.a.id, { enabled: true, revision: 0 }, fresh);
       expect(f.service.read(f.a.id)).toEqual({ enabled: true, revision: 1 });
     } finally {
@@ -518,41 +540,43 @@ describe('scoped native Ant Collaboration composition', () => {
         f.service.set(f.a.id, { enabled: true, revision: 0 }, f.epoch),
       ).resolves.toEqual({ enabled: true, revision: 1 });
       const [scope] = f.views;
-      expect(scope!.tryMembership(f.a)?.root).toBe(f.a);
-      expect(scope!.tryMembership(f.b)).toBeUndefined();
+      expect(scope!.isEnabled(f.a)).toBe(true);
+      expect(scope!.isEnabled(f.b)).toBe(false);
       await expect(
-        scope!.spawnTeammate(f.b, f.signals.spawn),
+        scope!.createTask(f.b, f.create, f.signals.create),
       ).rejects.toThrow();
       await expect(
         f.service.executeTool(
           f.b,
-          'spawn_teammate',
-          f.signals.spawn.signal,
+          'team_task_create',
+          f.signals.create,
           async () => {},
         ),
       ).rejects.toThrow();
       expect(f.assertExecution).not.toHaveBeenCalled();
       await f.service.executeTool(
         f.a,
-        'spawn_teammate',
-        f.signals.spawn.signal,
+        'team_task_create',
+        f.signals.create,
         async () => {},
       );
       await expect(
-        scope!.spawnTeammate(f.a, f.signals.spawn),
-      ).resolves.toMatchObject({ member: 'spawned' });
+        scope!.createTask(f.a, f.create, f.signals.create),
+      ).resolves.toEqual(f.task);
       expect(f.assertExecution).toHaveBeenCalledWith(
         f.a,
         f.a,
         expect.any(AbortSignal),
-        'spawn_teammate',
+        'team_task_create',
         f.epoch,
       );
       await expect(
         f.service.set(f.a.id, { enabled: false, revision: 1 }, f.epoch),
       ).resolves.toEqual({ enabled: false, revision: 2 });
-      await expect(scope!.sendMessage(f.a, f.signals.relay)).rejects.toThrow();
-      expect(f.sendMessage).not.toHaveBeenCalled();
+      await expect(
+        scope!.updateTask(f.a, f.update, f.signals.update),
+      ).rejects.toThrow();
+      expect(f.updateTask).not.toHaveBeenCalled();
       expect(f.service.read(f.b.id)).toEqual({ enabled: false, revision: 0 });
     } finally {
       await f.service.close();
@@ -679,13 +703,13 @@ describe('scoped native Ant Collaboration composition', () => {
         revision: 1,
       });
       expect(f.compareAndSet).toHaveBeenCalledOnce();
-      expect(f.service.definition(f.a, 'spawn_teammate')).toBeDefined();
+      expect(f.service.definition(f.a, 'team_task_create')).toBeDefined();
     } finally {
       await f.service.close();
     }
   });
 
-  it('rejects a stale revision, fork and a stale Agent or generation before native dispatch', async () => {
+  it('rejects a stale revision, a cloned Agent and a stale Agent or generation before native dispatch', async () => {
     const f = fixture();
     try {
       await f.service.set(f.a.id, { enabled: true, revision: 0 }, f.epoch);
@@ -694,24 +718,28 @@ describe('scoped native Ant Collaboration composition', () => {
         f.service.set(f.a.id, { enabled: false, revision: 0 }, f.epoch),
       ).rejects.toThrow();
       await expect(
-        scope!.spawnTeammate(f.a, { ...f.signals.spawn, context: 'fork' }),
+        scope!.createTask({ ...f.a } as Agent, f.create, f.signals.create),
       ).rejects.toThrow();
       f.byAgent.set(f.a, {});
       await expect(
         f.service.executeTool(
           f.a,
-          'spawn_teammate',
-          f.signals.spawn.signal,
+          'team_task_create',
+          f.signals.create,
           async () => {},
         ),
       ).rejects.toThrow();
       f.live.delete(f.a);
-      await expect(scope!.sendMessage(f.a, f.signals.relay)).rejects.toThrow();
+      await expect(
+        scope!.updateTask(f.a, f.update, f.signals.update),
+      ).rejects.toThrow();
       f.live.add(f.a);
       f.generation.abort();
-      await expect(scope!.sendMessage(f.a, f.signals.relay)).rejects.toThrow();
-      expect(f.spawnTeammate).not.toHaveBeenCalled();
-      expect(f.sendMessage).not.toHaveBeenCalled();
+      await expect(
+        scope!.updateTask(f.a, f.update, f.signals.update),
+      ).rejects.toThrow();
+      expect(f.createTask).not.toHaveBeenCalled();
+      expect(f.updateTask).not.toHaveBeenCalled();
     } finally {
       await f.service.close();
     }
@@ -766,15 +794,15 @@ describe('scoped native Ant Collaboration composition', () => {
         'rejected',
       ]);
       expect(f.views).toHaveLength(1);
-      let resolve!: (value: { messageId: string }) => void;
-      f.sendMessage.mockImplementationOnce(
+      let resolve!: (value: TeamTaskView) => void;
+      f.updateTask.mockImplementationOnce(
         () =>
           new Promise((settle) => {
             resolve = settle;
           }),
       );
-      const inFlight = f.views[0]!.sendMessage(f.a, f.signals.relay);
-      await vi.waitFor(() => expect(f.sendMessage).toHaveBeenCalledTimes(1));
+      const inFlight = f.views[0]!.updateTask(f.a, f.update, f.signals.update);
+      await vi.waitFor(() => expect(f.updateTask).toHaveBeenCalledTimes(1));
       const off = f.service.set(
         f.a.id,
         { enabled: false, revision: 1 },
@@ -787,9 +815,9 @@ describe('scoped native Ant Collaboration composition', () => {
       );
       expect(joined).not.toHaveBeenCalled();
       await expect(
-        f.views[0]!.sendMessage(f.a, f.signals.relay),
+        f.views[0]!.updateTask(f.a, f.update, f.signals.update),
       ).rejects.toThrow();
-      resolve({ messageId: 'same-native-receipt' });
+      resolve(f.task);
       await inFlight;
       await expect(off).resolves.toEqual({ enabled: false, revision: 2 });
     } finally {
@@ -800,31 +828,28 @@ describe('scoped native Ant Collaboration composition', () => {
     const f = fixture();
     try {
       expect(f.service.definitions(f.a)).toBeUndefined();
-      expect(f.tryMembership).not.toHaveBeenCalled();
+      expect(f.rootOf).not.toHaveBeenCalled();
       await f.service.set(f.a.id, { enabled: true, revision: 0 }, f.epoch);
-      f.tryMembership.mockClear();
-      expect(f.service.definitions(f.a)?.get('spawn_teammate')).toBe(
+      f.rootOf.mockClear();
+      expect(f.service.definitions(f.a)?.get('team_task_create')).toBe(
         f.byAgent.get(f.a),
       );
-      expect(f.tryMembership).toHaveBeenCalledExactlyOnceWith(f.a);
-      f.tryMembership.mockClear();
+      expect(f.rootOf).toHaveBeenCalledExactlyOnceWith(f.a);
+      f.rootOf.mockClear();
       expect(f.service.definitions(f.b)).toBeUndefined();
-      expect(f.tryMembership).toHaveBeenCalledExactlyOnceWith(f.b);
+      expect(f.rootOf).toHaveBeenCalledExactlyOnceWith(f.b);
       f.live.delete(f.a);
       expect(f.service.definitions(f.a)).toBeUndefined();
     } finally {
       await f.service.close();
     }
   });
-  it('cancels the native team wait before joining a disabled scope', async () => {
+  it('cancels the native Team task edit before joining a disabled scope', async () => {
     const f = fixture();
     try {
       await f.service.set(f.a.id, { enabled: true, revision: 0 }, f.epoch);
-      const wait = f.views[0]!.waitForChange(
-        f.a,
-        60_000,
-        f.signals.spawn.signal,
-      );
+      f.updateTask.mockImplementationOnce(f.waitForAbort);
+      const wait = f.views[0]!.updateTask(f.a, f.update, f.signals.update);
       const outcome = expect(wait).rejects.toMatchObject({
         name: 'AbortError',
       });
@@ -845,7 +870,7 @@ describe('scoped native Ant Collaboration composition', () => {
         f.service.set(f.a.id, { enabled: false, revision: 1 }, f.epoch),
       ).rejects.toThrow();
       expect(() => f.service.read(f.a.id, f.epoch, true)).toThrow();
-      expect(f.service.definition(f.a, 'spawn_teammate')).toBeUndefined();
+      expect(f.service.definition(f.a, 'team_task_create')).toBeUndefined();
       f.records.set(JSON.stringify([f.b.id, f.otherEpoch]), {
         enabled: true,
         revision: 1,
@@ -854,12 +879,12 @@ describe('scoped native Ant Collaboration composition', () => {
       await expect(
         f.service.restoreAfterReadFailure(f.b, f.generation.signal),
       ).resolves.toBe(true);
-      expect(f.service.definition(f.b, 'spawn_teammate')).toBeDefined();
+      expect(f.service.definition(f.b, 'team_task_create')).toBeDefined();
       await expect(
         f.service.executeTool(
           f.a,
-          'spawn_teammate',
-          f.signals.spawn.signal,
+          'team_task_create',
+          f.signals.create,
           async () => {},
         ),
       ).rejects.toThrow();
@@ -874,7 +899,7 @@ describe('scoped native Ant Collaboration composition', () => {
         enabled: false,
         revision: 2,
       });
-      expect(f.service.definition(f.a, 'spawn_teammate')).toBeUndefined();
+      expect(f.service.definition(f.a, 'team_task_create')).toBeUndefined();
     } finally {
       await f.service.close();
     }
@@ -946,8 +971,8 @@ describe('scoped native Ant Collaboration composition', () => {
       const invoked = vi.fn(async () => {});
       const tool = f.service.executeTool(
         f.a,
-        'spawn_teammate',
-        f.signals.spawn.signal,
+        'team_task_create',
+        f.signals.create,
         invoked,
       );
       await vi.waitFor(() => expect(f.finish).toHaveBeenCalledOnce());
@@ -1414,25 +1439,13 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
     if (leased) {
       await ctx.plugin(TokenMeter);
       await ctx.plugin(BasicCompaction);
-      ctx.provide('sessionController', {
-        async inspect(
-          id: SessionId,
-        ): ReturnType<Context['sessionController']['inspect']> {
-          const session = ctx.sessions.get(id);
-          if (!session) throw Error('Missing test session');
-          return {
-            meta: session.header,
-            inheritedEventCount: session.inheritedEventCount,
-            events: session
-              .snapshotEvents()
-              .map((event) =>
-                omitToolResultCitations && event.type === 'tool/result'
-                  ? { ...event, sourceEventSeqs: undefined }
-                  : event,
-              ),
-          };
-        },
-      } as Context['sessionController']);
+      provideFixtureSessionQuery(ctx, (events) =>
+        events.map((event) =>
+          omitToolResultCitations && event.type === 'tool/result'
+            ? { ...event, sourceEventSeqs: undefined }
+            : event,
+        ),
+      );
     }
     const delegationFence = createAccountDelegationToolFence();
     ctx.on(
@@ -2363,7 +2376,6 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
         forkedAgent = SessionId(randomUUID());
         const child = await ctx.agents.create({
           sessionId: forkedAgent,
-          parentAgent: owner.agent,
           meta: {
             origin: 'subagent',
             parentSession: id,
@@ -2375,6 +2387,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
           agentOptions: { provider: 'fixture', model: 'model' },
         });
         const activation = {
+          parentSessionId: id,
           id: forkedAgent,
           runId: SubagentRunId(randomUUID()),
           local: true,
@@ -3212,17 +3225,7 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
     await ctx.plugin(ToolRuntime, {});
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
-    ctx.provide('sessionController', {
-      async inspect(id: SessionId) {
-        const session = ctx.sessions.get(id);
-        if (!session) throw Error('Missing session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    provideFixtureSessionQuery(ctx);
 
     let toolContext: Context | undefined;
     const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
@@ -3768,17 +3771,7 @@ it('handles partial lease frames per capability, isolates concurrent coalesced w
     await ctx.plugin(ToolRuntime, {});
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
-    ctx.provide('sessionController', {
-      async inspect(id: SessionId) {
-        const session = ctx.sessions.get(id);
-        if (!session) throw Error('Missing session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    provideFixtureSessionQuery(ctx);
 
     let toolContext: Context | undefined;
     const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
@@ -4228,17 +4221,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
     await ctx.plugin(ToolRuntime, {});
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
-    ctx.provide('sessionController', {
-      async inspect(id: SessionId) {
-        const session = ctx.sessions.get(id);
-        if (!session) throw Error('Missing session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    provideFixtureSessionQuery(ctx);
 
     let toolContext: Context | undefined;
     const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
@@ -4745,17 +4728,7 @@ it('waits for returnNotices on cold start instead of silently stripping ordinary
     await seedCtx.plugin(ToolRuntime, {});
     await seedCtx.plugin(LlmRuntime);
     await seedCtx.plugin(AgentLoop, {});
-    seedCtx.provide('sessionController', {
-      async inspect(id: SessionId) {
-        const session = seedCtx.sessions.get(id);
-        if (!session) throw Error('Missing session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    provideFixtureSessionQuery(seedCtx);
     seedCtx.llm.registerAdapter(
       ['fixture'],
       new GatewayLlmAdapter('http://fixture.invalid/v1/stream', 'test', {
@@ -4824,17 +4797,7 @@ it('waits for returnNotices on cold start instead of silently stripping ordinary
     await ctx.plugin(ToolRuntime, {});
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
-    ctx.provide('sessionController', {
-      async inspect(id: SessionId) {
-        const session = ctx.sessions.get(id);
-        if (!session) throw Error('Missing session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    provideFixtureSessionQuery(ctx);
 
     let knownNotices:
       readonly { requestId: string; messageId: string }[] | undefined;
@@ -5035,17 +4998,7 @@ it('keeps header-mounted subagent tools fail-closed across SSE outage with zero 
     await ctx.plugin(ToolRuntime, {});
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
-    ctx.provide('sessionController', {
-      async inspect(id: SessionId) {
-        const session = ctx.sessions.get(id);
-        if (!session) throw Error('Missing session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    provideFixtureSessionQuery(ctx);
 
     const listAgentsDef: ToolDefinition = {
       name: 'list_agents',
@@ -5484,17 +5437,7 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
     await ctx.plugin(ToolRuntime, {});
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
-    ctx.provide('sessionController', {
-      async inspect(id: SessionId) {
-        const session = ctx.sessions.get(id);
-        if (!session) throw Error('Missing session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    provideFixtureSessionQuery(ctx);
 
     const teamToolDef: ToolDefinition = {
       name: DEntryDelegationToolName,
@@ -5774,17 +5717,7 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
           await coldCtx.plugin(ToolRuntime, {});
           await coldCtx.plugin(LlmRuntime);
           await coldCtx.plugin(AgentLoop, {});
-          coldCtx.provide('sessionController', {
-            async inspect(id: SessionId) {
-              const session = coldCtx.sessions.get(id);
-              if (!session) throw Error('Missing session');
-              return {
-                meta: session.header,
-                inheritedEventCount: session.inheritedEventCount,
-                events: session.snapshotEvents(),
-              };
-            },
-          } as Context['sessionController']);
+          provideFixtureSessionQuery(coldCtx);
 
           const coldEpoch = randomUUID();
           const coldExcludedSubject = randomUUID();
@@ -6022,17 +5955,7 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
           await rotCtx.plugin(ToolRuntime, {});
           await rotCtx.plugin(LlmRuntime);
           await rotCtx.plugin(AgentLoop, {});
-          rotCtx.provide('sessionController', {
-            async inspect(id: SessionId) {
-              const session = rotCtx.sessions.get(id);
-              if (!session) throw Error('Missing session');
-              return {
-                meta: session.header,
-                inheritedEventCount: session.inheritedEventCount,
-                events: session.snapshotEvents(),
-              };
-            },
-          } as Context['sessionController']);
+          provideFixtureSessionQuery(rotCtx);
           const rotSessionId = SessionId(randomUUID());
           const rotEpoch1 = randomUUID();
           const rotBinding = {
@@ -6152,19 +6075,7 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
     await ctx.plugin(ToolRuntime, {});
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
-    ctx.provide('sessionController', {
-      async inspect(
-        targetId: SessionId,
-      ): ReturnType<Context['sessionController']['inspect']> {
-        const session = ctx.sessions.get(targetId);
-        if (!session) throw Error('Missing test session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    provideFixtureSessionQuery(ctx);
 
     const delegationFence = createAccountDelegationToolFence();
     ctx.on(

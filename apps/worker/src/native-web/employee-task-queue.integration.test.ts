@@ -1,3 +1,5 @@
+import { isFixedSessionSchedule } from '../d-entry/schedule-snapshot.js';
+import { PtcToolRegistry } from '@deepseek-ai/dsh-tool-registry-ptc';
 import { createFixtureSession } from '../../test/native-session.fixture.js';
 import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 import type * as Contracts from '@allrice/contracts';
@@ -225,6 +227,7 @@ import {
   SessionId,
   SessionLogOffset,
   SessionSeq,
+  type Session,
 } from '@deepseek-ai/dsh-session';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
@@ -530,6 +533,7 @@ function scheduleModelMessage(
 ) {
   const at = '2026-11-30T17:45:00.000Z';
   const messageId = MessageId(randomUUID());
+  const sessionId = SessionId(binding.nativeSessionId);
   const catalog = Array.from(
     { length: batch },
     () =>
@@ -541,9 +545,15 @@ function scheduleModelMessage(
           Date.parse(at),
           'Scheduled fixture',
         ),
-        sessionId: SessionId(binding.nativeSessionId),
+        target: { kind: 'session', sessionId },
+        involvedSessionIds: [sessionId],
         status: 'active',
-        lastDelivery: { messageId, scheduledAt: at, deliveredAt: at },
+        lastDelivery: {
+          messageId,
+          targetSessionId: sessionId,
+          scheduledAt: at,
+          deliveredAt: at,
+        },
       }) satisfies ScheduleCatalogEntry,
   );
   const scheduleIds = catalog.map(({ id }) => id);
@@ -986,7 +996,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       meta: { cwd: root },
       agentOptions: { provider: 'fixture', model: 'unused' },
     });
-    const sessionController = new SessionController(ctx, { nativeOpen: false });
+    const sessionController = new SessionController(ctx, {});
     const journal = () => readNativeDelegationJournal(ctx, id, test.signal);
     return {
       journal,
@@ -3578,7 +3588,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         expect(
           await native.waterfall(
             'agent/pre-step',
-            { messages: [message], turn: 1, step: 1, signal },
+            {
+              messages: [message],
+              turn: 1,
+              step: 1,
+              signal,
+              modelSelection: { provider: 'fixture', model: 'fixture' },
+            },
             async () => ({ kind: 'enter', messages: [message] }),
           ),
         ).toMatchObject({ kind: 'enter' });
@@ -4464,7 +4480,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           registerAgentResolver: () => () => {},
         } as unknown as Context['fileUploads']);
         if (!highWatermark) installAccountEmployeeDispatchProof(ctx);
-        return new SessionController(ctx, { nativeOpen: false });
+        return new SessionController(ctx, {});
       }
       try {
         const originalDisk = join(root, 'original');
@@ -4635,7 +4651,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             (
               await ctx.agents.create({
                 sessionId: SessionId(randomUUID()),
-                parentAgent: agent,
                 meta: {
                   cwd: root,
                   parentSession: agent.id,
@@ -4725,6 +4740,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             {
               agents: ctx.agents,
               sessions: ctx.sessions,
+              get: ctx.get.bind(ctx),
+              sessionQuery: ctx.sessionQuery,
               sessionPersistence: ctx.sessionPersistence,
               sessionController: controller,
             },
@@ -6522,7 +6539,12 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           }
           return {
             schedules: schedules
-              .map(({ id, sessionId, title }) => ({ id, sessionId, title }))
+              .filter(isFixedSessionSchedule)
+              .map(({ id, target, title }) => ({
+                id,
+                sessionId: target.sessionId,
+                title,
+              }))
               .sort((a, b) => a.title.localeCompare(b.title)),
             observed,
           };
@@ -15593,12 +15615,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ).toEqual([]);
         const deleteReminder = () =>
           native.runSchedule(
-            'schedule/delete',
+            'schedule/edit',
             {
-              request: {
-                sessionId: session.nativeSessionId,
-                id: scheduled!.id,
-              },
+              boundSessionId: session.nativeSessionId,
+              request: { action: 'delete', id: scheduled!.id },
             },
             verify,
             active,
@@ -16421,7 +16441,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         acceptedMessages.set(second.receipt.messageId, second.receipt);
         guest.readScheduleCatalog.mockResolvedValue([
           ...first.catalog,
-          { ...second.catalog[0]!, status: 'inactive' },
+          { ...second.catalog[0]!, status: 'paused' },
         ]);
         await expect(issue()).rejects.toMatchObject({
           code: 'AUTHORIZATION_DENIED',
@@ -22029,7 +22049,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       );
       expect(controls[0]).toMatchObject({ type: 'baseline' });
       expect(
-        controls.map((item) => item.type === 'projection' && item.key),
+        controls.flatMap((item) =>
+          item.type === 'projection' ? item.changes.map(({ key }) => key) : [],
+        ),
       ).toEqual(expect.arrayContaining([...keys]));
       const jobFrame = { type: 'rows', jobs };
       const jobDisclosure = await read(jobFrame, signal);
@@ -22132,7 +22154,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               if (frame.type === 'baseline') {
                 expect(frame.value.projections[id]).toBeDefined();
                 store.seed(frame.value.projections[id]!);
-              } else store.apply(frame.key, frame.value, frame.seq);
+              } else {
+                for (const { key, val } of frame.changes)
+                  store.apply(key, val, frame.seq);
+              }
             },
             failed(error) {
               failures.push(error);
@@ -22257,11 +22282,15 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           {},
         );
         settleQuestion(prefix, 1, 'Inherited settled answer', !localRestricted);
-        const fork = ctx.sessions.fork(
-          prefix,
-          undefined,
-          SessionId(randomUUID()),
-        );
+        const forkData = await prefix
+          .readonlyView()
+          .fork(SessionId(randomUUID()), {
+            at: SessionSeq(prefix.seq - 1),
+          });
+        ctx.effect(() => () => forkData.close());
+        const fork = ctx.sessions.prepare(forkData, { mode: 'create' });
+        ctx.effect(() => ctx.sessions.enter(fork));
+        ctx.sessions.announce(fork);
         settleQuestion(
           fork,
           2,
@@ -22458,7 +22487,9 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           ),
       ).toBe(false);
       session.append('step/end', { turn: 1, step: 1 });
-      const restorePresentation = agent.ctx.tools.presentAs('ptc');
+      const restorePresentation = new PtcToolRegistry(agent.ctx, {
+        name: 'run_code',
+      }).mountRoot();
       const protectedStep = session.append('step/start', { turn: 1, step: 2 });
       history.record(id, { returnFileProofIds: [fileProof] }, 'assistant', {
         id: randomUUID(),
@@ -22654,7 +22685,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const runId = SubagentRunId(randomUUID());
       const childHandle = await ctx.agents.create({
         sessionId: childId,
-        parentAgent: parent,
         meta: { parentSession: id, origin: 'subagent' },
         setup(_ctx, agent) {
           agent.session.append('subagent/descriptor', {
@@ -22770,6 +22800,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       reply(parent, 1, 'Start the child');
       await authority.execute(parent, epoch, 'subagent', async () => {
         ctx.emit('subagent/start', {
+          parentSessionId: id,
           id: childId,
           runId,
           provider: 'spawn',
@@ -22808,6 +22839,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await childHandle.dispose();
       parent.inbox.append('next-step', settled);
       ctx.emit('subagent/end', {
+        parentSessionId: id,
         id: childId,
         runId,
         provider: 'spawn',
@@ -25697,9 +25729,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     let beforeVocationalPrepare:
       ((request: GenerateOptions) => Promise<void>) | undefined;
     let lastVocationalPrepareError: unknown;
-    let beforeReference:
-      | ((session: ReturnType<Context['sessions']['create']>) => Promise<void>)
-      | undefined;
+    let beforeReference: ((session: Session) => Promise<void>) | undefined;
     let currentAttempt:
       { id: string; turn: number; cursor: number } | undefined;
     const recordedAdmissions: Array<{
@@ -26895,23 +26925,30 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
         const entered = deferred();
         const release = deferred();
-        const { records } = NativeSession.methods['session/events'].result
+        const observedPage = NativeSession.methods['session/events'].result
           .create()
           .parse({
             records: nativeJournal.map((event) => ({ type: 'event', event })),
+            cursor: nativeJournal.at(-1)!.seq,
             hasMore: false,
           });
-        const page = {
-          records,
-          projections: {
-            asOfSeq: nativeJournal.at(-1)!.seq,
+        const projections = NativeSession.methods['session/projections'].result
+          .create()
+          .parse({
+            kind: 'sequenced',
+            asOfSeq: observedPage.cursor,
             values: {
               todos: todo!.data.todos.map(({ content, status }) => ({
                 content,
                 status,
               })),
             },
-          },
+          });
+        if (projections?.kind !== 'sequenced')
+          throw Error('Missing the fixture projection baseline');
+        const page = {
+          records: observedPage.records,
+          projections,
         };
         const browser: string[] = [];
         const observe = (

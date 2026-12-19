@@ -2,6 +2,7 @@ import type { Context } from '@deepseek-ai/cordis';
 import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjections from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import { accountSystemPrompt } from '../src/native-web/account-system-prompt.js';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import type { ToolExecutionInput } from '@deepseek-ai/dsh-tools';
 import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
@@ -11,7 +12,7 @@ export async function loadFixtureToolRuntime(ctx: Context) {
   if (!ctx.get('sessionData')) await ctx.plugin(SessionData).await();
   if (!ctx.get('sessionProjections'))
     await ctx.plugin(SessionProjections).await();
-  await ctx.plugin(SystemPrompt, {}).await();
+  await ctx.plugin(accountSystemPrompt(SystemPrompt), {}).await();
   await ctx.plugin(ToolRuntime, {}).await();
   await ctx.plugin(NativeTools).await();
 }

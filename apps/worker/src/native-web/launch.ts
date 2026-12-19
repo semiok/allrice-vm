@@ -446,12 +446,42 @@ export async function apply(ctx, { cliPath, ...selection }) {
       {
         path: patch,
         contents: JSON.stringify([
+          ...(config.account
+            ? [
+                { id: 'system-prompt', disabled: true },
+                {
+                  insert: [
+                    {
+                      id: 'allrice-account-system-prompt',
+                      name: `file://${accountModules}/account-system-prompt.js`,
+                      config: {
+                        cliPath: config.cliPath,
+                        prompt:
+                          config.employeeInstructions === undefined
+                            ? {}
+                            : {
+                                includeHarnessIdentity: false,
+                                personaPrefix: '',
+                              },
+                      },
+                    },
+                  ],
+                },
+              ]
+            : []),
           ...(config.employeeInstructions !== undefined
             ? [
-                {
-                  id: 'system-prompt',
-                  config: { includeHarnessIdentity: false, personaPrefix: '' },
-                },
+                ...(!config.account
+                  ? [
+                      {
+                        id: 'system-prompt',
+                        config: {
+                          includeHarnessIdentity: false,
+                          personaPrefix: '',
+                        },
+                      },
+                    ]
+                  : []),
                 { id: 'harness-dev-context', disabled: true },
               ]
             : []),

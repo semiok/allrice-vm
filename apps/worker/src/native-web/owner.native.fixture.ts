@@ -25,6 +25,7 @@ import { expect, vi } from 'vitest';
 import { composeEntries } from '@deepseek-ai/dsh-app-boot';
 import {
   accountNativeProfileRestrictions,
+  DSH_INSTALLED_DISTRIBUTION,
   type DEntryAccountHostKey,
   type DEntryIdentity,
   type RequestContext,
@@ -200,18 +201,19 @@ export async function setupNativeWebFixture(
   beforePrompt?: Parameters<typeof openNativeWebOwner>[0]['beforePrompt'],
 ) {
   const isolateProfile = isolated !== undefined;
-  if (!installedCli) throw Error('The exact rc.2 CLI is required');
+  if (!installedCli)
+    throw Error('The installed DSH generation CLI is required');
   expect(
     createHash('sha256')
       .update(await readFile(installedCli))
       .digest('hex'),
-  ).toBe('80112efe368efb1a39720c7ada0af00442e5131fb2744edaaff8a3e8bb499e6f');
+  ).toBe(DSH_INSTALLED_DISTRIBUTION.cliEntrypointSha256);
   const pkg = JSON.parse(
     await readFile(resolve(dirname(installedCli), '../package.json'), 'utf8'),
   );
   expect(pkg).toMatchObject({
     name: '@deepseek-ai/dsh',
-    version: '0.2.1-rc.2',
+    version: DSH_INSTALLED_DISTRIBUTION.version,
   });
   const root = await mkdtemp('/tmp/ar-native-web-');
   roots.push(root);

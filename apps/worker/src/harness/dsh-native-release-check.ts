@@ -53,6 +53,7 @@ import {
   readRetainedLegacyPersonVmRootDisk,
   readRetainedMicrosandboxConfiguration,
   readPersonVmWorkDiskFile,
+  readPublicImageFlatRoot,
 } from '@allrice/person-vm';
 import {
   parseProductionHostConfiguration,
@@ -1857,6 +1858,9 @@ async function runStoppedResign(
   const candidate = options.rollbackReadOnly
     ? originalHost
     : await readCandidateVm(host, options.ext4Reader);
+  const baseUpgrade = previous.native.image !== host.native.image;
+  let replacementSystemDisk:
+    Awaited<ReturnType<typeof readPublicImageFlatRoot>> | undefined;
   const groups =
     preparedGroups ??
     (await readResignInventory(
@@ -1874,6 +1878,15 @@ async function runStoppedResign(
     const source = join(originalHost.root, tier, vm.vmId + '.sparseimage');
     const signal = AbortSignal.timeout(600_000);
     return withStoppedResignLease(sql, vm, tier, async (assertStopped) => {
+      if (action === 'apply' && baseUpgrade) {
+        if (scope.lane !== 'account' || !host.native.publicImageCache)
+          throw Error('vm_resign_system_disk_layout');
+        replacementSystemDisk ??= await readPublicImageFlatRoot(
+          host.native.publicImageCache,
+          host.native.image,
+          signal,
+        );
+      }
       if (
         action === 'apply' &&
         nativeRootDigest(await dEntrySourceImageIdentity(source)) !==
@@ -1969,6 +1982,16 @@ async function runStoppedResign(
             'allrice-' + vm.vmId + (paths.upgrade === 'complete' ? '-web' : '')
           );
         },
+        ...(scope.lane === 'account' && {
+          async readSystemDisk(mount: string) {
+            return readRetainedLegacyPersonVmRootDisk(
+              mount,
+              originalMount,
+              vm,
+              signal,
+            );
+          },
+        }),
         async readStorage(mount, original, backing) {
           // Apply requires the exact approved live observation. Recovery is
           // tied to the original image inode and the on-volume receipt's
@@ -2025,6 +2048,7 @@ async function runStoppedResign(
           candidate: {
             controlsHost:
               host.native.readonlyCommandMemoryDirectory.hostDirectory,
+            ...(baseUpgrade && { systemDisk: replacementSystemDisk }),
             async prepare(original, mount, backing) {
               if (scope.lane === 'account')
                 await candidate.verifyAccountLaunch(signal);

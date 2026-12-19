@@ -30,6 +30,7 @@ import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/t
 import LlmRuntime, {
   createAssistantMessage,
   createUserMessage,
+  ReasoningEffortId,
   type GenerateOptions,
 } from '@deepseek-ai/dsh-llm';
 import { SessionStore } from '@deepseek-ai/dsh-session-store';
@@ -318,7 +319,7 @@ it.for(modelSyncOutcomes)('joins a lost %s model ACK', async (expected) => {
     const selected = {
       provider: 'openai-codex',
       model: 'fixture',
-      reasoningEffort: 'high',
+      reasoningEffort: ReasoningEffortId('high'),
     } as const;
     receipts.prepare(agent, binding, operation);
     const siblingFinished = vi.fn();
@@ -448,7 +449,7 @@ it.each([false, true])(
     const selection = {
       provider: 'openai-codex',
       model: 'gpt-6.2-sol',
-      reasoningEffort: 'high',
+      reasoningEffort: ReasoningEffortId('high'),
     } as const;
     const expired = Error('login expired');
     let loginCurrent = true;
@@ -1904,7 +1905,6 @@ async function verifyNativeRemoval(source: 'prompt' | 'delegation') {
       retirePrompt() {},
     } as unknown as Context['fileUploads']);
     const controller = new SessionController(successor, {
-      nativeOpen: false,
       listWorkSliceMs: 16,
     });
     expect(agent.inbox.nextTurn.map(({ id }) => id)).toEqual([retained.id]);

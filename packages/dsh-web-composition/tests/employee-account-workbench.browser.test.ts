@@ -6916,6 +6916,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ]);
             },
             async openFromCatalog(captureVocationalCatalog) {
+              lastBrandCheckpoint = 'open-from-catalog';
               const collapseRight = page.getByRole('button', {
                 name: '收起右侧边栏',
                 exact: true,
@@ -7201,6 +7202,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               const beforeDirectOpen =
                 await db`select id from allrice_chat_sessions order by id`;
+              lastBrandCheckpoint = 'direct-open';
               const promptCount = () =>
                 calls.filter(({ method }) => method === 'session/prompt')
                   .length;
@@ -7287,13 +7289,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .count(),
               ).toBe(0);
 
-              const publishDirectory = publishFixtureDirectory;
-              if (!publishDirectory)
-                throw Error('Missing account mux publisher');
-              const unloadBrandThread = async () => {
+              async function publishDirectory(directory: AccountDirectory) {
+                await expect
+                  .poll(() =>
+                    Boolean(
+                      publishFixtureDirectory && !fixtureMuxSignal?.aborted,
+                    ),
+                  )
+                  .toBe(true);
+                await publishFixtureDirectory!(directory);
+              }
+              const unloadBrandThread = async (
+                afterPublish?: () => Promise<void>,
+              ) => {
                 unlistedThread = pendingB.threadId;
                 directory.revision++;
-                await publishDirectory(browserDirectory());
+                await publishDirectory(browserDirectory()).catch(
+                  (cause: unknown) => {
+                    throw Error('Publish the unloaded BrandMedia thread', {
+                      cause,
+                    });
+                  },
+                );
+                await afterPublish?.();
                 await sidebar
                   .getByText(unloadedTitle, { exact: true })
                   .waitFor();
@@ -7351,6 +7369,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'close-opening-panel',
                 'deny-restoration',
               ] as const) {
+                lastBrandCheckpoint = 'brand-opening:' + invalidate;
                 await waitForFocusedRoot(directory.roots[0]!);
                 await page.evaluate(() =>
                   window.__a6Observed!.closeForegroundTabs(),
@@ -7938,6 +7957,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
               // The preceding cancelled launch loaded B and restored A.
               // Delay the next B request before the Host sees it.
+              lastBrandCheckpoint = 'delay-next-brand-selection';
               expect(
                 await page.evaluate(
                   (threadId) =>
@@ -8523,6 +8543,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
 
               const timingEntries = ['focused', 'cross-employee'] as const;
+              lastBrandCheckpoint = 'brand-navigation-timings';
               const rounds = brandMediaBenchmark ? 30 : 3;
               const muxSignal = fixtureMuxSignal;
               if (brandMediaBenchmark && (!muxSignal || muxSignal.aborted))
@@ -8700,11 +8721,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
 
               await page.setViewportSize({ width: 390, height: 900 });
-              await expandSidebar.waitFor();
-              await prepareSidebar();
               // A directory update can retire the acknowledged B root while
               // retaining the employee and thread in the visible directory.
-              await unloadBrandThread();
+              await unloadBrandThread(async () => {
+                await page
+                  .getByText('当前会话不可用', { exact: true })
+                  .waitFor();
+                await expandSidebar.waitFor();
+                await expandSidebar.click();
+              });
               await expectPluginGrid(await openDetails('数据分析'), true);
               const reloaded = page.waitForResponse(
                 (reply) =>
@@ -8731,6 +8756,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await prepareSidebar();
 
               const original = await draft.innerText();
+              lastBrandCheckpoint = 'vocational-navigation';
               const before =
                 await db`select id from allrice_chat_sessions order by id`;
               const navigation = page.getByRole('button', {

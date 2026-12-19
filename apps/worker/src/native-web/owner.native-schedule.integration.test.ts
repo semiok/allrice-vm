@@ -224,7 +224,12 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
       prompt: 'Earlier reminder',
       after_seconds: 86_400,
     };
-    const previous = ctx.schedule.create(nativeSessionId, request);
+    const previous = ctx.schedule.create({
+      title: request.title,
+      prompt: request.prompt,
+      timing: { kind: 'after', after_seconds: request.after_seconds },
+      target: { kind: 'session', sessionId: nativeSessionId },
+    });
     try {
       await occupying.promise;
       const mutation = executeNativeTool(ctx.tools, {
@@ -1318,7 +1323,12 @@ it.skipIf(!cli).each([
     expect(nativeSchedules).toHaveLength(1);
     const [task] = nativeSchedules;
     if (!task) throw Error('The native tool did not persist a reminder');
-    expect(task).toMatchObject({ sessionId, title, prompt, status: 'active' });
+    expect(task).toMatchObject({
+      target: { kind: 'session', sessionId },
+      title,
+      prompt,
+      status: 'active',
+    });
     expect(await catalog()).toEqual([task]);
     if (!fixtureMemory) {
       const follow = await checkWire(confirmation.promise);
@@ -1365,7 +1375,7 @@ it.skipIf(!cli).each([
 
     const [expected] = Schedule.methods['schedule/list'].result
       .create()
-      .parse(await invoke('schedule/list', { request: { sessionId } }));
+      .parse(await invoke('schedule/list', { request: {} })).items;
     if (!expected)
       throw Error('The native Session list did not include the reminder');
     expect(expected).toMatchObject({ id: task.id, title, prompt });
@@ -1391,11 +1401,14 @@ it.skipIf(!cli).each([
           },
           signal,
         ),
-      ).toMatchObject({ value: [{ id: task.id, sessionId }] });
+      ).toMatchObject({
+        value: [{ id: task.id, target: { kind: 'session', sessionId } }],
+      });
     } finally {
       await reconnected.close();
     }
-    const selector = { sessionId, id: task.id };
+    const selector = { id: task.id };
+    const boundSessionId = sessionId;
     let scheduleNotifications = 0;
     await owner.watchScheduleChanges({ ...identity, threadId: null }, () => {
       scheduleNotifications++;
@@ -1406,13 +1419,16 @@ it.skipIf(!cli).each([
     expect(
       await owner.runSchedule(
         'schedule/history',
-        { request: { ...selector, limit: 10 } },
+        { boundSessionId, request: { ...selector, limit: 10 } },
         assertCurrent,
         signal,
       ),
     ).toMatchObject({ ok: true, value: { id: task.id, records: [] } });
     expect(
-      await invoke('schedule/history', { request: { ...selector, limit: 10 } }),
+      await invoke('schedule/history', {
+        boundSessionId,
+        request: { ...selector, limit: 10 },
+      }),
     ).toMatchObject({ id: task.id, records: [] });
     if (realDelivery) {
       const streamsBeforeDelivery = streamRequests;
@@ -1420,14 +1436,18 @@ it.skipIf(!cli).each([
       const time = new Date(due).toISOString().slice(11, 23);
       scheduledArmed = !coldDelivery;
       expect(
-        await invoke('schedule/update', {
+        await invoke('schedule/edit', {
+          boundSessionId,
           request: {
             ...selector,
-            expected,
-            change: { kind: 'daily', daily: { time, time_zone: 'UTC' } },
+            action: 'update',
+            expectedUpdatedAt: expected.updatedAt ?? null,
+            patch: {
+              timing: { kind: 'daily', daily: { time, time_zone: 'UTC' } },
+            },
           },
         }),
-      ).toMatchObject({ id: task.id, updated: true });
+      ).toMatchObject({ id: task.id, kind: 'daily' });
       if (coldDelivery) {
         await notifications.close();
         await events.return?.();
@@ -1543,7 +1563,7 @@ it.skipIf(!cli).each([
       if (coldDelivery) return;
       expect(await hostCatalog()).toMatchObject([
         {
-          sessionId,
+          target: { kind: 'session', sessionId },
           id: task.id,
           status: 'active',
           lastDelivery: { messageId: messages[0]?.messageId },
@@ -1559,7 +1579,10 @@ it.skipIf(!cli).each([
         ),
       ).toMatchObject({ messageId: messages[0]!.messageId });
       expect(
-        await invoke('schedule/delete', { request: selector }),
+        await invoke('schedule/edit', {
+          boundSessionId,
+          request: { ...selector, action: 'delete' },
+        }),
       ).toMatchObject({ deleted: true });
       await expect(
         assertScheduledDelivery(
@@ -1579,12 +1602,14 @@ it.skipIf(!cli).each([
     const at = new Date(Date.now() + 1_200_000).toISOString();
     expect(
       await owner.runSchedule(
-        'schedule/update',
+        'schedule/edit',
         {
+          boundSessionId,
           request: {
             ...selector,
-            expected,
-            change: { kind: 'at', at },
+            action: 'update',
+            expectedUpdatedAt: expected.updatedAt ?? null,
+            patch: { timing: { kind: 'at', at } },
           },
         },
         assertCurrent,
@@ -1592,7 +1617,7 @@ it.skipIf(!cli).each([
       ),
     ).toMatchObject({
       ok: true,
-      value: { id: task.id, updated: true, record: { scheduledAt: at } },
+      value: { id: task.id, scheduledAt: at },
     });
     await nextChange();
     await expect
@@ -1605,15 +1630,16 @@ it.skipIf(!cli).each([
     const other = await owner.createRootFor(context, {}, signal);
     if (!other.ok) throw Error('Second native root unavailable');
     expect(
-      await invoke('schedule/delete', {
-        request: { ...selector, sessionId: other.value.sessionId },
+      await invoke('schedule/edit', {
+        boundSessionId: other.value.sessionId,
+        request: { ...selector, action: 'delete' },
       }),
-    ).toEqual({ id: task.id, deleted: false, code: 'schedule_not_found' });
+    ).toEqual({ id: task.id, code: 'schedule_not_found' });
     expect(await hostCatalog()).toEqual(updated);
     expect(
       await owner.runSchedule(
-        'schedule/delete',
-        { request: selector },
+        'schedule/edit',
+        { boundSessionId, request: { ...selector, action: 'delete' } },
         assertCurrent,
         signal,
       ),

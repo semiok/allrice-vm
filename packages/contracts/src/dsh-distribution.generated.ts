@@ -9,6 +9,8 @@ export const DSH_INSTALLED_DISTRIBUTION = {
   profile: 'allrice-restricted.cordis.yml',
   frozenProfileAllowed: true,
   cordisVersion: '4.2.1',
+  cliEntrypointSha256:
+    'd35e3bd512c438ff509e4b0d0a39fc63d07076d340ea9d6a2a848c3a7c7e74ce',
   webFrontend: {
     script: 'assets/index-DhwETCdw.js',
     styles: ['assets/index-B-Ft6Qw2.css'],

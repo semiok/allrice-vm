@@ -1,4 +1,8 @@
-import { createFixtureSession } from '../../test/native-session.fixture.js';
+import {
+  createDetachedFixtureSession,
+  createFixtureSession,
+  provideFixtureSessionQuery,
+} from '../../test/native-session.fixture.js';
 import {
   executeNativeTool,
   loadFixtureToolRuntime,
@@ -62,7 +66,6 @@ import SessionQuery from '@deepseek-ai/dsh-session-query-sqlite';
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime, {
   defineTool,
-  TOOL_RUNTIME_SCHEDULER,
   type ToolExecutionInput,
 } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
@@ -555,21 +558,21 @@ it('retains Team, Subagent, BrandMedia, and human schemas through a Team return 
   const brandReadName = accountBrandMediaDescriptor.readTool.name;
 
   let last: GenerateOptions['tools'];
+  const journal = await createDetachedFixtureSession(SessionId(randomUUID()));
   const agent = {
-    id: SessionId(randomUUID()),
+    id: journal.id,
     session: {
-      header: {},
+      header: journal.header,
       requestHeader: () => ({ tools: last }),
       snapshotEvents: () => [],
     },
   } as unknown as Agent;
   Object.defineProperty(agent, 'ctx', { value: createScope(ctx, agent).ctx });
   ctx.provide('agents', { get: () => agent } as unknown as Context['agents']);
-  ctx.provide('sessionController', {
-    async inspect() {
-      return { meta: {}, inheritedEventCount: 0, events: [] };
-    },
-  } as unknown as Context['sessionController']);
+  ctx.provide('sessions', {
+    get: (id: SessionId) => (id === journal.id ? journal : undefined),
+  });
+  provideFixtureSessionQuery(ctx);
 
   const turn: AccountToolTurn = 'human';
   let delegationBlocked = false;
@@ -1209,11 +1212,7 @@ it.each(['schedule', 'human'] as const)(
         { message: result, turn: 3, step: 2 },
         append,
       );
-      ctx.provide('sessionController', {
-        async inspect() {
-          return { events: session.snapshotEvents() };
-        },
-      } as unknown as Context['sessionController']);
+      provideFixtureSessionQuery(ctx);
       const signal = new AbortController().signal;
       let turn: AccountToolTurn = 'mixed';
       const prepare = installAccountEmployeeToolGuard(ctx, {
@@ -2238,17 +2237,7 @@ it('withholds ask_user_question and exit_plan_mode across root and child subagen
         endpoint: 'session/events',
         nativeSessionId: historySession.id,
       });
-      historyCtx.provide('sessionController', {
-        async inspect(id: SessionId) {
-          const found = historyCtx.sessions.get(id);
-          if (!found) throw Error('Missing session');
-          return {
-            meta: found.header,
-            inheritedEventCount: found.inheritedEventCount,
-            events: found.snapshotEvents(),
-          };
-        },
-      } as Context['sessionController']);
+      provideFixtureSessionQuery(historyCtx);
       const callId = ToolCallId('historical-question-call');
       const historicalTeamEpoch = randomUUID();
       historySession.append('request/header', {
@@ -3286,12 +3275,7 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
     ctx.provide('agents', {
       get: (id: SessionId) => (id === agent.id ? agent : undefined),
     } as unknown as Context['agents']);
-    ctx.provide('sessionController', {
-      inspect: async (id: SessionId) =>
-        id === session.id
-          ? { events: session.snapshotEvents(), inheritedEventCount: 0 }
-          : undefined,
-    } as unknown as Context['sessionController']);
+    provideFixtureSessionQuery(ctx);
     let currentTurn: 'human' | 'goal' = 'human';
     const lifetime = new AbortController();
     const prepare = installAccountEmployeeToolGuard(ctx, {
@@ -5481,15 +5465,6 @@ async function exerciseNativeToolSteps(
     await ctx.plugin(AgentLoop, {});
     await ctx.plugin(RepeatToolReminder, {});
     const budget = installAccountToolFailureBudget(ctx);
-    if (scenario === 'tool-recovery') {
-      const scheduler = ctx.tools[TOOL_RUNTIME_SCHEDULER];
-      const dispatch = scheduler.dispatch;
-      vi.spyOn(scheduler, 'dispatch').mockImplementation((exec) =>
-        requests === 12
-          ? Promise.reject(Error('Fixture scheduler interrupted'))
-          : dispatch(exec),
-      );
-    }
     if (erased)
       ctx.on(
         'agent/pre-step',
@@ -5705,6 +5680,23 @@ async function exerciseNativeToolSteps(
       agentOptions: { provider: 'fixture', model: 'model' },
     });
     driver = agent;
+    if (scenario === 'tool-recovery') {
+      const interruptAfterDurableCall = new Proxy(agent.session.append, {
+        apply(append, session, args) {
+          const committed = Reflect.apply(append, session, args);
+          const events = Array.isArray(committed) ? committed : [committed];
+          if (
+            requests === 12 &&
+            events.some(({ type }) => type === 'tool/call')
+          )
+            throw Error('Fixture scheduler interrupted');
+          return committed;
+        },
+      });
+      vi.spyOn(agent.session, 'append').mockImplementation(
+        interruptAfterDurableCall,
+      );
+    }
     const cancel = vi.spyOn(agent, 'cancel');
     agent.send(input, 'next-turn', true);
     await agent.whenIdle();

@@ -14,6 +14,12 @@ import {
   type ResignMountRecord,
 } from './resign-catalog.ts';
 import { assertStoppedResignWebEndpoints } from './web-endpoints.ts';
+import {
+  personVmResignSystemDisk,
+  resignSystemDiskPending,
+  type ResignSystemDisk,
+  type SystemDiskProof,
+} from './resign-system-disk.ts';
 
 type Scope = Pick<PersonVmBinding, 'vmId' | 'personId' | 'organizationId'>;
 type Backing = { volumeUuid: string; inode: string };
@@ -40,6 +46,7 @@ type Receipt = Readonly<{
   workDigest: string;
   original: FileRevision;
   candidate: FileRevision;
+  systemDisk?: { original: SystemDiskProof; candidate: SystemDiskProof };
 }>;
 
 export type PersonVmResignRequest = Readonly<{
@@ -54,6 +61,7 @@ export type PersonVmResignRequest = Readonly<{
   assertStopped(): Promise<void>;
   /** Select the stopped sandbox from its retained Host configuration. */
   readNativeName(mount: string): Promise<string>;
+  readSystemDisk?(mount: string): Promise<string>;
   /** Prove the actual work disk and approved native storage on this mount. */
   readStorage(
     mount: string,
@@ -63,6 +71,7 @@ export type PersonVmResignRequest = Readonly<{
   original: { controlsHost: string; verify: VerifySeal };
   candidate?: {
     controlsHost: string;
+    systemDisk?: ResignSystemDisk;
     prepare: (
       original: unknown,
       mount: string,
@@ -227,9 +236,17 @@ export function createPersonVmResignSwitchover(
         );
         const staging = backup + '.tmp';
         const sealStage = backup + '.seal.tmp';
+        const pendingPath = join(home, resignSystemDiskPending);
+        const pending = await privateBytes(
+          pendingPath,
+          36,
+          device,
+          signal,
+          true,
+        );
         if (action === 'inspectOriginal')
           requireResign(
-            !(await hasStaging(backup, staging, sealStage)),
+            !pending && !(await hasStaging(backup, staging, sealStage)),
             'unexpected_receipt',
           );
         const bytes = (await privateBytes(path, maxSeal, device, signal))!;
@@ -243,6 +260,10 @@ export function createPersonVmResignSwitchover(
         const durable: Receipt | undefined = saved
           ? JSON.parse(saved.toString('utf8'))
           : undefined;
+        requireResign(
+          !pending || (durable && pending.toString('utf8') === operationId),
+          'system_disk_pending',
+        );
         if (saved) {
           requireResign(
             durable?.version === 1 &&
@@ -317,6 +338,18 @@ export function createPersonVmResignSwitchover(
         const verifyStorage = () => input.readStorage(mount, original, custody);
         const storage = await verifyStorage();
         const { storageDigest, workDigest } = storage;
+        const newSystemDisk = candidate?.systemDisk;
+        let systemDisk: ReturnType<typeof personVmResignSystemDisk> | undefined;
+        if (durable?.systemDisk || newSystemDisk) {
+          requireResign(input.readSystemDisk, 'system_disk_layout');
+          systemDisk = personVmResignSystemDisk(
+            home,
+            await input.readSystemDisk(mount),
+            operationId,
+            device,
+            signal,
+          );
+        }
         let intent = durable;
         if (candidate && (action === 'prepare' || action === 'apply')) {
           const replacement = await candidate.prepare(original, mount, custody);
@@ -331,6 +364,7 @@ export function createPersonVmResignSwitchover(
               replacement,
               input.original.controlsHost,
               candidate.controlsHost,
+              Boolean(newSystemDisk),
             ),
           );
           referenceBytes(next);
@@ -345,6 +379,17 @@ export function createPersonVmResignSwitchover(
             workDigest,
             original: makeRevision(originalBytes, originalMounts),
             candidate: next,
+            ...(newSystemDisk && {
+              systemDisk: {
+                original:
+                  durable?.systemDisk?.original ??
+                  (await systemDisk!.observeOriginal()),
+                candidate: {
+                  bytes: newSystemDisk.bytes,
+                  sha256: newSystemDisk.sha256,
+                },
+              },
+            }),
           };
           requireResign(
             !durable || isDeepStrictEqual(durable, intent),
@@ -387,14 +432,47 @@ export function createPersonVmResignSwitchover(
           currentMounts,
           intent.candidate.mounts,
         );
+        if (intent.systemDisk) {
+          for (const proof of [
+            intent.systemDisk.original,
+            intent.systemDisk.candidate,
+          ]) {
+            requireResign(
+              Number.isSafeInteger(proof.bytes) &&
+                proof.bytes > 0 &&
+                /^[a-f0-9]{64}$/.test(proof.sha256),
+              'system_disk_receipt',
+            );
+          }
+          requireResign(
+            intent.systemDisk.original.bytes >=
+              intent.systemDisk.candidate.bytes,
+            'system_disk_size',
+          );
+          if (await systemDisk!.hasBackup()) {
+            await systemDisk!.verifyBackup(intent.systemDisk.original);
+          } else {
+            requireResign(
+              !pending && isOldSeal && isOldMounts,
+              'system_disk_backup',
+            );
+            requireResign(
+              isDeepStrictEqual(
+                await systemDisk!.observeOriginal(),
+                intent.systemDisk.original,
+              ),
+              'system_disk_changed',
+            );
+          }
+        } else requireResign(!pending, 'system_disk_receipt');
         requireResign(
           (isOldSeal || isNewSeal) && (isOldMounts || isNewMounts),
           'unknown_revision',
         );
         const status =
-          isOldSeal && isOldMounts
+          !pending && isOldSeal && isOldMounts
             ? ('original' as const)
-            : isNewSeal && isNewMounts
+            : !pending && isNewSeal && isNewMounts
               ? ('applied' as const)
               : ('interrupted' as const);
         if (!writable)
@@ -402,7 +480,9 @@ export function createPersonVmResignSwitchover(
             status,
             digest: current.digest,
             intent,
-            stagePending: await hasStaging(staging, sealStage),
+            stagePending:
+              (await hasStaging(staging, sealStage)) ||
+              Boolean(await systemDisk?.stagePending()),
           };
         const target = action === 'apply' ? intent.candidate : intent.original;
         const targetBytes = referenceBytes(target);
@@ -416,6 +496,33 @@ export function createPersonVmResignSwitchover(
             staging,
             Buffer.from(JSON.stringify(intent)),
             guard,
+          );
+        }
+        const systemProof = intent.systemDisk;
+        if (
+          systemProof &&
+          (action === 'apply' || pending || status !== 'original')
+        ) {
+          if (action === 'apply') {
+            requireResign(newSystemDisk, 'system_disk_candidate');
+            await systemDisk!.backUp(systemProof.original, guard);
+          }
+          // Prevent a Host start from admitting a mixed root, catalog and seal.
+          if (!pending)
+            await replaceBytes(
+              pendingPath,
+              staging,
+              Buffer.from(operationId),
+              guard,
+            );
+          await systemDisk!.replace(
+            systemProof.original,
+            action === 'apply' ? newSystemDisk : undefined,
+            guard,
+          );
+          await systemDisk!.verifyReplacement(
+            action === 'apply' ? systemProof.candidate : systemProof.original,
+            systemProof.original.bytes,
           );
         }
         if (!isDeepStrictEqual(currentMounts, target.mounts)) {
@@ -443,6 +550,10 @@ export function createPersonVmResignSwitchover(
           JSON.parse(target.mounts.config),
         );
         await guard();
+        if (systemProof) {
+          await systemDisk!.clearStaging();
+          await rm(pendingPath, { force: true });
+        }
         await rm(staging, { force: true });
         await rm(sealStage, { force: true });
         await syncDiskPoolDirectory(home);
@@ -471,7 +582,22 @@ export function createPersonVmResignSwitchover(
             )))
       )
         return prepared;
-      return run('apply', input, prepared.intent);
+      try {
+        return await run('apply', input, prepared.intent);
+      } catch (error) {
+        if (prepared.intent?.systemDisk && !input.signal.aborted) {
+          try {
+            await run('rollback', input);
+          } catch (rollbackError) {
+            throw new AggregateError(
+              [error, rollbackError],
+              'vm_resign_system_disk_rollback',
+              { cause: error },
+            );
+          }
+        }
+        throw error;
+      }
     },
     async rollback(input: PersonVmResignRequest) {
       const observed = await run('inspect', input);

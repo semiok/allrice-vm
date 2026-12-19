@@ -2,6 +2,14 @@
   "schemaVersion": 2,
   "patches": [
     {
+      "id": "allrice-account-prompt-tool-declarations-v1",
+      "issue": "MET-309",
+      "upstreamVersion": "0.3.0-rc.4",
+      "kind": "protocol-extension",
+      "path": "apps/worker/src/native-web/account-system-prompt.ts",
+      "reason": "The account profile extends the public SystemPrompt service to apply the SaaS tool admission result after RC.4 assembles its provider-owned schema snapshot. Native ToolStep identity and system journal writes remain authoritative. Managed tool execution and final model publication recheck the live grant independently."
+    },
+    {
       "id": "allrice-person-vm-entry-admission-v1",
       "issue": "MET-271",
       "upstreamVersion": "0.3.0-rc.4",

@@ -10,10 +10,15 @@ import { LlmAttemptId, ToolCallId } from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import { SessionId } from '@deepseek-ai/dsh-session';
+import { SubagentRunId } from '@deepseek-ai/dsh-subagent';
 import type {} from '@deepseek-ai/dsh-tool-skill';
 import { expect, it, vi } from 'vitest';
 import { createAccountGoalGuestFixture as fixture } from '../../test/account-goal-guest.fixture.js';
+import { createFixtureSession } from '../../test/native-session.fixture.js';
 import type { installAccountGoalGuest } from './account-goal-guest.js';
+import { isDirectCreator } from './account-capabilities/subagent-policy.js';
+
+const modelSelection = { provider: 'fixture', model: 'fixture' };
 
 function gate() {
   let open!: () => void;
@@ -110,9 +115,14 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
     const snapshot = vi.fn();
     const stopSnapshot = ctx.on(
       'system-prompt/assemble',
-      (input, context, next) => {
+      (_input, context, next) => {
         if (context.scope === foreign)
-          snapshot(input.tools.map(({ name }) => name).sort());
+          snapshot(
+            ctx.tools
+              .getAll(foreign)
+              .map(({ name }) => name)
+              .sort(),
+          );
         return next();
       },
       { global: true, prepend: true },
@@ -130,7 +140,7 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
     }
     const admitted = await native.waterfall(
       'agent/pre-step',
-      { messages: [message], turn: 1, step: 1, signal },
+      { messages: [message], turn: 1, step: 1, signal, modelSelection },
       async () => ({ kind: 'enter', messages: [message] }),
     );
     expect(admitted.kind).toBe('enter');
@@ -230,8 +240,8 @@ it('uses the native terminal tool for the exact round and clears a joined Goal b
   }
 });
 
-function addChild(f: Awaited<ReturnType<typeof fixture>>, parent: Agent) {
-  const session = f.ctx.sessions.create(SessionId(randomUUID()), {
+async function addChild(f: Awaited<ReturnType<typeof fixture>>, parent: Agent) {
+  const session = await createFixtureSession(f.ctx, SessionId(randomUUID()), {
     meta: {
       cwd: f.session.header.cwd,
       origin: 'subagent',
@@ -245,16 +255,22 @@ function addChild(f: Awaited<ReturnType<typeof fixture>>, parent: Agent) {
     status: 'running',
     ctx: f.ctx,
   } as unknown as Agent;
-  const detach = f.ctx.agents.enter(child, parent);
+  const detach = f.ctx.agents.enter(child);
   const id = child.id;
-  const info = { id, runId: randomUUID(), local: true, provider: 'fixture' };
+  const info = {
+    id,
+    parentSessionId: parent.id,
+    runId: SubagentRunId(randomUUID()),
+    local: true,
+    provider: 'fixture',
+  };
   const carrier = scopeTarget({} as Context['subagents'], parent);
-  f.ctx.emit(carrier, 'subagent/start', info as never);
+  f.ctx.emit(carrier, 'subagent/start', info);
   return {
     child,
     async detach(stopReason: 'completed' | 'error' = 'completed') {
       await detach();
-      f.ctx.emit(carrier, 'subagent/end', { ...info, stopReason } as never);
+      f.ctx.emit(carrier, 'subagent/end', { ...info, stopReason });
     },
   };
 }
@@ -420,7 +436,7 @@ it('binds the round to its durable message and live native assistant attempt', a
     });
     const decision = await native.waterfall(
       'agent/pre-step',
-      { messages: [message], turn: 1, step: 1, signal },
+      { messages: [message], turn: 1, step: 1, signal, modelSelection },
       async () => ({ kind: 'enter', messages: [message] }),
     );
     expect(decision.kind).toBe('enter');
@@ -443,7 +459,7 @@ it('binds the round to its durable message and live native assistant attempt', a
     await expect(
       native.waterfall(
         'agent/pre-step',
-        { messages, turn: 1, step: 2, signal },
+        { messages, turn: 1, step: 2, signal, modelSelection },
         async () => ({ kind: 'enter', messages }),
       ),
     ).resolves.toMatchObject({ kind: 'enter' });
@@ -558,7 +574,13 @@ it('does not adopt the first native round after the original login loses its gra
     });
     const decision = f.native.waterfall(
       'agent/pre-step',
-      { messages: [message], turn: 1, step: 1, signal: f.signal },
+      {
+        messages: [message],
+        turn: 1,
+        step: 1,
+        signal: f.signal,
+        modelSelection,
+      },
       async () => ({ kind: 'enter', messages: [message] }),
     );
     await checking.ready;
@@ -667,7 +689,7 @@ it('escalates a natural family join and retains failed descendant teardown after
       },
       f.signal,
     );
-    const { child, detach } = addChild(f, f.agent);
+    const { child, detach } = await addChild(f, f.agent);
     drainChildren.mockImplementation(
       async (root: Agent, children: readonly SessionId[]) => {
         expect(root).toBe(f.agent);
@@ -767,9 +789,9 @@ it('joins the selected child tree and leaves the original parent open for later 
       },
       f.signal,
     );
-    const direct = addChild(f, f.agent);
-    const deeper = addChild(f, direct.child);
-    const second = addChild(f, f.agent);
+    const direct = await addChild(f, f.agent);
+    const deeper = await addChild(f, direct.child);
+    const second = await addChild(f, f.agent);
     drainChildren.mockImplementation(
       async (parent: Agent, ids: readonly SessionId[]) => {
         expect(parent).toBe(f.agent);
@@ -799,10 +821,10 @@ it('joins the selected child tree and leaves the original parent open for later 
     expect(await close).toMatchObject({ receipt: { join: { joined: true } } });
     expect(drainChildren).toHaveBeenCalledOnce();
     expect(drainDescendants).not.toHaveBeenCalled();
-    const later = addChild(f, f.agent);
+    const later = await addChild(f, f.agent);
     try {
       await f.ctx.agents.announce(later.child, 'startup');
-      expect(f.ctx.agents.isOwnedBy(later.child.id, f.agent)).toBe(true);
+      expect(isDirectCreator(f.ctx, later.child, f.agent)).toBe(true);
     } finally {
       await later.detach();
     }
@@ -824,7 +846,7 @@ it.each(['completed', 'error'] as const)(
         },
         f.signal,
       );
-      const child = addChild(f, f.agent);
+      const child = await addChild(f, f.agent);
       await child.detach(reason);
       f.ctx.goals.disarm(f.agent);
       const closing = f.guest.close({ scope: f.scope, disposition: 'natural' });
@@ -1001,7 +1023,7 @@ it('rejects an unauthorized Goal round before downstream agent/pre-step hooks ru
       await expect(
         native.waterfall(
           'agent/pre-step',
-          { messages: [message], turn: 1, step: 1, signal },
+          { messages: [message], turn: 1, step: 1, signal, modelSelection },
           async () => ({ kind: 'enter', messages: [message] }),
         ),
       ).resolves.toEqual({ kind: 'reject' });
@@ -1062,7 +1084,13 @@ it('rejects an unauthorized Goal round before downstream agent/pre-step hooks ru
       );
       const admitted = await ok.native.waterfall(
         'agent/pre-step',
-        { messages: [message], turn: 1, step: 1, signal: ok.signal },
+        {
+          messages: [message],
+          turn: 1,
+          step: 1,
+          signal: ok.signal,
+          modelSelection,
+        },
         async () => ({ kind: 'enter', messages: [message] }),
       );
       expect(admitted.kind).toBe('enter');

@@ -1907,7 +1907,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await expect(
           native.waterfall(
             'agent/pre-step',
-            { messages: [message], turn: 1, step: 1, signal },
+            {
+              messages: [message],
+              turn: 1,
+              step: 1,
+              signal,
+              modelSelection: { provider: 'fixture', model: 'fixture' },
+            },
             async () => ({ kind: 'enter', messages: [message] }),
           ),
         ).resolves.toMatchObject({ kind: 'enter' });

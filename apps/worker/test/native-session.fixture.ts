@@ -1,9 +1,12 @@
 import { Context } from '@deepseek-ai/cordis';
 import type {
+  SessionEvent,
   SessionHeader,
   SessionHeaderMeta,
   SessionId,
 } from '@deepseek-ai/dsh-session';
+import { SessionSeq } from '@deepseek-ai/dsh-session';
+import type {} from '@deepseek-ai/dsh-session-query';
 import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import { Session } from '@deepseek-ai/dsh-session-store';
 import { onTestFinished } from 'vitest';
@@ -65,4 +68,33 @@ export async function createFixtureSession(
     await data.close();
     throw error;
   }
+}
+
+/** A live-only query port for tests that own the events returned by the Host. */
+export function provideFixtureSessionQuery(
+  ctx: Context,
+  project: (events: readonly SessionEvent[]) => readonly SessionEvent[] = (
+    events,
+  ) => events,
+) {
+  const query: Pick<Context['sessionQuery'], 'observeSession'> = {
+    async observeSession(id, options) {
+      options?.signal?.throwIfAborted();
+      const session = ctx.sessions.get(id);
+      if (!session) throw Error('Missing live fixture session');
+      const events = project(session.snapshotEvents());
+      const cut = {
+        source: 'live' as const,
+        header: session.header,
+        inheritedEventCount: session.inheritedEventCount,
+        events,
+        cursor: session.seq === 0 ? (-1 as const) : SessionSeq(session.seq - 1),
+        data: session.readonlyView(),
+        retain: () => cut,
+        [Symbol.dispose]() {},
+      };
+      return cut;
+    },
+  };
+  return ctx.provide('sessionQuery', query);
 }

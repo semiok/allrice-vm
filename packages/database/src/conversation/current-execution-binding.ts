@@ -62,9 +62,9 @@ const installed =
   DSH_INSTALLED_DISTRIBUTION as typeof DSH_INSTALLED_DISTRIBUTION & {
     nativeSessionCompatibility?: unknown;
   };
-// The distribution generator copies the entire installed record into the
-// build. Cross-generation edges are added there after replay review. A release
-// with no such evidence has only same-generation compatibility.
+// The distribution generator carries the installed generation's reviewed
+// compatibility edges into the runtime. Each edge binds the replay evidence
+// to one profile and one direction between journal contracts.
 const reviewedContinuations = z
   .array(continuationReviewSchema)
   .parse(installed.nativeSessionCompatibility ?? []);

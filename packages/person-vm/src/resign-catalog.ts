@@ -3,7 +3,10 @@ import { lstat, realpath } from 'node:fs/promises';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { isDeepStrictEqual } from 'node:util';
-import { retainedReadonlyMounts } from './readonly-artifact.ts';
+import {
+  retainedNodeImageUpgrade,
+  retainedReadonlyMounts,
+} from './readonly-artifact.ts';
 
 export type ResignMountRecord = Readonly<{
   config: string;
@@ -49,12 +52,15 @@ export function replaceResignMounts(
   next: unknown,
   previousControlsHost: string,
   controlsHost: string,
+  replaceSystemDisk = false,
 ): ResignMountRecord {
   const config = object(JSON.parse(record.config));
   const oldRef = object(previous);
   const mounts = Array.isArray(config.mounts)
     ? config.mounts.map(object)
     : incompatible();
+  let imageFields:
+    { image: unknown; manifest_digest: unknown; env: unknown } | undefined;
   if (oldRef.launch !== undefined) {
     const launch = object(oldRef.launch);
     const image = object(object(config.image).Oci);
@@ -66,16 +72,51 @@ export function replaceResignMounts(
       resources.max_memory_mib !== launch.memoryMiB
     )
       incompatible();
+    const target = object(object(next).launch);
+    if (
+      target.imageRef !== launch.imageRef ||
+      target.imageDigest !== launch.imageDigest
+    ) {
+      const upgrade = retainedNodeImageUpgrade(
+        launch.imageRef,
+        target.imageRef,
+      );
+      if (!replaceSystemDisk || !upgrade || !Array.isArray(config.env))
+        incompatible();
+      const rootDisk = object(image.root_disk);
+      if (
+        rootDisk.kind !== 'flat' ||
+        typeof rootDisk.size_mib !== 'number' ||
+        !Number.isSafeInteger(rootDisk.size_mib) ||
+        rootDisk.size_mib <= 0
+      )
+        incompatible();
+      const versions = config.env
+        .map(object)
+        .filter(({ key }) => key === 'NODE_VERSION');
+      if (versions.length !== 1 || versions[0]?.value !== upgrade.before)
+        incompatible();
+      imageFields = {
+        image: { Oci: { ...image, reference: target.imageRef } },
+        manifest_digest: target.imageDigest,
+        env: config.env.map((entry) =>
+          entry === versions[0]
+            ? { ...versions[0], value: upgrade.after }
+            : entry,
+        ),
+      };
+    }
   }
+  if (replaceSystemDisk !== Boolean(imageFields)) incompatible();
   const oldMounts = retainedReadonlyMounts(previous, previousControlsHost);
   const newMounts = retainedReadonlyMounts(next, controlsHost);
   const sameMounts = (a: unknown[], b: typeof oldMounts) =>
     a.length === b.length &&
     b.every((entry) => a.some((mount) => isDeepStrictEqual(entry, mount)));
   if (!sameMounts(mounts, oldMounts)) incompatible();
-  const changed = !sameMounts(mounts, newMounts);
+  const changed = Boolean(imageFields) || !sameMounts(mounts, newMounts);
   const updated = changed
-    ? JSON.stringify({ ...config, mounts: newMounts })
+    ? JSON.stringify({ ...config, ...imageFields, mounts: newMounts })
     : record.config;
   if (record.overrides === null) return { config: updated, overrides: null };
   const envelope = object(JSON.parse(record.overrides));
@@ -85,6 +126,15 @@ export function replaceResignMounts(
   // only the resolved config would invalidate the hash for all overrides.
   const patch = object(envelope.caller_config_overrides);
   const spec = object(patch.spec);
+  if (
+    imageFields &&
+    (!isDeepStrictEqual(spec.image, config.image) ||
+      !Array.isArray(spec.env) ||
+      spec.env.some(
+        (entry) => Array.isArray(entry) && entry[0] === 'NODE_VERSION',
+      ))
+  )
+    incompatible();
   if (
     spec.mounts !== undefined &&
     (!Array.isArray(spec.mounts) || !sameMounts(spec.mounts, oldMounts))
@@ -100,6 +150,7 @@ export function replaceResignMounts(
         ...patch,
         spec: {
           ...spec,
+          ...(imageFields && { image: imageFields.image }),
           ...(spec.mounts !== undefined && { mounts: newMounts }),
         },
       },

@@ -1,4 +1,5 @@
 import { isLiveDirectSubagent } from './account-capabilities/subagent-policy.js';
+import { admitAccountPromptTools } from './account-system-prompt.js';
 import { inspectNativeSession } from './history-checkpoint.js';
 import { refreshVocationalPolicy } from './account-capabilities/vocational-policy.js';
 import {
@@ -1150,14 +1151,18 @@ export function installAccountEmployeeToolGuard(
           : !context.toolStep && scope === agent
             ? ctx.tools.getAll(agent)
             : [];
-      const baseTools = declared.map(
-        ({ name, description, parameters, deferLoading }) => ({
-          name,
-          description,
-          parameters,
-          ...(deferLoading && { deferLoading }),
-        }),
-      );
+      const baseTools = declared.flatMap((definition) => {
+        const { name, description, parameters, deferLoading } = definition;
+        if (ctx.tools.get(name, agent) !== definition) return [];
+        return [
+          {
+            name,
+            description,
+            parameters,
+            ...(deferLoading && { deferLoading }),
+          },
+        ];
+      });
       // Keep prior registry entries mounted for DSH's transcript diff.
       // The request and execution guards admit only the current return subset.
       const retainedHuman =
@@ -1331,6 +1336,7 @@ export function installAccountEmployeeToolGuard(
           agent,
           tools: new Map(approved.map((schema) => [schema.name, schema])),
         });
+      admitAccountPromptTools(context, approved);
       return {
         ...prompt,
         ...((options.antCollab || subagents) && {

@@ -271,7 +271,7 @@ async function openControlHost(
           path: ':memory:',
           openAt: 'never',
         });
-        await ctx.plugin(m.controller.default, { nativeOpen: false });
+        await ctx.plugin(m.controller.default, {});
         live();
         ctx.llm.registerAdapter([PROVIDER], new DeniedAdapter());
         server = new m.sdk.HarnessSdkJsonRpcServer(ctx, {

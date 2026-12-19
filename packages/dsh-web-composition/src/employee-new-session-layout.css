@@ -60,12 +60,12 @@
 /* The primary conversation's hero has no header, including its focus targets. */
 .allrice-account-workbench
   [data-phase='hero']:has(
-    > [data-conversation-content][data-conversation-region='chat']
+    [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
   )
   > header[data-window-drag],
 .allrice-account-workbench
   [data-phase='hero']:has(
-    > [data-conversation-content][data-conversation-region='chat']
+    [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
   )
   > [data-slot='conversation.header']
   > header[data-window-drag] {

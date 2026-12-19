@@ -15,6 +15,8 @@ import { brandMediaTools } from '@allrice/contracts';
 import { afterEach, expect, it, vi, type MockInstance } from 'vitest';
 import { serverResponseSchema } from '@deepseek-ai/dsh-client-connection';
 import * as Database from '@allrice/database';
+import { TYPERT_REMOTE as ModelsRemote } from '@deepseek-ai/dsh-api-settings-controller/remote';
+import { isFixedSessionSchedule } from '../d-entry/schedule-snapshot.js';
 import { TYPERT_REMOTE as NATIVE_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { TYPERT_REMOTE as SUBAGENTS_REMOTE } from '@deepseek-ai/dsh-subagent/remote';
 import type { SessionAddress } from '@deepseek-ai/dsh-api-session-controller/types';
@@ -890,13 +892,17 @@ it
         const unary = transport.readUnaryReply.bind(transport);
         vi.spyOn(transport, 'readUnaryReply').mockImplementation(
           async (...args) => {
-            if (args[0] === 'schedule/update') scheduleUpdates++;
+            const action =
+              args[0] === 'schedule/edit'
+                ? JSON.parse(args[1]).request.action
+                : undefined;
+            if (action === 'update') scheduleUpdates++;
             const reply = await unary(...args);
-            if (args[0] === 'schedule/update' && holdScheduleUpdate) {
+            if (action === 'update' && holdScheduleUpdate) {
               updateReturned.resolve();
               await releaseUpdate.promise;
             }
-            if (dropScheduleReceipt && args[0] === 'schedule/delete') {
+            if (dropScheduleReceipt && action === 'delete') {
               expect(
                 serverResponseSchema.parse(JSON.parse(reply)).result,
               ).toMatchObject({ ok: true, value: { deleted: true } });
@@ -1205,7 +1211,9 @@ it
                 signal,
               );
               const row = catalog.find(
-                ({ sessionId: owner }) => owner === sessionId,
+                (row) =>
+                  isFixedSessionSchedule(row) &&
+                  row.target.sessionId === sessionId,
               );
               if (row?.kind !== 'after')
                 throw Error(
@@ -1215,28 +1223,15 @@ it
             },
             { timeout: 5_000 },
           );
-          const {
-            id: schedule,
-            kind,
-            title,
-            prompt,
-            afterSeconds,
-            scheduledAt,
-          } = previous;
+          const { id: schedule, updatedAt } = previous;
           const guard = () => f.owner.scheduleWriteGuard(sessionId, [schedule]);
           const updateArgs = {
+            boundSessionId: sessionId,
             request: {
               id: schedule,
-              sessionId,
-              expected: {
-                id: schedule,
-                kind,
-                title,
-                prompt,
-                afterSeconds,
-                scheduledAt,
-              },
-              title: 'Updated native reminder',
+              action: 'update',
+              expectedUpdatedAt: updatedAt ?? null,
+              patch: { title: 'Updated native reminder' },
             },
           };
           const assertCurrent = async (active: AbortSignal) =>
@@ -1245,7 +1240,7 @@ it
           cancelScheduleBeforeOffer = canceled;
           await expect(
             f.owner.runSchedule(
-              'schedule/update',
+              'schedule/edit',
               updateArgs,
               assertCurrent,
               canceled.signal,
@@ -1258,7 +1253,7 @@ it
           const rejected = new Error('Current schedule admission was revoked');
           await expect(
             f.owner.runSchedule(
-              'schedule/update',
+              'schedule/edit',
               updateArgs,
               assertCurrent,
               signal,
@@ -1276,7 +1271,7 @@ it
           expect(beforeUpdate()).toBe(true);
           holdScheduleUpdate = true;
           const updated = f.owner.runSchedule(
-            'schedule/update',
+            'schedule/edit',
             updateArgs,
             assertCurrent,
             signal,
@@ -1301,7 +1296,7 @@ it
           }
           await expect(updated).resolves.toMatchObject({
             ok: true,
-            value: { updated: true },
+            value: { id: schedule, title: 'Updated native reminder' },
           });
           expect(beforeUpdate()).toBe(false);
           expect(pendingUpdate()).toBe(false);
@@ -1309,8 +1304,11 @@ it
           const beforeWrite = guard();
           expect(beforeWrite()).toBe(true);
           const edited = f.owner.runSchedule(
-            'schedule/delete',
-            { request: { id: schedule, sessionId } },
+            'schedule/edit',
+            {
+              boundSessionId: sessionId,
+              request: { id: schedule, action: 'delete' },
+            },
             async (active) => active.throwIfAborted(),
             signal,
           );
@@ -4815,7 +4813,7 @@ it.skipIf(!cli)(
     expect(result.ok).toBe(true);
     if (!result.ok) throw Error('actual native model catalog was unavailable');
     expect(
-      NATIVE_REMOTE.methods['models/catalog'].result
+      ModelsRemote.methods['models/catalog'].result
         .create()
         .parse(result.value),
     ).toEqual(result.value);

@@ -8,7 +8,7 @@ import type {
 } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry, { agentEvents, type Agent } from '@deepseek-ai/dsh-agent';
-import { turnBoundaryProjectionDefinition } from '@deepseek-ai/dsh-agent-loop';
+import { agentPresetProjectionDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import CommandRuntime, { parseCommand } from '@deepseek-ai/dsh-commands';
 import { GoalService } from '@deepseek-ai/dsh-goal';
 import { carrierKeyOf, createScope } from '@deepseek-ai/dsh-scope';
@@ -16,9 +16,11 @@ import SessionStore from '@deepseek-ai/dsh-session-store';
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import { accountSystemPrompt } from '../src/native-web/account-system-prompt.js';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
+import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import { vi } from 'vitest';
-import { z } from 'zod';
+import { createFixtureSession } from './native-session.fixture.js';
 import { installAccountEmployeeToolGuard } from '../src/native-web/account-employee-tool-guard.js';
 import {
   guardAccountGoalService,
@@ -32,15 +34,15 @@ export async function createAccountGoalGuestFixture(
   identity?: { scope: DEntryGoalScope; binding: DEntryEmployeeSessionBinding },
 ) {
   const ctx = new Context();
-  await ctx.plugin(AgentRegistry);
   await ctx.plugin(SessionStore);
   await ctx.plugin(SessionProjectionRegistry);
+  await ctx.plugin(AgentRegistry);
   await ctx.plugin(CommandRuntime);
   await ctx.plugin(guardAccountGoalService(GoalService));
   if (withTools) {
-    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(accountSystemPrompt(SystemPrompt), {});
     await ctx.plugin(ToolRuntime, {});
-    ctx.sessionProjections.register(turnBoundaryProjectionDefinition);
+    await ctx.plugin(NativeToolRegistry);
   }
 
   const packages = createRequire(import.meta.url);
@@ -88,18 +90,14 @@ export async function createAccountGoalGuestFixture(
   ctx.provide('agentPresets', {
     composedPreset: () => preset,
   } as unknown as Context['agentPresets']);
-  const presetSchema = z.string().nullable();
-  ctx.sessionProjections.register({
-    key: 'agentPreset',
-    stateVersion: 1,
-    stateSchema: presetSchema,
-    init: (): string | null => preset,
-    apply: (state) => state,
-    wire: { viewSchema: presetSchema, view: (state) => state },
-  });
-  const session = ctx.sessions.create(scope.nativeSessionId as SessionId, {
-    meta: { cwd: binding.cwd, agentPreset: preset },
-  });
+  await ctx.sessionProjections.register(agentPresetProjectionDefinition);
+  const session = await createFixtureSession(
+    ctx,
+    SessionId(scope.nativeSessionId),
+    {
+      meta: { cwd: binding.cwd, agentPreset: preset },
+    },
+  );
   const lifecycle = { status: 'idle', wait: Promise.resolve() };
   const agent = {
     id: session.id,

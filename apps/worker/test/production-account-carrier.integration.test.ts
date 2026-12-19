@@ -315,7 +315,7 @@ async function startNativeMemberTurn(
     permits: async (target) =>
       target.employeeInstanceId === identity.employeeInstanceId,
   });
-  const controller = new SessionController(ctx, { nativeOpen: false });
+  const controller = new SessionController(ctx, {});
   fixture.host.provide('agents', ctx.agents);
   fixture.host.provide('sessionQuery', ctx.sessionQuery);
   Object.assign(fixture.catalog, {
@@ -426,6 +426,8 @@ async function startNativeMemberTurn(
         {
           agents: ctx.agents,
           sessions: ctx.sessions,
+          get: ctx.get.bind(ctx),
+          sessionQuery: ctx.sessionQuery,
           sessionPersistence: ctx.sessionPersistence,
           sessionController: controller,
         },
@@ -2384,7 +2386,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         } as unknown as Context['fileUploads']);
       const controller =
         nativeContext.get('sessionController') ??
-        new SessionController(nativeContext, { nativeOpen: false });
+        new SessionController(nativeContext, {});
       const terminalFrames = new Map<string, SessionControlFrame>();
       cleanup.push(
         nativeContext.sessionProjections.onChanged(
@@ -2398,8 +2400,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               terminalFrames.set(session.id, {
                 type: 'projection',
                 sessionId: session.id,
-                key,
-                value: timing,
+                changes: [{ key, val: timing }],
                 seq,
               });
           },
@@ -2416,7 +2417,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             label,
             delivery: 'caller',
             signal,
-            request: { parent, prompt: [{ type: 'text', text: label }] },
+            parent,
+            prompt: [{ type: 'text', text: label }],
           }),
         ),
       );
