@@ -1,4 +1,4 @@
-import { inspectNativeSession } from './history-checkpoint.js';
+import { inspectNativeSession } from './native-session-observation.js';
 import { installModelDisclosureHistory } from './account-capabilities/model-disclosure.js';
 import { isTeamReturnVocationalToolName } from './account-delegation-wire.js';
 import type { z as Zod } from 'zod';
@@ -198,6 +198,7 @@ export const inject = [
   'sessionController',
   'sessionPersistence',
   'sessionProjections',
+  'sessionQuery',
   'sessionTitle',
   'sessions',
   'shellEnv',

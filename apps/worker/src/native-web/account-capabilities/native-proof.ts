@@ -1,5 +1,5 @@
 import { isLiveDirectSubagent } from './subagent-policy.js';
-import { inspectNativeSession } from '../history-checkpoint.js';
+import { inspectNativeSession } from '../native-session-observation.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { isDeepStrictEqual } from 'node:util';
 import type { Context } from '@deepseek-ai/cordis';

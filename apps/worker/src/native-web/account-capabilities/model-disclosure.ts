@@ -1,4 +1,4 @@
-import { inspectNativeSession } from '../history-checkpoint.js';
+import { inspectNativeSession } from '../native-session-observation.js';
 import type {} from '@deepseek-ai/dsh-tool-registry-ptc';
 import type {
   DEntryModelDisclosure,

@@ -1,6 +1,6 @@
 import { isLiveDirectSubagent } from './account-capabilities/subagent-policy.js';
 import { admitAccountPromptTools } from './account-system-prompt.js';
-import { inspectNativeSession } from './history-checkpoint.js';
+import { inspectNativeSession } from './native-session-observation.js';
 import { refreshVocationalPolicy } from './account-capabilities/vocational-policy.js';
 import {
   permitsReturnTool,

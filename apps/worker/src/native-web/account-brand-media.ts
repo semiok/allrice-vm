@@ -1,4 +1,4 @@
-import { inspectNativeSession } from './history-checkpoint.js';
+import { inspectNativeSession } from './native-session-observation.js';
 import { projectAccountBrandMediaRequest } from './account-capabilities/history-projection.js';
 import {
   hasSkillName,

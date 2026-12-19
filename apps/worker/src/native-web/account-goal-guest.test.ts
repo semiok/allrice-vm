@@ -470,13 +470,30 @@ it('binds the round to its durable message and live native assistant attempt', a
     const notice = session.append('user/message', reminder, {
       surfaceOp: 'append',
     });
+    const compactionId = CompactionId(randomUUID());
+    const compaction = session.append('compaction/start', {
+      compactionId,
+      turn: 1,
+    });
+    const summary = [
+      { type: 'text' as const, text: 'Compacted native context' },
+    ];
+    const summaryEvent = session.append('compaction/summary', {
+      compactionId,
+      summary,
+      shadowedRange: { start: catalogEvent.seq, end: notice.seq },
+      shadowedSeqs: [catalogEvent.seq, notice.seq],
+      shadowedTokenCount: 0,
+      provider: 'fixture',
+      model: 'fixture',
+    });
     const context = session.append(
       'user/message',
       createUserMessage({
-        content: [{ type: 'text', text: 'Compacted native context' }],
+        content: summary,
         source: {
           kind: 'compact-checkpoint',
-          compactionId: CompactionId(randomUUID()),
+          compactionId,
         },
       }),
       {
@@ -485,9 +502,16 @@ it('binds the round to its durable message and live native assistant attempt', a
           startSeq: catalogEvent.seq,
           endSeq: notice.seq,
         },
-        sourceEventSeqs: [input.seq, catalogEvent.seq, notice.seq],
+        sourceEventSeqs: [
+          compaction.seq,
+          summaryEvent.seq,
+          input.seq,
+          catalogEvent.seq,
+          notice.seq,
+        ],
       },
     );
+    session.append('compaction/end', { compactionId, turn: 1 });
     const nativeAttemptId = LlmAttemptId('native-attempt-1');
     native.emit('agent/assistant-stream', {
       frame: {
@@ -1139,7 +1163,11 @@ it('rejects an unauthorized Goal round before downstream agent/pre-step hooks ru
       ).resolves.toBeNull();
 
       // Negative: after compaction/end or revoked Goal activation, readRound returns null.
-      ok.session.append('compaction/end', { compactionId, turn: 1 });
+      ok.session.append('compaction/end', {
+        compactionId,
+        turn: 1,
+        error: 'Fixture summary was interrupted',
+      });
       await expect(
         ok.guest.readRound(
           {
@@ -1158,9 +1186,7 @@ it('rejects an unauthorized Goal round before downstream agent/pre-step hooks ru
         compactionId: secondCompactionId,
         turn: 1,
       });
-      ok.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
-      ok.lifecycle.status = 'idle';
-      await ok.guest.close({ scope: ok.scope, disposition: 'revoke' });
+      const closed = ok.guest.close({ scope: ok.scope, disposition: 'revoke' });
       await expect(
         ok.guest.readRound(
           {
@@ -1173,6 +1199,14 @@ it('rejects an unauthorized Goal round before downstream agent/pre-step hooks ru
           ok.signal,
         ),
       ).resolves.toBeNull();
+      ok.session.append('compaction/end', {
+        compactionId: secondCompactionId,
+        turn: 1,
+        error: 'Fixture authority was revoked',
+      });
+      ok.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
+      ok.lifecycle.status = 'idle';
+      await closed;
     } finally {
       removeDownstream();
     }

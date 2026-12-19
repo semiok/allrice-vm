@@ -1,5 +1,5 @@
 import { isLiveDirectSubagent } from './account-capabilities/subagent-policy.js';
-import { inspectNativeSession } from './history-checkpoint.js';
+import { inspectNativeSession } from './native-session-observation.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';

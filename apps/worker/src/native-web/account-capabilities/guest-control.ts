@@ -1,4 +1,4 @@
-import { inspectNativeSession } from '../history-checkpoint.js';
+import { inspectNativeSession } from '../native-session-observation.js';
 import type { ReadMaterialHistory } from './history-projection.js';
 import { setTimeout as delay } from 'node:timers/promises';
 import { addAbortListener } from 'node:events';

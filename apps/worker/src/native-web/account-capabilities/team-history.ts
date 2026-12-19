@@ -1,5 +1,5 @@
 import type {} from '@deepseek-ai/dsh-tool-registry-ptc';
-import { inspectNativeSession } from '../history-checkpoint.js';
+import { inspectNativeSession } from '../native-session-observation.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import type { DEntryModelDisclosureProof } from '@allrice/contracts';
 import type { Agent } from '@deepseek-ai/dsh-agent';

@@ -1,4 +1,4 @@
-import { inspectNativeSession } from '../history-checkpoint.js';
+import { inspectNativeSession } from '../native-session-observation.js';
 import type {} from '@allrice/d-entry-principal/host';
 import { accountGuestReadTransportFailed } from './guest-control.js';
 import { accountEmployeeToolUnavailable } from './native-proof.js';

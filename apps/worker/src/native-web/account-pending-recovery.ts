@@ -1,4 +1,4 @@
-import { inspectNativeSession } from './history-checkpoint.js';
+import { inspectNativeSession } from './native-session-observation.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Agent } from '@deepseek-ai/dsh-agent';
