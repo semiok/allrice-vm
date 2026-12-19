@@ -558,6 +558,7 @@ export async function setupNativeWebFixture(
          ...(${Boolean(isolated.nativeMemoryEnabled || isolated.accountGoalEnabled || isolated.accountBrandMedia || isolated.accountSubagentControl || managedModel?.vocationalTools?.length)} ? ['systemPrompt'] : []),
          'skills',
          ...(${Boolean(managedModel?.vocationalTools?.length || isolated.accountVocationalControl)} ? ['connection'] : []),
+         ...(${Boolean(managedModel?.vocationalTools?.length && !isolated.accountVocationalControl)} ? ['sessionController'] : []),
          ...(${Boolean(managedModel?.vocationalTools?.length)} ? ['fileUploads'] : []),
          ...(${Boolean(isolated.nativeMemoryEnabled || managedModel?.vocationalTools?.length || isolated.accountSubagentControl || isolated.accountBrandMedia === 'production-control')} ? ['agents'] : []),
          ...(${isolated.accountBrandMedia === 'production-control' || isolated.accountVocationalControl === true} ? ['agentPresets'] : []),

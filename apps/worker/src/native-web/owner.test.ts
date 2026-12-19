@@ -503,7 +503,12 @@ it.each([false, true])(
       ...layers,
       JSON.parse(JSON.stringify(patches)),
     ]);
-    const presetIds = ['preset-standard', 'preset-ptc', 'preset-cordis'];
+    const presetIds = [
+      'preset-standard',
+      'preset-chat',
+      'preset-ptc',
+      'preset-cordis',
+    ];
     expect(patches.map(({ id }) => id)).toEqual(presetIds);
     expect(composed.find(({ id }) => id === 'tool-web')?.disabled).toBe(true);
     for (const id of presetIds) {

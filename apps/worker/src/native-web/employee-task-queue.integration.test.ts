@@ -205,6 +205,7 @@ import ToolResultPruner, {
   PRUNE_MARKER,
 } from '@deepseek-ai/dsh-compaction-tool-result-pruner';
 import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import Subagents, {
   SubagentRunId,
@@ -977,7 +978,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await ctx.plugin(AgentRegistry);
     await ctx.plugin(jsonlPersistence, { root, compression: 'none' });
     await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SystemPrompt, {});
     await ctx.plugin(ToolRuntime, {});
     await ctx.plugin(LlmRuntime);
@@ -4461,7 +4463,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await ctx.plugin(AgentRegistry);
         await ctx.plugin(jsonlPersistence, { root: path, compression: 'none' });
         await ctx.plugin(SessionStore);
-        await ctx.plugin(SessionProjectionRegistry);
+        await ctx.plugin(SessionData).await();
+        await ctx.plugin(SessionProjectionRegistry).await();
         await ctx.plugin(SystemPrompt, {});
         await ctx.plugin(ToolRuntime, {});
         await ctx.plugin(LlmRuntime);
@@ -21184,7 +21187,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     try {
       await ctx.plugin(AgentRegistry);
       await ctx.plugin(SessionStore);
-      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SessionData).await();
+      await ctx.plugin(SessionProjectionRegistry).await();
       await ctx.plugin(SystemPrompt, {});
       await ctx.plugin(ToolRuntime, {});
       await ctx.plugin(LlmRuntime);
@@ -22387,7 +22391,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     try {
       await ctx.plugin(AgentRegistry);
       await ctx.plugin(SessionStore);
-      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SessionData).await();
+      await ctx.plugin(SessionProjectionRegistry).await();
       await ctx.plugin(SystemPrompt, {});
       await ctx.plugin(ToolRuntime, {});
       await ctx.plugin(LlmRuntime);
@@ -22657,7 +22662,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await ctx.plugin(AgentRegistry);
       await ctx.plugin(SessionStore);
       await ctx.plugin(SessionQuery, []);
-      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SessionData).await();
+      await ctx.plugin(SessionProjectionRegistry).await();
       await ctx.plugin(SystemPrompt, {});
       await ctx.plugin(ToolRuntime, {});
       await ctx.plugin(LlmRuntime);
@@ -23012,7 +23018,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       try {
         await ctx.plugin(AgentRegistry);
         await ctx.plugin(SessionStore);
-        await ctx.plugin(SessionProjectionRegistry);
+        await ctx.plugin(SessionData).await();
+        await ctx.plugin(SessionProjectionRegistry).await();
         ctx.provide('tokenMeter', { estimateMessage: () => 1 });
         const pruner = new ToolResultPruner(ctx, {
           thresholdChars: 160,
@@ -25767,7 +25774,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         compression: 'none',
       });
       await ctx.plugin(SessionStore);
-      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SessionData).await();
+      await ctx.plugin(SessionProjectionRegistry).await();
       await ctx.plugin(SkillRegistry, {});
       await ctx.plugin(SystemPrompt, {});
       await ctx.plugin(ToolRuntime, {});

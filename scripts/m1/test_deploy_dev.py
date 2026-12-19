@@ -1171,9 +1171,15 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
                 echo verify >> "$TRACE"
                 [ "$CASE" != verify ]
             }
+            activate_plists() {
+                [ "$(sed -n 1p "$INFLIGHT/state")" = resign-writer ] || return 99
+                mv -f "$PLIST_STAGE/web.plist" "$WEB_PLIST" &&
+                    mv -f "$PLIST_STAGE/worker.plist" "$WORKER_PLIST"
+            }
             start_both_on() {
                 echo "start:${1:0:8}" >> "$TRACE"
                 [ "${1:0:8}" != aaaaaaaa ] || { [ "$(contract_row)" = row:1 ]; return; }
+                [ "$3" = pinned-node ] || return 99
                 [ "$CASE" != startup-early ] || return 1
                 printf row:2 > "$CONTRACT_FILE"
                 [ "$CASE" != startup-late ]
@@ -1183,9 +1189,12 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
                 echo forward >> "$TRACE"
             }
             verify_restored_vm_owner() {
-                [ "$4" = managed ] && [ "$(contract_row)" = row:2 ] || return 99
+                [ "$3 $4" = 'running 73001 managed' ] && [ "$(contract_row)" = row:2 ] || return 99
+                [ -z "${5:-}" ] || [ "$5" = 661e00de-c0fc-45e6-a1db-bfd158aedad8 ] || return 99
                 echo owner >> "$TRACE"
+                echo 661e00de-c0fc-45e6-a1db-bfd158aedad8
             }
+            job_state() { echo 'running 73001'; }
             deploy_smoke() {
                 [ -f "$INFLIGHT/person-vm-resign.json" ] || return 99
                 echo smoke >> "$TRACE"
@@ -1199,11 +1208,11 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
                    'snapshot', 'resign:apply', 'verify']
         reverse = ['stop:resign-restore', 'resign:rollback', 'stopped', 'start:aaaaaaaa']
         for failure, expected, rc in (
-            ('none', ['start:bbbbbbbb', 'smoke', 'owner'], 0),
+            ('none', ['start:bbbbbbbb', 'owner', 'smoke', 'owner'], 0),
             ('verify', ['stop:restore'] + reverse[1:], 4),
             ('startup-early', ['start:bbbbbbbb'] + reverse, 1),
             ('startup-late', ['start:bbbbbbbb', 'forward'], 1),
-            ('smoke', ['start:bbbbbbbb', 'smoke', 'forward'], 5),
+            ('smoke', ['start:bbbbbbbb', 'owner', 'smoke', 'forward'], 5),
         ):
             with self.subTest(failure=failure):
                 self.remove_deploy_build()
@@ -1396,6 +1405,7 @@ if (process.platform !== 'darwin')
         state, operation = self.managed_vm_fixture_state()
         sha, artifact = 'b' * 40, 'sha256:' + 'b' * 64
         candidate = self.release(sha=sha)
+        write(os.path.join(candidate, 'package.json'), '{"engines":{"node":">=24.22.3"}}')
         write(os.path.join(self.initial_release, 'packages/contracts/dist/native-journal-contract.js'),
               'export const NATIVE_JOURNAL_CONTRACT = { current: 1, readsFrom: 1 };\n')
         write(os.path.join(state, 'state'), 'resign-writer\n' + 'a' * 40 + '\n')
@@ -1403,12 +1413,15 @@ if (process.platform !== 'darwin')
               json.dumps({'operationId': operation, 'previousRoot': self.initial_release,
                           'previousSha': 'a' * 40, 'root': candidate, 'sha': sha,
                           'artifactId': artifact}), 0o600)
-        for role in ('worker', 'web'):
-            plist = self.plist(role, candidate)
-            plist['EnvironmentVariables'].update(ALLRICE_RELEASE_SHA=sha,
-                                                 ALLRICE_DSH_NATIVE_ARTIFACT_ID=artifact)
-            with open(self.live_plist(role), 'wb') as f:
-                plistlib.dump(plist, f)
+        def write_candidate_plists(web_node):
+            for role in ('worker', 'web'):
+                plist = self.plist(role, candidate)
+                node = web_node if role == 'web' else '24.22.3'
+                plist['ProgramArguments'][0] = os.path.join(self.home, f'.local/opt/node-{node}/bin/node')
+                plist['EnvironmentVariables'].update(ALLRICE_RELEASE_SHA=sha,
+                                                     ALLRICE_DSH_NATIVE_ARTIFACT_ID=artifact)
+                with open(self.live_plist(role), 'wb') as f:
+                    plistlib.dump(plist, f)
 
         run = r"""
             take_lock() { :; }
@@ -1424,42 +1437,58 @@ if (process.platform !== 'darwin')
             start_job() { echo "start:$1"; [ -f "$2" ]; }
             worker_vm_recovery() {
                 [ "$1" = "$CANDIDATE" ] && [ "$2 $3" = '73001 open' ] || return 99
-                local state=$VM_STATE
-                if [ -n "$LOSE_HOST" ] && [ -f "$INFLIGHT/web-ready" ]; then state=uninstalled; fi
-                echo "661e00de-c0fc-45e6-a1db-bfd158aedad8 $state"
+                local state=$VM_STATE boot=661e00de-c0fc-45e6-a1db-bfd158aedad8
+                if [ -f "$INFLIGHT/web-ready" ]; then
+                    case "$AFTER_WEB" in
+                    uninstalled) state=uninstalled ;;
+                    rebooted) boot=93751e00-5220-423e-9ec1-da2c733f562c ;;
+                    wake-ready) state=wake-ready ;;
+                    esac
+                fi
+                echo "$boot $state"
             }
             # Record the moment Web is ready, so the final Worker sample can
             # deterministically lose its Host after Web startup.
             wait_ready() {
+                [ "$6" = pinned-node ] || return 99
                 echo "ready:$4:$2"
                 if [ "$4" = web ]; then touch "$INFLIGHT/web-ready"; fi
             }
             recover
         """
-        for contract, host, lose, rc in (
-            ('row:1', 'uninstalled', '', 1),
-            ('row:2', 'host-ready', 'yes', 1),
-            ('row:2', 'host-ready', '', 0),
+        for phase, contract, host, after_web, web_node, rc in (
+            ('resign-writer', 'row:1', 'uninstalled', '', '24.22.3', 1),
+            ('resign-writer', 'row:2', 'host-ready', 'uninstalled', '24.22.3', 1),
+            ('switching', 'row:2', 'host-ready', 'rebooted', '24.22.3', 1),
+            ('switching', 'row:2', 'host-ready', '', '22.23.2', 1),
+            ('switching', 'row:2', 'host-ready', 'wake-ready', '24.22.3', 0),
         ):
-            with self.subTest(contract=contract, host=host, lose=lose):
+            with self.subTest(phase=phase, contract=contract, host=host, after_web=after_web, web_node=web_node):
+                write(os.path.join(state, 'state'), phase + '\n' + 'a' * 40 + '\n')
+                marker = os.path.join(state, 'web-ready')
+                if os.path.exists(marker):
+                    os.unlink(marker)
+                write_candidate_plists(web_node)
                 result = self.run_dd(run, FILES + ARCHIVED, CONTRACT=contract,
-                                     CANDIDATE=candidate, VM_STATE=host, LOSE_HOST=lose)
+                                     CANDIDATE=candidate, VM_STATE=host, AFTER_WEB=after_web)
                 self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
                 self.assertNotIn('UNEXPECTED_ROLLBACK', result.stdout)
                 self.assertEqual(os.path.exists(state), rc != 0)
                 self.assertEqual('is healthy after journal activation' in result.stdout, rc == 0)
-                self.assertEqual('ready:web:' in result.stdout, host == 'host-ready')
+                self.assertEqual('ready:web:' in result.stdout, host == 'host-ready' and web_node == '24.22.3')
                 for role in ('worker', 'web'):
-                    self.assertEqual(self.read_plist(self.live_plist(role))
-                                     ['EnvironmentVariables']['ALLRICE_RELEASE_SHA'], sha)
+                    plist = self.read_plist(self.live_plist(role))
+                    self.assertEqual(plist['EnvironmentVariables']['ALLRICE_RELEASE_SHA'], sha)
 
     def test_managed_vm_owner_proof_requires_exact_open_candidate_host(self):
+        write(os.path.join(self.initial_release, 'package.json'), '{"engines":{"node":">=24.22.3"}}')
         with open(os.path.join(self.initial_release, '.local/dev-build-identity.json')) as f:
             identity = json.load(f)
         boot = '661e00de-c0fc-45e6-a1db-bfd158aedad8'
         identity.update(bootId=boot, service='worker', mode='production')
         command = [sys.executable, os.path.join(HERE, 'service_target.py'), 'ready',
-                   'worker', self.initial_release, '73001', 'open']
+                   'worker', self.initial_release, '73001', 'open', 'pinned-node']
+        identity['nodeVersion'] = 'v24.22.3'
         for state, quiescing, pid, expected in (
             ('host-ready', False, 73001, boot + ' host-ready'),
             ('wake-ready', False, 73001, boot + ' wake-ready'),
@@ -1476,6 +1505,12 @@ if (process.platform !== 'darwin')
                 }), capture_output=True, text=True, check=True,
                     env=dict(os.environ, HOME=self.home))
                 self.assertEqual(result.stdout.strip(), expected)
+        identity['nodeVersion'] = 'v22.23.2'
+        proof = {'state': 'host-ready', 'pid': 73001, 'upgradeQuiescing': False}
+        result = subprocess.run(command, input=json.dumps({
+            'status': 'ready', 'identity': identity, 'personVmRecovery': proof,
+        }), capture_output=True, text=True, check=True, env=dict(os.environ, HOME=self.home))
+        self.assertEqual(result.stdout, '')
 
     def test_managed_vm_failed_candidate_web_stays_closed_when_its_worker_refuses_drain(self):
         write(os.path.join(self.initial_release, '.local/person-vm-host.json'), '{}', 0o600)

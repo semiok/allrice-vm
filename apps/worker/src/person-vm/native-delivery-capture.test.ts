@@ -9,6 +9,7 @@ import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
@@ -325,7 +326,8 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
   it('blocks real dsh-tool-present ctx.fs probes with a uniform error across missing vs existing vs directory paths', async () => {
     const ctx = new Context();
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(ToolRuntime, {});
 
     const fsSpy = {

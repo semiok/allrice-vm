@@ -70,6 +70,7 @@ import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import { Context } from '@deepseek-ai/cordis';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
@@ -2051,7 +2052,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await ctx.plugin(AgentRegistry);
       await ctx.plugin(jsonl, { root, compression: 'none' });
       await ctx.plugin(SessionStore);
-      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SessionData).await();
+      await ctx.plugin(SessionProjectionRegistry).await();
       await ctx.plugin(SystemPrompt, {});
       await ctx.plugin(ToolRuntime, {});
       await ctx.plugin(LlmRuntime);

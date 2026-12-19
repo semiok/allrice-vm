@@ -72,18 +72,21 @@ penv() { "$M1_PY" -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"
 release_of() { "$M1_PY" -c 'import plistlib,sys;print(plistlib.load(open(sys.argv[1],"rb"))["WorkingDirectory"])' "${1:-$(dev_plist worker)}"; }
 web_port() { penv "$(dev_plist web)" ALLRICE_WEB_PORT; }
 worker_port() { penv "$(dev_plist worker)" ALLRICE_WORKER_PORT; }
-recovery_pair() { # Web plist, Worker plist, [expected SHA]
-  dev_plist_config web "$1" && dev_plist_config worker "$2" || return 1
+recovery_pair() { # Web plist, Worker plist, [expected SHA], [pinned-node]
+  dev_plist_config web "$1" "${4:-}" && dev_plist_config worker "$2" "${4:-}" || return 1
   local rel; rel=$(release_of "$2") || return 1
   [ "$(release_of "$1")" = "$rel/apps/web" ] && dev_release_config "$rel" "${3:-$(penv "$2" ALLRICE_RELEASE_SHA)}"
 }
-ready_sha() { # url role release -> prints a matching verified sourceSha
-  curl -q --noproxy '*' -fsS -m 5 "$1" 2>/dev/null | "$M1_PY" "$M1_TOOLS/service_target.py" ready "$2" "$3"; }
+ready_sha() { # url role release [pinned-node] -> verified source SHA
+  local args=(ready "$2" "$3")
+  if [ "${4:-}" = pinned-node ]; then args+=(pinned-node); fi
+  curl -q --noproxy '*' -fsS -m 5 "$1" 2>/dev/null | "$M1_PY" "$M1_TOOLS/service_target.py" "${args[@]}"
+}
 worker_vm_recovery() { # release pid [ready|open] -> exact boot/owner or ready SHA
   local port owners proof
   local args=(ready worker "$1")
   if [ "${3:-}" != ready ]; then args+=("$2"); fi
-  if [ "${3:-}" = open ]; then args+=(open); fi
+  if [ "${3:-}" = open ]; then args+=(open pinned-node); fi
   port=$(worker_port) || return 1
   owners=$(/usr/sbin/lsof -nP -t -iTCP:"$port" -sTCP:LISTEN | sort -u) || return 1
   [ "$owners" = "$2" ] || return 1
@@ -118,8 +121,8 @@ wait_for_worker_admission() {
   done
   return 1
 }
-wait_ready() { # url sha seconds role release
-  local i; for i in $(seq 1 "$3"); do [ "$(ready_sha "$1" "$4" "$5")" = "$2" ] && return 0; sleep 1; done; return 1; }
+wait_ready() { # url sha seconds role release [pinned-node]
+  local i; for i in $(seq 1 "$3"); do [ "$(ready_sha "$1" "$4" "$5" "${6:-}")" = "$2" ] && return 0; sleep 1; done; return 1; }
 dev_sql() { "$BIN/with-env" worker env PATH="$PATH" sh -c 'psql "$DATABASE_URL" -X -v ON_ERROR_STOP=1 -At -F " " -c "$1"' sh "$1"; }
 preflight_smoke() { # staged release, sha, result directory
   local release=$1 sha=$2 out=$3
@@ -524,13 +527,14 @@ snapshot() ( # name -> 0 when $SNAPSHOTS/<name> is complete
     | while read -r old; do rm -rf -- "$old" || echo "could not prune $old" >&2; done
   exit 0
 )
-start_both_on() { # sha [restore wake evidence: yes/no]
-  recovery_pair "$WEB_PLIST" "$WORKER_PLIST" "$1" || return 1
+start_both_on() { # sha [restore wake evidence: yes/no] [pinned-node]
+  local node_pin=${3:-}
+  recovery_pair "$WEB_PLIST" "$WORKER_PLIST" "$1" "$node_pin" || return 1
   local rel; rel=$(release_of) || return 1
   start_job "$WORKER_LABEL" "$WORKER_PLIST" || return 1
-  wait_ready "http://127.0.0.1:$(worker_port)/health/ready" "$1" 180 worker "$rel" || { say "worker did not become ready on ${1:0:8}"; return 1; }
+  wait_ready "http://127.0.0.1:$(worker_port)/health/ready" "$1" 180 worker "$rel" "$node_pin" || { say "worker did not become ready on ${1:0:8}"; return 1; }
   start_job "$WEB_LABEL" "$WEB_PLIST" || return 1
-  wait_ready "http://127.0.0.1:$(web_port)/api/health/ready" "$1" 120 web "$rel" || { say "web did not become ready on ${1:0:8}"; return 1; }
+  wait_ready "http://127.0.0.1:$(web_port)/api/health/ready" "$1" 120 web "$rel" "$node_pin" || { say "web did not become ready on ${1:0:8}"; return 1; }
   # Recovery needs a fresh Worker response after Web startup. The Worker
   # can already have closed the listener while launchd still shows a PID.
   if [ "$#" -eq 2 ]; then
@@ -635,8 +639,8 @@ refuse_restore() { # phase previous_sha reason
   log_deploy kind failed phase "$1" reason "$reason" restored no manualIntervention required log "$BLOG" || true
   return 1
 }
-verify_restored_vm_owner() { # sealed release, required wake tick, [expected process], [managed]
-  local count="" process proof mode=""
+verify_restored_vm_owner() { # release, required wake tick, [process], [managed], [boot ID]
+  local count="" process proof boot mode=""
   verify_no_committed_vm_wakes || return 1
   if [ "${4:-}" = managed ]; then
     mode=open
@@ -656,24 +660,31 @@ verify_restored_vm_owner() { # sealed release, required wake tick, [expected pro
   proof=$(worker_vm_recovery "$1" "${process#running }" "$mode") || return 1
   if [[ "$proof" == *' wake-ready' ]] ||
     { [ "$2" != yes ] && [[ "$proof" == *' host-ready' ]]; }; then
-    [ "$(job_state "$WORKER_LABEL" "$WORKER_PLIST" "$1")" = "$process" ]
-    return
+    boot=${proof%% *}
+    if [ "$(job_state "$WORKER_LABEL" "$WORKER_PLIST" "$1")" = "$process" ] &&
+      { [ -z "${5:-}" ] || [ "$boot" = "$5" ]; }; then
+      if [ "$mode" = open ]; then printf '%s\n' "$boot"; fi
+      return 0
+    fi
   fi
   say "Restored Worker VM ownership is unconfirmed. Recovery remains incomplete."
   return 1
 }
 
 wait_for_managed_vm_owner() { # sealed release, required wake tick, exact process
-  local i
+  local i boot
   for i in $(seq 1 35); do
-    verify_restored_vm_owner "$1" "$2" "$3" managed >/dev/null && return 0
+    if boot=$(verify_restored_vm_owner "$1" "$2" "$3" managed); then
+      printf '%s\n' "$boot"
+      return 0
+    fi
     sleep 1
   done
   say "Candidate Worker VM ownership is unconfirmed. Recovery remains incomplete."
   return 1
 }
 
-resume_restored_web() { # preserve the already running original Worker
+resume_restored_web() { # preserve the already running Worker, [pinned-node]
   local sha=$1 rel=$2 state
   state=$(job_state "$WEB_LABEL" "$WEB_PLIST" "$rel/apps/web") || return 1
   case "$state" in
@@ -682,12 +693,12 @@ resume_restored_web() { # preserve the already running original Worker
     running\ *) ;;
     *) return 1 ;;
   esac
-  wait_ready "http://127.0.0.1:$(web_port)/api/health/ready" "$sha" 120 web "$rel"
+  wait_ready "http://127.0.0.1:$(web_port)/api/health/ready" "$sha" 120 web "$rel" "${3:-}"
 }
 # After the journal fence is committed, resume the sealed candidate on its own
 # plists. A live exact Worker stays in custody even when the full smoke fails.
 resume_managed_resign_candidate() {
-  local target rel sha art state worker web need_wake=no
+  local target rel sha art state worker web boot need_wake=no
   target=$("$M1_PY" -c 'import json,re,sys
 d=json.load(open(sys.argv[1]))
 assert d["root"].startswith("/") and re.fullmatch("[0-9a-f]{40}",d["sha"])
@@ -695,7 +706,7 @@ assert re.fullmatch("sha256:[0-9a-f]{64}",d["artifactId"])
 print(d["root"],d["sha"],d["artifactId"],sep="\n")' "$INFLIGHT/person-vm-resign.json") || return 1
   { IFS= read -r rel && IFS= read -r sha && IFS= read -r art; } <<<"$target" || return 1
   worker=$(dev_plist worker) && web=$(dev_plist web) || return 1
-  recovery_pair "$web" "$worker" "$sha" &&
+  recovery_pair "$web" "$worker" "$sha" pinned-node &&
     [ "$(release_of "$worker")" = "$rel" ] &&
     [ "$(penv "$worker" ALLRICE_DSH_NATIVE_ARTIFACT_ID)" = "$art" ] &&
     [ "$(penv "$web" ALLRICE_DSH_NATIVE_ARTIFACT_ID)" = "$art" ] &&
@@ -714,12 +725,13 @@ print(d["root"],d["sha"],d["artifactId"],sep="\n")' "$INFLIGHT/person-vm-resign.
     running\ *) ;;
     *) return 1 ;;
   esac
-  wait_ready "http://127.0.0.1:$(worker_port)/health/ready" "$sha" 180 worker "$rel" || return 1
+  wait_ready "http://127.0.0.1:$(worker_port)/health/ready" "$sha" 180 worker "$rel" pinned-node || return 1
   state=$(job_state "$WORKER_LABEL" "$WORKER_PLIST" "$rel") || return 1
-  wait_for_managed_vm_owner "$rel" "$need_wake" "$state" &&
-    resume_restored_web "$sha" "$rel" &&
-    verify_restored_vm_owner "$rel" "$need_wake" "$state" managed || return 1
-  log_deploy kind managed-resign-forward toRelease "$rel" toSha "$sha" toArtifact "$art" log "$BLOG"
+  boot=$(wait_for_managed_vm_owner "$rel" "$need_wake" "$state") ||
+    { say "$boot"; return 1; }
+  resume_restored_web "$sha" "$rel" pinned-node &&
+    verify_restored_vm_owner "$rel" "$need_wake" "$state" managed "$boot" >/dev/null || return 1
+  log_deploy kind managed-resign-forward toRelease "$rel" toSha "$sha" toArtifact "$art" log "$BLOG" || return 1
   say "candidate ${sha:0:8} is healthy after journal activation"
 }
 
@@ -730,7 +742,7 @@ restore() {
   local prev; prev=$(sed -n 2p "$INFLIGHT/state" 2>/dev/null) && [ -n "$prev" ] || { say "no saved previous version to restore"; return 1; }
   local why rel phase; rel=$(release_of "$INFLIGHT/worker.plist") || return 1
   phase=$(sed -n 1p "$INFLIGHT/state") || return 1
-  local managed=0 restored_pair=0 operation="" compatibility=0
+  local managed=0 restored_pair=0 writer_possible=0 operation="" compatibility=0
   if [ -f "$INFLIGHT/person-vm-resign.json" ]; then
     managed=1
     operation=$("$M1_PY" -c 'import json,sys,uuid
@@ -744,7 +756,8 @@ print(op)' "$INFLIGHT/person-vm-resign.json" "$rel" "$prev") || return 1
     fi
   fi
   recovery_pair "$INFLIGHT/web.plist" "$INFLIGHT/worker.plist" "$prev" && dev_plist_pair || return 1
-  if [ "$managed" = 1 ] && [ "$phase" = resign-writer ]; then
+  if [ "$managed" = 1 ] && { [ "$phase" = resign-writer ] || [ "$phase" = switching ]; }; then
+    writer_possible=1
     why=$(check_contract_known "$rel") || compatibility=$?
     if [ "$compatibility" = 2 ]; then
       RECOVERY_TARGET=candidate
@@ -783,7 +796,7 @@ print(op)' "$INFLIGHT/person-vm-resign.json" "$rel" "$prev") || return 1
   # Re-read before reversing any seal, including after a refused drain.
   compatibility=0
   why=$(check_contract_known "$rel") || compatibility=$?
-  if [ "$managed" = 1 ] && [ "$phase" = resign-writer ] && [ "$compatibility" = 2 ]; then
+  if [ "$writer_possible" = 1 ] && [ "$compatibility" = 2 ]; then
     RECOVERY_TARGET=candidate
     say "$why. Recovering the active journal generation."
     resume_managed_resign_candidate
@@ -1334,22 +1347,27 @@ deploy() {
   say "db:prepare (migrate, sync platform content, verify)"
   ( cd "$rel" && "$BIN/with-env" worker env PATH="$node_bin:$SYSTEM_PATH" "$node_bin/pnpm" db:prepare ) >> "$BLOG" 2>&1 || die "db:prepare failed; see $BLOG"
   inflight_phase switching
+  local start_args=("$sha")
   if [ "$resign" = 1 ]; then
     verify_managed_resign_startup "$rel" "$sha" "$art" ||
       die "managed release startup verification failed before journal activation; see $BLOG" 4
+    # The candidate may raise the monotonic journal fence as soon as its
+    # launch agents are visible. Persist that possibility before activation.
+    inflight_phase resign-writer && sync_resign_recovery_state ||
+      die "could not sync the journal activation phase"
+    start_args+=("" pinned-node)
   fi
   activate_plists
-  if [ "$resign" = 1 ]; then
-    # The candidate may raise the monotonic journal fence as soon as its
-    # normal Worker starts. A later failure can only resume that generation.
-    inflight_phase resign-writer
-    sync_resign_recovery_state || die "could not sync the journal activation phase"
-  fi
-  start_both_on "$sha" || die "${sha:0:8} did not become healthy"
+  start_both_on "${start_args[@]}" || die "${sha:0:8} did not become healthy"
   local downtime=$(( $(date +%s) - down_at ))
   if [ "$resign" = 1 ]; then
+    local candidate_process boot
+    candidate_process=$(job_state "$WORKER_LABEL" "$WORKER_PLIST" "$rel") &&
+      boot=$(wait_for_managed_vm_owner "$rel" no "$candidate_process") ||
+      die "candidate Person VM Host readiness is unconfirmed"
     deploy_smoke "$rel" "$sha" "$smoke_out" || die "managed release smoke failed. See $smoke_out/result.json" "$?"
-    verify_restored_vm_owner "$rel" no "" managed || die "candidate Person VM Host readiness is unconfirmed"
+    verify_restored_vm_owner "$rel" no "$candidate_process" managed "$boot" >/dev/null ||
+      die "candidate Person VM Host readiness changed during smoke"
   fi
   # Records first, then clear the in-flight state, then release the lock.
   log_deploy kind deploy fromRelease "$cur_rel" fromSha "$cur_sha" fromArtifact "$cur_art" toRelease "$rel" toSha "$sha" toArtifact "$art" ref "$ref" downtimeSeconds "$downtime"

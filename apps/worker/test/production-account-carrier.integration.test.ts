@@ -32,6 +32,7 @@ import LlmRuntime, {
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm';
 import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SqliteSessionQueryEngine from '@deepseek-ai/dsh-session-query-sqlite';
 import { pluginRecordOf, SessionStore } from '@deepseek-ai/dsh-session-store';
@@ -294,7 +295,8 @@ async function startNativeMemberTurn(
   await ctx.plugin(AgentRegistry);
   await ctx.plugin(jsonlPersistence, { root: journal, compression: 'none' });
   await ctx.plugin(SessionStore);
-  await ctx.plugin(SessionProjectionRegistry);
+  await ctx.plugin(SessionData).await();
+  await ctx.plugin(SessionProjectionRegistry).await();
   await ctx.plugin(SystemPrompt, {});
   await ctx.plugin(ToolRuntime, {});
   await ctx.plugin(LlmRuntime);

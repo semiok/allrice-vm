@@ -30,12 +30,17 @@ def pinned_node_bin(version):
     return Path.home() / '.local/opt' / ('node-' + version) / 'bin'
 
 
-def release_node_bin(release):
-    """Use the target release's pinned Node for build, verification and launch."""
+def release_node_version(release):
     package = json.loads((Path(release) / 'package.json').read_text())
     version = RELEASE_NODE_VERSIONS.get(package['engines']['node'])
     if version is None:
         raise ValueError('Unsupported release Node engine')
+    return version
+
+
+def release_node_bin(release):
+    """Use the target release's pinned Node for build, verification and launch."""
+    version = release_node_version(release)
     directory = pinned_node_bin(version)
     if not os.access(directory / 'node', os.X_OK):
         raise ValueError('Pinned release Node is unavailable: ' + version)
@@ -193,14 +198,14 @@ def state_matches(env, controllers, role, task):
     return True
 
 
-def service_config(plist, label, port_key, port, database, tools, worker_port=None):
+def service_config(plist, label, port_key, port, database, tools, worker_port=None, pin_node=False):
     try:
-        return _service_config(plist, label, port_key, port, database, tools, worker_port)
-    except (OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError):
+        return _service_config(plist, label, port_key, port, database, tools, worker_port, pin_node)
+    except (OSError, RuntimeError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
         return None
 
 
-def _service_config(plist, label, port_key, port, database, tools, worker_port):
+def _service_config(plist, label, port_key, port, database, tools, worker_port, pin_node):
     if not isinstance(plist, dict):
         return None
     role = 'web' if port_key == 'ALLRICE_WEB_PORT' else 'worker'
@@ -262,6 +267,8 @@ def _service_config(plist, label, port_key, port, database, tools, worker_port):
 
     if not args or not Path(args[0]).is_absolute() or Path(args[0]).name != 'node':
         return None
+    if pin_node and Path(args[0]) != release_node_bin(release) / 'node':
+        return None
     args = args[1:]
     if args and args[0].startswith('--env-file='):
         if not allow_env_file or args[0] != '--env-file=' + str(env_path):
@@ -309,11 +316,16 @@ def main():
         return
     if sys.argv[1] == 'ready':
         role, path, *recovery = sys.argv[2:]
+        pin_node = recovery[-1:] == ['pinned-node']
+        if pin_node:
+            recovery.pop()
         identity = release_identity(Path(path))
         if identity:
             try:
                 doc = json.load(sys.stdin)
                 if ready_identity(doc, role, identity):
+                    if pin_node and doc['identity'].get('nodeVersion') != 'v' + release_node_version(path):
+                        return
                     if not recovery:
                         print(identity['sourceSha'])
                     elif role == 'worker' and (len(recovery) == 1 or recovery[1:] == ['open']):
@@ -328,7 +340,7 @@ def main():
                                     proof['state'] in ('host-ready', 'wake-ready')
                                     and proof.get('upgradeQuiescing') is False))):
                             print(boot, proof['state'])
-            except ValueError:
+            except (OSError, KeyError, TypeError, ValueError):
                 pass
         return
     path, label, port_key, port, database, *mode = sys.argv[1:]
@@ -336,7 +348,8 @@ def main():
     try:
         with open(path, 'rb') as file:
             plist = plistlib.load(file)
-        valid = service_config(plist, label, port_key, port, database, Path(__file__).resolve().parent, worker_port)
+        valid = service_config(plist, label, port_key, port, database, Path(__file__).resolve().parent,
+                               worker_port, pin_node=mode == ['pinned-node'])
     except (OSError, plistlib.InvalidFileException, ValueError, RuntimeError):
         valid = False
     if not valid:

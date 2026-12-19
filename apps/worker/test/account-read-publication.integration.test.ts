@@ -66,6 +66,7 @@ import {
   type SessionId,
 } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
@@ -2322,7 +2323,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         (req: Request) => Promise<Response>
       >();
       await guestCtx.plugin(SystemPrompt, {});
-      await guestCtx.plugin(SessionProjectionRegistry);
+      await guestCtx.plugin(SessionData).await();
+      await guestCtx.plugin(SessionProjectionRegistry).await();
       await guestCtx.plugin(SkillRegistry, {});
       await guestCtx.plugin(ToolRuntime, {});
       const guestServices = {
