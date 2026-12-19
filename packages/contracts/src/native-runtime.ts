@@ -93,7 +93,11 @@ export {
 } from './employee-scene-skills.ts';
 
 export * from './employee-documents.ts';
-export { RememberPersonalMemoryInputSchema } from './personal-employee-memory.ts';
+export {
+  employeeMemoryPersonaGuidance,
+  employeeMemoryRememberDescription,
+  RememberPersonalMemoryInputSchema,
+} from './personal-employee-memory.ts';
 
 export {
   ReferenceImageRouteResultSchema,

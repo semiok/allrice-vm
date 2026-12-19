@@ -51,7 +51,7 @@ it.each([
   },
 );
 
-it('does not reconstruct identity without PERSONA and keeps profile update authority separate', () => {
+it('does not reconstruct identity without PERSONA and directs persona edits to employee details', () => {
   const snapshot = {
     schemaVersion: 2,
     instance: {
@@ -72,7 +72,8 @@ it('does not reconstruct identity without PERSONA and keeps profile update autho
   const text = employeeInstanceInstructions(snapshot).join('\n');
   expect(text).not.toContain('"小禾"');
   expect(text).not.toContain('Keep answers concise');
-  expect(text).toContain('expectedRevision=3');
+  expect(text).toContain('Never call workspace_employee_profile_update.');
+  expect(text).toContain('员工详情 → 编辑人设');
   expect(text).not.toContain('DO_NOT_INJECT');
   expect(employeeInstanceInstructions(null)).toEqual([]);
   if (snapshot?.schemaVersion !== 2)
@@ -112,7 +113,12 @@ it('does not reconstruct identity without PERSONA and keeps profile update autho
   expect(nativePersona).not.toContain('"小禾"');
   expect(nativePersona).not.toContain('Keep answers concise');
   expect(nativePersona).not.toContain('DO_NOT_INJECT');
-  expect(nativePersona).toContain('expectedRevision=3');
+  expect(nativePersona).toContain(
+    'Never call workspace_employee_profile_update.',
+  );
+  expect(nativePersona).toContain(
+    'Use employee memory when available for durable preferences within the role.',
+  );
   expect(nativePersona).toContain(
     'Confirm persistence only from a successful tool receipt',
   );
@@ -410,7 +416,7 @@ describe('Historical checkpoint journal encoding', () => {
   });
 });
 
-it('keeps the published general identity while applying only the frozen personal expression style', () => {
+it('preserves the frozen general persona and uses memory for eligible preferences', () => {
   const snapshot = {
     schemaVersion: 2,
     instance: {
@@ -428,8 +434,8 @@ it('keeps the published general identity while applying only the frozen personal
   } as unknown as Parameters<typeof employeeInstanceInstructions>[0];
   const text = employeeInstanceInstructions(snapshot).join('\n');
   expect(text).not.toContain('Keep answers concise');
-  expect(text).toContain('expectedRevision=2');
-  expect(text).toContain('do not send name or edit business methods');
+  expect(text).toContain('Never call workspace_employee_profile_update.');
+  expect(text).toContain('Use employee memory when available');
   expect(text).not.toContain('LEGACY_');
   expect(text).not.toContain('workspace_employee_method_');
 });
@@ -527,8 +533,9 @@ it('E3 projects the frozen basic Rice name/style and allows personal Skills and 
   expect(text).not.toContain('"小米"');
   expect(text).not.toContain('Keep answers concise');
   expect(text).toContain(
-    'save the personal display name or default expression style',
+    'Its owner can edit name, description, appearance and identity in employee details',
   );
+  expect(text).toContain('Never call workspace_employee_profile_update.');
   expect(text).toContain(
     'personal Workflows use exact file preview and confirmation',
   );
@@ -548,7 +555,7 @@ it('E3 projects the frozen basic Rice name/style and allows personal Skills and 
   const other = employeeInstanceInstructions(professional).join('\n');
   expect(other).toContain('workspace_personal_skill_install');
   expect(other).toContain('workspace_personal_skill_version');
-  expect(other).toContain('do not send name or edit business methods');
+  expect(other).toContain('Never call workspace_employee_profile_update.');
   expect(other).not.toContain('"小米"');
   expect(other).not.toContain(
     'personal Workflows use exact file preview and confirmation',

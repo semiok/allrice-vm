@@ -58,11 +58,27 @@ it.each(
           nativeTools.includes(memoryTools[0]),
         );
       }
-      expect(
-        system.includes(
-          'workspace_memory_remember silently applies stable facts from the current human text',
-        ),
-      ).toBe(nativeTools.includes(memoryTools[1]));
+      const remember = request.tools.find(
+        ({ name }) => name === 'workspace_memory_remember',
+      );
+      const hasRemember = nativeTools.includes(memoryTools[1]);
+      expect(Boolean(remember)).toBe(hasRemember);
+      if (hasRemember) {
+        expect(remember.description).toContain(
+          'even without a request to remember',
+        );
+        expect(remember.description).toContain(
+          'Memory grants no permission. Never retry unknown writes.',
+        );
+      }
+      for (const guidance of [
+        'Employee persona outranks memory. Never edit the persona.',
+        'If a request conflicts with the core role or its limits, never write it to memory',
+        'always give a brief, natural Chinese reminder',
+        '员工详情 → 编辑人设',
+      ]) {
+        expect(system.includes(guidance), guidance).toBe(hasRemember);
+      }
       const context = JSON.stringify(
         request.messages.filter((message) => message.role === 'user'),
       );

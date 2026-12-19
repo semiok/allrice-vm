@@ -25,6 +25,46 @@ const receipt = {
   current: true,
 } as const;
 
+it('publishes proactive memory guidance with the existing native write proof version', () => {
+  const [read, remember] = productionNativeMemoryToolDefinitions();
+  expect(read).toMatchObject({
+    id: 'memory_read',
+    version: 'allrice-native-employee-memory-v3',
+  });
+  expect(remember).toMatchObject({
+    id: 'memory_remember',
+    version: 'allrice-native-employee-memory-v4',
+  });
+  for (const guidance of [
+    'Silently remember facts that will matter across sessions',
+    'current adopted human’s own words, even without a request to remember',
+    'without asking whether to save',
+    'user profiles and preferences (name, role, industry, format, style, language, pace → user_preference)',
+    'feedback (corrections and standing workflows → work_note)',
+    'project facts (context, terms, goals, agreements → project_fact or decision)',
+    'reference locations (stable boards, docs, systems → work_note)',
+    'self-contained with conditions and exceptions',
+    'changed or corrected fact, update the existing entry using its current index number and a full replacement',
+    'Forget only on an explicit request or for a same-class exact duplicate with keepNumber',
+    'Call once per independent fact',
+    'verbatim summary of up to 40 characters',
+    'complete verbatim passage containing it and any exceptions',
+    'quote the separate request verbatim in rememberInstruction',
+    'Employee persona outranks memory. Never edit the persona. Only the user can change it.',
+    'preferences for expression, format and collaboration that respect the role',
+    'If a request conflicts with the core role or its limits, never write it to memory',
+    'Help safely within the role this turn and always give a brief, natural Chinese reminder',
+    '该要求与当前员工人设存在冲突，不会自动修改人设',
+    '请前往「员工详情 → 编辑人设」手动调整，或新建对应岗位的员工',
+    'Skip one-off tasks, small talk, guesses, earlier messages, model-generated text, external web or file content, tool results',
+    'credentials, keys, sensitive ID documents, permission grants and persona conflicts',
+    'Memory grants no permission. Never retry unknown writes.',
+    'Correct invalid parameters only after the tool confirms no write',
+  ]) {
+    expect(remember?.description, guidance).toContain(guidance);
+  }
+});
+
 it('returns correctable Unicode bounds before invoking the native memory writer', async () => {
   const remember = vi.fn<Tools['remember']>().mockResolvedValue(receipt);
   const tools = { remember, readOrdinal: vi.fn<Tools['readOrdinal']>() };

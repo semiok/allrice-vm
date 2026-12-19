@@ -1164,6 +1164,10 @@ it('only attests the sealed tool selected by this native prompt assembly, even w
     expect(
       versions('active', [{ ...schema, deferLoading: false }]).memory_read,
     ).toBeNull();
+    expect(
+      versions('active', [{ ...schema, description: 'Old memory guidance' }])
+        .memory_read,
+    ).toBeNull();
     tools.set(schema.name, build('version-two'));
     expect(versions('active').memory_read).toBeNull();
 

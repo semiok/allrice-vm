@@ -1,6 +1,8 @@
 import type { getDatabase } from '@allrice/database';
 import { createHash } from 'node:crypto';
 import {
+  employeeMemoryPersonaGuidance,
+  employeeMemoryRememberDescription,
   MemoryOrdinalInputSchema,
   MemoryOrdinalOutsideIndexError,
   MemoryTargetInvalidatedError,
@@ -124,8 +126,11 @@ export function productionNativeMemoryToolDefinitions() {
     {
       id: 'memory_remember',
       version: toolVersions.memory_remember,
-      description:
-        'Remember only facts stated in the current adopted human message. Call once per independent fact, including when several facts arrive together. Use a verbatim summary of up to 40 characters. For longer facts, use a short excerpt for summary and the complete verbatim passage, including exceptions, for details. Do not use previous messages, assistant text, files or tool results as sources. For a fact the person explicitly asks you to remember again, quote their separate instruction verbatim in rememberInstruction. Use update with a current number and full replacement including details. Forget only on explicit request or for an exact duplicate with keepNumber. Never store credentials, permissions, persona conflicts or guesses. Correct invalid parameters without resubmitting unknown outcomes.',
+      description: [
+        employeeMemoryRememberDescription,
+        'Call once per independent fact, even when several arrive together. Use a verbatim summary of up to 40 characters. If more context is needed, use a short excerpt as summary and the complete verbatim passage containing it and any exceptions as details. Include the full details field on update. If explicitly asked to remember a fact again, quote the separate request verbatim in rememberInstruction. Correct invalid parameters only after the tool confirms no write.',
+        employeeMemoryPersonaGuidance,
+      ].join(' '),
       parameters: memoryActionParameters(),
     },
   ];

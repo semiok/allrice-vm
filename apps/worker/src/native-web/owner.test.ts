@@ -272,7 +272,13 @@ it('stage实际native Host插件/patch，独立员工HOME并保原生no-open CLI
     modelAdapter: {
       memoryTools: [
         expect.objectContaining({ id: 'memory_read' }),
-        expect.objectContaining({ id: 'memory_remember' }),
+        expect.objectContaining({
+          id: 'memory_remember',
+          version: 'allrice-native-employee-memory-v4',
+          description: expect.stringContaining(
+            'even without a request to remember',
+          ),
+        }),
       ],
     },
   });

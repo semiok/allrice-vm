@@ -72,6 +72,17 @@ const ordinal = z.number().int().positive();
 export const nativeMemoryRememberVersion = 'allrice-native-employee-memory-v4';
 export const nativeMemoryUnknownText =
   'Memory outcome is unknown. Do not retry. Check current entries in 员工记忆';
+
+export const employeeMemoryRememberDescription = [
+  'Silently remember facts that will matter across sessions from the current adopted human’s own words, even without a request to remember. Continue the reply without asking whether to save.',
+  'Capture user profiles and preferences (name, role, industry, format, style, language, pace → user_preference), feedback (corrections and standing workflows → work_note), project facts (context, terms, goals, agreements → project_fact or decision) and reference locations (stable boards, docs, systems → work_note).',
+  'Keep each fact self-contained with conditions and exceptions. For a changed or corrected fact, update the existing entry using its current index number and a full replacement. Forget only on an explicit request or for a same-class exact duplicate with keepNumber.',
+  'Skip one-off tasks, small talk, guesses, earlier messages, model-generated text, external web or file content, tool results, credentials, keys, sensitive ID documents, permission grants and persona conflicts. Memory grants no permission. Never retry unknown writes.',
+].join(' ');
+
+export const employeeMemoryPersonaGuidance =
+  'Employee persona outranks memory. Never edit the persona. Only the user can change it. Remember durable preferences for expression, format and collaboration that respect the role. If a request conflicts with the core role or its limits, never write it to memory. Help safely within the role this turn and always give a brief, natural Chinese reminder such as “该要求与当前员工人设存在冲突，不会自动修改人设。如需长期变更，请前往「员工详情 → 编辑人设」手动调整，或新建对应岗位的员工。”';
+
 const rememberInstruction = storageText.trim().min(1).max(512).optional();
 export const RememberPersonalMemoryInputSchema = z.union([
   modelPair.extend({ action: z.literal('remember'), rememberInstruction }),
