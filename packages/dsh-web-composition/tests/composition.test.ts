@@ -16,7 +16,7 @@ import {
   composeEntries,
   loadProfileDirectory,
 } from '@deepseek-ai/dsh-app-boot';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import { nativeClientModule } from './native-client-module.mjs';
 import {
   prepareNativeHistory,
@@ -218,6 +218,22 @@ it('assembles the independent profile with native question, document and catalog
   expect(entry('typert-loader')?.config).toMatchObject({
     packages: ['@deepseek-ai/dsh-client-ui-plugin-manager'],
   });
+  const manager = entry('allrice-plugin-manager-host');
+  expect(manager?.config).toMatchObject({ registryProbeEnabled: false });
+  const { default: Probe } =
+    await import('@deepseek-ai/dsh-client-ui-plugin-manager');
+  const ctx = new Context();
+  contexts.push(ctx);
+  await ctx.plugin(Probe, manager?.config);
+  const outbound = vi
+    .spyOn(globalThis, 'fetch')
+    .mockRejectedValue(Error('Unexpected outbound probe'));
+  try {
+    await expect(ctx.get('pluginRegistryProbe')?.fastest()).resolves.toBeNull();
+    expect(outbound).not.toHaveBeenCalled();
+  } finally {
+    outbound.mockRestore();
+  }
 });
 
 it('retains native manager Host behavior through public Host-only entry exports', async () => {

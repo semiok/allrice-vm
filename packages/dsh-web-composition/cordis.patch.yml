@@ -11,6 +11,8 @@
         defaultMaxGoalRounds: 16
     - id: allrice-plugin-manager-host
       name: '@allrice/dsh-web-composition/host/plugin-manager'
+      config:
+        registryProbeEnabled: false
     - id: employee-directory-picker-host
       name: '@deepseek-ai/dsh-host-directory-picker-browse'
     - id: employee-directory-picker-ui
