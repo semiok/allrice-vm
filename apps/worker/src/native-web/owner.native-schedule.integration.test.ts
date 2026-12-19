@@ -1,4 +1,7 @@
-import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../../test/native-tool-call.fixture.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readFile, rm } from 'node:fs/promises';
@@ -13,8 +16,7 @@ import { SessionId } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import ScheduleService from '@deepseek-ai/dsh-schedule';
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime, { type ToolExecutionInput } from '@deepseek-ai/dsh-tools';
+import type { ToolExecutionInput } from '@deepseek-ai/dsh-tools';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { TYPERT_REMOTE as Schedule } from '@deepseek-ai/dsh-schedule/remote';
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
@@ -47,6 +49,15 @@ const cli = process.env.ALLRICE_NATIVE_WEB_TEST_CLI;
 const wireArguments = z.record(z.string(), z.json());
 const roots: string[] = [];
 const cleanup: (() => Promise<void>)[] = [];
+
+function onceRrule(timestamp: number) {
+  const utc = new Date(timestamp)
+    .toISOString()
+    .slice(0, 19)
+    .replaceAll('-', '')
+    .replaceAll(':', '');
+  return `DTSTART:${utc}Z\nRRULE:FREQ=DAILY;COUNT=1`;
+}
 
 afterEach(async () => {
   const failures: unknown[] = [];
@@ -105,6 +116,7 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
       open: async () => ({
         table: () => ({
           entries: () => tasks.entries(),
+          get: (key: string) => tasks.get(key),
           async put(key: string, value: object) {
             if (++puts === 1) {
               occupying.resolve();
@@ -116,12 +128,13 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
         async close() {},
       }),
     } as unknown as Context['storageDomain']);
-    await ctx.plugin(ScheduleService, {});
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ScheduleService, {}).await();
+    await loadFixtureToolRuntime(ctx);
     const modules = await loadAccountEmployeeToolModules(import.meta.filename);
-    await ctx.plugin(modules.tools.get('@deepseek-ai/dsh-tool-schedule')!, {});
-    const mutations = ['schedule_create', 'schedule_update', 'schedule_delete'];
+    await ctx
+      .plugin(modules.tools.get('@deepseek-ai/dsh-tool-schedule')!, {})
+      .await();
+    const mutations = ['schedule_create', 'schedule_edit'];
     const admitted = new Map(
       mutations.map((name) => [name, ctx.tools.get(name)!]),
     );
@@ -222,12 +235,13 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     const request = {
       title: 'Earlier reminder',
       prompt: 'Earlier reminder',
-      after_seconds: 86_400,
+      rrule: onceRrule(Date.now() + 86_400_000),
+      target: 'this_session',
     };
     const previous = ctx.schedule.create({
       title: request.title,
       prompt: request.prompt,
-      timing: { kind: 'after', after_seconds: request.after_seconds },
+      timing: { kind: 'rrule', rrule: request.rrule },
       target: { kind: 'session', sessionId: nativeSessionId },
     });
     try {
@@ -818,7 +832,8 @@ it.skipIf(!cli).each([
                   argumentsDelta: JSON.stringify({
                     title,
                     prompt,
-                    after_seconds: 600,
+                    rrule: onceRrule(Date.now() + 600_000),
+                    target: 'this_session',
                   }),
                 }
               : list && reread

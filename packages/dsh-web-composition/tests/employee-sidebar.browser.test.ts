@@ -929,10 +929,9 @@ suite('real AllRice sidebar in installed native profiles', () => {
       name: '自动化任务',
       exact: true,
     });
-    const emptySchedules = page.getByText(
-      '还没有自动化任务，在会话中创建的任务会显示在这里',
-      { exact: true },
-    );
+    const emptySchedules = page.getByText('没有已开启的自动化任务', {
+      exact: true,
+    });
     await automations.click();
     await emptySchedules.waitFor();
     await sidebar

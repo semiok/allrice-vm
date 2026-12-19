@@ -1417,13 +1417,15 @@ describe('account browser directory', () => {
     const update = {
       type: 'projection',
       sessionId: id,
-      key: 'modelSelection',
       seq: 13,
-      value: modelSelection,
+      changes: [{ key: 'modelSelection', val: modelSelection }],
     };
     expect(
       projectAccountCatalog('session/control', update, allowed, managed),
-    ).toEqual({ ...update, value: projected });
+    ).toEqual({
+      ...update,
+      changes: [{ key: 'modelSelection', val: projected }],
+    });
     expect(projectAccountCatalog('session/control', update, allowed)).toEqual(
       update,
     );
@@ -1468,8 +1470,7 @@ describe('account browser directory', () => {
         {
           type: 'projection',
           sessionId: foreignId,
-          key: 'title',
-          value: 'Other scope',
+          changes: [{ key: 'title', val: 'Other scope' }],
           seq: 1,
         },
         allowed,
@@ -2430,8 +2431,7 @@ describe('account command catalog, office preview, and publication terminal mux'
     const subagentTiming = { settledMs: 1521, lastTurnCompleted: false };
     const edge = {
       type: 'projection',
-      key: 'subagentTiming',
-      value: subagentTiming,
+      changes: [{ key: 'subagentTiming', val: subagentTiming }],
       seq: 28,
       sessionId: child,
     };
@@ -2528,8 +2528,14 @@ describe('account command catalog, office preview, and publication terminal mux'
       await expect
         .poll(() => output)
         .toEqual([
-          { ...edge, key: 'tokenUsage', value: tokenUsage, seq: 31 },
-          { ...edge, seq: 31 },
+          {
+            ...edge,
+            seq: 31,
+            changes: [
+              { key: 'tokenUsage', val: tokenUsage },
+              { key: 'subagentTiming', val: subagentTiming },
+            ],
+          },
         ]);
       expect(sendPinned).toHaveBeenCalledTimes(2);
       for (const [sources, , , streamId, mode] of sendPinned.mock.calls) {

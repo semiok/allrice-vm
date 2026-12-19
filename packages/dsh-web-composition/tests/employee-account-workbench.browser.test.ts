@@ -51,6 +51,7 @@ import {
   accountNativeProfileRestrictions,
   dEntryEmployeeAgentPresetId,
   dEntryNewSessionTitle,
+  dEntryProjectionChanges,
   isDEntryHostReadingEndpoint,
 } from '@allrice/contracts';
 import type {
@@ -3275,8 +3276,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   const value = frame.value;
                   const target = pendingNativeTitle?.sessionId;
                   if (target && call.endpoint === 'session/control') {
-                    if (value.type === 'projection' && value.key === 'title')
-                      await holdNativeTitle(value.sessionId, value.value);
+                    if (value.type === 'projection') {
+                      const title = dEntryProjectionChanges
+                        .parse(value.changes)
+                        .find(({ key }) => key === 'title');
+                      if (title)
+                        await holdNativeTitle(value.sessionId, title.val);
+                    }
                     if (value.type === 'baseline')
                       await holdNativeTitle(
                         target,
@@ -4059,7 +4065,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   const value = frame.value;
                   if (
                     value?.type === 'projection' &&
-                    value.key === 'modelSelection'
+                    dEntryProjectionChanges
+                      .parse(value.changes)
+                      .some(({ key }) => key === 'modelSelection')
                   )
                     modelProjections.push(value);
                   if (
@@ -10548,6 +10556,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '自动化任务', exact: true })
               .click();
             await automationPanel.waitFor();
+            await automationPanel
+              .getByRole('button', { name: '全部', exact: true })
+              .click();
           };
           const backToSaved = async () => {
             await expandComposerSidebar();
