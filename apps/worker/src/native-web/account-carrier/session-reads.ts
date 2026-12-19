@@ -194,10 +194,14 @@ export function createAccountSessionReads({
     context: RequestContext,
     resourceId: string,
     signal: AbortSignal,
-    teamThreadId?: string,
-    checkCarrier?: true,
-    visible?: Awaited<ReturnType<typeof directory>>,
+    options?: {
+      teamThreadId?: string;
+      checkCarrier?: true;
+      visible?: Awaited<ReturnType<typeof directory>>;
+      a2WriteOpen?: true;
+    },
   ) {
+    const { teamThreadId, checkCarrier, visible, a2WriteOpen } = options ?? {};
     const origin = await sessionOriginWithRoot(resourceId, signal);
     const found = origin.binding;
     const source = selection();
@@ -271,7 +275,9 @@ export function createAccountSessionReads({
       found,
       origin.rootNativeSessionId,
     );
-    const proof = await pin(context, root, signal, checkCarrier);
+    const proof = await pin(context, root, signal, checkCarrier, {
+      a2WriteOpen,
+    });
     return {
       proof,
       target: found,
@@ -421,16 +427,14 @@ export function createAccountSessionReads({
   ) =>
     authorizeDEntryNativeInvocation(
       (id, effect, active) =>
-        authorize(
-          context,
-          id,
-          active,
-          effect === 'read' && delegationHistoryReads.has(endpoint)
-            ? teamThreadId
-            : undefined,
+        authorize(context, id, active, {
+          teamThreadId:
+            effect === 'read' && delegationHistoryReads.has(endpoint)
+              ? teamThreadId
+              : undefined,
           checkCarrier,
           visible,
-        ),
+        }),
       endpoint,
       payload,
       carrier,

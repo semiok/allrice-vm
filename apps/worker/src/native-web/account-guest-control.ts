@@ -1833,7 +1833,12 @@ export async function apply(ctx: Context, config: Configuration) {
       {
         binding,
         receipts,
-      }: { binding: DEntryEmployeeSessionBinding; receipts: string[] },
+        prepareTeamStep,
+      }: {
+        binding: DEntryEmployeeSessionBinding;
+        receipts: string[];
+        prepareTeamStep?: true;
+      },
       signal: AbortSignal,
     ) => {
       const id = binding?.nativeSessionId;
@@ -1846,6 +1851,7 @@ export async function apply(ctx: Context, config: Configuration) {
         binding.personId !== host.personId ||
         binding.vmId !== host.vmId ||
         binding.parentNativeSessionId !== null ||
+        (prepareTeamStep !== undefined && prepareTeamStep !== true) ||
         !Array.isArray(receipts) ||
         receipts.length > 32 ||
         !receipts.every(
@@ -1854,17 +1860,32 @@ export async function apply(ctx: Context, config: Configuration) {
       )
         throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
       signal.throwIfAborted();
-      const live = ctx.agents.get(sessionId);
+      let live = ctx.agents.get(sessionId);
+      // Inline images can have no staged receipts. There is still an exact
+      // employee Agent whose lease must arrive before the first ToolStep.
+      if (!live && prepareTeamStep && !receipts.length) {
+        const result = await ctx.sessionController.resolveAgent(sessionId);
+        if ('error' in result) throw result.error;
+        live = result.agent;
+      }
       if (!live) return false;
       // The Worker supplies its current A1 binding over the Host-only
       // channel. Confirm the exact live agent and that root's receipts here.
       assertNativeEmployeeAgent(ctx, live, binding);
-      return receipts.every((receipt) =>
-        ctx.fileUploads.resolve(
-          live,
-          receipt as Parameters<Context['fileUploads']['resolve']>[1],
-        ),
-      );
+      const hasReceipts = (agent: Agent) =>
+        receipts.every((receipt) =>
+          ctx.fileUploads.resolve(
+            agent,
+            receipt as Parameters<Context['fileUploads']['resolve']>[1],
+          ),
+        );
+      if (!hasReceipts(live)) return false;
+      if (prepareTeamStep && !delegationFence.blocks(live)) {
+        await prepareAccountTeamTools(toolLeases, live, signal);
+        assertNativeEmployeeAgent(ctx, live, binding);
+        return hasReceipts(live);
+      }
+      return true;
     },
     'recover-delegation-inbox': async (
       { id, ...wanted }: NativeDelegationInboxLookup & { id: string },

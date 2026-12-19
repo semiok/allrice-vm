@@ -316,14 +316,15 @@ def main():
                 if ready_identity(doc, role, identity):
                     if not recovery:
                         print(identity['sourceSha'])
-                    elif role == 'worker' and len(recovery) == 1:
+                    elif role == 'worker' and (len(recovery) == 1 or recovery[1:] == ['open']):
                         proof = doc.get('personVmRecovery')
                         boot = doc['identity'].get('bootId')
                         if (isinstance(proof, dict) and type(proof.get('pid')) is int
                                 and str(proof['pid']) == recovery[0]
                                 and isinstance(boot, str)
                                 and re.fullmatch(r'[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}', boot)
-                                and proof.get('state') in ('uninstalled', 'host-ready', 'wake-ready', 'drain-required')):
+                                and proof.get('state') in ('uninstalled', 'host-ready', 'wake-ready', 'drain-required')
+                                and (len(recovery) == 1 or proof.get('upgradeQuiescing') is False)):
                             print(boot, proof['state'])
             except ValueError:
                 pass

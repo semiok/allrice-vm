@@ -58,6 +58,10 @@ import type {
 import { createProductionAccountCarrier } from '../src/native-web/production-account-carrier.js';
 import { accountPreviewRequest } from '../src/native-web/account-workspace-preview.js';
 
+type NativeUpload = Awaited<
+  ReturnType<ReturnType<typeof createAccountHostDocument>>
+>['uploadAttachment'];
+
 describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
   'account preview, terminal mux, and command/fork publication over Web -> Worker -> Guest -> PG',
   () => {
@@ -102,7 +106,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
     }, 30_000);
 
     async function setupLoopback(
-      options: { nativeGoalEnabled?: boolean } = {},
+      options: {
+        nativeGoalEnabled?: boolean;
+        uploadAttachment?: NativeUpload;
+      } = {},
     ) {
       const { db } = isolated;
       const fixture = await createRunAuthorityFixture(db, { configure: false });
@@ -834,6 +841,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       let openedNativeDoc: Awaited<ReturnType<typeof openDocument>> | undefined;
       const openDocumentTracked: typeof openDocument = async (args) => {
         const opened = await openDocument(args);
+        if (options.uploadAttachment)
+          opened.uploadAttachment = options.uploadAttachment;
         openedNativeDoc = opened;
         return opened;
       };
@@ -927,9 +936,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 );
                 const chunks: Buffer[] = [];
                 for await (const chunk of req) chunks.push(Buffer.from(chunk));
-                const operation = url.pathname.endsWith('/bundle')
-                  ? 'bundle'
-                  : 'rpc';
+                const operation = url.pathname.split('/').at(-1)!;
                 const result = await workAsyncStorage.run(
                   { route: url.pathname },
                   () =>
@@ -1129,6 +1136,82 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         close,
       };
     }
+
+    it('checks A2 again at browser publication of the native image receipt', async () => {
+      const png = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+        'base64',
+      );
+      const receipt = {
+        ok: true as const,
+        value: {
+          receiptId: randomUUID(),
+          image: {
+            attachmentId: 'sha256:' + 'a'.repeat(64),
+            name: 'private.png',
+            mediaType: 'image/png' as const,
+            bytes: png.length,
+            width: 1,
+            height: 1,
+          },
+        },
+      };
+      const uploadAttachment: NativeUpload = async (
+        _context,
+        request,
+        body,
+        signal,
+      ) => {
+        expect(request.mediaType).toBe('image/png');
+        const parts: Buffer[] = [];
+        for await (const part of body(signal)) parts.push(Buffer.from(part));
+        expect(Buffer.concat(parts)).toEqual(png);
+        return receipt;
+      };
+      const f = await setupLoopback({ uploadAttachment });
+      try {
+        const query = new URLSearchParams({
+          accountId: f.accountId,
+          sessionId: f.root.nativeSessionId,
+          mediaType: 'image/png',
+          name: 'private.png',
+        });
+        const upload = () =>
+          fetch(f.webOrigin + '/api/v1/d-entry/account/attachment?' + query, {
+            method: 'POST',
+            headers: {
+              origin: f.webOrigin,
+              cookie: 'allrice_session=' + f.login.token,
+              'content-type': 'application/octet-stream',
+              'x-allrice-organization-id': f.organizationId,
+              'x-allrice-workspace-id': f.workspaceId,
+              'x-allrice-expected-viewer-id': f.personId,
+            },
+            body: png,
+          });
+        const allowed = await upload();
+        expect(allowed.status).toBe(200);
+        expect(await allowed.json()).toEqual(receipt);
+
+        const workerWrites = f.getWorkerWrites();
+        const browserWrites = f.getWebWrites();
+        f.setBeforeBrowserWrite(async () => {
+          f.setBeforeBrowserWrite(undefined);
+          expect(f.getWorkerWrites()).toBe(workerWrites + 1);
+          await f.db`insert into allrice_d_entry_a2_revocation_freezes(
+              organization_id,scope_kind,workspace_id,subject_id,cutoff,retry_until)
+            values(${f.organizationId},'instance',${f.workspaceId},${f.employee.id},
+              1,clock_timestamp()+interval '1 minute')`;
+        });
+        const frozen = await upload();
+        expect(frozen.status).toBe(403);
+        expect(f.getWorkerWrites()).toBe(workerWrites + 1);
+        expect(f.getWebWrites()).toBe(browserWrites);
+        expect((await frozen.arrayBuffer()).byteLength).toBe(0);
+      } finally {
+        await f.close();
+      }
+    });
 
     it('serves authorized workspaceFiles stat/read/readBytes over real Web -> Worker -> Guest -> PG publication and blocks unauthorized or revoked reads', async () => {
       const f = await setupLoopback();

@@ -1182,6 +1182,10 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
                 [ "$(contract_row)" = row:2 ] || return 99
                 echo forward >> "$TRACE"
             }
+            verify_restored_vm_owner() {
+                [ "$4" = managed ] && [ "$(contract_row)" = row:2 ] || return 99
+                echo owner >> "$TRACE"
+            }
             deploy_smoke() {
                 [ -f "$INFLIGHT/person-vm-resign.json" ] || return 99
                 echo smoke >> "$TRACE"
@@ -1195,7 +1199,7 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
                    'snapshot', 'resign:apply', 'verify']
         reverse = ['stop:resign-restore', 'resign:rollback', 'stopped', 'start:aaaaaaaa']
         for failure, expected, rc in (
-            ('none', ['start:bbbbbbbb', 'smoke'], 0),
+            ('none', ['start:bbbbbbbb', 'smoke', 'owner'], 0),
             ('verify', ['stop:restore'] + reverse[1:], 4),
             ('startup-early', ['start:bbbbbbbb'] + reverse, 1),
             ('startup-late', ['start:bbbbbbbb', 'forward'], 1),
@@ -1387,6 +1391,67 @@ if (process.platform !== 'darwin')
               json.dumps({'operationId': operation, 'previousRoot': self.initial_release,
                           'previousSha': 'a' * 40}), 0o600)
         return path, operation
+
+    def test_managed_vm_recovery_joins_parked_candidate_when_writer_commits_during_stop(self):
+        state, operation = self.managed_vm_fixture_state()
+        sha, artifact = 'b' * 40, 'sha256:' + 'b' * 64
+        candidate = self.release(sha=sha)
+        write(os.path.join(self.initial_release, 'packages/contracts/dist/native-journal-contract.js'),
+              'export const NATIVE_JOURNAL_CONTRACT = { current: 1, readsFrom: 1 };\n')
+        write(os.path.join(state, 'state'), 'resign-writer\n' + 'a' * 40 + '\n')
+        write(os.path.join(state, 'person-vm-resign.json'),
+              json.dumps({'operationId': operation, 'previousRoot': self.initial_release,
+                          'previousSha': 'a' * 40, 'root': candidate, 'sha': sha,
+                          'artifactId': artifact}), 0o600)
+        for role in ('worker', 'web'):
+            plist = self.plist(role, candidate)
+            plist['EnvironmentVariables'].update(ALLRICE_RELEASE_SHA=sha,
+                                                 ALLRICE_DSH_NATIVE_ARTIFACT_ID=artifact)
+            with open(self.live_plist(role), 'wb') as f:
+                plistlib.dump(plist, f)
+
+        run = r"""
+            take_lock() { :; }
+            sleep() { :; }
+            stop_both() {
+                [ "$1" = resign-restore ] || return 99
+                park_plist web || return 99
+                printf row:2 > "$CONTRACT_FILE"
+                park_plist worker
+            }
+            run_managed_resign() { echo UNEXPECTED_ROLLBACK; return 1; }
+            job_state() { [ "$1" != "$WEB_LABEL" ] && echo "running 73001" || echo gone; }
+            start_job() { echo "start:$1"; [ -f "$2" ]; }
+            worker_vm_recovery() {
+                [ "$1" = "$CANDIDATE" ] && [ "$2 $3" = '73001 open' ] || return 99
+                local state=$VM_STATE
+                if [ -n "$LOSE_HOST" ] && [ -f "$INFLIGHT/web-ready" ]; then state=uninstalled; fi
+                echo "661e00de-c0fc-45e6-a1db-bfd158aedad8 $state"
+            }
+            # Record the moment Web is ready, so the final Worker sample can
+            # deterministically lose its Host after Web startup.
+            wait_ready() {
+                echo "ready:$4:$2"
+                if [ "$4" = web ]; then touch "$INFLIGHT/web-ready"; fi
+            }
+            recover
+        """
+        for contract, host, lose, rc in (
+            ('row:1', 'uninstalled', '', 1),
+            ('row:2', 'host-ready', 'yes', 1),
+            ('row:2', 'host-ready', '', 0),
+        ):
+            with self.subTest(contract=contract, host=host, lose=lose):
+                result = self.run_dd(run, FILES + ARCHIVED, CONTRACT=contract,
+                                     CANDIDATE=candidate, VM_STATE=host, LOSE_HOST=lose)
+                self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+                self.assertNotIn('UNEXPECTED_ROLLBACK', result.stdout)
+                self.assertEqual(os.path.exists(state), rc != 0)
+                self.assertEqual('is healthy after journal activation' in result.stdout, rc == 0)
+                self.assertEqual('ready:web:' in result.stdout, host == 'host-ready')
+                for role in ('worker', 'web'):
+                    self.assertEqual(self.read_plist(self.live_plist(role))
+                                     ['EnvironmentVariables']['ALLRICE_RELEASE_SHA'], sha)
 
     def test_managed_vm_failed_candidate_web_stays_closed_when_its_worker_refuses_drain(self):
         write(os.path.join(self.initial_release, '.local/person-vm-host.json'), '{}', 0o600)

@@ -97,16 +97,17 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     const queued = deferredPromptFact<void>();
     const tasks = new Map<string, object>();
     let puts = 0;
+    const otherAgent = {
+      id: otherSessionId,
+      status: 'idle',
+      session: otherSession,
+    } as unknown as Agent;
+    const otherScope = createScope(ctx, otherAgent);
+    Object.defineProperty(otherAgent, 'ctx', { value: otherScope.ctx });
+    cleanup.push(async () => otherScope.dispose());
     const agents = new Map([
       [nativeSessionId, agent],
-      [
-        otherSessionId,
-        {
-          id: otherSessionId,
-          status: 'idle',
-          session: otherSession,
-        } as unknown as Agent,
-      ],
+      [otherSessionId, otherAgent],
     ]);
     ctx.provide('agents', {
       get: (id: SessionId) => agents.get(id),

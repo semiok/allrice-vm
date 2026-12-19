@@ -108,7 +108,9 @@ export function createAccountTurnStop({
     admittedStops.add(rpcId);
     using focus = createLinkedAbortSignal([signal, focusSignal()]);
     const delegated = teamThreadId
-      ? await authorize(context, request.sessionId, focus.signal, teamThreadId)
+      ? await authorize(context, request.sessionId, focus.signal, {
+          teamThreadId,
+        })
       : undefined;
     const teamLead =
       delegated?.teamPublication?.delegationTeam?.leadNativeSessionId;

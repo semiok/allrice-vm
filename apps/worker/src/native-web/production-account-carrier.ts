@@ -1740,13 +1740,9 @@ export function createProductionAccountCarrier(
             if (catalogTarget === '') throw denied();
             const facts = catalogTarget
               ? (
-                  await authorize(
-                    context,
-                    catalogTarget,
-                    signal,
-                    undefined,
-                    true,
-                  )
+                  await authorize(context, catalogTarget, signal, {
+                    checkCarrier: true,
+                  })
                 ).proof
               : checked
                 ? checked.resource.proof
@@ -1810,13 +1806,9 @@ export function createProductionAccountCarrier(
                     );
                   }
                   if (catalogTarget)
-                    await authorize(
-                      context,
-                      catalogTarget,
-                      active,
-                      undefined,
-                      true,
-                    );
+                    await authorize(context, catalogTarget, active, {
+                      checkCarrier: true,
+                    });
                   const sidebar =
                     method === 'session/list'
                       ? await sidebarSessionList(context, result.value, active)
@@ -2835,14 +2827,10 @@ export function createProductionAccountCarrier(
                       socket,
                       child,
                     );
-                    const target = await authorize(
-                      context,
-                      sessionId,
-                      child,
-                      undefined,
-                      socket.publication,
+                    const target = await authorize(context, sessionId, child, {
+                      checkCarrier: socket.publication,
                       visible,
-                    );
+                    });
                     // Job rows lack the native ancestry fence provided by
                     // session/follow. Admit only an exact A1 root.
                     if (
