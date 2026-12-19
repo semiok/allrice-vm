@@ -11139,8 +11139,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 }
                 nativePrompts++;
                 expect(request.content).toEqual([
-                  { type: 'text', text },
                   { type: 'file', receiptId: expect.any(String) },
+                  { type: 'text', text },
                 ]);
                 expect(body).not.toHaveProperty('draftTeam');
                 expect(retiredTeamRequests).toEqual([]);
@@ -11216,7 +11216,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
                 expect(
                   JSON.parse(heldPrompt.request().postDataJSON().envelope)
-                    .payload.args.request.content[1].receiptId,
+                    .payload.args.request.content[0].receiptId,
                 ).toBe(imageReceipt.value.receiptId);
                 expect(await page.evaluate(() => document.hidden)).toBe(true);
                 await local

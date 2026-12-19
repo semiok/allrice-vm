@@ -1471,7 +1471,15 @@ for (const lane of ['legacy', 'account'] as const) {
         vi.restoreAllMocks();
         try {
           const cleanup = AbortSignal.timeout(30_000);
-          if (nativeMayBeRunning) await run(['stop', sandbox], cleanup);
+          if (nativeMayBeRunning)
+            await run(['stop', sandbox], cleanup).catch((error: unknown) => {
+              if (
+                !(error instanceof Error) ||
+                !('stderr' in error) ||
+                error.stderr !== 'error: sandbox not found: ' + sandbox + '\n'
+              )
+                throw error;
+            });
           await disks.detach(disk, cleanup);
           await disks.verifyOffline(disk, cleanup);
           expect(

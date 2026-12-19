@@ -587,7 +587,7 @@ export async function setupNativeWebFixture(
            } });
          }
          if (${Boolean(managedModel?.vocationalTools?.length)}) {
-           // Stage the upload through the real rc.2 service on the isolated
+           // Stage the upload through the native service on the isolated
            // CLI. This fixture does not publish into a Linux /work volume.
            ctx.connection.fetch.register({
              path: '/api/allrice-account/attachment', methods: ['POST'], requestBody: 'streaming',
@@ -595,10 +595,16 @@ export async function setupNativeWebFixture(
                const url = new URL(request.url);
                if (request.headers.get('x-allrice-account-control') !== config.secret || !request.body)
                  return new Response(null, {status: 404});
-               const value = await ctx.fileUploads.uploadStream({
-                 sessionId: url.searchParams.get('sessionId'), name: url.searchParams.get('name'),
-                 data: request.body, signal: request.signal,
-               });
+               const mediaType = url.searchParams.get('mediaType');
+               const input = {
+                 sessionId: url.searchParams.get('sessionId'),
+                 name: url.searchParams.get('name') ?? undefined,
+                 data: request.body,
+                 signal: request.signal,
+               };
+               const value = mediaType === null
+                 ? await ctx.fileUploads.uploadStream(input)
+                 : await ctx.fileUploads.uploadImageStream({ ...input, mediaType });
                return Response.json({ok: true, value});
              },
            });

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Agent } from '@deepseek-ai/dsh-agent';
+import type * as NativeSchedule from '@deepseek-ai/dsh-schedule';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type {} from '@deepseek-ai/dsh-goal';
@@ -35,7 +36,7 @@ const scheduleMutations = ['schedule_create', 'schedule_edit'] as const;
 type ScheduleMutation = (typeof scheduleMutations)[number];
 const scheduleTools = [...scheduleMutations, 'schedule_list'] as const;
 export type ScheduleListFormat = Pick<
-  typeof import('@deepseek-ai/dsh-schedule'),
+  typeof NativeSchedule,
   'DEFAULT_LIST_LIMIT' | 'MAX_LIST_LIMIT' | 'formatScheduleLocalTime'
 >;
 
@@ -81,14 +82,14 @@ async function ownSchedulePage(
       (active === undefined || active === (row.status === 'active')),
   );
   const items = owned.slice(offset, offset + limit).map((row) => {
-    const {
-      involvedSessionIds: _involved,
-      createdAt: _created,
-      executionActive: _execution,
-      deliveryFloorEndsAt: _floor,
-      lastDelivery,
-      ...record
-    } = row;
+    const { lastDelivery, ...record } = row;
+    for (const field of [
+      'involvedSessionIds',
+      'createdAt',
+      'executionActive',
+      'deliveryFloorEndsAt',
+    ])
+      Reflect.deleteProperty(record, field);
     return {
       ...record,
       scheduledAtLocal: format.formatScheduleLocalTime(row, row.scheduledAt),
