@@ -48,7 +48,7 @@ async function received(h, request) {
 
 it.each([
   ['capacity', 'subagent/delivery-unavailable'],
-  ['parent', 'subagent/parent-unavailable'],
+  ['parent', 'subagent/not-resumable'],
   ['timezone', 'subagent/invalid-time-zone'],
 ])(
   'stdio keeps the actual native %s refusal distinct from delivery uncertainty',

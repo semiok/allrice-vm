@@ -144,7 +144,7 @@ it('T3/T17 depth zero keeps the tool visible and returns DSH depth text to the n
   expect(JSON.stringify(seen[1].messages)).toContain(
     'subagent depth 1 exceeds maxDepth 0',
   );
-  expect(await h.ctx.subagents.listChildren(h.root.id)).toEqual([]);
+  expect(await h.ctx.subagents.listDescendants(h.root.id)).toEqual([]);
 });
 
 it('T2/T4 global guard and LLM middleware see children and grandchildren after agent/created', async () => {
@@ -246,7 +246,7 @@ it('T8 native cwd accepts an outside directory; the future tenant guard must own
     },
   });
   const child = await h.spawn(h.root, 'cwd probe', {
-    request: { parent: h.root, prompt: text('cwd probe'), cwd: '/' },
+    cwd: '/',
   });
   await entered.promise;
   const agent = h.ctx.agents.get(child.childId);

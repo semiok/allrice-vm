@@ -135,7 +135,14 @@ describe('PR0 pinned DSH lifecycle on the Worker host', () => {
         );
         expect(result).toMatchObject({
           isError: false,
-          content: text(`${child.id} [inactive] — 子任务`),
+          content: [
+            {
+              type: 'text',
+              text: expect.stringContaining(
+                `${h.ctx.subagents.namesOf(child).self} [inactive] — 子任务`,
+              ),
+            },
+          ],
         });
         await expect(h.spawn()).rejects.toMatchObject({
           code: 'ACTIVATION_LIMIT_REACHED',
@@ -239,14 +246,16 @@ describe('PR0 pinned DSH lifecycle on the Worker host', () => {
     });
     const child = await h.ctx.agents.create({
       sessionId: 'idle-parent',
-      parentAgent: h.root,
-      meta: { cwd: h.directory },
+      meta: { cwd: h.directory, parentSession: h.root.id, origin: 'subagent' },
       agentOptions: options,
     });
     const grandchild = await h.ctx.agents.create({
       sessionId: 'grandchild',
-      parentAgent: child.agent,
-      meta: { cwd: h.directory },
+      meta: {
+        cwd: h.directory,
+        parentSession: child.agent.id,
+        origin: 'subagent',
+      },
       agentOptions: options,
     });
     try {

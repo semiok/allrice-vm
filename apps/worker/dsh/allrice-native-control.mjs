@@ -1,4 +1,3 @@
-import { hasDirectNativeParent } from './allrice-agent-tree.mjs';
 /* global AbortController, AbortSignal */
 import { NativeSubagentControlWireSchema } from '@allrice/contracts/native-runtime';
 import { remoteErrorOf } from '@deepseek-ai/dsh-typert-protocol';
@@ -59,18 +58,17 @@ export async function controlNativeSubagent(host, params) {
   try {
     const signal = AbortSignal.any([window.signal, expiry.signal]);
     signal.throwIfAborted();
-    const parent = host.ctx.agents.get(input.parentSessionId);
     const child = host.ctx.agents.get(input.childSessionId);
     const runtime = host.ctx.subagents;
     if (
       child &&
-      (!hasDirectNativeParent(host.ctx, child, parent) ||
-        runtime.rootOf(child) !== runtime.rootOf(parent))
+      (child.session.header.origin !== 'subagent' ||
+        child.session.header.parentSession !== input.parentSessionId ||
+        runtime.rootOf(child) !== root.agent)
     )
       throw Error('NATIVE_CONTROL_CHILD_UNVERIFIED');
     if (input.kind === 'interrupt') {
-      if (child)
-        runtime.interrupt(child.id, { kind: 'ancestor', agent: parent });
+      if (child) runtime.interrupt(child.id, { kind: 'user' });
       return { kind: 'interrupt', accepted: true };
     }
     const {
