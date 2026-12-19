@@ -78,7 +78,9 @@ export function nativeStartCorner(
 const SCROLL_TO_BOTTOM_GAP_PX = 12;
 const SCROLL_TO_BOTTOM_SIZE_PX = 36;
 const mainConversation =
-  '[data-phase] > [data-conversation-content]:not([data-sidebar-right-panel] *, [data-conversation-content] *)';
+  '[data-conversation-content][data-conversation-variant="main"]:not([data-sidebar-right-panel] *, [data-conversation-content] *)';
+const conversationScroller =
+  ':scope > [data-slot="conversation.hero.frame"] [data-conversation-scroll]';
 const outerFlow = '[data-chat-flow]:not([data-chat-flow] [data-chat-flow])';
 const nativeTailAction = `div:has(> div > ${outerFlow}) + div > button[type="button"][aria-label]:only-child`;
 
@@ -207,9 +209,7 @@ function findActiveConversation(): {
     if (content.offsetHeight <= 0 || content.getClientRects().length === 0) {
       continue;
     }
-    const scroller = content.querySelector<HTMLElement>(
-      ':scope > [data-conversation-scroll]',
-    );
+    const scroller = content.querySelector<HTMLElement>(conversationScroller);
     const seat = scroller?.querySelector<HTMLElement>(
       ':scope > [data-composer-seat]',
     );
@@ -375,7 +375,7 @@ function createScrollToBottomController(): {
     };
 
     // Watch the conversation shell, not streamed rows or the document.
-    // rc.2 places its tail action in the slot immediately after the flow root.
+    // Native Chat places its tail action in the slot immediately after the flow root.
     const mutationObserver = new MutationObserver(() => bindConversations());
     const bindConversations = () => {
       mutationObserver.disconnect();
@@ -387,11 +387,14 @@ function createScrollToBottomController(): {
           attributeFilter: ['data-content-phase', 'data-conversation-session'],
           childList: true,
         });
-        const scroller = content.querySelector(
-          ':scope > [data-conversation-scroll]',
-        );
+        const scroller = content.querySelector(conversationScroller);
         if (!scroller) continue;
-        mutationObserver.observe(scroller, { childList: true });
+        for (
+          let node = scroller;
+          node && node !== content;
+          node = node.parentElement
+        )
+          mutationObserver.observe(node, { childList: true });
         // The renderer keeps the conversation.view outlet inside viewArea
         // even while another tab has replaced ChatView. Stay on that path
         // through remounts, without observing streamed rows or the composer.

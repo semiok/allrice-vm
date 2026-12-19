@@ -1,13 +1,15 @@
 /* Loaded by the account document before the native composer can paint. */
 [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
-  > [data-conversation-scroll] {
+  > [data-slot='conversation.hero.frame']
+  [data-conversation-scroll]:not([data-conversation-scroll] *) {
   justify-content: flex-end;
   overflow: hidden;
   scrollbar-gutter: auto;
 }
 
 [data-conversation-content][data-content-phase='hero']
-  > [data-conversation-scroll]
+  > [data-slot='conversation.hero.frame']
+  [data-conversation-scroll]:not([data-conversation-scroll] *)
   > [data-composer-seat] {
   flex: 1;
   min-block-size: 0;

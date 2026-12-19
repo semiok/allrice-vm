@@ -136,7 +136,8 @@
 .workbenchShell
   :global(
     [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
-      > [data-conversation-scroll]
+      > [data-slot='conversation.hero.frame']
+      [data-conversation-scroll]:not([data-conversation-scroll] *)
   ) {
   justify-content: safe flex-end;
   overflow-x: hidden;
@@ -166,7 +167,8 @@
 .workbenchShell
   :global(
     [data-conversation-content][data-content-phase='active']
-      > [data-conversation-scroll]
+      > [data-slot='conversation.hero.frame']
+      [data-conversation-scroll]:not([data-conversation-scroll] *)
   ) {
   flex: 1;
   min-height: 0;
