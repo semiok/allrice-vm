@@ -1,7 +1,11 @@
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { isNativeOrdinaryRoot, original } from './native-object-identity.mjs';
+import {
+  isNativeOrdinaryRoot,
+  original,
+  restrictNativeRootTools,
+} from './native-object-identity.mjs';
 
 function matchesCommittedToolArguments(call, args) {
   try {
@@ -228,19 +232,7 @@ export function installNativeMemoryTools(scope, definitions) {
       ),
     );
   }
-  scope.on(
-    'system-prompt/assemble',
-    async (_assembly, context, next) => {
-      const prompt = await next();
-      if (context.agent && isNativeOrdinaryRoot(context.agent.session.header))
-        return prompt;
-      return {
-        ...prompt,
-        tools: prompt.tools.filter(({ name }) => !names.has(name)),
-      };
-    },
-    { global: true, prepend: true },
-  );
+  scope.effect(() => restrictNativeRootTools(scope, [...names]));
   return [...names].map((name) => scope.tools.get(name));
 }
 

@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { ReadableStream } from 'node:stream/web';
 import { URL } from 'node:url';
 import { TextEncoder } from 'node:util';
-import { isNativeOrdinaryRoot } from './native-object-identity.mjs';
+import { restrictNativeRootTools } from './native-object-identity.mjs';
 
 const SCIENCE_MP_PROXY_ENDPOINTS = new Set([
   'materials/summary',
@@ -221,7 +221,7 @@ export function observeScienceProxyCalls(
   }
 
   let disposeTool;
-  let disposePromptFilter;
+  let disposeScopeRestriction;
   let toolDefinition;
   if (
     options.enabled === true &&
@@ -288,26 +288,10 @@ export function observeScienceProxyCalls(
       typeof scope.tools.get === 'function'
         ? scope.tools.get('materials_project_query')
         : undefined;
-    if (typeof scope.on === 'function') {
-      disposePromptFilter = scope.on(
-        'system-prompt/assemble',
-        async (_assembly, context, next) => {
-          const prompt = await next();
-          if (
-            context.agent &&
-            isNativeOrdinaryRoot(context.agent.session.header)
-          )
-            return prompt;
-          return {
-            ...prompt,
-            tools: prompt.tools.filter(
-              ({ name }) => name !== 'materials_project_query',
-            ),
-          };
-        },
-        { global: true, prepend: true },
-      );
-    }
+    if (typeof scope.on === 'function')
+      disposeScopeRestriction = restrictNativeRootTools(scope, [
+        'materials_project_query',
+      ]);
   }
 
   function observe(wanted, request) {
@@ -355,7 +339,7 @@ export function observeScienceProxyCalls(
     definition: toolDefinition,
     dispose() {
       pending.clear();
-      if (typeof disposePromptFilter === 'function') disposePromptFilter();
+      disposeScopeRestriction?.();
       if (typeof disposeTool === 'function') disposeTool();
     },
   };

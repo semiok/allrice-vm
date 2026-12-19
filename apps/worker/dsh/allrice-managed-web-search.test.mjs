@@ -1,14 +1,14 @@
 import { TextDecoder } from 'node:util';
 import { Context } from '@deepseek-ai/cordis';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import Tools from '@deepseek-ai/dsh-tools';
 import Web, { WebError } from '@deepseek-ai/dsh-web';
 import * as NativeWeb from '@deepseek-ai/dsh-tool-web';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   apply,
+  limitManagedSearchRequest,
   observeManagedSearchCalls,
 } from './allrice-managed-web-search.mjs';
+import { loadFixtureToolRuntime } from '../test/native-tool-call.fixture.ts';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -161,8 +161,7 @@ it('runs native web_search with the unchanged DeepSeek provider selection and ou
   const fetch = vi.fn(async () => globalThis.Response.json(result));
   vi.stubGlobal('fetch', fetch);
   try {
-    await ctx.plugin(SystemPrompt);
-    await ctx.plugin(Tools);
+    await loadFixtureToolRuntime(ctx);
     await ctx.plugin(Web, { searchProvider: 'deepseek-official' });
     const turn = new globalThis.AbortController();
     observeManagedSearchCalls(ctx, settings.adapterId, turn.signal, () =>
@@ -171,7 +170,7 @@ it('runs native web_search with the unchanged DeepSeek provider selection and ou
     await apply({ web: ctx.web }, settings, WebError);
     await ctx.plugin(NativeWeb, { fetch: false });
     const assembly = await ctx.systemPrompt.assemble();
-    expect(assembly.tools).toContainEqual(
+    expect(limitManagedSearchRequest(assembly).tools).toContainEqual(
       expect.objectContaining({
         name: 'web_search',
         parameters: expect.objectContaining({

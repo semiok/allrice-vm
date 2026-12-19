@@ -391,7 +391,8 @@ export function createAccountBrandMedia(
       active.throwIfAborted();
       const previous = listening.get(agent)?.grant;
       listening.delete(agent);
-      const aiRoot = isAiRoot(agent);
+      const initialKind = authority.rootKind?.(agent);
+      const aiRoot = initialKind === 'brand-media';
       const rootMemory =
         memory && agent.session?.header?.parentSession === undefined;
       if (signal && rootMemory && !aiRoot && (!readGrant || !human))
@@ -412,25 +413,27 @@ export function createAccountBrandMedia(
         readerPublished.set(agent, Boolean(retained));
         return retained ? mount(agent) : false;
       }
-      if (!human && !aiRoot) {
+      if (!human && !aiRoot && initialKind !== 'unconfirmed') {
         if (previous) catalog.get(agent)?.invalidate();
         readerPublished.set(agent, false);
         return false;
       }
       const grant = await authority.grant(agent, active, 'assembly', prepared);
       active.throwIfAborted();
-      if (previous !== grant) catalog.get(agent)?.invalidate();
+      const currentAiRoot = isAiRoot(agent);
+      const currentGrant = human || currentAiRoot ? grant : null;
+      if (previous !== currentGrant) catalog.get(agent)?.invalidate();
       if (signal)
         assembled.set(signal, {
           agent,
-          grant,
+          grant: currentGrant,
           human,
-          memory: rootMemory && !isAiRoot(agent),
+          memory: rootMemory && !currentAiRoot,
         });
-      readerPublished.set(agent, Boolean(grant && !aiRoot));
-      if (!grant) return false;
-      const changed = aiRoot ? mountWriter(agent) : mount(agent);
-      listening.set(agent, { grant, signal });
+      readerPublished.set(agent, Boolean(currentGrant && !currentAiRoot));
+      if (!currentGrant) return false;
+      const changed = currentAiRoot ? mountWriter(agent) : mount(agent);
+      listening.set(agent, { grant: currentGrant, signal });
       return changed;
     },
     requiresGrant(name: string, args: unknown) {

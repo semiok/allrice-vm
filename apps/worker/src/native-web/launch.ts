@@ -395,7 +395,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { registerManagedGatewayAdapter } from './model-gateway/dsh-provider.js';
 import { accountRootModelRoutingProof, selectScopedModel } from './model-gateway/scoped-routes.js';
-import { apply as applyManagedSearch, observeManagedSearchCalls } from './allrice-managed-web-search.mjs';
+import { apply as applyManagedSearch, limitManagedSearchRequest, observeManagedSearchCalls } from './allrice-managed-web-search.mjs';
 ${
   config.account
     ? `import { inject as nativeInject, name } from './owner.mjs';
@@ -411,6 +411,7 @@ export function apply(ctx, config) {
       return applyManagedSearch(scope, settings, WebError);
     },
     observeManagedSearchCalls,
+    limitManagedSearchRequest,
     selectScopedModel,
     ${config.account ? 'accountRootModelRoutingProof,' : ''}
     ${config.account ? "readAccountModel: ctx.get('allriceAccountGuestReady')?.readModel," : ''}

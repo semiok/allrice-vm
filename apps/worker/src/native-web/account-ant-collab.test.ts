@@ -1617,6 +1617,16 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
     let restoreLeaseForHistory = false;
     let revokeSubagentAt: 'brand' | 'reference' | undefined;
     let forkedAgent: SessionId | undefined;
+    ctx.provide('subagents', {
+      rootOf(agent: Agent) {
+        if (agent.id === forkedAgent) {
+          const parent = ctx.agents.get(id);
+          if (!parent) throw Error('Missing live fixture root');
+          return parent;
+        }
+        return agent;
+      },
+    });
     let subagentOnlyRoot: SessionId | undefined;
     let restrictedModelRoot: SessionId | undefined;
     let scheduledModelRoot: SessionId | undefined;
@@ -3811,7 +3821,7 @@ it('handles partial lease frames per capability, isolates concurrent coalesced w
           description: 'List colleagues before delegating.',
           parameters: { type: 'object', additionalProperties: true },
           output: {
-            schema: { type: 'object' },
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [
               { type: 'text', text: JSON.stringify(value) },
             ],
@@ -3849,7 +3859,7 @@ it('handles partial lease frames per capability, isolates concurrent coalesced w
       description: 'List ordinary native subagents.',
       parameters: {},
       output: {
-        schema: { type: 'object' },
+        schema: { type: 'object', additionalProperties: true },
         render: (_args, value) => [
           { type: 'text', text: JSON.stringify(value) },
         ],

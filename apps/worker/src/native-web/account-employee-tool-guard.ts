@@ -860,23 +860,18 @@ export function installAccountEmployeeToolGuard(
         if (intent !== undefined)
           options.antCollab?.setTurnIntent?.(agent, intent ?? undefined);
       }
-      const {
-        turn,
-        automated,
-        aiRoot,
-        human: humanTools,
-      } = toolVisibility(agent);
-      const special = automated || aiRoot;
-      const teamReturn =
+      const initial = toolVisibility(agent);
+      const initialReturn =
         agent &&
-        !special &&
-        turn === 'other' &&
+        !initial.automated &&
+        !initial.aiRoot &&
+        initial.turn === 'other' &&
         options.teamReturnHistory?.(agent);
       // Keep previously published BrandMedia reader schemas for transcript
       // stability on automated, mixed, and Team return turns. Outbound
       // requests still strip the reader and execution requires a live grant.
       const retainBrandReader =
-        automated || turn === 'mixed' || Boolean(teamReturn);
+        initial.automated || initial.turn === 'mixed' || Boolean(initialReturn);
       const before = agent && options.antCollab?.definitions(agent);
       if (
         agent &&
@@ -886,13 +881,22 @@ export function installAccountEmployeeToolGuard(
           !retainBrandReader,
           options.preparedBrandMedia?.(context),
           readSignal,
-          humanTools,
-          !special &&
-            turn !== 'mixed' &&
+          initial.human,
+          !initial.automated &&
+            !initial.aiRoot &&
+            initial.turn !== 'mixed' &&
             agent.session.header.parentSession === undefined,
         ))
       )
         return ctx.systemPrompt.assemble(context);
+      const {
+        turn,
+        automated,
+        aiRoot,
+        human: humanTools,
+      } = toolVisibility(agent);
+      const special = automated || aiRoot;
+      const teamReturn = !special && initialReturn;
       const active = signal ?? options.lifetime;
       const returningVocational = agent && activeVocationalReturn(agent);
       const carriedPrompt = reassembledPrompts.get(context);
@@ -1993,6 +1997,12 @@ export function installAccountEmployeeToolGuard(
         (turn !== 'human' || request.purpose === 'session-title'));
     const original = request;
     if (!request.purpose) {
+      if (
+        agent &&
+        request.tools?.length &&
+        (!request.signal || !assemblyTools.has(request.signal))
+      )
+        throw Error(unavailable);
       const tools = approvedStepSchemas(request);
       request = { ...request, tools };
     }

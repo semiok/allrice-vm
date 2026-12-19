@@ -1,13 +1,14 @@
-import { executeNativeTool } from '../../../test/native-tool-call.fixture.js';
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../../../test/native-tool-call.fixture.js';
 import { createRequire } from 'node:module';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { composeEntries } from '@deepseek-ai/dsh-app-boot';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime, { defineTool } from '@deepseek-ai/dsh-tools';
+import { defineTool } from '@deepseek-ai/dsh-tools';
 import { expect, it, vi } from 'vitest';
 import { nativeWebBundlePatches } from '../search-tools.js';
 import {
@@ -21,8 +22,7 @@ import { installAccountEmployeeToolGuard } from '../account-employee-tool-guard.
 
 it('releases exact native memory registrations and admits new definitions on hot remount', async () => {
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(ToolRuntime, {});
+  await loadFixtureToolRuntime(ctx);
   try {
     const registry = createAccountEmployeeToolRegistry(ctx);
     const mount = () => {
@@ -62,8 +62,7 @@ it('releases exact native memory registrations and admits new definitions on hot
 
 it('keeps vocational tools registered on transient short-read failures and immediately unregisters on explicit revocation', async () => {
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(ToolRuntime, {});
+  await loadFixtureToolRuntime(ctx);
   let toolContext: Context | undefined;
   const releaseToolContext = ctx.inject(['tools'], (scope) => {
     toolContext = scope;
@@ -270,9 +269,7 @@ it('does not load or mount withheld ask_user_question or exit_plan_mode packages
   expect(loadedPackages).toContain('@deepseek-ai/dsh-tool-schedule');
 
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(SessionProjectionRegistry);
-  await ctx.plugin(ToolRuntime, {});
+  await loadFixtureToolRuntime(ctx);
   await ctx.plugin(SkillRegistry, {});
   const ask = vi.fn();
   ctx.provide('userQuestions', { ask } as unknown as Context['userQuestions']);
@@ -373,9 +370,7 @@ it('strips dsh-tool-present from standard/nested presets, mounts and admits pres
   // Verify mounting top-level and nested cordis:group present plugin, plus root vs subagent guard isolation.
   for (const nested of [false, true]) {
     const ctx = new Context();
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(ToolRuntime, {});
+    await loadFixtureToolRuntime(ctx);
     await ctx.plugin(SkillRegistry, {});
     ctx.provide('userQuestions', {
       ask: vi.fn(),
