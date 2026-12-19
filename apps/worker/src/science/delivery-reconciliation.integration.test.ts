@@ -57,6 +57,7 @@ import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
+import NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native';
 import { createFileArchive } from '@allrice/file-archives';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import { ensureGeneralEmployeeInstance } from '../../../../packages/database/src/employees/employee-instances.ts';
@@ -1717,6 +1718,7 @@ suite(
         const ctx = new Context();
         await ctx.plugin(SystemPrompt, {});
         await ctx.plugin(ToolRuntime, {});
+        await ctx.plugin(NativeToolRegistry, {});
         ctx.provide('sessionProjections', {
           register: () => () => {},
           stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),

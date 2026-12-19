@@ -117,11 +117,9 @@ async function request(method, p) {
       provider: 'spawn',
       label: p.label ?? 'P24 synthetic child',
       childId: p.id,
-      request: {
-        parent: live(p.parentId),
-        prompt: content(p.text),
-        maxDepth: p.maxDepth ?? 3,
-      },
+      parent: live(p.parentId),
+      prompt: content(p.text),
+      maxDepth: p.maxDepth ?? 3,
       signal: signal(),
     });
     accepted.result.catch(() => {});

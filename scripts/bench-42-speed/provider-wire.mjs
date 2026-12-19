@@ -273,7 +273,7 @@ registerHooks({
     if (url === adapter) {
       let source = Buffer.from(result.source).toString('utf8');
       const stream = 'snapshot.models.streamSimple(model, context, {';
-      const end = '}), model.contextWindow, options.signal, model.id)';
+      const end = '}), model.contextWindow, options.signal, model.id';
       source = replaceAnchor(
         source,
         stream,

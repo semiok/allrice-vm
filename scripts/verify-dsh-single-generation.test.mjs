@@ -356,7 +356,9 @@ describe('DSH single generation', () => {
     f.lock.packages['@deepseek-ai/dsh-session@0.1.5-rc.3'] = {};
     f.workspace.overrides['@deepseek-ai/dsh-fs'] = '0.1.5-rc.3';
     await expect(verifyDshSingleGeneration(f)).rejects.toThrow(
-      /exactly 0\.2\.1-rc\.2[\s\S]*dsh-session@0\.1\.5-rc\.3[\s\S]*dsh-fs -> 0\.1\.5-rc\.3/,
+      new RegExp(
+        String.raw`exactly ${RegExp.escape(version)}[\s\S]*dsh-session@0\.1\.5-rc\.3[\s\S]*dsh-fs -> 0\.1\.5-rc\.3`,
+      ),
     );
   });
 

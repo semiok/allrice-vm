@@ -4,8 +4,18 @@ import { runInNewContext } from 'node:vm';
 
 // Consume the published native module-table artifact, without copying its code.
 export function nativeClientModule(name, from = import.meta.url) {
-  const modules = new Map();
-  return load(createRequire(from).resolve(`${name}/client`), modules);
+  return load(browserEntry(name, createRequire(from)), new Map());
+}
+
+function browserEntry(name, require) {
+  const manifestPath = require.resolve(`${name}/package.json`);
+  const manifest = require(manifestPath);
+  const entry = manifest.exports['./client'];
+  const specifier =
+    typeof entry === 'string' ? entry : (entry?.browser ?? entry?.default);
+  if (typeof specifier !== 'string')
+    throw new Error(`Missing browser client export: ${name}`);
+  return createRequire(manifestPath).resolve(specifier);
 }
 
 function load(file, modules) {
@@ -33,7 +43,10 @@ function load(file, modules) {
   const require = createRequire(file);
   const value = factory((specifier) =>
     /^@deepseek-ai\/dsh-.*\/client$/.test(specifier)
-      ? load(require.resolve(specifier), modules)
+      ? load(
+          browserEntry(specifier.slice(0, -'/client'.length), require),
+          modules,
+        )
       : require(specifier),
   );
   modules.set(file, value);

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import {
-  SlotCore,
+  type SlotCore,
   type LiveCompositionNode,
   type PropsRenderSlots,
 } from '@deepseek-ai/dsh-client-ui-slots';
@@ -9,6 +9,11 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
 import type {} from '@deepseek-ai/dsh-client-ui-settings/client';
 import type {} from '@deepseek-ai/dsh-client-ui-sidebar/client';
 import { expect, it, vi } from 'vitest';
+import { nativeClientModule } from './native-client-module.mjs';
+
+const slotsClient = nativeClientModule(
+  '@deepseek-ai/dsh-client-ui-slots',
+) as typeof import('@deepseek-ai/dsh-client-ui-slots');
 
 interface Recorder {
   markStage(name: string): void;
@@ -49,7 +54,7 @@ runInNewContext(
 );
 
 function setup() {
-  const slots = new SlotCore();
+  const slots = new slotsClient.SlotCore();
   const removeRoot = slots.register(
     {
       name: 'root',

@@ -10,7 +10,7 @@ import {
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runInNewContext } from 'node:vm';
 import { createHash } from 'node:crypto';
@@ -19,8 +19,6 @@ import {
   composeEntries,
   loadProfileDirectory,
 } from '@deepseek-ai/dsh-app-boot';
-import * as Slots from '@deepseek-ai/dsh-client-ui-slots';
-import * as Primitives from '@deepseek-ai/dsh-client-ui-primitives';
 import type * as ClientModules from '@deepseek-ai/dsh-client-modules/client';
 import type * as SettingsGeneral from '@deepseek-ai/dsh-client-ui-settings-general/client';
 import type * as Schedule from '@deepseek-ai/dsh-client-ui-schedule/client';
@@ -46,13 +44,7 @@ const Store = createRequire(
   require.resolve('@deepseek-ai/dsh-client-ui-primitives/package.json'),
 )('@deepseek-ai/dsh-client-store');
 const seed = {
-  react: React,
-  'react-dom': ReactDom,
-  'react-dom/client': ReactDomClient,
-  'react/jsx-runtime': Jsx,
   '@deepseek-ai/cordis': Cordis,
-  '@deepseek-ai/dsh-client-ui-slots': Slots,
-  '@deepseek-ai/dsh-client-ui-primitives': Primitives,
   '@deepseek-ai/dsh-client-store': Store,
   zod: require('zod'),
 };
@@ -65,23 +57,17 @@ afterEach(async () => {
 });
 
 /** Released public ./client artifacts, registered through their real facade. */
-function registration(file: string, extra: object = {}) {
-  let result:
-    | {
-        id: string;
-        factory: (require: (id: string) => unknown) => Record<string, unknown>;
-      }
-    | undefined;
+function registrations(file: string, extra: object = {}) {
+  const result: ClientModules.ClientBundleRegistration[] = [];
   runInNewContext(
     readFileSync(file, 'utf8'),
     {
-      window: {
+      window: Object.assign(new EventTarget(), {
         __ModuleLoader__: {
-          load: (value: typeof result) => {
-            result = value;
-          },
+          load: (value: ClientModules.ClientBundleRegistration) =>
+            result.push(value),
         },
-      },
+      }),
       queueMicrotask,
       setTimeout,
       clearTimeout,
@@ -93,11 +79,12 @@ function registration(file: string, extra: object = {}) {
     },
     { filename: file },
   );
-  if (!result) throw new Error('Missing public module registration: ' + file);
+  if (!result.length)
+    throw new Error('Missing public module registration: ' + file);
   return result;
 }
 
-async function coldProfile() {
+async function coldProfile(nodeRenderer = false) {
   const root = await realpath(
     await mkdtemp(join(tmpdir(), 'allrice-cold-profile-')),
   );
@@ -127,13 +114,30 @@ async function coldProfile() {
   );
   expect(warnings).toEqual([]);
   const modulesId = '@deepseek-ai/dsh-client-modules';
-  const bootstrap = registration(require.resolve(modulesId + '/client'));
-  const modules = bootstrap.factory((id) => {
-    if (!(id in seed)) throw new Error('Unexpected bootstrap external: ' + id);
-    return seed[id as keyof typeof seed];
-  }) as typeof ClientModules;
+  const bootstrap = registrations(require.resolve(modulesId + '/client')).find(
+    (entry) => entry.id === modulesId && entry.chunk === undefined,
+  );
+  if (!bootstrap) throw new Error('Missing native module-system bootstrap');
+  const bootstrapRequire = Object.assign(
+    (id: string) => {
+      if (!(id in seed))
+        throw new Error('Unexpected bootstrap external: ' + id);
+      return seed[id as keyof typeof seed];
+    },
+    {
+      async: (id: string) =>
+        Promise.reject(new Error('Unexpected lazy bootstrap external: ' + id)),
+      asset: (reference: string) => reference,
+    },
+  );
+  const modules = bootstrap.factory(bootstrapRequire) as typeof ClientModules;
   const localRequire = createRequire(join(root, 'package.json'));
   const artifacts = new Map<string, string>();
+  const packageArtifacts = new Map<
+    string,
+    { directory: string; rev: string }
+  >();
+  const assetOrigin = 'https://cold-profile.invalid';
   const graphEntries = [];
   for (const row of entries) {
     if (row.disabled === true || !row.name) continue;
@@ -157,14 +161,16 @@ async function coldProfile() {
       new URL(clientExport, pathToFileURL(manifestFile)),
     );
     const rev = createHash('sha256').update(readFileSync(file)).digest('hex');
-    const url = pathToFileURL(file).href + '?rev=' + rev;
+    const url = `${assetOrigin}/code/??${name}/client.js&rev=${rev}`;
     artifacts.set(url, file);
+    packageArtifacts.set(name, { directory: dirname(file), rev });
     graphEntries.push({
       id: metadata.name,
       url,
       rev,
       inject: client.inject ?? [],
       external: client.external ?? [],
+      immediately: client.immediately ?? false,
     });
   }
   const graph = {
@@ -196,35 +202,84 @@ async function coldProfile() {
     },
     head: { append: (style: { textContent: string }) => styles.add(style) },
   };
-  const target = { mode: 'queue', pendingQueue: [] };
-  const create = modules.createClientModuleSystem as (
-    target: object,
-    bootstrap: object,
-    options: object,
-  ) => {
-    import: (name: string) => Promise<Record<string, unknown>>;
-    entries: { releaseChange: unknown };
-  };
-  const system = create(
-    target,
-    { id: modulesId, exports: modules },
-    {
-      boot: graph,
-      staticModules: seed,
-      loadBundle: async (url: string) => {
-        const file = artifacts.get(url);
-        if (!file) throw new Error('Proof carrier has no artifact: ' + url);
-        const entry = registration(
-          file,
-          file === fileURLToPath(new URL('../dist/client.js', import.meta.url))
-            ? { document }
-            : {},
-        );
-        arrived.push(entry.id);
-        // The public create call replaces the queue facade with its live sink.
-        (target as unknown as { load: (entry: object) => void }).load(entry);
-      },
+  const target: ClientModules.ClientModuleLoaderTarget = {
+    mode: 'queue',
+    pendingQueue: [],
+    load(entry) {
+      target.pendingQueue.push(entry);
     },
+    create(options) {
+      return modules.createClientModuleSystem(
+        target,
+        { id: modulesId, exports: modules },
+        options,
+      );
+    },
+  };
+  const system = target.create({
+    boot: graph,
+    staticModules: Object.entries(seed).map(([id, exports]) => ({
+      id,
+      factory: () => exports,
+    })),
+    loadBundle: async (url) => {
+      let file = artifacts.get(url);
+      if (!file) {
+        const resource = new URL(url);
+        const chunk = /^\/code\/(.+)\/(client\.[\w-]+\.js)$/.exec(
+          resource.pathname,
+        );
+        const artifact = chunk && packageArtifacts.get(chunk[1]!);
+        if (
+          chunk &&
+          artifact &&
+          resource.origin === assetOrigin &&
+          resource.searchParams.get('rev') === artifact.rev
+        ) {
+          file = join(artifact.directory, chunk[2]!);
+        }
+      }
+      if (!file) throw new Error('Proof carrier has no artifact: ' + url);
+      const entries = registrations(file, {
+        document,
+        __DSH_REMOTE_ACCESS__: {
+          type: 'baseline',
+          owner: false,
+          grants: [
+            {
+              resource: { kind: 'global' },
+              actions: ['schedule/catalog', 'settings/describe'],
+            },
+          ],
+        },
+      });
+      for (const entry of entries) {
+        if (entry.chunk === undefined) arrived.push(entry.id);
+        // The static Node render must use the React instance paired with
+        // react-dom/server. The graph test uses the unmodified browser provider.
+        target.load(
+          nodeRenderer &&
+            entry.id === '@deepseek-ai/dsh-client-ui-react' &&
+            entry.provides
+            ? {
+                ...entry,
+                provides: {
+                  ...entry.provides,
+                  react: () => React,
+                  'react-dom': () => ReactDom,
+                  'react-dom/client': () => ReactDomClient,
+                  'react/jsx-runtime': () => Jsx,
+                },
+              }
+            : entry,
+        );
+      }
+    },
+  });
+  await Promise.all(
+    graphEntries
+      .filter(({ immediately, id }) => immediately && id !== modulesId)
+      .map(({ id }) => system.prefetch(id)),
   );
   return { entries, graph, system, arrived, styles };
 }
@@ -243,8 +298,6 @@ it('composes the cold public profile and resolves actual General/layout/schedule
   for (const id of [
     'ui-settings-models',
     'ui-settings-agent-loop',
-    'ui-settings-plugins',
-    'ui-settings-plugin-inventory',
     'ui-settings-shell',
     'ui-settings-subagent',
     'ui-settings-web-search',
@@ -252,6 +305,13 @@ it('composes the cold public profile and resolves actual General/layout/schedule
     'ui-plugin-manager',
   ]) {
     expect(entries.find((row) => row.id === id)?.disabled, id).toBe(true);
+    expect(ids, id).not.toContain('@deepseek-ai/dsh-client-' + id);
+  }
+  for (const id of ['ui-settings-plugins', 'ui-settings-plugin-inventory']) {
+    expect(
+      entries.find((row) => row.id === id),
+      id,
+    ).toBeUndefined();
     expect(ids, id).not.toContain('@deepseek-ai/dsh-client-' + id);
   }
   for (const [id, host] of [
@@ -267,12 +327,12 @@ it('composes the cold public profile and resolves actual General/layout/schedule
   for (const id of [
     'settings',
     'settings-controller',
-    'account-controller',
     'schedule',
     'plugin-manager',
     'agent-loop',
     'subagent',
     'deepseek-account',
+    'llm-deepseek-account',
   ]) {
     expect(entries.find((row) => row.id === id)?.disabled, id).not.toBe(true);
     expect(
@@ -280,10 +340,16 @@ it('composes the cold public profile and resolves actual General/layout/schedule
       id,
     ).toBeDefined();
   }
+  expect(
+    entries.find((row) => row.id === 'account-controller'),
+  ).toBeUndefined();
 });
 
 it('keeps one native settings shell and schedules while the real AllRice declaration unloads and rebuilds', async () => {
-  const { system, styles } = await coldProfile();
+  const { system, styles } = await coldProfile(true);
+  expect((await system.import('react')).useSyncExternalStore).toBe(
+    React.useSyncExternalStore,
+  );
   const allrice = (await system.import('@allrice/dsh-web-composition')) as {
     inject: string[];
     apply: (ctx: Cordis.Context) => Promise<void>;
@@ -303,6 +369,11 @@ it('keeps one native settings shell and schedules while the real AllRice declara
   const schedule = (await system.import(
     '@deepseek-ai/dsh-client-ui-schedule',
   )) as typeof Schedule;
+  const access = (await system.import(
+    '@deepseek-ai/dsh-api-remote-access',
+  )) as {
+    apply(ctx: Cordis.Context): Promise<() => Promise<void>>;
+  };
   const nativeLayout = await system.import('@deepseek-ai/dsh-client-ui-layout');
   const ctx = new Cordis.Context();
   contexts.push(ctx);
@@ -315,6 +386,7 @@ it('keeps one native settings shell and schedules while the real AllRice declara
   const remote = {
     $host: { isLoopback: false },
     $on: () => () => {},
+    $mount: async () => () => {},
     schedule: {
       catalog: vi.fn(() => {
         throw new Error('No I/O in registration proof');
@@ -398,6 +470,7 @@ it('keeps one native settings shell and schedules while the real AllRice declara
   });
   const owner = createSettingsHost();
   allrice.bindEmployeeSettings(ctx, owner.port);
+  await ctx.plugin(access);
   const nativeGeneral = ctx.plugin(general);
   await nativeGeneral;
   const nativeSchedule = ctx.plugin(schedule);
@@ -458,7 +531,15 @@ it('keeps one native settings shell and schedules while the real AllRice declara
   expect(styles.size).toBe(0);
   expect(ctx.slots.spec('sidebar.settings')).toBeUndefined();
   expect(ctx.slots.spec(scheduleSlot)).toBeUndefined();
-  expect(ctx.slots.spec('settings.section')).toBeUndefined();
+  expect(ctx.slots.spec('settings.section')).toEqual({
+    kind: 'list',
+    scope: 'root',
+  });
+  expect(
+    ctx.slots
+      .entriesOfSlot('settings.section')
+      .map((entry) => entry.options.id),
+  ).toEqual(['general']);
   expect(commands.has('settings.open')).toBe(false);
   const next = ctx.plugin(allrice);
   await next;

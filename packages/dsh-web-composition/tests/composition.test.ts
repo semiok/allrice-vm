@@ -234,6 +234,14 @@ it('retains native manager Host behavior through public Host-only entry exports'
     },
   });
   const hosts = [];
+  const models = await import('@deepseek-ai/dsh-client-ui-settings-models');
+  expect(models.Config({}).credentialOnboarding.get()).toBe(true);
+  expect(
+    models.Config({ credentialOnboarding: false }).credentialOnboarding.get(),
+  ).toBe(false);
+  const { contactFormUrl, contactSource } = (
+    await import('@deepseek-ai/dsh-client-ui-settings-account')
+  ).Config({});
   for (const name of [
     'plugin-manager',
     'settings-models',
@@ -253,24 +261,14 @@ it('retains native manager Host behavior through public Host-only entry exports'
   expect(typeof ctx.get('pluginRegistryProbe')?.fastest).toBe('function');
   const injected: { kind: string; name: string; value: unknown }[] = [];
   ctx.emit('webserver/index-inject', injected);
-  expect(injected).toEqual(
-    expect.arrayContaining([
-      {
-        kind: 'global',
-        name: '__DSH_MODELS_ONBOARDING__',
-        value: { credentialOnboarding: true },
-      },
-      {
-        kind: 'global',
-        name: '__DSH_CONTACT_CONFIG__',
-        value: expect.objectContaining({
-          contactSource: '',
-          bonusAckRetryDelayMs: 1000,
-          bonusAckRetryMaxDelayMs: 60_000,
-        }),
-      },
-    ]),
-  );
+  expect(injected).toEqual([
+    {
+      kind: 'global',
+      name: '__DSH_CONTACT_CONFIG__',
+      value: { contactFormUrl, contactSource },
+    },
+  ]);
+  expect(contactSource).toBe('');
   expect(configurations).toEqual([{ auto: false }]);
   await Promise.all(hosts.map((host) => host.dispose()));
   expect(ctx.get('pluginRegistryProbe')).toBeUndefined();

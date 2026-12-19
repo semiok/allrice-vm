@@ -6267,7 +6267,7 @@ suite(
             tasks: expected.length,
             elapsedMs: Math.round(performance.now() - started),
           });
-          expect(response.status).toBe(200);
+          expect(response.status, JSON.stringify(result)).toBe(200);
           expect(response.headers.has(accountPublicationHeader)).toBe(false);
           expect(result).not.toHaveProperty('publication');
           expect(result.result.ok).toBe(true);
