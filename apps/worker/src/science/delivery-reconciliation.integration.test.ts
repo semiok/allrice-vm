@@ -1759,7 +1759,7 @@ suite(
         ctx.effect(() => ctx.agents.enter(agent));
         ctx.on(
           'session/event',
-          (subject, event) => {
+          (subject, event: { type: string; data: unknown }) => {
             if (
               subject.id === session.id &&
               event.type === 'deliverables/presented'

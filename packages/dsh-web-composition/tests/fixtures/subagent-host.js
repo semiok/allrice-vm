@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { pathToFileURL, URL } from 'node:url';
 
 const require = createRequire(argv[1]);
-export const inject = ['sessions', 'sessionPersistence'];
+export const inject = ['sessions', 'sessionData', 'sessionPersistence'];
 
 async function waitForBrowser(name, signal) {
   const path = new URL(name, import.meta.url);
@@ -26,14 +26,33 @@ async function waitForBrowser(name, signal) {
 export function apply(ctx) {
   ctx.effect(() => {
     const abort = new AbortController();
+    const owned = [];
+    async function create(id, meta) {
+      const data = await ctx.sessionData.create(id, meta);
+      let detach;
+      try {
+        const session = ctx.sessions.prepare(data, { mode: 'create' });
+        detach = ctx.sessions.enter(session);
+        ctx.sessions.announce(session);
+        owned.push(async () => {
+          detach();
+          await data.close();
+        });
+        return session;
+      } catch (error) {
+        detach?.();
+        await data.close();
+        throw error;
+      }
+    }
     const fixture = async () => {
       const { createMessage } = await import(
         pathToFileURL(require.resolve('@deepseek-ai/dsh-llm')).href
       );
       abort.signal.throwIfAborted();
-      const root = ctx.sessions.create(
+      const root = await create(
         'session-00000000-0000-4000-8000-000000000086',
-        { meta: { cwd: cwd(), agentPreset: 'standard' } },
+        { cwd: cwd(), agentPreset: 'standard' },
       );
       async function reply(session, turn, text) {
         session.append('turn/start', { turn });
@@ -76,14 +95,12 @@ export function apply(ctx) {
       await writeFile(new URL('root-ready', import.meta.url), '');
       await waitForBrowser('add-children', abort.signal);
       const makeChild = async (id, mode, label, text) => {
-        const child = ctx.sessions.create(id, {
-          meta: {
-            cwd: cwd(),
-            agentPreset: 'standard',
-            parentSession: root.id,
-            origin: 'subagent',
-            delegationDepth: 1,
-          },
+        const child = await create(id, {
+          cwd: cwd(),
+          agentPreset: 'standard',
+          parentSession: root.id,
+          origin: 'subagent',
+          delegationDepth: 1,
         });
         child.append('subagent/descriptor', {
           version: 3,
@@ -129,6 +146,7 @@ export function apply(ctx) {
     return async () => {
       abort.abort();
       await task;
+      for (const close of owned.reverse()) await close();
     };
   });
 }

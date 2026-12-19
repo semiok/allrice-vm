@@ -353,9 +353,12 @@ suite(
       ).toBe(0);
       expect(
         await general.evaluate((slot) => {
-          const firstRow = slot.firstElementChild;
+          const firstRow = [...slot.children].find(
+            (child) => child.getClientRects().length > 0,
+          );
           return {
-            title: firstRow?.firstElementChild?.textContent,
+            title:
+              firstRow?.firstElementChild?.textContent ?? firstRow?.textContent,
             borderTop: firstRow && getComputedStyle(firstRow).borderTopWidth,
           };
         }),

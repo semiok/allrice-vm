@@ -358,18 +358,20 @@ export function apply(
         });
         if (sidebarSchedules && employee === 'a') {
           for (const sessionId of [receipt.sessionId, reference.sessionId]) {
-            const task = await ctx.schedule.create(sessionId, {
+            const task = await ctx.schedule.create({
               title: '侧栏定时任务',
               prompt: '生成验收摘要',
-              after_seconds: 86400,
+              timing: { kind: 'after', after_seconds: 86400 },
+              target: { kind: 'session', sessionId },
             });
             schedules[sessionId] = task.id;
           }
         } else if (sidebarSchedules && employee === 'b') {
-          await ctx.schedule.create(receipt.sessionId, {
+          await ctx.schedule.create({
             title: '后台定时投递',
             prompt: '生成后台员工的工作摘要',
-            after_seconds: 1,
+            timing: { kind: 'after', after_seconds: 1 },
+            target: { kind: 'session', sessionId: receipt.sessionId },
           });
         }
         roots.push({

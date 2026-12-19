@@ -92,7 +92,7 @@ export function apply(ctx) {
       await waitFor('start', signal);
       const children = await Promise.all(labels.map((label) => ctx.subagents.startActivation({
         provider: 'spawn', label, signal, delivery: 'caller',
-        request: { parent, prompt: text(label) },
+        parent, prompt: text(label),
       })));
       const ids = children.map(({ childId }) => childId);
       await publish('children', ids);
@@ -102,7 +102,7 @@ export function apply(ctx) {
       await waitFor('resume', signal);
       await Promise.all(ids.map((id, index) => ctx.subagents.sendMessage(parent, id, text(labels[index]), { signal })));
       await waitFor('cancel', signal);
-      await ctx.subagents.interruptByParent(ids[0], parent.id, 'continuable');
+      ctx.subagents.interrupt(ids[0], { kind: 'ancestor', agent: parent });
       await publish('cancelled', ids[0]);
       await waitFor('finish-2', signal);
       while (ids.some((id) => ctx.agents.get(id)))

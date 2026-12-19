@@ -182,7 +182,7 @@ async function exercise(ctx, adapter, signal) {
   try {
     resumed = (await reopened.next()).value;
     if (resumed?.type !== 'snapshot') throw Error('No resume snapshot');
-    page = await ctx.sessionController.page(
+    page = await ctx.sessionController.events(
       { address, throughSeq: resumed.cursor, maxMessages: 8 },
       signal,
     );
@@ -194,10 +194,8 @@ async function exercise(ctx, adapter, signal) {
     label: 'Stage A scoped child',
     delivery: 'caller',
     signal,
-    request: {
-      parent,
-      prompt: [{ type: 'text', text: 'Stage A child contract' }],
-    },
+    parent,
+    prompt: [{ type: 'text', text: 'Stage A child contract' }],
   });
   let childInspection;
   try {
@@ -244,16 +242,17 @@ async function exercise(ctx, adapter, signal) {
   if (ctx.agents.get(coldId))
     throw Error('Cold fixture still has a live Agent');
   const task = await ctx.schedule.create(
-    coldId,
     {
       title: 'Stage A delivery receipt',
       prompt: 'Stage A scheduled contract',
-      after_seconds: 1,
+      timing: { kind: 'after', after_seconds: 1 },
+      target: { kind: 'session', sessionId: coldId },
     },
+    undefined,
     signal,
   );
   const history = await until(
-    () => ctx.schedule.history({ sessionId: coldId, id: task.id, limit: 10 }),
+    () => ctx.schedule.history({ id: task.id, limit: 10 }),
     (result) => result.records?.length === 1,
     signal,
   );

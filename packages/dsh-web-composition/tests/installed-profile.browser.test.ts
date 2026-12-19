@@ -127,11 +127,9 @@ suite('installed AllRice native Web composition', () => {
               .first()
               .isVisible(),
           ).toBe(true);
-          expect(
-            await page
-              .getByRole('button', { name: '1 个子智能体', exact: true })
-              .isVisible(),
-          ).toBe(true);
+          await page
+            .getByRole('button', { name: '1 个子智能体', exact: true })
+            .waitFor();
           expect(
             await page
               .getByRole('tab', { name: /^(Chat|Trajectory|对话|轨迹)$/ })
@@ -271,7 +269,7 @@ suite('installed AllRice native Web composition', () => {
         .first();
       await composer.fill('请读取当前工作区的测试文件。');
       await composer.press('Enter');
-      const running = page.getByText(/思考中.*用时/);
+      const running = page.getByText(/正在分析请求|正在思考下一步/);
       await running.waitFor();
       await writeFile(join(host.root, 'fixture-plugin', 'issue-tool'), '');
       await page
