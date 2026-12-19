@@ -130,13 +130,13 @@ import {
   prepareAccountTeamTools,
 } from './account-capabilities/team-lease.js';
 import {
-  accountTurnBindingMismatch,
+  AccountTurnAdmissionError,
   createGuestTurnContext,
+  readAccountTurnClaimBinding,
 } from './account-capabilities/turn-context.js';
 import {
   accountDiscardTurnPreparation,
   accountStageTurnPreparation,
-  accountTurnContextReceipts,
   accountTurnPreparationCapability,
   accountTurnPreparationV2,
   accountTurnPreparationWire,
@@ -702,8 +702,6 @@ export async function apply(ctx: Context, config: Configuration) {
   }
   const turnReader =
     config.turnContext && createAccountGuestTurnReader(config, z);
-  const claimReply = accountTurnContextReceipts(z).dispatchReply;
-  const claimDenial = z.object({ code: z.enum(['DENIED', 'STALE_BINDING']) });
   const turnContext =
     turnReader &&
     createGuestTurnContext({
@@ -716,7 +714,7 @@ export async function apply(ctx: Context, config: Configuration) {
           binding.organizationId !== host.organizationId ||
           binding.vmId !== host.vmId
         )
-          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+          throw new AccountTurnAdmissionError('D_ENTRY_ACCOUNT_GUEST_REVOKED');
         assertNativeEmployeeAgent(ctx, agent, binding);
       },
       assertCarrier(candidate) {
@@ -724,7 +722,7 @@ export async function apply(ctx: Context, config: Configuration) {
           'authority' in candidate &&
           !isDeepStrictEqual(candidate.authority.carrier, managedCarrier)
         )
-          throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
+          throw new AccountTurnAdmissionError('D_ENTRY_ACCOUNT_GUEST_REVOKED');
       },
       watchBinding: (binding) => toolLeaseObserver.watch?.(binding),
       readPrep: (id, signal, model, picker) =>
@@ -753,26 +751,12 @@ export async function apply(ctx: Context, config: Configuration) {
             },
             active,
           );
-          if (reply.ok) {
-            const current = claimReply.parse(await reply.json());
-            active.throwIfAborted();
-            if (!('status' in current)) return current.sessionBinding.binding;
-          } else if (reply.status === 403) {
-            const denial = claimDenial.safeParse(await reply.json());
-            if (denial.success)
-              throw Error(
-                denial.data.code === 'STALE_BINDING'
-                  ? accountTurnBindingMismatch
-                  : 'D_ENTRY_ACCOUNT_GUEST_REVOKED',
-              );
-          } else await reply.body?.cancel();
-          throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+          return await readAccountTurnClaimBinding(reply, active, z);
         } catch (cause) {
           signal.throwIfAborted();
           if (
-            cause instanceof Error &&
-            (cause.message === accountTurnBindingMismatch ||
-              cause.message === 'D_ENTRY_ACCOUNT_GUEST_REVOKED' ||
+            cause instanceof AccountTurnAdmissionError ||
+            (cause instanceof Error &&
               cause.message === 'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE')
           )
             throw cause;

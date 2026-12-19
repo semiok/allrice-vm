@@ -5,11 +5,13 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { LlmFailure } from '@deepseek-ai/dsh-llm';
 import type { LlmRetryEventData } from '@deepseek-ai/dsh-llm-retry';
 import type { SessionEvent, UserMessage } from '@deepseek-ai/dsh-session';
+import type { z as Zod } from 'zod';
 import { accountPromptAssemblySource } from '../account-system-prompt.js';
 import type { AccountPickerReceipt } from './model-wire.js';
 import { isNativeTurnAdvisory } from './tool-disclosure.js';
 import {
   accountTurnBindingPending,
+  accountTurnContextReceipts,
   accountTurnProtocolUnconfirmed,
   type AccountTurnBindingPending,
   type AccountTurnCandidate,
@@ -84,6 +86,40 @@ const preparationMissing = 'D_ENTRY_ACCOUNT_TURN_PREPARATION_MISSING';
 export const accountTurnBindingMismatch =
   'D_ENTRY_ACCOUNT_TURN_BINDING_MISMATCH';
 export class AccountTurnAdmissionError extends Error {}
+
+export async function readAccountTurnClaimBinding(
+  reply: Response,
+  signal: AbortSignal,
+  z: typeof Zod,
+): Promise<Binding> {
+  const unavailable = 'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE';
+  try {
+    if (reply.ok) {
+      const current = accountTurnContextReceipts(z).dispatchReply.parse(
+        await reply.json(),
+      );
+      signal.throwIfAborted();
+      if (!('status' in current)) return current.sessionBinding.binding;
+    } else if (reply.status === 403) {
+      const denial = z
+        .object({ code: z.enum(['DENIED', 'STALE_BINDING']) })
+        .safeParse(await reply.json());
+      signal.throwIfAborted();
+      if (denial.success)
+        throw new AccountTurnAdmissionError(
+          denial.data.code === 'STALE_BINDING'
+            ? accountTurnBindingMismatch
+            : 'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+        );
+    } else await reply.body?.cancel();
+  } catch (error) {
+    signal.throwIfAborted();
+    if (error instanceof AccountTurnAdmissionError) throw error;
+    throw Error(unavailable, { cause: error });
+  }
+  signal.throwIfAborted();
+  throw Error(unavailable);
+}
 
 function isManagedOccurrence({ source }: NativeInput) {
   return (

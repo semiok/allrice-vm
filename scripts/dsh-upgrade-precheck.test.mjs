@@ -13,6 +13,11 @@ import { dirname, join, resolve } from 'node:path';
 import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { parse, parseDocument, stringify } from 'yaml';
 import {
+  summarizeU4ModelTraffic,
+  verifyU4CaptureBinding,
+  verifyU4ModelTraffic,
+} from './dsh-upgrade-release-evidence.mjs';
+import {
   personVmArtifactVersions,
   principalBuildVersion,
   runPrecheck,
@@ -1141,6 +1146,74 @@ it('does not accept an installed self-comparison as U4 release evidence', async 
     code: 'release-evidence-mismatch',
     message: 'candidate workspace',
   });
+});
+
+it('binds the original runtime parts to one run and the exact source and installation', () => {
+  const expected = {
+    schemaVersion: 1,
+    profile: 'ordinary-employee',
+    source: { head: 'a'.repeat(40), tree: 'b'.repeat(40) },
+    installation: { dshVersion: '0.3.0-rc.4', files: { runtimeEntry: sha } },
+  };
+  const capture = {
+    ...expected,
+    runId: 'aaaa0000-0000-4000-8000-000000000001',
+  };
+  expect(() =>
+    verifyU4CaptureBinding(capture, expected, [capture, capture]),
+  ).not.toThrow();
+  const previous = {
+    ...capture,
+    source: { ...expected.source, head: 'c'.repeat(40) },
+  };
+  expect(() => verifyU4CaptureBinding(previous, expected, [previous])).toThrow(
+    'current capture source and installation',
+  );
+  const unrelated = {
+    ...capture,
+    runId: 'aaaa0000-0000-4000-8000-000000000002',
+  };
+  expect(() =>
+    verifyU4CaptureBinding(capture, expected, [capture, unrelated]),
+  ).toThrow('all capture parts must come from one runtime');
+});
+
+it('matches repeated requests by observation group without leaving unmatched records', () => {
+  const profile = 'worker';
+  const assistant = {
+    purpose: 'employee-turn',
+    path: '/v1/messages',
+    fields: ['messages', 'tools'],
+    headers: ['x-api-key'],
+  };
+  const retry = { ...assistant, fields: [...assistant.fields, 'system'] };
+  const title = { ...assistant, purpose: 'session-title' };
+  const repeated = [assistant, retry, assistant];
+  const oneObservation = summarizeU4ModelTraffic(profile, repeated);
+  expect(oneObservation).toHaveLength(1);
+  expect(() =>
+    verifyU4ModelTraffic(profile, repeated, oneObservation),
+  ).not.toThrow();
+  expect(() =>
+    verifyU4ModelTraffic(
+      profile,
+      repeated,
+      summarizeU4ModelTraffic(profile, [assistant, title]),
+    ),
+  ).toThrow('release egress observations must match all receiver requests');
+  expect(() =>
+    verifyU4ModelTraffic(
+      profile,
+      repeated,
+      summarizeU4ModelTraffic(profile, [assistant]),
+    ),
+  ).toThrow('release egress observations must match all receiver requests');
+  expect(() =>
+    summarizeU4ModelTraffic(profile, [
+      assistant,
+      { ...retry, fields: [...retry.fields, 'dsh_plugin_packages'] },
+    ]),
+  ).toThrow('observed plugin inventory egress');
 });
 
 it('blocks a plugin inventory field even when the outbound observation labels it as a model request', async () => {

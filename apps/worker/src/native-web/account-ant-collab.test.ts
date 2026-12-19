@@ -55,7 +55,7 @@ import { z } from 'zod';
 import { z as storageZod } from 'zod-dsh';
 import { describe, expect, it, vi } from 'vitest';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
-import { AccountTurnAdmissionError } from './account-capabilities/turn-context.js';
+import { readAccountTurnClaimBinding } from './account-capabilities/turn-context.js';
 import {
   AccountToolLeaseUnconfirmedError,
   createAccountDelegationToolFence,
@@ -1402,10 +1402,12 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
       });
       const disposePreStep = ctx.on(
         'agent/pre-step',
-        async ({ agent: target, step }, next) => {
+        async ({ agent: target, step, signal }, next) => {
           if (target === agent && step === 2)
-            throw new AccountTurnAdmissionError(
-              'D_ENTRY_ACCOUNT_TURN_BINDING_MISMATCH',
+            await readAccountTurnClaimBinding(
+              Response.json({ code: 'STALE_BINDING' }, { status: 403 }),
+              signal,
+              z,
             );
           return next();
         },

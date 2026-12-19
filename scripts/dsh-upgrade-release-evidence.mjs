@@ -1,16 +1,17 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { createReadStream } from 'node:fs';
 import { readFile, realpath } from 'node:fs/promises';
-import { isAbsolute, relative, resolve, sep } from 'node:path';
+import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import {
+  digestCaptureFile as digest,
+  u4BaselineHead as baselineHead,
+  u4ProfileInstallation,
+  u4SourceIdentity,
+} from './dsh-upgrade-capture-identity.mjs';
+import { source as guestSource } from './person-vm-image/verify.mjs';
 
 const readJson = async (path) => JSON.parse(await readFile(path, 'utf8'));
-const digest = async (path) => {
-  const hash = createHash('sha256');
-  for await (const chunk of createReadStream(path)) hash.update(chunk);
-  return hash.digest('hex');
-};
 const contextDigest = (context) =>
   createHash('sha256').update(JSON.stringify(context)).digest('hex');
 const versions = ['0.2.1-rc.2', '0.3.0-rc.4'];
@@ -18,7 +19,6 @@ const commits = [
   '687f282e8625c6b8d11ff58211a90524be2e4317',
   '22a53e17f6b4c38096bfa655da76c46f2f9887b3',
 ];
-const baselineHead = 'f9c7afb07b4a09e56d343abfc893ce6bae5c4c31';
 const distributionPath = 'apps/worker/dsh/distribution.json';
 const profileNames = [
   'allrice-restricted',
@@ -34,6 +34,89 @@ const nativeModelHeader = (name) =>
   name.startsWith('x-') || name === 'authorization';
 const compare = (left, right, message) =>
   assert.deepEqual(left, right, message);
+
+export function summarizeU4ModelTraffic(profile, requests) {
+  const groups = new Map();
+  for (const request of requests) {
+    assert(
+      !request.fields.includes('dsh_plugin_packages'),
+      'observed plugin inventory egress',
+    );
+    const managed = request.path === '/v1/stream';
+    assert(
+      managed || request.path === '/v1/messages',
+      'unexpected model route',
+    );
+    const id = managed ? 'allrice-profile-model-gateway' : 'llm-deepseek';
+    const purpose =
+      request.purpose ??
+      (request.fields.includes('tools') ? 'employee-turn' : 'session-title');
+    const key = JSON.stringify([id, purpose]);
+    let group = groups.get(key);
+    if (!group) {
+      group = {
+        profile,
+        id,
+        purpose,
+        surface: 'model-requests',
+        state: 'enabled',
+        conditions: [
+          managed
+            ? 'managed-model-call-reference'
+            : 'credential-and-model-authorized',
+          'synthetic-loopback',
+        ],
+        destinations: ['local'],
+        fields: new Set(),
+      };
+      groups.set(key, group);
+    }
+    for (const field of request.fields) group.fields.add(field);
+    for (const header of request.headers.filter(nativeModelHeader))
+      group.fields.add('header.' + header);
+  }
+  return [...groups.values()].map(({ fields, ...row }) => ({
+    ...row,
+    fields: [...fields].sort(),
+  }));
+}
+
+export function verifyU4ModelTraffic(profile, requests, observations) {
+  const canonical = (rows) =>
+    rows
+      .map((row) =>
+        JSON.stringify([
+          row.profile,
+          row.id,
+          row.purpose,
+          row.surface,
+          row.state,
+          row.fields.slice().sort(),
+          row.conditions.slice().sort(),
+          row.destinations.slice().sort(),
+        ]),
+      )
+      .sort();
+  compare(
+    canonical(observations),
+    canonical(summarizeU4ModelTraffic(profile, requests)),
+    'release egress observations must match all receiver requests',
+  );
+}
+
+export function verifyU4CaptureBinding(capture, expected, companions) {
+  assert.match(
+    capture?.runId ?? '',
+    /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/u,
+  );
+  compare(
+    { ...capture, runId: undefined },
+    { ...expected, runId: undefined },
+    'current capture source and installation',
+  );
+  for (const part of companions)
+    compare(part, capture, 'all capture parts must come from one runtime');
+}
 
 export async function verifyU4ReleaseEvidence({
   releaseEvidence,
@@ -116,6 +199,7 @@ export async function verifyU4ReleaseEvidence({
     'capture distribution identities',
   );
   const runtime = current.runtime?.artifacts;
+  const loadedArtifacts = {};
   for (const name of [
     'worker',
     'web-client',
@@ -128,8 +212,80 @@ export async function verifyU4ReleaseEvidence({
       runtime?.[name]?.sha256,
       'captured artifact identity',
     );
-    await readBoundFile(manifest.artifacts[name]);
+    loadedArtifacts[name] = await readBoundFile(manifest.artifacts[name]);
   }
+  const build = await readJson(await readBoundFile(manifest.hostBuild));
+  const candidateSource = u4SourceIdentity(workspace);
+  compare(build.source, candidateSource, 'host build source identity');
+  for (const [name, path] of [
+    ['worker', 'apps/worker/dist/index.js'],
+    [
+      'principal',
+      'packages/d-entry-principal/lib/current-principal.manifest.json',
+    ],
+  ]) {
+    assert.equal(
+      loadedArtifacts[name],
+      await realpath(resolve(workspace, path)),
+    );
+    compare(
+      build.artifacts[name],
+      manifest.artifacts[name],
+      'host build artifact receipt',
+    );
+  }
+  const maintenance = await readJson(await readBoundFile(build.maintenance));
+  assert.equal(
+    maintenance.sourceTree,
+    candidateSource.tree,
+    'worker build source tree',
+  );
+  const principal = await readJson(loadedArtifacts.principal);
+  const web = await readJson(loadedArtifacts['web-client']);
+  for (const [manifestPath, description] of [
+    [loadedArtifacts.principal, principal],
+    [loadedArtifacts['web-client'], web],
+  ]) {
+    const directory = dirname(manifestPath);
+    assert(description.files?.length, 'released artifact members');
+    for (const file of description.files)
+      await readBoundFile({
+        path: relative(workspace, resolve(directory, file.path)),
+        sha256: file.sha256,
+      });
+  }
+  const vm = await readJson(await readBoundFile(manifest.sealedVm));
+  compare(
+    [vm.source.artifactSha256, vm.disk.sha256],
+    [runtime.guest.sha256, runtime['person-vm'].sha256],
+    'sealed artifact and runtime disk',
+  );
+  compare(
+    [vm.source.baseImage, vm.source.nodeVersion],
+    [guestSource.baseImage, guestSource.nodeVersion],
+    'sealed guest image and Node version',
+  );
+  compare(
+    [principal.dshVersion, web.nativeRelease.version, vm.source.dshVersion],
+    [versions[1], versions[1], versions[1]],
+    'actual released artifact versions',
+  );
+  assert.equal(
+    web.source.head,
+    candidateSource.head,
+    'employee Web capture source',
+  );
+  assert.equal(web.source.dirty, false, 'employee Web capture worktree');
+  assert.equal(
+    web.profileRuntime.platform,
+    'linux/arm64',
+    'employee Web capture platform',
+  );
+  assert.equal(web.profileRuntime.diskSha256, runtime['person-vm'].sha256);
+  assert.equal(web.profileRuntime.candidateSha256, manifest.sealedVm.sha256);
+  const sources = [u4SourceIdentity(workspace, baselineHead), candidateSource];
+  const installations = [root, workspace];
+  const runIds = new Set();
   for (const [index, side] of ['reference', 'candidate'].entries()) {
     const actual = side === 'reference' ? current.reference : current;
     const entries = manifest.observations[side];
@@ -150,6 +306,24 @@ export async function verifyU4ReleaseEvidence({
         readJson(networkPath),
         graphPath && readJson(graphPath),
       ]);
+      verifyU4CaptureBinding(
+        receipt.capture,
+        {
+          schemaVersion: 1,
+          profile,
+          source: sources[index],
+          installation: await u4ProfileInstallation(
+            installations[index],
+            profile,
+          ),
+        },
+        graph ? [network.capture, graph.capture] : [network.capture],
+      );
+      assert(
+        !runIds.has(receipt.capture.runId),
+        'each Profile must have a fresh run identity',
+      );
+      runIds.add(receipt.capture.runId);
       const observed = actual.profiles[profile];
       const cap = graph?.capability ?? receipt.capabilities;
       const platform = graph?.context.platform ?? receipt.platform;
@@ -236,59 +410,7 @@ export async function verifyU4ReleaseEvidence({
         paths,
         'loopback receiver receipts',
       );
-      compare(
-        outbound.length,
-        requests.length,
-        'release egress must match the request sample',
-      );
-      for (const request of requests) {
-        assert(
-          !request.fields.includes('dsh_plugin_packages'),
-          'observed plugin inventory egress',
-        );
-        const managed = request.path === '/v1/stream';
-        assert(managed || request.path === '/v1/messages');
-        const id = managed ? 'allrice-profile-model-gateway' : 'llm-deepseek';
-        const purpose =
-          request.purpose ??
-          (request.fields.includes('tools')
-            ? 'employee-turn'
-            : 'session-title');
-        const fields = [
-          ...request.fields,
-          ...request.headers
-            .filter(nativeModelHeader)
-            .map((name) => 'header.' + name),
-        ].sort();
-        const row = outbound.find(
-          (entry) => entry.id === id && entry.purpose === purpose,
-        );
-        compare(
-          row?.destinations,
-          ['local'],
-          'authorized model request destination',
-        );
-        compare(
-          row?.fields.slice().sort(),
-          fields,
-          'authorized model request fields',
-        );
-        compare(
-          row?.surface,
-          'model-requests',
-          'authorized model request classification',
-        );
-        compare(
-          row?.conditions.slice().sort(),
-          [
-            managed
-              ? 'managed-model-call-reference'
-              : 'credential-and-model-authorized',
-            'synthetic-loopback',
-          ],
-          'authorized model request conditions',
-        );
-      }
+      verifyU4ModelTraffic(profile, requests, outbound);
     }
   }
   return { head: manifest.head, tree: manifest.tree };
