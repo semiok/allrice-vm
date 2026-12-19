@@ -26,7 +26,7 @@ import ScheduleService from '@deepseek-ai/dsh-schedule';
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import type { ToolExecutionInput } from '@deepseek-ai/dsh-tools';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
-import { TYPERT_REMOTE as Schedule } from '@deepseek-ai/dsh-schedule/remote';
+import type { TYPERT_REMOTE as Schedule } from '@deepseek-ai/dsh-schedule/remote';
 import { afterEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
