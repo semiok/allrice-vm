@@ -18,6 +18,10 @@
 # The sealed employee profile and the VM must select the same native pair.
 - id: directory-picker
   disabled: true
+- id: ui-directory-picker-browse
+  disabled: true
+- id: ui-directory-picker-native
+  disabled: true
 # Its Host entry is a no-op. The AllRice column is the cold-profile child owner;
 # native settings-general continues to own the actual settings shell.
 - id: ui-sidebar
