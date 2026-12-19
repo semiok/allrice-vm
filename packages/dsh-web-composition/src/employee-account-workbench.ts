@@ -1394,6 +1394,7 @@ export function bindEmployeeAccountWorkbench(
       );
       type NativeId = SessionReference['sessionId'];
       const withdrawnRoots = new Map<NativeId, AccountWorkbenchRoot>();
+      const nativeReferences = new Map<NativeId, Set<SessionReference>>();
       function belongsTo(id: NativeId, root: NativeId) {
         const visited = new Set<NativeId>();
         let current: NativeId | undefined = id;
@@ -1413,15 +1414,39 @@ export function bindEmployeeAccountWorkbench(
         'retain',
       );
       const retain = sessions.retain;
-      const guardedRetain: typeof retain = (target, options) => {
-        const id = typeof target === 'string' ? target : target.parentSessionId;
+      function assertRetainAuthority(id: NativeId) {
         for (const root of withdrawnRoots.keys())
           if (belongsTo(id, root))
             throw new DOMException(
               'Session history withdrawn',
               'NotAllowedError',
             );
-        return retain.call(sessions, target, options);
+      }
+      const guardedRetain: typeof retain = (target, options) => {
+        assertRetainAuthority(
+          typeof target === 'string' ? target : target.parentSessionId,
+        );
+        const reference = retain.call(sessions, target, options);
+        const id = reference.sessionId;
+        try {
+          // Native retain publishes the catalog synchronously. A withdrawal
+          // raised by one of those subscribers also closes this reference.
+          assertRetainAuthority(id);
+        } catch (reason) {
+          reference.release();
+          throw reason;
+        }
+        const held = nativeReferences.get(id) ?? new Set<SessionReference>();
+        nativeReferences.set(id, held);
+        held.add(reference);
+        const release = reference.release.bind(reference);
+        reference.release = () => {
+          held.delete(reference);
+          if (!held.size && nativeReferences.get(id) === held)
+            nativeReferences.delete(id);
+          release();
+        };
+        return reference;
       };
       Object.defineProperty(sessions, 'retain', {
         configurable: true,
@@ -1440,9 +1465,11 @@ export function bindEmployeeAccountWorkbench(
       });
       function retireNativeTree(id: NativeId, root: AccountWorkbenchRoot) {
         withdrawnRoots.set(id, root);
-        for (const child of Object.keys(
-          sessions.list.getSnapshot().byId,
-        ) as NativeId[])
+        const retained = new Set([
+          ...nativeReferences.keys(),
+          ...(Object.keys(sessions.list.getSnapshot().byId) as NativeId[]),
+        ]);
+        for (const child of retained)
           if (child !== id && belongsTo(child, id)) retireNativeBinding(child);
         retireNativeBinding(id);
       }
@@ -1469,7 +1496,12 @@ export function bindEmployeeAccountWorkbench(
         void Promise.resolve().then(async () => {
           if (active.aborted || native.sessions.binding(id) !== binding) return;
           try {
-            await binding.ctx.fiber.dispose();
+            // Release the real native references first. The Session Controller
+            // detaches the binding before disposing its Cordis context.
+            for (const reference of [...(nativeReferences.get(id) ?? [])])
+              reference.release();
+            if (native.sessions.binding(id) === binding)
+              await binding.ctx.fiber.dispose();
           } catch {
             // If Cordis could not retire the generation, recycle the document.
           }
