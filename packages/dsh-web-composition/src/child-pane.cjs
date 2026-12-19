@@ -65,7 +65,11 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
       let source;
       /** @type {(() => void) | undefined} */
       let remove;
-      const id = 'allrice-subagent-history-navigation';
+      const id =
+        name === 'shell.overlay'
+          ? 'subagent.session-drop'
+          : 'allrice-subagent-history-navigation';
+      const wrapPriority = -300;
       const reconcile = () => {
         queued = false;
         if (!active) return;
@@ -73,10 +77,11 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
           .entries(name)
           .find(
             (entry) =>
-              entry.options.id !== id &&
               entry.locale === 'subagent' &&
-              (name !== 'shell.overlay' ||
-                entry.options.id === 'subagent.session-drop'),
+              (name === 'shell.overlay'
+                ? entry.options.id === id &&
+                  entry.options.priority !== wrapPriority
+                : entry.options.id !== id),
           );
         if (native === source) return;
         source = native;
@@ -88,7 +93,7 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
           name,
           ...native.options,
           id,
-          priority: -300,
+          priority: wrapPriority,
           locale: native.locale,
           inject: (/** @type {unknown[]} */ ...args) => {
             const navigation = Reflect.apply(nativeInject, undefined, args);
@@ -100,8 +105,14 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
                   /** @type {string | undefined} */ paneId,
                 ) {
                   const address = ctx.sessions.subagentAddress(id);
-                  if (address) open(address);
-                  else navigation.openAside(id, paneId);
+                  if (address) return open(address);
+                  const summary = ctx.sessions.list.getSnapshot().byId[id];
+                  if (
+                    summary &&
+                    !summary.parentId &&
+                    summary.origin !== 'subagent'
+                  )
+                    navigation.openAside(id, paneId);
                 },
               };
             }

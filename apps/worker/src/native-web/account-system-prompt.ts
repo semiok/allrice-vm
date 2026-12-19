@@ -3,6 +3,8 @@ import { pathToFileURL } from 'node:url';
 import type { Context } from '@deepseek-ai/cordis';
 import type { ToolSchema } from '@deepseek-ai/dsh-llm';
 import type SystemPrompt from '@deepseek-ai/dsh-system-prompt';
+import { ToolStep } from '@deepseek-ai/dsh-tools/pipeline';
+import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 
 type Assembly = NonNullable<Parameters<SystemPrompt['assemble']>[0]>;
 type PromptConfig = {
@@ -12,6 +14,28 @@ type PromptConfig = {
 
 const toolDeclarations = new WeakMap<Assembly, readonly ToolSchema[]>();
 const assemblySources = new WeakMap<object, object>();
+const refreshedSteps = new WeakSet<ToolStep>();
+
+/** Refresh only the approved replacements before the prompt or any tool call
+ * leaves assembly. The loop retains the original step handle for execution. */
+export function refreshAccountPromptToolStep(
+  step: ToolStep,
+  definitions: readonly ToolDefinition[],
+) {
+  if (!definitions.some((definition) => !step.declares(definition))) return;
+  const declared = new Map(step.declarations.map((tool) => [tool.name, tool]));
+  for (const definition of definitions)
+    declared.set(definition.name, definition);
+  const refreshed = ToolStep.capture(
+    { getAll: () => [...declared.values()] },
+    step.agent,
+  );
+  Object.defineProperties(step, {
+    declarations: { configurable: true, get: () => refreshed.declarations },
+    declares: { configurable: true, value: refreshed.declares.bind(refreshed) },
+  });
+  refreshedSteps.add(step);
+}
 
 /** Recover the exact input that entered an active native prompt assembly. */
 export function accountPromptAssemblySource(context: object): object {
@@ -74,9 +98,12 @@ export function accountSystemPrompt(
           selected.delete(name);
           return tool ? [tool] : [];
         });
-        // A preview without a loop-owned ToolStep may refresh the registry
-        // during assembly. Loop-owned steps keep their captured definitions.
-        if (context.toolStep === undefined && selected.size) {
+        // Include only new declarations already pinned by the loop's
+        // execution step, or explicitly admitted in a standalone preview.
+        if (
+          selected.size &&
+          (!context.toolStep || refreshedSteps.has(context.toolStep))
+        ) {
           tools.push(...selected.values());
           tools.sort((a, b) =>
             a.name < b.name ? -1 : a.name > b.name ? 1 : 0,

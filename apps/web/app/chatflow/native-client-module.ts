@@ -4,9 +4,42 @@ type Registration = {
   id: string;
   chunk?: string;
   factory: (require: (id: string) => unknown) => unknown;
+  meta?: () => {
+    stylesheets?: Record<
+      string,
+      { text(context: { asset(reference: string): string }): string }
+    >;
+  };
 };
 const modules = new Map<string, Promise<unknown>>();
 let pending: Promise<unknown> = Promise.resolve();
+const installedStyles = new Map<string, string>();
+
+function installNativeClientStyles(registration: Registration) {
+  const styles: Array<{ key: string; path: string; text: string }> = [];
+  for (const [path, sheet] of Object.entries(
+    registration.meta?.().stylesheets ?? {},
+  )) {
+    const key = `${registration.id}\0${path}`;
+    const text = sheet.text({
+      asset() {
+        throw Error('原生组件样式引用未登记资源');
+      },
+    });
+    const current = installedStyles.get(key);
+    if (current !== undefined && current !== text)
+      throw Error('原生组件样式不匹配');
+    if (current === undefined) styles.push({ key, path, text });
+  }
+  for (const { key, path, text } of styles) {
+    const style = document.createElement('style');
+    style.dataset.plugin = registration.id;
+    style.dataset.path = path;
+    style.textContent = text;
+    document.head.append(style);
+    installedStyles.set(key, text);
+  }
+}
 
 /** DSH's lazy chunks share one registration slot. All native client consumers
  * serialize only registration, preserving the official package bytes. */
@@ -41,11 +74,13 @@ export function loadNativeClientModule<T>(input: {
                     registration.chunk !== input.chunk
                   )
                     throw Error('原生组件来源不匹配');
-                  result = registration.factory((id) => {
+                  const exports = registration.factory((id) => {
                     if (Object.hasOwn(input.dependencies, id))
                       return input.dependencies[id];
                     throw Error(`原生组件依赖不可用：${id}`);
                   });
+                  installNativeClientStyles(registration);
+                  result = exports;
                 } catch (error) {
                   failure = error;
                 }

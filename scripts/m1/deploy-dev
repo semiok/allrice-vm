@@ -243,15 +243,18 @@ resign_candidate_quiescent() {
 }
 
 stop_unactivated_resign_candidate() { # plist, release, port
-  local target
+  local target status pid=""
   target=$("$M1_PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["root"])'     "$INFLIGHT/person-vm-resign.json") || return 1
   [ "$target" = "$2" ] || return 1
   stop_release_web && resign_candidate_quiescent || return 1
   RELEASE_STOP_ATTEMPTED=1
   RELEASE_STOP_UNCONFIRMED=1
   WEB_SAFE_TO_REOPEN=""
+  status=$(job_state "$WORKER_LABEL" "$1" "$2") || return 1
+  if [[ "$status" =~ ^running\ [1-9][0-9]*$ ]]; then pid=${status#running }; fi
+  [ "$(contract_row)" = row:1 ] || return 1
   "$M1_LAUNCHCTL" bootout "gui/$M1_UID/$WORKER_LABEL" || return 1
-  wait_for_worker_bootout "$1" "$2" "$3" &&
+  wait_for_worker_bootout "$1" "$2" "$3" "$pid" &&
     resign_candidate_quiescent || return 1
   RELEASE_STOP_UNCONFIRMED=""
 }
@@ -305,15 +308,25 @@ stop_release_web() {
   WEB_STOPPED=1
 }
 
-wait_for_worker_bootout() { # plist release port
-  local i status
+wait_for_worker_bootout() { # plist release port [known pid]
+  local i status pid alive
+  local pids=("${4:-}")
   for i in $(seq 1 5); do
     status=$(job_state "$WORKER_LABEL" "$1" "$2") || return 1
-    [ "$status" != gone ] || break
-    [ "$status" = loaded ] || return 1
+    if [ "$status" = gone ]; then
+      alive=no
+      for pid in "${pids[@]}"; do
+        if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then alive=yes; fi
+      done
+      if [ "$alive" = no ] && port_closed "$3"; then return 0; fi
+    elif [[ "$status" =~ ^running\ [1-9][0-9]*$ ]]; then
+      pids+=("${status#running }")
+    elif [ "$status" != loaded ]; then
+      return 1
+    fi
     sleep 1
   done
-  [ "$status" = gone ] && port_closed "$3"
+  return 1
 }
 
 stop_release_worker() {
@@ -471,7 +484,7 @@ sys.exit(not (isinstance(keep, dict) and list(keep) == ["SuccessfulExit"] and ke
   fi
   RELEASE_STOP_ATTEMPTED=1; RELEASE_STOP_UNCONFIRMED=""
   "$M1_LAUNCHCTL" bootout "$target" || return 1
-  wait_for_worker_bootout "$plist" "$rel" "$port" || return 1
+  wait_for_worker_bootout "$plist" "$rel" "$port" "$pid" || return 1
   say "Person VM drain consumed: $receipt"
   log_deploy kind person-vm-drain receipt "$receipt" log "$BLOG"
 }
@@ -666,7 +679,7 @@ refuse_restore() { # phase previous_sha reason
 }
 verify_restored_vm_owner() { # release, required wake tick, [process], [managed], [boot ID]
   local count="" process proof boot mode="" wake_required=$2
-  if ! verify_no_committed_vm_wakes; then wake_required=yes; fi
+  if ! verify_no_committed_vm_wakes >/dev/null; then wake_required=yes; fi
   if [ "${4:-}" = managed ]; then
     mode=open
   else
@@ -692,7 +705,7 @@ verify_restored_vm_owner() { # release, required wake tick, [process], [managed]
       return 0
     fi
   fi
-  say "Restored Worker VM ownership is unconfirmed. Recovery remains incomplete."
+  say "Restored Worker VM ownership is unconfirmed. Recovery remains incomplete." >&2
   return 1
 }
 

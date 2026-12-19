@@ -932,7 +932,7 @@ suite('A6 account workbench with the stock DSH AppFrame', () => {
             `[data-conversation-content][data-conversation-session="${a.nativeSessionId}"]`,
           );
           const header = conversation
-            .locator('xpath=..')
+            .locator('xpath=ancestor::*[@data-phase][1]')
             .locator('header[data-window-drag]');
           await header.waitFor({ state: 'hidden' });
           const blankHeight = await editor(a.nativeSessionId).evaluate(
@@ -2354,7 +2354,7 @@ suite('Authored Skill cards in the stock DSH AppFrame', () => {
         // rewrites, works in light/dark themes, and cleans up on scope exit).
         const scheduleCardTypography = await page.evaluate(() => {
           const styleTag = document.querySelector(
-            'style[data-plugin-css="@deepseek-ai/dsh-client-ui-schedule/ScheduleCreateCard.module.css"]',
+            'style[data-plugin="@deepseek-ai/dsh-client-ui-schedule"][data-path$="/ScheduleCreateCard.module.css"]',
           );
           const cssText = styleTag?.textContent ?? '';
           const titleClass =
@@ -10664,6 +10664,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await openAutomations();
           await automationEmpty.waitFor();
           const coldAutomationMs = performance.now() - coldAutomationStart;
+          const recommendation = automationPanel
+            .getByTestId('schedule-recommendations')
+            .getByRole('button')
+            .first();
+          const beforeRecommendation = explicitCreates.length;
+          const recommendationAddress = page.url();
+          await recommendation.click();
+          await employeePicker
+            .getByRole('button', { name: '产品策划', exact: true })
+            .click();
+          const recommendedDraft = localSessionDraft(page).getByRole('textbox');
+          await expect
+            .poll(async () => (await recommendedDraft.inputValue()).length)
+            .toBeGreaterThan(10);
+          expect(explicitCreates).toHaveLength(beforeRecommendation);
+          expect(page.url()).toBe(recommendationAddress);
           await backToSaved();
           await sessionRow(blank.threadId)
             .waitFor({ state: 'hidden' })
@@ -10881,7 +10897,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   )?.directory.employees.length === size,
                 size,
               );
-              await newAutomation.click();
+              await automationPanel
+                .getByRole('status')
+                .getByRole('button', { name: '新建自动化任务', exact: true })
+                .click();
               if (size === 0)
                 await page.getByText('暂时无法打开，请重试。').waitFor();
               else await localSessionDraft(page).getByRole('textbox').waitFor();
@@ -10907,7 +10926,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             kind: 'rrule',
             rrule: 'DTSTART:20280101T000000Z\nRRULE:FREQ=MINUTELY',
             scheduledAt: '2028-01-01T00:00:00.000Z',
-            status: 'active',
+            status: title === taskB ? 'ended' : 'active',
           }));
           if (!emitScheduleChange)
             throw Error('Missing native schedule stream');
@@ -10939,6 +10958,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await automationPanel
               .getByRole('button', { name: taskA, exact: true })
               .click();
+            // RC.4 still renders the native action controls. The managed
+            // surface keeps the run, retarget, and bulk-clear entries inaccessible.
+            for (const name of [
+              '立即执行',
+              '执行位置',
+              '更多任务操作',
+              '清理已结束任务',
+            ])
+              expect(
+                await automationPanel
+                  .getByRole('button', { name, exact: true })
+                  .count(),
+              ).toBe(0);
+            expect(
+              await automationPanel
+                .locator('button[aria-haspopup="menu"][aria-label=""]')
+                .count(),
+            ).toBeGreaterThanOrEqual(2);
+            expect(
+              await automationPanel
+                .locator('button[aria-haspopup="menu"][aria-label=""]:visible')
+                .count(),
+            ).toBe(0);
             const label = '仍未保存的编辑';
             await editedTask.fill(label);
             holdRefresh = true;

@@ -1427,7 +1427,15 @@ export function bindEmployeeAccountWorkbench(
         assertRetainAuthority(
           typeof target === 'string' ? target : target.parentSessionId,
         );
-        const reference = retain.call(sessions, target, options);
+        // Account keepalive owns the background mux budget. RC.4's recent
+        // view hold may keep the binding, but does not open another stream.
+        const reference = retain.call(
+          sessions,
+          target,
+          options?.source === 'recentViews'
+            ? { ...options, connection: false }
+            : options,
+        );
         const id = reference.sessionId;
         try {
           // Native retain publishes the catalog synchronously. A withdrawal

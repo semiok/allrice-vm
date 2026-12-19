@@ -54,13 +54,15 @@ describe('Worker capability facts', () => {
       'native-tool-subagent',
       'native-tool-subagent-fork',
       'native-subagent-control',
-      'native-list-agents',
     ]);
     expect(
-      result.components.every((c) =>
-        ['configured', 'conditional'].includes(c.state),
-      ),
-    ).toBe(true);
+      result.components
+        .filter((c) => !['configured', 'conditional'].includes(c.state))
+        .map(({ id, state }) => ({ id, state })),
+    ).toEqual([
+      { id: 'ui-cua', state: 'disabled' },
+      { id: 'cua-runtime', state: 'disabled' },
+    ]);
   });
   it('does not execute !!js, disclose config, or count disabled/missing/conditional entries as configured', () => {
     const profilePath = fixture(`

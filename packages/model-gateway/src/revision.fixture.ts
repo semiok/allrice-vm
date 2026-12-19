@@ -336,3 +336,17 @@ export async function responsesFixture(
     },
   };
 }
+
+/** Local definitions now appear in the Responses input as well as top-level tools. */
+export function responseFixtureTools(payload: Record<string, unknown>) {
+  return [
+    ...(Array.isArray(payload.input)
+      ? payload.input.flatMap((item) =>
+          item?.type === 'additional_tools' && Array.isArray(item.tools)
+            ? item.tools
+            : [],
+        )
+      : []),
+    ...(Array.isArray(payload.tools) ? payload.tools : []),
+  ];
+}

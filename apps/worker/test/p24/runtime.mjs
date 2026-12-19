@@ -39,6 +39,11 @@ ctx.on('subagent/end', (info) =>
     stopReason: info.stopReason,
   }),
 );
+ctx.on(
+  'agent/disposed',
+  ({ agent }) => observations.push({ event: 'dispose', id: agent.id }),
+  { global: true },
+);
 let interactiveRequests = 0;
 ctx.on('approval/request', async () => {
   interactiveRequests++;

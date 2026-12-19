@@ -2,7 +2,10 @@ import { beforeEach, expect, it, vi } from 'vitest';
 import { createServer } from 'node:http';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { DataAccessError } from '@allrice/database';
-import { dEntrySavedThreadUnavailable } from '@allrice/contracts';
+import {
+  dEntrySavedThreadUnavailable,
+  DSH_INSTALLED_DISTRIBUTION,
+} from '@allrice/contracts';
 import { GET, HEAD } from './route';
 import EmployeeNativeEntryPage from '../page';
 import { EmployeeAccountUnavailable } from '../employee-entry-status';
@@ -116,7 +119,7 @@ function admission() {
       manifestSha256: stamp,
       graph: {
         rev: 'r1',
-        release: { version: '0.2.1-rc.2' },
+        release: { version: DSH_INSTALLED_DISTRIBUTION.version },
         entries: [{ id: 'fixture', url: reference, rev: 'r1' }],
         batches: [
           {
@@ -229,8 +232,9 @@ beforeEach(() => {
       '/api/v1/d-entry/account/bootstrap',
     ],
     paths: new Set([
-      'native/assets/index-BxpfOGf3.css',
-      'native/assets/vendor-DV2921Zo.css',
+      ...DSH_INSTALLED_DISTRIBUTION.webFrontend.styles.map(
+        (path) => 'native/' + path,
+      ),
       'managed/employee-account-entry.css',
       'managed/employee-account-entry.js',
     ]),

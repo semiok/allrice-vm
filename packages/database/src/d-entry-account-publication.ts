@@ -1422,6 +1422,11 @@ export async function publishDEntryAccountOutput(
         )
           return deny();
         if (pageHistory.modelDisclosure) {
+          if (
+            pageHistory.modelDisclosure.sourceNativeSessionId !==
+            pageHistory.nativeSessionId
+          )
+            return deny();
           const [host] = await tx<{ generation: string }[]>`
             select generation from allrice_d_entry_account_hosts
             where organization_id=${organizationId} and person_id=${personId}

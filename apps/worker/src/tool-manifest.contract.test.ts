@@ -1,3 +1,4 @@
+import { loadFixtureToolRuntime } from '../test/native-tool-call.fixture.js';
 import { executeNativeTool } from '../test/native-tool-call.fixture.js';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
@@ -8,8 +9,7 @@ import ts from 'typescript';
 import { allRiceToolManifest, employeeToolCatalog } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import Tools, { defineTool } from '@deepseek-ai/dsh-tools';
+import { defineTool } from '@deepseek-ai/dsh-tools';
 import Web from '@deepseek-ai/dsh-web';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
@@ -300,8 +300,7 @@ describe('AllRice worker tool manifest contract', () => {
     expect(Array.isArray(mappedRegistrations)).toBe(true);
     const mappedContext = new Context();
     try {
-      await mappedContext.plugin(SystemPrompt);
-      await mappedContext.plugin(Tools);
+      await loadFixtureToolRuntime(mappedContext);
       const host = {
         ctx: mappedContext,
         nativeTools: new Set(
@@ -350,9 +349,8 @@ describe('AllRice worker tool manifest contract', () => {
     );
     const ctx = new Context();
     try {
-      await ctx.plugin(SystemPrompt);
-      await ctx.plugin(Tools);
-      await ctx.plugin(Web, {});
+      await loadFixtureToolRuntime(ctx);
+      await ctx.plugin(Web, {}).await();
       const calls: { name: string }[] = [];
       installNativeWeb(ctx, async (params: { name: string }) => {
         calls.push(params);

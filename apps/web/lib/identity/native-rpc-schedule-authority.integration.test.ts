@@ -27,6 +27,7 @@ import {
 import { nativeEntryFixture } from '../../../worker/src/d-entry/native-entry.fixture.ts';
 import { createDEntryPageRpc } from '../../../worker/src/d-entry/principal-page-rpc.ts';
 import { createDEntryScheduleReader } from '../../../worker/src/d-entry/schedules.ts';
+import { projectNativeScheduleSnapshot } from '../../../worker/src/d-entry/schedule-snapshot.ts';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createEmployeeAdministrationFixture } from '../../../../packages/database/src/employee-administration.fixture.ts';
 import { ensureGeneralEmployeeInstance } from '../../../../packages/database/src/employees/employee-instances.ts';
@@ -64,7 +65,7 @@ suite('browser Schedule publication with real workspace authority', () => {
   const targetEmployee = randomUUID();
   const nativeTarget = 'fixture-target-root';
   const marker = `schedule-private-${randomUUID()}`;
-  const record = {
+  const schedule = {
     id: 'scoped-schedule',
     title: 'Private target workspace schedule',
     prompt: marker,
@@ -76,6 +77,25 @@ suite('browser Schedule publication with real workspace authority', () => {
     updatedAt: '2089-12-31T00:00:00.000Z',
     status: 'active',
   };
+
+  const { target, involvedSessionIds, updatedAt, status, ...attributes } =
+    schedule;
+  const [record] = projectNativeScheduleSnapshot({
+    unit: { name: 'schedule', version: 2 },
+    global: null,
+    tables: {
+      tasks: {
+        [schedule.id]: {
+          record: attributes,
+          target,
+          involvedSessionIds,
+          updatedAt,
+          status,
+        },
+      },
+    },
+  });
+  if (!record) throw Error('Missing fixture schedule');
 
   beforeAll(async () => {
     vi.stubEnv('ALLRICE_PORTAL_AUTH_ENABLED', '0');
@@ -213,6 +233,10 @@ suite('browser Schedule publication with real workspace authority', () => {
               receipt: { ...source.owner.receipt, endpoints: [targetEndpoint] },
               assertCurrent: (scope) =>
                 requireCurrentWorkspaceWriteAuthority(scope, targetWorkspace),
+              async readScheduleTask(id) {
+                expect(id).toBe(record.id);
+                return record;
+              },
               async runSchedule(method, args) {
                 if (method === 'schedule/catalog')
                   return {

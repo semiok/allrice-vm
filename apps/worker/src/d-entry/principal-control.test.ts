@@ -436,7 +436,7 @@ describe('Node control uses the real generated issuer over the same native Peer 
         args: {
           request: {
             address: { kind: 'session', sessionId: SessionId('root') },
-            throughSeq: 0,
+            throughSeq: -1,
           },
         },
       },
@@ -444,7 +444,7 @@ describe('Node control uses the real generated issuer over the same native Peer 
     );
     expect(page).toEqual({
       endpoint: 'session/events',
-      value: { records: [], hasMore: false },
+      value: { cursor: -1, records: [], hasMore: false },
     });
     await expect(
       scope.invoke(
@@ -454,7 +454,7 @@ describe('Node control uses the real generated issuer over the same native Peer 
           args: {
             request: {
               address: { kind: 'session', sessionId: SessionId('other') },
-              throughSeq: 0,
+              throughSeq: -1,
             },
           },
         },
@@ -496,7 +496,7 @@ describe('Node control uses the real generated issuer over the same native Peer 
             args: {
               request: {
                 address: { kind: 'session', sessionId: SessionId('root') },
-                throughSeq: 0,
+                throughSeq: -1,
               },
             },
           },
@@ -616,7 +616,7 @@ describe('Node control uses the real generated issuer over the same native Peer 
         args: {
           request: {
             address: { kind: 'session' as const, sessionId: SessionId('root') },
-            throughSeq: 0,
+            throughSeq: -1,
           },
         },
       };
@@ -755,7 +755,7 @@ describe('Node control uses the real generated issuer over the same native Peer 
           args: {
             request: {
               address: { kind: 'session', sessionId: SessionId('root') },
-              throughSeq: 0,
+              throughSeq: -1,
             },
           },
         },
@@ -901,7 +901,7 @@ describe('Node control uses the real generated issuer over the same native Peer 
             args: {
               request: {
                 address: { kind: 'session', sessionId: SessionId('other') },
-                throughSeq: 0,
+                throughSeq: -1,
               },
             },
           },
@@ -962,7 +962,7 @@ describe('Node control uses the real generated issuer over the same native Peer 
               args: {
                 request: {
                   address: { kind: 'session', sessionId: SessionId('root') },
-                  throughSeq: 0,
+                  throughSeq: -1,
                 },
               },
             },
@@ -984,7 +984,7 @@ describe('Node control uses the real generated issuer over the same native Peer 
             args: {
               request: {
                 address: { kind: 'session', sessionId: SessionId('root') },
-                throughSeq: 0,
+                throughSeq: -1,
               },
             },
           },
@@ -1152,7 +1152,7 @@ describe('Node control uses the real generated issuer over the same native Peer 
             args: {
               request: {
                 address: { kind: 'session', sessionId: SessionId('root') },
-                throughSeq: 0,
+                throughSeq: -1,
               },
             },
           },
@@ -1383,7 +1383,7 @@ describe('Node control uses the real generated issuer over the same native Peer 
         args: {
           request: {
             address: { kind: 'session', sessionId: SessionId('root') },
-            throughSeq: 0,
+            throughSeq: -1,
           },
         },
       },

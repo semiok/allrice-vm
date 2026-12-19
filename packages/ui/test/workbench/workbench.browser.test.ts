@@ -109,6 +109,10 @@ export default function Page() { return <><WorkbenchGallery/><QueryProbe/></> }
     join(directory, 'next.config.ts'),
   );
   await copyFile(
+    join(web, 'dsh-client-source-entries.ts'),
+    join(directory, 'dsh-client-source-entries.ts'),
+  );
+  await copyFile(
     join(web, 'tsconfig.next-build.json'),
     join(directory, 'tsconfig.next-build.json'),
   );

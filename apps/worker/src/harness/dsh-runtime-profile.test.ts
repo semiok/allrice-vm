@@ -212,7 +212,6 @@ describe('AllRice restricted DSH profile', () => {
           'native-tool-subagent',
           'native-tool-subagent-fork',
           'native-subagent-control',
-          'native-list-agents',
         ]);
         for (const plugin of delegation)
           expect(plugin.disabled).toBe(

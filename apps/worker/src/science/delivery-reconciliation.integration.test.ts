@@ -52,7 +52,7 @@ import {
 import * as database from '@allrice/database';
 import { Context } from '@deepseek-ai/cordis';
 import AgentRegistry, { type Agent } from '@deepseek-ai/dsh-agent';
-import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import { ToolCallId, createAssistantMessage } from '@deepseek-ai/dsh-llm';
 import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjections from '@deepseek-ai/dsh-session-projection';
 import SessionStore from '@deepseek-ai/dsh-session-store';
@@ -1725,10 +1725,10 @@ suite(
         await ctx.plugin(SessionData).await();
         await ctx.plugin(SessionProjections).await();
         await ctx.plugin(AgentRegistry).await();
-        await ctx.plugin(SystemPrompt, {});
-        await ctx.plugin(ToolRuntime, {});
-        await ctx.plugin(NativeToolRegistry, {});
-        await ctx.plugin(SkillRegistry, {});
+        await ctx.plugin(SystemPrompt, {}).await();
+        await ctx.plugin(ToolRuntime, {}).await();
+        await ctx.plugin(NativeToolRegistry, {}).await();
+        await ctx.plugin(SkillRegistry, {}).await();
 
         const lifetime = new AbortController();
         const sessionRevoked = new AbortController();
@@ -1859,29 +1859,35 @@ suite(
             name: string,
             ...args: unknown[]
           ) => void;
-          emitCallObservation = (
-            step: number,
-            callSequence: number,
-            callId: string,
-          ) => {
-            // observeNativeDeliveries computes cursor = session.seq - 1 on
-            // agent/assistant-stream start, and requires assistant.seq < callSequence.
-            const assistantSeq = session.seq;
+          let previousStep: number | undefined;
+          emitCallObservation = (step, _callSequence, callId) => {
+            if (previousStep !== undefined)
+              session.append('step/end', { turn: 1, step: previousStep });
+            previousStep = step;
+            session.append('step/start', { turn: 1, step });
             emitEvent('agent/assistant-stream', {
               agent,
               frame: { type: 'start', step, turn: 1, attemptId: env.attemptId },
             });
-            emitEvent('session/event', session, {
-              type: 'assistant/message',
-              seq: assistantSeq,
-              data: {
-                step,
+            const call = {
+              type: 'tool-call' as const,
+              name: 'present',
+              id: ToolCallId(callId),
+              arguments: '{}',
+            };
+            const assistant = session.append(
+              'assistant/message',
+              {
                 turn: 1,
-                message: {
-                  content: [{ type: 'tool-call', name: 'present', id: callId }],
-                },
+                step,
+                message: createAssistantMessage({
+                  content: [call],
+                  source: { provider: 'fixture', model: 'fixture' },
+                }),
+                stream: [],
               },
-            });
+              { surfaceOp: 'append' },
+            );
             emitEvent('agent/assistant-stream', {
               agent,
               frame: {
@@ -1890,14 +1896,16 @@ suite(
                 outcome: {
                   kind: 'committed',
                   eventType: 'assistant/message',
-                  seq: assistantSeq,
+                  seq: assistant.seq,
                 },
               },
             });
-            emitEvent('session/event', session, {
-              type: 'tool/call',
-              seq: callSequence,
-              data: { step, turn: 1, name: 'present', callId },
+            session.append('tool/call', {
+              turn: 1,
+              step,
+              name: call.name,
+              callId: call.id,
+              arguments: call.arguments,
             });
           };
           exchangeNativeDeliveryFor = async (request) => {

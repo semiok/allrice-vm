@@ -94,8 +94,17 @@ export async function fixture(
   cleanupTimeoutMs = 3000,
   legacyWorker: boolean | (() => boolean) = false,
 ) {
-  const selected = issue('execute');
   const f = nativeEntryFixture();
+  const pin = await f.root();
+  const base = issue('execute');
+  const selected = {
+    ...base,
+    root: {
+      nativeSessionId: base.root.nativeSessionId,
+      rootBindingRef: pin.rootBindingRef,
+      rootOriginDigest: pin.rootOriginDigest,
+    },
+  };
   const host = await hostFixture({
     ...selected,
     identity: f.identity,
@@ -217,7 +226,7 @@ export async function fixture(
     identity: f.identity,
     rootNativeSessionId: selected.root.nativeSessionId,
     rootOriginDigest: selected.root.rootOriginDigest,
-    rootBindingRef: selected.root.rootBindingRef,
+    rootBindingRef: pin.rootBindingRef,
     vmId: f.binding.vmId,
   }));
   const profileSource = new AbortController();
@@ -337,8 +346,8 @@ export async function fixture(
       return {
         identity: { ...identity, threadId },
         rootNativeSessionId: receipt.nativeSessionId,
-        rootOriginDigest: 'registered-root-origin',
-        rootBindingRef: receipt.host.bindingRef,
+        rootOriginDigest: `sha256:${'c'.repeat(64)}`,
+        rootBindingRef: threadId,
         vmId: receipt.host.binding.vmId,
         thread: {
           id: threadId,

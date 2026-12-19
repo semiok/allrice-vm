@@ -152,6 +152,33 @@ it.each([false, true])(
       {
         input: [
           {
+            type: 'additional_tools',
+            role: 'developer',
+            tools: [{ type: 'web_search' }],
+          },
+        ],
+      },
+      {
+        input: [
+          {
+            type: 'additional_tools',
+            role: 'developer',
+            tools: [{ type: 'function' }],
+          },
+        ],
+      },
+      {
+        input: [
+          {
+            type: 'additional_tools',
+            role: 'user',
+            tools: [{ type: 'function', name: 'lookup' }],
+          },
+        ],
+      },
+      {
+        input: [
+          {
             role: 'user',
             content: [{ type: 'input_image', file_id: 'synthetic-file' }],
           },

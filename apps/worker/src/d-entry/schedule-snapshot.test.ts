@@ -52,6 +52,12 @@ it('reads only the expected committed schedule domain and projects its native re
       everySeconds: 60,
       scheduledAt: '2028-01-01T00:00:00.000Z',
     };
+    const expectedRecord = {
+      ...record,
+      target: { kind: 'session', sessionId: 'retained' },
+      involvedSessionIds: ['retained'],
+      status: 'active',
+    };
     const snapshot = {
       unit: { name: 'schedule', version: 1 },
       global: null,
@@ -62,11 +68,11 @@ it('reads only the expected committed schedule domain and projects its native re
       projectNativeScheduleSnapshot(
         await readNativeScheduleSnapshot(root, employee, signal),
       ),
-    ).toEqual([{ ...record, sessionId: 'retained', status: 'active' }]);
+    ).toEqual([expectedRecord]);
     expect(() =>
       projectNativeScheduleSnapshot({
         ...snapshot,
-        unit: { name: 'schedule', version: 2 },
+        unit: { name: 'schedule', version: 3 },
       }),
     ).toThrow();
     expect(() =>
@@ -107,7 +113,10 @@ it('reads only the expected committed schedule domain and projects its native re
       await readNativeScheduleSnapshot(root, employee, signal),
     );
     expect(projected).toEqual([
-      { ...record, sessionId: 'retained', status: 'active', lastDelivery },
+      {
+        ...expectedRecord,
+        lastDelivery: { ...lastDelivery, targetSessionId: 'retained' },
+      },
     ]);
     await truncate(where, 32 * 1024 * 1024 + 1);
     await expect(

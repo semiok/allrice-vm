@@ -25,7 +25,12 @@ import {
   panelsClock,
 } from './fixtures/employee-panels/data';
 import type { PanelsIntegration } from './fixtures/employee-panels/client';
-import { childPaneBrowserCases } from './child-pane.browser-cases';
+import {
+  childPaneBrowserCases,
+  openSessionPanel,
+  sessionPanelToggle,
+  subagentPanel,
+} from './child-pane.browser-cases';
 
 declare global {
   interface Window {
@@ -90,8 +95,7 @@ suite('installed employee topbar and native Start', () => {
     page
       .getByRole('navigation', { name: '会话层级', exact: true })
       .getByText(text, { exact: true });
-  const catalog = () =>
-    page.getByRole('button', { name: '1 个子智能体', exact: true });
+  const catalog = () => sessionPanelToggle(page);
   const corner = () =>
     page.getByRole('button', { name: '打开右侧边栏', exact: true });
   const collapse = () =>
@@ -291,6 +295,17 @@ suite('installed employee topbar and native Start', () => {
             test: test.task.name,
             errors: runtimeErrors,
             evidence: await command('evidence').catch(String),
+            sessionPanel: await page.locator('body').evaluate((body) => ({
+              toggle: body.querySelector('[data-session-panel-toggle]')
+                ?.outerHTML,
+              panel: body.querySelector('[data-session-panel]')?.textContent,
+              probes: body.querySelectorAll('[data-session-panel-probe]')
+                .length,
+              sections: Array.from(
+                body.querySelectorAll('[data-session-panel-section]'),
+                (section) => section.getAttribute('data-session-panel-section'),
+              ),
+            })),
           },
           null,
           2,
@@ -395,10 +410,10 @@ suite('installed employee topbar and native Start', () => {
           cornerBox = (await corner().boundingBox())!;
         expect(countBox.x + countBox.width).toBeLessThanOrEqual(firstBox.x);
         expect(lastBox.x + lastBox.width).toBeLessThanOrEqual(cornerBox.x);
-        await catalog().click();
-        const tree = page.getByRole('tree', { name: '子智能体会话' });
+        await openSessionPanel(page);
+        const tree = subagentPanel(page);
         await tree.waitFor();
-        await page.keyboard.press('Escape');
+        await catalog().click();
         await tree.waitFor({ state: 'hidden' });
         await shot(`topbar-closed-${width}x${height}-${theme}`);
         await openStart();
@@ -951,11 +966,10 @@ suite('installed employee topbar and native Start', () => {
   }
 
   it('keeps the embedded native tail independent of the main chat and hero', async () => {
-    await catalog().click();
-    await page
-      .getByRole('tree', { name: '子智能体会话' })
-      .getByRole('button', { name: /在侧边栏打开/ })
-      .click();
+    await openSessionPanel(page);
+    const row = subagentPanel(page).locator('[data-activity-row]').first();
+    await row.hover();
+    await row.locator('[data-subagent-open-aside]').click();
     const side = right().locator(
       '[data-sidebar-chat] [data-conversation-scroll]',
     );
@@ -1095,11 +1109,10 @@ suite('installed employee topbar and native Start', () => {
   });
 
   it('preserves the native catalog trailing arrow and opens the same read-only right child', async () => {
-    await page
-      .getByRole('button', { name: '1 个子智能体', exact: true })
-      .click();
-    const tree = page.getByRole('tree', { name: '子智能体会话' });
-    await tree.getByRole('button', { name: /在侧边栏打开/ }).click();
+    await openSessionPanel(page);
+    const row = subagentPanel(page).locator('[data-activity-row]').first();
+    await row.hover();
+    await row.locator('[data-subagent-open-aside]').click();
     const child = page.locator('[data-sidebar-chat]');
     await child
       .getByRole('status')

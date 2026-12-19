@@ -714,7 +714,9 @@ class DeployDevMigrations(unittest.TestCase):
                   }
                   start_job() { test "$1" = "$WEB_LABEL" && echo web-started; }
                   wait_ready() { touch "$STATE/web-ready"; }
-                  verify_no_committed_vm_wakes() { [[ "$MODE" != wake-* ]]; }
+                  verify_no_committed_vm_wakes() {
+                    [[ "$MODE" != wake-* ]] || { say "fixture future wake"; return 1; }
+                  }
                   vm_upgrade_candidates() { echo 0; }
                   stop_both() { echo unexpected-stop; return 1; }
                   rm -f "$STATE/web-ready"
@@ -1438,10 +1440,9 @@ if (process.platform !== 'darwin')
         write(os.path.join(self.initial_release, 'packages/contracts/dist/native-journal-contract.js'),
               'export const NATIVE_JOURNAL_CONTRACT = { current: 1, readsFrom: 1 };\n')
         write(os.path.join(state, 'state'), 'resign-writer\n' + 'a' * 40 + '\n')
-        write(os.path.join(state, 'person-vm-resign.json'),
-              json.dumps({'operationId': operation, 'previousRoot': self.initial_release,
-                          'previousSha': 'a' * 40, 'root': candidate, 'sha': sha,
-                          'artifactId': artifact}), 0o600)
+        descriptor = json.dumps({'operationId': operation, 'previousRoot': self.initial_release,
+                                 'previousSha': 'a' * 40, 'root': candidate, 'sha': sha,
+                                 'artifactId': artifact})
         def write_candidate_plists(web_node):
             for role in ('worker', 'web'):
                 plist = self.plist(role, candidate)
@@ -1464,6 +1465,9 @@ if (process.platform !== 'darwin')
             run_managed_resign() { echo UNEXPECTED_ROLLBACK; return 1; }
             job_state() { [ "$1" != "$WEB_LABEL" ] && echo "running 73001" || echo gone; }
             start_job() { echo "start:$1"; [ -f "$2" ]; }
+            verify_no_committed_vm_wakes() {
+                [ "$VM_STATE" != wake-ready ] || { say "fixture future wake"; return 1; }
+            }
             worker_vm_recovery() {
                 [ "$1" = "$CANDIDATE" ] && [ "$2 $3" = '73001 open' ] || return 99
                 local state=$VM_STATE boot=661e00de-c0fc-45e6-a1db-bfd158aedad8
@@ -1483,7 +1487,11 @@ if (process.platform !== 'darwin')
                 echo "ready:$4:$2"
                 if [ "$4" = web ]; then touch "$INFLIGHT/web-ready"; fi
             }
-            recover
+            if [ "$VM_STATE" = wake-ready ]; then
+                resume_managed_resign_candidate && inflight_end
+            else
+                recover
+            fi
         """
         for phase, contract, host, after_web, web_node, rc in (
             ('resign-writer', 'row:1', 'uninstalled', '', '24.22.3', 1),
@@ -1491,8 +1499,10 @@ if (process.platform !== 'darwin')
             ('switching', 'row:2', 'host-ready', 'rebooted', '24.22.3', 1),
             ('switching', 'row:2', 'host-ready', '', '22.23.2', 1),
             ('switching', 'row:2', 'host-ready', 'wake-ready', '24.22.3', 0),
+            ('switching', 'row:2', 'wake-ready', '', '24.22.3', 0),
         ):
             with self.subTest(phase=phase, contract=contract, host=host, after_web=after_web, web_node=web_node):
+                write(os.path.join(state, 'person-vm-resign.json'), descriptor, 0o600)
                 write(os.path.join(state, 'state'), phase + '\n' + 'a' * 40 + '\n')
                 marker = os.path.join(state, 'web-ready')
                 if os.path.exists(marker):
@@ -1504,10 +1514,40 @@ if (process.platform !== 'darwin')
                 self.assertNotIn('UNEXPECTED_ROLLBACK', result.stdout)
                 self.assertEqual(os.path.exists(state), rc != 0)
                 self.assertEqual('is healthy after journal activation' in result.stdout, rc == 0)
-                self.assertEqual('ready:web:' in result.stdout, host == 'host-ready' and web_node == '24.22.3')
+                self.assertEqual('ready:web:' in result.stdout,
+                                 host in ('host-ready', 'wake-ready') and web_node == '24.22.3')
+                if host == 'wake-ready':
+                    self.assertIn('fixture future wake', result.stdout)
                 for role in ('worker', 'web'):
                     plist = self.read_plist(self.live_plist(role))
                     self.assertEqual(plist['EnvironmentVariables']['ALLRICE_RELEASE_SHA'], sha)
+
+    def test_worker_bootout_joins_running_pid_after_launchd_unloads(self):
+        result = self.run_dd(r'''
+            local_probe="$TEST_STUBS/process-state"
+            job_state() {
+                local state=$(cat "$local_probe")
+                case "$state" in
+                    initial) echo "running $child"; echo running-observed > "$local_probe" ;;
+                    running-observed) echo gone; echo gone-observed > "$local_probe" ;;
+                    exited) echo gone ;;
+                esac
+            }
+            /bin/sleep 20 & child=$!
+            trap 'kill "$child" >/dev/null 2>&1 || true' EXIT
+            echo initial > "$local_probe"
+            sleep() {
+                if [ "$(cat "$local_probe")" = gone-observed ]; then
+                    kill -TERM "$child"
+                    wait "$child" 2>/dev/null || true
+                    echo exited > "$local_probe"
+                fi
+            }
+            wait_for_worker_bootout plist release 10000
+            [ "$(cat "$local_probe")" = exited ]
+            ! kill -0 "$child" 2>/dev/null
+        ''', FILES)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     def test_managed_vm_owner_proof_requires_exact_open_candidate_host(self):
         write(os.path.join(self.initial_release, 'package.json'), '{"engines":{"node":">=24.22.3"}}')

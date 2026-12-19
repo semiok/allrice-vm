@@ -39,7 +39,9 @@ const dshMarkdownLabels = {
 let cachedMarkdownText: unknown;
 async function renderDshMarkdown(text: string): Promise<string> {
   if (!cachedMarkdownText) {
-    const entry = webRequire.resolve('@deepseek-ai/dsh-client-ui-primitives');
+    const entry = webRequire.resolve(
+      '@deepseek-ai/dsh-client-ui-primitives/src/client/index.ts',
+    );
     const mod = (await import(entry)) as { MarkdownText: unknown };
     cachedMarkdownText = mod.MarkdownText;
   }

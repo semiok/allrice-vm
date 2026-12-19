@@ -1,5 +1,6 @@
 'use client';
 
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import * as cordis from '@deepseek-ai/cordis';
 import * as store from '@deepseek-ai/dsh-client-store';
 import type * as gatewayTypes from '@deepseek-ai/dsh-api-gateway/client';
@@ -18,7 +19,7 @@ import {
   type TerminalPin,
 } from './terminal-transport';
 
-const version = '0.2.1-rc.2';
+const version = DSH_INSTALLED_DISTRIBUTION.version;
 export type TerminalScreenProps = {
   useTabInfo: () => {
     tab: {
@@ -327,7 +328,7 @@ export function nativeTerminalRuntime(
           dependencies: {
             react: React,
             'react/jsx-runtime': jsxRuntime,
-            '@deepseek-ai/dsh-client-ui-primitives': primitives,
+            '@deepseek-ai/dsh-client-ui-primitives/client': primitives,
           },
         }),
       ]);

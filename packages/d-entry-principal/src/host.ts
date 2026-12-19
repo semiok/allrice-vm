@@ -2793,6 +2793,8 @@ class PrincipalService extends TypertRemoteService {
       if (active.aborted) inbox.close();
       else active.addEventListener('abort', inbox.close, { once: true });
     }
+    let discloseFollow: SessionId | undefined;
+    const disclosureCursor: DEntryModelFollowCursor = {};
     const setup = scope.own(async () => {
       active.throwIfAborted();
       if (page) {
@@ -2823,12 +2825,18 @@ class PrincipalService extends TypertRemoteService {
             const lifetime = delivery
               ? AbortSignal.any([delivery.abort.signal, follow.signal, signal])
               : active;
+            const address = followAddress(args);
+            if (followPublication && address && this.hasModelDisclosureReader())
+              discloseFollow =
+                address.kind === 'session'
+                  ? address.sessionId
+                  : address.childSessionId;
             followWatch = scope.watchFollow(
               args,
               follow,
               lifetime,
               followId,
-              followPublication,
+              followPublication && this.publicationPins !== undefined,
             );
             if (followWatch) {
               followDeliveryId = followId;
@@ -3106,16 +3114,23 @@ class PrincipalService extends TypertRemoteService {
                   item,
                   active,
                 )
-              : pageMethod.endpoint === 'job/list' &&
-                  this.hasModelDisclosureReader()
+              : discloseFollow && !publication?.claimed
                 ? await this.readModelDisclosure(
-                    z
-                      .object({ sessionId: z.string() })
-                      .parse(pageMethod.args.request).sessionId as SessionId,
+                    discloseFollow,
                     item,
                     active,
+                    disclosureCursor,
                   )
-                : undefined;
+                : pageMethod.endpoint === 'job/list' &&
+                    this.hasModelDisclosureReader()
+                  ? await this.readModelDisclosure(
+                      z
+                        .object({ sessionId: z.string() })
+                        .parse(pageMethod.args.request).sessionId as SessionId,
+                      item,
+                      active,
+                    )
+                  : undefined;
           active.throwIfAborted();
           yield {
             type: 'page-item',

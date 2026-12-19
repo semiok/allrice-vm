@@ -62,6 +62,24 @@ function isNeutralContent(value: unknown, assistant = false): boolean {
   );
 }
 
+function localResponsesTools(value: unknown, hideManagedSearch: boolean) {
+  if (
+    !Array.isArray(value) ||
+    value.some((tool) => {
+      const definition = record(tool);
+      return (
+        !['function', 'custom'].includes(String(definition.type)) ||
+        typeof definition.name !== 'string' ||
+        !definition.name
+      );
+    })
+  )
+    throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+  return hideManagedSearch
+    ? value.filter((tool) => record(tool).name !== 'web_search')
+    : value;
+}
+
 export async function readModelJsonRequest(
   request: Request,
   allowZstd = false,
@@ -212,17 +230,23 @@ export async function prepareOpenAiResponsesRequest(
     (payload.tools !== undefined && !Array.isArray(payload.tools))
   )
     throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
-  const tools: unknown[] = Array.isArray(payload.tools) ? payload.tools : [];
-  if (
-    tools.some(
-      (tool) => !['function', 'custom'].includes(String(record(tool).type)),
-    )
-  )
-    throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+  // The account Host exposes its managed function to Codex. The official Sol
+  // route owns its hosted search and withholds that function during all turns.
+  const officialSol =
+    managedHostedSearch && !deepSeek && model === ACCOUNT_OPENAI_SOL_HIGH.model;
+  const tools = localResponsesTools(payload.tools ?? [], officialSol);
   const calls = new Map<string, string>();
-  payload.input = payload.input.map((value: unknown) => {
+  payload.input = payload.input.flatMap((value: unknown) => {
     const item = record(value);
     const type = item.type ?? 'message';
+    // RC.4's native Responses adapter sends tool definitions in transcript
+    // order. Apply the same local-only policy as on top-level declarations.
+    if (type === 'additional_tools' && !deepSeek && item.role === 'developer') {
+      const definitions = localResponsesTools(item.tools, officialSol);
+      return definitions.length
+        ? [{ type, role: 'developer', tools: definitions }]
+        : [];
+    }
     if (
       typeof type !== 'string' ||
       !allowedInputTypes.has(type) ||
@@ -233,12 +257,14 @@ export async function prepareOpenAiResponsesRequest(
       throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
     if (type === 'message' && item.role === 'assistant') {
       // EasyInputMessage accepts plain assistant text without an output item id.
-      return {
-        role: 'assistant',
-        content: Array.isArray(item.content)
-          ? item.content.map((part: { text: string }) => part.text).join('')
-          : item.content,
-      };
+      return [
+        {
+          role: 'assistant',
+          content: Array.isArray(item.content)
+            ? item.content.map((part: { text: string }) => part.text).join('')
+            : item.content,
+        },
+      ];
     }
     if (type !== 'message') {
       if (typeof item.call_id !== 'string' || !item.call_id)
@@ -257,24 +283,10 @@ export async function prepareOpenAiResponsesRequest(
     // Native function results correlate through call_id in this input. No
     // provider item identifiers are needed when replaying neutral history.
     delete item.id;
-    return item;
+    return [item];
   });
-  // The account Host also exposes its managed function to Codex. The
-  // official Sol route does not advertise that function, even when native
-  // maintenance replays the tool declarations from the previous turn.
-  const officialSol =
-    managedHostedSearch && !deepSeek && model === ACCOUNT_OPENAI_SOL_HIGH.model;
-  const localTools = officialSol
-    ? tools.filter((tool) => {
-        const definition = record(tool);
-        return (
-          definition.type !== 'function' || definition.name !== 'web_search'
-        );
-      })
-    : tools;
-  if (hostedSearch) payload.tools = [...localTools, { type: 'web_search' }];
-  else if (officialSol && payload.tools !== undefined)
-    payload.tools = localTools;
+  if (hostedSearch) payload.tools = [...tools, { type: 'web_search' }];
+  else if (officialSol && payload.tools !== undefined) payload.tools = tools;
   if (deepSeek) {
     // DeepSeek Responses is stateless and does not accept SDK cache and
     // encrypted replay extensions. Plain tool continuation needs no reasoning.

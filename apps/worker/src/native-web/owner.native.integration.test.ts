@@ -236,6 +236,130 @@ function observeSinglePrompt(signal: AbortSignal) {
 }
 
 it.skipIf(!cli)(
+  'keeps an Account session reference from copying a different native session into the model request',
+  { tags: [tag], timeout: 60_000 },
+  async () => {
+    const signal = AbortSignal.timeout(55_000);
+    const capability = randomBytes(32).toString('base64url');
+    const priorText = 'ACCOUNT_UNRELATED_HISTORY_' + randomUUID();
+    const requestBodies: string[] = [];
+    const failures: unknown[] = [];
+    const server = createServer((request, response) => {
+      void (async () => {
+        const chunks: Buffer[] = [];
+        for await (const chunk of request) chunks.push(Buffer.from(chunk));
+        expect(request.headers.authorization).toBe('Bearer ' + capability);
+        if (request.url?.startsWith('/v1/reference')) {
+          response.writeHead(200, { 'content-type': 'application/json' });
+          response.end(
+            JSON.stringify({
+              reference: randomBytes(32).toString('base64url'),
+            }),
+          );
+          return;
+        }
+        expect(request.url).toBe('/v1/stream');
+        requestBodies.push(Buffer.concat(chunks).toString('utf8'));
+        response.writeHead(200, { 'content-type': 'application/x-ndjson' });
+        response.end(
+          [
+            {
+              type: 'text-delta',
+              index: 0,
+              text: 'Received the fixture prompt.',
+            },
+            { type: 'finish', reason: { kind: 'stop' } },
+          ]
+            .map((event) => JSON.stringify(event))
+            .join('\n') + '\n',
+        );
+      })().catch((error) => {
+        failures.push(error);
+        response.destroy();
+      });
+    });
+    const origin = await listen(server);
+    cleanup.push(() => closeServer(server));
+    const f = await setupNativeWebFixture(
+      cli,
+      roots,
+      cleanup,
+      undefined,
+      { accountHost: true },
+      {
+        origin,
+        capability,
+        provider: 'openai-codex',
+        model: 'fixture-codex',
+        modelInfo: {
+          provider: 'openai-codex',
+          id: 'fixture-codex',
+          name: 'fixture-codex',
+        },
+      },
+    );
+    async function send(content: string) {
+      const root = await f.owner.createRootFor(f.context, {}, signal);
+      if (!root.ok) throw Error('Native account root unavailable');
+      const { sessionId } = root.value;
+      const principal = await openPromptScope(f, sessionId, signal);
+      const requestId = randomUUID();
+      const observation = f.owner.observeAccountPrompt(
+        {
+          adapterId: f.owner.modelAdapterId!,
+          sessionId,
+          requestId,
+          scopeId: principal.issue.scopeId,
+        },
+        f.owner.revoked,
+      );
+      try {
+        await waitForPromptFact(observation.ready, signal);
+        expect(
+          await principal.scope.invoke(
+            {
+              endpoint: 'session/prompt',
+              scopeId: principal.issue.scopeId,
+              args: NATIVE_REMOTE.methods['session/prompt']
+                .input({ strict: true })
+                .create()
+                .parse({
+                  request: {
+                    sessionId,
+                    requestId,
+                    content: [{ type: 'text', text: content }],
+                    mode: 'queue',
+                  },
+                }),
+            },
+            signal,
+          ),
+        ).toMatchObject({ value: { accepted: true } });
+        expect(await observation.readInsertedMessageId(signal)).toBeTruthy();
+        await expect(
+          waitForPromptFact(observation.settled, signal),
+        ).resolves.toBe('ended');
+        return sessionId;
+      } finally {
+        await observation.close();
+        await principal.activity.close();
+      }
+    }
+    const original = await send(priorText);
+    expect(requestBodies.some((body) => body.includes(priorText))).toBe(true);
+    requestBodies.length = 0;
+    const uri =
+      'dsh-session:' +
+      Buffer.from(JSON.stringify(original)).toString('base64url');
+    await send('Account session reference fixture ' + uri);
+    const referenced = requestBodies.filter((body) => body.includes(uri));
+    expect(failures).toEqual([]);
+    expect(referenced.length).toBeGreaterThan(0);
+    expect(referenced.join('\n')).not.toContain(priorText);
+  },
+);
+
+it.skipIf(!cli)(
   'runs the managed web_search definition in a genuine rc.2 account Host',
   { tags: [tag], timeout: 45_000 },
   async () => {

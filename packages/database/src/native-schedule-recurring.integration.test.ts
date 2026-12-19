@@ -25,7 +25,10 @@ import {
   lockNativeRecurringAdmissions,
   dispatchNextNativeRecurringOccurrence,
 } from './native-schedule-recurring-product.ts';
-import { createNativeRecurringSqlStore } from './native-schedule-recurring-sql.ts';
+import {
+  createNativeRecurringSqlStore,
+  createNativeRecurringV2SqlStore,
+} from './native-schedule-recurring-sql.ts';
 import { scheduleV2Rehearsal } from '../../../apps/worker/test/native-schedule-v2-rehearsal.fixture.ts';
 import type {
   NativeRecurringSnapshot,
@@ -39,7 +42,7 @@ import {
 import { lockNativeOnceJobAdmission } from './native-schedule-once-authority.ts';
 import { updateWorkAutomation } from './work-automation.ts';
 import * as client from './core/client.ts';
-import type { TransactionSql } from 'postgres';
+import postgres, { type TransactionSql } from 'postgres';
 import {
   listAutomationCatalog,
   getAutomationCatalogTask,
@@ -97,6 +100,7 @@ suite(
       root: string,
       store: ReturnType<typeof createNativeRecurringSqlStore>,
       writer: NativeOnceWriter;
+    let options: Parameters<typeof createNativeRecurringV2SqlStore>[0];
     const ready = {
       enabled: true,
       storageReady: true,
@@ -152,7 +156,7 @@ suite(
       expect(await initializeNativeRecurringPartition(reference)).toMatchObject(
         { reference, activation: ready },
       );
-      store = createNativeRecurringSqlStore({
+      options = {
         db: f.db,
         partitionId: 'allrice-recurring-v1',
         ownerId: randomUUID(),
@@ -162,7 +166,8 @@ suite(
         decodeTask: (v) => structuredClone(v) as NativeRecurringTask,
         lockAdmission: lockNativeRecurringAdmissions,
         proveClosed: async () => null,
-      });
+      };
+      store = createNativeRecurringSqlStore(options);
       const grant = await store.acquireWriter();
       expect(grant).not.toBeNull();
       writer = grant!.writer;
@@ -3485,6 +3490,41 @@ suite(
         });
       } finally {
         await r.finish();
+      }
+    });
+    it('keeps Schedule V2 task and delivery reads bounded when the retained catalog grows', async () => {
+      let statements = 0;
+      const db = postgres(f.databaseUrl, {
+        max: 1,
+        debug: () => {
+          statements++;
+        },
+      });
+      try {
+        await db`select 1`;
+        const reader = createNativeRecurringV2SqlStore({ ...options, db });
+        const written: NativeRecurringTask[] = [];
+        const counts: number[] = [];
+        for (let i = 0; i < 22; i++) {
+          const { id } = await task();
+          await receipt(id);
+          const saved = (await snapshot(id)).task as NativeRecurringTask;
+          expect(saved.lastDelivery).toBeDefined();
+          written.push(saved);
+          if (i === 0 || i === 21) {
+            statements = 0;
+            const { records } = await reader.loadTaskSnapshot(writer);
+            counts.push(statements);
+            for (const native of written)
+              expect(records[native.record.id]).toEqual(native);
+          }
+        }
+        expect(counts).toHaveLength(2);
+        expect(counts[1]).toBe(counts[0]);
+        expect(counts[0]).toBeGreaterThan(0);
+        expect(counts[0]).toBeLessThanOrEqual(10);
+      } finally {
+        await db.end({ timeout: 5 });
       }
     });
   },

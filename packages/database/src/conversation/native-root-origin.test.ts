@@ -1,3 +1,4 @@
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 const oldGeneration = 'dsh-0.1.5-rc.3-a4c74a9' as const;
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -252,7 +253,7 @@ it('keeps birth identity on the independently selected primary rather than any r
     contextKind: 'platform_technical',
     contextId: id,
     rootSeed: id,
-    distributionGeneration: 'dsh-0.2.1-rc.2-687f282',
+    distributionGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
     profileId: 'technical',
     artifactId: artifact,
     frozenIdentity: {

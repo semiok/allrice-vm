@@ -85,6 +85,7 @@ export const TerminalInputSchema = z.discriminatedUnion('type', [
       type: z.literal('write'),
       sequence: z.number().int().positive(),
       data: z.string().max(65_536),
+      typed: z.boolean().optional(),
     })
     .strict(),
   z

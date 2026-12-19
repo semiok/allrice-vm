@@ -442,7 +442,9 @@ suite(
           const metrics = await loading.evaluate((node) => {
             const rect = node.getBoundingClientRect();
             const label = node.lastElementChild!.getBoundingClientRect();
-            const spinner = node.querySelector('svg')!.getBoundingClientRect();
+            const spinner = node
+              .querySelector('[data-state="ongoing"]')!
+              .getBoundingClientRect();
             const style = getComputedStyle(node);
             return {
               height: rect.height,

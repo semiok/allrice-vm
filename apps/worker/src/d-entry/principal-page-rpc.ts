@@ -21,6 +21,7 @@ import {
 } from '@allrice/database';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { rpcIdSchema } from '@deepseek-ai/dsh-client-connection';
+import { TYPERT_REMOTE as FileUploads } from '@deepseek-ai/dsh-client-file-upload/remote';
 import {
   isRemoteJsonValue,
   RemoteError,
@@ -158,6 +159,25 @@ export function createDEntryPageRpc(
                   endpoint === 'session/attachment'
                     ? await authorizeAttachment()
                     : undefined;
+                const upload =
+                  endpoint === 'fileUploads/upload'
+                    ? FileUploads.methods[endpoint]
+                        .input({ strict: true })
+                        .create()
+                        .parse(input.payload.args)
+                    : undefined;
+                const authorizeUpload = async (agentId: string) => {
+                  const target = await page.authorize(agentId, 'write', active);
+                  if (
+                    target.nativeSessionId !== agentId ||
+                    target.rootNativeSessionId !== agentId ||
+                    target.parentNativeSessionId !== null
+                  )
+                    throw new DataAccessError('authorization_denied');
+                  return target;
+                };
+                const uploadTarget =
+                  upload && (await authorizeUpload(upload.agentId));
                 const historyRequest =
                   endpoint === 'session/events' ||
                   endpoint === 'session/projections'
@@ -376,6 +396,15 @@ export function createDEntryPageRpc(
                     await page.assertCurrent(active);
                     await authorizeSchedule?.(active);
                     if (
+                      upload &&
+                      uploadTarget &&
+                      !isDeepStrictEqual(
+                        uploadTarget,
+                        await authorizeUpload(upload.agentId),
+                      )
+                    )
+                      throw new DataAccessError('authorization_denied');
+                    if (
                       history &&
                       !isDeepStrictEqual(
                         history,
@@ -402,6 +431,7 @@ export function createDEntryPageRpc(
                 endpoint === 'session/create' ||
                 endpoint === 'session/fork' ||
                 endpoint === 'session/rename' ||
+                endpoint === 'fileUploads/upload' ||
                 endpoint === 'schedule/edit'
               )
                 await page.runThreadWrite(invoke);

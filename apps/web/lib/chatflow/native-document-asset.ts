@@ -6,10 +6,12 @@ import { brotliCompress, constants, gzip } from 'node:zlib';
 import uiSource from '../../app/dsh-upstream/upstream.json';
 import { nativeDocumentVersion } from './native-document-location';
 
-const pdfChecksum = uiSource.componentSets
-  .find(({ id }) => id === 'native-document')
-  ?.packages?.flatMap((pkg) => ('assets' in pkg ? (pkg.assets ?? []) : []))
-  .find(({ path }) => path === 'lib/client.pdf.js')?.sha256;
+const checksums = new Map(
+  uiSource.componentSets
+    .find(({ id }) => id === 'native-document')
+    ?.packages?.flatMap((pkg) => ('assets' in pkg ? (pkg.assets ?? []) : []))
+    .map(({ path, sha256 }) => [path, sha256]),
+);
 
 const compress = promisify(gzip);
 const brotli = promisify(brotliCompress);
@@ -34,9 +36,9 @@ function documentAsset(chunk: Chunk) {
         },
       );
       const checksum = sha256(bytes);
-      if (chunk === 'pdf' && checksum !== pdfChecksum)
-        throw new Error(
-          'The installed DSH PDF asset does not match the release',
+      if (checksum !== checksums.get(`lib/client.${chunk}.js`))
+        throw Error(
+          'The installed DSH document asset does not match the release',
         );
       const [gz, br] = await Promise.all([
         compress(bytes),

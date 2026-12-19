@@ -3487,12 +3487,10 @@ suite('B1 production Bridge authority assembly / real PostgreSQL', () => {
       const evidenceDir = await mkdtemp(resolve('.local/p07-browser-'));
       const require = createRequire(resolve('apps/worker/package.json'));
       const { chromium } = require('playwright-core') as typeof Playwright;
-      const build = createRequire(require.resolve('tsx/package.json'))(
-        'esbuild',
-      ).build;
+      const { build } =
+        await import('../../dsh-web-composition/tests/esbuild-browser-fixture.ts');
       const output = await build({
         entryPoints: [resolve('apps/web/test/workbench-page.tsx')],
-        loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
         bundle: true,
         write: false,
         outdir: join(f.root, 'ui'),

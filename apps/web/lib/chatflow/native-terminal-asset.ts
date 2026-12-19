@@ -1,9 +1,10 @@
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import ledger from '../../app/dsh-upstream/upstream.json';
 
-export const nativeTerminalVersion = '0.2.1-rc.2';
+export const nativeTerminalVersion = DSH_INSTALLED_DISTRIBUTION.version;
 const packages = {
   gateway: {
     package: 'dsh-api-gateway',

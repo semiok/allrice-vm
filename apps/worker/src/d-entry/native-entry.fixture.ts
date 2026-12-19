@@ -245,8 +245,8 @@ export function nativeEntryFixture(preset?: {
   const root = vi.fn(async () => ({
     identity,
     rootNativeSessionId: 'dsh-root',
-    rootOriginDigest: 'fixture-immutable-business-pin',
-    rootBindingRef: 'fixture-create-operation',
+    rootOriginDigest: `sha256:${'a'.repeat(64)}`,
+    rootBindingRef: randomUUID(),
     vmId: binding.vmId,
   }));
   const deps = {
@@ -267,7 +267,7 @@ export function nativeEntryFixture(preset?: {
         return {
           identity,
           rootNativeSessionId: receipt.nativeSessionId,
-          rootOriginDigest: 'fixture-native-creation-provenance',
+          rootOriginDigest: `sha256:${'b'.repeat(64)}`,
           rootBindingRef: creation.operationId,
           vmId: receipt.host.binding.vmId,
         };

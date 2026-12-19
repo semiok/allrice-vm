@@ -2354,10 +2354,11 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     const paths = this.homes.get(binding.vmId);
     if (!highWater || highWater < 2 || !paths || !this.options.launch?.workDisk)
       return;
-    const mount = dirname(paths.home);
+    const mount = dirname(paths.config);
+    const homeDir = join(mount, 'microsandbox');
     try {
       if (
-        !(await readdir(paths.home)).some(
+        !(await readdir(homeDir)).some(
           (name) =>
             name.startsWith('.allrice-dsh-resign-') && name.endsWith('.json'),
         )
@@ -2370,7 +2371,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         signal,
       );
       await finalizePersonVmResignSystemDisk(
-        paths.home,
+        homeDir,
         this.name(binding),
         binding,
         disk,

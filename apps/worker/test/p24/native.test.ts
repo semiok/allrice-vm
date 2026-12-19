@@ -137,7 +137,7 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
     }
   }, 45_000);
 
-  it('distinguishes single-turn interrupt from child-first tree drain, closes admission and does not wake on late replies', async () => {
+  it('distinguishes single-turn interrupt from complete tree drain, closes admission and does not wake on late replies', async () => {
     const hold = gate();
     const f = await p24Fixture(async () => {
       await hold.promise;
@@ -193,10 +193,9 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
       expect((await c.snapshot(sibling)).live).toBe(false);
       expect((await c.snapshot(unrelated)).status).toBe('running');
       const events = (await c.snapshot(root)).observations
-        .filter((e) => e.event === 'end')
+        .filter((e) => e.event === 'dispose')
         .map((e) => e.id);
-      expect(events.indexOf(grandchild)).toBeGreaterThanOrEqual(0);
-      expect(events.indexOf(grandchild)).toBeLessThan(events.indexOf(child));
+      expect(events.sort()).toEqual([child, grandchild, sibling].sort());
       await expect(
         c.call('followup', {
           parentId: root,
@@ -252,6 +251,7 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
         id: child,
         text: 'DURABLE_FIRST_PROMPT',
       });
+      await c.call('flush', { id: root });
       await expect.poll(() => f.requests.length).toBe(2);
       const accepted = await c.call('followup', {
         parentId: root,
@@ -274,7 +274,7 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
       await c.call('ready');
       await c.call('resume', { id: root });
       expect(f.requests).toHaveLength(2);
-      await c.call('followup', {
+      const recovery = await c.call('followup', {
         parentId: root,
         id: child,
         text: 'EXPLICIT_RECOVERY_PROMPT',
@@ -285,15 +285,17 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
         );
       await expect
         .poll(() => childRequests().length, { timeout: 15_000 })
-        .toBe(3);
-      expect(JSON.stringify(childRequests()[1])).toContain(
-        'CHECKPOINTED_QUEUED_INPUT',
+        .toBe(2);
+      const recoveredRequest = JSON.stringify(childRequests()[1]);
+      const earlier = recoveredRequest.indexOf('CHECKPOINTED_QUEUED_INPUT');
+      const later = recoveredRequest.indexOf('EXPLICIT_RECOVERY_PROMPT');
+      expect(earlier).toBeGreaterThanOrEqual(0);
+      expect(later).toBeGreaterThan(earlier);
+      expect(recoveredRequest.match(/CHECKPOINTED_QUEUED_INPUT/g)).toHaveLength(
+        1,
       );
-      expect(JSON.stringify(childRequests()[1])).not.toContain(
-        'EXPLICIT_RECOVERY_PROMPT',
-      );
-      expect(JSON.stringify(childRequests()[2])).toContain(
-        'EXPLICIT_RECOVERY_PROMPT',
+      expect(recoveredRequest.match(/EXPLICIT_RECOVERY_PROMPT/g)).toHaveLength(
+        1,
       );
       await c.close();
       const adopted = (await f.logs())
@@ -304,6 +306,15 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
             line.includes(String(accepted.messageId)),
         );
       expect(adopted).toHaveLength(1);
+      expect(
+        (await f.logs())
+          .split('\n')
+          .filter(
+            (line) =>
+              line.includes('"type":"user/message"') &&
+              line.includes(String(recovery.messageId)),
+          ),
+      ).toHaveLength(1);
       expect(await f.logs()).toContain('"policy":"never"');
     } finally {
       hold.release();
@@ -332,6 +343,7 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
         id: child,
         text: 'Persisted first prompt.',
       });
+      await c.call('flush', { id: root });
       await expect.poll(() => f.requests.length).toBe(2);
       await c.call('flush', { id: child });
       const accepted = await c.call('followup', {

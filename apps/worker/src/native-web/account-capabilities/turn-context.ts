@@ -734,16 +734,27 @@ export function createGuestTurnContext(input: {
           : undefined;
       const afterStep = staged ? pushed?.used?.step : undefined;
       const includePicker = staged?.authority.route ? true : undefined;
+      async function readPreparation(includePicker?: true) {
+        try {
+          return await input.readPrep(
+            turn.session.id,
+            turn.active,
+            wantsModel,
+            ...(includePicker ? ([includePicker] as const) : []),
+          );
+        } catch (error) {
+          turn.active.throwIfAborted();
+          if (error instanceof AccountTurnAdmissionError) throw error;
+          throw new AccountTurnAdmissionError(
+            'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+            { cause: error },
+          );
+        }
+      }
       let receipt =
         afterStep !== undefined
-          ? await input.readPrep(
-              turn.session.id,
-              turn.active,
-              wantsModel,
-              includePicker,
-            )
-          : (pushed?.candidate.preparation ??
-            (await input.readPrep(turn.session.id, turn.active, wantsModel)));
+          ? await readPreparation(includePicker)
+          : (pushed?.candidate.preparation ?? (await readPreparation()));
       assertAssembly(turn, context);
       assertPushed(turn, pushed);
       let recoveredBinding: LegacyBinding | undefined;
@@ -755,14 +766,12 @@ export function createGuestTurnContext(input: {
         recoveredBinding = await readCurrentBinding(turn);
         assertAssembly(turn, context);
         if (recoveredBinding.supportsTurnContext) {
-          receipt = await input.readPrep(
-            turn.session.id,
-            turn.active,
-            wantsModel,
-          );
+          receipt = await readPreparation();
           assertAssembly(turn, context);
           if (receipt === accountTurnProtocolUnconfirmed || 'status' in receipt)
-            throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+            throw new AccountTurnAdmissionError(
+              'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+            );
           if (
             !isDeepStrictEqual(
               receipt.sessionBinding.binding,
@@ -779,7 +788,9 @@ export function createGuestTurnContext(input: {
           : receipt;
       if (pushed && afterStep !== undefined) {
         if (!value || (includePicker && (!value.picker || !value.modelRoute)))
-          throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+          throw new AccountTurnAdmissionError(
+            'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+          );
         if (
           !isDeepStrictEqual(
             pushed.candidate.preparation.sessionBinding.binding,
@@ -800,7 +811,9 @@ export function createGuestTurnContext(input: {
         // An older Worker cannot mark a successful authenticated read-session.
         // A generic failure alone is not a protocol negotiation.
         if (current.supportsTurnContext)
-          throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+          throw new AccountTurnAdmissionError(
+            'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE',
+          );
         legacyTurns.set(signal, { agent, session: turn.session });
       }
       input.assertBinding(agent, binding);

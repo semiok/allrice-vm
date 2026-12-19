@@ -8097,8 +8097,19 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       uncertain: 0,
     });
     await expect(f.prompt(f.b)).rejects.toThrow('D_ENTRY_TASK_VM_TRANSITION');
+    const requestId = randomUUID();
+    await expect(
+      f.queue.retireUnrecordedPrompt(f.context, f.b.threadId, requestId),
+    ).rejects.toThrow('D_ENTRY_TASK_VM_TRANSITION');
+    expect(
+      await isolated.db`select id from allrice_d_entry_task_queue where request_id=${requestId}`,
+    ).toEqual([]);
     await isolated.db`update person_virtual_machines set lease_owner=null,lease_expires_at=null
       where person_id=${f.initial.personId}`;
+    await f.queue.retireUnrecordedPrompt(f.context, f.b.threadId, requestId);
+    expect(
+      await isolated.db`select state, native_prompt_not_accepted from allrice_d_entry_task_queue where request_id=${requestId}`,
+    ).toEqual([{ state: 'cancelled', native_prompt_not_accepted: true }]);
     const reloaded = createDEntryTaskQueue(isolated.db, f.fence);
     const reclaimed = await reloaded.reserve(f.initial);
     expect(reclaimed?.id).toBe(job.id);

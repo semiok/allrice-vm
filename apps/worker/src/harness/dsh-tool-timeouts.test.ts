@@ -1,11 +1,10 @@
-import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../../test/native-tool-call.fixture.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { Context } from '@deepseek-ai/cordis';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime, {
-  defineTool,
-  type ToolExecutionInput,
-} from '@deepseek-ai/dsh-tools';
+import { defineTool, type ToolExecutionInput } from '@deepseek-ai/dsh-tools';
 import * as timeoutPolicy from '@deepseek-ai/dsh-tool-call-timeout-policy';
 
 const native = await import(
@@ -17,9 +16,8 @@ const python = native.cloudNativeTools.find(
 
 async function registeredTool(timeoutMs = python.timeoutMs) {
   const ctx = new Context();
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(ToolRuntime, {});
-  await ctx.plugin(timeoutPolicy);
+  await loadFixtureToolRuntime(ctx);
+  await ctx.plugin(timeoutPolicy).await();
   let signal: AbortSignal | undefined;
   let finish!: (value: string) => void;
   ctx.tools.register(

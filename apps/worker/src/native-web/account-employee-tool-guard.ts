@@ -1,5 +1,8 @@
 import { isLiveDirectSubagent } from './account-capabilities/subagent-policy.js';
-import { admitAccountPromptTools } from './account-system-prompt.js';
+import {
+  admitAccountPromptTools,
+  refreshAccountPromptToolStep,
+} from './account-system-prompt.js';
 import { inspectNativeSession } from './native-session-observation.js';
 import { refreshVocationalPolicy } from './account-capabilities/vocational-policy.js';
 import { AccountTurnAdmissionError } from './account-capabilities/turn-context.js';
@@ -294,6 +297,10 @@ export function installAccountEmployeeToolGuard(
       visibility,
     );
   }
+  const unconfirmedPreparedLeases = new WeakMap<
+    Agent,
+    AccountToolLeaseUnconfirmedError
+  >();
   if (options?.antCollab || options?.vocational) {
     type InboxMessage = Agent['inbox']['nextTurn'][number];
     const eligible = (agent: Agent, message: InboxMessage) =>
@@ -305,12 +312,16 @@ export function installAccountEmployeeToolGuard(
 
     const prepare = async (agent: Agent, caller: AbortSignal) => {
       const signal = AbortSignal.any([caller, options.lifetime]);
+      unconfirmedPreparedLeases.delete(agent);
+      try {
+        await options.waitForToolLease?.(agent, signal);
+      } catch (error) {
+        if (!(error instanceof AccountToolLeaseUnconfirmedError)) throw error;
+        signal.throwIfAborted();
+        unconfirmedPreparedLeases.set(agent, error);
+      }
       await Promise.all([
-        // Managed lease preparation joins through the Host before an offer.
-        // Standalone recovery still needs to run before native ToolStep.
-        options.waitForToolLease
-          ? undefined
-          : options.antCollab?.restoreConfiguredTools?.(agent, signal),
+        options.antCollab?.restoreConfiguredTools?.(agent, signal),
         options.vocational &&
           refreshVocationalPolicy(
             options.vocational,
@@ -321,17 +332,42 @@ export function installAccountEmployeeToolGuard(
       ]);
     };
 
-    ctx.on(
-      'agent/inbox/inserted',
-      ({ agent, message }) => {
-        if (agent.status !== 'idle' || !eligible(agent, message)) return;
-        // Native send latches the wake during maintenance and only claims the
-        // message after the maintenance job joins.
+    function prepareIdle(agent: Agent) {
+      if (agent.status !== 'idle') return;
+      // Native send latches the wake during maintenance and only claims the
+      // message after the maintenance job joins.
+      try {
         void agent
           .runMaintenance((signal) => prepare(agent, signal))
           .catch(() => {
             // Assembly and execution still require current authority.
           });
+      } catch (error) {
+        // A different native maintenance job can already own the idle phase.
+        if (
+          !(error instanceof Error) ||
+          !error.message.endsWith(' already has active work')
+        )
+          throw error;
+      }
+    }
+
+    ctx.on(
+      'agent/inbox/inserted',
+      ({ agent, message }) => {
+        if (eligible(agent, message)) prepareIdle(agent);
+      },
+      { global: true },
+    );
+
+    ctx.on(
+      'agent/status',
+      ({ agent, status }) => {
+        if (
+          status === 'idle' &&
+          agent.inbox.nextTurn.some((message) => eligible(agent, message))
+        )
+          prepareIdle(agent);
       },
       { global: true },
     );
@@ -1028,9 +1064,21 @@ export function installAccountEmployeeToolGuard(
         carriedPrompt?.fallbackTeam;
       let fallbackSubagentEpoch: string | null | undefined =
         carriedPrompt?.fallbackSubagentEpoch;
+      const preparedLeaseFailure =
+        agent && context.toolStep?.agent === agent
+          ? unconfirmedPreparedLeases.get(agent)
+          : undefined;
+      if (agent && preparedLeaseFailure)
+        unconfirmedPreparedLeases.delete(agent);
+      let leaseFailure = preparedLeaseFailure;
       async function confirmPromptLease(target: Agent) {
         if (!options?.waitForToolLease) return;
         try {
+          if (leaseFailure) {
+            const error = leaseFailure;
+            leaseFailure = undefined;
+            throw error;
+          }
           await options.waitForToolLease(target, active);
         } catch (error) {
           if (!(error instanceof AccountToolLeaseUnconfirmedError)) throw error;
@@ -1255,15 +1303,21 @@ export function installAccountEmployeeToolGuard(
           : undefined;
       const step = context.toolStep;
       if (
-        humanTools &&
-        team &&
-        step &&
-        step.agent === agent &&
-        [...team.values()].some(
-          (definition) => !step.declarations.includes(definition),
-        )
-      )
-        throw new AccountToolLeaseUnconfirmedError();
+        step?.agent === agent &&
+        scope === agent &&
+        (humanTools || returningVocational)
+      ) {
+        active.throwIfAborted();
+        const refreshed = ctx.tools
+          .getAll(agent)
+          .filter(
+            (definition) =>
+              (humanTools && team?.get(definition.name) === definition) ||
+              options.vocational?.definition(agent, definition.name) ===
+                definition,
+          );
+        refreshAccountPromptToolStep(step, refreshed);
+      }
       const declared =
         context.toolStep?.agent === agent
           ? context.toolStep.declarations
@@ -3268,6 +3322,7 @@ export async function installAccountEmployeeTools(
           | 'setTurnIntent'
           | 'permitsTurnTools'
           | 'teamGrantAbsent'
+          | 'restoreConfiguredTools'
         >
       >;
   } & AssemblyReads,

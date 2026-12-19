@@ -34,6 +34,7 @@ export const accountNativeProfileRestrictions = Object.freeze([
     'bash-sandbox',
     'workspace-changes',
     'file-reference-local',
+    'session-reference',
     'office-kit',
     'mcp-resources',
     'web-search-deepseek',

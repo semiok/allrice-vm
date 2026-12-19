@@ -1,3 +1,4 @@
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import { randomUUID } from 'node:crypto';
 import { bindJobNativeSession } from './execution/queue.ts';
 import { nativeBindingDescriptor } from './native-session-binding.fixture.ts';
@@ -129,7 +130,7 @@ suite(
           ...task,
           profileId: 'technical',
           contextKey: task.id,
-          distributionGeneration: 'dsh-0.2.1-rc.2-687f282',
+          distributionGeneration: DSH_INSTALLED_DISTRIBUTION.generation,
         }),
       };
       const first = await bindJobNativeSession(input);

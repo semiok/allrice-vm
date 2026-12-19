@@ -118,7 +118,7 @@ describe('catalog owned activity fences and actual child join', () => {
           args: {
             request: {
               address: { kind: 'session', sessionId: SessionId('root') },
-              throughSeq: 0,
+              throughSeq: -1,
             },
           },
         },
@@ -279,7 +279,7 @@ describe('catalog owned activity fences and actual child join', () => {
                 args: {
                   request: {
                     address: { kind: 'session', sessionId: SessionId('root') },
-                    throughSeq: 0,
+                    throughSeq: -1,
                   },
                 },
               },
@@ -348,7 +348,7 @@ describe('catalog owned activity fences and actual child join', () => {
             args: {
               request: {
                 address: { kind: 'session', sessionId: SessionId('root') },
-                throughSeq: 0,
+                throughSeq: -1,
               },
             },
           },

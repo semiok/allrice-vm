@@ -722,6 +722,22 @@ export function bindEmployeeAccountTaskQueue(
                 >
                   核对状态
                 </Button>
+                {active && firstPrompt && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    onClick={() =>
+                      void firstPrompt.reconcile(
+                        active.root,
+                        active.signal,
+                        true,
+                      )
+                    }
+                  >
+                    撤销尚未受理的提交
+                  </Button>
+                )}
               </StatusNotice>
             )}
           </FirstPromptDisplay>

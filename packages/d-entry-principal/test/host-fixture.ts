@@ -79,8 +79,8 @@ export function issue(
     },
     root: {
       nativeSessionId: 'root',
-      rootBindingRef: 'actual-sql-root-binding-fixture',
-      rootOriginDigest: 'actual-sql-origin-fixture',
+      rootBindingRef: randomUUID(),
+      rootOriginDigest: `sha256:${'a'.repeat(64)}`,
     },
   };
 }

@@ -1,13 +1,12 @@
-import { executeNativeTool } from '../../../test/native-tool-call.fixture.js';
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../../../test/native-tool-call.fixture.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as DatabaseModule from '@allrice/database';
 import { Context } from '@deepseek-ai/cordis';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime, {
-  defineTool,
-  type ToolExecutionInput,
-} from '@deepseek-ai/dsh-tools';
+import { defineTool, type ToolExecutionInput } from '@deepseek-ai/dsh-tools';
 import type { RiceToolExecutionInput } from '../types.js';
 import { HandlerError, isConfirmedToolFailure } from '../../errors.js';
 import { dshInboundToolHandler } from '../../harness/dsh/tool-bridge.js';
@@ -221,8 +220,7 @@ async function nativeAttempt(
   });
   const ctx = new Context();
   try {
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
+    await loadFixtureToolRuntime(ctx);
     ctx.tools.register(
       defineTool({
         name: 'workspace_project',

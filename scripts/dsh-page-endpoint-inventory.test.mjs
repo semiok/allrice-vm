@@ -114,7 +114,7 @@ it('distinguishes an installed provider’s native settings namespace from ordin
       providerSettings,
       args: { ns: 'language-and-theme' },
     }),
-  ).toBeUndefined();
+  ).toBe('provider-configuration');
   expect(sensitivePageCapability(mutation)).toBe('provider-configuration');
 });
 

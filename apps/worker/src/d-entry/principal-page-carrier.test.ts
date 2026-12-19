@@ -1623,10 +1623,16 @@ it(
     expect(await wire.body(refused)).toHaveLength(0);
     expect(
       JSON.parse((await wire.body(await wire.head(200))).toString()),
-    ).toEqual({
-      type: 'server-response',
-      rpcId: 'neighbor-rpc',
-      result: { ok: true, value: { cursor: -1, records: [], hasMore: false } },
+    ).toMatchObject({
+      publication: { endpoint: 'session/events', nativeSessionId: 'root' },
+      frame: {
+        type: 'server-response',
+        rpcId: 'neighbor-rpc',
+        result: {
+          ok: true,
+          value: { cursor: -1, records: [], hasMore: false },
+        },
+      },
     });
     await wire.expectEnd();
     await closed;
@@ -1786,10 +1792,13 @@ it.each(['full reply', 'peer disconnect'] as const)(
     try {
       client.resume();
       const first = await wire.head(200);
-      expect(JSON.parse((await wire.body(first)).toString())).toEqual({
-        type: 'server-response',
-        rpcId: 'backpressured-rpc',
-        result: { ok: true, value: { cursor: 0, records, hasMore: false } },
+      expect(JSON.parse((await wire.body(first)).toString())).toMatchObject({
+        publication: { endpoint: 'session/events', nativeSessionId: 'root' },
+        frame: {
+          type: 'server-response',
+          rpcId: 'backpressured-rpc',
+          result: { ok: true, value: { cursor: 0, records, hasMore: false } },
+        },
       });
       await beforeDisconnect(successorChecking.promise);
       expect(await terminal).toMatchObject({
@@ -1806,10 +1815,16 @@ it.each(['full reply', 'peer disconnect'] as const)(
     }
     const last = await wire.head(200);
     expect(last.get('connection')).toBe('close');
-    expect(JSON.parse((await wire.body(last)).toString())).toEqual({
-      type: 'server-response',
-      rpcId: 'neighbor-after-commit',
-      result: { ok: true, value: { cursor: -1, records: [], hasMore: false } },
+    expect(JSON.parse((await wire.body(last)).toString())).toMatchObject({
+      publication: { endpoint: 'session/events', nativeSessionId: 'root' },
+      frame: {
+        type: 'server-response',
+        rpcId: 'neighbor-after-commit',
+        result: {
+          ok: true,
+          value: { cursor: -1, records: [], hasMore: false },
+        },
+      },
     });
     await wire.expectEnd();
     await closed;
@@ -1924,6 +1939,89 @@ it.each(['baseline', 'upsert', 'remove'] as const)(
   },
 );
 
+it('denies unrelated Session uploads and administrative Page endpoints before owner dispatch', async () => {
+  const f = await fixture();
+  const page = await open(f);
+  f.host.catalog.items.push(summary('unrelated-upload-root'));
+  const forward = vi.spyOn(f.host.host.typertGateway, 'invoke');
+  const agentId = 'unrelated-upload-root';
+  const unrelated = await f.invoke(page.scopeId, sessionToken, {
+    endpoint: 'fileUploads/upload',
+    payload: {
+      args: { agentId, request: { name: 'proof.txt', data: 'cHJvb2Y=' } },
+    },
+  });
+  expect(unrelated.status).toBe(404);
+  for (const endpoint of [
+    'directoryPicker/list',
+    'directoryPicker/createDirectory',
+    'pluginManager/registries',
+    'sessionReferenceResolver/candidates',
+  ]) {
+    const reply = await f.invoke(page.scopeId, sessionToken, {
+      endpoint,
+      payload: { args: {} },
+    });
+    expect(reply.status).toBe(200);
+    expect(await reply.json()).toMatchObject({ result: { ok: false } });
+  }
+  expect(
+    forward.mock.calls.filter(([call]) =>
+      [
+        'fileUploads',
+        'directoryPicker',
+        'pluginManager',
+        'sessionReferenceResolver',
+      ].includes(call.namespace),
+    ),
+  ).toEqual([]);
+});
+
+it('withholds a native follow opening that requires a model disclosure proof', async () => {
+  const f = await fixture();
+  const marker = 'protected-follow-fixture';
+  f.host.catalog.snapshotRecords = () => [
+    {
+      type: 'event',
+      event: {
+        type: 'fixture-secret',
+        seq: 0,
+        time: 1,
+        ignorable: true,
+        data: marker,
+      },
+    },
+  ];
+  const readModelDisclosure = vi.fn(async (id: string) => ({
+    sourceNativeSessionId: id,
+    proofs: [{ liveLoginIds: [randomUUID()] }],
+    frame: 0,
+  }));
+  const unpublish = f.host.host.provide('allriceAccountGuestReady', {
+    readModelDisclosure,
+  });
+  closes.push(async () => unpublish());
+  const { peer, scopeId, receive } = await open(f, true);
+  send(peer, {
+    type: 'open',
+    pageScopeId: scopeId,
+    streamId: 'protected-follow',
+    endpoint: 'session/follow',
+    payload: {
+      args: { request: { address: { kind: 'session', sessionId: 'root' } } },
+    },
+  });
+  const reply = await receive('protected-follow');
+  expect(reply).toMatchObject({ type: 'error' });
+  expect(JSON.stringify(reply)).not.toContain(marker);
+  expect(readModelDisclosure).toHaveBeenCalledWith(
+    'root',
+    expect.objectContaining({ type: 'snapshot' }),
+    expect.any(AbortSignal),
+    expect.any(Object),
+  );
+});
+
 it('issues only once, borrows the same actual native Peer for unary and stream and joins before closed/end', async () => {
   const f = await fixture();
   const life = await open(f);
@@ -1975,10 +2073,13 @@ it('issues only once, borrows the same actual native Peer for unary and stream a
     value: { type: 'snapshot' },
   });
   const response = await f.invoke(life.scopeId);
-  expect(await response.json()).toEqual({
-    type: 'server-response',
-    rpcId: '',
-    result: { ok: true, value: { cursor: -1, records: [], hasMore: false } },
+  expect(await response.json()).toMatchObject({
+    publication: { endpoint: 'session/events', nativeSessionId: 'root' },
+    frame: {
+      type: 'server-response',
+      rpcId: '',
+      result: { ok: true, value: { cursor: -1, records: [], hasMore: false } },
+    },
   });
   expect(f.host.catalog.pages[0]).toBe(f.host.catalog.follows[0]);
   expect(f.owner.acquirePrincipal).toHaveBeenCalledTimes(1);

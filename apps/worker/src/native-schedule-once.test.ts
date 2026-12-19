@@ -2271,6 +2271,9 @@ const moduleNames = {
   cordis: 'cordis',
   llm: 'dsh-llm',
   sessions: 'dsh-session',
+  sessionStore: 'dsh-session-store',
+  sessionData: 'dsh-session-data-persisted',
+  nativeTools: 'dsh-tool-registry-native',
   projections: 'dsh-session-projection',
   systemPrompt: 'dsh-system-prompt',
   files: 'dsh-fs-local',
@@ -2294,6 +2297,26 @@ const moduleNames = {
   sdk: 'dsh-sdk-jsonrpc-server',
   schedule: 'dsh-schedule',
 };
+
+function scheduleProbeBoundary(f: ReturnType<typeof fixture>) {
+  return {
+    codec: scheduleV2Rehearsal().codec,
+    async loadTaskSnapshot(writer: NativeScheduleWriter) {
+      return { records: await f.store.loadTaskRecords(writer), pausedIds: [] };
+    },
+    deletion: {
+      async readCalendarRetirementBatch() {
+        throw Error('Unexpected calendar read in Schedule probe');
+      },
+      async commitDeleteBatch() {
+        throw Error('Unexpected deletion in Schedule probe');
+      },
+      async readExactDeleteBatch() {
+        throw Error('Unexpected delete receipt in Schedule probe');
+      },
+    },
+  };
+}
 
 describe('one focused real public Host composition test, zero provider/tool bodies; not production artifact or SQL proof', () => {
   // Opt-in local composition evidence; production dependencies/profile need separate approval.
@@ -2345,7 +2368,7 @@ describe('one focused real public Host composition test, zero provider/tool bodi
           new URL('../dsh/native-schedule-host-factory.mjs', import.meta.url)
             .href
         );
-        return module.openNativeScheduleControlHost;
+        return module.openNativeScheduleV2ControlHost;
       });
       const lifecycle: string[] = [];
       const factory: NativeScheduleHostFactory = async (input) => {
@@ -2366,14 +2389,17 @@ describe('one focused real public Host composition test, zero provider/tool bodi
           },
         };
       };
-      const first = createNativeScheduleOnceController({
-        enabled: true,
-        store: f.store,
-        source: f.source,
-        hostFactory: factory,
-      });
+      const first = createNativeScheduleV2Controller(
+        {
+          enabled: true,
+          store: f.store,
+          source: f.source,
+          hostFactory: factory,
+        },
+        scheduleProbeBoundary(f),
+      );
       let second:
-          ReturnType<typeof createNativeScheduleOnceController> | undefined,
+          ReturnType<typeof createNativeScheduleV2Controller> | undefined,
         toolBodies = 0;
       try {
         await first.tick();
@@ -2466,7 +2492,12 @@ describe('one focused real public Host composition test, zero provider/tool bodi
             return 'forbidden';
           },
         });
+        const controlAgent = ctx.agents.get(
+          SessionId(control.controlSessionId),
+        );
+        expect(controlAgent).toBeDefined();
         const denied = await executeNativeTool(ctx.tools, {
+          agent: controlAgent,
           callId: ToolCallId('synthetic-control'),
           name: 'synthetic_control_sentinel',
           arguments: {},
@@ -2480,12 +2511,15 @@ describe('one focused real public Host composition test, zero provider/tool bodi
           control.at,
         );
         await first.stop();
-        second = createNativeScheduleOnceController({
-          enabled: true,
-          store: f.store,
-          source: f.source,
-          hostFactory: factory,
-        });
+        second = createNativeScheduleV2Controller(
+          {
+            enabled: true,
+            store: f.store,
+            source: f.source,
+            hostFactory: factory,
+          },
+          scheduleProbeBoundary(f),
+        );
         await second.tick();
         expect(f.rows[0]!.nativeTaskId).toBe(originalId);
         expect(f.records.size).toBe(1);
@@ -2510,8 +2544,7 @@ describe('one focused real public Host composition test, zero provider/tool bodi
                 toolBodies,
                 realProviderCalls: 0,
                 database: 'scripted in-memory port fixture; no SQL proof',
-                packages:
-                  'existing 0.2.1-rc.2 probe environment; not product artifact approval',
+                packages: 'installed Schedule V2 probe modules',
                 productFeatureAdmission: false,
               },
               null,
@@ -2581,7 +2614,7 @@ describe('weekly real public Host composition; no database or execution grant', 
                 import.meta.url,
               ).href
             )
-          ).openNativeScheduleControlHost,
+          ).openNativeScheduleV2ControlHost,
       );
       const lifecycle: string[] = [];
       let creations = 0,
@@ -2612,14 +2645,17 @@ describe('weekly real public Host composition; no database or execution grant', 
           },
         };
       };
-      const first = createNativeScheduleOnceController({
-        enabled: true,
-        store: f.store,
-        source: f.source,
-        hostFactory: factory,
-      });
+      const first = createNativeScheduleV2Controller(
+        {
+          enabled: true,
+          store: f.store,
+          source: f.source,
+          hostFactory: factory,
+        },
+        scheduleProbeBoundary(f),
+      );
       let second:
-        ReturnType<typeof createNativeScheduleOnceController> | undefined;
+        ReturnType<typeof createNativeScheduleV2Controller> | undefined;
       try {
         await first.tick();
         const id = f.rows[0]!.nativeTaskId!,
@@ -2670,12 +2706,15 @@ describe('weekly real public Host composition; no database or execution grant', 
           due.getTime(),
         );
         await first.stop();
-        second = createNativeScheduleOnceController({
-          enabled: true,
-          store: f.store,
-          source: f.source,
-          hostFactory: factory,
-        });
+        second = createNativeScheduleV2Controller(
+          {
+            enabled: true,
+            store: f.store,
+            source: f.source,
+            hostFactory: factory,
+          },
+          scheduleProbeBoundary(f),
+        );
         await second.tick();
         expect(f.rows[0]!.nativeTaskId).toBe(id);
         expect(f.rows[0]!.controlSessionId).toBe(session);

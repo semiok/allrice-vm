@@ -1181,9 +1181,10 @@ export function createIntakeMethods(
             vm_id: string;
             native_session_id: string;
             employee_instance_id: string;
+            lease_owner: string | null;
           }[]
         >`
-          select n.vm_id,n.native_session_id,n.employee_instance_id
+          select n.vm_id,n.native_session_id,n.employee_instance_id,v.lease_owner
           from allrice_d_entry_employee_sessions n
           join person_virtual_machines v on v.vm_id=n.vm_id
             and v.person_id=n.person_id and v.organization_id=n.organization_id
@@ -1192,7 +1193,7 @@ export function createIntakeMethods(
           where n.thread_id=${thread} and n.organization_id=${organizationId}
             and n.workspace_id=${workspaceId} and n.person_id=${actor.id}
             and n.parent_native_session_id is null and v.disk_retained and v.phase<>'deleted'
-            and v.lease_owner is null and not ${accountBrandMediaRoot(tx)}
+            and not ${accountBrandMediaRoot(tx)}
           for share of v`;
         if (
           !root ||
@@ -1201,6 +1202,8 @@ export function createIntakeMethods(
           ).length
         )
           return deny();
+        if (root.lease_owner !== null)
+          throw Error('D_ENTRY_TASK_VM_TRANSITION');
         await tx`insert into allrice_d_entry_task_quotas(person_id)
           values (${actor.id}) on conflict (person_id) do nothing`;
         if ((await lockQuota(tx, actor.id)) === null) return deny();

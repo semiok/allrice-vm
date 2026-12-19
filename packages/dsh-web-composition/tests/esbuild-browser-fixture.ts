@@ -5,7 +5,7 @@ import {
   type BuildResult,
   type Plugin,
 } from 'esbuild';
-import { dshClientSourceAliases } from '../../../apps/web/dsh-client-source-entries';
+import { dshClientSourceAliases } from '../../../apps/web/dsh-client-source-entries.js';
 
 const fromWeb = createRequire(
   new URL('../../../apps/web/package.json', import.meta.url),

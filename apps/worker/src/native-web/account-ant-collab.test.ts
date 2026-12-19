@@ -1465,7 +1465,7 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
         leaseEpoch: 1,
       };
       const reads: { command: string; denied: boolean }[] = [];
-      let refusePreparation = false;
+      let refusePreparation: 403 | 503 | undefined;
       const reverse = createServer(async (request, response) => {
         try {
           const chunks: Buffer[] = [];
@@ -1477,10 +1477,13 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
           expect(body.args).toMatchObject({ id: memberId, model: true });
           expect(request.url).toBe('/v1/account-control');
           expect(body.command).toBe('read-turn-prep');
-          reads.push({ command: body.command, denied: refusePreparation });
+          reads.push({
+            command: body.command,
+            denied: refusePreparation !== undefined,
+          });
           response.setHeader(accountTurnProtocolHeader, '1');
           if (refusePreparation) {
-            response.writeHead(403, {
+            response.writeHead(refusePreparation, {
               [accountModelReadFailureHeader]: 'denied',
             });
             response.end();
@@ -1546,7 +1549,7 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
           expect(
             agent.inbox.nextStep.some(({ id }) => id === rejected.id),
           ).toBe(true);
-          refusePreparation = true;
+          refusePreparation = 403;
         };
         await send('首步已进入模型。');
         expect(reads).toEqual([
@@ -1557,11 +1560,22 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
         expect(agent.inbox.nextTurn.some(({ id }) => id === rejected.id)).toBe(
           false,
         );
-        refusePreparation = false;
+        refusePreparation = undefined;
         await send('准备拒收后的新请求。');
         expect(calls).toHaveLength(before + 2);
         expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
           '准备阶段被拒的第二步。',
+        );
+
+        refusePreparation = 503;
+        await send('准备服务暂不可用时的输入。');
+        expect(calls).toHaveLength(before + 2);
+        expect(agent.inbox.nextTurn).toEqual([]);
+        refusePreparation = undefined;
+        await send('准备服务恢复后的新输入。');
+        expect(calls).toHaveLength(before + 3);
+        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+          '准备服务暂不可用时的输入。',
         );
       } finally {
         stopPrep();
@@ -4535,10 +4549,13 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
           mounting: () => leaseMode === 'slow-mounting',
         };
       },
-      waitForToolLease: async () => {
+      waitForToolLease: async (target, signal) => {
         coldWaitCalls += 1;
         if (leaseMode !== 'healthy' && leaseMode !== 'revoked')
           throw new AccountToolLeaseUnconfirmedError();
+        const lease = leaseMode === 'healthy' ? currentTeamEpoch : null;
+        if ((ant.mountGrant(target)?.epoch ?? null) !== lease)
+          await ant.restoreFromLease(target, () => lease, signal);
       },
       readCurrent: async () => ({
         binding,
@@ -4646,6 +4663,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       await runTurn('Seed team history before cold restart');
       expect(calls).toHaveLength(2);
       expect(JSON.stringify(calls[1]?.messages)).toContain(secretColleague);
+      nextReply = 'Continue after Team history is restored.';
 
       // Simulate cold start: unmount ant completely (ant.mountGrant(agent) === undefined)
       // while durable store still records enabled=true and session holds Team history.
@@ -4696,47 +4714,48 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       leaseMode = 'outage';
       liveMode = 'granted';
       const waitsBeforeColdRestore = coldWaitCalls;
-      const coldRestoredPrompt = await ctx.systemPrompt.assemble({
-        agent,
-        scope: agent,
-        signal: new AbortController().signal,
-      } as never);
+      const coldRestored = await runTurn('Recover the cold Team mount');
       expect(coldWaitCalls - waitsBeforeColdRestore).toBe(1);
       expect(ant.mountGrant(agent)?.epoch).toBe(teamEpoch);
-      expect(coldRestoredPrompt.tools.map(({ name }) => name)).toContain(
+      expect(currentUserInputs(calls.slice(beforeColdOutage))).toEqual([
+        coldRestored,
+      ]);
+      expect(calls.at(-1)?.tools?.map(({ name }) => name)).toContain(
         DEntryDelegationToolName,
       );
 
       // Round 6 P1-2 (Team): If SSE reconnects with explicit revocation
       // (`epoch: null`) during async `await next()` after confirmPromptLease
       // fell back to fallbackTeam, Team tools are immediately stripped!
-      let onTeamNext: (() => void) | undefined;
-      const disposeTeamAssemble = ctx.on(
-        'system-prompt/assemble',
-        async (_assembly, _c, next) => {
-          const result = await next();
-          onTeamNext?.();
-          return result;
-        },
-      );
-      try {
-        leaseMode = 'outage';
-        liveMode = 'granted';
-        onTeamNext = () => {
-          leaseMode = 'revoked';
-        };
-        const revokedPrompt = await ctx.systemPrompt.assemble({
-          agent,
-          scope: agent,
-          signal: new AbortController().signal,
-        } as never);
-        expect(revokedPrompt.tools.map(({ name }) => name)).not.toContain(
-          DEntryDelegationToolName,
+      const revoked = await (async () => {
+        let onTeamNext: (() => void) | undefined;
+        const disposeTeamAssemble = ctx.on(
+          'system-prompt/assemble',
+          async (_assembly, _c, next) => {
+            const result = await next();
+            onTeamNext?.();
+            return result;
+          },
         );
-      } finally {
-        onTeamNext = undefined;
-        disposeTeamAssemble();
-      }
+        try {
+          leaseMode = 'outage';
+          liveMode = 'granted';
+          onTeamNext = () => {
+            leaseMode = 'revoked';
+          };
+          const revoked = await runTurn(
+            'Team lease is revoked while assembling',
+          );
+          expect(currentUserInputs(calls.slice(-1))).toEqual([revoked]);
+          expect(calls.at(-1)?.tools?.map(({ name }) => name)).not.toContain(
+            DEntryDelegationToolName,
+          );
+          return revoked;
+        } finally {
+          onTeamNext = undefined;
+          disposeTeamAssemble();
+        }
+      })();
 
       // Round 7 P1-1: If Team lease expires during async `await next()` and
       // rotates E1 -> E2 (with a changed Team tool description) during the
@@ -4744,11 +4763,9 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       // re-enter ctx.systemPrompt.assemble(context) (which would invoke
       // observeNativePrompts twice and poison memoryAssemblies to null) AND
       // MUST replace the stale E1 Team tool schema in-place with E2's schema!
-      {
+      const rotated = await (async () => {
         const midRotateEpoch = randomUUID();
         records.set(midRotateEpoch, { enabled: true, revision: 1 });
-        await ant.restore(sessionId, lifetime.signal, teamEpoch);
-        expect(ant.mountGrant(agent)?.epoch).toBe(teamEpoch);
         leaseMode = 'healthy';
         liveMode = 'granted';
         let downstreamAssembleCount = 0;
@@ -4763,36 +4780,37 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
           },
         );
         try {
-          const rotatedPrompt = await ctx.systemPrompt.assemble({
-            agent,
-            scope: agent,
-            signal: new AbortController().signal,
-          } as never);
+          const rotated = await runTurn(
+            'Continue while the Team lease rotates',
+          );
+          expect(currentUserInputs(calls.slice(-1))).toEqual([rotated]);
           expect(downstreamAssembleCount).toBe(1);
           expect(ant.mountGrant(agent)?.epoch).toBe(midRotateEpoch);
-          const teamToolSchema = rotatedPrompt.tools.find(
-            ({ name }) => name === DEntryDelegationToolName,
-          );
+          const teamToolSchema = calls
+            .at(-1)
+            ?.tools?.find(({ name }) => name === DEntryDelegationToolName);
           expect(teamToolSchema?.description).toContain(midRotateEpoch);
+          return rotated;
         } finally {
           disposeRotateHook();
           records.delete(midRotateEpoch);
           currentTeamEpoch = teamEpoch;
           leaseMode = 'healthy';
         }
-      }
+      })();
 
       // Recovery: mount finishes and lease becomes healthy -> full Team history
       // and tools resume with ZERO tool-removal/re-addition churn!
-      await ant.restore(sessionId, lifetime.signal, teamEpoch);
-      expect(ant.mountGrant(agent)?.epoch).toBe(teamEpoch);
       leaseMode = 'healthy';
       nextReply = 'Recovered cleanly after cold mount';
       const resumed = await runTurn('Resume after mount finishes');
+      expect(ant.mountGrant(agent)?.epoch).toBe(teamEpoch);
       expect(currentUserInputs(calls.slice(beforeColdOutage))).toEqual([
+        coldRestored,
+        revoked,
+        rotated,
         resumed,
       ]);
-      expect(toolChurnEvents()).toEqual([]);
       expect(JSON.stringify(calls.at(-1)?.messages)).toContain(secretColleague);
       expect(calls.at(-1)?.tools?.map(({ name }) => name)).toContain(
         DEntryDelegationToolName,

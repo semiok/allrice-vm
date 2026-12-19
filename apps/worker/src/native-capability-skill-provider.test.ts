@@ -1,3 +1,4 @@
+import { loadFixtureToolRuntime } from '../test/native-tool-call.fixture.js';
 import { randomUUID } from 'node:crypto';
 import { setImmediate } from 'node:timers/promises';
 import type {
@@ -15,8 +16,6 @@ import SkillRegistry, {
   isModelInvocable,
   isUserInvocable,
 } from '@deepseek-ai/dsh-skill';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import Tools from '@deepseek-ai/dsh-tools';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   installPrincipalSkillProvider,
@@ -133,10 +132,9 @@ afterEach(async () => {
 it('keeps complete native Skill catalogs inside the exact authenticated discovery turn', async () => {
   const ctx = new Context();
   contexts.push(ctx);
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(Agents);
-  await ctx.plugin(Tools, {});
-  await ctx.plugin(SkillRegistry);
+  await loadFixtureToolRuntime(ctx);
+  await ctx.plugin(Agents).await();
+  await ctx.plugin(SkillRegistry).await();
   const abort = new AbortController();
   const identity = {
     organizationId: randomUUID(),

@@ -1377,46 +1377,80 @@ suite(
       const { pausedIds: priorPauses } =
         await deletion.loadTaskSnapshot(writer);
       const inputs: { c: NativeOnceControl; raw: NativeOnceTask }[] = [];
-      for (let i = 0; i < 10; i++) {
-        const session = await chat();
-        const runAt = new Date(Date.now() + 1_800_000).toISOString();
-        const created = await createOnceTask(f.context, session.id, {
-          clientRequestId: randomUUID(),
-          name: 'Bulk V2 fixture',
-          prompt: 'Never use this business content at the storage boundary.',
-          runAt,
-          timezone: 'UTC',
+      const size = 22;
+      const readCounts: number[] = [];
+      let reads = 0;
+      const reader = postgres(f.databaseUrl, {
+        max: 1,
+        debug: () => {
+          reads++;
+        },
+      });
+      try {
+        await reader`select 1`;
+        const countedStore = createNativeOnceV2SqlStore({
+          ...storeOptions,
+          db: reader,
+          decodeTask: codec.decodeControlTask,
         });
-        const [row] = await f.db<
-          { snapshot: { control: NativeOnceControl } }[]
-        >`
+        for (let i = 0; i < size; i++) {
+          const session = await chat();
+          const runAt = new Date(Date.now() + 1_800_000).toISOString();
+          const created = await createOnceTask(f.context, session.id, {
+            clientRequestId: randomUUID(),
+            name: 'Bulk V2 fixture',
+            prompt: 'Never use this business content at the storage boundary.',
+            runAt,
+            timezone: 'UTC',
+          });
+          const [row] = await f.db<
+            { snapshot: { control: NativeOnceControl } }[]
+          >`
           select snapshot from allrice_native_once_controls where automation_id=${created.id}`;
-        const c = row!.snapshot.control;
-        await mutate({ kind: 'session_initializing', controlId: c.controlId });
-        await mutate({ kind: 'session_ready', controlId: c.controlId });
-        const id = randomUUID();
-        const raw: NativeOnceTask = {
-          record: {
-            id,
-            kind: 'at',
-            title: 'AllRice once control',
-            prompt:
-              'Synthetic schedule control only. Never execute business work.',
-            scheduledAt: runAt,
-          },
-          sessionId: c.controlSessionId,
-          status: 'active',
-        };
-        await mutate({ kind: 'put_task', controlId: c.controlId, task: raw });
-        await mutate({
-          kind: 'confirm_command',
-          controlId: c.controlId,
-          commandId: c.command.id,
-          nativeTaskId: id,
-        });
-        if (i < 9) await cancelOnceTask(f.context, session.id, created.id);
-        inputs.push({ c, raw });
+          const c = row!.snapshot.control;
+          await mutate({
+            kind: 'session_initializing',
+            controlId: c.controlId,
+          });
+          await mutate({ kind: 'session_ready', controlId: c.controlId });
+          const id = randomUUID();
+          const raw: NativeOnceTask = {
+            record: {
+              id,
+              kind: 'at',
+              title: 'AllRice once control',
+              prompt:
+                'Synthetic schedule control only. Never execute business work.',
+              scheduledAt: runAt,
+            },
+            sessionId: c.controlSessionId,
+            status: 'active',
+          };
+          await mutate({ kind: 'put_task', controlId: c.controlId, task: raw });
+          await mutate({
+            kind: 'confirm_command',
+            controlId: c.controlId,
+            commandId: c.command.id,
+            nativeTaskId: id,
+          });
+          if (i < size - 1)
+            await cancelOnceTask(f.context, session.id, created.id);
+          inputs.push({ c, raw });
+          if (i === 0 || i === size - 1) {
+            reads = 0;
+            const { records } = await countedStore.loadTaskSnapshot(writer);
+            readCounts.push(reads);
+            for (const { raw } of inputs)
+              expect(records[raw.record.id]).toEqual(raw);
+          }
+        }
+      } finally {
+        await reader.end({ timeout: 5 });
       }
+      expect(readCounts).toHaveLength(2);
+      expect(readCounts[1]).toBe(readCounts[0]);
+      expect(readCounts[0]).toBeGreaterThan(0);
+      expect(readCounts[0]).toBeLessThanOrEqual(10);
       const snapshot = async () => f.db<
         { snapshot: { control: NativeOnceControl; task: unknown } }[]
       >`
@@ -1468,7 +1502,7 @@ suite(
             control.command.kind === 'delete',
         ),
       );
-      expect(allowed).toHaveLength(9);
+      expect(allowed).toHaveLength(size - 1);
       expect(await deletion.commitDeleteBatch(writer, batch)).toBe('rejected');
       expect(await deletion.readExactDeleteBatch(writer, batch)).toBe('absent');
       expect(await snapshot()).toEqual(before);
@@ -1567,7 +1601,7 @@ suite(
       const after = await snapshot();
       expect(
         after.filter(({ snapshot }) => snapshot.control.taskDeleted),
-      ).toHaveLength(9);
+      ).toHaveLength(size - 1);
       expect(await deletion.commitDeleteBatch(writer, sizes[1]!)).toBe(
         'committed',
       );

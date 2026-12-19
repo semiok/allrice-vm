@@ -260,9 +260,9 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       await bRow.waitFor();
       await composer(a.nativeSessionId).waitFor();
       // The native scheduled inbox starts B while A owns the open view.
-      await bRow.locator('svg' + dot('ongoing')).waitFor({ timeout: 15_000 });
+      await bRow.locator(dot('ongoing')).waitFor({ timeout: 15_000 });
       await send(a.nativeSessionId, '当前员工的工作');
-      await aRow.locator('svg' + dot('ongoing')).waitFor();
+      await aRow.locator(dot('ongoing')).waitFor();
       await bRow.locator(dot('ongoing')).waitFor();
       expect(await aClock.count()).toBe(0);
 
