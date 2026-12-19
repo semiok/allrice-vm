@@ -27,6 +27,7 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime, { type ToolExecutionInput } from '@deepseek-ai/dsh-tools';
+import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import LlmRuntime, {
   createAssistantMessage,
@@ -281,7 +282,8 @@ it.for(modelSyncOutcomes)('joins a lost %s model ACK', async (expected) => {
     await ctx.plugin(SessionData).await();
     await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
     let guarded!: ReturnType<typeof installAccountModelWriteFence>;
@@ -469,7 +471,8 @@ it.each([false, true])(
       await ctx.plugin(SessionData).await();
       await ctx.plugin(SessionProjectionRegistry).await();
       await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(ToolRuntime, {}).await();
+      await ctx.plugin(NativeTools).await();
       await ctx.plugin(LlmRuntime);
       await ctx.plugin(AgentLoop, {});
       const sessions = ctx.sessions;
@@ -647,7 +650,8 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
     await ctx.plugin(SessionData).await();
     await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     vi.spyOn(ctx.sessionProjections, 'stateOf').mockReturnValue(
       binding.preset.agentPreset,
     );
@@ -865,7 +869,8 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     await ctx.plugin(SessionData).await();
     await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     const services = {
       workspaceRegistry: { list: () => [] },
       agentPresets: {
@@ -1859,7 +1864,8 @@ async function verifyNativeRemoval(source: 'prompt' | 'delegation') {
     await ctx.plugin(SessionData).await();
     await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
     ctx.llm.registerAdapter(
@@ -2747,7 +2753,8 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
     await ctx.plugin(SessionData).await();
     await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     const services = {
       workspaceRegistry: { list: () => [] },
       agentPresets: { composedPreset: () => 'fixture' },
@@ -3056,7 +3063,8 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
     await ctx.plugin(SessionData).await();
     await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     vi.spyOn(ctx.sessionProjections, 'stateOf').mockReturnValue(
       binding.preset.agentPreset,
     );
@@ -3571,7 +3579,8 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
     await ctx.plugin(SessionData).await();
     await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     vi.spyOn(ctx.sessionProjections, 'stateOf').mockImplementation(((
       _session: unknown,
       key: string,

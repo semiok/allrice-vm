@@ -239,6 +239,7 @@ import ToolRuntime, {
   defineTool,
   type ToolDispatchExecution,
 } from '@deepseek-ai/dsh-tools';
+import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import {
   afterAll,
@@ -981,7 +982,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     await ctx.plugin(SessionData).await();
     await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
     await ctx.plugin(TypertRegistry);
@@ -4466,7 +4468,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await ctx.plugin(SessionData).await();
         await ctx.plugin(SessionProjectionRegistry).await();
         await ctx.plugin(SystemPrompt, {});
-        await ctx.plugin(ToolRuntime, {});
+        await ctx.plugin(ToolRuntime, {}).await();
+        await ctx.plugin(NativeTools).await();
         await ctx.plugin(LlmRuntime);
         await ctx.plugin(AgentLoop, {});
         await ctx.plugin(RepeatToolReminder, {
@@ -21190,7 +21193,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await ctx.plugin(SessionData).await();
       await ctx.plugin(SessionProjectionRegistry).await();
       await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(ToolRuntime, {}).await();
+      await ctx.plugin(NativeTools).await();
       await ctx.plugin(LlmRuntime);
       await ctx.plugin(AgentLoop, {});
       ctx.provide('workingDirectory', {
@@ -22394,7 +22398,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await ctx.plugin(SessionData).await();
       await ctx.plugin(SessionProjectionRegistry).await();
       await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(ToolRuntime, {}).await();
+      await ctx.plugin(NativeTools).await();
       await ctx.plugin(LlmRuntime);
       await ctx.plugin(AgentLoop, {});
       await ctx.plugin(RepeatToolReminder, {
@@ -22665,7 +22670,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await ctx.plugin(SessionData).await();
       await ctx.plugin(SessionProjectionRegistry).await();
       await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(ToolRuntime, {}).await();
+      await ctx.plugin(NativeTools).await();
       await ctx.plugin(LlmRuntime);
       await ctx.plugin(AgentLoop, {});
       const history = installModelDisclosureHistory(ctx, z, {
@@ -25778,7 +25784,8 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       await ctx.plugin(SessionProjectionRegistry).await();
       await ctx.plugin(SkillRegistry, {});
       await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(ToolRuntime, {}).await();
+      await ctx.plugin(NativeTools).await();
       await ctx.plugin(LlmRuntime);
       await ctx.plugin(AgentLoop, {});
       const origStateOf = ctx.sessionProjections.stateOf.bind(

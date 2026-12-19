@@ -546,6 +546,7 @@ it.skipIf(!cli)(
     const selected = { sessionId: '', refs: [] as string[], offered: false };
     const witnesses = new Map<string, string>();
     const arrived = new Set<string>();
+    let lastToolResults: unknown[] = [];
     const server = createServer((request, response) => {
       void (async () => {
         const bytes: Buffer[] = [];
@@ -678,6 +679,9 @@ it.skipIf(!cli)(
           return;
         }
         expect(request.url).toBe('/v1/stream');
+        lastToolResults = (body.messages ?? []).filter(
+          ({ role }: { role: string }) => role === 'tool',
+        );
         const reference = String(
           request.headers['x-allrice-model-call-reference'],
         );
@@ -810,7 +814,10 @@ it.skipIf(!cli)(
       const previous = witnesses.size;
       await invoke(randomUUID());
       expect(witnesses.size - previous).toBe(requiredToolRefs.length);
-      expect(arrived.size).toBe(witnesses.size);
+      expect(
+        [...witnesses].filter(([id]) => !arrived.has(id)),
+        JSON.stringify({ requiredToolRefs, lastToolResults }),
+      ).toEqual([]);
     }
     expect(new Set(witnesses.values())).toEqual(new Set(testArguments.keys()));
     const transport = captured.at(-1)!;

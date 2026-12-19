@@ -39,6 +39,7 @@ import { pluginRecordOf, SessionStore } from '@deepseek-ai/dsh-session-store';
 import { SessionLogOffset } from '@deepseek-ai/dsh-session';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
+import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
@@ -298,7 +299,8 @@ async function startNativeMemberTurn(
   await ctx.plugin(SessionData).await();
   await ctx.plugin(SessionProjectionRegistry).await();
   await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(ToolRuntime, {});
+  await ctx.plugin(ToolRuntime, {}).await();
+  await ctx.plugin(NativeTools).await();
   await ctx.plugin(LlmRuntime);
   await ctx.plugin(AgentLoop, {});
   await ctx.plugin(TypertRegistry);

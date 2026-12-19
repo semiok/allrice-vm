@@ -74,6 +74,7 @@ import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
+import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import LlmRuntime, {
@@ -2055,7 +2056,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await ctx.plugin(SessionData).await();
       await ctx.plugin(SessionProjectionRegistry).await();
       await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(ToolRuntime, {}).await();
+      await ctx.plugin(NativeTools).await();
       await ctx.plugin(LlmRuntime);
       await ctx.plugin(SkillRegistry);
       await ctx.plugin(AgentLoop, {});

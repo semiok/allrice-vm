@@ -14,6 +14,7 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
+import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import { describe, expect, it, vi } from 'vitest';
 import { loadAccountEmployeeToolModules } from '../native-web/account-capabilities/registry.js';
 import { installAccountEmployeeTools } from '../native-web/account-employee-tool-guard.js';
@@ -328,7 +329,8 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
     await ctx.plugin(SystemPrompt, {});
     await ctx.plugin(SessionData).await();
     await ctx.plugin(SessionProjectionRegistry).await();
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
 
     const fsSpy = {
       lstat: vi.fn(async () => ({ type: 'file' })),
@@ -424,7 +426,8 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
       );
       const ctx = new Context();
       await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(ToolRuntime, {}).await();
+      await ctx.plugin(NativeTools).await();
       ctx.provide('sessionProjections', {
         register: () => () => {},
         stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),

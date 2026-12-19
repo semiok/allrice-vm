@@ -71,6 +71,7 @@ import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
+import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import { changeSubagentPlugin } from '@allrice/database/subagent-plugin';
 import { teamTaskPluginSettingKey } from '@allrice/database/team-task-plugin';
 import { readStageAAccountGuestFiles } from '../src/native-web/account-guest-artifacts.js';
@@ -2326,7 +2327,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await guestCtx.plugin(SessionData).await();
       await guestCtx.plugin(SessionProjectionRegistry).await();
       await guestCtx.plugin(SkillRegistry, {});
-      await guestCtx.plugin(ToolRuntime, {});
+      await guestCtx.plugin(ToolRuntime, {}).await();
+      await guestCtx.plugin(NativeTools).await();
       const guestServices = {
         workspaceRegistry: { list: () => [] },
         agentPresets: { composedPreset: () => 'fixture' },

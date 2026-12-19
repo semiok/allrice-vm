@@ -1,4 +1,7 @@
-import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../../test/native-tool-call.fixture.js';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer, IncomingMessage } from 'node:http';
@@ -10,9 +13,8 @@ import { composeEntries } from '@deepseek-ai/dsh-app-boot';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { Context } from '@deepseek-ai/cordis';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import * as NativeWebTools from '@deepseek-ai/dsh-tool-web';
-import Tools from '@deepseek-ai/dsh-tools';
+import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import Web from '@deepseek-ai/dsh-web';
 import {
   NativeWebGuestLaunchUnacknowledged,
@@ -554,12 +556,14 @@ it.each([false, true])(
       ctx.provide('agents', {
         list: () => [agent],
       } as Context['agents']);
-      await ctx.plugin(SystemPrompt);
-      await ctx.plugin(Tools);
-      await ctx.plugin(Web, {
-        searchProvider: 'deepseek-official',
-        fetchProvider: 'http',
-      });
+      await ctx.plugin(TypertRegistry).await();
+      await loadFixtureToolRuntime(ctx);
+      await ctx
+        .plugin(Web, {
+          searchProvider: 'deepseek-official',
+          fetchProvider: 'http',
+        })
+        .await();
       if (webSearchEnabled)
         ctx.web.registerSearchProvider({
           id: 'deepseek-official',
