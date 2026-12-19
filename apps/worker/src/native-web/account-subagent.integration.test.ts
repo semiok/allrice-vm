@@ -984,7 +984,12 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     }),
                   ];
                 } else if (phase.childCalls === 2) {
-                  expect(messages).toContain('热重装子级中继：4');
+                  try {
+                    expect(messages).toContain('热重装子级中继：4');
+                  } catch (cause) {
+                    error.reject(cause);
+                    throw cause;
+                  }
                   phase.childRelayed.resolve();
                   await waitForPromptFact(
                     phase.finishChild.promise,
@@ -1235,15 +1240,20 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     ];
                     break;
                   default:
-                    expect(phase.rootCalls).toBe(4);
-                    expect(messages).toContain('热重装子级完成：4');
-                    expect(messages).not.toContain('热重装子级中继：4');
-                    expect(messages).not.toContain(market.name);
-                    expect(
-                      vocationalTools.some(({ name }) =>
-                        schemas.includes(name),
-                      ),
-                    ).toBe(false);
+                    try {
+                      expect(phase.rootCalls).toBe(4);
+                      expect(messages).toContain('热重装子级完成：4');
+                      expect(messages).not.toContain('热重装子级中继：4');
+                      expect(messages).not.toContain(market.name);
+                      expect(
+                        vocationalTools.some(({ name }) =>
+                          schemas.includes(name),
+                        ),
+                      ).toBe(false);
+                    } catch (cause) {
+                      error.reject(cause);
+                      throw cause;
+                    }
                     chunks = [
                       { type: 'text-delta', index: 0, text: restoredReply },
                     ];
