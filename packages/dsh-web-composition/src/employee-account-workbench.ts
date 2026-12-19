@@ -1464,6 +1464,9 @@ export function bindEmployeeAccountWorkbench(
         else Reflect.deleteProperty(sessions, 'retain');
       });
       function retireNativeTree(id: NativeId, root: AccountWorkbenchRoot) {
+        // A background withdrawal also requires a fresh Host selection
+        // receipt. A later directory publication alone cannot reopen it.
+        reauthorize.add(root.target.threadId);
         withdrawnRoots.set(id, root);
         const retained = new Set([
           ...nativeReferences.keys(),
@@ -1555,7 +1558,6 @@ export function bindEmployeeAccountWorkbench(
             SessionReference['sessionId'] | undefined;
           if (revoked && id) {
             keepalive.withdraw(revoked);
-            reauthorize.add(revoked.target.threadId);
             retireNativeTree(id, revoked);
           } else if (releaseKeepalive) keepalive.clear();
           clearSelected?.();
