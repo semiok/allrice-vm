@@ -3559,9 +3559,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         type: 'projection',
         sessionId: leaf,
         seq: sequence,
-        changes: [
-          { key: 'tokenUsage', val: { ...tokenUsage, outputTokens: 32 } },
-        ],
+        changes: Object.entries(
+          row(leaf, initial.nativeSessionId).projections.values,
+        ).map(([key, val]) => ({ key, val })),
       });
       await expect
         .poll(scheduleInvalidations)
