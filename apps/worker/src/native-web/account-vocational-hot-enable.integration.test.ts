@@ -3015,9 +3015,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ],
           },
           beforeTool,
-          upgradeGrantTimeout
-            ? [{ name: 'list_agents', args: { scope: 'children' } }]
-            : undefined,
+          // The RC.4 catalog accepts an empty object. Exercise the stale-grant
+          // refusal independently of the invalid-arguments history fence.
+          upgradeGrantTimeout ? [{ name: 'list_agents', args: {} }] : undefined,
         );
         expect(result?.isError).toBe(false);
         if (upgradeGrantTimeout)
