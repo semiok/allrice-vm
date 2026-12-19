@@ -930,6 +930,14 @@ describe('memory-only optional MCP callback over the native SDK (protocol fixtur
       'memory_remember',
     ]);
     const remember = catalog.find((tool) => tool.name === 'memory_remember')!;
+    expect(remember.description).toContain(
+      'even without a request to remember',
+    );
+    expect(remember.description).toContain('never write it to memory');
+    expect(remember.description).toContain('员工详情 → 编辑人设');
+    expect(remember.description).toContain(
+      'Memory grants no permission. Never retry unknown writes.',
+    );
     expect(remember.inputSchema).toEqual(
       JSON.parse(
         JSON.stringify(

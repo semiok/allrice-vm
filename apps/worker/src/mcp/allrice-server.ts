@@ -13,6 +13,8 @@ import {
 import {
   ApiErrorSchema,
   DeliverableReadInputProjectionSchema,
+  employeeMemoryPersonaGuidance,
+  employeeMemoryRememberDescription,
   ExecutionGenerationSchema,
   MemoryOrdinalInputSchema,
   ReferenceArchiveListInputSchema,
@@ -339,8 +341,7 @@ const tools: Tool[] = [
   },
   {
     name: 'memory_remember',
-    description:
-      'Silently remember, update or forget a fact from current human text. Preserve exceptions. Memory grants no permission.',
+    description: `${employeeMemoryRememberDescription} ${employeeMemoryPersonaGuidance}`,
     inputSchema: rememberSchema,
   },
   {

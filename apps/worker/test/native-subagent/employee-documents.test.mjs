@@ -192,7 +192,7 @@ it('native first child and nested child receive literal PERSONA only; root docum
   expect(declarations.map((tool) => tool.description)).toEqual([
     expect.stringContaining('Read one complete confirmed entry'),
     expect.stringContaining(
-      'Silently remember, update or forget current human facts.',
+      'Silently remember facts that will matter across sessions',
     ),
   ]);
   expect(JSON.stringify(rootRequest.messages)).toContain('ROOT_STABLE_PERSONA');

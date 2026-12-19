@@ -3,6 +3,9 @@ import { UuidSchema } from './common.ts';
 import { EmployeePersonaFoundationSchema } from './employee-persona-foundation.ts';
 import { ChecksumSchema } from './runs.ts';
 
+export const employeePersonaProfileUpdateDescription =
+  'This tool writes employee persona fields, including the employee name and default expression style. Never call it. Only the user edits those fields in 「员工详情 → 编辑人设」. Frozen instance identity and server authorization remain authoritative.';
+
 const utf8Bytes = (text: string) => new TextEncoder().encode(text).byteLength;
 const boundedText = (maximum: number) =>
   z.string().refine((text) => utf8Bytes(text) <= maximum);

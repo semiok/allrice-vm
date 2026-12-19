@@ -221,7 +221,12 @@ describe('Codex hosted search Tool Broker integration', () => {
     expect(
       riceToolDefinitionsForCapabilities(['storage:write']),
     ).toContainEqual(
-      expect.objectContaining({ name: 'workspace.memory.remember' }),
+      expect.objectContaining({
+        name: 'workspace.memory.remember',
+        description: expect.stringContaining(
+          'even without a request to remember',
+        ),
+      }),
     );
     expect(
       riceReadOnlyToolDefinitionsForPreview(['storage:write'], undefined),

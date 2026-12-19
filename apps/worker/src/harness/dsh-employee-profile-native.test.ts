@@ -8,9 +8,13 @@ import { riceToolDefinitions } from '../tool-broker/definitions.js';
 import { nativeBrokerRoundtrip } from './dsh-native-broker.fixture.js';
 
 it.each(['rice', 'custom', 'professional'] as const)(
-  'exposes a profile contract consistent with the frozen %s kernel through native DSH, without owner or authority inputs',
+  'sends consistent persona and memory guidance alongside the retained %s profile schema',
   async (identity) => {
     const personalName = identity !== 'professional';
+    const nativeTools = [
+      'workspace.employee.profile.update',
+      'workspace.memory.remember',
+    ];
     const snapshot = {
       schemaVersion: 2,
       employee: {
@@ -30,21 +34,17 @@ it.each(['rice', 'custom', 'professional'] as const)(
         profile: { name: 'Rice' },
       },
       capabilitySnapshot: {
-        bindings: { toolNames: ['workspace.employee.profile.update'] },
+        bindings: { toolNames: nativeTools },
       },
     } as unknown as Parameters<typeof employeeInstanceInstructions>[0];
     const systemPrompt = employeeInstanceInstructions(snapshot).join('\n');
-    if (personalName) {
-      expect(systemPrompt).toContain(
-        'save the personal display name or default expression style',
-      );
-      expect(systemPrompt).not.toContain('do not send name');
-    } else {
-      expect(systemPrompt).toContain(
-        'do not send name or edit business methods',
-      );
-      expect(systemPrompt).not.toContain('Your personal display name is');
-    }
+    expect(systemPrompt).toContain(
+      'Never call workspace_employee_profile_update.',
+    );
+    expect(systemPrompt).toContain('员工详情 → 编辑人设');
+    expect(systemPrompt).toContain(
+      'Use employee memory when available for durable preferences within the role.',
+    );
     const args = {
       expectedRevision: 1,
       ...(personalName ? { name: '小米' } : {}),
@@ -52,6 +52,7 @@ it.each(['rice', 'custom', 'professional'] as const)(
     };
     await nativeBrokerRoundtrip({
       systemPrompt,
+      nativeTools,
       canonicalName: 'workspace.employee.profile.update',
       wireName: 'workspace_employee_profile_update',
       args,
@@ -67,13 +68,12 @@ it.each(['rice', 'custom', 'professional'] as const)(
         // Inspect what the real DSH runtime sent to the loopback provider,
         // not a duplicate tool definition or just the kernel string.
         expect(tool.description).toContain(
-          "The owner's basic Rice instance and personal custom AI employee accept name and expressionStyle",
+          'the employee name and default expression style',
         );
+        expect(tool.description).toContain('Never call it.');
+        expect(tool.description).toContain('员工详情 → 编辑人设');
         expect(tool.description).toContain(
-          'professional general employees accept expressionStyle only',
-        );
-        expect(tool.description).toContain(
-          'server authorization authoritative',
+          'server authorization remain authoritative',
         );
         const properties = tool.parameters!.properties as Record<
           string,
@@ -83,20 +83,28 @@ it.each(['rice', 'custom', 'professional'] as const)(
           'basic Rice instance or personal custom AI employee',
         );
         expect(properties.name!.description).toContain(
-          'Never send name for a platform-provided professional general employee',
-        );
-        expect(properties.name!.description).toContain(
           'frozen instance identity and source',
         );
         const broker = riceToolDefinitions.find(
           (tool) => tool.name === 'workspace.employee.profile.update',
         )!;
-        expect(broker.description).toContain(
-          '本人基础 Rice 和本人定制员工允许 name、expressionStyle',
+        expect(broker.description).toBe(tool.description);
+      },
+      inspectRequests(requests) {
+        const first = requests[0]!;
+        expect(first.tools).toContainEqual(
+          expect.objectContaining({
+            function: expect.objectContaining({
+              name: 'workspace_memory_remember',
+              description: expect.stringContaining(
+                'even without a request to remember',
+              ),
+            }),
+          }),
         );
-        expect(broker.description).toContain(
-          '后台配发的专业通用员工只允许 expressionStyle',
-        );
+        const messages = JSON.stringify(first.messages);
+        expect(messages).toContain('Employee persona outranks memory.');
+        expect(messages).toContain('never write it to memory.');
       },
       onToolCall: async (call) => {
         expect(EmployeeProfileChatInputSchema.parse(call.arguments)).toEqual(
