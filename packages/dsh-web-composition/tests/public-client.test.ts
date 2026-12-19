@@ -215,6 +215,7 @@ it('keeps the installed sidebar frame free of panel action spacing and danger st
     remove: () => void;
   };
   const sheets: Style[] = [];
+  const profileClasses = new Set<string>();
   let factory:
     | ((require: (name: string) => unknown) => Record<string, unknown>)
     | undefined;
@@ -224,6 +225,12 @@ it('keeps the installed sidebar frame free of panel action spacing and danger st
       AbortController,
       AbortSignal,
       document: {
+        documentElement: {
+          classList: {
+            add: (name: string) => profileClasses.add(name),
+            remove: (name: string) => profileClasses.delete(name),
+          },
+        },
         createElement: (tag: string) => {
           if (tag === 'style')
             return { dataset: {}, textContent: '', remove: vi.fn() };
@@ -297,4 +304,5 @@ it('keeps the installed sidebar frame free of panel action spacing and danger st
     );
   for (const dispose of disposers) dispose();
   expect(sheets[0]!.remove).toHaveBeenCalledOnce();
+  expect(profileClasses.size).toBe(0);
 });

@@ -187,28 +187,19 @@ suite('installed AllRice native Web composition', () => {
         .first();
       if ((await questionProcess.getAttribute('aria-expanded')) === 'false')
         await questionProcess.click();
-      const questionStep = page.getByRole('button', {
-        name: '向用户提出了问题并已调用工具',
+      const reply = page.getByRole('group', {
+        name: '问题与回答',
         exact: true,
       });
-      if ((await questionStep.getAttribute('aria-expanded')) === 'false')
-        await questionStep.click();
-      // The fixture follows the standard preset's legacy ask-user tool. Its
-      // answered transcript opens inline; timed calls alone have View answers.
-      const questionRow = page.getByRole('button', { name: /^提问/ });
-      const questionExpanded = await questionRow.getAttribute('aria-expanded');
-      expect(
-        await page.getByText('1/1 已回答', { exact: true }).isVisible(),
-      ).toBe(true);
-      if (questionExpanded === 'false') await questionRow.click();
-      expect(
-        await page
-          .getByText('核对说明采用哪种格式？', { exact: true })
-          .isVisible(),
-      ).toBe(true);
-      expect(
-        await page.getByText('Markdown', { exact: true }).first().isVisible(),
-      ).toBe(true);
+      await reply.waitFor();
+      expect(await reply.getAttribute('data-reply-outcome')).toBe('answered');
+      const pair = reply.locator('dl > div').filter({
+        hasText: '核对说明采用哪种格式？',
+      });
+      expect(await pair.locator('dt').innerText()).toContain(
+        '核对说明采用哪种格式？',
+      );
+      expect(await pair.locator('dd').innerText()).toBe('Markdown');
       await page
         .getByRole('button', {
           name: new RegExp(`^在侧边栏预览 .*${deliveryName}$`),

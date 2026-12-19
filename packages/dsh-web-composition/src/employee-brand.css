@@ -62,6 +62,8 @@ html:has(> head > style[data-allrice-employee-sidebar])
   display: none;
 }
 /* Employee session actions already have dedicated AllRice owners. */
-header[data-window-drag] button[data-context-menu-trigger] {
+.allrice-employee-profile
+  header[data-window-drag]
+  button[data-context-menu-trigger] {
   display: none;
 }

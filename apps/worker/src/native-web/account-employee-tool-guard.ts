@@ -30,11 +30,11 @@ import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
-import {
-  type AssistantMessage,
-  type GenerateOptions,
+import type {
+  AssistantMessage,
+  GenerateOptions,
   HarnessError,
-  type ToolSchema,
+  ToolSchema,
 } from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type {} from '@deepseek-ai/dsh-goal';
@@ -231,7 +231,7 @@ export function installAccountEmployeeToolGuard(
     current: AsyncLocalStorage<ShellAuthority>;
     lifetime: AbortSignal;
     skillLoads?: ReturnType<typeof installSkillLoadGuard>;
-    shellInputError?: typeof HarnessError;
+    toolInputError?: typeof HarnessError;
     writes?: AccountEmployeeWriteObservation;
     scheduleList?: ScheduleListFormat;
   } & AssemblyReads,
@@ -1815,7 +1815,7 @@ export function installAccountEmployeeToolGuard(
         const args = exec.arguments;
         if (
           shell &&
-          options.shellInputError &&
+          options.toolInputError &&
           args &&
           typeof args === 'object'
         ) {
@@ -1830,16 +1830,16 @@ export function installAccountEmployeeToolGuard(
               'sandboxMode',
               'stdoutMaxBytes',
             ].filter((field) => Object.hasOwn(args, field)),
-            options.shellInputError,
+            options.toolInputError,
           );
           if ('workdir' in args)
             normalizeShellWorkdir(
               binding.cwd,
               args.workdir,
-              options.shellInputError,
+              options.toolInputError,
             );
           if ('timeoutMs' in args)
-            assertShellTimeout(args.timeoutMs, options.shellInputError);
+            assertShellTimeout(args.timeoutMs, options.toolInputError);
         }
         if (
           subagent &&
@@ -1919,11 +1919,12 @@ export function installAccountEmployeeToolGuard(
             exec.arguments === null ||
             Array.isArray(exec.arguments) ||
             Object.keys(exec.arguments).length !== 0)
-        )
-          throw new HarnessError(
-            'list_agents accepts only an empty object',
-            'INVALID_ARGS',
-          );
+        ) {
+          const message = 'list_agents accepts only an empty object';
+          throw options.toolInputError
+            ? new options.toolInputError(message, 'INVALID_ARGS')
+            : Error(message);
+        }
         if (isScheduleMutation(exec.name)) {
           if (!keepsAccountScheduleTarget(exec.name, exec.arguments))
             throw Error(
@@ -3294,7 +3295,7 @@ export async function installAccountEmployeeTools(
     lifetime: input.lifetime,
     writes: input.writes,
     skillLoads,
-    shellInputError: input.modules.HarnessError,
+    toolInputError: input.modules.HarnessError,
     scheduleList: input.modules.scheduleList,
   });
   await ctx.plugin(

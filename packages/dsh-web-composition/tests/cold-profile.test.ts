@@ -185,8 +185,15 @@ async function coldProfile(nodeRenderer = false) {
   };
   const arrived: string[] = [];
   const styles = new Set<{ textContent: string }>();
+  const profileClasses = new Set<string>();
   // An explicit CSS-resource sink, not a DOM renderer or a native Client mount.
   const document = {
+    documentElement: {
+      classList: {
+        add: (name: string) => profileClasses.add(name),
+        remove: (name: string) => profileClasses.delete(name),
+      },
+    },
     createElement: (tag: string) => {
       // The real panel reader imports the browser HTML-entity decoder, whose
       // module initializer allocates one detached <i>. This registration proof
@@ -481,6 +488,7 @@ it('keeps one native settings shell and schedules while the real AllRice declara
   const scheduleSlot = 'sidebar.session.row.leading';
   const assertLive = () => {
     expect(styles.size).toBe(1);
+    expect(profileClasses.has('allrice-employee-profile')).toBe(true);
     expect(ctx.slots.entries('sidebar')).toHaveLength(1);
     expect(ctx.slots.entries('sidebar')[0]?.children).toEqual({
       'sidebar.settings': { kind: 'single', scope: 'root' },
@@ -529,6 +537,7 @@ it('keeps one native settings shell and schedules while the real AllRice declara
   const firstShell = shell();
   await sidebar.dispose();
   expect(styles.size).toBe(0);
+  expect(profileClasses.size).toBe(0);
   expect(ctx.slots.spec('sidebar.settings')).toBeUndefined();
   expect(ctx.slots.spec(scheduleSlot)).toBeUndefined();
   expect(ctx.slots.spec('settings.section')).toEqual({

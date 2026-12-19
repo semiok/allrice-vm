@@ -55,18 +55,21 @@
 
 /* SettingsRoot owns its modal and section navigation. Use its shortcut
  * surface and native nav landmarks instead of private CSS module names. */
-.workbenchAppearance
-  :global([data-shortcut-modal='settings'][role='dialog'][aria-modal='true']) {
+.workbenchAppearance :global([data-shortcut-modal='settings']) {
   --settings-gutter: var(--ar-space-6);
   box-sizing: border-box;
-  grid-template-columns: auto minmax(0, 1fr) auto;
-  grid-template-rows: auto minmax(0, 1fr);
-  grid-template-areas: 'title nav header' 'options options options';
   inline-size: min(640px, calc(100% - 2 * var(--settings-gutter)));
   max-inline-size: none;
   block-size: auto;
   max-block-size: calc(100dvh - 2 * var(--settings-gutter));
   border: 1px solid var(--ar-border);
+}
+
+.workbenchAppearance
+  :global([data-shortcut-modal='settings'][role='dialog'][aria-modal='true']) {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  grid-template-rows: auto minmax(0, 1fr);
+  grid-template-areas: 'title nav header' 'options options options';
 }
 
 .workbenchAppearance
