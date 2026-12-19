@@ -15,6 +15,7 @@ import { parse, parseDocument, stringify } from 'yaml';
 import {
   summarizeU4ModelTraffic,
   verifyU4CaptureBinding,
+  verifyU4CaptureResult,
   verifyU4ModelRequestCorrelation,
   verifyU4ModelTraffic,
 } from './dsh-upgrade-release-evidence.mjs';
@@ -1177,6 +1178,49 @@ it('binds the original runtime parts to one run and the exact source and install
   expect(() =>
     verifyU4CaptureBinding(capture, expected, [capture, unrelated]),
   ).toThrow('all capture parts must come from one runtime');
+});
+
+it('rejects a complete set of Profile files from a failed or unsafe capture', () => {
+  const inputs = { receipt: sha, network: sha, graph: sha };
+  const completed = { exitCode: 0, inputs };
+  const receipt = {
+    cUaAndRecommendationTools: 0,
+    recommendationAndCuaModules: [],
+    activeCuaOrRecommendationPlugins: [],
+    modelAcknowledged: true,
+    nativeReply: true,
+  };
+  const graph = {
+    capability: { knownClientModules: ['@deepseek-ai/dsh-llm'] },
+  };
+  const verify = (run = completed, raw = receipt, effective = graph) =>
+    verifyU4CaptureResult(
+      'ordinary-employee',
+      'candidate',
+      raw,
+      effective,
+      run,
+      inputs,
+    );
+  expect(() => verify()).not.toThrow();
+  expect(() => verify({ ...completed, exitCode: 1 })).toThrow(
+    'Profile capture did not finish successfully',
+  );
+  expect(() =>
+    verify({ ...completed, inputs: { ...inputs, graph: 'b'.repeat(64) } }),
+  ).toThrow('completed Profile capture files');
+  expect(() => verify(completed, { ...receipt, nativeReply: false })).toThrow(
+    'native model reply was not delivered',
+  );
+  expect(() =>
+    verify(completed, receipt, {
+      capability: {
+        knownClientModules: [
+          '@deepseek-ai/dsh-client-ui-plugin-recommendations',
+        ],
+      },
+    }),
+  ).toThrow('forbidden module in effective client graph');
 });
 
 it('matches repeated requests by observation group without leaving unmatched records', () => {

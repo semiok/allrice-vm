@@ -471,6 +471,7 @@ export function bindEmployeeAccountWorkbench(
         releasePending?: () => void;
       };
       let draft: DraftOwner | undefined;
+      let draftClosingForSelection: DraftOwner | undefined;
       const retainedDrafts = new Map<string, DraftOwner>();
       const draftKey = (owner: DraftOwner) => {
         const { workspaceId, employeeInstanceId } = owner.view.scope;
@@ -1979,7 +1980,18 @@ export function bindEmployeeAccountWorkbench(
         if (active.aborted || caller?.aborted) return;
         const localDraft = options.localDraft;
         if (localDraft && draft !== localDraft) return;
-        if (!localDraft) suspendDraft();
+        if (!localDraft && draft) {
+          const closing = draft;
+          draftClosingForSelection = closing;
+          // Closing the draft publishes synchronously. Keep its retained root
+          // out of Team until the selection has installed its read fence.
+          queueMicrotask(() => {
+            if (draftClosingForSelection !== closing) return;
+            draftClosingForSelection = undefined;
+            notify();
+          });
+          suspendDraft();
+        }
         if (
           create &&
           !options.draft &&
@@ -3112,7 +3124,10 @@ export function bindEmployeeAccountWorkbench(
           retainTeamHistory: port.retainTeamHistory,
           readDelegationTeam: port.readDelegationTeam,
           readTeamAccess: port.readTeamAccess,
-          getFocusedRoot: () => (!draft && activeRoot() ? selected : null),
+          getFocusedRoot: () =>
+            !draft && !draftClosingForSelection && activeRoot()
+              ? selected
+              : null,
           getNativeSessionId: nativeSelection.selected,
           bindNavigation(team) {
             teamNavigation = team;

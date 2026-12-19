@@ -3,12 +3,15 @@ import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { readFile, realpath } from 'node:fs/promises';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import {
   digestCaptureFile as digest,
+  readU4ReleasedWebStage,
   u4BaselineHead as baselineHead,
   u4ProfileArtifactIdentity,
   u4ProfileInstallation,
   u4SourceIdentity,
+  u4WebStageIdentity,
   verifyU4WorkerStage,
 } from './dsh-upgrade-capture-identity.mjs';
 import { source as guestSource } from './person-vm-image/verify.mjs';
@@ -32,6 +35,8 @@ const profileNames = [
   'web-client',
   'worker',
 ];
+const webRole = (profile) =>
+  ['web-client', 'ordinary-employee', 'guest', 'person-vm'].includes(profile);
 const nativeModelHeader = (name) =>
   name.startsWith('x-') || name === 'authorization';
 const u4ModelPurposes = new Set([
@@ -41,6 +46,8 @@ const u4ModelPurposes = new Set([
 ]);
 const compare = (left, right, message) =>
   assert.deepEqual(left, right, message);
+const forbiddenProfileModule =
+  /(?:^|[/:_-])(?:cua|computer-use|app-cast|frame-forwarding|action-cards|plugin-recommendations|creation-recommendations|entry-customization|plugin-package-inventory-deepseek)(?:$|[/:_-])/u;
 
 export function summarizeU4ModelTraffic(profile, requests) {
   const groups = new Map();
@@ -177,6 +184,68 @@ export function verifyU4CaptureBinding(capture, expected, companions) {
     compare(part, capture, 'all capture parts must come from one runtime');
 }
 
+export function verifyU4CaptureResult(
+  profile,
+  side,
+  receipt,
+  graph,
+  result,
+  inputs,
+) {
+  assert.equal(
+    result.exitCode,
+    0,
+    'Profile capture did not finish successfully',
+  );
+  compare(result.inputs, inputs, 'completed Profile capture files');
+  if (profile === 'upstream-default') return;
+  if (graph) {
+    assert.equal(
+      receipt.cUaAndRecommendationTools,
+      0,
+      'forbidden tool in Profile',
+    );
+    compare(
+      receipt.recommendationAndCuaModules,
+      [],
+      'forbidden observed client module',
+    );
+    assert(
+      graph.capability.knownClientModules.every(
+        (id) => !forbiddenProfileModule.test(id),
+      ),
+      'forbidden module in effective client graph',
+    );
+    assert(
+      receipt.activeCuaOrRecommendationPlugins.every(
+        (id) =>
+          side === 'reference' && id === 'plugin-package-inventory-deepseek',
+      ),
+      'forbidden active Profile plugin',
+    );
+    if (profile === 'ordinary-employee') {
+      assert.equal(
+        receipt.modelAcknowledged,
+        true,
+        'native prompt was not accepted',
+      );
+      assert.equal(
+        receipt.nativeReply,
+        true,
+        'native model reply was not delivered',
+      );
+    }
+  } else {
+    assert.equal(
+      receipt.checks.nativeReply,
+      true,
+      'native model reply was not delivered',
+    );
+    compare(receipt.checks.activeDenied, [], 'forbidden active Profile plugin');
+    compare(receipt.checks.toolsDenied, [], 'forbidden tool in Profile');
+  }
+}
+
 export async function verifyU4ReleaseEvidence({
   releaseEvidence,
   root,
@@ -195,7 +264,7 @@ export async function verifyU4ReleaseEvidence({
     execFileSync('git', ['-C', workspace, ...args], { encoding: 'utf8' });
   assert.equal(git('status', '--porcelain'), '', 'candidate must be clean');
   const manifest = await readJson(resolve(releaseEvidence));
-  assert.equal(manifest.schemaVersion, 2, 'release evidence version');
+  assert.equal(manifest.schemaVersion, 3, 'release evidence version');
   compare(
     [manifest.head, manifest.tree, manifest.base],
     [
@@ -273,6 +342,9 @@ export async function verifyU4ReleaseEvidence({
     );
     loadedArtifacts[name] = await readBoundFile(manifest.artifacts[name]);
   }
+  loadedArtifacts['account-web'] = await readBoundFile(
+    manifest.artifacts['account-web'],
+  );
   const build = await readJson(await readBoundFile(manifest.hostBuild));
   const candidateSource = u4SourceIdentity(workspace);
   compare(build.source, candidateSource, 'host build source identity');
@@ -301,20 +373,6 @@ export async function verifyU4ReleaseEvidence({
   );
   const workerStage = await verifyU4WorkerStage(workspace);
   compare(build.workerStage, workerStage, 'production Worker staging receipt');
-  const principal = await readJson(loadedArtifacts.principal);
-  const web = await readJson(loadedArtifacts['web-client']);
-  for (const [manifestPath, description] of [
-    [loadedArtifacts.principal, principal],
-    [loadedArtifacts['web-client'], web],
-  ]) {
-    const directory = dirname(manifestPath);
-    assert(description.files?.length, 'released artifact members');
-    for (const file of description.files)
-      await readBoundFile({
-        path: relative(workspace, resolve(directory, file.path)),
-        sha256: file.sha256,
-      });
-  }
   const vm = await readJson(await readBoundFile(manifest.sealedVm));
   compare(
     [vm.source.artifactSha256, vm.disk.sha256],
@@ -332,24 +390,50 @@ export async function verifyU4ReleaseEvidence({
       sha256,
     });
   }
-  compare(
-    [principal.dshVersion, web.nativeRelease.version, vm.source.dshVersion],
-    [versions[1], versions[1], versions[1]],
-    'actual released artifact versions',
+  const { accountNativeProfileRestrictions } = await import(
+    pathToFileURL(
+      resolve(
+        workspace,
+        'packages/contracts/dist/d-entry-account-workbench.js',
+      ),
+    ).href
   );
-  assert.equal(
-    web.source.head,
-    candidateSource.head,
-    'employee Web capture source',
-  );
-  assert.equal(web.source.dirty, false, 'employee Web capture worktree');
-  assert.equal(
-    web.profileRuntime.platform,
-    'linux/arm64',
-    'employee Web capture platform',
-  );
-  assert.equal(web.profileRuntime.diskSha256, runtime['person-vm'].sha256);
-  assert.equal(web.profileRuntime.candidateSha256, manifest.sealedVm.sha256);
+  const webStages = new Map();
+  for (const role of ['web-client', 'account-web']) {
+    const artifactPath = loadedArtifacts[role];
+    const web = await readJson(artifactPath);
+    const directory = dirname(artifactPath);
+    compare(
+      web.profileRestrictions ?? [],
+      role === 'account-web' ? accountNativeProfileRestrictions : [],
+      'released Web Profile restrictions',
+    );
+    compare(
+      [web.source.head, web.source.dirty, web.nativeRelease.version],
+      [candidateSource.head, false, versions[1]],
+      'released Web source and version',
+    );
+    compare(
+      [
+        web.profileRuntime.platform,
+        web.profileRuntime.diskSha256,
+        web.profileRuntime.candidateSha256,
+      ],
+      ['linux/arm64', runtime['person-vm'].sha256, manifest.sealedVm.sha256],
+      'released Web ran on the sealed Linux Guest',
+    );
+    assert(web.files?.length, 'released Web artifact members');
+    for (const file of web.files)
+      await readBoundFile({
+        path: relative(workspace, resolve(directory, file.path)),
+        sha256: file.sha256,
+      });
+    const { files, principal } = await readU4ReleasedWebStage(workspace, {
+      directory,
+      manifestSha256: manifest.artifacts[role].sha256,
+    });
+    webStages.set(role, u4WebStageIdentity(files, principal));
+  }
   const sources = [u4SourceIdentity(workspace, baselineHead), candidateSource];
   const installations = [root, workspace];
   const artifactSha256 = Object.fromEntries(
@@ -369,15 +453,23 @@ export async function verifyU4ReleaseEvidence({
     );
     for (const profile of profileNames) {
       const item = entries[profile];
-      const [receiptPath, networkPath, graphPath] = await Promise.all([
-        readBoundFile(item.receipt),
-        readBoundFile(item.network),
-        item.graph && readBoundFile(item.graph),
-      ]);
-      const [receipt, network, graph] = await Promise.all([
+      assert.equal(
+        Boolean(item.graph),
+        webRole(profile) || profile === 'upstream-default',
+        'required original Profile graph',
+      );
+      const [receiptPath, networkPath, graphPath, completionPath] =
+        await Promise.all([
+          readBoundFile(item.receipt),
+          readBoundFile(item.network),
+          item.graph && readBoundFile(item.graph),
+          readBoundFile(item.completion),
+        ]);
+      const [receipt, network, graph, completion] = await Promise.all([
         readJson(receiptPath),
         readJson(networkPath),
         graphPath && readJson(graphPath),
+        readJson(completionPath),
       ]);
       verifyU4CaptureBinding(
         receipt.capture,
@@ -394,8 +486,30 @@ export async function verifyU4ReleaseEvidence({
             profile,
           ),
         },
-        graph ? [network.capture, graph.capture] : [network.capture],
+        [
+          network.capture,
+          completion.capture,
+          ...(graph ? [graph.capture] : []),
+        ],
       );
+      verifyU4CaptureResult(profile, side, receipt, graph, completion, {
+        receipt: item.receipt.sha256,
+        network: item.network.sha256,
+        ...(graph && { graph: item.graph.sha256 }),
+      });
+      if (index === 1 && webRole(profile)) {
+        const role = profile === 'web-client' ? profile : 'account-web';
+        compare(
+          receipt.loadedWeb,
+          webStages.get(role),
+          'actual Profile and Principal staging',
+        );
+        assert.equal(
+          receipt.principalReady,
+          true,
+          'released Principal did not register its endpoints',
+        );
+      }
       assert(
         !runIds.has(receipt.capture.runId),
         'each Profile must have a fresh run identity',

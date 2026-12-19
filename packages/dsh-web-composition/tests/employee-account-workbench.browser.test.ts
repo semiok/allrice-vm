@@ -12584,8 +12584,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await coldPage.close();
           }
           phase = 'draft-zero-history-retire';
-          await navigateTo(createdUrl);
-          await createdEditor.waitFor();
+          const oldRootReads: string[] = [];
+          const recordOldRootRead = (request: PlaywrightRequest) => {
+            if (teamAccessSession(request) === offRoot.nativeSessionId)
+              oldRootReads.push(request.url());
+          };
+          page.on('request', recordOldRootRead);
+          try {
+            await navigateTo(createdUrl);
+            await createdEditor.waitFor();
+            expect(oldRootReads).toEqual([]);
+          } finally {
+            page.off('request', recordOldRootRead);
+          }
           // Record the retired document's shield before the normal navigation.
           const retirementPrefix = 'A8 account retirement ';
           await page.evaluate((prefix) => {

@@ -216,7 +216,11 @@ export function createAccountGuestTurnReader(
       (await readAccountTurnRefusal(response, z, model)) ??
       (model
         ? accountModelResponseError(response)
-        : Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE'))
+        : Error(
+            response.status >= 500
+              ? 'D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE'
+              : 'D_ENTRY_ACCOUNT_GUEST_REVOKED',
+          ))
     );
   }
 }

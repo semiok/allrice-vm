@@ -31,6 +31,8 @@ const workerBuildRoot = 'apps/worker/';
 const workerGuestLoader =
   workerBuildRoot + 'dist/native-web/account-guest-artifacts.js';
 const workerEntry = workerBuildRoot + 'dist/index.js';
+const workerWebLoader = workerBuildRoot + 'dist/d-entry/released-profile.js';
+const principalLoader = workerBuildRoot + 'dist/d-entry/principal-artifact.js';
 const workerProfile = (profile) =>
   ['allrice-restricted', 'technical-employee', 'worker'].includes(profile);
 
@@ -47,7 +49,12 @@ export async function u4WorkerStage(workspace, check = () => {}) {
   };
   const at = (path) => resolve(workspace, path);
   const claims = [];
-  for (const path of [workerGuestLoader, workerEntry])
+  for (const path of [
+    workerGuestLoader,
+    workerEntry,
+    workerWebLoader,
+    principalLoader,
+  ])
     claims.push(claim(at(path), await readFile(at(path), 'utf8')));
   const { readStageAAccountGuestFiles, readNativeOwnerModules } = await import(
     pathToFileURL(at(workerGuestLoader)).href
@@ -130,7 +137,12 @@ export function u4ReleaseProfileRoles(profile) {
   if (profile === 'upstream-default') return [];
   return workerProfile(profile)
     ? ['worker']
-    : ['principal', 'web-client', 'guest', 'person-vm'];
+    : [
+        'principal',
+        profile === 'web-client' ? 'web-client' : 'account-web',
+        'guest',
+        'person-vm',
+      ];
 }
 
 export function u4ProfileArtifactIdentity(profile, claims, stage) {
@@ -143,6 +155,28 @@ export function u4ProfileArtifactIdentity(profile, claims, stage) {
           .update(JSON.stringify(stage))
           .digest('hex'),
       }),
+  };
+}
+
+export async function readU4ReleasedWebStage(workspace, seal) {
+  const { readReleasedGuestProfile } = await import(
+    pathToFileURL(resolve(workspace, workerWebLoader)).href
+  );
+  const { readDEntryPrincipalHostArtifact } = await import(
+    pathToFileURL(resolve(workspace, principalLoader)).href
+  );
+  const [files, principal] = await Promise.all([
+    readReleasedGuestProfile(seal, globalThis.AbortSignal.timeout(15_000)),
+    readDEntryPrincipalHostArtifact(),
+  ]);
+  return { files, principal };
+}
+
+export function u4WebStageIdentity(files, principal) {
+  const sha256 = (data) => createHash('sha256').update(data).digest('hex');
+  return {
+    profileSha256: sha256(JSON.stringify(files)),
+    principalSha256: sha256(principal),
   };
 }
 
