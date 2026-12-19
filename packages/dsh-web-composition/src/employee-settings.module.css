@@ -55,8 +55,12 @@
 
 /* SettingsRoot owns its modal and section navigation. Use its shortcut
  * surface and native nav landmarks instead of private CSS module names. */
-.workbenchAppearance :global([data-shortcut-modal='settings']) {
+.workbenchAppearance
+  :global([role='presentation']:has(> [data-shortcut-modal='settings'])) {
   --settings-gutter: var(--ar-space-6);
+}
+
+.workbenchAppearance :global([data-shortcut-modal='settings']) {
   box-sizing: border-box;
   inline-size: min(640px, calc(100% - 2 * var(--settings-gutter)));
   max-inline-size: none;
@@ -152,11 +156,18 @@
   padding: 0 var(--settings-gutter) var(--settings-gutter);
 }
 
+@media (max-width: 767px) {
+  :global(html:not([data-windows-titlebar]):not([data-platform='darwin']))
+    .workbenchAppearance
+    :global([role='presentation']:has(> [data-shortcut-modal='settings'])) {
+    box-sizing: border-box;
+    padding-inline: var(--settings-gutter);
+  }
+}
+
 @media (max-width: 600px) {
   .workbenchAppearance
-    :global(
-      [data-shortcut-modal='settings'][role='dialog'][aria-modal='true']
-    ) {
+    :global([role='presentation']:has(> [data-shortcut-modal='settings'])) {
     --settings-gutter: var(--ar-space-4);
   }
 

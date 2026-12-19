@@ -288,7 +288,7 @@ async function coldProfile(nodeRenderer = false) {
       .filter(({ immediately, id }) => immediately && id !== modulesId)
       .map(({ id }) => system.prefetch(id)),
   );
-  return { entries, graph, system, arrived, styles };
+  return { entries, graph, system, arrived, styles, profileClasses };
 }
 
 it('composes the cold public profile and resolves actual General/layout/schedule module dependencies without ui-sidebar', async () => {
@@ -353,7 +353,7 @@ it('composes the cold public profile and resolves actual General/layout/schedule
 });
 
 it('keeps one native settings shell and schedules while the real AllRice declaration unloads and rebuilds', async () => {
-  const { system, styles } = await coldProfile(true);
+  const { system, styles, profileClasses } = await coldProfile(true);
   expect((await system.import('react')).useSyncExternalStore).toBe(
     React.useSyncExternalStore,
   );
