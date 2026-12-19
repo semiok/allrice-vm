@@ -88,7 +88,7 @@ it('returns the original manifest, graph, JavaScript and source-map bytes from o
 it('round-trips the larger source map emitted by the RC.4 profile batch', async () => {
   const { files, graph } = await seed();
   const map = files[1];
-  const bytes = Buffer.alloc(18_982_736, 0x61);
+  const bytes = Buffer.alloc(20_984_977, 0x61);
   map.bytes = bytes.length;
   map.sha256 = digest(bytes);
   await writeFile(join(source, map.path), bytes);
@@ -106,7 +106,7 @@ it('round-trips the larger source map emitted by the RC.4 profile batch', async 
 
 it.each([
   ['JavaScript member', 0, 16 * 1024 ** 2],
-  ['source map', 1, 20 * 1024 ** 2],
+  ['source map', 1, 21 * 1024 ** 2],
 ])(
   'rejects an oversized %s before creating the archive',
   async (_name, index, limit) => {

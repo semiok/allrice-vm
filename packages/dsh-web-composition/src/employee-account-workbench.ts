@@ -647,7 +647,7 @@ export function bindEmployeeAccountWorkbench(
                   ...(creatingThreadId && {
                     pendingThreadId: creatingThreadId,
                   }),
-                  onSelectSession(threadId) {
+                  onSelectSession(threadId, keepMobileSidebarOpen) {
                     if (threadId === creatingThreadId)
                       return Promise.resolve(false);
                     const thread = sessions.find(
@@ -658,6 +658,7 @@ export function bindEmployeeAccountWorkbench(
                         sessionEmployeeKey(thread),
                         threadId,
                         false,
+                        keepMobileSidebarOpen,
                       )?.then(Boolean);
                   },
                   onEmployeeNavigate(employeeInstanceId) {
@@ -683,6 +684,7 @@ export function bindEmployeeAccountWorkbench(
           employeeInstanceId: string,
           threadId: string | undefined,
           create: boolean,
+          keepMobileSidebarOpen?: () => boolean,
         ) {
           if (!workspace || port.getDirectory()?.workspace !== workspace)
             return;
@@ -694,6 +696,9 @@ export function bindEmployeeAccountWorkbench(
               threadId,
             },
             create,
+            'user',
+            undefined,
+            { keepMobileSidebarOpen },
           );
         }
       }
@@ -1761,6 +1766,7 @@ export function bindEmployeeAccountWorkbench(
           navigation: AbortSignal;
           accept(navigation: AbortSignal): void;
         },
+        keepMobileSidebarOpen?: () => boolean,
       ) {
         if (
           (source === 'plugin' || source === 'restore') &&
@@ -1814,7 +1820,17 @@ export function bindEmployeeAccountWorkbench(
             once: true,
           });
           try {
+            const reopenSidebar = keepMobileSidebarOpen?.();
             open();
+            // The layout closes the drawer on reveal. Honor an intervening
+            // open gesture while the admitted selection was still pending.
+            if (
+              reopenSidebar &&
+              current() &&
+              activeRoot() === root &&
+              native.layout.panelInfo.getSnapshot().activePanelId === null
+            )
+              native.layout.toggleSidebar();
           } finally {
             continuation?.navigation.removeEventListener('abort', transfer);
           }
@@ -1923,6 +1939,7 @@ export function bindEmployeeAccountWorkbench(
           localDraft?: DraftOwner;
           blank?: { phase: BlankCreationPhase | undefined };
           opening?: WorkbenchThreadOpening;
+          keepMobileSidebarOpen?: () => boolean;
         } = {},
       ): Promise<EmployeeAccountActiveRoot | null> | undefined {
         if (active.aborted || caller?.aborted) return;
@@ -2277,6 +2294,12 @@ export function bindEmployeeAccountWorkbench(
             };
             let reason: unknown;
             try {
+              const startupState =
+                attempt === 0 && currentStartup(root)
+                  ? native.sessions.binding(id)?.session.getSnapshot()
+                  : undefined;
+              if (startupState?.openState === 'error' && startupState.openError)
+                throw startupState.openError;
               markAccountRootTiming(root.signal, 'retainStart');
               reference = native.sessions.retain(id, {
                 source: 'allriceAccountOpening',
@@ -2417,6 +2440,7 @@ export function bindEmployeeAccountWorkbench(
               navigation && featureOpening
                 ? { navigation, accept: featureOpening.continueWith }
                 : undefined,
+              options.keepMobileSidebarOpen,
             );
             // Consume the grant even if the native catalog went back to pending.
             refreshed = false;

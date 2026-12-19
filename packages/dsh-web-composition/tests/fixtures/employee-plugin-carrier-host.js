@@ -30,6 +30,13 @@ class CarrierFixture extends LlmAdapter {
     return [{ provider, id: 'carrier-fixture', name: 'Carrier Fixture' }];
   }
 
+  async resolveModel(provider, model) {
+    return {
+      ...(await super.resolveModel(provider, model)),
+      context: { contextWindow: 128_000 },
+    };
+  }
+
   async *stream({ signal }) {
     await appendFile(new URL('turns', import.meta.url), 'start\n');
     const parts = [

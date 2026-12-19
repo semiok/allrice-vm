@@ -8,8 +8,8 @@ const magic = Buffer.from('allrice-profile-1\n');
 const headerBytes = magic.length + 4;
 const maxManifestBytes = 2 * 1024 ** 2;
 const maxScriptBytes = 16 * 1024 ** 2;
-// RC.4's combined browser source map is larger than a JavaScript member.
-const maxSourceMapBytes = 20 * 1024 ** 2;
+// The RC.4 account client's combined source map is slightly over 20 MiB.
+const maxSourceMapBytes = 21 * 1024 ** 2;
 const maxPayloadBytes = 128 * 1024 ** 2;
 const maxFiles = 512;
 export const profileArchiveBlockBytes = 1024;

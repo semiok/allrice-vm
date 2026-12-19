@@ -66,8 +66,16 @@ type PersonalCreation = Omit<
 
 /** Business projection and operations supplied by the authenticated AllRice owner. */
 export interface EmployeeSidebarSnapshot {
-  tree: Omit<Tree, 'collapsed' | 'onVisibleSessionsChange' | 'archive'> &
-    Required<Pick<Tree, 'onNewSession' | 'onEmployeeNavigate'>>;
+  tree: Omit<
+    Tree,
+    'collapsed' | 'onVisibleSessionsChange' | 'archive' | 'onSelectSession'
+  > &
+    Required<Pick<Tree, 'onNewSession' | 'onEmployeeNavigate'>> & {
+      onSelectSession(
+        id: string,
+        keepMobileSidebarOpen?: () => boolean,
+      ): void | Promise<boolean>;
+    };
   nativeSessionIds?: ReadonlyMap<string, SidebarNativeSessionId>;
   archive?: NonNullable<Frame['archive']>;
   employeeArchiveOpen?: boolean;
@@ -124,7 +132,9 @@ export function EmployeeSidebar({
   const [creating, setCreating] = useState(false);
   const [created, setCreated] = useState(false);
   const sidebarCollapsed = useRef(collapsed);
+  const sidebarRevision = useRef(0);
   useLayoutEffect(() => {
+    if (sidebarCollapsed.current !== collapsed) sidebarRevision.current++;
     sidebarCollapsed.current = collapsed;
   }, [collapsed]);
   useEffect(() => {
@@ -293,7 +303,14 @@ export function EmployeeSidebar({
                   snapshot.tree.onNewSession(id);
                 }}
                 onSelectSession={(id) => {
-                  const selection = snapshot.tree.onSelectSession(id);
+                  const revision = sidebarRevision.current;
+                  const selection = snapshot.tree.onSelectSession(
+                    id,
+                    () =>
+                      compactSnapshot() &&
+                      sidebarRevision.current !== revision &&
+                      !sidebarCollapsed.current,
+                  );
                   if (selection) return selection;
                   if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null)
                     closePanel();
