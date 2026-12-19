@@ -3247,7 +3247,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             kind: 'rrule';
             rrule: string;
             scheduledAt: string;
-            status: 'active';
+            status: 'active' | 'ended';
           }> = [];
           let emitNativeStatus:
             ((sessionId: string, running: boolean) => void) | undefined;
@@ -10913,6 +10913,78 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
           }
 
+          // Use a real tool result and Turn tail before testing catalog edits.
+          const turnRoot = directory.roots[0]!;
+          const turnTitle = '会话定时任务验收';
+          expect(
+            await guestRpc('session/prompt', {
+              request: {
+                sessionId: turnRoot.nativeSessionId,
+                requestId: randomUUID(),
+                mode: 'queue',
+                content: [
+                  { type: 'text', text: '在当前会话创建定时任务验收卡片' },
+                ],
+              },
+            }),
+          ).toEqual({ accepted: true });
+          const nativeTask = await vi.waitFor(
+            async () =>
+              z
+                .object({
+                  id: z.string(),
+                  target: z.object({
+                    kind: z.literal('session'),
+                    sessionId: z.string(),
+                  }),
+                  involvedSessionIds: z.array(z.string()),
+                  title: z.literal(turnTitle),
+                  prompt: z.string(),
+                  kind: z.literal('rrule'),
+                  rrule: z.string(),
+                  scheduledAt: z.string(),
+                  status: z.literal('active'),
+                })
+                .parse(
+                  JSON.parse(
+                    await readFile(
+                      join(host.root, 'fixture-plugin/schedule-turn-task.json'),
+                      'utf8',
+                    ),
+                  ),
+                ),
+            { timeout: 7000 },
+          );
+          expect(nativeTask.target.sessionId).toBe(turnRoot.nativeSessionId);
+          if (!emitScheduleChange)
+            throw Error('Missing native schedule stream');
+          try {
+            scheduledTasks = [nativeTask];
+            emitScheduleChange();
+            await expandComposerSidebar();
+            await clickSidebarSession(/产品策划.*个工作/, turnRoot.threadId);
+            await waitForFocusedRoot(turnRoot);
+            const card = page
+              .locator('[data-tool="schedule_create"]')
+              .filter({ hasText: turnTitle });
+            const detail = card.getByRole('button', {
+              name: '打开任务详情：' + turnTitle,
+            });
+            await detail.click();
+            const title = page.getByRole('textbox', { name: '自动化任务名称' });
+            await title.waitFor();
+            expect(await title.inputValue()).toBe(turnTitle);
+            await page.evaluate(() =>
+              window.__a6Observed!.closeForegroundTabs(),
+            );
+            await backToSaved();
+            await card.waitFor({ state: 'hidden' });
+            expect(await title.count()).toBe(0);
+          } finally {
+            scheduledTasks = [];
+            emitScheduleChange();
+          }
+
           // Revalidation keeps the selected task's native edit while another
           // task changes. A denial removes even the native validation draft.
           const taskA = '目录验收任务 A';
@@ -10928,8 +11000,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             scheduledAt: '2028-01-01T00:00:00.000Z',
             status: title === taskB ? 'ended' : 'active',
           }));
-          if (!emitScheduleChange)
-            throw Error('Missing native schedule stream');
           emitScheduleChange();
           const editedTask = page.getByRole('textbox', {
             name: '自动化任务名称',

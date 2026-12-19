@@ -168,21 +168,29 @@ export function apply(
         throw Error('Unexpected model address in workbench fixture');
       requests.push(employee);
       await publish('model-requests.json', requests);
-      if (
-        request.messages
-          .at(-1)
-          ?.content.some(
-            (part) =>
-              part.type === 'text' && part.text === '把这一项委派给同事',
-          )
-      ) {
-        if (!request.tools.some(({ name }) => name === toolName))
-          throw Error('Native tool is absent');
+      const lastMessage = request.messages.at(-1);
+      const hasText = (text) =>
+        lastMessage?.role === 'user' &&
+        lastMessage.content.some(
+          (part) => part.type === 'text' && part.text === text,
+        );
+      const schedule = hasText('在当前会话创建定时任务验收卡片');
+      if (schedule || hasText('把这一项委派给同事')) {
+        const name = schedule ? 'schedule_create' : toolName;
+        if (!request.tools.some((tool) => tool.name === name))
+          throw Error(`Native tool is absent: ${name}`);
         const call = {
           type: 'tool-call',
-          id: 'fixture-delegation-call',
-          name: toolName,
-          arguments: '{}',
+          id: schedule ? 'fixture-schedule-call' : 'fixture-delegation-call',
+          name,
+          arguments: schedule
+            ? JSON.stringify({
+                title: '会话定时任务验收',
+                prompt: '核对本周项目摘要',
+                rrule: 'DTSTART:20380101T000000Z\nRRULE:FREQ=DAILY;COUNT=1',
+                target: 'this_session',
+              })
+            : '{}',
         };
         yield { type: 'block-start', index: 0, blockType: 'tool-call' };
         yield {
@@ -197,11 +205,21 @@ export function apply(
         yield { type: 'finish', reason: { kind: 'tool-calls' } };
         return;
       }
+      const callId = lastMessage?.role === 'tool' && lastMessage.toolCallId;
       if (
-        request.messages.at(-1)?.role === 'tool' &&
-        request.messages.at(-1)?.toolCallId === 'fixture-delegation-call'
+        callId === 'fixture-delegation-call' ||
+        callId === 'fixture-schedule-call'
       ) {
-        const text = '同事已受理这项委派。';
+        if (callId === 'fixture-schedule-call') {
+          const { items } = await ctx.schedule.list({ sessionId });
+          const task = items.find(({ title }) => title === '会话定时任务验收');
+          if (!task) throw Error('The native schedule was not created');
+          await publish('schedule-turn-task.json', task);
+        }
+        const text =
+          callId === 'fixture-schedule-call'
+            ? '定时任务已建立。'
+            : '同事已受理这项委派。';
         yield { type: 'block-start', index: 0, blockType: 'text' };
         yield { type: 'text-delta', index: 0, text };
         yield { type: 'block-end', index: 0, block: { type: 'text', text } };

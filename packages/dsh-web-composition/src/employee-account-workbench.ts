@@ -2438,6 +2438,10 @@ export function bindEmployeeAccountWorkbench(
               row.sessionIds.some((id) => id === nativeSessionId),
           );
           if (member) markAccountRootTiming(root.signal, 'workspaceMemberSeen');
+          // The native startup restore waits for both catalogs. Join its
+          // binding before a failed follow can leave it to reopen history.
+          if (root === startupRoot && (!member || workspaces.phase !== 'ready'))
+            return 'pending';
           const id = native.sessions.list
             .getSnapshot()
             .ids.find((id) => id === nativeSessionId);
@@ -2669,11 +2673,6 @@ export function bindEmployeeAccountWorkbench(
             currentIntent() &&
             activeRoot();
           restoringComposer = Boolean(retained);
-          // Install the retry panel before releasing a failed startup open.
-          // RC.4 can otherwise remount the stock main view during the release
-          // and open the same failed history stream a second time.
-          if (recover && !localDraft && currentIntent())
-            native.layout.selectPanel(retryPanel);
           current.abort();
           if (retained) {
             const { workspaceId, employeeInstanceId, threadId } =
@@ -2700,6 +2699,8 @@ export function bindEmployeeAccountWorkbench(
               void confirmation.then(release, release);
             } else releaseComposer();
           }
+          if (recover && !localDraft && currentIntent())
+            native.layout.selectPanel(retryPanel);
           publish();
         };
         function waitForCatalog() {
