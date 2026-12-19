@@ -107,8 +107,16 @@ export function bindEmployeeTeamDisplay(
     historyGrant = false;
     publish();
   }
+  function ownsDisplay(owner: EmployeeAccountActiveRoot) {
+    return (
+      selected === owner &&
+      selection.getSnapshot() === owner &&
+      !owner.signal.aborted &&
+      !owner.root.signal.aborted
+    );
+  }
   async function load(owner: EmployeeAccountActiveRoot, retry = true) {
-    if (owner !== selected || owner.signal.aborted || reading) return;
+    if (reading || !ownsDisplay(owner)) return;
     window.clearTimeout(retryTimer);
     authority?.removeEventListener('abort', withdraw);
     authority = port.queryReadAuthority?.() ?? port.signal;
@@ -123,6 +131,7 @@ export function bindEmployeeTeamDisplay(
     const signal = AbortSignal.any([
       attempt.signal,
       owner.signal,
+      owner.root.signal,
       ...(authority ? [authority] : []),
     ]);
     try {
@@ -130,7 +139,7 @@ export function bindEmployeeTeamDisplay(
         owner,
         AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
       );
-      if (signal.aborted || selected !== owner) return;
+      if (signal.aborted || !ownsDisplay(owner)) return;
       historyGrant = granted;
       const confirmed = displayScope(owner);
       appearance =
@@ -138,7 +147,7 @@ export function bindEmployeeTeamDisplay(
           ? { scope: confirmed, signal: owner.root.signal }
           : undefined;
     } catch (error) {
-      if (signal.aborted || selected !== owner) return;
+      if (signal.aborted || !ownsDisplay(owner)) return;
       if (error instanceof DOMException && error.name === 'NotAllowedError') {
         historyGrant = false;
         appearance = undefined;

@@ -12227,7 +12227,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await page.unroute(teamRpcUrl, rejectStaleModel);
           await offRuntime.close();
           await waitForFocusedRoot(offRoot);
-          phase = 'draft-zero-history';
+          await expect
+            .poll(() =>
+              calls.some(
+                ({ method, status, wireOk, details }) =>
+                  method === 'allrice-delegation/access' &&
+                  status === 200 &&
+                  wireOk === true &&
+                  (details as { sessionId?: string } | undefined)?.sessionId ===
+                    offRoot.nativeSessionId,
+              ),
+            )
+            .toBe(true);
+          phase = 'draft-zero-history-roster';
           const zeroName = '新入职科研助理';
           const zero = await createEmployeeInstance(context, {
             expectedOwnerId: viewerId,
@@ -12251,16 +12263,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           // A roster update refreshes Team access on the current root.
           // Observe that exact authorized reply before opening the draft or
           // changing the shared fixture's authority from a second page.
-          const rosterTeam = page.waitForResponse(
-            (reply) =>
-              teamAccessSession(reply.request()) === offRoot.nativeSessionId,
-            { timeout: 15_000 },
-          );
+          const rosterTeam = page
+            .waitForRequest(
+              (request) =>
+                teamAccessSession(request) === offRoot.nativeSessionId,
+              { timeout: 15_000 },
+            )
+            .then((request) => request.response());
           void rosterTeam.catch(() => {});
           await publishFixtureDirectory!(browserDirectory());
           const rosterReply = await rosterTeam;
-          expect(rosterReply.status()).toBe(200);
-          expect(await rosterReply.json()).toMatchObject({
+          expect(rosterReply?.status()).toBe(200);
+          expect(await rosterReply?.json()).toMatchObject({
             result: { ok: true },
           });
           const zeroPlus = page.getByRole('button', {
@@ -12307,6 +12321,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
             });
           };
+          phase = 'draft-zero-history-open';
+          const draftTeamRequests: string[] = [];
+          const recordDraftTeamRead = (request: PlaywrightRequest) => {
+            const sessionId = teamAccessSession(request);
+            if (sessionId) draftTeamRequests.push(sessionId);
+          };
           await page.route(packRoute, fillPack);
           try {
             const catalogReply = page.waitForResponse((response) => {
@@ -12326,6 +12346,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               name: '正在加载工作台引导',
             });
             await skeleton.waitFor();
+            page.on('request', recordDraftTeamRead);
+            await page.evaluate(() => window.dispatchEvent(new Event('focus')));
             const before = (await newDraft.getByRole('textbox').boundingBox())!;
             const sendStyle = await newDraft
               .getByRole('button', { name: '发送消息' })
@@ -12379,11 +12401,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(
               await db`select employee_instance_id from allrice_d_entry_account_model_selections where employee_instance_id=${zero.id}`,
             ).toEqual([]);
+            expect(draftTeamRequests).toEqual([]);
           } finally {
+            page.off('request', recordDraftTeamRead);
             industryReply.resolve();
             await page.unroute(packRoute, fillPack);
           }
           // A cold zero-history draft opens without any Team directory.
+          phase = 'draft-zero-history-cold';
           const coldPage = await browser.newPage({
             viewport: originalViewport,
           });
@@ -12558,6 +12583,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           } finally {
             await coldPage.close();
           }
+          phase = 'draft-zero-history-retire';
           await navigateTo(createdUrl);
           await createdEditor.waitFor();
           // Record the retired document's shield before the normal navigation.
