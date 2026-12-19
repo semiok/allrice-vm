@@ -1,6 +1,9 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
 import { createRequire } from 'node:module';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import type {
   DEntryEmployeeSessionBinding,
@@ -13,14 +16,16 @@ import CommandRuntime, { parseCommand } from '@deepseek-ai/dsh-commands';
 import { GoalService } from '@deepseek-ai/dsh-goal';
 import { carrierKeyOf, createScope } from '@deepseek-ai/dsh-scope';
 import SessionStore from '@deepseek-ai/dsh-session-store';
-import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
+import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import { accountSystemPrompt } from '../src/native-web/account-system-prompt.js';
-import ToolRuntime from '@deepseek-ai/dsh-tools';
-import * as NativeToolRegistry from '@deepseek-ai/dsh-tool-registry-native';
-import { vi } from 'vitest';
-import { createFixtureSession } from './native-session.fixture.js';
+import { onTestFinished, vi } from 'vitest';
+import {
+  createFixtureSession,
+  provideFixtureSessionQuery,
+} from './native-session.fixture.js';
+import { loadFixtureToolRuntime } from './native-tool-call.fixture.js';
 import { installAccountEmployeeToolGuard } from '../src/native-web/account-employee-tool-guard.js';
 import {
   guardAccountGoalService,
@@ -34,26 +39,31 @@ export async function createAccountGoalGuestFixture(
   identity?: { scope: DEntryGoalScope; binding: DEntryEmployeeSessionBinding },
 ) {
   const ctx = new Context();
-  await ctx.plugin(SessionStore);
-  await ctx.plugin(SessionProjectionRegistry);
-  await ctx.plugin(AgentRegistry);
-  await ctx.plugin(CommandRuntime);
-  await ctx.plugin(guardAccountGoalService(GoalService));
-  if (withTools) {
-    await ctx.plugin(accountSystemPrompt(SystemPrompt), {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(NativeToolRegistry);
-  }
+  const root = await mkdtemp(join(tmpdir(), 'allrice-account-goal-'));
+  onTestFinished(async () => {
+    await ctx.fiber.dispose();
+    await rm(root, { recursive: true, force: true });
+  });
+  await ctx.plugin(JsonlPersistence, { root, compression: 'none' }).await();
+  await ctx.plugin(SessionData).await();
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(SessionProjectionRegistry).await();
+  await ctx.plugin(AgentRegistry).await();
+  await ctx.plugin(CommandRuntime).await();
+  await ctx.plugin(guardAccountGoalService(GoalService)).await();
+  if (withTools) await loadFixtureToolRuntime(ctx);
 
   const packages = createRequire(import.meta.url);
   const fromWebApp = createRequire(
     packages.resolve('@deepseek-ai/dsh-web-app/package.json'),
   );
-  await ctx.plugin(
-    await import(
-      pathToFileURL(fromWebApp.resolve('@deepseek-ai/dsh-command-goal')).href
-    ),
-  );
+  await ctx
+    .plugin(
+      await import(
+        pathToFileURL(fromWebApp.resolve('@deepseek-ai/dsh-command-goal')).href
+      ),
+    )
+    .await();
 
   const host = identity?.scope.host ?? {
     personId: randomUUID(),
@@ -98,6 +108,7 @@ export async function createAccountGoalGuestFixture(
       meta: { cwd: binding.cwd, agentPreset: preset },
     },
   );
+  provideFixtureSessionQuery(ctx);
   const lifecycle = { status: 'idle', wait: Promise.resolve() };
   const agent = {
     id: session.id,
@@ -110,35 +121,21 @@ export async function createAccountGoalGuestFixture(
     cancel: vi.fn(),
     whenIdle: () => lifecycle.wait,
   } as unknown as Agent;
-  const scopeContext = withTools
-    ? ctx.plugin({
-        inject: ['tools', 'goals', 'agents', 'sessionProjections'],
-        apply() {},
-      }).ctx
-    : ctx;
+  let scopeContext = ctx;
+  if (withTools) {
+    const tools = ctx.plugin({
+      inject: ['tools', 'goals', 'agents', 'sessionProjections'],
+      apply() {},
+    });
+    await tools.await();
+    scopeContext = tools.ctx;
+  }
   Object.assign(agent, { ctx: createScope(scopeContext, agent).ctx });
   const detachAgent = await ctx.agents.register(agent);
   ctx.provide('sessionController', {
     resolveAgent: async () => ({ agent }),
   } as unknown as Context['sessionController']);
 
-  let stored: readonly SessionEvent[] = [];
-  ctx.on('session/flush', (subject) => {
-    if (subject === session) stored = subject.snapshotEvents();
-  });
-  ctx.provide('sessionPersistence', {
-    async open() {
-      return {
-        header: {
-          ...session.header,
-          delegationDepth: session.header.delegationDepth ?? 0,
-        },
-        inheritedEventCount: session.inheritedEventCount,
-        read: async (from: number) => ({ events: stored.slice(from) }),
-        close: async () => {},
-      };
-    },
-  } as unknown as Context['sessionPersistence']);
   const signal = new AbortController().signal;
   const guest = installAccountGoalGuest(ctx, {
     host,
@@ -166,22 +163,24 @@ export async function createAccountGoalGuestFixture(
     ...overrides,
   });
   if (withTools) {
-    await ctx.plugin({
-      inject: ['tools'],
-      apply(scope) {
-        installAccountEmployeeToolGuard(scope, {
-          admitted: () => new Map(),
-          delegationDepthOf: () => 0,
-          goalDefinition: guest.toolDefinition,
-          async readCurrent(candidate) {
-            if (candidate !== agent) throw Error('foreign employee');
-            return { binding, revoked: signal };
-          },
-          current: new AsyncLocalStorage(),
-          lifetime: signal,
-        });
-      },
-    });
+    await ctx
+      .plugin({
+        inject: ['tools'],
+        apply(scope) {
+          installAccountEmployeeToolGuard(scope, {
+            admitted: () => new Map(),
+            delegationDepthOf: () => 0,
+            goalDefinition: guest.toolDefinition,
+            async readCurrent(candidate) {
+              if (candidate !== agent) throw Error('foreign employee');
+              return { binding, revoked: signal };
+            },
+            current: new AsyncLocalStorage(),
+            lifetime: signal,
+          });
+        },
+      })
+      .await();
   }
   const native = agentEvents(ctx, agent);
   return {

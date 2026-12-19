@@ -36,6 +36,7 @@ export async function collectProfileArtifacts({
   const { bootInjections } = await fromNative(
     '@deepseek-ai/dsh-client-modules',
   );
+  const { Peer } = await fromNative('@deepseek-ai/dsh-client-connection');
   const profileDir = join(dshHome, 'profiles/allrice-web');
   await mkdir(join(profileDir, 'node_modules/@allrice'), { recursive: true });
   const contribution = join(
@@ -160,7 +161,18 @@ export async function collectProfileArtifacts({
       picker[0].id !== '@deepseek-ai/dsh-client-ui-directory-picker-browse'
     )
       throw new Error('Unexpected employee directory picker');
-    const rows = web.collectIndexInjections();
+    // RC.4 computes index contributions per Peer. The isolated build only
+    // classifies them. Runtime authority is supplied at launch.
+    const buildPeer = new Peer(root, {
+      principal: { kind: 'owner' },
+      interactions: 'none',
+    });
+    let rows;
+    try {
+      rows = web.collectIndexInjections(buildPeer);
+    } finally {
+      await buildPeer.dispose();
+    }
     const moduleRows = new Set(
       bootInjections(graph).map((row) => JSON.stringify(row)),
     );

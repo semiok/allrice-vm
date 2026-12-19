@@ -8,6 +8,8 @@
 
 宿主多路由沿用同一适配条目。普通会话通过原生 `agent/request`，维护任务通过原生标题和压缩预设在准备请求前选路。宿主按组织、人和已核原生调用决定获批 provider/model，继续使用统一计量及撤权。宿主按模型能力启用 OpenAI 或 DeepSeek Responses 的托管 Search，公开 DSH 预设关闭独立 Search 并保留 Fetch。没有新增 Guest 帧或模型任务状态机。
 
+MET-309 将同一模型披露门卫适配到 RC.4。DSH 在异步提示词检查前固定 `ToolStep`，继续负责工具身份、系统消息和 Session 写入。账号 profile 在 `apps/worker/src/native-web/account-system-prompt.ts` 复用公开 `SystemPrompt` 服务，在组装结果中发布经过核权的声明。执行和模型发送仍各自检查当前授权。黄金回放覆盖团队返回、工具身份和撤权后的披露。上游提供可在声明提交前异步核权的公开接缝后，删除这一适配。
+
 DSH 不拥有 SaaS 当前本人/企业、受管VM instance/epoch、员工release、原生根/子会话与Run/call归属，也不证明每次HTTP retry/授权刷新或跨gateway的每人8路。AllRice在host-only上下文参数位置核现权；消息/header不能选择owner。宿主逐fetch记录实际响应及独立usage；redirect不跟随，缺usage为null；provider最终合成0不能成为计费。账本只单向输出既有RuntimeRunUsage，不添加价格、套餐、余额或第二个扣费权威。
 
 模型路由首批沿用此同一接缝。Worker 默认继续走 `openai-codex`。宿主显式配置 `ALLRICE_DSH_MODEL_PROVIDER=openai` 及 `ALLRICE_DSH_OPENAI_MODEL` 才用 OpenAI API Responses，`ALLRICE_OPENAI_API_KEY` 仅注入宿主私有进程环境，变更路由以重新装配宿主生效。仅 `ALLRICE_DSH_OPENAI_WEB_SEARCH_MODEL` 与该模型完全相同时，真人对话尝试在已授权的精确 Responses POST 追加托管 `web_search`。标题和压缩仍用当前路由的原生适配器，跳过搜索。Codex 沿用原路径。
@@ -371,10 +373,6 @@ Allrice 的公开事件不含原生推理正文，因此不伪造 ReasoningRow �
 - 271 自有跨进程现权 producer 复用原 identity/employee/settings 权威表，0251事务内 PG 通知仅提示当前 SQL 重核，先订阅后重核，真实 session expiry/通知断线 abort，close 等已排队复核。新增精确锁定 pg driver 的公开 notification/error/end 接缝；原 postgres.js listen 只公开重连回调，无法在断线时保守取消。无轮询/进程Map权威。
 - 数据面必须注入真实每请求 owner handle、完整原 envelope 和真实撤权 signal；未知 acquire/close 仍 finally finish，不能把 iterator.return/AbortSignal 当物理 fence。原生已结束/未知流的无效果 cancel/end 尾帧丢弃，不拆其他流；所有写 open 与非法 uplink 仍严格门卫。现树无273 transport/full resolver正式组合，未装配时503；controlReady 不是 editorReady/canSend。
 - 验证为原 cookie/共享 DB、同 listener HTTP/WS、严格 codec、跨 root、子会话写入、空闲取消及真实 close Promise 的受影响完整文件。替身只证明 consumer 调用，生产 PG/物理 fence、原生页面可发送与联合验收仍待真实组合，不声称通过。
-
-### `allrice-account-prompt-tool-declarations-v1`
-
-MET-309 的账号工具披露门卫。DSH RC.4 在异步提示词检查前固定 `ToolStep`，继续负责工具身份、系统消息和 Session 写入。账号 profile 通过公开 `SystemPrompt` 服务在组装结果中发布已经核权的声明。执行和模型发送仍各自检查当前授权。黄金回放覆盖团队返回、工具身份和撤权后的披露。上游提供可在声明提交前异步核权的公开接缝后，移除此适配。
 
 ### `allrice-person-vm-entry-admission-v1`
 

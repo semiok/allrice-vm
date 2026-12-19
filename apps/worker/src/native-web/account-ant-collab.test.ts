@@ -1,5 +1,8 @@
 import { provideFixtureSessionQuery } from '../../test/native-session.fixture.js';
-import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../../test/native-tool-call.fixture.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -37,19 +40,13 @@ import {
   type SessionSeq,
 } from '@deepseek-ai/dsh-session';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
-import SystemPrompt, {
-  joinContextSections,
-} from '@deepseek-ai/dsh-system-prompt';
+import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import { SubagentRunId } from '@deepseek-ai/dsh-subagent';
 import {
   GatewayLlmAdapter,
   type GatewayModelInput,
 } from '@allrice/model-gateway';
-import ToolRuntime, {
-  defineTool,
-  type ToolDefinition,
-} from '@deepseek-ai/dsh-tools';
+import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { TeamService, TeamTaskView } from '@deepseek-ai/dsh-agent-team';
 import Storage from '@deepseek-ai/dsh-storage';
@@ -224,6 +221,15 @@ it('isolates restored preferences, CAS and lost write acknowledgements by native
   }
 });
 
+async function loadAccountTeamLoop(ctx: Context, path: string) {
+  await ctx.plugin(jsonl, { root: path, compression: 'none' }).await();
+  await loadFixtureToolRuntime(ctx);
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(AgentRegistry).await();
+  await ctx.plugin(LlmRuntime).await();
+  await ctx.plugin(AgentLoop, {}).await();
+}
+
 function fixture(admittedTurns?: true) {
   const { ctx, control } = teamFixture(admittedTurns);
   return control(ctx);
@@ -231,9 +237,9 @@ function fixture(admittedTurns?: true) {
 
 function teamFixture(admittedTurns?: true) {
   const ctx = new Context();
-  const a = { id: 'lead-a' } as Agent;
-  const b = { id: 'lead-b' } as Agent;
-  const sibling = { id: 'lead-a-sibling' } as Agent;
+  const a = { id: 'lead-a', session: { header: {} } } as Agent;
+  const b = { id: 'lead-b', session: { header: {} } } as Agent;
+  const sibling = { id: 'lead-a-sibling', session: { header: {} } } as Agent;
   const live = new Set([a, b, sibling]);
   const views: TeamService[] = [];
   const scopes: Context[] = [];
@@ -542,9 +548,9 @@ describe('scoped native Ant Collaboration composition', () => {
       const [scope] = f.views;
       expect(scope!.isEnabled(f.a)).toBe(true);
       expect(scope!.isEnabled(f.b)).toBe(false);
-      await expect(
+      expect(() =>
         scope!.createTask(f.b, f.create, f.signals.create),
-      ).rejects.toThrow();
+      ).toThrow();
       await expect(
         f.service.executeTool(
           f.b,
@@ -573,9 +579,9 @@ describe('scoped native Ant Collaboration composition', () => {
       await expect(
         f.service.set(f.a.id, { enabled: false, revision: 1 }, f.epoch),
       ).resolves.toEqual({ enabled: false, revision: 2 });
-      await expect(
+      expect(() =>
         scope!.updateTask(f.a, f.update, f.signals.update),
-      ).rejects.toThrow();
+      ).toThrow();
       expect(f.updateTask).not.toHaveBeenCalled();
       expect(f.service.read(f.b.id)).toEqual({ enabled: false, revision: 0 });
     } finally {
@@ -717,9 +723,9 @@ describe('scoped native Ant Collaboration composition', () => {
       await expect(
         f.service.set(f.a.id, { enabled: false, revision: 0 }, f.epoch),
       ).rejects.toThrow();
-      await expect(
+      expect(() =>
         scope!.createTask({ ...f.a } as Agent, f.create, f.signals.create),
-      ).rejects.toThrow();
+      ).toThrow();
       f.byAgent.set(f.a, {});
       await expect(
         f.service.executeTool(
@@ -730,14 +736,14 @@ describe('scoped native Ant Collaboration composition', () => {
         ),
       ).rejects.toThrow();
       f.live.delete(f.a);
-      await expect(
+      expect(() =>
         scope!.updateTask(f.a, f.update, f.signals.update),
-      ).rejects.toThrow();
+      ).toThrow();
       f.live.add(f.a);
       f.generation.abort();
-      await expect(
+      expect(() =>
         scope!.updateTask(f.a, f.update, f.signals.update),
-      ).rejects.toThrow();
+      ).toThrow();
       expect(f.createTask).not.toHaveBeenCalled();
       expect(f.updateTask).not.toHaveBeenCalled();
     } finally {
@@ -814,9 +820,9 @@ describe('scoped native Ant Collaboration composition', () => {
         expect(f.service.read(f.a.id).enabled).toBe(false),
       );
       expect(joined).not.toHaveBeenCalled();
-      await expect(
+      expect(() =>
         f.views[0]!.updateTask(f.a, f.update, f.signals.update),
-      ).rejects.toThrow();
+      ).toThrow();
       resolve(f.task);
       await inFlight;
       await expect(off).resolves.toEqual({ enabled: false, revision: 2 });
@@ -995,41 +1001,33 @@ describe('scoped native Ant Collaboration composition', () => {
   });
 });
 
-it('revokes Team from a continuing rc.2 agent loop at the actual model request boundary', async () => {
+it('revokes Team from a continuing rc.4 agent loop at the actual model request boundary', async () => {
   const composition = createRequire(
     new URL(
       '../../../../packages/dsh-web-composition/package.json',
       import.meta.url,
     ),
   );
-  const dsh = createRequire(
-    composition.resolve('@deepseek-ai/dsh/package.json'),
+  const web = createRequire(
+    composition.resolve('@deepseek-ai/dsh-web-app/package.json'),
   );
   const teamTools = await import(
-    pathToFileURL(dsh.resolve('@deepseek-ai/dsh-experimental-tool-agent-team'))
-      .href
+    pathToFileURL(web.resolve('@deepseek-ai/dsh-tool-agent-team')).href
   );
   const ctx = new Context();
   const path = await mkdtemp(join(tmpdir(), 'allrice-account-team-loop-'));
   const lifetime = new AbortController();
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
+    await loadAccountTeamLoop(ctx, path);
+    provideFixtureSessionQuery(ctx);
     const memberId = SessionId(randomUUID());
     const listTasks = vi.fn(() => []);
+    ctx.provide('subagents', { rootOf: (agent: Agent) => agent });
     ctx.provide('agentTeams', {
       listTasks,
-      tryMembership: (agent: Agent) =>
-        agent.id === memberId
-          ? { root: agent, role: 'lead', name: 'lead' }
-          : undefined,
-    } as unknown as Context['agentTeams']);
+      isEnabled: (agent: Agent) => agent.id === memberId,
+      async setEnabled() {},
+    });
     const records = new Map<string, ReturnType<AntCollabStore['get']>>();
     const epoch = randomUUID();
     let grant: string | null = epoch;
@@ -1427,18 +1425,11 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
   );
   const lifetime = new AbortController();
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
+    await loadAccountTeamLoop(ctx, path);
     let omitToolResultCitations = false;
     if (leased) {
-      await ctx.plugin(TokenMeter);
-      await ctx.plugin(BasicCompaction);
+      await ctx.plugin(TokenMeter).await();
+      await ctx.plugin(BasicCompaction).await();
       provideFixtureSessionQuery(ctx, (events) =>
         events.map((event) =>
           omitToolResultCitations && event.type === 'tool/result'
@@ -1486,7 +1477,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
     const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
       toolContext = scope;
     });
-    await releaseToolContext;
+    await releaseToolContext.await();
     if (!toolContext) throw Error('Missing native scope for delegation tools');
     let hasColleague = false;
     let builtInEvidence: BuiltInDelegationEvidence | undefined;
@@ -3217,21 +3208,14 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
     preset: binding.preset,
   };
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
+    await loadAccountTeamLoop(ctx, path);
     provideFixtureSessionQuery(ctx);
 
     let toolContext: Context | undefined;
     const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
       toolContext = scope;
     });
-    await releaseToolContext;
+    await releaseToolContext.await();
     if (!toolContext) throw Error('Missing tool scope');
 
     type LiveMode = 'granted' | 'timeout' | 'revoked';
@@ -3763,21 +3747,14 @@ it('handles partial lease frames per capability, isolates concurrent coalesced w
     },
   };
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
+    await loadAccountTeamLoop(ctx, path);
     provideFixtureSessionQuery(ctx);
 
     let toolContext: Context | undefined;
     const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
       toolContext = scope;
     });
-    await releaseToolContext;
+    await releaseToolContext.await();
     if (!toolContext) throw Error('Missing tool scope');
 
     let teamLiveMode: 'granted' | 'timeout' = 'granted';
@@ -4213,21 +4190,14 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
     },
   };
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
+    await loadAccountTeamLoop(ctx, path);
     provideFixtureSessionQuery(ctx);
 
     let toolContext: Context | undefined;
     const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
       toolContext = scope;
     });
-    await releaseToolContext;
+    await releaseToolContext.await();
     if (!toolContext) throw Error('Missing tool scope');
 
     let currentTeamEpoch = teamEpoch;
@@ -4720,14 +4690,7 @@ it('waits for returnNotices on cold start instead of silently stripping ordinary
   // teamReturnNotice shape) + ordinary assistant reply with NO Team usage.
   const seedCtx = new Context();
   try {
-    await seedCtx.plugin(AgentRegistry);
-    await seedCtx.plugin(jsonl, { root: path, compression: 'none' });
-    await seedCtx.plugin(SessionStore);
-    await seedCtx.plugin(SessionProjectionRegistry);
-    await seedCtx.plugin(SystemPrompt, {});
-    await seedCtx.plugin(ToolRuntime, {});
-    await seedCtx.plugin(LlmRuntime);
-    await seedCtx.plugin(AgentLoop, {});
+    await loadAccountTeamLoop(seedCtx, path);
     provideFixtureSessionQuery(seedCtx);
     seedCtx.llm.registerAdapter(
       ['fixture'],
@@ -4789,14 +4752,7 @@ it('waits for returnNotices on cold start instead of silently stripping ordinary
   // not yet received the opening SSE snapshot (returnNotices === undefined).
   const ctx = new Context();
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
+    await loadAccountTeamLoop(ctx, path);
     provideFixtureSessionQuery(ctx);
 
     let knownNotices:
@@ -4990,14 +4946,7 @@ it('keeps header-mounted subagent tools fail-closed across SSE outage with zero 
     },
   };
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
+    await loadAccountTeamLoop(ctx, path);
     provideFixtureSessionQuery(ctx);
 
     const listAgentsDef: ToolDefinition = {
@@ -5429,14 +5378,7 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
     },
   };
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
+    await loadAccountTeamLoop(ctx, path);
     provideFixtureSessionQuery(ctx);
 
     const teamToolDef: ToolDefinition = {
@@ -5709,14 +5651,7 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
         const coldPath = await mkdtemp(join(tmpdir(), 'allrice-cold-history-'));
         const coldLifetime = new AbortController();
         try {
-          await coldCtx.plugin(AgentRegistry);
-          await coldCtx.plugin(jsonl, { root: coldPath, compression: 'none' });
-          await coldCtx.plugin(SessionStore);
-          await coldCtx.plugin(SessionProjectionRegistry);
-          await coldCtx.plugin(SystemPrompt, {});
-          await coldCtx.plugin(ToolRuntime, {});
-          await coldCtx.plugin(LlmRuntime);
-          await coldCtx.plugin(AgentLoop, {});
+          await loadAccountTeamLoop(coldCtx, coldPath);
           provideFixtureSessionQuery(coldCtx);
 
           const coldEpoch = randomUUID();
@@ -5947,14 +5882,7 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
         const rotPath = await mkdtemp(join(tmpdir(), 'allrice-team-rot503-'));
         const rotLifetime = new AbortController();
         try {
-          await rotCtx.plugin(AgentRegistry);
-          await rotCtx.plugin(jsonl, { root: rotPath, compression: 'none' });
-          await rotCtx.plugin(SessionStore);
-          await rotCtx.plugin(SessionProjectionRegistry);
-          await rotCtx.plugin(SystemPrompt, {});
-          await rotCtx.plugin(ToolRuntime, {});
-          await rotCtx.plugin(LlmRuntime);
-          await rotCtx.plugin(AgentLoop, {});
+          await loadAccountTeamLoop(rotCtx, rotPath);
           provideFixtureSessionQuery(rotCtx);
           const rotSessionId = SessionId(randomUUID());
           const rotEpoch1 = randomUUID();
@@ -6067,14 +5995,7 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
   const subagentExecute = vi.fn(async () => 'subagent-ran');
   const humanExecute = vi.fn(async () => 'human-ran');
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
+    await loadAccountTeamLoop(ctx, path);
     provideFixtureSessionQuery(ctx);
 
     const delegationFence = createAccountDelegationToolFence();

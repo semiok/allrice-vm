@@ -126,15 +126,18 @@ export function replaceResignMounts(
   // only the resolved config would invalidate the hash for all overrides.
   const patch = object(envelope.caller_config_overrides);
   const spec = object(patch.spec);
-  if (
-    imageFields &&
-    (!isDeepStrictEqual(spec.image, config.image) ||
-      !Array.isArray(spec.env) ||
-      spec.env.some(
-        (entry) => Array.isArray(entry) && entry[0] === 'NODE_VERSION',
-      ))
-  )
-    incompatible();
+  if (imageFields) {
+    const [inherit, explicit] = Array.isArray(spec.env) ? spec.env : [];
+    if (
+      !isDeepStrictEqual(spec.image, config.image) ||
+      inherit !== true ||
+      !Array.isArray(explicit) ||
+      explicit
+        .map(object)
+        .some(({ key }) => typeof key !== 'string' || key === 'NODE_VERSION')
+    )
+      incompatible();
+  }
   if (
     spec.mounts !== undefined &&
     (!Array.isArray(spec.mounts) || !sameMounts(spec.mounts, oldMounts))

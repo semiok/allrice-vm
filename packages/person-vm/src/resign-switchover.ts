@@ -343,7 +343,6 @@ export function createPersonVmResignSwitchover(
         if (durable?.systemDisk || newSystemDisk) {
           requireResign(input.readSystemDisk, 'system_disk_layout');
           systemDisk = personVmResignSystemDisk(
-            home,
             await input.readSystemDisk(mount),
             operationId,
             device,
@@ -453,7 +452,7 @@ export function createPersonVmResignSwitchover(
             await systemDisk!.verifyBackup(intent.systemDisk.original);
           } else {
             requireResign(
-              !pending && isOldSeal && isOldMounts,
+              pending || (isOldSeal && isOldMounts),
               'system_disk_backup',
             );
             requireResign(

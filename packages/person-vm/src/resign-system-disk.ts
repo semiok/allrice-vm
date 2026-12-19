@@ -67,7 +67,6 @@ async function measure(
 }
 
 export function personVmResignSystemDisk(
-  home: string,
   disk: string,
   operation: string,
   device: bigint,
@@ -78,7 +77,6 @@ export function personVmResignSystemDisk(
     '.allrice-system-disk-' + operation + '.raw',
   );
   const staging = backup + '.tmp';
-  const pending = join(home, resignSystemDiskPending);
   const exists = (path: string) =>
     lstat(path).then(
       () => true,
@@ -114,7 +112,6 @@ export function personVmResignSystemDisk(
   }
 
   return {
-    pending,
     stagePending: () => exists(staging),
     hasBackup: () => exists(backup),
     observeOriginal: () => measure(disk, device, signal),
@@ -142,34 +139,33 @@ export function personVmResignSystemDisk(
       source: ResignSystemDisk | undefined,
       guard: () => Promise<void>,
     ) {
-      await verify(backup, original);
       await rm(staging, { force: true });
-      if (source) {
-        if (source.bytes > original.bytes)
-          throw Error('vm_resign_system_disk_size');
-        await source.copyTo(staging, signal);
-        const file = await open(
-          staging,
-          constants.O_RDWR | constants.O_NOFOLLOW,
-        );
-        try {
-          await file.truncate(original.bytes);
-        } finally {
-          await file.close();
+      if (!source) {
+        // Restore the verified snapshot atomically without allocating space
+        // for another copy. A retry after the rename revalidates the root.
+        if (await exists(backup)) {
+          await verify(backup, original);
+          await guard();
+          await rename(backup, disk);
+          await syncDiskPoolDirectory(dirname(disk));
         }
-        await verify(
-          staging,
-          { bytes: source.bytes, sha256: source.sha256 },
-          original.bytes,
-        );
-      } else {
-        await copyFile(
-          backup,
-          staging,
-          constants.COPYFILE_EXCL | constants.COPYFILE_FICLONE,
-        );
-        await verify(staging, original);
+        return;
       }
+      await verify(backup, original);
+      if (source.bytes > original.bytes)
+        throw Error('vm_resign_system_disk_size');
+      await source.copyTo(staging, signal);
+      const file = await open(staging, constants.O_RDWR | constants.O_NOFOLLOW);
+      try {
+        await file.truncate(original.bytes);
+      } finally {
+        await file.close();
+      }
+      await verify(
+        staging,
+        { bytes: source.bytes, sha256: source.sha256 },
+        original.bytes,
+      );
       await syncFile(staging);
       await guard();
       await rename(staging, disk);

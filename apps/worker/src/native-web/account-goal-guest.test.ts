@@ -253,6 +253,7 @@ async function addChild(f: Awaited<ReturnType<typeof fixture>>, parent: Agent) {
     id: session.id,
     session,
     status: 'running',
+    cancel: vi.fn(),
     ctx: f.ctx,
   } as unknown as Agent;
   const detach = f.ctx.agents.enter(child);
@@ -669,14 +670,15 @@ it('escalates a natural family join and retains failed descendant teardown after
   const joining = gate();
   const joined = gate();
   const f = await fixture();
-  const drainChildren = vi.fn();
+  const waitForTreeWork = vi.fn(async (_root: Agent) => {});
+  waitForTreeWork.mockImplementationOnce(async (root: Agent) => {
+    expect(root).toBe(f.agent);
+    joining.open();
+    await joined.ready;
+  });
   f.ctx.provide('subagents', {
-    drainChildren,
-    async waitForChildren() {
-      joining.open();
-      await joined.ready;
-      return true;
-    },
+    rootOf: () => f.agent,
+    waitForTreeWork,
   } as unknown as Context['subagents']);
   try {
     await f.guest.mutate(
@@ -690,14 +692,12 @@ it('escalates a natural family join and retains failed descendant teardown after
       f.signal,
     );
     const { child, detach } = await addChild(f, f.agent);
-    drainChildren.mockImplementation(
-      async (root: Agent, children: readonly SessionId[]) => {
-        expect(root).toBe(f.agent);
-        expect(children).toEqual([child.id]);
-        await detach('error');
-        throw Error('native child handle teardown unconfirmed');
-      },
-    );
+    waitForTreeWork.mockImplementationOnce(async (root: Agent) => {
+      expect(root).toBe(f.agent);
+      expect(child.cancel).toHaveBeenCalledExactlyOnceWith({ kind: 'parent' });
+      await detach('error');
+      throw Error('native child handle teardown unconfirmed');
+    });
     f.ctx.goals.disarm(f.agent);
     const natural = f.guest.close({ scope: f.scope, disposition: 'natural' });
     const failed = Promise.resolve(natural).catch((error: unknown) => error);
@@ -705,7 +705,7 @@ it('escalates a natural family join and retains failed descendant teardown after
     expect(f.guest.close({ scope: f.scope, disposition: 'revoke' })).toBe(
       natural,
     );
-    expect(drainChildren).toHaveBeenCalledOnce();
+    expect(child.cancel).toHaveBeenCalledOnce();
     joined.open();
     expect(await failed).toMatchObject({
       message: 'native child handle teardown unconfirmed',
@@ -714,7 +714,7 @@ it('escalates a natural family join and retains failed descendant teardown after
     await expect(
       f.guest.close({ scope: f.scope, disposition: 'revoke' }),
     ).rejects.toThrow('native child handle teardown unconfirmed');
-    expect(drainChildren).toHaveBeenCalledOnce();
+    expect(child.cancel).toHaveBeenCalledOnce();
   } finally {
     joined.open();
     await f.ctx.fiber.dispose();
@@ -771,12 +771,10 @@ it('joins the selected child tree and leaves the original parent open for later 
   const entered = gate();
   const released = gate();
   const f = await fixture();
-  const drainDescendants = vi.fn();
-  const drainChildren = vi.fn();
+  const waitForTreeWork = vi.fn(async (_root: Agent) => {});
   f.ctx.provide('subagents', {
-    drainChildren,
-    drainDescendants,
-    waitForChildren: async () => false,
+    rootOf: () => f.agent,
+    waitForTreeWork,
   } as unknown as Context['subagents']);
   try {
     await f.guest.mutate(
@@ -792,19 +790,19 @@ it('joins the selected child tree and leaves the original parent open for later 
     const direct = await addChild(f, f.agent);
     const deeper = await addChild(f, direct.child);
     const second = await addChild(f, f.agent);
-    drainChildren.mockImplementation(
-      async (parent: Agent, ids: readonly SessionId[]) => {
-        expect(parent).toBe(f.agent);
-        expect(new Set(ids)).toEqual(
-          new Set([direct.child.id, second.child.id]),
-        );
-        entered.open();
-        await released.ready;
-        await deeper.detach();
-        await direct.detach();
-        await second.detach();
-      },
-    );
+    waitForTreeWork.mockImplementationOnce(async (parent: Agent) => {
+      expect(parent).toBe(f.agent);
+      for (const { child } of [direct, second])
+        expect(child.cancel).toHaveBeenCalledExactlyOnceWith({
+          kind: 'parent',
+        });
+      expect(deeper.child.cancel).not.toHaveBeenCalled();
+      entered.open();
+      await released.ready;
+      await deeper.detach();
+      await direct.detach();
+      await second.detach();
+    });
     let settled = false;
     const close = Promise.resolve(
       f.guest.close({
@@ -819,8 +817,8 @@ it('joins the selected child tree and leaves the original parent open for later 
     expect(settled).toBe(false);
     released.open();
     expect(await close).toMatchObject({ receipt: { join: { joined: true } } });
-    expect(drainChildren).toHaveBeenCalledOnce();
-    expect(drainDescendants).not.toHaveBeenCalled();
+    expect(waitForTreeWork).toHaveBeenCalledTimes(2);
+    expect(deeper.child.cancel).not.toHaveBeenCalled();
     const later = await addChild(f, f.agent);
     try {
       await f.ctx.agents.announce(later.child, 'startup');
@@ -937,10 +935,9 @@ it('honors the exact native pause while a natural close is joining', async () =>
   const released = gate();
   const f = await fixture();
   f.ctx.provide('subagents', {
-    async waitForChildren() {
+    async waitForTreeWork() {
       started.open();
       await released.ready;
-      return true;
     },
   } as unknown as Context['subagents']);
   try {

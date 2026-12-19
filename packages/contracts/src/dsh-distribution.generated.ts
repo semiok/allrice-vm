@@ -15,6 +15,17 @@ export const DSH_INSTALLED_DISTRIBUTION = {
     script: 'assets/index-DhwETCdw.js',
     styles: ['assets/index-B-Ft6Qw2.css'],
   },
+  nativeSessionCompatibility: [
+    {
+      birthGeneration: 'dsh-0.2.1-rc.2-687f282',
+      runtimeGeneration: 'dsh-0.3.0-rc.4-22a53e1',
+      profileId: 'account',
+      birthJournalContract: 1,
+      journalContract: 2,
+      replayEvidence:
+        'sha256:300c8342df07822eedad0172a81953d75138dbf05368f9fced960c330d5e16c2',
+    },
+  ],
 } as const;
 
 export const DSH_UPGRADE_CANDIDATE = DSH_INSTALLED_DISTRIBUTION;

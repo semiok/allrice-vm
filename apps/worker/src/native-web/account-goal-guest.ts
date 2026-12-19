@@ -508,7 +508,7 @@ export async function loadAccountGoalTools(ctx: Context, cliPath: string) {
     apply(
       ctx: Context,
       config: { blockedAfterConsecutiveRounds: number },
-    ): void;
+    ): Promise<void>;
   } = await import(pathToFileURL(goalPath).href);
   const scopes: { createScope: typeof createScope } = await import(
     pathToFileURL(cli.resolve('@deepseek-ai/dsh-scope')).href
@@ -535,7 +535,7 @@ export async function loadAccountGoalTools(ctx: Context, cliPath: string) {
       getSectionOrder: () => 0,
     },
   });
-  native.apply(scope, { blockedAfterConsecutiveRounds: 3 });
+  await native.apply(scope, { blockedAfterConsecutiveRounds: 3 });
   const read = collected.get('get_goal');
   const update = collected.get('update_goal');
   if (!read || !update) throw denied();
@@ -1517,7 +1517,7 @@ export function installAccountGoalGuest(
   function drainGoalChildren(state: Activation, agent: Agent) {
     const subagents = ctx.get('subagents');
     const children = [...childRuns.values()].filter(
-      (child) => child.activation === state,
+      (child) => child.activation === state && child.parent === agent,
     );
     if (!subagents || !children.length || state.childDrain) return;
     state.childDrain = (async () => {
