@@ -2,6 +2,7 @@ import { isLiveDirectSubagent } from './account-capabilities/subagent-policy.js'
 import { admitAccountPromptTools } from './account-system-prompt.js';
 import { inspectNativeSession } from './native-session-observation.js';
 import { refreshVocationalPolicy } from './account-capabilities/vocational-policy.js';
+import { AccountTurnAdmissionError } from './account-capabilities/turn-context.js';
 import {
   permitsReturnTool,
   readVocationalReturnReplies,
@@ -349,32 +350,47 @@ export function installAccountEmployeeToolGuard(
   // must retire just the failed human inputs before a later send can wake them.
   if (options) {
     type InboxMessageId = Agent['inbox']['nextTurn'][number]['id'];
-    const firstClaims = new WeakMap<
-      Agent,
-      { turn: number; ids: Set<InboxMessageId> }
+    const unopenedClaims = new WeakMap<
+      Agent['session'],
+      { agent: Agent; turn: number; ids: Set<InboxMessageId> }
     >();
     ctx.on(
       'agent/inbox/claimed',
       ({ agent, turn, message }) => {
         if (message.source.kind !== 'user') return;
-        const current = firstClaims.get(agent);
-        if (current?.turn === turn) current.ids.add(message.id);
-        else firstClaims.set(agent, { turn, ids: new Set([message.id]) });
+        const current = unopenedClaims.get(agent.session);
+        if (current?.agent === agent && current.turn === turn)
+          current.ids.add(message.id);
+        else
+          unopenedClaims.set(agent.session, {
+            agent,
+            turn,
+            ids: new Set([message.id]),
+          });
+      },
+      { global: true },
+    );
+    ctx.on(
+      'session/event',
+      (session, event) => {
+        if (event.type === 'step/start' || event.type === 'turn/end')
+          unopenedClaims.delete(session);
       },
       { global: true },
     );
     ctx.on(
       'agent/error',
-      ({ agent, turn, step, error }) => {
-        const claims = firstClaims.get(agent);
+      ({ agent, turn, error }) => {
+        const claims = unopenedClaims.get(agent.session);
         if (
-          step !== 0 ||
+          claims?.agent !== agent ||
           claims?.turn !== turn ||
-          !(error instanceof AccountToolLeaseUnconfirmedError)
+          (!(error instanceof AccountToolLeaseUnconfirmedError) &&
+            !(error instanceof AccountTurnAdmissionError))
         )
           return;
         for (const id of claims.ids) agent.inbox.remove(id);
-        firstClaims.delete(agent);
+        unopenedClaims.delete(agent.session);
       },
       { global: true },
     );

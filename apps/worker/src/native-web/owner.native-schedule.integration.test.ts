@@ -1764,6 +1764,21 @@ it.skipIf(!cli).each([
           signal,
         ),
       ).toMatchObject({ messageId: messages[0]!.messageId });
+      const guard = vi.fn(assertCurrent);
+      const batch = await owner.readScheduleDeliveries(
+        sessionId,
+        [
+          messages[0]!,
+          { scheduleIds: [task.id], messageId: 'missing-delivery' },
+        ],
+        guard,
+        signal,
+      );
+      expect(batch.size).toBe(1);
+      expect(
+        batch.get(JSON.stringify([task.id, messages[0]!.messageId])),
+      ).toMatchObject({ messageId: messages[0]!.messageId });
+      expect(guard).toHaveBeenCalledTimes(2);
       expect(
         await owner.runSchedule(
           'schedule/edit',

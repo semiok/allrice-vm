@@ -83,6 +83,7 @@ const stagedPreparationLimit = 32;
 const preparationMissing = 'D_ENTRY_ACCOUNT_TURN_PREPARATION_MISSING';
 export const accountTurnBindingMismatch =
   'D_ENTRY_ACCOUNT_TURN_BINDING_MISMATCH';
+export class AccountTurnAdmissionError extends Error {}
 
 function isManagedOccurrence({ source }: NativeInput) {
   return (
@@ -241,7 +242,8 @@ export function createGuestTurnContext(input: {
   }
 
   async function verifyClaim(turn: Turn, claim: Claim | undefined) {
-    if (claim?.preparationRejected) throw Error(claim.preparationRejected);
+    if (claim?.preparationRejected)
+      throw new AccountTurnAdmissionError(claim.preparationRejected);
     const prepared = claim?.managed;
     if (!prepared || !('authority' in prepared.candidate)) return;
     const { candidate } = prepared;
@@ -254,12 +256,12 @@ export function createGuestTurnContext(input: {
         turn.active,
       );
       if (!isDeepStrictEqual(current, binding))
-        throw Error(accountTurnBindingMismatch);
+        throw new AccountTurnAdmissionError(accountTurnBindingMismatch);
     })();
     await prepared.verified;
     assertTurn(turn);
     if (currentClaim(turn.agent) !== claim)
-      throw Error(accountTurnBindingMismatch);
+      throw new AccountTurnAdmissionError(accountTurnBindingMismatch);
     input.assertCarrier?.(candidate);
     input.assertBinding(turn.agent, binding);
   }

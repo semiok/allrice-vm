@@ -9,6 +9,12 @@ import * as client from '../../../packages/database/src/core/client.ts';
 import { readLockedNativeMemoryExecutionEvidence } from '../../../packages/database/src/d-entry-native-memory-evidence.ts';
 import { dEntryBusinessRootDigest } from '../../../packages/database/src/d-entry-business-authority.ts';
 import { readLockedDEntryNativeRootPin } from '../../../packages/database/src/d-entry-native-root.ts';
+import {
+  createSession,
+  dEntryReleasePolicyKey,
+  publishDEntryAccountOutput,
+  revokeSession,
+} from '@allrice/database';
 import { ensureGeneralEmployeeInstance } from '../../../packages/database/src/employees/employee-instances.ts';
 import { createRunAuthorityFixture } from '../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../packages/database/src/runtime.fixture.ts';
@@ -136,6 +142,65 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           return readLockedDEntryNativeRootPin(tx, identity);
         });
         if (!pin) throw Error('Root pin is missing');
+        if ('rootBindingRef' in pin) {
+          await db`insert into allrice_settings(scope_type,key,value)
+            values ('system', ${dEntryReleasePolicyKey}, ${db.json({
+              revision: randomUUID(),
+              defaultGeneration: '3.x',
+              selections: [{ organizationId, personId: ownerId }],
+            })})
+            on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+          const login = await createSession(ownerId);
+          const pageHistory = {
+            endpoint: 'session/events' as const,
+            identity,
+            vmId: vm.vmId,
+            instanceId: vm.instanceId,
+            leaseEpoch: vm.leaseEpoch,
+            rootNativeSessionId: pin.rootNativeSessionId,
+            rootOriginDigest: pin.rootOriginDigest,
+            rootBindingRef: pin.rootBindingRef,
+            nativeSessionId: pin.rootNativeSessionId,
+            parentNativeSessionId: null,
+          };
+          const publication = {
+            organizationId,
+            personId: ownerId,
+            workspaceId,
+            loginSessionId: login.id,
+            pageHistory,
+            sources: [
+              {
+                employeeInstanceId: identity.employeeInstanceId,
+                employeeVersionId: identity.employeeVersionId,
+                employeeRevision: identity.employeeRevision,
+                threadId: identity.threadId,
+              },
+            ],
+          };
+          const send = vi.fn();
+          const publish = (proof = publication) =>
+            publishDEntryAccountOutput(
+              proof,
+              login.token,
+              AbortSignal.timeout(2000),
+              send,
+              db,
+            );
+          await publish();
+          expect(send).toHaveBeenCalledTimes(1);
+          await expect(
+            publish({
+              ...publication,
+              pageHistory: { ...pageHistory, rootBindingRef: randomUUID() },
+            }),
+          ).rejects.toMatchObject({ code: 'authorization_denied' });
+          await revokeSession(login.token);
+          await expect(publish()).rejects.toMatchObject({
+            code: 'authentication_required',
+          });
+          expect(send).toHaveBeenCalledTimes(1);
+        }
         const adopted = {
           kind: 'ordinary-human-message' as const,
           occurrence: {

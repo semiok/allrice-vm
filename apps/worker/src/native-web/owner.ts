@@ -27,6 +27,7 @@ import * as GatewayClient from '@deepseek-ai/dsh-api-gateway/client';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { TYPERT_REMOTE as JOB_REMOTE } from '@deepseek-ai/dsh-api-job-controller/remote';
 import { TYPERT_REMOTE as GOAL_REMOTE } from '@deepseek-ai/dsh-goal/remote';
+import type { ScheduleDeliveryRecord } from '@deepseek-ai/dsh-schedule';
 import { TYPERT_REMOTE as SCHEDULE_REMOTE } from '@deepseek-ai/dsh-schedule/remote';
 import { TYPERT_REMOTE as PRINCIPAL_REMOTE } from '@allrice/d-entry-principal/remote';
 import { nativeSessionRoot } from '@allrice/d-entry-principal/policy';
@@ -1331,6 +1332,81 @@ export async function openNativeWebOwner(input: {
       throw new PersonVmError('AUTHORIZATION_DENIED');
     return row;
   }
+  async function readScheduleCatalogWire(active: AbortSignal) {
+    const method = SCHEDULE_REMOTE.methods['schedule/catalog'];
+    const args = method.input({ strict: true }).create().parse({});
+    const result = await readUnaryReply('schedule/catalog', args, active);
+    const value = replyValue(result);
+    const parsed = method.result.create().parse(value);
+    // Reject protocol normalization before the observer hashes rows.
+    if (!isDeepStrictEqual(value, parsed))
+      throw new PersonVmError('PROVIDER_FAILED');
+    return parsed;
+  }
+  async function readScheduleDeliveries(
+    sessionId: string,
+    messages: readonly Pick<
+      NativeScheduledMessage,
+      'scheduleIds' | 'messageId'
+    >[],
+    assertCurrent: (signal: AbortSignal) => Promise<void>,
+    caller: AbortSignal,
+  ) {
+    const method = SCHEDULE_REMOTE.methods['schedule/history'];
+    using current = createLinkedAbortSignal([caller], {
+      timeoutMs: input.launch.auth.timeoutMs,
+    });
+    return await readCurrent(current.signal, assertCurrent, async (active) => {
+      const wanted = new Map<string, Set<string>>();
+      for (const { scheduleIds, messageId } of messages)
+        for (const id of scheduleIds) {
+          const existing = wanted.get(id);
+          if (existing) existing.add(messageId);
+          else wanted.set(id, new Set([messageId]));
+        }
+      const catalog = await readScheduleCatalogWire(active);
+      const tasks = new Map(catalog.map((row) => [String(row.id), row]));
+      if (tasks.size !== catalog.length)
+        throw new PersonVmError('PROVIDER_FAILED');
+      const receipts = new Map<string, ScheduleDeliveryRecord>();
+      // One owner check before and after this whole scoped native read.
+      for (const [id, missing] of wanted) {
+        const row = tasks.get(id);
+        if (
+          !row ||
+          !isFixedSessionSchedule(row) ||
+          row.target.sessionId !== sessionId
+        )
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+        const seen = new Set<string>();
+        let before: string | undefined;
+        do {
+          active.throwIfAborted();
+          const args = method
+            .input({ strict: true })
+            .create()
+            .parse({ request: { id, limit: 16, ...(before && { before }) } });
+          const result = await readUnaryReply('schedule/history', args, active);
+          const value = replyValue(result);
+          const page = method.result.create().parse(value);
+          if (page.id !== id || !isDeepStrictEqual(value, page))
+            throw new PersonVmError('PROVIDER_FAILED');
+          if (!('records' in page)) break;
+          for (const receipt of page.records) {
+            if (receipt.targetSessionId !== sessionId)
+              throw new PersonVmError('AUTHORIZATION_DENIED');
+            if (missing.delete(receipt.messageId))
+              receipts.set(JSON.stringify([id, receipt.messageId]), receipt);
+          }
+          before = page.nextBefore;
+          if (before && seen.has(before))
+            throw new PersonVmError('PROVIDER_FAILED');
+          if (before) seen.add(before);
+        } while (before && missing.size);
+      }
+      return receipts;
+    });
+  }
   type ScheduleWriteAdmission = (
     signal: AbortSignal,
     offer: () => void,
@@ -2353,21 +2429,14 @@ export async function openNativeWebOwner(input: {
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,
       ) {
-        const method = SCHEDULE_REMOTE.methods['schedule/catalog'];
-        using currentLink = createLinkedAbortSignal([caller], {
+        using current = createLinkedAbortSignal([caller], {
           timeoutMs: input.launch.auth.timeoutMs,
         });
-        const current = currentLink.signal;
-        return await readCurrent(current, assertCurrent, async (active) => {
-          const args = method.input({ strict: true }).create().parse({});
-          const result = await readUnaryReply('schedule/catalog', args, active);
-          const value = replyValue(result);
-          const parsed = method.result.create().parse(value);
-          // Reject protocol normalization before the observer hashes rows.
-          if (!isDeepStrictEqual(value, parsed))
-            throw new PersonVmError('PROVIDER_FAILED');
-          return parsed;
-        });
+        return readCurrent(
+          current.signal,
+          assertCurrent,
+          readScheduleCatalogWire,
+        );
       },
       async resolveScheduleTarget(
         id: string,
@@ -2403,50 +2472,15 @@ export async function openNativeWebOwner(input: {
         assertCurrent: (signal: AbortSignal) => Promise<void>,
         caller: AbortSignal,
       ) {
-        const method = SCHEDULE_REMOTE.methods['schedule/history'];
-        using currentLink = createLinkedAbortSignal([caller], {
-          timeoutMs: input.launch.auth.timeoutMs,
-        });
-        const current = currentLink.signal;
-        return await readCurrent(current, assertCurrent, async (active) => {
-          await fixedSchedule(id, sessionId, active);
-          const seen = new Set<string>();
-          let before: string | undefined;
-          do {
-            active.throwIfAborted();
-            const args = method
-              .input({ strict: true })
-              .create()
-              .parse({
-                request: {
-                  id,
-                  limit: 16,
-                  ...(before && { before }),
-                },
-              });
-            const result = await readUnaryReply(
-              'schedule/history',
-              args,
-              active,
-            );
-            const value = replyValue(result);
-            const page = method.result.create().parse(value);
-            if (page.id !== id || !isDeepStrictEqual(value, page))
-              throw new PersonVmError('PROVIDER_FAILED');
-            if (!('records' in page)) return;
-            if (page.records.some((row) => row.targetSessionId !== sessionId))
-              throw new PersonVmError('AUTHORIZATION_DENIED');
-            const receipt = page.records.find(
-              (row) => row.messageId === messageId,
-            );
-            if (receipt) return receipt;
-            before = page.nextBefore;
-            if (before && seen.has(before))
-              throw new PersonVmError('PROVIDER_FAILED');
-            if (before) seen.add(before);
-          } while (before);
-        });
+        const receipts = await readScheduleDeliveries(
+          sessionId,
+          [{ scheduleIds: [id], messageId }],
+          assertCurrent,
+          caller,
+        );
+        return receipts.get(JSON.stringify([id, messageId]));
       },
+      readScheduleDeliveries,
       async readScheduleSnapshot(
         employeeId: string,
         assertCurrent: (signal: AbortSignal) => Promise<void>,

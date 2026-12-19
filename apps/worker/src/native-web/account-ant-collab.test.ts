@@ -55,6 +55,7 @@ import { z } from 'zod';
 import { z as storageZod } from 'zod-dsh';
 import { describe, expect, it, vi } from 'vitest';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
+import { AccountTurnAdmissionError } from './account-capabilities/turn-context.js';
 import {
   AccountToolLeaseUnconfirmedError,
   createAccountDelegationToolFence,
@@ -1395,6 +1396,44 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
         ordinary.delete(webSearch.name);
         removeSearch();
       }
+      const rejectedSteer = createUserMessage({
+        content: [{ type: 'text', text: '入队后被拒收的第二步输入。' }],
+        source: { kind: 'user' },
+      });
+      const disposePreStep = ctx.on(
+        'agent/pre-step',
+        async ({ agent: target, step }, next) => {
+          if (target === agent && step === 2)
+            throw new AccountTurnAdmissionError(
+              'D_ENTRY_ACCOUNT_TURN_BINDING_MISMATCH',
+            );
+          return next();
+        },
+        { global: true, prepend: true },
+      );
+      try {
+        const before = calls.length;
+        onModelDispatch = async () => {
+          agent.steer(rejectedSteer);
+          expect(
+            agent.inbox.nextStep.some(({ id }) => id === rejectedSteer.id),
+          ).toBe(true);
+        };
+        await send('第一步已交付。');
+        expect(calls).toHaveLength(before + 1);
+        expect(
+          agent.inbox.nextTurn.some(({ id }) => id === rejectedSteer.id),
+        ).toBe(false);
+        expect(JSON.stringify(agent.session.deriveMessages())).toContain(
+          '第一步已交付。',
+        );
+      } finally {
+        disposePreStep();
+      }
+      await send('另发一次新请求。');
+      expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
+        '入队后被拒收的第二步输入。',
+      );
     } finally {
       releaseReference();
       await team.close();

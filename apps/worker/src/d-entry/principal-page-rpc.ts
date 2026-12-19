@@ -1,7 +1,9 @@
 import { on } from 'node:events';
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { isDeepStrictEqual } from 'node:util';
 import {
   DEntryNativeOwnerRequestSchema,
+  DEntryPageHistoryPublicationSchema,
   DEntryPageRpcRequestSchema,
   dEntryRegisteredThreadHeader,
 } from '@allrice/contracts';
@@ -29,7 +31,10 @@ import {
   type DEntryHttpDependencies,
 } from './http.js';
 import { createDEntryHttpReplies } from './http-replies.js';
-import { authorizeDEntryNativeInvocation } from './native-invocation.js';
+import {
+  authorizeDEntryNativeInvocation,
+  parseDEntryNativeInvocation,
+} from './native-invocation.js';
 import { pageRemoteFailure } from './principal-profile-mux.js';
 import type { createDEntryPageRequests } from './principal-requests.js';
 import { scheduleEndpoints } from './schedules.js';
@@ -153,6 +158,29 @@ export function createDEntryPageRpc(
                   endpoint === 'session/attachment'
                     ? await authorizeAttachment()
                     : undefined;
+                const historyRequest =
+                  endpoint === 'session/events' ||
+                  endpoint === 'session/projections'
+                    ? parseDEntryNativeInvocation(
+                        endpoint,
+                        input.payload,
+                        'http',
+                        active,
+                      )
+                    : undefined;
+                const history = historyRequest
+                  ? await page.authorizeHistory(
+                      historyRequest.nativeSessionId,
+                      active,
+                    )
+                  : undefined;
+                if (
+                  history &&
+                  endpoint === 'session/events' &&
+                  history.resource.parentNativeSessionId !==
+                    (historyRequest?.parentNativeSessionId ?? null)
+                )
+                  throw new DataAccessError('authorization_denied');
                 // These operations must pass the exact business-root writer.
                 if (
                   endpoint === 'workspace/archiveSession' ||
@@ -267,11 +295,38 @@ export function createDEntryPageRpc(
                           }
                         });
                     }
-                    native = encodeResult(
-                      rpcId,
-                      result.value,
-                      result.attachments,
-                    );
+                    if (history) {
+                      if (
+                        result.attachments.length ||
+                        result.value === undefined
+                      )
+                        throw new DataAccessError('authorization_denied');
+                      const { vmId, instanceId, leaseEpoch } = page.vmBinding;
+                      const publication =
+                        DEntryPageHistoryPublicationSchema.parse({
+                          endpoint,
+                          identity: history.root.identity,
+                          vmId,
+                          instanceId,
+                          leaseEpoch,
+                          rootNativeSessionId: history.root.rootNativeSessionId,
+                          rootOriginDigest: history.root.rootOriginDigest,
+                          rootBindingRef: history.root.rootBindingRef,
+                          nativeSessionId: history.resource.nativeSessionId,
+                          parentNativeSessionId:
+                            history.resource.parentNativeSessionId,
+                          modelDisclosure: result.modelDisclosure,
+                        });
+                      native = Response.json({
+                        publication,
+                        frame: reply(rpcId, { ok: true, value: result.value }),
+                      });
+                    } else
+                      native = encodeResult(
+                        rpcId,
+                        result.value,
+                        result.attachments,
+                      );
                   }
                 } catch (error) {
                   const failure = pageRemoteFailure(error);
@@ -281,7 +336,16 @@ export function createDEntryPageRpc(
                   )
                     throw error;
                   native = Response.json(
-                    reply(rpcId, { ok: false, error: failure }),
+                    reply(rpcId, {
+                      ok: false,
+                      error: history
+                        ? {
+                            code: failure.code,
+                            message: '无法读取会话历史',
+                            details: {},
+                          }
+                        : failure,
+                    }),
                   );
                 }
                 const registeredThread = created
@@ -311,6 +375,17 @@ export function createDEntryPageRpc(
                   async () => {
                     await page.assertCurrent(active);
                     await authorizeSchedule?.(active);
+                    if (
+                      history &&
+                      !isDeepStrictEqual(
+                        history,
+                        await page.authorizeHistory(
+                          history.resource.nativeSessionId,
+                          active,
+                        ),
+                      )
+                    )
+                      throw new DataAccessError('authorization_denied');
                     if (!attachment) return;
                     const next = await authorizeAttachment();
                     if (

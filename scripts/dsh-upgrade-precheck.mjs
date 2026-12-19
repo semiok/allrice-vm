@@ -22,6 +22,7 @@ import {
   collectPageEndpoints,
 } from './dsh-page-endpoint-inventory.mjs';
 import { source as guestImage } from './person-vm-image/verify.mjs';
+import { verifyU4ReleaseEvidence } from './dsh-upgrade-release-evidence.mjs';
 import {
   aliasTarget,
   readImporterManifests,
@@ -1574,6 +1575,7 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
         };
         const retiredReference =
           source === 'reference' &&
+          current.releaseEvidence !== undefined &&
           row.state === 'enabled' &&
           pluginPath(row) === row.id &&
           row.package ===
@@ -1611,6 +1613,7 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
             continue;
           if (
             source === 'reference' &&
+            current.releaseEvidence !== undefined &&
             verifiedReferenceRetirement(baseline.version, current, name, {
               kind,
               id,
@@ -2468,6 +2471,7 @@ export async function runPrecheck({
   root = repo,
   candidate,
   evidence,
+  releaseEvidence,
   out,
 } = {}) {
   if (candidate !== undefined && !candidate.trim())
@@ -2485,6 +2489,23 @@ export async function runPrecheck({
     : baseline;
   const supplied = Boolean(candidate);
   const distributionBlocks = [...(current.issues ?? [])];
+  if (releaseEvidence) {
+    try {
+      current.releaseEvidence = await verifyU4ReleaseEvidence({
+        releaseEvidence,
+        root,
+        candidate,
+        evidence,
+        baseline,
+        current,
+      });
+    } catch (error) {
+      distributionBlocks.push({
+        code: 'release-evidence-mismatch',
+        message: error.message.split('\n', 1)[0],
+      });
+    }
+  }
   const pluginBlocks = [...(current.pluginIssues ?? [])],
     outboundBlocks = [],
     runtimeBlocks = [];
@@ -2547,6 +2568,9 @@ export async function runPrecheck({
   );
   const reports = {
     'distribution-diff': report(distributionBlocks, {
+      ...(current.releaseEvidence && {
+        releaseEvidence: current.releaseEvidence,
+      }),
       installed: baseline.installed,
       configuredCandidate: baseline.candidate,
       installedLock: baseline.lockInventory,
@@ -2597,6 +2621,7 @@ if (
         baseline: { type: 'string' },
         candidate: { type: 'string' },
         evidence: { type: 'string' },
+        'release-evidence': { type: 'string' },
         out: {
           type: 'string',
           default: join(repo, '.local/dsh-upgrade-precheck'),
@@ -2605,7 +2630,11 @@ if (
     });
     if (values.baseline && !values.candidate)
       throw new Error('A separate baseline requires a candidate');
-    const reports = await runPrecheck({ ...values, root: values.baseline });
+    const reports = await runPrecheck({
+      ...values,
+      root: values.baseline,
+      releaseEvidence: values['release-evidence'],
+    });
     for (const [name, { status, findings, reviews }] of Object.entries(reports))
       console.log(
         `${name}.json ${status} (${findings.length} blocking, ${reviews.length} review)`,

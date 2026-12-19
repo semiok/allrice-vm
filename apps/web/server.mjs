@@ -72,6 +72,8 @@ function accountHttpPath(request) {
     if (
       path === '/chatflow/4.0/account' ||
       path.startsWith('/api/v1/d-entry/account/') ||
+      (path === '/api/v1/d-entry/native-rpc' &&
+        url.searchParams.get('carrier') === 'page') ||
       scienceCitationHttpPath(request.method, path) ||
       (request.method === 'PATCH' &&
         /^\/api\/v1\/sessions\/[^/]+$/u.test(path) &&
@@ -148,7 +150,8 @@ export function handleDEntryBrowserHttp(
       // problem codes and the request's own selectors. Success needs custody.
       return (
         current() !== undefined ||
-        (response.statusCode >= 200 &&
+        (path !== '/api/v1/d-entry/native-rpc' &&
+          response.statusCode >= 200 &&
           response.statusCode < 300 &&
           response.statusCode !== 204)
       );

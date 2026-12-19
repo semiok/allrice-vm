@@ -4823,6 +4823,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
   it.each([
     'update',
     'delete',
+    'rejected update',
     'employee version',
     'read denied',
     'employee access',
@@ -4933,23 +4934,39 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
               body: rpcEnvelope('schedule/edit', 'write', {
                 request: {
                   id: 'fixture-task',
-                  action: event,
+                  action: event === 'rejected update' ? 'update' : event,
                   expectedUpdatedAt: '2090-01-01T00:00:00.000Z',
-                  ...(event === 'update' && { patch: { active: false } }),
+                  ...(event !== 'delete' && { patch: { active: false } }),
                 },
               }),
             });
             await vi.waitFor(() => expect(replyToWrite).toBeTypeOf('function'));
-            expect(getScheduleSnapshot()).toBeNull();
-            replyToWrite!(serverOk('write', {}));
-            await write;
+            expect(getScheduleSnapshot()).toBe(warm);
+            replyToWrite!(
+              event === 'rejected update'
+                ? Response.json({
+                    type: 'server-response',
+                    rpcId: 'write',
+                    result: {
+                      ok: false,
+                      error: {
+                        code: 'schedule/invalid-request',
+                        message: 'Rejected',
+                        details: {},
+                      },
+                    },
+                  })
+                : serverOk('write', {}),
+            );
+            expect((await write).status).toBe(200);
           }
-          expect(getScheduleSnapshot()).toBeNull();
+          const expected = event === 'rejected update' ? warm : null;
+          expect(getScheduleSnapshot()).toBe(expected);
           replyToRead!(
             serverOk('late', records, { scheduleDirectory: directory }),
           );
           await late;
-          expect(getScheduleSnapshot()).toBeNull();
+          expect(getScheduleSnapshot()).toBe(expected);
           if (event === 'employee access') {
             expect((await read('recheck')).status).toBe(200);
             expect(getScheduleDirectory()).toEqual({

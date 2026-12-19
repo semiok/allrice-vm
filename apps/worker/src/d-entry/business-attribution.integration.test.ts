@@ -730,6 +730,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         },
         readScheduleCatalog: vi.fn(),
         readScheduleDelivery: vi.fn(),
+        readScheduleDeliveries: async () => new Map(),
         readManagedModelImageFor: vi.fn(),
       };
       const authorize = createProductionAccountModel({
@@ -2758,6 +2759,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         },
         readScheduleCatalog: vi.fn(),
         readScheduleDelivery: vi.fn(),
+        readScheduleDeliveries: async () => new Map(),
         readManagedModelImageFor: vi.fn(),
       };
       const authorizeGoal = createProductionAccountModel({
@@ -2944,6 +2946,7 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
         },
         readScheduleCatalog: vi.fn(),
         readScheduleDelivery: vi.fn(),
+        readScheduleDeliveries: async () => new Map(),
         readManagedModelImageFor: vi.fn(),
       };
       const authorizeHuman = createProductionAccountModel({

@@ -268,10 +268,15 @@ it('verifies an older adopted message against its retained delivery, with a fres
     prompt: 'Next occurrence changed prompt',
     lastDelivery: { ...row.lastDelivery, messageId: MessageId('newer') },
   }));
-  const history = vi.fn(async (id: string) => {
-    const original = rows.find((row) => row.id === id)!;
-    return { ...original.lastDelivery, prompt: original.prompt };
-  });
+  const history = vi.fn(
+    async () =>
+      new Map(
+        rows.map((original) => [
+          JSON.stringify([original.id, proof.messageId]),
+          { ...original.lastDelivery, prompt: original.prompt },
+        ]),
+      ),
+  );
   const read = vi.fn().mockResolvedValue(next);
   const signal = AbortSignal.timeout(1000);
   await assertScheduledDelivery(
@@ -282,7 +287,7 @@ it('verifies an older adopted message against its retained delivery, with a fres
     false,
     history,
   );
-  expect(history).toHaveBeenCalledTimes(2);
+  expect(history).toHaveBeenCalledExactlyOnceWith([proof], signal);
   expect(read).toHaveBeenCalledTimes(2);
   read.mockResolvedValueOnce(next).mockResolvedValue([]);
   await expect(

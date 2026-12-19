@@ -1,4 +1,6 @@
 import { z } from 'zod';
+import { UuidSchema } from './common.ts';
+import { DEntryIdentitySchema } from './d-entry.ts';
 import {
   dEntryModelDisclosureProofSchema,
   type modelSourceHistoryProofSchema,
@@ -50,6 +52,36 @@ export const DEntryModelDisclosureSchema = z
   );
 
 export type DEntryModelDisclosure = z.infer<typeof DEntryModelDisclosureSchema>;
+
+/** Custody for one decoded Page history response, forwarded internally only. */
+export const DEntryPageHistoryPublicationSchema = z
+  .strictObject({
+    endpoint: z.enum(['session/events', 'session/projections']),
+    identity: DEntryIdentitySchema.extend({ threadId: UuidSchema }),
+    vmId: UuidSchema,
+    instanceId: UuidSchema,
+    leaseEpoch: z.int().nonnegative(),
+    rootNativeSessionId: z.string().min(1),
+    rootOriginDigest: z.string().regex(/^sha256:[a-f0-9]{64}$/u),
+    rootBindingRef: UuidSchema,
+    nativeSessionId: z.string().min(1),
+    parentNativeSessionId: z.string().min(1).nullable(),
+    modelDisclosure: DEntryModelDisclosureSchema.optional(),
+  })
+  .refine(
+    ({
+      rootNativeSessionId,
+      nativeSessionId,
+      parentNativeSessionId,
+      modelDisclosure,
+    }) =>
+      (nativeSessionId === rootNativeSessionId
+        ? parentNativeSessionId === null
+        : parentNativeSessionId !== null &&
+          parentNativeSessionId !== nativeSessionId) &&
+      (modelDisclosure === undefined ||
+        modelDisclosure.sourceNativeSessionId === nativeSessionId),
+  );
 export type DEntryModelLiveOpening = {
   attemptId: string;
   startedAfterSeq: number;

@@ -558,6 +558,7 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
           return catalog;
         },
         readScheduleDelivery: async () => undefined,
+        readScheduleDeliveries: async () => new Map(),
       };
       const endpoint = {
         workspaceId,

@@ -408,7 +408,7 @@ export function createProductionPersonVmHost(input: {
   let shutdownChecking = false;
   let upgradeMaintenancePending = false;
   let upgradeDrained: UpgradeDrainReceipt | undefined;
-  let upgradeDrainRequested = false;
+  let upgradeShutdownRequiresReceipt = false;
   let upgradeHandoff: ReturnType<typeof setTimeout> | undefined;
   let resumeAccountClaims: (() => void) | undefined;
   const nativeSubscriptions = new Set<PersonVmAdmissionSubscription>();
@@ -2240,7 +2240,7 @@ export function createProductionPersonVmHost(input: {
         resolveLaunchProfile: (organizationId: string) =>
           providers!.resolveLaunchProfile(organizationId),
         recoveryState: () =>
-          upgradeDrainRequested
+          upgradeDraining || upgradeDrained
             ? 'drain-required'
             : scheduledWake?.readyForRecovery()
               ? 'wake-ready'
@@ -2327,12 +2327,11 @@ export function createProductionPersonVmHost(input: {
             return receipt;
           }
           upgradeDraining = true;
-          upgradeDrainRequested = true;
+          upgradeShutdownRequiresReceipt = true;
           pauseIdle = true;
           let reopen: (() => void) | undefined;
           const resume = () => {
             upgradeDrained = undefined;
-            upgradeDrainRequested = false;
             pauseIdle = false;
             reopen?.();
             resumeAccountClaims?.();
@@ -2705,7 +2704,7 @@ export function createProductionPersonVmHost(input: {
           }
           // An expired or failed release attempt cannot be treated as an
           // ordinary process shutdown and bypass the whole-host drain.
-          if (upgradeDrainRequested)
+          if (upgradeShutdownRequiresReceipt)
             throw new PersonVmError('RUNTIME_NOT_READY');
           shutdownChecking = true;
           pauseIdle = true;

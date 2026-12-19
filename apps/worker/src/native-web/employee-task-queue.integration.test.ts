@@ -13103,6 +13103,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       })),
       readScheduleCatalog: vi.fn(async () => []),
       readScheduleDelivery: vi.fn(async () => undefined),
+      readScheduleDeliveries: async () => new Map(),
       readManagedModelImageFor: vi.fn(async () => {
         throw Error('No image in the fixture');
       }),
@@ -15924,6 +15925,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         ),
         scheduleWriteGuard: () => () => true,
         readScheduleDelivery: vi.fn(async () => undefined),
+        readScheduleDeliveries: async () => new Map(),
         readManagedModelImageFor: vi.fn(async () => {
           throw Error('No image in the fixture');
         }),
@@ -18819,6 +18821,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
       readScheduleCatalog: vi.fn(async () => []),
       readScheduleDelivery: vi.fn(async () => undefined),
+      readScheduleDeliveries: async () => new Map(),
       readManagedModelImageFor: vi.fn(async () => {
         throw Error('unused');
       }),
@@ -24541,6 +24544,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       },
       readScheduleCatalog: vi.fn(async () => []),
       readScheduleDelivery: vi.fn(async () => undefined),
+      readScheduleDeliveries: async () => new Map(),
       readManagedModelImageFor: vi.fn(async () => {
         throw Error('unused');
       }),

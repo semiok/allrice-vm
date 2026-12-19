@@ -1133,6 +1133,16 @@ it('requires matching captures, explicit disable and no observed outbound for an
   expect(verify()).toBe(false);
 });
 
+it('does not accept an installed self-comparison as U4 release evidence', async () => {
+  const reports = await runPrecheck({
+    releaseEvidence: fixture('receipt.json'),
+  });
+  expect(reports['distribution-diff'].findings).toContainEqual({
+    code: 'release-evidence-mismatch',
+    message: 'candidate workspace',
+  });
+});
+
 it('blocks a plugin inventory field even when the outbound observation labels it as a model request', async () => {
   const reports = await useSnapshot((candidate) => {
     for (const { outbound } of [candidate.reference, candidate]) {

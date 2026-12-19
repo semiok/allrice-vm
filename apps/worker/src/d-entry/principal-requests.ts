@@ -154,6 +154,13 @@ export type DEntryPageHandle = Readonly<{
     nativeSessionId: string,
     signal: AbortSignal,
   ): Promise<(() => Promise<void>) | undefined>;
+  authorizeHistory(
+    nativeSessionId: string,
+    signal: AbortSignal,
+  ): Promise<{
+    root: DEntryHistoryRootPin;
+    resource: Awaited<ReturnType<typeof resolveDEntryNativeResource>>;
+  }>;
   canReuseNativeSession(
     nativeSessionId: string,
     signal: AbortSignal,
@@ -937,11 +944,9 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                     if (titleChanged && !lifetime.aborted && !active.aborted)
                       directoryChanges.forEach((notify) => notify());
                   },
-                  async authorizeFollow(nativeSessionId, active) {
+                  async authorizeHistory(nativeSessionId, active) {
                     const checking = AbortSignal.any([lifetime, active]);
-                    // Cancel permission checks with the opening and drain any
-                    // dispatched catalog read before retiring the page.
-                    const recheck = await ownThreadWork(async () => {
+                    return ownThreadWork(async () => {
                       checking.throwIfAborted();
                       // A native create/fork can keep the current page scope.
                       // Children must resolve through native ancestry to a
@@ -961,13 +966,14 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                       }
                       const threadId = registered?.identity.threadId;
                       if (!registered || !threadId) {
-                        await authorize(
+                        if (!pin) throw denied();
+                        const resource = await authorize(
                           nativeSessionId,
                           'read',
                           checking,
                           lifetime,
                         );
-                        return;
+                        return { root: pin, resource };
                       }
                       const registeredPin = async (caller: AbortSignal) => {
                         await assertCurrent(caller);
@@ -980,7 +986,7 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                         caller.throwIfAborted();
                         return next;
                       };
-                      await resolveDEntryNativeResource({
+                      const resource = await resolveDEntryNativeResource({
                         ...auth,
                         identity: registered.identity,
                         nativeSessionId,
@@ -990,12 +996,31 @@ export function createDEntryPageRequests(deps: DEntryPageDependencies) {
                         root: (_context, _selection, options) =>
                           registeredPin(options?.signal ?? checking),
                       });
-                      return async () => {
-                        await registeredPin(checking);
-                      };
+                      return { root: registered, resource };
                     });
-                    active.throwIfAborted();
-                    return recheck;
+                  },
+                  async authorizeFollow(nativeSessionId, active) {
+                    const { root } = await page.authorizeHistory(
+                      nativeSessionId,
+                      active,
+                    );
+                    if (root === pin) return;
+                    const threadId = root.identity.threadId;
+                    if (!threadId) throw denied();
+                    return async () => {
+                      await assertCurrent(active);
+                      if (
+                        !sameRoot(
+                          await deps.root(
+                            auth.context,
+                            { ...input.selection, threadId },
+                            { signal: active },
+                          ),
+                          root,
+                        )
+                      )
+                        throw denied();
+                    };
                   },
                   async canReuseNativeSession(nativeSessionId, active) {
                     await assertCurrent(active);

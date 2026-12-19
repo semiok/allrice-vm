@@ -4568,6 +4568,7 @@ suite(
                   resolveScheduleTarget: unexpectedOwnerOperation,
                   readScheduleSnapshot: unexpectedOwnerOperation,
                   readScheduleDelivery: unexpectedOwnerOperation,
+                  readScheduleDeliveries: unexpectedOwnerOperation,
                   scheduleWriteGuard: unexpectedOwnerOperation,
                   watchScheduleChanges: unexpectedOwnerOperation,
                   runSchedule: unexpectedOwnerOperation,

@@ -51,7 +51,9 @@ export function checkScheduledDelivery(
       const last = record.lastDelivery;
       const receipt = last?.messageId === message.messageId ? last : undefined;
       if (
-        (saved && saved.targetSessionId !== sessionId) ||
+        (saved &&
+          (saved.messageId !== message.messageId ||
+            saved.targetSessionId !== sessionId)) ||
         (receipt && receipt.targetSessionId !== sessionId)
       )
         return deny();
@@ -78,26 +80,9 @@ export function checkScheduledDelivery(
 }
 
 type ReadHistory = (
-  id: string,
-  messageId: string,
-  active: AbortSignal,
-) => Promise<ScheduleDeliveryRecord | undefined>;
-
-async function readDeliveryHistory(
   messages: readonly NativeScheduledMessage[],
   active: AbortSignal,
-  read: ReadHistory,
-) {
-  const history = new Map<string, ScheduleDeliveryRecord>();
-  for (const { messageId, scheduleIds } of messages)
-    for (const id of scheduleIds) {
-      const record = await read(id, messageId, active);
-      active.throwIfAborted();
-      if (record?.messageId === messageId)
-        history.set(JSON.stringify([id, messageId]), record);
-    }
-  return history;
-}
+) => Promise<ReadonlyMap<string, ScheduleDeliveryRecord>>;
 
 export async function assertScheduledDelivery(
   read: (active: AbortSignal) => Promise<readonly ScheduleCatalogEntry[]>,
@@ -119,7 +104,7 @@ export async function assertScheduledDelivery(
     active.throwIfAborted();
     if (checkScheduledDelivery(catalog, sessionId, messages)) return;
     if (readHistory) {
-      const history = await readDeliveryHistory(messages, active, readHistory);
+      const history = await readHistory(messages, active);
       if (history.size) {
         const current = await read(active);
         active.throwIfAborted();
@@ -133,7 +118,7 @@ export async function assertScheduledDelivery(
 
 type ScheduleOwner = Pick<
   NativeWebOwner,
-  'readScheduleCatalog' | 'readScheduleDelivery'
+  'readScheduleCatalog' | 'readScheduleDeliveries'
 >;
 
 function deliveryHeads(
@@ -173,11 +158,11 @@ export async function withPreparedOwnerSchedule(
   const heads = deliveryHeads(catalog, messages);
   const history = new Map<string, ScheduleDeliveryRecord>();
   if (!checkScheduledDelivery(catalog, sessionId, messages)) {
-    const receipts = await readDeliveryHistory(
+    const receipts = await owner.readScheduleDeliveries(
+      sessionId,
       messages,
+      verify,
       reading,
-      (id, messageId, active) =>
-        owner.readScheduleDelivery(sessionId, id, messageId, verify, active),
     );
     const current = await owner.readScheduleCatalog(verify, reading);
     const live = checkScheduledDelivery(current, sessionId, messages);
@@ -238,8 +223,8 @@ export async function assertOwnerSchedule(
     messages,
     signal,
     issuing,
-    (id, messageId, active) =>
-      owner.readScheduleDelivery(sessionId, id, messageId, verify, active),
+    (batch, active) =>
+      owner.readScheduleDeliveries(sessionId, batch, verify, active),
   );
 }
 

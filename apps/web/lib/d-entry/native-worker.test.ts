@@ -1,7 +1,10 @@
 import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as Database from '@allrice/database';
-import { DataAccessError } from '@allrice/database';
+import {
+  DataAccessError,
+  withDEntryAccountHttpPublication,
+} from '@allrice/database';
 import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
 import { DEntryDependencyUnavailable } from './release-policy';
 import { requestAccountWorkbench } from './native-worker';
@@ -688,6 +691,72 @@ describe('Web original-cookie to fixed Worker adapters', () => {
       endpoint: 'session/search',
       organizationId: identity.organizationId,
       selection,
+    });
+  });
+
+  it('binds a Page history reply to the requested child and keeps the proof internal', async () => {
+    const rpcId = 'page-history-rpc';
+    const address = {
+      kind: 'subagent',
+      parentSessionId: 'parent',
+      childSessionId: 'child',
+      mode: 'one-shot',
+    };
+    const proof = {
+      endpoint: 'session/events',
+      identity,
+      vmId: randomUUID(),
+      instanceId: randomUUID(),
+      leaseEpoch: 1,
+      rootNativeSessionId: 'parent',
+      rootOriginDigest: 'sha256:' + 'a'.repeat(64),
+      rootBindingRef: randomUUID(),
+      nativeSessionId: 'child',
+      parentNativeSessionId: 'parent',
+      modelDisclosure: {
+        sourceNativeSessionId: 'child',
+        proofs: [{ liveLoginIds: [context.sessionId] }],
+      },
+    };
+    const frame = {
+      type: 'server-response',
+      rpcId,
+      result: { ok: true, value: { cursor: 2, records: [], hasMore: false } },
+    };
+    const upstream = vi
+      .fn<typeof globalThis.fetch>()
+      .mockImplementation(async () =>
+        Response.json({ publication: proof, frame }),
+      );
+    vi.stubGlobal('fetch', upstream);
+    const issue = () =>
+      rpc(
+        new Request(
+          'https://allrice.test/api/v1/d-entry/native-rpc?carrier=page',
+          {
+            method: 'POST',
+            headers: { host: 'allrice.test', origin: 'https://allrice.test' },
+            body: JSON.stringify({
+              selection,
+              scopeId: randomUUID(),
+              rpcId,
+              endpoint: 'session/events',
+              payload: { args: { request: { address } } },
+            }),
+          },
+        ),
+      );
+    expect((await issue()).status).toBe(403);
+    await withDEntryAccountHttpPublication(async (current) => {
+      const response = await issue();
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual(frame);
+      expect(current()?.pageHistory).toEqual(proof);
+    });
+    proof.parentNativeSessionId = 'other-parent';
+    await withDEntryAccountHttpPublication(async (current) => {
+      expect((await issue()).status).toBe(403);
+      expect(current()).toBeUndefined();
     });
   });
 });
