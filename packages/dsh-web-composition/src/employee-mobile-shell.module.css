@@ -471,8 +471,14 @@
   ) {
   display: none;
 }
+.nativeSettingsLauncher {
+  display: flex;
+  flex: 1;
+  min-width: 0;
+}
+
 @media (min-width: 768px) {
-  .nativeSettingsButton.nativeSettingsButton {
+  .nativeSettingsLauncher {
     margin-inline: -2px;
   }
 }

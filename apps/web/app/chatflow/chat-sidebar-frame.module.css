@@ -203,25 +203,18 @@
   composes: fallbackBrandName from './dsh-upstream/SidebarRoot.module.css';
 }
 
-.sidebarToggleExpanded {
-  color: var(--dsw-alias-label-secondary);
-}
-
-.automationNavigation.automationNavigation {
+.automationNavigation {
   display: flex;
   align-items: center;
   justify-content: flex-start;
   gap: 9px;
   width: 100%;
-  height: auto;
-  min-height: 36px;
-  padding: 8px 12px;
+  padding-inline: 12px;
   border: 0;
   border-radius: var(--dsw-radius-sm);
   background: transparent;
   color: var(--dsw-alias-label-secondary);
-  font: inherit;
-  font-size: 13px;
+  font: var(--dsw-font-xs-13);
   cursor: pointer;
 }
 
@@ -231,7 +224,7 @@
   color: var(--dsw-alias-label-primary);
 }
 
-.automationNavigation.catalogNavigationCollapsed {
+.catalogNavigationCollapsed {
   justify-content: center;
   gap: 0;
   padding-inline: 0;

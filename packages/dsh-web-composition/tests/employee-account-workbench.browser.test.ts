@@ -11026,16 +11026,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               editStarted.promise,
             );
             denyRefresh = true;
+            const deniedCatalog = page.waitForResponse(
+              (reply) =>
+                reply.url() === teamRpcUrl &&
+                reply.request().postDataJSON()?.endpoint ===
+                  'schedule/catalog' &&
+                reply.status() === 403,
+            );
             emitScheduleChange();
+            await deniedCatalog;
             await automationPanel
               .getByRole('button', { name: taskA, exact: true })
               .waitFor({ state: 'detached' });
             expect(await editedTask.count()).toBe(0);
-            expect(
-              await page
-                .getByText(taskA + '的已保存内容', { exact: true })
-                .count(),
-            ).toBe(0);
+            await expect
+              .poll(() =>
+                page.getByText(taskA + '的已保存内容', { exact: true }).count(),
+              )
+              .toBe(0);
             expect(
               await sessionRow(created.threadId)
                 .locator('[data-session-schedule-mark]')

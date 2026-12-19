@@ -443,13 +443,17 @@ export function AllRiceSettingsLauncher({
   settingsOpen,
   openSettings,
 }: SettingsLauncherOwnerProps) {
-  return (
+  const button = (
     <SidebarSettingsButton
       collapsed={!wide}
-      className={wide ? mobileCss.nativeSettingsButton : undefined}
       expanded={settingsOpen}
       onOpen={openSettings}
     />
+  );
+  return wide ? (
+    <div className={mobileCss.nativeSettingsLauncher}>{button}</div>
+  ) : (
+    button
   );
 }
 

@@ -998,6 +998,7 @@ export function bindEmployeeDelegationSidebar(
       );
       const reference = ctx.sessions.retain(id, {
         source: 'allriceTeamConversation',
+        facets: { conversation: true },
         signal: stop.signal,
       });
       stop.signal.addEventListener('abort', () => reference.release(), {
@@ -2065,6 +2066,7 @@ export function bindEmployeeChildHistory(
     if (!address) throw Error('Child catalog unavailable');
     const reference = ctx.sessions.retain(address, {
       source: 'allriceChildHistory',
+      facets: { conversation: true },
       signal,
     });
     const release = () => reference.release();

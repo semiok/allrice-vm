@@ -359,18 +359,16 @@ for (const lane of ['legacy', 'account'] as const) {
             'ALLRICE_MET309_RESIGN_PREVIOUS_PROVIDER must name the built RC.2 Person VM package entry',
           );
         const previousProviderEntry = await realpath(previousProviderPath);
-        const previousContracts = createRequire(previousProviderEntry).resolve(
-          '@allrice/contracts',
-        );
-        const previousDistribution = await import(
-          pathToFileURL(previousContracts).href
-        );
+        // Resolve the previous build with Node's loader. Vitest's aliases
+        // otherwise replace the RC.2 package's dependencies with RC.4 sources.
+        const requirePrevious = createRequire(previousProviderEntry);
+        const previousDistribution = requirePrevious('@allrice/contracts');
         expect(previousDistribution.DSH_INSTALLED_DISTRIBUTION.generation).toBe(
           oldGeneration,
         );
-        const { MicrosandboxPersonVm: PreviousPersonVm } = (await import(
-          pathToFileURL(previousProviderEntry).href
-        )) as { MicrosandboxPersonVm: typeof MicrosandboxPersonVm };
+        const { MicrosandboxPersonVm: PreviousPersonVm } = requirePrevious(
+          previousProviderEntry,
+        ) as { MicrosandboxPersonVm: typeof MicrosandboxPersonVm };
         const birth = {
           birthGeneration: oldGeneration,
           artifactId: 'sha256:' + old.artifactSha256,

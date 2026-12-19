@@ -45,7 +45,7 @@
   .employeeCard:hover {
     background: var(--allrice-sidebar-hover);
   }
-  .header .info:hover {
+  .info:hover {
     background: var(--allrice-session-selected);
     color: var(--dsw-alias-label-primary);
   }
@@ -97,7 +97,7 @@
 .header [aria-expanded='false'] .expandIcon {
   transform: rotate(-90deg);
 }
-.header .info {
+.info {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -126,14 +126,13 @@
   font-weight: 400;
   line-height: 18px;
 }
-.sessions > .more {
+.more {
   border: 0;
   background: transparent;
   color: var(--dsw-alias-label-secondary);
   cursor: pointer;
   display: inline-block;
   height: auto;
-  font-family: inherit;
   line-height: normal;
 }
 .sessions {
@@ -179,7 +178,7 @@
   padding: 8px 8px 8px 12px;
   line-height: 20px;
 }
-.sessions > .more {
+.more {
   padding: 6px 12px;
   font-size: 12px;
 }
@@ -252,7 +251,7 @@
   pointer-events: auto;
 }
 @media (hover: none) {
-  .header .info {
+  .info {
     min-width: 44px;
     min-height: 44px;
   }
@@ -269,7 +268,7 @@
   display: none;
 }
 
-.header .newChat {
+.newChat {
   display: grid;
   place-items: center;
   flex: none;
@@ -283,7 +282,7 @@
   cursor: pointer;
   font: inherit;
 }
-.header .newChat:hover {
+.newChat:hover {
   background: var(--ar-surface-hover);
   color: var(--dsw-alias-label-primary);
 }
@@ -296,12 +295,12 @@
   background: var(--allrice-session-selected);
 }
 @media (pointer: coarse) {
-  .header .newChat {
+  .newChat {
     width: 44px;
     height: 44px;
   }
 
-  .header .info {
+  .info {
     min-width: 44px;
     min-height: 44px;
   }
