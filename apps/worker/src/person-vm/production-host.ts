@@ -2327,6 +2327,7 @@ export function createProductionPersonVmHost(input: {
           let reopen: (() => void) | undefined;
           const resume = () => {
             upgradeDrained = undefined;
+            upgradeDrainRequested = false;
             pauseIdle = false;
             reopen?.();
             resumeAccountClaims?.();

@@ -85,11 +85,99 @@ const pluginInventory = new Set([
   'registries',
 ]);
 const pluginMarket = new Set(['pluginMarket']);
+const pluginInstallation = new Set([
+  'actionCards',
+  'pluginRecommendations',
+  'pluginRegistryProbe',
+]);
 const dynamicPlugins = new Set(['dynamicCordisRunner']);
 const runtimeUpgrade = new Set(['runtimeUpgrade', 'updater', 'dshUpdater']);
 const credentialManagement = new Set(['credentials', 'credentialsController']);
-const filePreview = new Set(['workspaceFiles', 'officeToPdf']);
+const filePreview = new Set([
+  'workspaceFiles',
+  'officeToPdf',
+  'officeKit',
+  'desktopFiles',
+]);
 const sessionReading = new Set(['sessionStatus']);
+const unmanagedHistory = new Set([
+  'page',
+  'wait',
+  'state',
+  'observeEvent',
+  'observeProjections',
+  'observeState',
+]);
+
+// Page dispatch can run on an owner Peer. Each admitted method must use the
+// page scope, tenant publication checks and the exact generated payload codec.
+const pageNativeMethods = new Set([
+  'agentPresets/list',
+  'agentPresets/read',
+  'commands/execute',
+  'commands/list',
+  'directoryPicker/createDirectory',
+  'directoryPicker/list',
+  'directoryPicker/pick',
+  'dynamicCordisRunner/inventory',
+  'fileReferences/list',
+  'fileUploads/upload',
+  'goals/get',
+  'job/kill',
+  'job/list',
+  'llm/listConfigurableProviders',
+  'llm/listProviders',
+  'models/catalog',
+  'permissionPresets/catalog',
+  'pluginInventory/list',
+  'pluginManager/listBundles',
+  'pluginManager/listPlugins',
+  'pluginManager/listVersionExemptions',
+  'pluginManager/registries',
+  'pluginMarket/listIndexes',
+  'pluginMarket/search',
+  'remoteAccess/follow',
+  'session/attachment',
+  'session/cancel',
+  'session/control',
+  'session/create',
+  'session/events',
+  'session/follow',
+  'session/fork',
+  'session/list',
+  'session/projections',
+  'session/prompt',
+  'session/rename',
+  'session/search',
+  'session/selectModel',
+  'session/updateQueue',
+  'sessionReferenceResolver/candidates',
+  'settings/describe',
+  'settings/mutate',
+  'settings/replace',
+  'settings/update',
+  'skills/list',
+  'terminal/attach',
+  'terminal/close',
+  'terminal/create',
+  'terminal/environment',
+  'terminal/list',
+  'terminal/rename',
+  'terminal/retain',
+  'terminal/shells',
+  'userQuestions/answer',
+  'userQuestions/attachWait',
+  'workspace/follow',
+  'workspace/insertSessionBefore',
+  'workspace/pinSession',
+  'workspace/unpinSession',
+]);
+
+export function isPageNativeMethod(endpoint: string) {
+  return pageNativeMethods.has(endpoint);
+}
+
+const personalSettings = new Set(['appearance', 'general', 'locale']);
 
 function inCategory(endpoint: Method, values: ReadonlySet<string>) {
   return values.has(endpoint.namespace) || values.has(endpoint.service);
@@ -116,8 +204,27 @@ export function sensitivePageCapability(
     return;
   }
   if (inCategory(endpoint, authentication)) return 'native-identity';
-  if (inCategory(endpoint, sessionReading)) return 'session-reading';
   if (
+    inCategory(endpoint, sessionReading) ||
+    (namespace === 'session' && unmanagedHistory.has(method))
+  )
+    return 'session-reading';
+  if (
+    (namespace === 'workspace' && method === 'archiveAllSessions') ||
+    (namespace === 'schedule' &&
+      ['create', 'run', 'deleteInactive', 'view', 'deliveryLimits'].includes(
+        method,
+      )) ||
+    (namespace === 'permissionPresets' && method === 'set') ||
+    (namespace === 'agentTeams' && method === 'setEnabled') ||
+    (namespace === 'models' && method === 'initializeDefaultModel') ||
+    (namespace === 'terminal' && ['watch', 'handBack'].includes(method)) ||
+    (namespace === 'subagents' &&
+      ['interruptByUser', 'selectModelByUser'].includes(method))
+  )
+    return 'platform-settings';
+  if (
+    inCategory(endpoint, pluginInstallation) ||
     (inCategory(endpoint, pluginManagement) && !pluginInventory.has(method)) ||
     (inCategory(endpoint, pluginMarket) &&
       /^(?:set|update|replace|mutate)/u.test(method)) ||
@@ -187,7 +294,9 @@ export function sensitivePageCapability(
     }
     if (
       !configuration.providerSettings ||
-      (typeof ns === 'string' && configuration.providerSettings.has(ns))
+      typeof ns !== 'string' ||
+      !personalSettings.has(ns) ||
+      configuration.providerSettings.has(ns)
     ) {
       return 'provider-configuration';
     }

@@ -1,6 +1,6 @@
 import { createRequire } from 'node:module';
 import { build as esbuild, type BuildOptions, type Plugin } from 'esbuild';
-import { dshClientSourceAliases } from '../../../apps/web/next.config';
+import { dshClientSourceAliases } from '../../../apps/web/dsh-client-source-entries';
 
 const fromWeb = createRequire(
   new URL('../../../apps/web/package.json', import.meta.url),

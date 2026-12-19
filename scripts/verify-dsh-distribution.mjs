@@ -2,6 +2,8 @@ import {
   collectPrivateDshImports,
   distributionFacts,
   upstreamProvenance,
+  verifyDshClientSourceEntries,
+  verifyNativeSessionReplay,
 } from './dsh-distribution-facts.mjs';
 import { readReplayContract } from './dsh-golden-replay-contract.mjs';
 import { verifyStockDshLayout } from './verify-dsh-controlled-patches.mjs';
@@ -61,6 +63,10 @@ const [
 ]);
 
 const { installed, candidate } = distributionFacts(distribution);
+await Promise.all([
+  verifyDshClientSourceEntries(root, installed.version, compatibility),
+  verifyNativeSessionReplay(root, distribution, compatibility),
+]);
 
 assert(
   isDeepStrictEqual(upstream, upstreamProvenance(distribution)),

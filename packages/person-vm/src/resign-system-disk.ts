@@ -175,5 +175,9 @@ export function personVmResignSystemDisk(
       await rm(staging, { force: true });
       await syncDiskPoolDirectory(dirname(disk));
     },
+    async discardBackup() {
+      await rm(backup, { force: true });
+      await syncDiskPoolDirectory(dirname(disk));
+    },
   };
 }

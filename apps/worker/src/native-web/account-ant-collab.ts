@@ -1095,6 +1095,13 @@ export function createAccountAntCollab(
     },
     liveGrant,
     returnGrant,
+    async restoreConfiguredTools(agent: Agent, signal: AbortSignal) {
+      if (active.admittedTurns || !store) return;
+      const root = rootOf(agent);
+      if (root && store.hasEnabled(root.id) && !definitions(agent)) {
+        await restore(root.id, signal).catch(() => signal.throwIfAborted());
+      }
+    },
     async restoreAfterReadFailure(agent: Agent, signal: AbortSignal) {
       if (!store) return false;
       const root = rootOf(agent);

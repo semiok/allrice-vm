@@ -1034,6 +1034,8 @@ export function bindEmployeeAccountWorkbench(
         let submission:
           ReturnType<ConversationController['sendSession']> | undefined;
         let submittedRoot: AccountWorkbenchRoot | undefined;
+        let promptSettled: Promise<unknown> | undefined;
+        let nativeOwnsAttachments = false;
         let attachments: ReturnType<ConversationController['createDrafts']> =
           [];
         const create = !owner.threadId;
@@ -1171,27 +1173,33 @@ export function bindEmployeeAccountWorkbench(
             receiptUnavailable = reject;
           });
           let submittedId: string | undefined;
-          queue.observeSubmission(submitting, (requestId) => {
-            submittedId = requestId;
-            port.prepareDraftPrompt?.(root, requestId, draftModel);
-            firstMessageTitles.set(root, firstMessageTitle(text));
-            stagingThreads.delete(root.target.threadId);
-            publish();
-            if (tracker)
-              void waitForDraftSnapshot(
-                () => {
-                  const result = tracker.draftReceipt(root, requestId);
-                  if (result) return result;
-                  if (
-                    tracker.read(root)?.phase === 'checking' &&
-                    !view.snapshot().checkingReceipt
-                  )
-                    view.patch({ checkingReceipt: true });
-                },
-                tracker.subscribe,
-                submitting,
-              ).then(receiptArrived, receiptUnavailable);
-          });
+          queue.observeSubmission(
+            submitting,
+            (requestId) => {
+              submittedId = requestId;
+              port.prepareDraftPrompt?.(root, requestId, draftModel);
+              firstMessageTitles.set(root, firstMessageTitle(text));
+              stagingThreads.delete(root.target.threadId);
+              publish();
+              if (tracker)
+                void waitForDraftSnapshot(
+                  () => {
+                    const result = tracker.draftReceipt(root, requestId);
+                    if (result) return result;
+                    if (
+                      tracker.read(root)?.phase === 'checking' &&
+                      !view.snapshot().checkingReceipt
+                    )
+                      view.patch({ checkingReceipt: true });
+                  },
+                  tracker.subscribe,
+                  submitting,
+                ).then(receiptArrived, receiptUnavailable);
+            },
+            (settled) => {
+              promptSettled = settled;
+            },
+          );
           owner.preparation = undefined;
           // The RPC and its attachment leases can outlive the visible draft.
           // Only evidence for this request decides when to reveal the session.
@@ -1201,6 +1209,9 @@ export function bindEmployeeAccountWorkbench(
             ids,
             'queue',
             submitting,
+            () => {
+              nativeOwnsAttachments = true;
+            },
           );
           const onReturned = (accepted: boolean) => {
             if (!submittedId) throw Error('Draft prompt unavailable');
@@ -1215,6 +1226,7 @@ export function bindEmployeeAccountWorkbench(
             ),
           ]);
           if (result !== 'accepted') throw Error('Draft prompt not accepted');
+          nativeOwnsAttachments = true;
           const focused = draft === owner && getSelected() === rootView;
           closeDraft(owner);
           if (focused)
@@ -1282,11 +1294,17 @@ export function bindEmployeeAccountWorkbench(
           owner.releasePending = undefined;
           const release = () => {
             attempt.abort();
-            if (attachments.length)
+            if (!nativeOwnsAttachments && attachments.length)
               conversation.releaseDraftAttachments(attachments);
           };
           if (submission)
-            void submission.then(release, release).catch(() => {});
+            void submission
+              .then(
+                () => promptSettled,
+                () => promptSettled,
+              )
+              .then(release, release)
+              .catch(() => {});
           else release();
         }
       }
@@ -1354,6 +1372,61 @@ export function bindEmployeeAccountWorkbench(
           PendingWelcomePanel,
         ),
       );
+      type NativeId = SessionReference['sessionId'];
+      const withdrawnRoots = new Set<NativeId>();
+      function belongsTo(id: NativeId, root: NativeId) {
+        const visited = new Set<NativeId>();
+        let current: NativeId | undefined = id;
+        while (current && !visited.has(current)) {
+          if (current === root) return true;
+          visited.add(current);
+          current = native.sessions.subagentAddress(current)?.parentSessionId;
+        }
+        return false;
+      }
+
+      // A stock RecentSessionViews reference cannot reopen an owner-revoked
+      // root, including after the native Session scope itself was disposed.
+      const sessions = native.sessions;
+      const originalRetain = Object.getOwnPropertyDescriptor(
+        sessions,
+        'retain',
+      );
+      const retain = sessions.retain;
+      const guardedRetain: typeof retain = (target, options) => {
+        const id = typeof target === 'string' ? target : target.parentSessionId;
+        if (
+          options?.source === 'recentViews' &&
+          [...withdrawnRoots].some((root) => belongsTo(id, root))
+        )
+          throw new DOMException(
+            'Session history withdrawn',
+            'NotAllowedError',
+          );
+        return retain.call(sessions, target, options);
+      };
+      Object.defineProperty(sessions, 'retain', {
+        configurable: true,
+        writable: true,
+        value: guardedRetain,
+      });
+      native.effect(() => () => {
+        if (
+          Object.getOwnPropertyDescriptor(sessions, 'retain')?.value !==
+          guardedRetain
+        )
+          return;
+        if (originalRetain)
+          Object.defineProperty(sessions, 'retain', originalRetain);
+        else Reflect.deleteProperty(sessions, 'retain');
+      });
+      function retireNativeTree(id: NativeId) {
+        withdrawnRoots.add(id);
+        for (const child of sessions.list.getSnapshot().ids)
+          if (child !== id && belongsTo(child, id)) retireNativeBinding(child);
+        retireNativeBinding(id);
+      }
+
       function retireNativeBinding(id: SessionReference['sessionId']) {
         const binding = native.sessions.binding(id);
         if (!binding || revokedBindings.has(binding)) return;
@@ -1391,7 +1464,7 @@ export function bindEmployeeAccountWorkbench(
               native.sessions.subagentAddress(mounted)?.parentSessionId === id)
           )
             withdrawCurrent(true, false, root);
-          else retireNativeBinding(id);
+          else retireNativeTree(id);
         };
         const done = () => {
           off();
@@ -1418,7 +1491,7 @@ export function bindEmployeeAccountWorkbench(
           if (revoked && id) {
             keepalive.withdraw(revoked);
             reauthorize.add(revoked.target.threadId);
-            retireNativeBinding(id);
+            retireNativeTree(id);
           } else if (releaseKeepalive) keepalive.clear();
           clearSelected?.();
           selected = null;
@@ -1668,6 +1741,8 @@ export function bindEmployeeAccountWorkbench(
           return 'unavailable';
         const nativeSessionId = id;
         if (authorized && !authorized()) return 'recheck';
+        if (port.isHostSelectionCurrent?.(root.target) === true)
+          withdrawnRoots.delete(id);
         const confirmSelection = (
           signal: AbortSignal,
           retainViewOnTemporaryFailure?: true,

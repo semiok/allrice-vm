@@ -55,9 +55,22 @@ function withManagedSearchLimits(schema) {
 }
 
 export function limitManagedSearchRequest(request) {
-  return request.tools
-    ? { ...request, tools: request.tools.map(withManagedSearchLimits) }
-    : request;
+  if (!request.tools && !request.toolHistory) return request;
+  const history = request.toolHistory;
+  return {
+    ...request,
+    ...(request.tools && { tools: request.tools.map(withManagedSearchLimits) }),
+    ...(history && {
+      toolHistory: {
+        ...history,
+        tools: history.tools.map(withManagedSearchLimits),
+        updates: history.updates.map((update) => ({
+          ...update,
+          additions: update.additions.map(withManagedSearchLimits),
+        })),
+      },
+    }),
+  };
 }
 
 /** One proof per invocation of the native provider, owned by its tool body. */

@@ -10,6 +10,7 @@
 #              [--person-vm-drain-socket=/private/…/owner]  current Worker socket; pass an admin session on fd 3
 #   deploy-dev --release-manager --rollback [<release-dir>]   back to the release before the current one
 #   deploy-dev --release-manager --recover                    restore after a deploy that could not finish
+#   When recovery needs a Worker drain, pass the maintenance session token on fd 3 (DRAIN_TOKEN).
 #   deploy-dev --status        configured vs running version, journal contract, rollback check, lock, recent deploys
 #
 # deploy-dev takes the deploy lock itself; do not wrap it in `deploy-lock run`.
@@ -63,7 +64,7 @@ WEB_LABEL=ai.bplabs.allrice40-dev-web; WORKER_LABEL=ai.bplabs.allrice40-dev-work
 WEB_PLIST="$HOME/Library/LaunchAgents/$WEB_LABEL.plist"
 WORKER_PLIST="$HOME/Library/LaunchAgents/$WORKER_LABEL.plist"
 DEPLOY_COMMAND='~/allrice40-dev/bin/deploy-dev'
-RECOVERY_HINT="Restore the pre-migration snapshot according to docs/runbooks/m1-database.md or fix forward (move $INFLIGHT aside first if it exists; keep $DISABLED for the next deploy); manual intervention required."
+RECOVERY_HINT="Keep $INFLIGHT and $DISABLED for --recover. See docs/runbooks/m1-database.md for pre-migration snapshot recovery."
 
 release_node_bin() { "$M1_PY" "$M1_TOOLS/service_target.py" release-node-bin "$1"; }
 
@@ -234,6 +235,27 @@ verify_no_committed_vm_wakes() {
   fi
 }
 
+resign_candidate_quiescent() {
+  local contract count
+  contract=$(contract_row) && [ "$contract" = row:1 ] &&
+    count=$(vm_upgrade_candidates) && [ "$count" = 0 ] &&
+    verify_no_committed_vm_wakes
+}
+
+stop_unactivated_resign_candidate() { # plist, release, port
+  local target
+  target=$("$M1_PY" -c 'import json,sys; print(json.load(open(sys.argv[1]))["root"])'     "$INFLIGHT/person-vm-resign.json") || return 1
+  [ "$target" = "$2" ] || return 1
+  stop_release_web && resign_candidate_quiescent || return 1
+  RELEASE_STOP_ATTEMPTED=1
+  RELEASE_STOP_UNCONFIRMED=1
+  WEB_SAFE_TO_REOPEN=""
+  "$M1_LAUNCHCTL" bootout "gui/$M1_UID/$WORKER_LABEL" || return 1
+  wait_for_worker_bootout "$1" "$2" "$3" &&
+    resign_candidate_quiescent || return 1
+  RELEASE_STOP_UNCONFIRMED=""
+}
+
 worker_drain_cli() {
   local boot=$1 pid=$2
   shift 2
@@ -347,10 +369,7 @@ PYTHON
   if [ "$process" = loaded ]; then
     if [ "$mode" = resign-restore ] &&
       { [ ! -f "$INFLIGHT/worker-exit" ] || [ "$(sed -n '1p' "$INFLIGHT/worker-exit")" != "$rel" ]; }; then
-      [ "$(vm_upgrade_candidates)" = 0 ] && port_closed "$port" &&
-        [ "$(job_state "$WORKER_LABEL" "$plist" "$rel")" = loaded ] || return 1
-      "$M1_LAUNCHCTL" bootout "gui/$M1_UID/$WORKER_LABEL" || return 1
-      wait_for_worker_bootout "$plist" "$rel" "$port"
+      stop_unactivated_resign_candidate "$plist" "$rel" "$port"
       return
     fi
     # Resume a previously acknowledged graceful shutdown that ended before
@@ -377,7 +396,12 @@ PYTHON
   [[ "$process" =~ ^running\ [1-9][0-9]*$ ]] || return 1
   pid=${process#running }
   RELEASE_STOP_UNCONFIRMED=1
-  boot=$(worker_boot) || return 1
+  boot=$(worker_boot) || boot=""
+  if [ "$mode" = resign-restore ] && { [ -z "$boot" ] || [ -z "$DRAIN_TOKEN" ]; }; then
+    stop_unactivated_resign_candidate "$plist" "$rel" "$port"
+    return
+  fi
+  [ -n "$boot" ] || return 1
   record_worker_exit_intent "$rel" "$pid" "$boot" || return 1
   # Only an agent staged with this policy stays loaded with no process after a
   # successful SIGTERM. Unconditional KeepAlive starts a replacement Worker.
@@ -641,14 +665,14 @@ refuse_restore() { # phase previous_sha reason
   return 1
 }
 verify_restored_vm_owner() { # release, required wake tick, [process], [managed], [boot ID]
-  local count="" process proof boot mode=""
-  verify_no_committed_vm_wakes || return 1
+  local count="" process proof boot mode="" wake_required=$2
+  if ! verify_no_committed_vm_wakes; then wake_required=yes; fi
   if [ "${4:-}" = managed ]; then
     mode=open
   else
     count=$(vm_upgrade_candidates) || return 1
   fi
-  if [ "$count" = 0 ] && [ "$2" != yes ]; then
+  if [ "$count" = 0 ] && [ "$wake_required" != yes ]; then
     [ -z "${3:-}" ] ||
       { [ "$(job_state "$WORKER_LABEL" "$WORKER_PLIST" "$1")" = "$3" ] &&
         worker_vm_recovery "$1" "${3#running }" ready >/dev/null &&
@@ -660,7 +684,7 @@ verify_restored_vm_owner() { # release, required wake tick, [process], [managed]
   [ -z "${3:-}" ] || [ "$process" = "$3" ] || return 1
   proof=$(worker_vm_recovery "$1" "${process#running }" "$mode") || return 1
   if [[ "$proof" == *' wake-ready' ]] ||
-    { [ "$2" != yes ] && [[ "$proof" == *' host-ready' ]]; }; then
+    { [ "$wake_required" != yes ] && [[ "$proof" == *' host-ready' ]]; }; then
     boot=${proof%% *}
     if [ "$(job_state "$WORKER_LABEL" "$WORKER_PLIST" "$1")" = "$process" ] &&
       { [ -z "${5:-}" ] || [ "$boot" = "$5" ]; }; then
@@ -734,6 +758,33 @@ print(d["root"],d["sha"],d["artifactId"],sep="\n")' "$INFLIGHT/person-vm-resign.
     verify_restored_vm_owner "$rel" "$need_wake" "$state" managed "$boot" >/dev/null || return 1
   log_deploy kind managed-resign-forward toRelease "$rel" toSha "$sha" toArtifact "$art" log "$BLOG" || return 1
   say "candidate ${sha:0:8} is healthy after journal activation"
+}
+
+restore_launch_plists() {
+  "$M1_PY" - "$INFLIGHT" "$WEB_PLIST" "$WORKER_PLIST" <<'PYTHON'
+import os, shutil, sys, tempfile
+
+inflight, *targets = sys.argv[1:]
+for role, target in zip(("web", "worker"), targets):
+    directory = os.path.dirname(target)
+    handle, path = tempfile.mkstemp(prefix=".allrice-restore-", dir=directory)
+    try:
+        source = os.path.join(inflight, role + ".plist")
+        with os.fdopen(handle, "wb") as output, open(source, "rb") as saved:
+            shutil.copyfileobj(saved, output)
+            output.flush()
+            os.fchmod(output.fileno(), os.fstat(saved.fileno()).st_mode & 0o777)
+            os.fsync(output.fileno())
+        os.replace(path, target)
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+PYTHON
 }
 
 # Put the saved launchd files back while compatible. Preserve the recovery
@@ -839,8 +890,8 @@ print(op)' "$INFLIGHT/person-vm-resign.json" "$rel" "$prev") || return 1
         sync_resign_recovery_state || return 1
     fi
   fi
-  cp -p "$INFLIGHT/web.plist" "$WEB_PLIST" && cp -p "$INFLIGHT/worker.plist" "$WORKER_PLIST" \
-    && cmp -s "$INFLIGHT/web.plist" "$WEB_PLIST" && cmp -s "$INFLIGHT/worker.plist" "$WORKER_PLIST" \
+  restore_launch_plists &&
+    cmp -s "$INFLIGHT/web.plist" "$WEB_PLIST" && cmp -s "$INFLIGHT/worker.plist" "$WORKER_PLIST" \
     || { say "could not put back the saved launchd files from $INFLIGHT"; return 1; }
   # Health alone does not prove this boot recovered its wake owner. Keep
   # the restored Worker running and retain the witness until plans settle.

@@ -209,6 +209,7 @@ export function installAccountEmployeeToolGuard(
           | 'setTurnIntent'
           | 'permitsTurnTools'
           | 'teamGrantAbsent'
+          | 'restoreConfiguredTools'
         >
       >;
     joinContextSections?: typeof joinContextSections;
@@ -288,6 +289,92 @@ export function installAccountEmployeeToolGuard(
       returning,
       options?.delegationDepthOf(agent),
       visibility,
+    );
+  }
+  if (options?.antCollab || options?.vocational) {
+    type InboxMessage = Agent['inbox']['nextTurn'][number];
+    const eligible = (agent: Agent, message: InboxMessage) =>
+      message.source.kind === 'user' &&
+      agent.session.header.parentSession === undefined &&
+      options.delegationDepthOf(agent) === 0 &&
+      !goalRound(agent) &&
+      !options.brandMedia?.isAiRoot(agent);
+
+    const prepare = async (agent: Agent, caller: AbortSignal) => {
+      const signal = AbortSignal.any([caller, options.lifetime]);
+      await Promise.all([
+        // Managed lease preparation joins through the Host before an offer.
+        // Standalone recovery still needs to run before native ToolStep.
+        options.waitForToolLease
+          ? undefined
+          : options.antCollab?.restoreConfiguredTools?.(agent, signal),
+        options.vocational &&
+          refreshVocationalPolicy(
+            options.vocational,
+            agent,
+            signal,
+            'projection',
+          ),
+      ]);
+    };
+
+    ctx.on(
+      'agent/inbox/inserted',
+      ({ agent, message }) => {
+        if (agent.status !== 'idle' || !eligible(agent, message)) return;
+        // Native send latches the wake during maintenance and only claims the
+        // message after the maintenance job joins.
+        void agent
+          .runMaintenance((signal) => prepare(agent, signal))
+          .catch(() => {
+            // Assembly and execution still require current authority.
+          });
+      },
+      { global: true },
+    );
+
+    ctx.on(
+      'agent/turn-stopping',
+      async ({ agent, signal }) => {
+        if (agent.inbox.nextTurn.some((message) => eligible(agent, message)))
+          await prepare(agent, signal);
+      },
+      { global: true },
+    );
+  }
+
+  // RC.4 returns claims on a pre-step exception. A definite authority refusal
+  // must retire just the failed human inputs before a later send can wake them.
+  if (options) {
+    type InboxMessageId = Agent['inbox']['nextTurn'][number]['id'];
+    const firstClaims = new WeakMap<
+      Agent,
+      { turn: number; ids: Set<InboxMessageId> }
+    >();
+    ctx.on(
+      'agent/inbox/claimed',
+      ({ agent, turn, message }) => {
+        if (message.source.kind !== 'user') return;
+        const current = firstClaims.get(agent);
+        if (current?.turn === turn) current.ids.add(message.id);
+        else firstClaims.set(agent, { turn, ids: new Set([message.id]) });
+      },
+      { global: true },
+    );
+    ctx.on(
+      'agent/error',
+      ({ agent, turn, step, error }) => {
+        const claims = firstClaims.get(agent);
+        if (
+          step !== 0 ||
+          claims?.turn !== turn ||
+          !(error instanceof AccountToolLeaseUnconfirmedError)
+        )
+          return;
+        for (const id of claims.ids) agent.inbox.remove(id);
+        firstClaims.delete(agent);
+      },
+      { global: true },
     );
   }
   const returnAllowsTool = (agent: Agent, name: string) =>
@@ -1362,6 +1449,7 @@ export function installAccountEmployeeToolGuard(
           contexts: prompt.contexts.filter(
             ({ name }) =>
               (!options.antCollab || team?.size || name !== 'team:identity') &&
+              (subagentEpoch || name !== 'subagent:identity') &&
               ((subagentEpoch && !delegated) || name !== 'tool:subagent:depth'),
           ),
         }),
@@ -1753,7 +1841,10 @@ export function installAccountEmployeeToolGuard(
           if ('timeoutMs' in args)
             assertShellTimeout(args.timeoutMs, options.shellInputError);
         }
-        if (subagent && exec.name === 'send_message') {
+        if (
+          subagent &&
+          (exec.name === 'send_message' || exec.name === 'interrupt_agent')
+        ) {
           if (
             !args ||
             typeof args !== 'object' ||
@@ -1770,14 +1861,18 @@ export function installAccountEmployeeToolGuard(
             active,
           );
           const liveRecipient = ctx.agents.get(recipient);
-          const direct = liveRecipient
-            ? isLiveDirectSubagent(ctx, liveRecipient, sender) ||
-              isLiveDirectSubagent(ctx, sender, liveRecipient)
-            : await inspectNativeSession(ctx, recipient, active).then(
-                ({ meta }) =>
-                  meta.origin === 'subagent' &&
-                  meta.parentSession === sender.id,
-              );
+          const direct =
+            exec.name === 'interrupt_agent'
+              ? liveRecipient &&
+                isLiveDirectSubagent(ctx, liveRecipient, sender)
+              : liveRecipient
+                ? isLiveDirectSubagent(ctx, liveRecipient, sender) ||
+                  isLiveDirectSubagent(ctx, sender, liveRecipient)
+                : await inspectNativeSession(ctx, recipient, active).then(
+                    ({ meta }) =>
+                      meta.origin === 'subagent' &&
+                      meta.parentSession === sender.id,
+                  );
           if (
             !direct ||
             ctx.agents.get(sender.id) !== sender ||
@@ -1817,7 +1912,11 @@ export function installAccountEmployeeToolGuard(
       try {
         if (isScheduleMutation(exec.name)) {
           if (!keepsAccountScheduleTarget(exec.name, exec.arguments))
-            return rejectBeforeDispatch();
+            throw Error(
+              exec.name === 'schedule_create'
+                ? '请将 target 设置为 this_session。员工定时任务只能在当前会话运行。'
+                : '请移除 target。员工定时任务不能改到其他会话。',
+            );
           if (!scheduleDefinition) await assertCurrent(active);
           result = await dispatch();
           // Native persistence already owns a committed create. Keep the

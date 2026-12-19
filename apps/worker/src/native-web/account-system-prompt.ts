@@ -27,6 +27,27 @@ export function accountSystemPrompt(
 ): typeof SystemPrompt {
   return class AccountSystemPrompt extends Native {
     private readonly assembling = new WeakSet<Assembly>();
+    private readonly guarded = new WeakSet<
+      Awaited<ReturnType<SystemPrompt['assemble']>>
+    >();
+
+    override refreshContext(
+      ...args: Parameters<SystemPrompt['refreshContext']>
+    ) {
+      const refreshed = super.refreshContext(...args);
+      if (!this.guarded.has(args[0])) return refreshed;
+      // RC.4 can restore required contexts after the original assembly.
+      // Keep only the subagent contexts admitted for this native step.
+      const names = new Set(args[0].contexts.map(({ name }) => name));
+      return {
+        ...refreshed,
+        contexts: refreshed.contexts.filter(
+          ({ name }) =>
+            (name !== 'subagent:identity' && name !== 'tool:subagent:depth') ||
+            names.has(name),
+        ),
+      };
+    }
 
     override async assemble(input: Assembly = {}) {
       if (input.agent === undefined) return super.assemble(input);
@@ -54,7 +75,9 @@ export function accountSystemPrompt(
             a.name < b.name ? -1 : a.name > b.name ? 1 : 0,
           );
         }
-        return { ...prompt, tools: structuredClone(tools) };
+        const checked = { ...prompt, tools: structuredClone(tools) };
+        this.guarded.add(checked);
+        return checked;
       } finally {
         toolDeclarations.delete(context);
         this.assembling.delete(context);

@@ -2,18 +2,16 @@ import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 
 import { defineConfig } from 'vitest/config';
+import { dshClientSourceAliases } from './apps/web/dsh-client-source-entries.ts';
 import { testTags } from './scripts/ci-integration-tests.mjs';
 import { principalFixtureTransform } from './packages/d-entry-principal/test/fixture-transform.js';
 
 const webRequire = createRequire(
   new URL('./apps/web/package.json', import.meta.url),
 );
-const nativeUiSources = ['primitives', 'dockkit'].map((name) => ({
-  find: new RegExp('^@deepseek-ai/dsh-client-ui-' + name + '(?:/client)?$'),
-  replacement: webRequire.resolve(
-    '@deepseek-ai/dsh-client-ui-' + name + '/src/client/index.ts',
-  ),
-}));
+const nativeUiSources = Object.entries(dshClientSourceAliases).map(
+  ([find, entry]) => ({ find, replacement: webRequire.resolve(entry) }),
+);
 
 export default defineConfig({
   plugins: [principalFixtureTransform],

@@ -1,5 +1,6 @@
 import { Context } from '@deepseek-ai/cordis';
 import Sessions from '@deepseek-ai/dsh-session-store';
+import PersistedSessionData from '@deepseek-ai/dsh-session-data-persisted';
 import * as Persistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import Projections from '@deepseek-ai/dsh-session-projection';
 import Query from '@deepseek-ai/dsh-session-query-sqlite';
@@ -17,6 +18,16 @@ import { visibleNativeText } from './allrice-native-display.mjs';
 import './allrice-dsh-inputs.mjs';
 import './allrice-dsh-waits.mjs';
 
+class ReadonlySessionData extends PersistedSessionData {
+  async create() {
+    throw Error('NATIVE_QUERY_READ_ONLY');
+  }
+  async open(id, options) {
+    if (options.mode !== 'read') throw Error('NATIVE_QUERY_READ_ONLY');
+    return super.open(id, options);
+  }
+}
+
 /** Internal storage composition, not an authorization boundary. The caller must
  * resolve the approved namespace/reader before entering; no HTTP accepts paths.
  * No Agent, model, Session creation/resume, writer or search index is installed. */
@@ -25,6 +36,7 @@ export async function withNativeQueryReader(storageNamespace, read) {
   try {
     for (const [plugin, config] of [
       [Sessions],
+      [ReadonlySessionData],
       [Projections],
       [Fs],
       [SystemPrompt, {}],
@@ -222,11 +234,18 @@ export async function readNativeSubagentSummary(
           agent?.session === session
             ? agent.status
             : undefined;
-        // The native tool supplies its task as the first text block; later
-        // blocks can be internal continuable return guidance, not the task.
-        const task = own.find(
-          (e) => e.type === 'user/message' && e.data.source.kind === 'user',
-        )?.data.content[0];
+        // RC.4 prefixes the initial task with native sender attribution.
+        // Require that exact creator and only use the child's initial input.
+        const initial = own.find((e) => e.type === 'user/message')?.data;
+        const sender = initial?.source;
+        const task =
+          sender?.kind === 'agent-message' &&
+          sender.form === 'relay' &&
+          sender.senderSessionId === row.parentId
+            ? initial.content[1]
+            : sender?.kind === 'user' && sender.rpcId === undefined
+              ? initial.content[0]
+              : undefined;
         const summary = {
           kind: 'child',
           id: row.id,

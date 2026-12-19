@@ -1,3 +1,4 @@
+import { dshClientSourceAliases } from '../apps/web/dsh-client-source-entries.ts';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -297,11 +298,10 @@ try {
               filter:
                 /^@deepseek-ai\/dsh-client-ui-(primitives|dockkit)(\/client)?$/,
             },
-            ({ path }) => ({
-              path: require.resolve(
-                path.replace(/\/client$/, '') + '/src/client/index.ts',
-              ),
-            }),
+            ({ path }) => {
+              const target = dshClientSourceAliases[path];
+              if (target) return { path: require.resolve(target) };
+            },
           );
         },
       },

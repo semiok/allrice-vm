@@ -1561,11 +1561,10 @@ suite(
         observation: { source: 'live' },
       });
       f.h.inject(child, '下个 step 再处理');
-      await f.h.ctx.subagents.interruptByParent(
-        child.id,
-        f.h.root.id,
-        'continuable',
-      );
+      f.h.ctx.subagents.interrupt(child.id, {
+        kind: 'ancestor',
+        agent: f.h.root,
+      });
       await child.whenIdle();
       await f.h.wait();
       for (const session of f.h.ctx.sessions.list())

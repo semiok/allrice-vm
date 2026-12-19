@@ -4867,14 +4867,22 @@ export function createAccountWorkbenchBrowser(
           const write = fields.endpoint === 'schedule/edit';
           if (write) {
             scheduleWrites++;
-            invalidateScheduleCatalog(true);
+            scheduleRead++;
+            invalidateStartupReadRpcEndpoint('schedule/catalog');
           }
           return trackRpc(
             (write ? runMutatingWrite(dispatch) : dispatch())
-              .then((reply) => {
+              .then(async (reply) => {
                 if (denied()) return new Response(null, { status: 403 });
                 if (!reply.ok) invalidateScheduleCatalog();
-                else if (write) invalidateScheduleCatalog(true);
+                else if (write) {
+                  const result = z
+                    .object({ result: z.object({ ok: z.boolean() }) })
+                    .parse(await reply.clone().json());
+                  if (denied() || init.signal?.aborted)
+                    return new Response(null, { status: 403 });
+                  if (result.result.ok) invalidateScheduleCatalog(true);
+                }
                 return reply;
               })
               .catch((error: unknown) => {

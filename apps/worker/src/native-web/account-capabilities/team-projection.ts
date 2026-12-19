@@ -232,6 +232,7 @@ export function projectTeamModelRequest(
       const sections = source.sections.filter(
         ({ name }) =>
           (message === latestContext || name !== 'team:identity') &&
+          (subagent.length !== 0 || name !== 'subagent:identity') &&
           (showSubagentDepth || name !== 'tool:subagent:depth'),
       );
       if (sections.length === source.sections.length) return [message];

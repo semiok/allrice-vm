@@ -22,11 +22,40 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
     );
   };
 
+  // The activity row body calls the public workspace navigation directly.
+  // Route a discovered child through the same live, read-only sidebar owner.
+  ctx.inject(['uiWorkspace', 'sessions'], (scope) => {
+    const workspace = scope.uiWorkspace;
+    const original = Object.getOwnPropertyDescriptor(workspace, 'openSession');
+    const enter = workspace.openSession;
+    const routed = (/** @type {Parameters<typeof enter>[0]} */ target) => {
+      const id = typeof target === 'string' ? target : target.childSessionId;
+      const address = scope.sessions.subagentAddress(id);
+      if (address) open(address);
+      else if (typeof target === 'string') return enter.call(workspace, target);
+    };
+    Object.defineProperty(workspace, 'openSession', {
+      configurable: true,
+      writable: true,
+      value: routed,
+    });
+    scope.effect(() => () => {
+      if (
+        Object.getOwnPropertyDescriptor(workspace, 'openSession')?.value !==
+        routed
+      )
+        return;
+      if (original) Object.defineProperty(workspace, 'openSession', original);
+      else Reflect.deleteProperty(workspace, 'openSession');
+    });
+  });
+
   // Preserve DSH's lineage and activity components, routing their navigation
   // through the same read-only child pane as direct employee links.
   const navigationSlots = /** @type {const} */ ([
     'conversation.session.header.lineage',
     'conversation.session.panel.activity.item.actions',
+    'shell.overlay',
   ]);
   for (const name of navigationSlots) {
     ctx.slots.inject(name, () => {
@@ -43,7 +72,11 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
         const native = ctx.slots
           .entries(name)
           .find(
-            (entry) => entry.options.id !== id && entry.locale === 'subagent',
+            (entry) =>
+              entry.options.id !== id &&
+              entry.locale === 'subagent' &&
+              (name !== 'shell.overlay' ||
+                entry.options.id === 'subagent.session-drop'),
           );
         if (native === source) return;
         source = native;
@@ -59,6 +92,19 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
           locale: native.locale,
           inject: (/** @type {unknown[]} */ ...args) => {
             const navigation = Reflect.apply(nativeInject, undefined, args);
+            if (name === 'shell.overlay') {
+              return {
+                ...navigation,
+                openAside(
+                  /** @type {import('@deepseek-ai/dsh-session').SessionId} */ id,
+                  /** @type {string | undefined} */ paneId,
+                ) {
+                  const address = ctx.sessions.subagentAddress(id);
+                  if (address) open(address);
+                  else navigation.openAside(id, paneId);
+                },
+              };
+            }
             return {
               ...navigation,
               ...('openChild' in navigation && { openChild: open }),

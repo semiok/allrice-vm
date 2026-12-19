@@ -23,7 +23,7 @@ export const DSH_INSTALLED_DISTRIBUTION = {
       birthJournalContract: 1,
       journalContract: 2,
       replayEvidence:
-        'sha256:300c8342df07822eedad0172a81953d75138dbf05368f9fced960c330d5e16c2',
+        'sha256:d3fb08aaabbd6e2289ba9c0c55e22e8d5b18e6b141b25ff9df0a58ad962c6092',
     },
   ],
 } as const;

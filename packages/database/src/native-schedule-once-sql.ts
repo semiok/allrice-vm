@@ -405,11 +405,42 @@ function nativeOnceSqlStore(options: NativeOnceSqlOptions) {
     return bounded(async (tx) => {
       const p = await partition(tx, 'share');
       const now = await requireActive(tx, p, w);
-      const loaded = await controls(tx);
+      const loaded = (await controls(tx)).filter(
+        ({ snapshot }) => snapshot.task !== null,
+      );
+      const occurrences = new Map<string, NativeOnceOccurrence>();
+      if (loaded.length) {
+        const keys = loaded.map(({ snapshot: { control } }) => ({
+          control_id: control.controlId,
+          occurrence_id: control.dispatch.occurrenceId,
+          automation_id: control.automationId,
+          revision: control.revision,
+          scheduled_at: control.at,
+        }));
+        const found = await tx<
+          (OccurrenceRow & { lookup_control_id: string })[]
+        >`
+          select wanted.control_id as lookup_control_id, occurrence.*
+          from jsonb_to_recordset(${sqlJson(tx, keys)}::jsonb) as wanted(
+            control_id text, occurrence_id text, automation_id uuid,
+            revision bigint, scheduled_at text
+          )
+          join allrice_native_once_occurrences occurrence on
+            occurrence.occurrence_id = wanted.occurrence_id or
+              (occurrence.automation_id = wanted.automation_id and
+               occurrence.revision = wanted.revision and
+               occurrence.scheduled_at = wanted.scheduled_at)`;
+        for (const row of found) {
+          if (occurrences.has(row.lookup_control_id))
+            reject('occurrence_conflict');
+          occurrences.set(row.lookup_control_id, occurrence(row));
+        }
+      }
       const records: Record<string, unknown> = Object.create(null);
       const pausedIds: string[] = [];
       for (const r of loaded)
         if (r.snapshot.task !== null) {
+          const existingOccurrence = occurrences.get(r.control_id);
           // Reuse exact full-task/receipt checks. This is a pure validation plan,
           // not a synthetic persisted write and never an execution grant.
           prepareNativeOnceMutation({
@@ -432,11 +463,11 @@ function nativeOnceSqlStore(options: NativeOnceSqlOptions) {
               }),
             },
             decodeTask: options.decodeTask,
-            existingOccurrence: await findOccurrence(tx, r.snapshot.control),
+            existingOccurrence,
           });
           if (
             (r.snapshot.task as NativeOnceTask).lastDelivery &&
-            !(await findOccurrence(tx, r.snapshot.control))
+            !existingOccurrence
           )
             reject('occurrence_missing');
           const c = r.snapshot.control;

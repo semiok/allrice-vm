@@ -42,7 +42,8 @@ export function checkScheduledDelivery(
         !record ||
         !isFixedSessionSchedule(record) ||
         record.target.sessionId !== sessionId ||
-        record.status !== 'active' ||
+        (record.status !== 'active' &&
+          !(record.kind === 'rrule' && record.status === 'ended')) ||
         !isRecurringScheduleRecord(record)
       )
         return deny();

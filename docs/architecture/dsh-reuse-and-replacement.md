@@ -356,6 +356,8 @@ Allrice 的公开事件不含原生推理正文，因此不伪造 ReasoningRow �
 
 `patch-ledger.json` 的 `patches` 只记录当前一代 DSH 的协议扩展；每项都必须是 `protocol-extension`、指向 AllRice 自己的文件并在本页有入口。DSH 包本身不打补丁；Next 等非 DSH 补丁另行治理。
 
+MET-309 U4 统一复用 RC.4 primitives 和 dockkit 的 npm 公开 `./src/*` 导出。Next、Vitest、浏览器夹具和 UI 门禁从同一份映射读取这两个 React 入口。发行门禁核对已安装包的精确版本、公开导出和解析路径。运行中的 DSH 浏览器仍加载上游 `./client` 模块。
+
 `pnpm dsh:verify` 同时检查单代规则与本清单，并输出 `dshPackages` 和 `dshVersion`。回放场景列表仅表示已配置，不代表本命令执行过这些测试；真实回放继续由已有 CI/验收入口执行。
 
 以下条目的复核日期/版本统一继承“本轮复核”。测试路径以仓库根目录为起点。退役必须在同一 PR 删除相应旧实现、更新机器清单并留下验证结果；一项适配中的少量机制可退役，不代表它承担的整项治理责任可以删除。

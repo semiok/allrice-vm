@@ -1406,7 +1406,7 @@ export async function apply(ctx: Context, config: Configuration) {
         }
         const staged = turnContext.stage(agent, candidate, signal);
         const prepared = sessionBinding.vocational;
-        if (staged && agent?.status === 'idle' && prepared?.length) {
+        if (staged && agent && prepared !== undefined) {
           // Reuse the authorized preparation before the native declaration
           // snapshot. Assembly and dispatch still recheck current authority.
           await vocational.registration

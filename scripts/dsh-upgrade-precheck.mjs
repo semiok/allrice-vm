@@ -127,11 +127,22 @@ const upgradeDisabled = [
   'remote-connection',
   'shared-texture',
   'mcp-manager',
+  'action-cards',
+  'client-ui-action-cards',
+  'creation-recommendations',
+  'client-ui-creation-recommendations',
+  'plugin-recommendations',
+  'client-ui-plugin-recommendations',
+  'entry-customization',
+  'plugin-package-inventory-deepseek',
 ];
 
 const surfacePatterns = {
   'computer-use':
     /\b(?:cua|computer[ -]?use|computer[ -]?control|desktop[ -]?control|frame[ -]?forwarding|shared[ -]?texture|app[ -]?cast|screen[ -]?cast)\b/i,
+  'plugin-installation':
+    /\b(?:action[ -]?cards|(?:creation|plugin)[ -]?recommendations|entry[ -]?customization|plugin[ -]?registry[ -]?probe)\b/i,
+  'plugin-inventory': /\bplugin[ -]?package[ -]?inventory\b/i,
   'cloud-audio':
     /\b(?:cloud[ -]?audio|voice[ -]?input|speech[ -]?to[ -]?text|text[ -]?to[ -]?speech|audio[ -]?transcri\w*|speech[ -]?(?:transcribe|configure))\b/i,
   'remote-pairing':
@@ -150,7 +161,13 @@ const surfacePatterns = {
   'image-data': /\b(?:images?|screenshot\w*)\b/i,
   'updates-resources': /\b(?:update\w*|download\w*|resources?)\b/i,
 };
-const deniedSurfaces = ['computer-use', 'cloud-audio', 'remote-pairing'];
+const deniedSurfaces = [
+  'computer-use',
+  'cloud-audio',
+  'remote-pairing',
+  'plugin-installation',
+  'plugin-inventory',
+];
 const privateOutboundSurfaces = ['feedback', 'log-upload', 'telemetry'];
 const monitored = [...Object.keys(surfacePatterns), 'other'];
 

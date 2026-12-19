@@ -134,3 +134,20 @@
   disabled: true
 - id: tool-agent-team
   disabled: true
+# Managed employees cannot install recommended plugins or export plugin inventory.
+- id: action-cards
+  disabled: true
+- id: client-ui-action-cards
+  disabled: true
+- id: creation-recommendations
+  disabled: true
+- id: client-ui-creation-recommendations
+  disabled: true
+- id: plugin-recommendations
+  disabled: true
+- id: client-ui-plugin-recommendations
+  disabled: true
+- id: entry-customization
+  disabled: true
+- id: plugin-package-inventory-deepseek
+  disabled: true

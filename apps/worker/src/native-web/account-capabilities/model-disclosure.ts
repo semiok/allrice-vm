@@ -1632,7 +1632,8 @@ export function installModelDisclosureHistory(
           }
         }
       }
-      const snapshotCut = frame.type === 'snapshot' ? frame.cursor : undefined;
+      const snapshotCut =
+        frame.records !== undefined ? frame.cursor : undefined;
       if (frame.type === 'projection') {
         for (const { key, val } of frame.changes ?? [
           { key: frame.key, val: frame.value },
@@ -1645,7 +1646,7 @@ export function installModelDisclosureHistory(
             key,
             projectionCut.values[key],
             projectionCut.asOfSeq,
-            snapshotCut,
+            frame.type === 'snapshot' ? frame.cursor : projectionCut.asOfSeq,
           );
       if (frame.type === 'rows') {
         for (const job of frame.jobs ?? []) {

@@ -604,7 +604,12 @@ export async function apply(ctx, { cliPath, ...selection }) {
                   },
                 },
               ]
-            : []),
+            : [
+                {
+                  id: 'attachment-local',
+                  config: { maxImageBytes: 20 * 1024 * 1024 },
+                },
+              ]),
           ...(commandMemory ?? []),
           ...modelPatches,
           ...(modelAdapter

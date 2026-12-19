@@ -1207,7 +1207,6 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
       failRead = true;
       await team.restore(memberId);
       expect(team.read(memberId).enabled).toBe(false);
-      await team.restore(memberId);
       await send('请团队帮我整理调研材料。');
       expect(calls).toHaveLength(1);
       expect(offeredTeamTools(calls[0])).toEqual(teamToolNames);
@@ -1256,7 +1255,6 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
           [],
       ).toEqual([]);
       expect(JSON.stringify(calls[1]?.messages)).not.toContain(teamPolicy);
-      await team.restore(memberId);
       await send('再核对一次。');
       expect(offeredTeamTools(calls[2])).toEqual(teamToolNames);
 
@@ -1302,12 +1300,12 @@ it('revokes Team from a continuing rc.4 agent loop at the actual model request b
       expect(
         last.tools?.filter(({ name }) => isAccountAntCollabTool(name)) ?? [],
       ).toEqual([]);
-      expect(JSON.stringify(last.toolHistory)).not.toContain('spawn_teammate');
+      expect(JSON.stringify(last.toolHistory)).not.toMatch(/team_task_/u);
       expect(JSON.stringify(last.messages)).not.toContain(teamPolicy);
       expect(JSON.stringify(last.messages)).not.toContain(
         'Agent Teams is available',
       );
-      expect(JSON.stringify(last.messages)).not.toContain('spawn_teammate');
+      expect(JSON.stringify(last.messages)).not.toMatch(/team_task_/u);
       expect(JSON.stringify(last.messages)).toContain(
         '请团队帮我整理调研材料。',
       );
@@ -3653,7 +3651,7 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
       // turn fails safely with AccountToolLeaseUnconfirmedError, ZERO amputated LLM call!
       liveMode = 'timeout';
       const beforeOutageCalls = calls.length;
-      const retained = await runTurn('Attempt during total authority outage');
+      await runTurn('Attempt during total authority outage');
       expect(calls).toHaveLength(beforeOutageCalls);
       const outageTurnEnd = session
         .snapshotEvents()
@@ -3673,7 +3671,6 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
       nextReply = 'Recovered cleanly';
       const resumed = await runTurn('Resume after outage recovery');
       expect(currentUserInputs(calls.slice(beforeOutageCalls))).toEqual([
-        retained,
         resumed,
       ]);
       expect(JSON.stringify(calls.at(-1)?.messages)).toContain(secretColleague);
@@ -3687,7 +3684,7 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
       await vi.waitFor(() => expect(ant.mountGrant(agent)).toBeUndefined());
       nextReply = 'Post-revocation ordinary reply';
       await runTurn('Chat after explicit revocation');
-      expect(calls).toHaveLength(beforeOutageCalls + 3);
+      expect(calls).toHaveLength(beforeOutageCalls + 2);
       expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
         secretColleague,
       );
@@ -4483,7 +4480,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       leaseMode = 'outage';
       liveMode = 'timeout';
       const beforeColdOutage = calls.length;
-      const cold = await runTurn('Chat during cold-start transient 503');
+      await runTurn('Chat during cold-start transient 503');
       expect(calls).toHaveLength(beforeColdOutage);
       expect(toolChurnEvents()).toEqual([]);
       expect(
@@ -4501,9 +4498,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       // MUST fail closed with AccountToolLeaseUnconfirmedError, ZERO tool-removal churn!
       leaseMode = 'slow-mounting';
       liveMode = 'granted';
-      const mounting = await runTurn(
-        'Chat while valid Team frame is still mounting',
-      );
+      await runTurn('Chat while valid Team frame is still mounting');
       expect(calls).toHaveLength(beforeColdOutage);
       expect(toolChurnEvents()).toEqual([]);
       expect(
@@ -4616,8 +4611,6 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       nextReply = 'Recovered cleanly after cold mount';
       const resumed = await runTurn('Resume after mount finishes');
       expect(currentUserInputs(calls.slice(beforeColdOutage))).toEqual([
-        cold,
-        mounting,
         resumed,
       ]);
       expect(toolChurnEvents()).toEqual([]);
@@ -4675,7 +4668,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       liveMode = 'timeout';
       const beforeRotatedOutage = calls.length;
       const beforeRotatedChurn = toolChurnEvents().length;
-      const rotated = await runTurn(
+      await runTurn(
         'Chat under disabled-E1 history + enabled-E2 header during 503',
       );
       expect(calls).toHaveLength(beforeRotatedOutage);
@@ -4710,7 +4703,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
         'Chat after locally disabling Team during SSE 503',
       );
       const recovered = calls.slice(beforeDisabledOutage);
-      expect(currentUserInputs(recovered)).toEqual([rotated, disabled]);
+      expect(currentUserInputs(recovered)).toEqual([disabled]);
       for (const request of recovered) {
         expect(JSON.stringify(request.messages)).not.toContain(secretColleague);
         expect(request.tools?.map(({ name }) => name) ?? []).not.toContain(

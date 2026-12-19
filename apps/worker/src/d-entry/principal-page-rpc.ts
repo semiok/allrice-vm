@@ -156,6 +156,7 @@ export function createDEntryPageRpc(
                 // These operations must pass the exact business-root writer.
                 if (
                   endpoint === 'workspace/archiveSession' ||
+                  endpoint === 'workspace/archiveAllSessions' ||
                   endpoint === 'workspace/unarchiveSession'
                 )
                   throw new DataAccessError('authorization_denied');
@@ -198,7 +199,9 @@ export function createDEntryPageRpc(
                   const schedule = scheduleEndpoints.find(
                     (name) => name === endpoint,
                   );
-                  if (schedule && page.schedule && page.root) {
+                  if (schedule) {
+                    if (!page.schedule || !page.root)
+                      throw new DataAccessError('authorization_denied');
                     const { result, directory, authorize } =
                       await page.schedule(schedule, args, active);
                     authorizeSchedule = authorize;
