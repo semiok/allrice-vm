@@ -200,8 +200,12 @@ export async function verifyDraftComposerParity(
           await native.getByRole('switch', { name: switchName }).count(),
         ).toBe(0);
         const editor = draft.getByRole('textbox');
+        // A visible textarea can still sit behind the native mobile drawer
+        // while it closes. Use a real pointer action before entering text.
+        await editor.click();
         for (const [index, { text }] of states.entries()) {
           await editor.fill(text);
+          await expect.poll(() => editor.inputValue()).toBe(text);
           await page.mouse.move(0, 0);
           results.push({
             width,
