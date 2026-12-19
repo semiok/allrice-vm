@@ -192,6 +192,10 @@ jobs:
             git cat-file -e "$pinned_source:apps/web/app/layout.tsx"
           done
           git cat-file -e "$pinned_panels:apps/web/app/chatflow/enterprise-materials-panel.tsx"
+          pinned_dsh_reference=f9c7afb07b4a09e56d343abfc893ce6bae5c4c31
+          git cat-file -e "$pinned_dsh_reference:pnpm-lock.yaml" 2>/dev/null ||
+            git fetch --no-tags --depth=1 origin "$pinned_dsh_reference"
+          node scripts/ci/prepare-dsh-browser-baselines.mjs .local/dsh-browser-baselines
       - name: Verify the pinned production Chrome is available
         if: startsWith(matrix.shard, 'standalone-')
         env: &standalone-browser-env
@@ -200,6 +204,8 @@ jobs:
           ALLRICE_TEST_STATIC_BROWSER: 1
           ALLRICE_MANAGED_BROWSER_EXECUTABLE: /opt/google/chrome/chrome
           ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR: ${{ github.workspace }}/.local/integration-collection/employee-sidebar
+          ALLRICE_PANELS_REV2_ARTIFACT_DIR: ${{ github.workspace }}/.local/dsh-browser-baselines
+          ALLRICE_SIDEBAR_BASELINE_ARTIFACT_DIR: ${{ github.workspace }}/.local/dsh-browser-baselines
         run: |
           test -x "$ALLRICE_MANAGED_BROWSER_EXECUTABLE"
           "$ALLRICE_MANAGED_BROWSER_EXECUTABLE" --version
