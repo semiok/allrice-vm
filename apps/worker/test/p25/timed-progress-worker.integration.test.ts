@@ -275,14 +275,17 @@ suite('MET-210 real Worker continuation', () => {
         );
         if (mode === 'compaction') {
           const hooks = new Map();
-          const agent = { id: `dsh-${first.sessionId}` };
+          const agent = {
+            id: `dsh-${first.sessionId}`,
+            session: { header: { origin: 'root' } },
+          };
           const ask = vi.fn(async () => ({
             answers: [{ id: 'runtime-progress', selected: ['重新检查后继续'] }],
           }));
           installTaskProgress(
             {
               on: (name: string, fn: unknown) => hooks.set(name, fn),
-              agents: { get: () => agent, roots: () => [agent] },
+              agents: { get: () => agent, list: () => [agent] },
               userQuestions: { ask, askTimed: ask },
             },
             input.progress!,

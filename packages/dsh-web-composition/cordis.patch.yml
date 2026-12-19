@@ -151,3 +151,11 @@
   disabled: true
 - id: plugin-package-inventory-deepseek
   disabled: true
+# Office previews use the managed converter. Upstream entry skills pull
+# instructions separately from that converter's sealed dependencies.
+- id: upstream-skills
+  disabled: true
+- id: skill-office
+  disabled: true
+- id: ui-account-notifications
+  disabled: true

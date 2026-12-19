@@ -33,3 +33,9 @@
   disabled: true
 - id: plugin-package-inventory-deepseek
   disabled: true
+- id: upstream-skills
+  disabled: true
+- id: skill-office
+  disabled: true
+- id: ui-account-notifications
+  disabled: true

@@ -69,6 +69,12 @@ const withheldToolPackages = [
 ] as const;
 const mountedToolPackages = [...nativeTools, ...subagentTools];
 const managedToolPackages = [...mountedToolPackages, ...withheldToolPackages];
+const blockedPresetTools = new Set([
+  '@deepseek-ai/dsh-tool-agent-team',
+  '@deepseek-ai/dsh-tool-cordis',
+  '@deepseek-ai/dsh-plugin-manager/tools',
+  '@deepseek-ai/dsh-tool-cua',
+]);
 type NativeToolPackage = (typeof mountedToolPackages)[number][0];
 export const isSubagentTool = (name: string) =>
   subagentTools.some(([, names]) => names.some((known) => known === name));
@@ -116,6 +122,7 @@ export function accountEmployeePresetTools(
       .filter(
         ({ name }) =>
           !managedToolPackages.some(([pkg]) => name === pkg) &&
+          !blockedPresetTools.has(name) &&
           // The stock file tools use the preset filesystem, and read
           // registration also directs the model away from managed Bash.
           name !== '@deepseek-ai/dsh-tool-fs' &&

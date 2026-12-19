@@ -135,6 +135,9 @@ const upgradeDisabled = [
   'client-ui-plugin-recommendations',
   'entry-customization',
   'plugin-package-inventory-deepseek',
+  'upstream-skills',
+  'skill-office',
+  'ui-account-notifications',
 ];
 
 const surfacePatterns = {

@@ -14,7 +14,7 @@ import { pathToFileURL, URL } from 'node:url';
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const deniedProfileModule =
-  /(?:^|[/:-])(?:cua|action-cards|plugin-recommendations|creation-recommendations|entry-customization|plugin-package-inventory-deepseek)(?:$|[-/:])/;
+  /(?:^|[/:-])(?:cua|action-cards|plugin-recommendations|creation-recommendations|entry-customization|plugin-package-inventory-deepseek|upstream-skills|skill-office|account-notifications)(?:$|[-/:])/;
 const deniedProfileTool =
   /^(?:cua(?:_|$)|computer_(?:use|screenshot|click|type)(?:_|$))/;
 

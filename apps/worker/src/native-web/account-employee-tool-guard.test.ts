@@ -301,6 +301,11 @@ it('bounds optional vocational assembly while keeping the caller live', async ()
 
 it('projects human-only tool bodies and their native reminder out of an automated request', async () => {
   const { ctx } = await createToolRuntime();
+  await ctx.plugin(SessionStore);
+  provideFixtureSessionQuery(ctx);
+  const id = SessionId(randomUUID());
+  await createFixtureSession(ctx, id);
+
   const signal = new AbortController().signal;
   const names = [
     'mcp__allrice__memory_read',
@@ -365,7 +370,7 @@ it('projects human-only tool bodies and their native reminder out of an automate
     const result = await prepare?.({
       provider: 'openai',
       model: 'fixture',
-      sessionId: randomUUID() as Agent['id'],
+      sessionId: id,
       purpose: 'compaction',
       messages,
       tools: names.map((name) => ({ name, description: name, parameters: {} })),
@@ -474,6 +479,7 @@ it('projects only live delivery tools in a Team return and fences the other 13',
       sessionId: agent.id,
       messages: [notice],
       tools: returning,
+      signal,
     };
     const allowed = returning.filter(({ name }) =>
       isTeamReturnVocationalToolName(name),
@@ -1271,8 +1277,9 @@ async function managedFixture(
 ) {
   const ctx = new Context();
   await loadFixtureToolRuntime(ctx);
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(AgentRegistry).await();
   if (delegated) {
-    await ctx.plugin(SessionStore);
     await ctx.plugin(RepeatToolReminder, {
       thresholds: [3, 5, 8],
       argumentsPreviewChars: 500,
@@ -1304,14 +1311,15 @@ async function managedFixture(
   const finish = vi.fn<(id: string, operationId: string) => Promise<void>>(
     async () => {},
   );
-  const append = vi.fn();
+  const session = await createFixtureSession(ctx, SessionId(nativeSessionId), {
+    meta: { cwd: binding.cwd },
+  });
+  const append = vi.spyOn(session, 'append');
   const agent = {
     id: nativeSessionId,
     options: {},
     cancel: vi.fn(),
-    session: delegated
-      ? await createFixtureSession(ctx, SessionId(nativeSessionId), {})
-      : { id: nativeSessionId, header: {}, append },
+    session,
   } as unknown as Agent;
   const peerEmployeeId = randomUUID();
   const peerBinding = {
@@ -1325,8 +1333,16 @@ async function managedFixture(
   const peer = {
     ...agent,
     id: peerBinding.nativeSessionId,
-    session: { ...agent.session, id: peerBinding.nativeSessionId },
+    session: await createFixtureSession(
+      ctx,
+      SessionId(peerBinding.nativeSessionId),
+      {
+        meta: { cwd: peerBinding.cwd },
+      },
+    ),
   } as unknown as Agent;
+  ctx.effect(() => ctx.agents.enter(agent));
+  ctx.effect(() => ctx.agents.enter(peer));
   const inputBytes: Buffer[] = [];
   const inputFinished = vi.fn();
   const shell = vi.fn<ReturnType<typeof createLinuxAccountGuest>['run']>(
@@ -1372,7 +1388,13 @@ async function managedFixture(
       };
     },
   );
-  const list = vi.fn(async () => ({ items: [], shown: 0, total: 0 }));
+  const list = vi.fn(async () => ({
+    items: [],
+    shown: 0,
+    total: 0,
+    limit: 20,
+    offset: 0,
+  }));
   const reminder = {
     id: 'schedule-fixture',
     kind: 'after',
@@ -1404,11 +1426,12 @@ async function managedFixture(
   });
 
   // Data plane stubs. Tool schema, runtime, dispatch, and built-in bodies
-  // below come directly from the pinned rc.2 packages.
+  // below come directly from the pinned native packages.
   ctx.provide('shellEnv', {
     collect: () => ({}),
   });
   ctx.provide('workingDirectory', {
+    host: () => undefined,
     ensure: async (current: Agent) =>
       current === peer ? peerBinding.cwd : binding.cwd,
   } as unknown as Context['workingDirectory']);
@@ -1420,10 +1443,6 @@ async function managedFixture(
     ask: askUserQuestion,
     askTimed: askUserQuestion,
   } as unknown as Context['userQuestions']);
-  ctx.provide('agents', {
-    get: (id: string) =>
-      id === agent.id ? agent : id === peer.id ? peer : undefined,
-  } as unknown as Context['agents']);
   await ctx.plugin(SkillRegistry, {});
   const skill = {
     name: 'fixture-vocational-skill',
@@ -1568,6 +1587,7 @@ async function managedFixture(
     publishSchedule() {
       ctx.provide('schedule', {
         deliveryLimits: () => ({ newSessionIntervalSeconds: 60 }),
+        catalog: async () => (await list()).items,
         list,
         create,
       } as unknown as Context['schedule']);
@@ -1929,7 +1949,13 @@ it('clears an optional tool dispatch after timeout and preserves strict model gr
   const { ctx } = await createToolRuntime();
   const lifetime = new AbortController();
   const caller = new AbortController();
-  const agent = { id: randomUUID() } as Agent;
+  const agent = {
+    id: SessionId(randomUUID()),
+    session: { header: {}, snapshotEvents: () => [] },
+  } as unknown as Agent;
+  ctx.provide('agents', {
+    get: (id) => (id === agent.id ? agent : undefined),
+  } as Context['agents']);
   const epoch = randomUUID();
   const timeout = new DOMException('Grant read timed out', 'TimeoutError');
   const cancellation = new DOMException('Turn cancelled', 'AbortError');
@@ -2053,12 +2079,16 @@ it('keeps native file references without mounting preset filesystem tools or the
   const plugins = accountEmployeePresetTools([
     { name: '@deepseek-ai/dsh-file-reference-local' },
     { name: '@deepseek-ai/dsh-tool-ask-user' },
+    { name: '@deepseek-ai/dsh-tool-cordis' },
     {
       name: 'cordis:group',
       config: [
         { name: '@deepseek-ai/dsh-tool-fs' },
         { name: '@deepseek-ai/dsh-tool-fs-search' },
         { name: '@deepseek-ai/dsh-tool-bash' },
+        { name: '@deepseek-ai/dsh-plugin-manager/tools' },
+        { name: '@deepseek-ai/dsh-tool-agent-team' },
+        { name: '@deepseek-ai/dsh-tool-cua' },
         {
           name: '@deepseek-ai/dsh-plan-mode',
           config: { section: 'Plan mode fixture.' },
@@ -2136,29 +2166,23 @@ it('withholds ask_user_question and exit_plan_mode across root and child subagen
         '@deepseek-ai/dsh-web-app/package.json',
       ),
     );
-    await h.ctx.plugin(SessionStore);
-    const liveSession = await createFixtureSession(
-      h.ctx,
-      SessionId(h.agent.id),
-      {},
-    );
     const childSession = await createFixtureSession(
       h.ctx,
       SessionId(randomUUID()),
       {
         meta: {
           origin: 'subagent',
-          parentSession: liveSession.id,
+          parentSession: h.agent.session.id,
           delegationDepth: 1,
         },
       },
     );
-    const rootWithSession = { ...h.agent, session: liveSession } as Agent;
     const childWithSession = {
       ...child,
       id: childSession.id,
       session: childSession,
     } as Agent;
+    h.ctx.effect(() => h.ctx.agents.enter(childWithSession));
     const stockAskUser = await import(
       pathToFileURL(webRequire.resolve('@deepseek-ai/dsh-tool-ask-user')).href
     );
@@ -2166,14 +2190,23 @@ it('withholds ask_user_question and exit_plan_mode across root and child subagen
       pathToFileURL(webRequire.resolve('@deepseek-ai/dsh-plan-mode')).href
     );
     await h.ctx.plugin(stockAskUser, {});
-    await h.ctx.plugin(stockPlanMode.default, {
-      section: 'Plan mode fixture.',
-    });
+    await h.ctx
+      .plugin(stockPlanMode.default, {
+        section: 'Plan mode fixture.',
+      })
+      .await();
+    const planMode = h.ctx.get('planMode') as {
+      set(agent: Agent, active: boolean): unknown;
+    };
     expect(h.ctx.tools.get('ask_user_question')).toBeDefined();
-    expect(h.ctx.tools.get('exit_plan_mode')).toBeDefined();
-    expect(await assembleNames(rootWithSession)).toEqual(rootTurn1);
+    for (const target of [h.agent, childWithSession]) {
+      target.session.append('turn/start', { turn: 1 });
+      expect(planMode.set(target, true)).toBe('queued');
+      expect(h.ctx.tools.get('exit_plan_mode', target)).toBeDefined();
+    }
+    expect(await assembleNames(h.agent)).toEqual(rootTurn1);
     expect(await assembleNames(childWithSession)).toEqual(childTurn1);
-    for (const target of [rootWithSession, childWithSession]) {
+    for (const target of [h.agent, childWithSession]) {
       expect(await h.call('ask_user_question', askArgs, target)).toMatchObject({
         isError: true,
         error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
@@ -3083,6 +3116,15 @@ it('denies a foreign cwd, forged calling agent, revoked worker, and scoped nativ
         isError: true,
       });
       expect(execute).not.toHaveBeenCalled();
+      const declarations = h.ctx.tools.getAll(h.agent);
+      const toolStep = {
+        agent: h.agent,
+        declarations,
+        declares: (definition: (typeof declarations)[number]) =>
+          declarations.includes(definition),
+      } as NonNullable<
+        Parameters<Context['systemPrompt']['assemble']>[0]
+      >['toolStep'];
       const off = h.ctx.on(
         'system-prompt/assemble',
         async (_assembly, _context, next) => {
@@ -3095,6 +3137,7 @@ it('denies a foreign cwd, forged calling agent, revoked worker, and scoped nativ
         const raced = await h.ctx.systemPrompt.assemble({
           scope: h.agent,
           agent: h.agent,
+          toolStep,
         });
         expect(raced.tools.map(({ name }) => name)).not.toContain('bash');
       } finally {
@@ -4311,13 +4354,25 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
   }
 });
 
+async function createPresentFixtureAgent(
+  ctx: Context,
+  id: string,
+  cwd: string,
+) {
+  const session = await createFixtureSession(ctx, SessionId(id), {
+    meta: { cwd },
+  });
+  session.append('turn/start', { turn: 1 });
+  const agent = { id: session.id, options: {}, session } as Agent;
+  ctx.effect(() => ctx.agents.enter(agent));
+  return { agent, session };
+}
+
 it('keeps present guard supervision alive across tools/execute -> tools/post-execute handoff and aborts immediately on mid-delivery revocation', async () => {
   const ctx = new Context();
   await loadFixtureToolRuntime(ctx);
-  ctx.provide('sessionProjections', {
-    register: () => () => {},
-    stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
-  } as unknown as Context['sessionProjections']);
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(AgentRegistry).await();
   const lifetime = new AbortController();
   const employeeInstanceId = randomUUID();
   const nativeSessionId = randomUUID();
@@ -4340,19 +4395,15 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
       agentPreset: 'fixture-preset',
     },
   } satisfies DEntryEmployeeSessionBinding;
-  const appended: Array<{ type: string; data: unknown }> = [];
-  const session = {
-    id: nativeSessionId as SessionId,
-    header: { id: nativeSessionId, cwd },
-    append: vi.fn((type: string, data: unknown) => {
-      appended.push({ type, data });
-    }),
-  };
-  const agent = {
-    id: nativeSessionId as SessionId,
-    options: {},
-    session,
-  } as unknown as Agent;
+  const { agent, session } = await createPresentFixtureAgent(
+    ctx,
+    nativeSessionId,
+    cwd,
+  );
+  const presented = () =>
+    session
+      .snapshotEvents()
+      .filter(({ type }) => type === 'deliverables/presented');
 
   ctx.provide('shellEnv', { collect: () => ({}) });
   ctx.provide('workingDirectory', {
@@ -4365,10 +4416,6 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
     ask: vi.fn(),
     askTimed: vi.fn(),
   } as unknown as Context['userQuestions']);
-  ctx.provide(
-    'agents',
-    new Map([[session.id, agent]]) as unknown as Context['agents'],
-  );
   ctx.provide('fs', {
     lstat: async (p: string) =>
       p.endsWith('missing.md') ? undefined : { type: 'file' },
@@ -4508,8 +4555,11 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
     const ackResult = await ackPromise;
     expect(ackResult.isError).toBe(false);
     expect(pendingSignal?.aborted).toBe(true); // Guard retires cleanly after post-execute!
-    expect(appended).toHaveLength(1);
-    expect(appended[0]!.type).toBe('deliverables/presented');
+    expect(presented()).toEqual([
+      expect.objectContaining({
+        data: expect.objectContaining({ callId: 'present-ack-1' }),
+      }),
+    ]);
 
     // 2. Science L1 blocked rejection surfaces structured [SCIENCE_CITATION_BLOCKED] feedback with 0 deliverables.
     const rejectPromise = executeNativeTool(ctx.tools, {
@@ -4527,7 +4577,7 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
     expect(rejectResult.isError).toBe(true);
     expect(JSON.stringify(rejectResult.content)).toContain(blockedMsg);
     expect(pendingSignal?.aborted).toBe(true);
-    expect(appended).toHaveLength(1);
+    expect(presented()).toHaveLength(1);
 
     // 3. Mid-delivery revocation during tools/post-execute immediately aborts the pending handoff (S1).
     const revokePromise = executeNativeTool(ctx.tools, {
@@ -4543,7 +4593,7 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
     expect(revokeResult.isError).toBe(true);
     expect(JSON.stringify(revokeResult.content)).toContain(uniformUnavailable);
     expect(pendingSignal?.aborted).toBe(true);
-    expect(appended).toHaveLength(1);
+    expect(presented()).toHaveLength(1);
 
     // 4. Failed tools/execute (missing file) cleans up immediately without leaving a pending handoff.
     sessionRevoked = new AbortController();
@@ -4556,7 +4606,7 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
     });
     expect(missingResult.isError).toBe(true);
     expect(pendingResolve).toBeUndefined();
-    expect(appended).toHaveLength(1);
+    expect(presented()).toHaveLength(1);
   } finally {
     lifetime.abort();
     await ctx.fiber.dispose();
@@ -4566,10 +4616,8 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
 it('synchronously aborts parked present offers and awaits in-flight supervision renewal on ctx.fiber.dispose()', async () => {
   const ctx = new Context();
   await loadFixtureToolRuntime(ctx);
-  ctx.provide('sessionProjections', {
-    register: () => () => {},
-    stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
-  } as unknown as Context['sessionProjections']);
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(AgentRegistry).await();
   const lifetime = new AbortController();
   const employeeInstanceId = randomUUID();
   const nativeSessionId = randomUUID();
@@ -4592,16 +4640,12 @@ it('synchronously aborts parked present offers and awaits in-flight supervision 
       agentPreset: 'fixture-preset',
     },
   } satisfies DEntryEmployeeSessionBinding;
-  const session = {
-    id: nativeSessionId as SessionId,
-    header: { id: nativeSessionId, cwd },
-    append: vi.fn(),
-  };
-  const agent = {
-    id: nativeSessionId as SessionId,
-    options: {},
-    session,
-  } as unknown as Agent;
+  const { agent, session } = await createPresentFixtureAgent(
+    ctx,
+    nativeSessionId,
+    cwd,
+  );
+  const append = vi.spyOn(session, 'append');
   ctx.provide('shellEnv', { collect: () => ({}) });
   ctx.provide('workingDirectory', {
     ensure: async () => cwd,
@@ -4613,10 +4657,6 @@ it('synchronously aborts parked present offers and awaits in-flight supervision 
     ask: vi.fn(),
     askTimed: vi.fn(),
   } as unknown as Context['userQuestions']);
-  ctx.provide(
-    'agents',
-    new Map([[session.id, agent]]) as unknown as Context['agents'],
-  );
   ctx.provide('fs', {
     lstat: async () => ({ type: 'file' }),
     resolve: async (p: string) => (p.startsWith('/') ? p : `${cwd}/${p}`),
@@ -4736,17 +4776,15 @@ it('synchronously aborts parked present offers and awaits in-flight supervision 
   expect(disposeSettled).toBe(true);
   const result = await execPromise;
   expect(result.isError).toBe(true);
-  expect(session.append).not.toHaveBeenCalled();
+  expect(append).not.toHaveBeenCalled();
   lifetime.abort();
 });
 
 it('cleans up abandoned present post-execute handoffs on agent/disposed and turn abort without leaking supervision polling', async () => {
   const ctx = new Context();
   await loadFixtureToolRuntime(ctx);
-  ctx.provide('sessionProjections', {
-    register: () => () => {},
-    stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
-  } as unknown as Context['sessionProjections']);
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(AgentRegistry).await();
   const lifetime = new AbortController();
   const employeeInstanceId = randomUUID();
   const nativeSessionId = randomUUID();
@@ -4769,16 +4807,7 @@ it('cleans up abandoned present post-execute handoffs on agent/disposed and turn
       agentPreset: 'fixture-preset',
     },
   } satisfies DEntryEmployeeSessionBinding;
-  const session = {
-    id: nativeSessionId as SessionId,
-    header: { id: nativeSessionId, cwd },
-    append: vi.fn(),
-  };
-  const agent = {
-    id: nativeSessionId as SessionId,
-    options: {},
-    session,
-  } as unknown as Agent;
+  const { agent } = await createPresentFixtureAgent(ctx, nativeSessionId, cwd);
   ctx.provide('shellEnv', { collect: () => ({}) });
   ctx.provide('workingDirectory', {
     ensure: async () => cwd,
@@ -4790,10 +4819,6 @@ it('cleans up abandoned present post-execute handoffs on agent/disposed and turn
     ask: vi.fn(),
     askTimed: vi.fn(),
   } as unknown as Context['userQuestions']);
-  ctx.provide(
-    'agents',
-    new Map([[session.id, agent]]) as unknown as Context['agents'],
-  );
   ctx.provide('fs', {
     lstat: async () => ({ type: 'file' }),
     resolve: async (p: string) => (p.startsWith('/') ? p : `${cwd}/${p}`),
@@ -4905,17 +4930,15 @@ it('cleans up abandoned present post-execute handoffs on agent/disposed and turn
 it('isolates concurrent present calls across two employees and keeps slow present handoffs alive across renewal ticks while aborting failed renewals', async () => {
   const ctx = new Context();
   await loadFixtureToolRuntime(ctx);
-  ctx.provide('sessionProjections', {
-    register: () => () => {},
-    stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
-  } as unknown as Context['sessionProjections']);
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(AgentRegistry).await();
   const lifetime = new AbortController();
   const orgId = randomUUID();
   const personId = randomUUID();
   const vmId = randomUUID();
   const workspaceId = randomUUID();
 
-  const makeEmployee = (label: string) => {
+  const makeEmployee = async (label: string) => {
     const employeeInstanceId = randomUUID();
     const nativeSessionId = randomUUID();
     const cwd = `/work/employees/${employeeInstanceId}`;
@@ -4936,32 +4959,27 @@ it('isolates concurrent present calls across two employees and keeps slow presen
         agentPreset: `preset-${label}`,
       },
     } satisfies DEntryEmployeeSessionBinding;
-    const appended: Array<{ type: string; data: unknown }> = [];
-    const session = {
-      id: nativeSessionId as SessionId,
-      header: { id: nativeSessionId, cwd },
-      append: vi.fn((type: string, data: unknown) => {
-        appended.push({ type, data });
-      }),
-    };
-    const agent = {
-      id: nativeSessionId as SessionId,
-      options: {},
-      session,
-    } as unknown as Agent;
+    const { agent, session } = await createPresentFixtureAgent(
+      ctx,
+      nativeSessionId,
+      cwd,
+    );
     return {
       binding,
       cwd,
       filePath: `${cwd}/${label}.md`,
       session,
       agent,
-      appended,
+      presented: () =>
+        session
+          .snapshotEvents()
+          .filter(({ type }) => type === 'deliverables/presented'),
       revoked: new AbortController(),
     };
   };
 
-  const empA = makeEmployee('emp-a');
-  const empB = makeEmployee('emp-b');
+  const empA = await makeEmployee('emp-a');
+  const empB = await makeEmployee('emp-b');
   ctx.provide('shellEnv', { collect: () => ({}) });
   ctx.provide('workingDirectory', {
     ensure: async (current: Agent) =>
@@ -4974,13 +4992,6 @@ it('isolates concurrent present calls across two employees and keeps slow presen
     ask: vi.fn(),
     askTimed: vi.fn(),
   } as unknown as Context['userQuestions']);
-  ctx.provide(
-    'agents',
-    new Map([
-      [empA.session.id, empA.agent],
-      [empB.session.id, empB.agent],
-    ]) as unknown as Context['agents'],
-  );
   ctx.provide('fs', {
     lstat: async () => ({ type: 'file' }),
     resolve: async (p: string) => p,
@@ -5106,7 +5117,7 @@ it('isolates concurrent present calls across two employees and keeps slow presen
     empA.revoked.abort(Error('empA revoked'));
     const resultA = await presentA;
     expect(resultA.isError).toBe(true);
-    expect(empA.appended).toHaveLength(0);
+    expect(empA.presented()).toHaveLength(0);
     expect(parked.get('concurrent-b')?.signal.aborted).toBe(false);
 
     // 2. Slow present for empB survives a real >1s superviseToolAuthority renewal tick and succeeds.
@@ -5118,7 +5129,7 @@ it('isolates concurrent present calls across two employees and keeps slow presen
     parked.get('concurrent-b')!.resolve({ kind: 'ack' });
     const resultB = await presentB;
     expect(resultB.isError).toBe(false);
-    expect(empB.appended).toHaveLength(1);
+    expect(empB.presented()).toHaveLength(1);
 
     // 3. When a renewal tick rejects mid-delivery, the parked present aborts promptly with 0 deliverables.
     empBRenewalCalls = 0;
@@ -5132,7 +5143,7 @@ it('isolates concurrent present calls across two employees and keeps slow presen
     });
     const resultBFail = await presentBFail;
     expect(resultBFail.isError).toBe(true);
-    expect(empB.appended).toHaveLength(1);
+    expect(empB.presented()).toHaveLength(1);
   } finally {
     lifetime.abort();
     await ctx.fiber.dispose();
@@ -5144,7 +5155,9 @@ it('reads a vocational binding once before dispatch and rechecks before delivery
   await loadFixtureToolRuntime(ctx);
   const id = SessionId('vocational-root');
   const cancel = vi.fn();
-  const agent = { id, session: { id, header: {} }, cancel } as unknown as Agent;
+  await ctx.plugin(SessionStore);
+  const session = await createFixtureSession(ctx, id);
+  const agent = { id, session, cancel } as unknown as Agent;
   const lifetime = new AbortController();
   let revoked = new AbortController();
   const binding = {
@@ -5233,10 +5246,7 @@ it('reads a vocational binding once before dispatch and rechecks before delivery
     expect(readCurrent).toHaveBeenCalledTimes(2);
     expect(execute).toHaveBeenCalledTimes(2);
     // A rejected protected delivery must not erase an unknown write outcome.
-    ctx.emit('session/event', agent.session, {
-      type: 'turn/start',
-      data: { turn: 1 },
-    } as SessionEvent);
+    agent.session.append('turn/start', { turn: 1 });
     const checkingDelivery = deferred();
     const rejectDelivery = deferred();
     try {
@@ -5313,14 +5323,15 @@ it.each(['reported error', 'uncertain delegation'] as const)(
     const ctx = new Context();
     await loadFixtureToolRuntime(ctx);
     installAccountToolFailureBudget(ctx);
+    await ctx.plugin(SessionStore);
     const agent = {
       id: SessionId('first'),
-      session: {},
+      session: await createFixtureSession(ctx, SessionId('first')),
       cancel: vi.fn(),
     } as unknown as Agent;
     const peer = {
       id: SessionId('second'),
-      session: {},
+      session: await createFixtureSession(ctx, SessionId('second')),
       cancel: vi.fn(),
     } as unknown as Agent;
     for (const name of ['mcp__fixture__lookup', DEntryDelegationToolName])
@@ -5375,10 +5386,7 @@ it.each(['reported error', 'uncertain delegation'] as const)(
     });
     ctx.on('tools/execute', (exec) => body(String(exec.callId)));
     const begin = (target: Agent, turn: number) =>
-      ctx.emit('session/event', target.session, {
-        type: 'turn/start',
-        data: { turn },
-      } as SessionEvent);
+      target.session.append('turn/start', { turn });
     const call = (target: Agent, id: string, name = 'mcp__fixture__lookup') =>
       executeNativeTool(ctx.tools, {
         agent: target,

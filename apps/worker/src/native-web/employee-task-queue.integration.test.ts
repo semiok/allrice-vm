@@ -27858,11 +27858,18 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         });
       if (cut?.kind !== 'sequenced')
         throw Error('Missing the steered projection');
+      const page = NativeSession.methods['session/events'].result
+        .create()
+        .parse({
+          records: (await session.readEvents()).map((event) => ({
+            type: 'event',
+            event,
+          })),
+          cursor: todo.seq,
+          hasMore: false,
+        });
       const baseline = {
-        records: (await session.readEvents()).map((event) => ({
-          type: 'event' as const,
-          event,
-        })),
+        records: page.records,
         projections: { asOfSeq: cut.asOfSeq, values: cut.values },
       };
       for (const endpoint of [
