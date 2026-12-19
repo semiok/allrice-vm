@@ -25,6 +25,15 @@ export const DSH_INSTALLED_DISTRIBUTION = {
       replayEvidence:
         'sha256:d3fb08aaabbd6e2289ba9c0c55e22e8d5b18e6b141b25ff9df0a58ad962c6092',
     },
+    {
+      birthGeneration: 'dsh-0.2.1-rc.2-687f282',
+      runtimeGeneration: 'dsh-0.3.0-rc.4-22a53e1',
+      profileId: 'restricted',
+      birthJournalContract: 1,
+      journalContract: 2,
+      replayEvidence:
+        'sha256:289502b7adaf7ce2f9c5efcc1538709b3b4482055cf430df04a500ac9fcce9e9',
+    },
   ],
 } as const;
 

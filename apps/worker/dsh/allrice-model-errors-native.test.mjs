@@ -660,6 +660,22 @@ describe('content authorization uses actual DSH dispatch and compaction', () => 
   });
 });
 
+function declaredToolNames(request) {
+  const frames = request.input.filter(
+    ({ type }) => type === 'additional_tools',
+  );
+  expect(frames.length).toBeGreaterThan(0);
+  for (const frame of frames)
+    expect(frame).toMatchObject({
+      role: 'developer',
+      tools: expect.any(Array),
+    });
+  return [
+    ...(request.tools ?? []),
+    ...frames.flatMap(({ tools }) => tools),
+  ].map(({ name }) => name);
+}
+
 describe('ordinary Run uses the actual native Skill loader', () => {
   it('exposes and loads the frozen method before creation and after Host restart', async () => {
     const result = await scenario({
@@ -669,7 +685,7 @@ describe('ordinary Run uses the actual native Skill loader', () => {
     });
     expect(result.requests).toHaveLength(4);
     for (const index of [0, 2]) {
-      const tools = result.requests[index].tools.map((tool) => tool.name);
+      const tools = declaredToolNames(result.requests[index]);
       expect(tools).toContain('skill');
       expect(tools).not.toContain('local_process_execute');
       expect(JSON.stringify(result.requests[index])).toContain(
@@ -700,9 +716,7 @@ describe('ordinary Run uses the actual native Skill loader', () => {
       emptyCatalog: true,
     });
     // DSH keeps its native Skill tool; an empty catalog grants no method.
-    expect(result.requests[0].tools.map((tool) => tool.name)).toContain(
-      'skill',
-    );
+    expect(declaredToolNames(result.requests[0])).toContain('skill');
     const loaded = result.events.filter((e) => e.type === 'tool/result');
     expect(loaded).toHaveLength(1);
     expect(readDshToolResult(loaded[0].data.message).isError).toBe(true);
@@ -1079,7 +1093,7 @@ describe('personal Skills use the native loader with current authority', () => {
   );
   it('round-trips actual install tool parameters through the native Broker wire', async () => {
     const result = await scenario({ personalInstall: true, failures: [] });
-    expect(result.requests[0].tools.map((t) => t.name)).toContain(
+    expect(declaredToolNames(result.requests[0])).toContain(
       'workspace_personal_skill_install',
     );
     expect(result.toolCalls).toHaveLength(1);
@@ -1109,7 +1123,7 @@ describe('personal Skills use the native loader with current authority', () => {
     expect(JSON.stringify(result.requests[1])).toContain(
       'FROZEN_NATIVE_SKILL_BODY_42',
     );
-    expect(result.requests[0].tools.map((t) => t.name)).not.toContain(
+    expect(declaredToolNames(result.requests[0])).not.toContain(
       'workspace_personal_skill_read',
     );
   }, 30000);
@@ -1207,9 +1221,16 @@ describe('native accounting over the real JSON-RPC Host and native retry/compact
         wrapperCleanupConfirmed: false,
       },
     });
-    expect(['SIGTERM', 'SIGKILL']).toContain(
-      result.closeError.evidence.terminationAttempted,
-    );
+    const { process, terminationAttempted } = result.closeError.evidence;
+    if (terminationAttempted === null) {
+      expect(process).toMatchObject({ exitCode: 0, signal: null });
+    } else {
+      expect(['SIGTERM', 'SIGKILL']).toContain(terminationAttempted);
+      expect(process).toMatchObject({
+        exitCode: null,
+        signal: terminationAttempted,
+      });
+    }
     expect(result.requests).toHaveLength(1);
     expect(result.bridgeCalls.some((p) => p.delivery?.complete)).toBe(false);
   }, 15000);
