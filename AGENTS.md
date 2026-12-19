@@ -90,7 +90,7 @@
 - **测试（`T1–T4`）**：
   - **`T1` 行为测试**：每个 PR 至少一条用户视角行为测试（走真实入口、断言落库结构化结果或界面状态，不断言模型措辞；纯重构/文档/运维/CI 例外须说明）。 团队回递 + Office 导出、并行子智能体终态投影自动更新等叠加路径须有真实组合回归，覆盖相关切页/重连/切号；界面一致与切页稳态用几何断言和无关请求计数验证。
   - **`T2` AI 行为真跑**：改提示词/工具描述/技能文档/路由在 PR 附验收实例真实模型落库结果（需云端则记入 Dev 验收并在部署后补证；评测集建成后改跑评测集）。
-  - **`T3` 环境失败当场修**：与本 PR 相关的环境失败当场修（macOS `/var` 先 `realpath`、核对 Node `22.23.2`），无关者另卡集中修，未登记新失败禁当隔离项。
+  - **`T3` 环境失败当场修**：与本 PR 相关的环境失败当场修（macOS `/var` 先 `realpath`、核对 Node `24.22.3`），无关者另卡集中修，未登记新失败禁当隔离项。
   - **`T4` CI 真实收集**：新集成/浏览器测试须加对应环境变量开关，按 `scripts/ci-integration-tests.mjs` 与 `scripts/ci-manual-environments.yml` 同步资源声明，以真实 Vitest Reporter 留证（细则见 [协作参考](docs/runbooks/m1-agent-workflow.md)）。
 - **PR（`P1–P5`）**：
   - **`P1` 切分**：集中研发期按功能点切分不设行数上限，可独立验证与回退；拿不准拆分边界写 PR 问用户，顺手问题记 MET 不塞同 PR。
@@ -110,7 +110,7 @@
 ## 5. 环境与资源
 
 - **M1 数据驱动并发**：16G/10 核，仅独立业务域且无文件/共享协议冲突可并行。逐项增加，每次启动前后记全机负载、`memory_pressure -Q`（压力正常且 free `>= 40%`）与 Swap 增量，VM 优先。各线 Vitest 限 `--maxWorkers=1`，构建和浏览器同计负载；出现实压停止增加并收缩本线。禁停他人任务或绕共享锁、QA 席位及 M5 预算。`scripts/m1/reclaim-dev-ram` 仅唯一发布负责人在已获授权且确认共享 Dev 空闲时执行；业务线只读查状态，禁自行停共享 Dev。
-- **固定工具链**：Node `22.23.2`（`~/.local/opt/node-22.23.2/bin`，禁 Homebrew Node）、pnpm `10.33.3`、PG 17 + pgvector、colima + arm64 gVisor、`/opt/homebrew/bin/gh`。
+- **固定工具链**：Node `24.22.3`（`~/.local/opt/node-24.22.3/bin`，禁 Homebrew Node）、pnpm `10.33.3`、PG 17 + pgvector、colima + arm64 gVisor、`/opt/homebrew/bin/gh`。
 - **M5 预算**：128G/18 核，64G、`WORKERS_TOTAL=32` 配额内实际份额看 `m5-test status`；最多 4 批、每批默认 8 最多 12。`~/allrice-test/limits` 仅发布负责人改、调高须用户同意；`load1 < 16` 且内存压力合规才开批（警告减半、严重不开）。全仓静态检查和多文件/集成/浏览器定向验证优先用 M5；需本机实例/云端/特殊 env 例外跑 M1，QA 实例默认关云端沙箱。全量按 §3 固定 M5。
 - **数据库边界**：`allrice40_dev`（`5434`）禁破坏性测试，直接 SQL/维护仅发布负责人且先备份记 MET；`allrice40_qa_<任务名>`（`5434`）随 `down` 删；`allrice_b2`（M1 `5432`）与 `allrice`（M5 `54329`）仅作隔离集成测试；`allrice_dev_snapshot_20261024` 只读。
 

@@ -288,6 +288,24 @@ try {
     platform: 'browser',
     format: 'esm',
     loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
+    plugins: [
+      {
+        name: 'published-ui-source-entries',
+        setup(build) {
+          build.onResolve(
+            {
+              filter:
+                /^@deepseek-ai\/dsh-client-ui-(primitives|dockkit)(\/client)?$/,
+            },
+            ({ path }) => ({
+              path: require.resolve(
+                path.replace(/\/client$/, '') + '/src/client/index.ts',
+              ),
+            }),
+          );
+        },
+      },
+    ],
     logLevel: 'error',
   });
   // All patches, source symbols and installed package checks pass before any write.

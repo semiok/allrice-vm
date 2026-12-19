@@ -504,8 +504,7 @@ export function nativeProfileDocument(
         const isThreadWrite =
           input === 'api/session/create' ||
           input === 'api/session/fork' ||
-          input === 'api/schedule/update' ||
-          input === 'api/schedule/delete';
+          input === 'api/schedule/edit';
         if (isThreadWrite && switching)
           return Promise.reject(
             new DOMException(

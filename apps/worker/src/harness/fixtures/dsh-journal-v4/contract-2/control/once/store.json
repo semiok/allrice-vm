@@ -1,0 +1,148 @@
+{
+  "controls": [
+    {
+      "at": "2026-12-19T03:23:26.345Z",
+      "command": {
+        "id": "e6d27a83-1c86-476f-8cea-c66a0e533764",
+        "kind": "create",
+        "status": "confirmed"
+      },
+      "ownerId": "220c8714-313e-4b78-828f-715e501ef7bc",
+      "dispatch": {
+        "occurrenceId": "b2ad21b5-ead6-4bc3-8548-371c968796e5",
+        "clientMessageId": "9ce8d92a-b0a1-452f-aea5-3aeb6ab4ccde",
+        "businessSessionId": "0f54d757-3cbc-40d3-a227-416565483fad",
+        "reservationDigest": "sha256:259fd0f84b9ea097a42b8cbc3bbc4d334f18eb17cb4297831798039a6bd228d0",
+        "employeeInstanceId": "2c9296e7-a890-410c-bfc4-5d0c9aca9f84",
+        "employeeAssignmentId": "2c9296e7-a890-410c-bfc4-5d0c9aca9f84"
+      },
+      "revision": 1,
+      "controlId": "57e657aa-58a3-4903-b2bc-f85f14877479",
+      "partitionId": "allrice-once-v1",
+      "taskDeleted": false,
+      "workspaceId": "070b3d3c-206d-455d-ad4e-a324a9fbda3d",
+      "automationId": "26fbce12-67f3-45bb-9872-850cee3bb7de",
+      "nativeTaskId": "schedule-b19b182d-8f84-4957-ae28-71ae0c63e778",
+      "sessionState": "ready",
+      "organizationId": "51591bf3-8478-4827-8821-583e0e598b83",
+      "controlSessionId": "once-73a33c25-e645-40f0-82c4-1c79332083b1"
+    },
+    {
+      "at": "2026-12-19T03:23:05.314Z",
+      "command": {
+        "id": "a5b3c184-5afb-47ac-9fb9-3310f8ec32d3",
+        "kind": "create",
+        "status": "blocked"
+      },
+      "ownerId": "220c8714-313e-4b78-828f-715e501ef7bc",
+      "dispatch": {
+        "occurrenceId": "f54cce12-39d3-4dbf-bff0-bb8da2bc3d00",
+        "clientMessageId": "407aac16-564e-4ebc-ac05-0cdb9412ddf1",
+        "businessSessionId": "0f54d757-3cbc-40d3-a227-416565483fad",
+        "reservationDigest": "sha256:8c7a80d83ff6d00df809c24a5fa6b7c8bf8542e86d4f96a4a67ceacb8213fd46",
+        "employeeInstanceId": "2c9296e7-a890-410c-bfc4-5d0c9aca9f84",
+        "employeeAssignmentId": "2c9296e7-a890-410c-bfc4-5d0c9aca9f84"
+      },
+      "revision": 1,
+      "controlId": "b45cf199-c655-47d2-850f-83f86db26f22",
+      "partitionId": "allrice-once-v1",
+      "taskDeleted": false,
+      "workspaceId": "070b3d3c-206d-455d-ad4e-a324a9fbda3d",
+      "automationId": "15362b5d-0086-4314-9a3a-5d17590d9fd9",
+      "nativeTaskId": null,
+      "sessionState": "ready",
+      "organizationId": "51591bf3-8478-4827-8821-583e0e598b83",
+      "controlSessionId": "once-c9c1ea35-8cf3-4d37-8b9d-4151fff7a7d2"
+    },
+    {
+      "at": "2026-12-19T03:25:06.369Z",
+      "command": {
+        "id": "c8bf1baf-fbf7-47ad-8da5-e6ff91119d8f",
+        "kind": "create",
+        "status": "confirmed"
+      },
+      "ownerId": "220c8714-313e-4b78-828f-715e501ef7bc",
+      "dispatch": {
+        "occurrenceId": "33698cd3-9d60-4190-a70d-457a14b45e24",
+        "clientMessageId": "90fd126f-7d42-48ff-8b70-bd06d59f6534",
+        "businessSessionId": "0f54d757-3cbc-40d3-a227-416565483fad",
+        "reservationDigest": "sha256:6a27daa5e3c4ba7b61914ca0bcfc951bd575874b1e0d640f45cf85bb8836d277",
+        "employeeInstanceId": "2c9296e7-a890-410c-bfc4-5d0c9aca9f84",
+        "employeeAssignmentId": "2c9296e7-a890-410c-bfc4-5d0c9aca9f84"
+      },
+      "revision": 1,
+      "controlId": "c03fc399-33fd-4051-a230-b14e7af4b132",
+      "partitionId": "allrice-once-v1",
+      "taskDeleted": false,
+      "workspaceId": "070b3d3c-206d-455d-ad4e-a324a9fbda3d",
+      "automationId": "33c2ea7b-5da8-4f3b-82d0-65dce77f8d06",
+      "nativeTaskId": "schedule-ad42ee19-a666-4f71-9579-6801b568f418",
+      "sessionState": "ready",
+      "organizationId": "51591bf3-8478-4827-8821-583e0e598b83",
+      "controlSessionId": "once-6962bddd-7d82-44a3-b8c2-87218ee714e6"
+    }
+  ],
+  "tasks": {
+    "schedule-b19b182d-8f84-4957-ae28-71ae0c63e778": {
+      "record": {
+        "id": "schedule-b19b182d-8f84-4957-ae28-71ae0c63e778",
+        "kind": "at",
+        "title": "AllRice once control",
+        "prompt": "Synthetic schedule control only. Never execute business work.",
+        "scheduledAt": "2026-12-19T03:23:26.345Z"
+      },
+      "status": "inactive",
+      "createdAt": "2026-12-19T03:23:06.780Z",
+      "sessionId": "once-73a33c25-e645-40f0-82c4-1c79332083b1",
+      "updatedAt": "2026-12-19T03:23:26.382Z",
+      "lastDelivery": {
+        "messageId": "f59469b8-7e11-4fe1-8d36-034982044cbe",
+        "deliveredAt": "2026-12-19T03:23:26.382Z",
+        "scheduledAt": "2026-12-19T03:23:26.345Z"
+      },
+      "deliveryHistory": {
+        "records": [
+          {
+            "prompt": "Synthetic schedule control only. Never execute business work.",
+            "messageId": "f59469b8-7e11-4fe1-8d36-034982044cbe",
+            "deliveredAt": "2026-12-19T03:23:26.382Z",
+            "scheduledAt": "2026-12-19T03:23:26.345Z"
+          }
+        ],
+        "earlierRecordsPruned": false,
+        "earlierRecordsUnavailable": false
+      }
+    },
+    "schedule-ad42ee19-a666-4f71-9579-6801b568f418": {
+      "record": {
+        "id": "schedule-ad42ee19-a666-4f71-9579-6801b568f418",
+        "kind": "at",
+        "title": "AllRice once control",
+        "prompt": "Synthetic schedule control only. Never execute business work.",
+        "scheduledAt": "2026-12-19T03:25:06.369Z"
+      },
+      "status": "active",
+      "createdAt": "2026-12-19T03:23:06.826Z",
+      "sessionId": "once-6962bddd-7d82-44a3-b8c2-87218ee714e6",
+      "updatedAt": "2026-12-19T03:23:06.826Z",
+      "deliveryHistory": {
+        "records": [],
+        "earlierRecordsPruned": false,
+        "earlierRecordsUnavailable": false
+      }
+    }
+  },
+  "workspace": {
+    "global": {
+      "initialized": true,
+      "workspaceIds": [],
+      "pinnedSessionIds": [],
+      "archivedSessionIds": []
+    },
+    "tables": {
+      "workspaces": {}
+    },
+    "revision": 1,
+    "unitVersion": 2
+  }
+}

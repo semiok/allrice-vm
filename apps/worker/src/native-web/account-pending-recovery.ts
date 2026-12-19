@@ -1,11 +1,11 @@
+import type { inspectNativeSession } from './native-session-observation.js';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { Context } from '@deepseek-ai/cordis';
 import type { UserMessage } from '@deepseek-ai/dsh-llm';
 
 type Inspection = Pick<
-  Awaited<ReturnType<Context['sessionController']['inspect']>>,
+  Awaited<ReturnType<typeof inspectNativeSession>>,
   'events' | 'inheritedEventCount'
 >;
 export type PendingAccountRecovery = Readonly<{

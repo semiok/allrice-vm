@@ -21,7 +21,7 @@
   name: '@deepseek-ai/dsh-llm'
 
 - id: session
-  name: '@deepseek-ai/dsh-session'
+  name: '@deepseek-ai/dsh-session-store'
 
 - id: session-title
   name: '@deepseek-ai/dsh-session-title'
@@ -40,6 +40,9 @@
 - id: tools
   name: '@deepseek-ai/dsh-tools'
 
+- id: tool-registry-native
+  name: '@deepseek-ai/dsh-tool-registry-native'
+
 - id: agent
   name: '@deepseek-ai/dsh-agent'
 
@@ -53,6 +56,9 @@
   config:
     root: !!js process.env.DSH_SESSION_ROOT
     compression: none
+- id: session-data-persisted
+  name: '@deepseek-ai/dsh-session-data-persisted'
+
 - id: checkpoints
   name: '@deepseek-ai/dsh-session-checkpoint-policy'
 - id: projections

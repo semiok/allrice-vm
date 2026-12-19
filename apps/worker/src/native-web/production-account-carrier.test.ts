@@ -300,7 +300,7 @@ it.each(['source', 'target', 'same-workspace source'] as const)(
       request: { address: { kind: 'session', sessionId }, throughSeq: 4 },
     });
     const history = (sessionId: string, source?: string) =>
-      response('session/page', historyArgs(sessionId), source);
+      response('session/events', historyArgs(sessionId), source);
     const teamHistory = () => history(peer.nativeSessionId, root.threadId);
     const catalog = () => response('session/list', { _request: {} });
     async function publish(reply: Response, final = stop.signal) {
@@ -1417,13 +1417,15 @@ describe('account browser directory', () => {
     const update = {
       type: 'projection',
       sessionId: id,
-      key: 'modelSelection',
       seq: 13,
-      value: modelSelection,
+      changes: [{ key: 'modelSelection', val: modelSelection }],
     };
     expect(
       projectAccountCatalog('session/control', update, allowed, managed),
-    ).toEqual({ ...update, value: projected });
+    ).toEqual({
+      ...update,
+      changes: [{ key: 'modelSelection', val: projected }],
+    });
     expect(projectAccountCatalog('session/control', update, allowed)).toEqual(
       update,
     );
@@ -1468,8 +1470,7 @@ describe('account browser directory', () => {
         {
           type: 'projection',
           sessionId: foreignId,
-          key: 'title',
-          value: 'Other scope',
+          changes: [{ key: 'title', val: 'Other scope' }],
           seq: 1,
         },
         allowed,
@@ -1489,7 +1490,16 @@ describe('account browser directory', () => {
             { ...grant, resource: { kind: 'session', id: foreignId } },
             {
               ...grant,
-              actions: ['session/follow', 'session/fork', 'session/page'],
+              actions: [
+                'session/follow',
+                'session/fork',
+                'sessionStatus/mark',
+                'session/events',
+              ],
+            },
+            {
+              resource: { kind: 'global' },
+              actions: ['sessionStatus/follow', 'models/catalog'],
             },
           ],
         },
@@ -1498,7 +1508,10 @@ describe('account browser directory', () => {
     ).toEqual({
       type: 'baseline',
       owner: false,
-      grants: [{ ...grant, actions: ['session/follow', 'session/page'] }],
+      grants: [
+        { ...grant, actions: ['session/follow', 'session/events'] },
+        { resource: { kind: 'global' }, actions: ['models/catalog'] },
+      ],
     });
     expect(
       projectAccountCatalog(
@@ -1507,7 +1520,7 @@ describe('account browser directory', () => {
           type: 'upsert',
           grant: {
             ...grant,
-            actions: ['session/page', 'session/fork'],
+            actions: ['session/events', 'session/fork', 'sessionStatus/mark'],
           },
         },
         allowed,
@@ -1516,7 +1529,7 @@ describe('account browser directory', () => {
       type: 'upsert',
       grant: {
         ...grant,
-        actions: ['session/page'],
+        actions: ['session/events'],
       },
     });
     expect(() =>
@@ -2418,8 +2431,7 @@ describe('account command catalog, office preview, and publication terminal mux'
     const subagentTiming = { settledMs: 1521, lastTurnCompleted: false };
     const edge = {
       type: 'projection',
-      key: 'subagentTiming',
-      value: subagentTiming,
+      changes: [{ key: 'subagentTiming', val: subagentTiming }],
       seq: 28,
       sessionId: child,
     };
@@ -2516,8 +2528,14 @@ describe('account command catalog, office preview, and publication terminal mux'
       await expect
         .poll(() => output)
         .toEqual([
-          { ...edge, key: 'tokenUsage', value: tokenUsage, seq: 31 },
-          { ...edge, seq: 31 },
+          {
+            ...edge,
+            seq: 31,
+            changes: [
+              { key: 'tokenUsage', val: tokenUsage },
+              { key: 'subagentTiming', val: subagentTiming },
+            ],
+          },
         ]);
       expect(sendPinned).toHaveBeenCalledTimes(2);
       for (const [sources, , , streamId, mode] of sendPinned.mock.calls) {
@@ -2581,16 +2599,16 @@ describe('account command catalog, office preview, and publication terminal mux'
   it('returns explicit gateway/invocation-unavailable for officeToPdf and rejects unauthorized paths', async () => {
     const f = await setupCarrier();
     try {
-      expect(await f.rpc('officeToPdf/generation', {})).toEqual({
+      expect(await f.rpc('officeKit/generation', {})).toEqual({
         ok: false,
         error: {
           code: 'gateway/invocation-unavailable',
           message: 'Office document preview is unavailable.',
-          details: { endpoint: 'officeToPdf/generation' },
+          details: { endpoint: 'officeKit/generation' },
         },
       });
       expect(
-        await f.rpc('officeToPdf/render', {
+        await f.rpc('officeKit/render', {
           workspaceFileScopeId: root.nativeSessionId,
           path: 'report.docx',
           priority: 'foreground',
@@ -2600,11 +2618,11 @@ describe('account command catalog, office preview, and publication terminal mux'
         error: {
           code: 'gateway/invocation-unavailable',
           message: 'Office document preview is unavailable.',
-          details: { endpoint: 'officeToPdf/render' },
+          details: { endpoint: 'officeKit/render' },
         },
       });
       expect(
-        await f.rpc('officeToPdf/render', {
+        await f.rpc('officeKit/render', {
           workspaceFileScopeId: foreignId,
           path: 'report.docx',
           priority: 'foreground',
@@ -2614,7 +2632,7 @@ describe('account command catalog, office preview, and publication terminal mux'
         error: { code: 'gateway/forbidden' },
       });
       expect(
-        await f.rpc('officeToPdf/render', {
+        await f.rpc('officeKit/render', {
           workspaceFileScopeId: root.nativeSessionId,
           path: '../etc/passwd',
           priority: 'foreground',

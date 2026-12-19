@@ -421,6 +421,7 @@ export {
 } from './native-schedule-once-product.ts';
 export {
   createNativeOnceSqlStore,
+  createNativeOnceV2SqlStore,
   type NativeOnceSqlOptions,
   type NativeOnceClosedProof,
 } from './native-schedule-once-sql.ts';
@@ -440,6 +441,7 @@ export {
 export { explicitRecurringTaskIntent } from './employees/recurring-task-intent.ts';
 export {
   createNativeRecurringSqlStore,
+  createNativeRecurringV2SqlStore,
   type NativeRecurringSqlOptions,
 } from './native-schedule-recurring-sql.ts';
 export {

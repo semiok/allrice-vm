@@ -37,7 +37,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24.22.3
       - name: Classify changed paths
         id: scope
         env:
@@ -368,7 +368,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24.22.3
       - name: Capture actual checked-out repository identity
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/source.json
       - name: Download original test inventory
@@ -430,7 +430,7 @@ jobs:
       - uses: actions/setup-node@v4
         id: node
         with:
-          node-version: 22
+          node-version: 24.22.3
           cache: pnpm
       - name: Capture workspace build source before install
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output="$RUNNER_TEMP/ci-build-before.json"
@@ -537,7 +537,7 @@ jobs:
       - uses: actions/setup-node@v4
         if: needs.pr-scope.outputs.mode != 'full'
         with:
-          node-version: 22
+          node-version: 24.22.3
           cache: pnpm
       - run: pnpm install --frozen-lockfile
         if: needs.pr-scope.outputs.mode != 'full'
@@ -686,7 +686,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: ${{ needs.ci-build-inputs.outputs.node-version || '22' }}
+          node-version: ${{ needs.ci-build-inputs.outputs.node-version || '24.22.3' }}
       - name: Download original test inventory
         if: needs.pr-scope.outputs.mode == 'full'
         uses: actions/download-artifact@v4
@@ -1050,7 +1050,7 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24.22.3
       - name: Capture actual checked-out repository identity
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/source.json
       - name: Download original test inventory
@@ -1099,7 +1099,7 @@ jobs:
     steps:
       - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: 24.22.3
       - uses: actions/checkout@v4
       - name: Capture actual checked-out repository identity
         run: node scripts/acceptance/platform/repository-ci.mjs capture --output=.local/repository-ci/source.json

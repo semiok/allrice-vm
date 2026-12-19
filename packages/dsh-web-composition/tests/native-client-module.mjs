@@ -4,8 +4,12 @@ import { runInNewContext } from 'node:vm';
 
 // Consume the published native module-table artifact, without copying its code.
 export function nativeClientModule(name, from = import.meta.url) {
-  const resolve = createRequire(from);
-  const file = resolve.resolve(`${name}/client`);
+  const modules = new Map();
+  return load(createRequire(from).resolve(`${name}/client`), modules);
+}
+
+function load(file, modules) {
+  if (modules.has(file)) return modules.get(file);
   let factory;
   runInNewContext(
     readFileSync(file, 'utf8'),
@@ -25,6 +29,13 @@ export function nativeClientModule(name, from = import.meta.url) {
     { filename: file },
   );
   if (!factory)
-    throw new Error(`Native client artifact did not register: ${name}`);
-  return factory(createRequire(file));
+    throw new Error(`Native client artifact did not register: ${file}`);
+  const require = createRequire(file);
+  const value = factory((specifier) =>
+    /^@deepseek-ai\/dsh-.*\/client$/.test(specifier)
+      ? load(require.resolve(specifier), modules)
+      : require(specifier),
+  );
+  modules.set(file, value);
+  return value;
 }

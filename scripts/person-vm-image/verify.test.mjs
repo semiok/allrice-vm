@@ -207,7 +207,10 @@ describe('offline payload', () => {
   });
 });
 
-function baseFixture({ architecture = 'arm64', version = '22.23.2' } = {}) {
+function baseFixture({
+  architecture = 'arm64',
+  version = source.nodeVersion,
+} = {}) {
   const base = join(temp, 'base');
   mkdirSync(join(base, 'blobs', 'sha256'), { recursive: true });
   const put = (mediaType, body) => {
@@ -262,7 +265,7 @@ describe('base OCI identity', () => {
     );
   });
 
-  it.each([{ architecture: 'amd64' }, { version: '22.0.0' }])(
+  it.each([{ architecture: 'amd64' }, { version: '22.23.2' }])(
     'rejects the wrong base %o',
     async (input) => {
       const f = baseFixture(input);

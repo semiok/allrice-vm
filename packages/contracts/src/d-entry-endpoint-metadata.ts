@@ -64,7 +64,7 @@ export const dEntryDraftCatalogEndpoint = 'allrice-draft/model-catalog';
 
 export const dEntryEndpointMetadata = Object.freeze({
   'session/attachment': unary(session, 'session', scoped, true),
-  'session/page': unary(session, 'session', scoped, true),
+  'session/events': unary(session, 'session', scoped, true),
   'session/follow': stream(session, 'session', scoped),
   'session/projections': unary(session, 'session', scoped, true),
   'skills/list': unary(session, 'session', scoped, true),
@@ -74,7 +74,7 @@ export const dEntryEndpointMetadata = Object.freeze({
   'session/rename': unary(session, 'session', scoped, false),
   'session/selectModel': unary(session, 'model', scoped, false),
   'session/list': unary(session, 'catalog', scoped, true),
-  'session/modelCatalog': unary(session, 'model', workbench, true),
+  'models/catalog': unary(settings, 'model', workbench, true),
   'session/control': stream(session, 'catalog', scoped),
   'workspace/follow': stream(
     '@deepseek-ai/dsh-api-workspace-controller',
@@ -113,12 +113,6 @@ export const dEntryEndpointMetadata = Object.freeze({
     employeePage,
     true,
   ),
-  'schedule/list': unary(
-    '@deepseek-ai/dsh-schedule',
-    'schedule',
-    workbench,
-    true,
-  ),
   'schedule/catalog': unary(
     '@deepseek-ai/dsh-schedule',
     'schedule',
@@ -148,7 +142,7 @@ export type DEntryDescribedEndpoint = keyof typeof dEntryEndpointMetadata;
 export const dEntryScopedUnaryEndpoints = [
   'session/list',
   'session/attachment',
-  'session/page',
+  'session/events',
   'session/projections',
   'skills/list',
   'session/prompt',
@@ -164,6 +158,12 @@ export function dEntryEndpointDescription(
   return Object.hasOwn(dEntryEndpointMetadata, endpoint)
     ? dEntryEndpointMetadata[endpoint as DEntryDescribedEndpoint]
     : undefined;
+}
+
+/** RC.4 reminders describe the entire native Peer. Managed account pages
+ * keep their existing authorized activity projections. */
+export function isDEntryHostReadingEndpoint(endpoint: unknown): boolean {
+  return typeof endpoint === 'string' && endpoint.startsWith('sessionStatus/');
 }
 
 /** Browser write-fence classification. Unknown calls take the write path. */

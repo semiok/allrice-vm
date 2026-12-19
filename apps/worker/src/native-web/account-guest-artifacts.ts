@@ -6,6 +6,7 @@ import type { PersonVmMemoryGuestPlan } from '@allrice/person-vm';
 /** The owner entry has the same relative imports in source and in the
  * managed build. Both profiles stage the closure next to owner.mjs. */
 export const nativeOwnerModules = [
+  'allrice-agent-tree.mjs',
   'allrice-native-delivery-capture.mjs',
   'allrice-native-run-journal.mjs',
   'allrice-native-schedule-snapshot.mjs',
@@ -81,6 +82,7 @@ export async function readStageAAccountGuestFiles(
     'account-capabilities/schedule-wire.js',
     'account-capabilities/turn-context.js',
     'account-employee-tool-guard.js',
+    'account-system-prompt.js',
     'account-tool-failure-budget.js',
     'account-employee-workspaces.js',
     'account-guest-control.js',
@@ -92,6 +94,7 @@ export async function readStageAAccountGuestFiles(
     'account-metadata.js',
     'account-terminal-provider.js',
     'account-pending-recovery.js',
+    'native-session-observation.js',
     'employee-session-native.js',
     'employee-preset.js',
   ];

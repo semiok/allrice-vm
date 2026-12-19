@@ -1054,43 +1054,29 @@ export function createModelTurnHandler(
               if (!last)
                 reportFailure(
                   'provider-stream',
-                  new LlmError(
-                    'Native provider ended before dispatch',
-                    failure.code,
-                  ),
+                  LlmError.fromFailure({
+                    ...failure,
+                    message: 'Native provider ended before dispatch',
+                  }),
                 );
               const failedTerminal = {
                 type: 'finish' as const,
                 ...(safeRetry && { allriceNotDispatched: true }),
                 reason: {
                   kind: terminal.reason.kind,
-                  failure: new LlmError(
-                    interrupted || safeRetry
-                      ? modelConnectionInterruptedCopy
-                      : (employeeVisualMentionFailureText(failureCode) ??
+                  failure: LlmError.fromFailure({
+                    ...failure,
+                    message:
+                      interrupted || safeRetry
+                        ? modelConnectionInterruptedCopy
+                        : (employeeVisualMentionFailureText(failureCode) ??
                           'Upstream model request failed'),
-                    safeRetry
+                    code: safeRetry
                       ? 'TRANSPORT'
                       : interrupted
                         ? 'CONNECTION_CLOSED'
                         : failureCode,
-                    {
-                      ...(failure.status === undefined
-                        ? {}
-                        : { status: failure.status }),
-                      ...(failure.providerRetryAfterMs === undefined
-                        ? {}
-                        : {
-                            providerRetryAfterMs: failure.providerRetryAfterMs,
-                          }),
-                      ...(failure.requestId === undefined
-                        ? {}
-                        : { requestId: failure.requestId }),
-                      ...(failure.offloadImages === undefined
-                        ? {}
-                        : { offloadImages: failure.offloadImages }),
-                    },
-                  ).failure,
+                  }).failure,
                 },
               };
               terminalReply = failedTerminal;
@@ -1313,13 +1299,14 @@ export function createModelTurnHandler(
             type: 'finish',
             reason: {
               kind: rebind ? 'aborted' : 'error',
-              failure: new LlmError(
-                code === 'CONNECTION_CLOSED'
-                  ? modelConnectionInterruptedCopy
-                  : (employeeVisualMentionFailureText(code) ??
+              failure: LlmError.fromFailure({
+                message:
+                  code === 'CONNECTION_CLOSED'
+                    ? modelConnectionInterruptedCopy
+                    : (employeeVisualMentionFailureText(code) ??
                       'Host model gateway request failed'),
                 code,
-              ).failure,
+              }).failure,
             },
           }) + '\n',
         );

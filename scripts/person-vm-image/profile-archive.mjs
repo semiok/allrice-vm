@@ -7,7 +7,9 @@ import { pathToFileURL } from 'node:url';
 const magic = Buffer.from('allrice-profile-1\n');
 const headerBytes = magic.length + 4;
 const maxManifestBytes = 2 * 1024 ** 2;
-const maxFileBytes = 16 * 1024 ** 2;
+const maxScriptBytes = 16 * 1024 ** 2;
+// RC.4's combined browser source map is larger than a JavaScript member.
+const maxSourceMapBytes = 20 * 1024 ** 2;
 const maxPayloadBytes = 128 * 1024 ** 2;
 const maxFiles = 512;
 export const profileArchiveBlockBytes = 1024;
@@ -56,6 +58,10 @@ function invalid(reason) {
   return new ProfileArchiveFailure(reason);
 }
 
+function memberSizeLimit(path) {
+  return path.endsWith('.map') ? maxSourceMapBytes : maxScriptBytes;
+}
+
 function inventory(manifest) {
   let parsed;
   try {
@@ -75,7 +81,7 @@ function inventory(manifest) {
       paths.has(row.path) ||
       !Number.isSafeInteger(row.bytes) ||
       row.bytes <= 0 ||
-      row.bytes > maxFileBytes ||
+      row.bytes > memberSizeLimit(row.path) ||
       typeof row.sha256 !== 'string' ||
       !sha256.test(row.sha256)
     )
@@ -212,7 +218,7 @@ export async function packProfileArchive(directory, archive) {
     for (const row of files) {
       const payload = await withInput(
         join(directory, row.path),
-        maxFileBytes,
+        memberSizeLimit(row.path),
         (file, size) => {
           if (size !== row.bytes) throw invalid('member size');
           return readExact(file, 0, size);

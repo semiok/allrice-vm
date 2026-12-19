@@ -395,7 +395,7 @@ import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 import { registerManagedGatewayAdapter } from './model-gateway/dsh-provider.js';
 import { accountRootModelRoutingProof, selectScopedModel } from './model-gateway/scoped-routes.js';
-import { apply as applyManagedSearch, observeManagedSearchCalls } from './allrice-managed-web-search.mjs';
+import { apply as applyManagedSearch, limitManagedSearchRequest, observeManagedSearchCalls } from './allrice-managed-web-search.mjs';
 ${
   config.account
     ? `import { inject as nativeInject, name } from './owner.mjs';
@@ -411,6 +411,7 @@ export function apply(ctx, config) {
       return applyManagedSearch(scope, settings, WebError);
     },
     observeManagedSearchCalls,
+    limitManagedSearchRequest,
     selectScopedModel,
     ${config.account ? 'accountRootModelRoutingProof,' : ''}
     ${config.account ? "readAccountModel: ctx.get('allriceAccountGuestReady')?.readModel," : ''}
@@ -446,12 +447,42 @@ export async function apply(ctx, { cliPath, ...selection }) {
       {
         path: patch,
         contents: JSON.stringify([
+          ...(config.account
+            ? [
+                { id: 'system-prompt', disabled: true },
+                {
+                  insert: [
+                    {
+                      id: 'allrice-account-system-prompt',
+                      name: `file://${accountModules}/account-system-prompt.js`,
+                      config: {
+                        cliPath: config.cliPath,
+                        prompt:
+                          config.employeeInstructions === undefined
+                            ? {}
+                            : {
+                                includeHarnessIdentity: false,
+                                personaPrefix: '',
+                              },
+                      },
+                    },
+                  ],
+                },
+              ]
+            : []),
           ...(config.employeeInstructions !== undefined
             ? [
-                {
-                  id: 'system-prompt',
-                  config: { includeHarnessIdentity: false, personaPrefix: '' },
-                },
+                ...(!config.account
+                  ? [
+                      {
+                        id: 'system-prompt',
+                        config: {
+                          includeHarnessIdentity: false,
+                          personaPrefix: '',
+                        },
+                      },
+                    ]
+                  : []),
                 { id: 'harness-dev-context', disabled: true },
               ]
             : []),
@@ -581,6 +612,14 @@ export async function apply(ctx, { cliPath, ...selection }) {
                 { id: 'llm-pi-ai', disabled: true },
                 { id: 'schedule', inject: ['allriceManagedScheduleReady'] },
                 { id: 'web-search-deepseek', disabled: true },
+                { id: 'web-deepseek-api', disabled: true },
+                {
+                  id: 'web',
+                  config: {
+                    searchProvider: 'deepseek-official',
+                    ...(!config.account && { fetchProvider: 'http' }),
+                  },
+                },
                 ...(config.account && modelAdapter.accountModelSelection
                   ? [
                       { id: 'agent-default-model', disabled: true },

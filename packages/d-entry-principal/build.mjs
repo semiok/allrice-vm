@@ -36,14 +36,14 @@ const manifest = JSON.parse(
 );
 const dshVersion = DSH_INSTALLED_DISTRIBUTION.version;
 
-// M3-05: rc.2's analyzer recognizes Remote identity from a registered
+// The native analyzer recognizes Remote identity from a registered
 // protocol source project. These are the exact published declaration bytes,
 // used only as build inputs; no native runtime/model/descriptor is authored.
 const protocolDeclarations = {
   'index.d.ts':
-    'abc85ba5decc22b4fe8773b49fbdd7b648560afc3289e2d053d07332bff19ebc',
+    'abf601e00ec87db68c29b6f13064fc2cc9b5d24632c7d14062751709a0a5a33e',
   'json-value.d.ts':
-    '9a20b430cf45612cc2d3a5d3f10a8d19d2690e3effb1c513c7991d57787c4352',
+    '8ed772e71505e86dcd7ca8ed89e60ed6907ec08152e2ca1ae204d12efe68ad40',
   'owned-value.d.ts':
     'fc1763edadf02c8c00d175d3c2e7784cc89e265c472e53026948544b8b914fe5',
   'principal.d.ts':
@@ -51,15 +51,17 @@ const protocolDeclarations = {
   'remote-access.d.ts':
     '3a23e3f2c56778a5685c972ffb57c112b200c757ab923e9619b0d3d7f5ade776',
   'remote-error.d.ts':
-    '47a11a8c1de82413cbf10bb4ed3ff9ece8a9e31c1f483fa86df1985b61a3d96c',
+    '343df344f7e7d9dcd0196a5b3b2912e8f3d0ee8c02e9623ce7e52b27ae0ba4f0',
   'remote-info.d.ts':
     '7f6772ade81733c5b2ddfb249a6632b2699a7d1c213a6dd69aad2df7fbc38e7a',
   'types.d.ts':
-    '0012b113b2b7518a19c0a5ccb637abb1c70cda29e59709c0b715627aa4634b98',
+    '2b6ced0127d3c009be75be3cd5ad9b349f068327ce57a54cfc9b781b805ad4f6',
 };
 const valuesDeclarations = {
+  'browser-user-agent.d.ts':
+    '01e2be1a05a82e63be72558f6b48dbb0fdf5c312280440c112299607d957d556',
   'index.d.ts':
-    '76f14f1093bcea3a76e05ca8b8337894184617af5fae01530718b620dc3dc20a',
+    'c95abf05090f64815228d3d84c255cb13819bedfc17ed7647769e8d2f2496034',
   'partial-json.d.ts':
     'd078e55e06f901888dfcca04a77c5169a60abc1b3f5794c387b885c72ad9f6ef',
 };
@@ -131,7 +133,7 @@ export async function withPrincipalGeneratorInput(
         name: '@deepseek-ai/dsh-typert-protocol',
         originalRoot: protocol,
         stagedRoot: protocolRoot,
-        hash: '7d989625c8ecc8f5f42457d2aae6acb7aba9db735ba45fed223d0608e2c62b0d',
+        hash: '978d6b734b254549b5f01772763432f02a5ab33bfa1a50313effe6d62d9c2d50',
         declarations: protocolDeclarations,
         label: 'PROTOCOL',
       },
@@ -139,7 +141,7 @@ export async function withPrincipalGeneratorInput(
         name: '@deepseek-ai/dsh-util-values',
         originalRoot: values,
         stagedRoot: valuesRoot,
-        hash: '6922c24c0d397eaead3e371ed0c1595a3f6cb65bebffb81c832c4389ddd3c71d',
+        hash: 'ffee977600f33ded8c9c672f2675a084b6696a820a5795848d42e58c2fd026a3',
         declarations: valuesDeclarations,
         label: 'VALUES',
       },
@@ -183,7 +185,7 @@ export async function withPrincipalGeneratorInput(
       join(scratch, 'node_modules'),
       'dir',
     );
-    // rc.2 checks each source project with rootDir fixed to the analyzer root.
+    // The analyzer checks each source project with rootDir fixed to the analyzer root.
     // Keep the real principal/contracts graph within that root, preserving the
     // existing aliases' targets and every original strict compiler option.
     const original = new WorkspaceCaches().config(join(root, 'tsconfig.json'))
@@ -372,7 +374,8 @@ async function buildPrincipal() {
       await readFile(require.resolve(`${packageName}/package.json`), 'utf8'),
     ).version;
     if (
-      (packageName === '@deepseek-ai/cordis' && version !== '4.0.5') ||
+      (packageName === '@deepseek-ai/cordis' &&
+        version !== DSH_INSTALLED_DISTRIBUTION.cordisVersion) ||
       (packageName.startsWith('@deepseek-ai/dsh-') && version !== dshVersion)
     )
       throw Error('PRINCIPAL_MODULE_VERSION');

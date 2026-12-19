@@ -16,6 +16,8 @@ import type {
   ImageBlock,
   StreamChunk,
 } from '@deepseek-ai/dsh-llm';
+import type {} from '@deepseek-ai/dsh-compaction-basic';
+import type {} from '@deepseek-ai/dsh-session-title-llm';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import type { Sql } from 'postgres';
 

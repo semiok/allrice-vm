@@ -1190,22 +1190,34 @@ export function createAccountHostTaskRuntime(
           const needsLiveModel = prompt.request.content.some(
             ({ type }) => type === 'file' || type === 'image',
           );
-          const confirmAttachments = async (active: AbortSignal) => {
+          const confirmAttachments = async (
+            active: AbortSignal,
+            tools?: { team: boolean; vocational: boolean },
+          ) => {
             // Native staged receipts are one-use and live-Session scoped. Loss
             // during queueing requires a fresh upload. No prompt was dispatched.
-            for (let offset = 0; offset < receipts.length; offset += 32) {
-              const staged = z
-                .boolean()
-                .parse(
-                  await call(
-                    entry,
-                    'has-attachment-receipts',
-                    { binding, receipts: receipts.slice(offset, offset + 32) },
-                    active,
-                    owner,
-                    assertAttached,
-                  ),
-                );
+            const count =
+              tools?.team || tools?.vocational
+                ? Math.max(1, receipts.length)
+                : receipts.length;
+            for (let offset = 0; offset < count; offset += 32) {
+              const staged = z.boolean().parse(
+                await call(
+                  entry,
+                  'has-attachment-receipts',
+                  {
+                    binding,
+                    receipts: receipts.slice(offset, offset + 32),
+                    ...(offset === 0 && {
+                      ...(tools?.team && { prepareTeamStep: true }),
+                      ...(tools?.vocational && { prepareVocationalStep: true }),
+                    }),
+                  },
+                  active,
+                  owner,
+                  assertAttached,
+                ),
+              );
               if (!staged) return false;
             }
             return true;
@@ -1703,7 +1715,32 @@ export function createAccountHostTaskRuntime(
                 if (!result.ok && !modelSyncConfirmed) throw result.error;
               }
               stage = 'attachment-receipts';
-              if (!(await confirmAttachments(preparing))) throw denied();
+              // The native offer freezes its tool declarations. Attached
+              // prompts keep their own model and receipt setup. Prepare their
+              // currently authorized tools before the final Queue write gate.
+              const prepareAttachedTools =
+                !prepareTurn &&
+                source === 'prompt' &&
+                !task.input.brandMediaAi &&
+                !report;
+              const attachedTools = prepareAttachedTools
+                ? {
+                    team: Boolean(
+                      readBuiltInDelegationEvidence(
+                        task.input,
+                        binding,
+                        task,
+                      ) ??
+                      readDEntryAdmittedTeamIntent(
+                        task.input,
+                        binding.nativeSessionId,
+                      )?.enabled,
+                    ),
+                    vocational: Boolean(entry.adapter?.vocationalTools?.length),
+                  }
+                : undefined;
+              if (!(await confirmAttachments(preparing, attachedTools)))
+                throw denied();
               if (source === 'delegation') {
                 // This tags the exact, still unoffered occurrence in the Guest.
                 // The fresh SQL gate below authorizes the actual inbox write.

@@ -51,6 +51,16 @@ class DeployDevMigrations(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.home = os.path.join(self.tmp, 'home')
         self.releases = os.path.join(self.home, 'allrice40-dev-releases')
+        self.node22 = os.path.join(self.home, '.local/opt/node-22.23.2/bin/node')
+        for version in ('22.23.2', '24.22.3'):
+            executable = os.path.join(self.home, f'.local/opt/node-{version}/bin/node')
+            # Some cases replace this executable with a fake launcher.
+            # Never let a fixture write through to the M1 toolchain.
+            real_node = os.path.expanduser(f'~/.local/opt/node-{version}/bin/node')
+            target = real_node if os.access(real_node, os.X_OK) else NODE
+            write(executable, '#!/bin/sh\nexec ' + shlex.quote(target) + ' "$@"\n', 0o755)
+            write(os.path.join(os.path.dirname(executable), 'pnpm'),
+                  '#!/bin/sh\necho "DB_PREPARE:$*"\n', 0o755)
         self.initial_release = self.release()
         local = os.path.join(self.home, 'allrice40-dev/.local')
         self.once_reference = json.dumps({'artifactId': 'provenance', 'stateRoot': local + '/native-once-control-m1'})
@@ -122,6 +132,7 @@ class DeployDevMigrations(unittest.TestCase):
         self.assertFalse(any(key.startswith('ALLRICE_DSH_ORIGIN_READER_') for key in env))
 
     def seed_identity(self, rel, sha):
+        write(os.path.join(rel, 'package.json'), '{"engines":{"node":">=22.0.0"}}')
         for entry in ('apps/web/server.mjs', 'apps/worker/dist/index.js'):
             write(os.path.join(rel, entry), '')
         write(os.path.join(rel, '.local/dev-build-identity.json'), json.dumps({
@@ -129,10 +140,15 @@ class DeployDevMigrations(unittest.TestCase):
             'sourceSha': sha, 'sourceTree': 'd' * 40, 'manifestDigest': 'sha256:' + 'e' * 64, 'files': [],
         }))
 
-    def release(self, files=FILES, archived=ARCHIVED, module=None, store=True, sha='a' * 40):
+    def release(self, files=FILES, archived=ARCHIVED, module=None, store=True, sha='a' * 40, journal_current=2):
         os.makedirs(self.releases, exist_ok=True)
         rel = tempfile.mkdtemp(prefix='rel-', dir=self.releases)
         self.seed_identity(rel, sha)
+        write(os.path.join(rel, 'apps/worker/scripts/prepare-native-artifact.mjs'),
+              'console.log(JSON.stringify({artifactId: process.env.ART ?? "sha256:' + 'c' * 64 + '"}));\n')
+        write(os.path.join(rel, 'scripts/dev-release/prepare-identity.mjs'),
+              'import { writeFileSync } from "node:fs";'
+              'if (process.env.IDENTITY_ARGS_FILE) writeFileSync(process.env.IDENTITY_ARGS_FILE, process.argv.slice(2).join("\\n") + "\\n");\n')
         write(os.path.join(rel, 'scripts/dev-release/verify-native-retention.mjs'),
               'console.log(process.env.ALLRICE_NATIVE_RETENTION_PHASE ?? "pre-stop");\n')
         db = os.path.join(rel, 'packages/database')
@@ -148,6 +164,8 @@ class DeployDevMigrations(unittest.TestCase):
         write(os.path.join(db, 'dist/migrate.js'), 'throw new Error("migrate.js was imported");\n')
         if store:  # releases from MET-221 PR2b-1 on know the journal contract high water
             write(os.path.join(db, 'dist/native-journal-contract-store.js'), 'export {};\n')
+            write(os.path.join(rel, 'packages/contracts/dist/native-journal-contract.js'),
+                  f'export const NATIVE_JOURNAL_CONTRACT = {{ current: {journal_current}, readsFrom: 1 }};\n')
         return rel
 
     def remove_deploy_build(self):
@@ -175,6 +193,19 @@ class DeployDevMigrations(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         verdict, _, printed = p.stdout.strip().partition(' ')
         return verdict == 'OK', printed
+
+    def test_release_node_pin_selects_new_generation_and_old_rollback(self):
+        upgrade = self.release(sha='b' * 40)
+        write(os.path.join(upgrade, 'package.json'), '{"engines":{"node":">=24.22.3"}}')
+        result = self.run_dd(
+            'release_node_bin "$UPGRADE" && release_node_bin "$ROLLBACK"',
+            FILES, UPGRADE=upgrade, ROLLBACK=self.initial_release,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.splitlines(), [
+            os.path.join(self.home, '.local/opt/node-24.22.3/bin'),
+            os.path.join(self.home, '.local/opt/node-22.23.2/bin'),
+        ])
 
     def test_drain_cli_accepts_no_socket_hint_under_bash_nounset(self):
         p = self.run_dd(r"""
@@ -506,6 +537,11 @@ class DeployDevMigrations(unittest.TestCase):
 
     def precheck(self, output, earlier=''):
         rel = self.release()
+        write(os.path.join(rel, 'apps/worker/scripts/prepare-native-artifact.mjs'),
+              'console.log(JSON.stringify({artifactId: process.env.ART ?? "sha256:' + 'c' * 64 + '"}));\n')
+        write(os.path.join(rel, 'scripts/dev-release/prepare-identity.mjs'),
+              'import { writeFileSync } from "node:fs";'
+              'if (process.env.IDENTITY_ARGS_FILE) writeFileSync(process.env.IDENTITY_ARGS_FILE, process.argv.slice(2).join("\\n") + "\\n");\n')
         write(os.path.join(rel, 'scripts/dev-release/verify-native-retention.mjs'),
               'console.error(%s); process.exit(1);\n' % json.dumps(output))
         log = os.path.join(self.tmp, 'deploy.log')
@@ -541,6 +577,7 @@ class DeployDevMigrations(unittest.TestCase):
         old, new = self.release(store=False), self.release()
         self.assertIn('predates the journal contract', self.contract(old, 'row:2'))
         self.assertEqual(self.contract(new, 'row:2'), 'OK')
+        self.assertIn('reads journal contracts 1-1', self.contract(self.release(journal_current=1), 'row:2'))
         for row in ('', 'row:1'):  # no row yet, or the PR2b-1 baseline
             with self.subTest(row=row):
                 self.assertEqual(self.contract(old, row), 'OK')
@@ -801,13 +838,18 @@ class DeployDevMigrations(unittest.TestCase):
                     self.assertEqual(env['UNRELATED_SETTING'], 'keep')
                     self.assertEqual(env['ALLRICE_DSH_CORDIS_CONFIG'], rel + '/apps/worker/dsh/allrice-restricted.cordis.yml')
                     self.assertEqual(value['WorkingDirectory'], rel + '/apps/web' if role == 'web' else rel)
-                    self.assertEqual(value['ProgramArguments'], [os.path.join(HERE, 'with-env'), role, NODE,
+                    self.assertEqual(value['ProgramArguments'], [os.path.join(HERE, 'with-env'), role, self.node22,
                                      rel + ('/apps/web/server.mjs' if role == 'web' else '/apps/worker/dist/index.js')])
                     self.assertEqual(value['KeepAlive'], {'SuccessfulExit': False} if role == 'worker' else True)
                     self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
 
     def test_precheck_only_overrides_the_seal_and_profile(self):
         rel = self.release()
+        write(os.path.join(rel, 'apps/worker/scripts/prepare-native-artifact.mjs'),
+              'console.log(JSON.stringify({artifactId: process.env.ART ?? "sha256:' + 'c' * 64 + '"}));\n')
+        write(os.path.join(rel, 'scripts/dev-release/prepare-identity.mjs'),
+              'import { writeFileSync } from "node:fs";'
+              'if (process.env.IDENTITY_ARGS_FILE) writeFileSync(process.env.IDENTITY_ARGS_FILE, process.argv.slice(2).join("\\n") + "\\n");\n')
         write(os.path.join(rel, 'scripts/dev-release/verify-native-retention.mjs'),
               'console.log(JSON.stringify(process.env));\n')
         log = os.path.join(self.tmp, 'precheck.log')
@@ -910,7 +952,7 @@ class DeployDevMigrations(unittest.TestCase):
                    workerPlist=self.live_plist('worker'), envFile=env_file)
         from unittest.mock import patch
         with patch.dict(os.environ, HOME=self.home):
-            self.assertEqual(monitor['derive_m1'](cfg)['node'], NODE)
+            self.assertEqual(monitor['derive_m1'](cfg)['node'], self.node22)
 
     def write_qa_plists(self, task='tool-test'):
         with open(os.path.join(HERE, 'qa-instance')) as f:
@@ -927,7 +969,7 @@ class DeployDevMigrations(unittest.TestCase):
             databaseClaim=QA_DATABASE_CLAIM, plistClaims={},
             worktree=dict(name=os.path.basename(release), device=entry.st_dev, inode=entry.st_ino))))
         p = self.run_dd('task=$QA_TASK; dir=$QA_DIR; release=$QA_RELEASE; db=$QA_DATABASE; web=3200; worker=3201; '
-                        'sha=$SHA; artifact=new-art;\n' + script, [],
+                        'sha=$SHA; artifact=new-art; release_bin=$(release_node_bin "$release");\n' + script, [],
                         QA_TASK=task, QA_DIR=directory, QA_RELEASE=release, QA_DATABASE=database, SHA='b' * 40, USER='tester')
         self.assertEqual(p.returncode, 0, p.stderr)
         return directory
@@ -1103,6 +1145,8 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
     def test_managed_vm_switch_keeps_recovery_through_start_and_smoke(self):
         config = os.path.join(self.home, 'allrice40-dev/config/person-vm-host.json')
         write(config, '{}', 0o600)
+        write(os.path.join(self.initial_release, 'packages/contracts/dist/native-journal-contract.js'),
+              'export const NATIVE_JOURNAL_CONTRACT = { current: 1, readsFrom: 1 };\n')
         stubs, smoke = self.successful_deploy_stubs()
         stubs += r"""
             precheck() {
@@ -1115,45 +1159,95 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
             }
             take_lock() { echo lock >> "$TRACE"; }
             stop_both() { echo "stop:$1" >> "$TRACE"; RELEASE_STOP_ATTEMPTED=1; }
-            pre_migrate_snapshot() { echo snapshot >> "$TRACE"; }
+            pre_migrate_snapshot() { [ "$3" = 1 ] && echo snapshot >> "$TRACE"; }
             run_managed_resign() {
                 [ -f "$INFLIGHT/person-vm-resign.json" ] || return 99
                 [ ! -f "$WORKER_PLIST" ] || return 98
                 echo "resign:$1" >> "$TRACE"
                 if [ "$1" = rollback ]; then echo restored; fi
             }
+            verify_managed_resign_startup() {
+                [ "$(contract_row)" = row:1 ] || return 99
+                echo verify >> "$TRACE"
+                [ "$CASE" != verify ]
+            }
+            activate_plists() {
+                [ "$(sed -n 1p "$INFLIGHT/state")" = resign-writer ] || return 99
+                mv -f "$PLIST_STAGE/web.plist" "$WEB_PLIST" &&
+                    mv -f "$PLIST_STAGE/worker.plist" "$WORKER_PLIST"
+            }
             start_both_on() {
                 echo "start:${1:0:8}" >> "$TRACE"
-                [ "$CASE" != startup ] || [ "${1:0:8}" = aaaaaaaa ]
+                [ "${1:0:8}" != aaaaaaaa ] || { [ "$(contract_row)" = row:1 ]; return; }
+                [ "$3" = pinned-node ] || return 99
+                [ "$CASE" != startup-early ] || return 1
+                printf row:2 > "$CONTRACT_FILE"
+                [ "$CASE" != startup-late ]
             }
+            resume_managed_resign_candidate() {
+                [ "$(contract_row)" = row:2 ] || return 99
+                echo forward >> "$TRACE"
+            }
+            verify_restored_vm_owner() {
+                [ "$3 $4" = 'running 73001 managed' ] && [ "$(contract_row)" = row:2 ] || return 99
+                [ -z "${5:-}" ] || [ "$5" = 661e00de-c0fc-45e6-a1db-bfd158aedad8 ] || return 99
+                echo owner >> "$TRACE"
+                if [ "$CASE" = boot-before-smoke ]; then
+                    touch "$INFLIGHT/restarted"
+                    [ "$(job_state)" = "$3" ] || return 1
+                fi
+                if [ -n "${5:-}" ]; then
+                    case "$CASE" in boot-changed|boot-and-smoke) return 1 ;; esac
+                fi
+                echo 661e00de-c0fc-45e6-a1db-bfd158aedad8
+            }
+            job_state() {
+                if [ -f "$INFLIGHT/restarted" ]; then echo 'running 73002'; else echo 'running 73001'; fi
+            }
+            # The first-owner timeout needs no wall-clock delay in this fixture.
+            seq() { printf '1\n2\n'; }
+            sleep() { :; }
             deploy_smoke() {
                 [ -f "$INFLIGHT/person-vm-resign.json" ] || return 99
                 echo smoke >> "$TRACE"
-                [ "$CASE" != smoke ] || return 5
+                case "$CASE" in smoke|boot-and-smoke) return 5 ;; esac
             }
             release_lock() { echo unlock >> "$TRACE"; }
             deploy --resign-retained-person-vms
         """
         trace = os.path.join(self.tmp, 'resign.trace')
         initial = ['resign-source', 'resign-plan', 'lock', 'stop:release',
-                   'snapshot', 'resign:apply', 'start:bbbbbbbb']
-        for failure in ('none', 'startup', 'smoke'):
+                   'snapshot', 'resign:apply', 'verify']
+        reverse = ['stop:resign-restore', 'resign:rollback', 'stopped', 'start:aaaaaaaa']
+        for failure, expected, rc in (
+            ('none', ['start:bbbbbbbb', 'owner', 'smoke', 'owner'], 0),
+            ('verify', ['stop:restore'] + reverse[1:], 4),
+            ('startup-early', ['start:bbbbbbbb'] + reverse, 1),
+            ('startup-late', ['start:bbbbbbbb', 'forward'], 1),
+            ('boot-before-smoke', ['start:bbbbbbbb', 'owner', 'owner'], 1),
+            ('smoke', ['start:bbbbbbbb', 'owner', 'smoke', 'owner', 'forward'], 5),
+            ('boot-changed', ['start:bbbbbbbb', 'owner', 'smoke', 'owner'], 1),
+            ('boot-and-smoke', ['start:bbbbbbbb', 'owner', 'smoke', 'owner'], 5),
+        ):
             with self.subTest(failure=failure):
+                self.remove_deploy_build()
                 self.seed_legacy_plists()
                 write(trace, '')
                 result = self.run_dd(stubs, FILES + ARCHIVED, CONTRACT='row:1',
                                      CANDIDATE=self.release(sha='b' * 40), SMOKE=smoke,
                                      ART='sha256:' + 'b' * 64, TRACE=trace, CASE=failure)
-                expected = initial[:]
-                if failure != 'startup':
-                    expected.append('smoke')
-                if failure != 'none':
-                    expected.extend(['stop:resign-restore', 'resign:rollback', 'stopped', 'start:aaaaaaaa'])
-                self.assertEqual(result.returncode, {'none': 0, 'startup': 1, 'smoke': 5}[failure],
-                                 result.stdout + result.stderr)
+                self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
                 with open(trace) as f:
-                    self.assertEqual(f.read().splitlines(), expected + (['unlock', 'unlock'] if failure == 'none' else ['unlock']))
-                self.assertFalse(os.path.exists(os.path.join(self.home, 'allrice40-dev/qa/deploy-inflight')))
+                    self.assertEqual(f.read().splitlines(),
+                                     initial + expected + (['unlock', 'unlock'] if failure == 'none' else ['unlock']))
+                inflight = os.path.join(self.home, 'allrice40-dev/qa/deploy-inflight')
+                if failure.startswith('boot-'):
+                    self.assertIn('Candidate Worker continuity unconfirmed', result.stdout)
+                    self.assertTrue(os.path.isfile(os.path.join(inflight, 'person-vm-resign.json')))
+                    self.assertTrue(os.path.isfile(os.path.join(inflight, 'worker.plist')))
+                    shutil.rmtree(inflight)
+                else:
+                    self.assertFalse(os.path.exists(inflight))
                 self.remove_deploy_build()
 
     def managed_vm_cli_fixture(self):
@@ -1329,6 +1423,141 @@ if (process.platform !== 'darwin')
                           'previousSha': 'a' * 40}), 0o600)
         return path, operation
 
+    def test_managed_vm_recovery_joins_parked_candidate_when_writer_commits_during_stop(self):
+        state, operation = self.managed_vm_fixture_state()
+        sha, artifact = 'b' * 40, 'sha256:' + 'b' * 64
+        candidate = self.release(sha=sha)
+        write(os.path.join(candidate, 'package.json'), '{"engines":{"node":">=24.22.3"}}')
+        write(os.path.join(self.initial_release, 'packages/contracts/dist/native-journal-contract.js'),
+              'export const NATIVE_JOURNAL_CONTRACT = { current: 1, readsFrom: 1 };\n')
+        write(os.path.join(state, 'state'), 'resign-writer\n' + 'a' * 40 + '\n')
+        write(os.path.join(state, 'person-vm-resign.json'),
+              json.dumps({'operationId': operation, 'previousRoot': self.initial_release,
+                          'previousSha': 'a' * 40, 'root': candidate, 'sha': sha,
+                          'artifactId': artifact}), 0o600)
+        def write_candidate_plists(web_node):
+            for role in ('worker', 'web'):
+                plist = self.plist(role, candidate)
+                node = web_node if role == 'web' else '24.22.3'
+                plist['ProgramArguments'][0] = os.path.join(self.home, f'.local/opt/node-{node}/bin/node')
+                plist['EnvironmentVariables'].update(ALLRICE_RELEASE_SHA=sha,
+                                                     ALLRICE_DSH_NATIVE_ARTIFACT_ID=artifact)
+                with open(self.live_plist(role), 'wb') as f:
+                    plistlib.dump(plist, f)
+
+        run = r"""
+            take_lock() { :; }
+            sleep() { :; }
+            stop_both() {
+                [ "$1" = resign-restore ] || return 99
+                park_plist web || return 99
+                printf row:2 > "$CONTRACT_FILE"
+                park_plist worker
+            }
+            run_managed_resign() { echo UNEXPECTED_ROLLBACK; return 1; }
+            job_state() { [ "$1" != "$WEB_LABEL" ] && echo "running 73001" || echo gone; }
+            start_job() { echo "start:$1"; [ -f "$2" ]; }
+            worker_vm_recovery() {
+                [ "$1" = "$CANDIDATE" ] && [ "$2 $3" = '73001 open' ] || return 99
+                local state=$VM_STATE boot=661e00de-c0fc-45e6-a1db-bfd158aedad8
+                if [ -f "$INFLIGHT/web-ready" ]; then
+                    case "$AFTER_WEB" in
+                    uninstalled) state=uninstalled ;;
+                    rebooted) boot=93751e00-5220-423e-9ec1-da2c733f562c ;;
+                    wake-ready) state=wake-ready ;;
+                    esac
+                fi
+                echo "$boot $state"
+            }
+            # Record the moment Web is ready, so the final Worker sample can
+            # deterministically lose its Host after Web startup.
+            wait_ready() {
+                [ "$6" = pinned-node ] || return 99
+                echo "ready:$4:$2"
+                if [ "$4" = web ]; then touch "$INFLIGHT/web-ready"; fi
+            }
+            recover
+        """
+        for phase, contract, host, after_web, web_node, rc in (
+            ('resign-writer', 'row:1', 'uninstalled', '', '24.22.3', 1),
+            ('resign-writer', 'row:2', 'host-ready', 'uninstalled', '24.22.3', 1),
+            ('switching', 'row:2', 'host-ready', 'rebooted', '24.22.3', 1),
+            ('switching', 'row:2', 'host-ready', '', '22.23.2', 1),
+            ('switching', 'row:2', 'host-ready', 'wake-ready', '24.22.3', 0),
+        ):
+            with self.subTest(phase=phase, contract=contract, host=host, after_web=after_web, web_node=web_node):
+                write(os.path.join(state, 'state'), phase + '\n' + 'a' * 40 + '\n')
+                marker = os.path.join(state, 'web-ready')
+                if os.path.exists(marker):
+                    os.unlink(marker)
+                write_candidate_plists(web_node)
+                result = self.run_dd(run, FILES + ARCHIVED, CONTRACT=contract,
+                                     CANDIDATE=candidate, VM_STATE=host, AFTER_WEB=after_web)
+                self.assertEqual(result.returncode, rc, result.stdout + result.stderr)
+                self.assertNotIn('UNEXPECTED_ROLLBACK', result.stdout)
+                self.assertEqual(os.path.exists(state), rc != 0)
+                self.assertEqual('is healthy after journal activation' in result.stdout, rc == 0)
+                self.assertEqual('ready:web:' in result.stdout, host == 'host-ready' and web_node == '24.22.3')
+                for role in ('worker', 'web'):
+                    plist = self.read_plist(self.live_plist(role))
+                    self.assertEqual(plist['EnvironmentVariables']['ALLRICE_RELEASE_SHA'], sha)
+
+    def test_managed_vm_owner_proof_requires_exact_open_candidate_host(self):
+        write(os.path.join(self.initial_release, 'package.json'), '{"engines":{"node":">=24.22.3"}}')
+        with open(os.path.join(self.initial_release, '.local/dev-build-identity.json')) as f:
+            identity = json.load(f)
+        boot = '661e00de-c0fc-45e6-a1db-bfd158aedad8'
+        identity.update(bootId=boot, service='worker', mode='production')
+        command = [sys.executable, os.path.join(HERE, 'service_target.py'), 'ready',
+                   'worker', self.initial_release, '73001', 'open', 'pinned-node']
+        identity['nodeVersion'] = 'v24.22.3'
+        for state, quiescing, pid, expected in (
+            ('host-ready', False, 73001, boot + ' host-ready'),
+            ('wake-ready', False, 73001, boot + ' wake-ready'),
+            ('uninstalled', False, 73001, ''),
+            ('drain-required', False, 73001, ''),
+            ('host-ready', True, 73001, ''),
+            ('host-ready', None, 73001, ''),
+            ('host-ready', False, 73002, ''),
+        ):
+            with self.subTest(state=state, quiescing=quiescing, pid=pid):
+                result = subprocess.run(command, input=json.dumps({
+                    'status': 'ready', 'identity': identity,
+                    'personVmRecovery': {'state': state, 'pid': pid, 'upgradeQuiescing': quiescing},
+                }), capture_output=True, text=True, check=True,
+                    env=dict(os.environ, HOME=self.home))
+                self.assertEqual(result.stdout.strip(), expected)
+        identity['nodeVersion'] = 'v22.23.2'
+        proof = {'state': 'host-ready', 'pid': 73001, 'upgradeQuiescing': False}
+        result = subprocess.run(command, input=json.dumps({
+            'status': 'ready', 'identity': identity, 'personVmRecovery': proof,
+        }), capture_output=True, text=True, check=True, env=dict(os.environ, HOME=self.home))
+        self.assertEqual(result.stdout, '')
+
+    def test_ordinary_release_requires_new_node_in_plists_and_health(self):
+        write(os.path.join(self.initial_release, 'package.json'), '{"engines":{"node":">=24.22.3"}}')
+        with open(os.path.join(self.initial_release, '.local/dev-build-identity.json')) as f:
+            identity = json.load(f)
+        identity.update(bootId='661e00de-c0fc-45e6-a1db-bfd158aedad8', mode='production')
+        checker = [sys.executable, os.path.join(HERE, 'service_target.py')]
+        env = dict(os.environ, HOME=self.home)
+        for role, port_key, port in (('web', 'ALLRICE_WEB_PORT', '3311'),
+                                     ('worker', 'ALLRICE_WORKER_PORT', '3312')):
+            plist = self.plist(role)
+            for version, valid in (('24.22.3', True), ('22.23.2', False)):
+                with self.subTest(role=role, version=version):
+                    plist['ProgramArguments'][0] = os.path.join(self.home, f'.local/opt/node-{version}/bin/node')
+                    with open(self.live_plist(role), 'wb') as f:
+                        plistlib.dump(plist, f)
+                    configured = subprocess.run(checker + [self.live_plist(role), plist['Label'],
+                                                port_key, port, 'allrice40_dev'], env=env, capture_output=True)
+                    self.assertEqual(configured.returncode == 0, valid, configured.stderr)
+                    ready = subprocess.run(checker + ['ready', role, self.initial_release], env=env,
+                                           input=json.dumps({'status': 'ready', 'identity': dict(
+                                               identity, service=role, nodeVersion='v' + version)}),
+                                           check=True, capture_output=True, text=True)
+                    self.assertEqual(ready.stdout.strip(), identity['sourceSha'] if valid else '')
+
     def test_managed_vm_failed_candidate_web_stays_closed_when_its_worker_refuses_drain(self):
         write(os.path.join(self.initial_release, '.local/person-vm-host.json'), '{}', 0o600)
         manifest = os.path.join(self.initial_release, '.local/dev-build-identity.json')
@@ -1421,15 +1650,19 @@ if (process.platform !== 'darwin')
         seed = os.path.join(self.tmp, 'private-config-seed')
         write(seed, '{"private_fixture":"not logged"}', 0o600)
         os.makedirs(os.path.dirname(config))
-        for timing in ('absent', 'before build', 'during build'):
+        for timing in ('absent', 'before build', 'during build', 'isolated candidate'):
             with self.subTest(timing=timing):
                 build_stubs = stubs
+                extra = ''
                 if timing == 'before build':
                     write(config, '{"private_fixture":"not logged"}', 0o600)
                 elif timing == 'during build':
                     build_stubs += 'pnpm() { [ "$1" != install ] || cp -p "$CONFIG_SEED" "$CONFIG"; }; '
+                if timing == 'isolated candidate':
+                    write(config, '{}', 0o600)
+                    extra = ' --person-vm-config "$CONFIG_SEED"'
                 result = self.run_dd(
-                    build_stubs + 'deploy --skip-smoke',
+                    build_stubs + 'deploy --skip-smoke' + extra,
                     FILES + ARCHIVED, CONTRACT='row:1', CANDIDATE=candidate,
                     ART='sha256:' + 'c' * 64, SMOKE=smoke, IDENTITY_ARGS_FILE=identity_args,
                     CONFIG=config, CONFIG_SEED=seed,
@@ -1438,8 +1671,12 @@ if (process.platform !== 'darwin')
                 with open(identity_args) as f:
                     args = f.read().splitlines()
                 release = self.read_plist(self.live_plist('worker'))['WorkingDirectory']
-                expected = ['scripts/dev-release/prepare-identity.mjs', '--root=' + release, '--release-sha=' + sha]
-                if timing != 'absent':
+                expected = ['--root=' + release, '--release-sha=' + sha]
+                if timing == 'isolated candidate':
+                    expected.append('--person-vm-config=' + seed)
+                    with open(config) as f:
+                        self.assertEqual(f.read(), '{}')
+                elif timing != 'absent':
                     expected.append('--person-vm-config=' + config)
                     os.unlink(config)
                 self.assertEqual(args, expected)
@@ -1951,7 +2188,7 @@ if (process.platform !== 'darwin')
             shutil.copyfile(os.path.join(qa, role + '.plist'),
                             os.path.join(agents, 'ai.bplabs.allrice40-qa-%s-%s.plist' % (task, role)))
         probe = os.path.join(self.tmp, 'smoke-args.json')
-        write(os.path.join(self.home, '.local/opt/node-22.23.2/bin/node'), '#!' + sys.executable + '\n'
+        write(os.path.join(self.home, '.local/opt/node-24.22.3/bin/node'), '#!' + sys.executable + '\n'
               'import json,os,sys\nargs=sys.argv[2:]; out=args[args.index("--out")+1]\n'
               'json.dump(args,open(os.environ["PROBE"],"w")); os.makedirs(out,exist_ok=True)\n'
               'json.dump({"results":[]},open(out+"/result.json","w"))\n', 0o755)
@@ -2014,10 +2251,6 @@ if (process.platform !== 'darwin')
         if name == 'schedule-recover':
             script = script.replace('PG=/opt/homebrew/opt/postgresql@17/bin', 'PG="$TEST_STUBS"')
             shutil.copyfile(os.path.join(HERE, 'qa-lease.py'), os.path.join(directory, 'qa-lease.py'))
-            node = os.path.join(self.home, '.local/opt/node-22.23.2/bin/node')
-            os.makedirs(os.path.dirname(node), exist_ok=True)
-            if not os.path.exists(node):
-                os.symlink(NODE, node)
             with open(os.path.join(HERE, 'schedule-recover-processes.py')) as f:
                 source = f.read()
             source = source.replace('def observe_process(pid):', 'def native_observe_process(pid):', 1)
@@ -2167,7 +2400,7 @@ def observe_unix_socket(pid, file):
     def test_smoke_dev_reads_parked_ports_and_artifact(self):
         self.assertEqual(self.run_dd('park_plists', []).returncode, 0)
         probe = os.path.join(self.tmp, 'smoke-args.json')
-        write(os.path.join(self.home, '.local/opt/node-22.23.2/bin/node'), '#!' + sys.executable + '\n'
+        write(os.path.join(self.home, '.local/opt/node-24.22.3/bin/node'), '#!' + sys.executable + '\n'
               'import json,os,sys\nargs=sys.argv[2:]; out=args[args.index("--out")+1]\n'
               'json.dump(args,open(os.environ["PROBE"],"w")); os.makedirs(out,exist_ok=True)\n'
               'json.dump({"results":[]},open(out+"/result.json","w"))\n', 0o755)
@@ -2568,10 +2801,11 @@ def observe_unix_socket(pid, file):
         self.assertFalse(os.path.exists(proof))
 
     def check_recovery_scan(self, task, rows, name, args, cwd, allowed, *, environment=None, started=None,
-                            web_pid='', observed=True, job_plist=None, executable=NODE, env_visible=True,
+                            web_pid='', observed=True, job_plist=None, executable=None, env_visible=True,
                             worker_parent=False, listed=True, reason=None, secret=None,
                             file_sets=(), lsof_exit=0, lsof_warning='', unix_sockets=None):
         proof = os.path.join(self.tmp, 'scan-proof-' + name.replace(' ', '-'))
+        executable = executable or self.node22
         started = started or time.time_ns()
         environment = dict(HOME=self.home, **(environment or {})) if env_visible else {}
         snapshot = dict(executable=executable, args=args, environment=environment, started=started) if observed else None

@@ -1254,7 +1254,7 @@
 .draftControls {
   flex-wrap: wrap;
   justify-content: space-between;
-  padding: 2px var(--ar-space-2) 6px;
+  padding: var(--ar-space-1) var(--ar-space-2) var(--ar-space-2);
   container-type: inline-size;
 }
 
@@ -1273,8 +1273,15 @@
   max-inline-size: 220px;
 }
 
+.draftFrame .draftTools [data-composer-action='attach'],
+.draftFrame .draftTrailing [data-composer-action='send'] {
+  inline-size: var(--ar-space-8);
+  block-size: var(--ar-space-8);
+}
+
 .draftFrame .draftTrailing [data-composer-action='send'] {
   color: var(--dsw-static-neutral-00);
+  transform: none;
 }
 
 .draftModelIcon,

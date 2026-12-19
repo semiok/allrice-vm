@@ -6,16 +6,17 @@ import type {
 } from '@allrice/contracts';
 import type { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { TeamService } from '@deepseek-ai/dsh-experimental-agent-team';
+import type { TeamService } from '@deepseek-ai/dsh-agent-team';
 import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import type { createScope } from '@deepseek-ai/dsh-scope';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import { matchesTeamReturnPreference } from './account-capabilities/native-proof.js';
-import type { z as Zod } from 'zod';
+import type { z as DshZod } from 'zod-dsh';
+import { isLiveDirectSubagent } from './account-capabilities/subagent-policy.js';
 
 type CordisPlugin = Parameters<Context['plugin']>[0];
-type TeamMember = NonNullable<ReturnType<TeamService['tryMembership']>>;
+type TeamMember = { root: Agent };
 
 export type AntCollabPreference = Readonly<{
   enabled: boolean;
@@ -28,7 +29,7 @@ type EmployeePreference = AntCollabPreference & {
 
 export function openAccountAntCollabPreferences(
   ctx: Pick<Context, 'storageDomain'>,
-  z: typeof Zod,
+  z: typeof DshZod,
 ) {
   const preference = z.object({
     enabled: z.boolean(),
@@ -94,14 +95,6 @@ type TeamRelay = {
 };
 
 const defaultPreference = Object.freeze({ enabled: false, revision: 0 });
-const operationNames = [
-  'listMembers',
-  'createTask',
-  'getTask',
-  'listTasks',
-  'updateTask',
-  'interrupt',
-] as const;
 const toolNames = [
   'spawn_teammate',
   'send_message',
@@ -142,7 +135,7 @@ export type AntCollabStore = {
 
 export function createAccountAntCollabPreferenceStore(
   ctx: Pick<Context, 'agents' | 'storageDomain' | 'workspaceRegistry'>,
-  z: typeof Zod,
+  z: typeof DshZod,
   historicalOnly = false,
 ) {
   const open = () => openAccountAntCollabPreferences(ctx, z);
@@ -334,7 +327,6 @@ function attachAntTools(
   rootId: string,
   grantEpoch: string,
   authority: ToolAuthority,
-  relay: AsyncLocalStorage<TeamRelay>,
   isEnabled: () => boolean,
 ) {
   const team = ctx.agentTeams;
@@ -342,8 +334,10 @@ function attachAntTools(
   const scopeSignal = AbortSignal.any([closing.signal, authority.signal]);
   function member(agent: Agent): TeamMember | undefined {
     if (scopeSignal.aborted) return;
-    const owned = team.tryMembership(agent);
-    return owned?.root.id === rootId ? owned : undefined;
+    const root = ctx.agents.get(rootId as SessionId);
+    return root && (agent === root || isLiveDirectSubagent(ctx, agent, root))
+      ? { root }
+      : undefined;
   }
   function requireMember(agent: Agent) {
     const found = isEnabled() ? member(agent) : undefined;
@@ -362,69 +356,39 @@ function attachAntTools(
       work.delete(task);
     }
   }
-  const access = {
-    tryMembership: observeInstall,
-    // The native required context asks for identity while a fiber is mounting
-    // or retiring. The model boundary checks whether to disclose it.
-    membership(agent: Agent) {
-      const found = team.tryMembership(agent);
-      if (found?.root.id !== rootId) throw unavailable();
-      return found;
+  const access: Pick<
+    TeamService,
+    'isEnabled' | 'createTask' | 'getTask' | 'listTasks' | 'updateTask'
+  > = {
+    isEnabled(agent) {
+      return Boolean(observeInstall(agent) && team.isEnabled(agent));
     },
-    ...Object.fromEntries(
-      operationNames.map((name) => [
-        name,
-        (agent: Agent, ...args: unknown[]) => {
-          requireMember(agent);
-          const value: unknown = Reflect.apply(team[name], team, [
-            agent,
-            ...args,
-          ]);
-          return value instanceof Promise ? dispatch(() => value) : value;
-        },
-      ]),
-    ),
-    waitForChange(agent: Agent, timeoutMs: number, caller: AbortSignal) {
+    createTask(agent, request, caller) {
       requireMember(agent);
-      const signal = AbortSignal.any([scopeSignal, caller]);
-      signal.throwIfAborted();
-      return dispatch(() => team.waitForChange(agent, timeoutMs, signal));
-    },
-    async spawnTeammate(
-      agent: Agent,
-      request: Parameters<TeamService['spawnTeammate']>[1],
-    ) {
-      requireMember(agent);
-      const signal = AbortSignal.any([scopeSignal, request.signal]);
-      if (request.context !== 'fresh') throw unavailable();
-      signal.throwIfAborted();
-      return dispatch(() => team.spawnTeammate(agent, { ...request, signal }));
-    },
-    async sendMessage(
-      agent: Agent,
-      request: Parameters<TeamService['sendMessage']>[1],
-    ) {
-      requireMember(agent);
-      const signal = AbortSignal.any([scopeSignal, request.signal]);
-      signal.throwIfAborted();
-      const recipient = team
-        .listMembers(agent)
-        .find(({ name }) => name === request.target.trim());
-      if (!recipient) throw unavailable();
-      const proof = {
-        sender: agent.id,
-        recipient: recipient.id,
-        signal,
-        closed: false,
-      };
       return dispatch(() =>
-        relay.run(proof, async () => {
-          try {
-            return await team.sendMessage(agent, { ...request, signal });
-          } finally {
-            proof.closed = true;
-          }
-        }),
+        team.createTask(
+          agent,
+          request,
+          AbortSignal.any([scopeSignal, ...(caller ? [caller] : [])]),
+        ),
+      );
+    },
+    getTask(agent, id) {
+      requireMember(agent);
+      return team.getTask(agent, id);
+    },
+    listTasks(agent) {
+      requireMember(agent);
+      return team.listTasks(agent);
+    },
+    updateTask(agent, request, caller) {
+      requireMember(agent);
+      return dispatch(() =>
+        team.updateTask(
+          agent,
+          request,
+          AbortSignal.any([scopeSignal, ...(caller ? [caller] : [])]),
+        ),
       );
     },
   };
@@ -472,6 +436,9 @@ function attachAntTools(
   const ready = Promise.resolve(provider).then(async () => {
     scopeSignal.throwIfAborted();
     if (!local) throw unavailable();
+    const root = ctx.agents.get(rootId as SessionId);
+    if (!root || !member(root)) throw unavailable();
+    await team.setEnabled(root, true, scopeSignal);
     tools = local.plugin(plugin, {});
     await tools;
     scopeSignal.throwIfAborted();
@@ -649,7 +616,16 @@ export function createAccountAntCollab(
       ? agent.session.header.parentSession === undefined
         ? agent
         : undefined
-      : ctx.agentTeams.tryMembership(agent)?.root;
+      : (() => {
+          try {
+            const root = ctx.subagents.rootOf(agent);
+            return root === agent || isLiveDirectSubagent(ctx, agent, root)
+              ? root
+              : undefined;
+          } catch {
+            return undefined;
+          }
+        })();
   type Mount = {
     epoch: string;
     scope:
@@ -857,7 +833,6 @@ export function createAccountAntCollab(
           rootId,
           epoch,
           active,
-          relay,
           isEnabled,
         );
     try {

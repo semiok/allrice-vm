@@ -1,2 +1,2 @@
-FROM docker.io/library/node@sha256:af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2
-COPY --chown=0:0 payload/ /opt/allrice/dsh/24b043342743f063f4dbacdffbf825d7bc82b20d519566ba093215f765286543/
+FROM docker.io/library/node@sha256:ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903
+COPY --chown=0:0 payload/ /opt/allrice/dsh/c942e3bf2a15b74571f9ea03f0688f064b02bea2dda5f74c8c8c5243de6c6e25/

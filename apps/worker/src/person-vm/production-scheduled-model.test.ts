@@ -5,7 +5,7 @@ import {
   ScheduleId,
   type ScheduleCatalogEntry,
 } from '@deepseek-ai/dsh-schedule';
-import { MessageId } from '@deepseek-ai/dsh-llm/brand';
+import { MessageId } from '@deepseek-ai/dsh-llm';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
 // @ts-expect-error The sealed guest plugin is copied as JavaScript.
@@ -27,9 +27,11 @@ const rows = ['one', 'two'].map((id) => ({
     Date.parse(occurrenceAt),
     id,
   ),
-  sessionId,
+  target: { kind: 'session' as const, sessionId },
+  involvedSessionIds: [sessionId],
   status: 'active' as const,
   lastDelivery: {
+    targetSessionId: sessionId,
     messageId,
     scheduledAt: occurrenceAt,
     deliveredAt: occurrenceAt,
@@ -68,8 +70,28 @@ it('requires a matching delivery from every active native schedule and binds its
   expect(checkScheduledDelivery(rows, sessionId, [proof])).toBe(true);
   for (const catalog of [
     rows.slice(1),
-    [{ ...rows[0]!, status: 'inactive' as const }, rows[1]!],
-    [{ ...rows[0]!, sessionId: SessionId('other-root') }, rows[1]!],
+    [{ ...rows[0]!, status: 'paused' as const }, rows[1]!],
+    [
+      {
+        ...rows[0]!,
+        target: {
+          kind: 'session' as const,
+          sessionId: SessionId('other-root'),
+        },
+        involvedSessionIds: [SessionId('other-root')],
+      },
+      rows[1]!,
+    ],
+    [
+      {
+        ...rows[0]!,
+        lastDelivery: {
+          ...rows[0]!.lastDelivery,
+          targetSessionId: SessionId('other-root'),
+        },
+      },
+      rows[1]!,
+    ],
   ])
     expect(() => checkScheduledDelivery(catalog, sessionId, [proof])).toThrow(
       'AUTHORIZATION_DENIED',

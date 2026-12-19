@@ -1,6 +1,9 @@
 import type * as CordisModule from '@deepseek-ai/cordis';
 import type * as LlmModule from '@deepseek-ai/dsh-llm';
 import type * as SessionsModule from '@deepseek-ai/dsh-session';
+import type * as SessionStoreModule from '@deepseek-ai/dsh-session-store';
+import type * as SessionDataModule from '@deepseek-ai/dsh-session-data-persisted';
+import type * as NativeToolRegistryModule from '@deepseek-ai/dsh-tool-registry-native';
 import type * as ProjectionsModule from '@deepseek-ai/dsh-session-projection';
 import type * as SystemPromptModule from '@deepseek-ai/dsh-system-prompt';
 import type * as FilesModule from '@deepseek-ai/dsh-fs-local';
@@ -36,15 +39,15 @@ import type {
   NativeRecurringControl,
 } from '@allrice/database';
 import type { StorageBackend, KvUnit } from '@deepseek-ai/dsh-storage';
-import type {
-  ScheduleTask,
-  ScheduleRecord,
-  ScheduleCatalogEntry,
-} from '@deepseek-ai/dsh-schedule';
+import type { ScheduleRecord } from '@deepseek-ai/dsh-schedule';
 import {
   matchesNativeScheduleV2Domain,
+  type ControlTask as ScheduleTask,
   type NativeScheduleV2Codec,
 } from './native-schedule-v2-storage.ts';
+
+type ScheduleCatalogEntry = ScheduleRecord &
+  Pick<ScheduleTask, 'sessionId' | 'status' | 'lastDelivery' | 'updatedAt'>;
 
 const TITLE = 'AllRice once control';
 const PROMPT = 'Synthetic schedule control only. Never execute business work.';
@@ -166,7 +169,7 @@ type V2CalendarRetirement = Extract<
   V2Deletion['write']['mutation'],
   { kind: 'calendar' }
 >;
-interface NativeScheduleV2Boundary {
+export interface NativeScheduleV2Boundary {
   codec: NativeScheduleV2Codec;
   /** Both facts come from the same primary snapshot under the Writer fence. */
   loadTaskSnapshot(writer: NativeScheduleWriter): Promise<{
@@ -320,6 +323,9 @@ export interface NativeSchedulePublicModules {
   cordis: typeof CordisModule;
   llm: typeof LlmModule;
   sessions: typeof SessionsModule;
+  sessionStore: typeof SessionStoreModule;
+  sessionData: typeof SessionDataModule;
+  nativeTools: typeof NativeToolRegistryModule;
   projections: typeof ProjectionsModule;
   systemPrompt: typeof SystemPromptModule;
   files: typeof FilesModule;
@@ -356,6 +362,7 @@ export type NativeScheduleHostFactory = (input: {
   backend: StorageBackend;
   auxiliaryBackend: StorageBackend;
   stats: NativeScheduleControlStats;
+  codec?: NativeScheduleV2Codec;
 }) => Promise<NativeScheduleControlHost>;
 
 /** The implementation lives in the approved artifact's measured dsh directory. */
@@ -363,13 +370,14 @@ export type NativeScheduleHostInput = Parameters<NativeScheduleHostFactory>[0];
 export type NativeScheduleHostModule = (
   input: NativeScheduleHostInput,
   ErrorClass: typeof NativeScheduleOnceError,
+  codec?: NativeScheduleV2Codec,
 ) => Promise<NativeScheduleControlHost>;
 export const openPublicNativeScheduleOnceHost: NativeScheduleHostFactory =
   async (input) => {
     const open = await input.source.loadHostFactory();
     if (typeof open !== 'function')
       throw new NativeScheduleOnceError('binding_invalid');
-    return open(input, NativeScheduleOnceError);
+    return open(input, NativeScheduleOnceError, input.codec);
   };
 
 function digest(value: unknown): string {
@@ -1215,7 +1223,7 @@ function createNativeScheduleController(
               .catch(() => undefined);
             return task;
           }
-          const unit: KvUnit = {
+          const unit: Omit<KvUnit, 'deleteRecords'> = {
             loadAll: () =>
               operation(async () => {
                 await fenced(g);
@@ -1352,18 +1360,19 @@ function createNativeScheduleController(
               return unitClosing;
             },
           };
-          return scheduleV2
-            ? {
-                ...unit,
-                setGlobal() {
-                  return operation(() => failure('task_invalid'));
-                },
-                deleteRecords(table: string, keys: readonly string[]) {
-                  const snapshot = [...keys];
-                  return operation(() => deleteV2(table, snapshot));
-                },
-              }
-            : unit;
+          return {
+            ...unit,
+            ...(scheduleV2 && {
+              setGlobal: () => operation(() => failure('task_invalid')),
+            }),
+            deleteRecords(table: string, keys: readonly string[]) {
+              const snapshot = [...keys];
+              if (scheduleV2) return operation(() => deleteV2(table, snapshot));
+              if (snapshot.length === 1)
+                return unit.deleteRecord(table, snapshot[0]!);
+              return operation(() => failure('task_invalid'));
+            },
+          };
         },
       },
       async close() {
@@ -1538,6 +1547,10 @@ function createNativeScheduleController(
                   workspaceInvalid();
                 return { kind: 'delete_record', table, key };
               }),
+            deleteRecords: (table, keys) =>
+              keys.length === 1
+                ? unit.deleteRecord(table, keys[0]!)
+                : operation(() => workspaceInvalid()),
             setGlobal: (value) =>
               write((c) => ({
                 kind: 'set_global',
@@ -1681,6 +1694,7 @@ function createNativeScheduleController(
           backend: g.backend,
           auxiliaryBackend: g.auxiliaryBackend,
           stats,
+          codec: scheduleV2?.codec,
         }),
       );
       g.host = await g.opening;

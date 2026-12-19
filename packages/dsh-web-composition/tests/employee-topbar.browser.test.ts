@@ -195,7 +195,7 @@ suite('installed employee topbar and native Start', () => {
         {
           browser: browser.version(),
           node: process.version,
-          nativeVersion: '0.2.1-rc.2',
+          nativeVersion: host.dshVersion,
           dpr: 1,
           clock: panelsClock,
           reducedMotion: 'reduce',
@@ -514,7 +514,7 @@ suite('installed employee topbar and native Start', () => {
       // Inject a tall spacer inside the message scroller so scrollTop > 400 exercises real scroll lock.
       const scrolled = await page.evaluate(() => {
         const scroller = document.querySelector<HTMLElement>(
-          '[data-conversation-content] > [data-conversation-scroll]',
+          '[data-conversation-variant="main"] > [data-slot="conversation.hero.frame"] [data-conversation-scroll]',
         );
         if (!scroller) return null;
         const spacer = document.createElement('div');
@@ -585,7 +585,7 @@ suite('installed employee topbar and native Start', () => {
         });
         try {
           const scroller = document.querySelector<HTMLElement>(
-            '[data-conversation-content][data-content-phase="active"] > [data-conversation-scroll]',
+            '[data-conversation-variant="main"][data-content-phase="active"] > [data-slot="conversation.hero.frame"] [data-conversation-scroll]',
           );
           const seat = scroller?.querySelector<HTMLElement>(
             '[data-composer-seat]',
@@ -771,7 +771,7 @@ suite('installed employee topbar and native Start', () => {
               '[data-conversation-content][data-content-phase="active"]',
             );
             const scroller = content?.querySelector<HTMLElement>(
-              ':scope > [data-conversation-scroll]',
+              ':scope > [data-slot="conversation.hero.frame"] [data-conversation-scroll]',
             );
             if (!content || !scroller) return null;
             const priorPhase = content.getAttribute('data-content-phase');
@@ -799,14 +799,14 @@ suite('installed employee topbar and native Start', () => {
           // DSH has stopped following even at a short distance from the tail.
           await page.evaluate(() => {
             const scroller = document.querySelector<HTMLElement>(
-              '[data-content-phase="active"] > [data-conversation-scroll]',
+              '[data-conversation-variant="main"][data-content-phase="active"] > [data-slot="conversation.hero.frame"] [data-conversation-scroll]',
             )!;
             scroller.scrollTop =
               scroller.scrollHeight - scroller.clientHeight - 50;
           });
           await page
             .locator(
-              '[data-content-phase="active"] > [data-conversation-scroll] button[aria-label="回到底部"]',
+              '[data-conversation-variant="main"][data-content-phase="active"] > [data-slot="conversation.hero.frame"] [data-conversation-scroll] button[aria-label="回到底部"]',
             )
             .waitFor({ state: 'attached' });
           await scrollBtn.waitFor({ state: 'visible' });
@@ -816,7 +816,7 @@ suite('installed employee topbar and native Start', () => {
           // Scroll farther up and verify placement above the composer.
           await page.evaluate(async () => {
             const scroller = document.querySelector<HTMLElement>(
-              '[data-conversation-content][data-content-phase="active"] > [data-conversation-scroll]',
+              '[data-conversation-variant="main"][data-content-phase="active"] > [data-slot="conversation.hero.frame"] [data-conversation-scroll]',
             )!;
             scroller.scrollTop = 400;
             scroller.dispatchEvent(new Event('scroll'));
@@ -831,7 +831,7 @@ suite('installed employee topbar and native Start', () => {
               '[data-scroll-to-bottom]',
             )!;
             const scroller = document.querySelector<HTMLElement>(
-              '[data-conversation-content][data-content-phase="active"] > [data-conversation-scroll]',
+              '[data-conversation-variant="main"][data-content-phase="active"] > [data-slot="conversation.hero.frame"] [data-conversation-scroll]',
             )!;
             const seat = document.querySelector<HTMLElement>(
               '[data-conversation-content][data-content-phase="active"] [data-composer-seat]',
@@ -865,11 +865,11 @@ suite('installed employee topbar and native Start', () => {
 
           await shot(`return-to-tail-${viewport.width}-${theme}`);
           const nativeFlow = page.locator(
-            '[data-content-phase="active"] > [data-conversation-scroll] [data-chat-following-tail] [data-chat-flow]:has(> [data-scroll-bottom-probe])',
+            '[data-conversation-variant="main"][data-content-phase="active"] > [data-slot="conversation.hero.frame"] [data-conversation-scroll] [data-chat-following-tail] [data-chat-flow]:has(> [data-scroll-bottom-probe])',
           );
           expect(await nativeFlow.count()).toBe(0);
           const nativeAction = page.locator(
-            '[data-content-phase="active"] > [data-conversation-scroll] button[aria-label="回到底部"]',
+            '[data-conversation-variant="main"][data-content-phase="active"] > [data-slot="conversation.hero.frame"] [data-conversation-scroll] button[aria-label="回到底部"]',
           );
           await nativeAction.waitFor({ state: 'attached' });
           // DSH owns the actual click, history cancellation and followTail.
@@ -878,7 +878,7 @@ suite('installed employee topbar and native Start', () => {
           expect(await scrollBtn.isVisible()).toBe(false);
           const distanceAfter = await page.evaluate(() => {
             const scroller = document.querySelector<HTMLElement>(
-              '[data-conversation-content][data-content-phase="active"] > [data-conversation-scroll]',
+              '[data-conversation-variant="main"][data-content-phase="active"] > [data-slot="conversation.hero.frame"] [data-conversation-scroll]',
             )!;
             return (
               scroller.scrollHeight - scroller.scrollTop - scroller.clientHeight
@@ -927,7 +927,9 @@ suite('installed employee topbar and native Start', () => {
   const mainContent = () =>
     page.locator(`[data-conversation-session="${session}"]`);
   const mainScroll = () =>
-    mainContent().locator(':scope > [data-conversation-scroll]');
+    mainContent().locator(
+      ':scope > [data-slot="conversation.hero.frame"] [data-conversation-scroll]',
+    );
   const proxy = () => page.locator('[data-scroll-to-bottom]');
   const nativeTail = (scroll: Locator) =>
     scroll.locator('button[aria-label="回到底部"]');
@@ -1047,7 +1049,7 @@ suite('installed employee topbar and native Start', () => {
   it('cancels pending native history before loadThrough settles and resumes tail following', async () => {
     await command('renameSession', shortTitle);
     const active = page.locator(
-      '[data-content-phase="active"] > [data-conversation-scroll]',
+      '[data-conversation-variant="main"][data-content-phase="active"] > [data-slot="conversation.hero.frame"] [data-conversation-scroll]',
     );
     const flow = active.locator(
       '[data-chat-flow]:not([data-chat-flow] [data-chat-flow])',

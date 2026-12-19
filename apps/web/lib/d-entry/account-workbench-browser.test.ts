@@ -368,7 +368,7 @@ function fixture(
       });
     }
     expect(path).toBe('/api/v1/d-entry/account/rpc');
-    if (body.endpoint === 'session/modelCatalog') {
+    if (body.endpoint === 'models/catalog') {
       modelReads.push(path);
       return Response.json({ models: [] });
     }
@@ -378,7 +378,7 @@ function fixture(
       return Response.json({ rpcId: envelope.rpcId, result: { ok: true } });
     }
     if (
-      body.endpoint === 'session/page' ||
+      body.endpoint === 'session/events' ||
       body.endpoint === 'session/attachment'
     ) {
       historyScopes.push(body.teamThreadId);
@@ -543,7 +543,7 @@ function fixture(
     open: (target: typeof first, signal: AbortSignal, create = true) =>
       workbench.openThread(selection(target), { create, signal }),
     modelCatalog: (signal?: AbortSignal) =>
-      profileTransport.transport.fetch('api/session/modelCatalog', {
+      profileTransport.transport.fetch('api/models/catalog', {
         method: 'POST',
         body: '{}',
         signal,
@@ -1346,12 +1346,12 @@ describe('account workbench browser focus', () => {
           payload,
         }),
       );
-      return transport.fetch('api/session/page', {
+      return transport.fetch('api/session/events', {
         method: 'POST',
         body: JSON.stringify({
           type: 'client-request',
           rpcId: 'page',
-          method: 'session/page',
+          method: 'session/events',
           payload,
         }),
       });
@@ -2063,11 +2063,11 @@ it('keeps the existing business read generation and pending HTTP reads on an adm
     return oldRead;
   });
   const before = f.workbench.queryReadAuthority!();
-  const read = f.transport.fetch('api/session/page', {
+  const read = f.transport.fetch('api/session/events', {
     method: 'POST',
     body: JSON.stringify({
       type: 'client-request',
-      method: 'session/page',
+      method: 'session/events',
       rpcId: 'independent-read',
       payload: { args: {} },
     }),
@@ -2997,7 +2997,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     });
   }
 
-  it('coalesces concurrent in-flight and short-window pairs for settings/describe, session/modelCatalog, and schedule/catalog with per-caller rpcId rewriting', async () => {
+  it('coalesces concurrent in-flight and short-window pairs for settings/describe, models/catalog, and schedule/catalog with per-caller rpcId rewriting', async () => {
     vi.useFakeTimers();
     const f = fixture();
     const pendingUpstream: {
@@ -3073,17 +3073,17 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     pendingUpstream[1]!.resolve(serverOk('settings-4', { namespaces: [] }));
     expect((await (await s4).json()).rpcId).toBe('settings-4');
 
-    // 2. session/modelCatalog concurrent pair on same focused hostRoot
-    const m1 = f.transport.fetch('api/session/modelCatalog', {
+    // 2. models/catalog concurrent pair on same focused hostRoot
+    const m1 = f.transport.fetch('api/models/catalog', {
       method: 'POST',
-      body: rpcEnvelope('session/modelCatalog', 'model-1', {}),
+      body: rpcEnvelope('models/catalog', 'model-1', {}),
     });
-    const m2 = f.transport.fetch('api/session/modelCatalog', {
+    const m2 = f.transport.fetch('api/models/catalog', {
       method: 'POST',
-      body: rpcEnvelope('session/modelCatalog', 'model-2', {}),
+      body: rpcEnvelope('models/catalog', 'model-2', {}),
     });
     await vi.waitFor(() => expect(pendingUpstream).toHaveLength(3));
-    expect(pendingUpstream[2]!.endpoint).toBe('session/modelCatalog');
+    expect(pendingUpstream[2]!.endpoint).toBe('models/catalog');
     pendingUpstream[2]!.resolve(serverOk('model-1', { models: ['m1'] }));
     const [rM1, rM2] = await Promise.all([m1, m2]);
     expect(await rM1.json()).toMatchObject({
@@ -3250,7 +3250,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       if (!path.endsWith('/rpc')) return baseFetch(path, init);
       const body = JSON.parse(String(init.body));
       const env = JSON.parse(body.envelope);
-      if (body.endpoint === 'session/modelCatalog') {
+      if (body.endpoint === 'models/catalog') {
         modelReplies++;
         return serverOk(env.rpcId, { generation: modelReplies });
       }
@@ -3272,17 +3272,17 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     });
 
     // Warm modelCatalog on first root, then switch root to next -> MUST evict and re-fetch!
-    const mFirst = await f.transport.fetch('api/session/modelCatalog', {
+    const mFirst = await f.transport.fetch('api/models/catalog', {
       method: 'POST',
-      body: rpcEnvelope('session/modelCatalog', 'mc-1', {}),
+      body: rpcEnvelope('models/catalog', 'mc-1', {}),
     });
     expect((await mFirst.json()).result.value).toEqual({ generation: 1 });
     const switching = f.commit(f.next);
     selectPending[0]!.acknowledge();
     await switching;
-    const mNext = await f.transport.fetch('api/session/modelCatalog', {
+    const mNext = await f.transport.fetch('api/models/catalog', {
       method: 'POST',
-      body: rpcEnvelope('session/modelCatalog', 'mc-2', {}),
+      body: rpcEnvelope('models/catalog', 'mc-2', {}),
     });
     expect((await mNext.json()).result.value).toEqual({ generation: 2 });
 
@@ -3307,9 +3307,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       body: rpcEnvelope('settings/describe', 'sd-403', { probe: '403' }),
     });
     expect(forbidden.status).toBe(403);
-    const mAfter403 = await f.transport.fetch('api/session/modelCatalog', {
+    const mAfter403 = await f.transport.fetch('api/models/catalog', {
       method: 'POST',
-      body: rpcEnvelope('session/modelCatalog', 'mc-3', {}),
+      body: rpcEnvelope('models/catalog', 'mc-3', {}),
     });
     expect((await mAfter403.json()).result.value).toEqual({ generation: 3 });
 
@@ -3339,13 +3339,10 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     f.socket().close();
     const repl = f.mux();
     f.publishMux(repl);
-    const mAfterReconnect = await f.transport.fetch(
-      'api/session/modelCatalog',
-      {
-        method: 'POST',
-        body: rpcEnvelope('session/modelCatalog', 'mc-4', {}),
-      },
-    );
+    const mAfterReconnect = await f.transport.fetch('api/models/catalog', {
+      method: 'POST',
+      body: rpcEnvelope('models/catalog', 'mc-4', {}),
+    });
     expect((await mAfterReconnect.json()).result.value).toEqual({
       generation: 4,
     });
@@ -4079,7 +4076,11 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     let holdUpstream = false;
 
     const recordsAt = (id: string) => [
-      { id, sessionId: f.first.nativeSessionId, status: 'active' },
+      {
+        id,
+        target: { kind: 'session', sessionId: f.first.nativeSessionId },
+        status: 'active',
+      },
     ];
     const dirAt = (label: string) => ({
       employees: [
@@ -4090,7 +4091,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           available: true,
         },
       ],
-      tasks: recordsAt(label).map(({ id, sessionId }) => ({
+      tasks: recordsAt(label).map(({ id, target: { sessionId } }) => ({
         id,
         sessionId,
         employeeId: f.first.employeeInstanceId,
@@ -4120,7 +4121,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           scheduleDirectory: dirAt(`sched-${scheduleVersion}`),
         });
       }
-      if (body.endpoint === 'session/modelCatalog') {
+      if (body.endpoint === 'models/catalog') {
         modelVersion++;
         return serverOk(env.rpcId, { version: modelVersion });
       }
@@ -4151,9 +4152,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     expect(
       (
         await (
-          await f.transport.fetch('api/session/modelCatalog', {
+          await f.transport.fetch('api/models/catalog', {
             method: 'POST',
-            body: rpcEnvelope('session/modelCatalog', 'mc-1', {}),
+            body: rpcEnvelope('models/catalog', 'mc-1', {}),
           })
         ).json()
       ).result.value,
@@ -4186,9 +4187,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     expect(
       (
         await (
-          await f.transport.fetch('api/session/modelCatalog', {
+          await f.transport.fetch('api/models/catalog', {
             method: 'POST',
-            body: rpcEnvelope('session/modelCatalog', 'mc-hit', {}),
+            body: rpcEnvelope('models/catalog', 'mc-hit', {}),
           })
         ).json()
       ).result.value,
@@ -4284,7 +4285,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       sock.removeEventListener('message', onDshMessage);
     }
 
-    // modelSelection projection & api-session/status each evict session/modelCatalog.
+    // modelSelection projection & api-session/status each evict models/catalog.
     sock.dispatchEvent(
       new MessageEvent('message', {
         data: JSON.stringify({
@@ -4292,9 +4293,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           streamId: 'ctrl-1',
           value: {
             type: 'projection',
-            key: 'modelSelection',
             sessionId: f.first.nativeSessionId,
-            value: { lastUsed: 'm2' },
+            seq: 2,
+            changes: [{ key: 'modelSelection', value: { lastUsed: 'm2' } }],
           },
         }),
       }),
@@ -4302,9 +4303,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     expect(
       (
         await (
-          await f.transport.fetch('api/session/modelCatalog', {
+          await f.transport.fetch('api/models/catalog', {
             method: 'POST',
-            body: rpcEnvelope('session/modelCatalog', 'mc-2', {}),
+            body: rpcEnvelope('models/catalog', 'mc-2', {}),
           })
         ).json()
       ).result.value,
@@ -4327,9 +4328,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     expect(
       (
         await (
-          await f.transport.fetch('api/session/modelCatalog', {
+          await f.transport.fetch('api/models/catalog', {
             method: 'POST',
-            body: rpcEnvelope('session/modelCatalog', 'mc-3', {}),
+            body: rpcEnvelope('models/catalog', 'mc-3', {}),
           })
         ).json()
       ).result.value,
@@ -4349,9 +4350,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     const superseded = expect(preSchedule).rejects.toMatchObject({
       name: 'AbortError',
     });
-    const preModel = f.transport.fetch('api/session/modelCatalog', {
+    const preModel = f.transport.fetch('api/models/catalog', {
       method: 'POST',
-      body: rpcEnvelope('session/modelCatalog', 'pre-mc', {
+      body: rpcEnvelope('models/catalog', 'pre-mc', {
         scope: 'inflight',
       }),
     });
@@ -4391,9 +4392,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           streamId: 'ctrl-1',
           value: {
             type: 'projection',
-            key: 'modelSelection',
             sessionId: f.first.nativeSessionId,
-            value: { lastUsed: 'm3' },
+            seq: 3,
+            changes: [{ key: 'modelSelection', value: { lastUsed: 'm3' } }],
           },
         }),
       }),
@@ -4439,9 +4440,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
     expect(
       (
         await (
-          await f.transport.fetch('api/session/modelCatalog', {
+          await f.transport.fetch('api/models/catalog', {
             method: 'POST',
-            body: rpcEnvelope('session/modelCatalog', 'post-mc', {
+            body: rpcEnvelope('models/catalog', 'post-mc', {
               scope: 'inflight',
             }),
           })
@@ -4551,7 +4552,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           read: settingsReadCount,
         });
       }
-      if (body.endpoint === 'session/modelCatalog') {
+      if (body.endpoint === 'models/catalog') {
         modelReadCount++;
         return serverOk(env.rpcId, {
           val: 'model',
@@ -4686,7 +4687,11 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       ],
     };
     const records = [
-      { id: 'task-new', sessionId: f.first.nativeSessionId, status: 'active' },
+      {
+        id: 'task-new',
+        target: { kind: 'session', sessionId: f.first.nativeSessionId },
+        status: 'active',
+      },
     ];
 
     let upstreamCalls = 0;
@@ -4816,8 +4821,8 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
   });
 
   it.each([
-    'schedule/update',
-    'schedule/delete',
+    'update',
+    'delete',
     'employee version',
     'read denied',
     'employee access',
@@ -4838,19 +4843,32 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
             available: true,
           },
         ],
-        tasks: [],
+        tasks: [
+          {
+            id: 'fixture-task',
+            sessionId: f.first.nativeSessionId,
+            employeeId: f.first.employeeInstanceId,
+          },
+        ],
       };
+      const records = [
+        {
+          id: 'fixture-task',
+          target: { kind: 'session', sessionId: f.first.nativeSessionId },
+          status: 'active',
+        },
+      ];
       vi.stubGlobal('fetch', async (_path: string, init: RequestInit) => {
         const { endpoint, envelope } = JSON.parse(String(init.body));
         const { rpcId } = JSON.parse(envelope);
-        if (endpoint === 'schedule/update' || endpoint === 'schedule/delete') {
+        if (endpoint === 'schedule/edit') {
           return new Promise<Response>((resolve) => (replyToWrite = resolve));
         }
         if (rpcId === 'late') {
           return new Promise<Response>((resolve) => (replyToRead = resolve));
         }
         if (rpcId === 'denied') return new Response(null, { status: 403 });
-        return serverOk(rpcId, [], { scheduleDirectory: directory });
+        return serverOk(rpcId, records, { scheduleDirectory: directory });
       });
       const read = (id: string, args = {}) =>
         f.transport.fetch('api/schedule/catalog', {
@@ -4870,7 +4888,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       try {
         await read('warm');
         const warm = getScheduleSnapshot();
-        expect(warm?.catalog).toEqual({ manager: true, records: [] });
+        expect(warm?.catalog).toEqual({ manager: true, records });
         stop();
         expect(getScheduleSnapshot()).toBe(warm);
         const stopNext = registerScheduleManager();
@@ -4910,9 +4928,16 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
               },
             );
           } else {
-            const write = f.transport.fetch('api/' + event, {
+            const write = f.transport.fetch('api/schedule/edit', {
               method: 'POST',
-              body: rpcEnvelope(event, 'write', {}),
+              body: rpcEnvelope('schedule/edit', 'write', {
+                request: {
+                  id: 'fixture-task',
+                  action: event,
+                  expectedUpdatedAt: '2090-01-01T00:00:00.000Z',
+                  ...(event === 'update' && { patch: { active: false } }),
+                },
+              }),
             });
             await vi.waitFor(() => expect(replyToWrite).toBeTypeOf('function'));
             expect(getScheduleSnapshot()).toBeNull();
@@ -4920,7 +4945,9 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
             await write;
           }
           expect(getScheduleSnapshot()).toBeNull();
-          replyToRead!(serverOk('late', [], { scheduleDirectory: directory }));
+          replyToRead!(
+            serverOk('late', records, { scheduleDirectory: directory }),
+          );
           await late;
           expect(getScheduleSnapshot()).toBeNull();
           if (event === 'employee access') {
@@ -5585,7 +5612,7 @@ it.each(['http', 'native-page', 'native-attachment'] as const)(
     vi.stubGlobal('fetch', (path: string, init: RequestInit) => {
       const body = JSON.parse(String(init.body));
       return path.endsWith('/rpc') &&
-        (body.endpoint === 'session/page' ||
+        (body.endpoint === 'session/events' ||
           body.endpoint === 'session/attachment')
         ? Promise.resolve(nativeRead(JSON.parse(body.envelope)))
         : upstream(path, init);
@@ -5624,9 +5651,9 @@ it.each(['http', 'native-page', 'native-attachment'] as const)(
       },
     });
     const page = (rpcId: string, beforeSeq = 5) =>
-      account.transport.fetch('api/session/page', {
+      account.transport.fetch('api/session/events', {
         method: 'POST',
-        body: rpcEnvelope('session/page', rpcId, {
+        body: rpcEnvelope('session/events', rpcId, {
           request: { address, throughSeq: 8, beforeSeq },
         }),
       });

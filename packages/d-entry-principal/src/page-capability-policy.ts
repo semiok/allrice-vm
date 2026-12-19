@@ -5,7 +5,8 @@ export type SensitivePageCapability =
   | 'plugin-management'
   | 'runtime-upgrade'
   | 'platform-settings'
-  | 'provider-configuration';
+  | 'provider-configuration'
+  | 'session-reading';
 
 type Method = Readonly<{
   namespace: string;
@@ -88,6 +89,7 @@ const dynamicPlugins = new Set(['dynamicCordisRunner']);
 const runtimeUpgrade = new Set(['runtimeUpgrade', 'updater', 'dshUpdater']);
 const credentialManagement = new Set(['credentials', 'credentialsController']);
 const filePreview = new Set(['workspaceFiles', 'officeToPdf']);
+const sessionReading = new Set(['sessionStatus']);
 
 function inCategory(endpoint: Method, values: ReadonlySet<string>) {
   return values.has(endpoint.namespace) || values.has(endpoint.service);
@@ -114,6 +116,7 @@ export function sensitivePageCapability(
     return;
   }
   if (inCategory(endpoint, authentication)) return 'native-identity';
+  if (inCategory(endpoint, sessionReading)) return 'session-reading';
   if (
     (inCategory(endpoint, pluginManagement) && !pluginInventory.has(method)) ||
     (inCategory(endpoint, pluginMarket) &&

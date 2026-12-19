@@ -12,9 +12,9 @@ afterEach(async () => {
   for (const ctx of contexts.splice(0)) await ctx.fiber.dispose();
 });
 const settle = () => new Promise<void>((resolve) => queueMicrotask(resolve));
-const catalogName = 'conversation.session.header.actions';
+const catalogName = 'conversation.session.header.lineage';
 
-it('reuses the native catalog, opens both gestures aside and releases replacements on unload/redeclaration', async () => {
+it('reuses native lineage, opens both gestures aside and releases replacements on unload and redeclaration', async () => {
   const ctx = new Context();
   contexts.push(ctx);
   const { SlotRegistry } = nativeClientModule(
@@ -32,7 +32,7 @@ it('reuses the native catalog, opens both gestures aside and releases replacemen
       {
         name: 'root',
         children: {
-          [catalogName]: { kind: 'list', scope: 'session' },
+          [catalogName]: { kind: 'single', scope: 'session' },
           'conversation.composer': { kind: 'chain', scope: 'session' },
           'sidebar.right.pane.tab.title': { kind: 'keyed', scope: 'session' },
         },
@@ -48,7 +48,7 @@ it('reuses the native catalog, opens both gestures aside and releases replacemen
     ctx.slots.register(
       {
         name: catalogName,
-        id: 'subagent-catalog',
+        id: 'subagent-lineage',
         locale: 'subagent',
         order: 10,
         inject: () => ({
@@ -69,7 +69,7 @@ it('reuses the native catalog, opens both gestures aside and releases replacemen
       renderToStaticMarkup(
         React.createElement(entry.component as React.ComponentType),
       ),
-    ).toContain('>native</span>');
+    ).toBe('native');
     expect(entry.locale).toBe('subagent');
     expect(entry.options.order).toBe(10);
     const actions = Reflect.apply(entry.inject!, undefined, ['parent']);

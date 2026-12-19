@@ -28,15 +28,15 @@ export function nativeVisualTokens() {
     '@deepseek-ai/dsh-client-ui-primitives',
   ]) {
     const source = readFileSync(resolveNative(entry), 'utf8');
-    for (const match of source.matchAll(/(--[\w-]+)["']?\s*:/g))
+    for (const match of source.matchAll(/(--[\w-]+)["'`]?\s*:/g))
       tokens.add(match[1]);
     for (const match of source.matchAll(
-      /\.setProperty\(\s*["'](--[\w-]+)["']/g,
+      /\.setProperty\(\s*["'`](--[\w-]+)["'`]/g,
     ))
       tokens.add(match[1]);
     // The published theme's font-size settings provide the variable name
     // in a role spec. The applier consumes that spec rather than literals.
-    for (const match of source.matchAll(/\bvariable:\s*["'](--[\w-]+)["']/g))
+    for (const match of source.matchAll(/\bvariable:\s*["'`](--[\w-]+)["'`]/g))
       tokens.add(match[1]);
   }
   return tokens;

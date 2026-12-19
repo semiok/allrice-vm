@@ -1,10 +1,10 @@
 {
   "schemaVersion": 2,
-  "target": "@deepseek-ai/dsh-client-ui-layout@0.2.1-rc.2",
+  "target": "@deepseek-ai/dsh-client-ui-layout@0.3.0-rc.4",
   "files": {
-    "package.json": "02fa6537f627306046bea272131e681034f8fdc8be66b0fd4bb84088a1980412",
+    "package.json": "4fa16b12838d0a0ade9f4355ef511364efbf4974197c3e45d61c5125b9e2d3c7",
     "lib/index.js": "c62669c2bcf72075724aa3d4c90bb6064f8b5952322c7950640cc8ca95389859",
-    "lib/client.js": "686fb83c91c8ff8d03c365bb666ef34dacc3dd110eb768deacbc7998b885c8c1"
+    "lib/client.js": "d6648aaaf9cca96387c3b835c7fbd1d9eddcfe4751336b50b59597756023b9ec"
   },
   "patches": []
 }

@@ -1,6 +1,7 @@
 import { z } from 'zod';
-import { UuidSchema } from '@allrice/contracts';
-const newNativeGeneration = 'dsh-0.2.1-rc.2-687f282' as const;
+import { DSH_INSTALLED_DISTRIBUTION, UuidSchema } from '@allrice/contracts';
+
+const historicalV1Generation = 'dsh-0.2.1-rc.2-687f282' as const;
 const digest = z.string().regex(/^sha256:[a-f0-9]{64}$/);
 export const NativeRootOriginV1Schema = z
   .object({
@@ -13,7 +14,10 @@ export const NativeRootOriginV1Schema = z
     ]),
     contextId: UuidSchema,
     rootSeed: z.string().min(1).max(100),
-    distributionGeneration: z.literal(newNativeGeneration),
+    distributionGeneration: z.literal([
+      historicalV1Generation,
+      DSH_INSTALLED_DISTRIBUTION.generation,
+    ]),
     profileId: z.enum(['restricted', 'technical']),
     artifactId: digest,
     frozenIdentity: z

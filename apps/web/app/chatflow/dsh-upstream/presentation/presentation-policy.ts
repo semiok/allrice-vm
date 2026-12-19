@@ -11,6 +11,8 @@ export interface ChatPresentationPolicy {
   readonly mode: TranscriptViewMode
   /** Saved collapse timing; completion retains the default immediate folding and scrolling. */
   readonly collapseTiming: CollapseTiming
+  readonly foldedReplies: 'all'
+  readonly programCallsOpen: boolean
   /** Whether a normally completed Turn folds its process rows behind the whole-Turn control. */
   readonly foldCompletedTurns: boolean
   /** Collapsible group headers for all Turns, historical Turns only, or no Turns. */
@@ -21,13 +23,14 @@ export interface ChatPresentationPolicy {
   readonly settledReasoningPreview: boolean
 }
 
-const POLICIES: Readonly<Record<TranscriptViewMode, Omit<ChatPresentationPolicy, 'collapseTiming'>>> = {
+const POLICIES: Readonly<Record<TranscriptViewMode, Omit<ChatPresentationPolicy, 'collapseTiming' | 'foldedReplies'>>> = {
   compact: {
     mode: 'compact',
     foldCompletedTurns: true,
     stepGrouping: 'collapsed',
     liveProcessDetail: false,
     settledReasoningPreview: false,
+    programCallsOpen: false,
   },
   standard: {
     mode: 'standard',
@@ -35,6 +38,7 @@ const POLICIES: Readonly<Record<TranscriptViewMode, Omit<ChatPresentationPolicy,
     stepGrouping: 'collapsed',
     liveProcessDetail: true,
     settledReasoningPreview: true,
+    programCallsOpen: false,
   },
   detailed: {
     mode: 'detailed',
@@ -42,6 +46,7 @@ const POLICIES: Readonly<Record<TranscriptViewMode, Omit<ChatPresentationPolicy,
     stepGrouping: 'history',
     liveProcessDetail: true,
     settledReasoningPreview: true,
+    programCallsOpen: false,
   },
   verbose: {
     mode: 'verbose',
@@ -49,15 +54,16 @@ const POLICIES: Readonly<Record<TranscriptViewMode, Omit<ChatPresentationPolicy,
     stepGrouping: 'none',
     liveProcessDetail: false,
     settledReasoningPreview: true,
+    programCallsOpen: true,
   },
 }
 
 function withTiming(collapseTiming: CollapseTiming): Readonly<Record<TranscriptViewMode, ChatPresentationPolicy>> {
   return {
-    compact: { ...POLICIES.compact, collapseTiming },
-    standard: { ...POLICIES.standard, collapseTiming },
-    detailed: { ...POLICIES.detailed, collapseTiming },
-    verbose: { ...POLICIES.verbose, collapseTiming },
+    compact: { ...POLICIES.compact, collapseTiming, foldedReplies: 'all' },
+    standard: { ...POLICIES.standard, collapseTiming, foldedReplies: 'all' },
+    detailed: { ...POLICIES.detailed, collapseTiming, foldedReplies: 'all' },
+    verbose: { ...POLICIES.verbose, collapseTiming, foldedReplies: 'all' },
   }
 }
 

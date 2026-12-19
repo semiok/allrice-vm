@@ -124,11 +124,9 @@ export function EmployeeSidebar({
   const [creating, setCreating] = useState(false);
   const [created, setCreated] = useState(false);
   const sidebarCollapsed = useRef(collapsed);
-  const sidebarRevision = useRef(0);
   useLayoutEffect(() => {
     sidebarCollapsed.current = collapsed;
-    sidebarRevision.current++;
-  }, [collapsed, compact]);
+  }, [collapsed]);
   useEffect(() => {
     if (!created) return;
     const root = document.documentElement;
@@ -150,13 +148,11 @@ export function EmployeeSidebar({
   };
   const closeMobile = () => {
     if (compactSnapshot() && !sidebarCollapsed.current)
-      ctx.layout.toggleSidebar();
+      ctx.layout.selectPanel(ctx.layout.panelInfo.getSnapshot().activePanelId);
   };
+  // RC.4 closes the drawer when its Layout Controller selects a panel.
   const openManagement = port.vocationalSkillsPanel
-    ? () => {
-        ctx.layout.selectPanel(port.vocationalSkillsPanel!);
-        closeMobile();
-      }
+    ? () => ctx.layout.selectPanel(port.vocationalSkillsPanel!)
     : undefined;
   const EmployeePlugins = port.EmployeePlugins;
   const workspace = snapshot?.tree.workspace;
@@ -256,7 +252,6 @@ export function EmployeeSidebar({
           ctx.layout.selectPanel(
             'schedules' as Parameters<typeof ctx.layout.selectPanel>[0],
           );
-          closeMobile();
         }}
         automationsActive={panel.activePanelId === 'schedules'}
         onOpenVocationalSkills={openManagement}
@@ -296,21 +291,13 @@ export function EmployeeSidebar({
                   if (!snapshot.tree.pendingEmployeeAssignmentId) closePanel();
                   archive?.setFilter('default');
                   snapshot.tree.onNewSession(id);
-                  closeMobile();
                 }}
                 onSelectSession={(id) => {
-                  const revision = sidebarRevision.current;
                   const selection = snapshot.tree.onSelectSession(id);
-                  if (!selection) {
+                  if (selection) return selection;
+                  if (ctx.layout.panelInfo.getSnapshot().activePanelId !== null)
                     closePanel();
-                    closeMobile();
-                    return;
-                  }
-                  return selection.then((opened) => {
-                    if (opened && sidebarRevision.current === revision)
-                      closeMobile();
-                    return opened;
-                  });
+                  else closeMobile();
                 }}
                 onEmployeeNavigate={(id) => {
                   closePanel();

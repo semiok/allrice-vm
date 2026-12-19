@@ -10,7 +10,7 @@ import {
   readDEntryAccountModelSelection,
   withDatabaseShortRead,
 } from '@allrice/database';
-import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
+import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-settings-controller/remote';
 import type { JsonValue } from '@deepseek-ai/dsh-util-values';
 import { awaitAccountAuthorityRead } from '../../d-entry/account-stream-authority.js';
 import {
@@ -38,7 +38,7 @@ export function createAccountModelCatalog(
     value: JsonValue | undefined,
     target: AccountRoot,
   ) {
-    const codec = TYPERT_REMOTE.methods['session/modelCatalog'].result.create();
+    const codec = TYPERT_REMOTE.methods['models/catalog'].result.create();
     const catalog = codec.parse(value);
     const adapter = native.adapter;
     const option = adapter?.accountModelSelection;

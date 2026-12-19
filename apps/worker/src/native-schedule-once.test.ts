@@ -1,3 +1,4 @@
+import { executeNativeTool } from '../test/native-tool-call.fixture.js';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -5,14 +6,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { SessionId } from '@deepseek-ai/dsh-session';
-import {
-  ScheduleId,
-  scheduleDomain,
-  type ScheduleCatalogEntry,
-  type ScheduleTask,
-} from '@deepseek-ai/dsh-schedule';
+import { ScheduleId, scheduleDomain } from '@deepseek-ai/dsh-schedule';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
-import type { KvUnit } from '@deepseek-ai/dsh-storage';
+import { Storage, type KvUnit } from '@deepseek-ai/dsh-storage';
 import {
   workspaceRecord,
   workspaceDomainState,
@@ -44,12 +40,17 @@ import {
   scheduleV2Descriptor,
   scheduleV2Rehearsal,
 } from '../test/native-schedule-v2-rehearsal.fixture.ts';
+import type { ControlTask as ScheduleTask } from './native-schedule-v2-storage.js';
+
+type ScheduleCatalogEntry = Awaited<
+  ReturnType<NativeScheduleControlHost['catalog']>
+>[number];
 
 const TITLE = 'AllRice once control',
   PROMPT = 'Synthetic schedule control only. Never execute business work.';
 
 it('rejects a V1 Schedule Domain before opening the V2 control Host', async () => {
-  const { codec } = await scheduleV2Rehearsal();
+  const { codec } = scheduleV2Rehearsal();
   const { openNativeScheduleV2ControlHost } = await import(
     new URL('../dsh/native-schedule-host-factory.mjs', import.meta.url).href
   );
@@ -59,7 +60,7 @@ it('rejects a V1 Schedule Domain before opening the V2 control Host', async () =
       {
         source: {
           loadModules: async () => ({
-            schedule: { scheduleDomain },
+            schedule: { scheduleDomain: { ...scheduleDomain, version: 1 } },
             cordis: { Context },
           }),
         },
@@ -74,7 +75,7 @@ it('rejects a V1 Schedule Domain before opening the V2 control Host', async () =
 it.each(['committed', 'unknown'] as const)(
   'MET-309 04/07/08 retains paused/ended through batch ACK %s',
   async (readback) => {
-    const { codec, domain, schedule } = await scheduleV2Rehearsal();
+    const { codec, cordis, domain, schedule } = scheduleV2Rehearsal();
     const controls = ['allowed-a', 'allowed-b', 'denied'].map(
       (nativeTaskId, index) =>
         row({
@@ -138,9 +139,6 @@ it.each(['committed', 'unknown'] as const)(
       for (const d of batch) f.records.delete(d.write.mutation.nativeTaskId);
       throw Error('fixture dropped the batch ACK');
     });
-    type V2Unit = KvUnit & {
-      deleteRecords(table: string, ids: readonly string[]): Promise<void>;
-    };
     const controller = createNativeScheduleV2Controller(
       {
         enabled: true,
@@ -153,11 +151,14 @@ it.each(['committed', 'unknown'] as const)(
             async mountSchedule() {
               mountStarted = true;
               const backend = ports.backend;
-              let unit: V2Unit | undefined;
+              const storageContext = new cordis.Context();
+              let unit: KvUnit | undefined;
               let opened:
                 | {
-                    table(name: string): {
-                      deleteMany(keys: string[]): Promise<number>;
+                    table(name: 'tasks'): {
+                      deleteMany(
+                        keys: readonly ReturnType<typeof ScheduleId>[],
+                      ): Promise<number>;
                     };
                     close(): Promise<void>;
                   }
@@ -167,22 +168,21 @@ it.each(['committed', 'unknown'] as const)(
                   backend.kv!.open({ ...scheduleV2Descriptor, version: 1 }),
                 ).rejects.toThrow('TASK_INVALID');
                 if (domain) {
-                  const capture = {
+                  await storageContext.plugin(Storage);
+                  storageContext.storage.backend.register('fixture', {
                     kv: {
-                      open: async (descriptor: typeof scheduleV2Descriptor) => {
-                        unit = (await backend.kv!.open(descriptor)) as V2Unit;
+                      open: async (descriptor) => {
+                        unit = await backend.kv!.open(descriptor);
                         return unit;
                       },
                     },
-                  };
-                  opened = await new domain.DomainFacility(
-                    { storage: { backend: { get: () => capture } }, emit() {} },
-                    { backend: 'fixture' },
-                  ).open(schedule.scheduleDomain);
+                    close: () => backend.close(),
+                  });
+                  opened = await new domain.DomainFacility(storageContext, {
+                    backend: 'fixture',
+                  }).open(schedule.scheduleDomain);
                 } else {
-                  unit = (await backend.kv!.open(
-                    scheduleV2Descriptor,
-                  )) as V2Unit;
+                  unit = await backend.kv!.open(scheduleV2Descriptor);
                 }
                 expect((await unit!.loadAll()).tables.tasks).toMatchObject({
                   'allowed-a': {
@@ -197,7 +197,7 @@ it.each(['committed', 'unknown'] as const)(
                 });
                 const remove = (keys: string[]) =>
                   opened
-                    ? opened.table('tasks').deleteMany(keys)
+                    ? opened.table('tasks').deleteMany(keys.map(ScheduleId))
                     : unit!.deleteRecords('tasks', keys);
                 await expect(remove(['allowed-a', 'denied'])).rejects.toThrow(
                   'TASK_INVALID',
@@ -238,6 +238,7 @@ it.each(['committed', 'unknown'] as const)(
                       code: 'closed',
                     });
                 } finally {
+                  await storageContext.fiber.dispose();
                   endMount.resolve();
                 }
               }
@@ -332,6 +333,7 @@ function recurringRecordFields(rule: NativeScheduleRecurringRule) {
 function fixture<C extends NativeScheduleAnyControl = NativeScheduleControl>(
   initial: C[] = [row()] as unknown as C[],
 ) {
+  const { codec } = scheduleV2Rehearsal();
   const trace: string[] = [],
     rows = structuredClone(initial),
     records = new Map<string, ScheduleTask>(),
@@ -520,9 +522,7 @@ function fixture<C extends NativeScheduleAnyControl = NativeScheduleControl>(
           });
           await h.auxiliaryUnit!.loadAll();
         },
-        decodeTask(value) {
-          return scheduleDomain.tables.tasks.valueSchema.parse(value);
-        },
+        decodeTask: codec.decodeControlTask,
         initializeSession(id) {
           return track(async () => {
             trace.push(`init:${id}`);
@@ -1748,16 +1748,24 @@ describe('recurring control public Host selector adapter with scripted services 
       title: TITLE,
       prompt: PROMPT,
     };
-    let result: Record<string, unknown> = {
-      id: record.id,
-      updated: false,
-      record,
+    const sessionId = SessionId('same-session');
+    const updatedAt = '2029-12-31T23:59:00.000Z';
+    const entry = {
+      ...record,
+      target: { kind: 'session', sessionId },
+      involvedSessionIds: [sessionId],
+      status: 'active',
+      updatedAt,
     };
+    let result: Record<string, unknown> = entry;
     const schedule = {
-      create: vi.fn<(...args: unknown[]) => Promise<typeof record>>(
-        async () => record,
+      create: vi.fn<(...args: unknown[]) => Promise<typeof entry>>(
+        async () => entry,
       ),
-      update: vi.fn<(...args: unknown[]) => Promise<typeof result>>(
+      view: vi.fn<(...args: unknown[]) => Promise<typeof entry>>(
+        async () => entry,
+      ),
+      edit: vi.fn<(...args: unknown[]) => Promise<typeof result>>(
         async () => result,
       ),
     };
@@ -1769,17 +1777,17 @@ describe('recurring control public Host selector adapter with scripted services 
       cordis: { Context },
       llm: { LlmAdapter: class {} },
       sessions: { SessionId },
-      schedule: { ScheduleId },
+      schedule: { ScheduleId, scheduleDomain },
       credentials: {
         credentialKey: () => 'browser-signing-only',
         CredentialProvider: class {},
       },
     } as unknown as NativeSchedulePublicModules;
     const f = fixture([]);
-    const { openNativeScheduleControlHost } = (await import(
+    const { openNativeScheduleV2ControlHost } = (await import(
       new URL('../dsh/native-schedule-host-factory.mjs', import.meta.url).href
-    )) as { openNativeScheduleControlHost: NativeScheduleHostModule };
-    const host = await openNativeScheduleControlHost(
+    )) as { openNativeScheduleV2ControlHost: NativeScheduleHostModule };
+    const host = await openNativeScheduleV2ControlHost(
       {
         source: { ...f.source, loadModules: async () => modules },
         backend: { async close() {} },
@@ -1792,11 +1800,13 @@ describe('recurring control public Host selector adapter with scripted services 
         },
       },
       NativeScheduleOnceError,
+      scheduleV2Rehearsal().codec,
     );
     return {
       host,
       schedule,
       record,
+      updatedAt,
       setResult(value: Record<string, unknown>) {
         result = value;
       },
@@ -1814,12 +1824,19 @@ describe('recurring control public Host selector adapter with scripted services 
       time: '09:30:00',
       timezone: 'Asia/Shanghai',
     });
-    expect(f.schedule.create.mock.calls.map((args) => args[1])).toEqual([
-      { title: TITLE, prompt: PROMPT, every_seconds: 120 },
+    const shared = {
+      title: TITLE,
+      prompt: PROMPT,
+      target: { kind: 'session', sessionId: SessionId('same-session') },
+    };
+    expect(f.schedule.create.mock.calls.map(([input]) => input)).toEqual([
+      { ...shared, timing: { kind: 'every', every_seconds: 120 } },
       {
-        title: TITLE,
-        prompt: PROMPT,
-        daily: { time: '09:30:00', time_zone: 'Asia/Shanghai' },
+        ...shared,
+        timing: {
+          kind: 'daily',
+          daily: { time: '09:30:00', time_zone: 'Asia/Shanghai' },
+        },
       },
     ]);
   });
@@ -1827,19 +1844,35 @@ describe('recurring control public Host selector adapter with scripted services 
   it('passes the complete expected record and accepts a proven no-op update', async () => {
     const f = await adapter();
     expect(
-      await f.host.updateRecurring!('same-session', f.record.id, f.record, {
-        kind: 'every',
-        seconds: 60,
-      }),
+      await f.host.updateRecurring!(
+        'same-session',
+        f.record.id,
+        f.record,
+        { kind: 'every', seconds: 60 },
+        f.updatedAt,
+      ),
     ).toEqual(f.record);
-    expect(f.schedule.update.mock.calls[0]![0]).toEqual({
-      sessionId: SessionId('same-session'),
+    expect(f.schedule.view).toHaveBeenCalledWith({ id: f.record.id });
+    expect(f.schedule.edit).toHaveBeenCalledExactlyOnceWith({
       id: f.record.id,
-      expected: f.record,
-      change: { kind: 'every', every_seconds: 60 },
-      title: TITLE,
-      prompt: PROMPT,
+      action: 'update',
+      expectedUpdatedAt: f.updatedAt,
+      patch: {
+        timing: { kind: 'every', every_seconds: 60 },
+        title: TITLE,
+        prompt: PROMPT,
+      },
     });
+    await expect(
+      f.host.updateRecurring!(
+        'same-session',
+        f.record.id,
+        { ...f.record, everySeconds: 61 },
+        { kind: 'every', seconds: 60 },
+        f.updatedAt,
+      ),
+    ).resolves.toBeNull();
+    expect(f.schedule.edit).toHaveBeenCalledTimes(1);
   });
 
   it('uses the public weekly selector and complete expected-record CAS for timing edits', async () => {
@@ -1851,30 +1884,35 @@ describe('recurring control public Host selector adapter with scripted services 
       weekdays: [1, 7],
     };
     await f.host.createRecurring!('same-session', rule);
-    expect(f.schedule.create).toHaveBeenCalledWith(SessionId('same-session'), {
-      title: TITLE,
-      prompt: PROMPT,
+    const timing = {
+      kind: 'weekly',
       weekly: {
         time: '04:15:00',
         time_zone: 'Asia/Shanghai',
         weekdays: [1, 7],
       },
-    });
-    await f.host.updateRecurring!('same-session', f.record.id, f.record, rule);
-    expect(f.schedule.update).toHaveBeenCalledWith({
-      sessionId: SessionId('same-session'),
-      id: f.record.id,
-      expected: f.record,
+    };
+    expect(f.schedule.create).toHaveBeenCalledWith({
       title: TITLE,
       prompt: PROMPT,
-      change: {
-        kind: 'weekly',
-        weekly: {
-          time: '04:15:00',
-          time_zone: 'Asia/Shanghai',
-          weekdays: [1, 7],
-        },
-      },
+      target: { kind: 'session', sessionId: SessionId('same-session') },
+      timing,
+    });
+    await f.host.updateRecurring!(
+      'same-session',
+      f.record.id,
+      f.record,
+      rule,
+      f.updatedAt,
+    );
+    expect(f.schedule.view).toHaveBeenCalledExactlyOnceWith({
+      id: f.record.id,
+    });
+    expect(f.schedule.edit).toHaveBeenCalledExactlyOnceWith({
+      id: f.record.id,
+      action: 'update',
+      expectedUpdatedAt: f.updatedAt,
+      patch: { title: TITLE, prompt: PROMPT, timing },
     });
   });
 
@@ -1897,7 +1935,8 @@ describe('recurring control public Host selector adapter with scripted services 
         f.host.updateRecurring!('same-session', f.record.id, f.record, rule),
       ).rejects.toMatchObject({ code: 'binding_invalid' });
       expect(f.schedule.create).not.toHaveBeenCalled();
-      expect(f.schedule.update).not.toHaveBeenCalled();
+      expect(f.schedule.view).not.toHaveBeenCalled();
+      expect(f.schedule.edit).not.toHaveBeenCalled();
     },
   );
 
@@ -2427,7 +2466,7 @@ describe('one focused real public Host composition test, zero provider/tool bodi
             return 'forbidden';
           },
         });
-        const denied = await ctx.tools.execute({
+        const denied = await executeNativeTool(ctx.tools, {
           callId: ToolCallId('synthetic-control'),
           name: 'synthetic_control_sentinel',
           arguments: {},

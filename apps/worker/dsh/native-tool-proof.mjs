@@ -1,7 +1,11 @@
 import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
-import { isNativeOrdinaryRoot, original } from './native-object-identity.mjs';
+import {
+  isNativeOrdinaryRoot,
+  original,
+  restrictNativeRootTools,
+} from './native-object-identity.mjs';
 
 function matchesCommittedToolArguments(call, args) {
   try {
@@ -38,9 +42,12 @@ const readOnlyVocationalTools = new Set(
 );
 const scheduleMutationTools = new Set([
   'schedule_create',
+  'schedule_edit',
   'schedule_update',
   'schedule_delete',
 ]);
+export const isNativeScheduleMutation = (name) =>
+  scheduleMutationTools.has(name);
 const memoryCallUnavailable = 'Native memory call unavailable';
 const vocationalCallUnavailable = 'Native vocational call unavailable';
 
@@ -227,19 +234,7 @@ export function installNativeMemoryTools(scope, definitions) {
       ),
     );
   }
-  scope.on(
-    'system-prompt/assemble',
-    async (_assembly, context, next) => {
-      const prompt = await next();
-      if (context.agent && isNativeOrdinaryRoot(context.agent.session.header))
-        return prompt;
-      return {
-        ...prompt,
-        tools: prompt.tools.filter(({ name }) => !names.has(name)),
-      };
-    },
-    { global: true, prepend: true },
-  );
+  scope.effect(() => restrictNativeRootTools(scope, [...names]));
   return [...names].map((name) => scope.tools.get(name));
 }
 
@@ -507,7 +502,7 @@ export function nativeToolExecution({
             attempt.assistant.data.message.content.some(
               (block) =>
                 block.type === 'tool-call' &&
-                scheduleMutationTools.has(block.name),
+                isNativeScheduleMutation(block.name),
             ))
         )
           return inHost

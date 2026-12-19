@@ -88,7 +88,7 @@ describe('MET154 native prompt image admission', () => {
         });
         expect(await readdir(root, { recursive: true })).toEqual([]);
       } finally {
-        await ctx.root.fiber.dispose();
+        await ctx.fiber.dispose();
         await rm(root, { recursive: true, force: true });
       }
     },

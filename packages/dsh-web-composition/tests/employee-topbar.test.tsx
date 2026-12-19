@@ -23,7 +23,6 @@ import { nativeClientModule } from './native-client-module.mjs';
 
 const require = createRequire(import.meta.url);
 const presentation = require('../src/client.cjs');
-const child = require('../src/child-pane.cjs');
 const contexts: Context[] = [];
 const name = 'conversation.session.header.actions';
 afterEach(async () => {
@@ -59,78 +58,24 @@ function setup() {
   return { ctx, ...navigation };
 }
 
-it('keeps the native catalog before the panel actions and removes the preset label', async () => {
+it('removes the preset label and keeps the employee panel actions', async () => {
   const { ctx } = setup();
-  const openResource = vi.fn();
-  Object.assign(ctx.sidebarRight, { openResource });
-  const component = vi.fn<
-    (props: Record<string, unknown>) => React.ReactElement
-  >(() => React.createElement('button', null, '原生目录'));
-  const refreshProjection = vi.fn();
   ctx.slots.register(
     { name, id: 'agent-preset', order: -10 },
     () => '标准模式',
   );
-  ctx.slots.register(
-    {
-      name,
-      id: 'subagent-catalog',
-      order: 10,
-      locale: 'subagent',
-      inject: () => ({
-        refreshProjection,
-        openChild: vi.fn(),
-        openChildAside: vi.fn(),
-      }),
-    },
-    component,
-  );
-  await ctx.plugin({
-    apply: (scope: Context) => child.registerChildPane(scope, React),
-  });
-  await new Promise<void>((resolve) => queueMicrotask(resolve));
-  const catalog = ctx.slots
-    .entriesOfSlot(name)
-    .find((entry) => entry.options.id === 'subagent-catalog')!;
   await ctx.plugin(presentation);
   await ctx.plugin({ apply });
   await bindEmployeePanels(ctx, syntheticPanelsOwner().port);
   const entries = ctx.slots.entriesOfSlot(name);
-  const preset = entries.find((entry) => entry.options.id === 'agent-preset')!;
-  const panels = entries.find(
-    (entry) => entry.options.id === 'allrice-employee-panels.header',
-  )!;
-  expect(preset.component()).toBeNull();
-  expect(entries.find((entry) => entry.options.id === 'subagent-catalog')).toBe(
-    catalog,
-  );
-  expect(panels.options.order).toBeGreaterThan(catalog.options.order!);
-  expect(catalog.locale).toBe('subagent');
-  const actions = Reflect.apply(catalog.inject!, undefined, ['parent']);
-  expect(actions.refreshProjection).toBe(refreshProjection);
-  const props = { sessionId: 'parent', ...actions };
   expect(
-    renderToStaticMarkup(React.createElement(catalog.component, props)),
-  ).toContain('<button>原生目录</button>');
-  expect(component).toHaveBeenCalledTimes(1);
-  expect(component.mock.calls[0]?.[0]).toEqual(props);
-  const address = {
-    parentSessionId: 'parent',
-    childSessionId: 'child',
-    mode: 'continuable',
-  };
-  actions.openChild(address);
-  actions.openChildAside(address);
-  expect(openResource.mock.calls).toEqual([
-    [
-      'dsh-resource://subagentchat/session/child?parent=parent&mode=continuable',
-      { kind: 'subagentchat', preferNewPane: false },
-    ],
-    [
-      'dsh-resource://subagentchat/session/child?parent=parent&mode=continuable',
-      { kind: 'subagentchat', preferNewPane: false },
-    ],
-  ]);
+    entries.find((entry) => entry.options.id === 'agent-preset')?.component(),
+  ).toBeNull();
+  expect(
+    entries.some(
+      (entry) => entry.options.id === 'allrice-employee-panels.header',
+    ),
+  ).toBe(true);
 });
 
 it('keeps both launchers in files-first order across closed/open/closed and opens the selected native page directly', () => {

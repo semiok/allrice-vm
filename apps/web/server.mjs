@@ -29,6 +29,8 @@ import {
   resolveProjectPreviewAccess,
   readServicePersonVmEmployeePortSlots,
   installDevProducerLifecycle,
+  pingDatabase,
+  readServiceBuildIdentity,
   publishDEntryAccountOutput,
   withDEntryAccountHttpPublication,
 } from '@allrice/database';
@@ -463,6 +465,7 @@ export async function startAllRiceWeb({
   hostname = '0.0.0.0',
   dev = false,
   httpOnly = false,
+  verifyManagedResignStartup = false,
 } = {}) {
   if (!Number.isInteger(port) || port < 1 || port > 65535)
     throw new Error('INVALID_WEB_PORT');
@@ -472,13 +475,6 @@ export async function startAllRiceWeb({
   // guard keeps any subsequently installed Next listener out of that path.
   if (httpOnly) server.on('upgrade', rejectHttpOnlyUpgrade);
   const transportServer = httpOnly ? null : server;
-  const lifecycle = await installDevProducerLifecycle('web');
-  const cloudPreview =
-    transportServer && process.env.ALLRICE_CLOUD_PREVIEW_SOCKET
-      ? createCloudProjectPreviewTransport(
-          process.env.ALLRICE_CLOUD_PREVIEW_SOCKET,
-        )
-      : null;
   const app = next({
     dev,
     dir: fileURLToPath(new URL('.', import.meta.url)),
@@ -490,6 +486,26 @@ export async function startAllRiceWeb({
   // After prepare, so Next's .env files count: a malformed or conflicting portal
   // host list stops startup here (requests refuse it too, in any start mode).
   portalEntries();
+  if (verifyManagedResignStartup) {
+    try {
+      await pingDatabase();
+      const identity = await readServiceBuildIdentity('web');
+      if (!identity || identity.sourceSha !== process.env.ALLRICE_RELEASE_SHA)
+        throw Error('DSH_NATIVE_RESIGN_STARTUP_IDENTITY');
+      console.info('verified-managed-resign web ' + identity.sourceSha);
+    } finally {
+      await app.close();
+      await closeDatabase();
+    }
+    return;
+  }
+  const lifecycle = await installDevProducerLifecycle('web');
+  const cloudPreview =
+    transportServer && process.env.ALLRICE_CLOUD_PREVIEW_SOCKET
+      ? createCloudProjectPreviewTransport(
+          process.env.ALLRICE_CLOUD_PREVIEW_SOCKET,
+        )
+      : null;
   const handle = createDevRequestHandler(lifecycle, app.getRequestHandler());
   if (transportServer) {
     transportServer.nativeFollowGateway = createNativeSubagentFollowGateway({
@@ -589,7 +605,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     hostname: option('--hostname', '0.0.0.0'),
     dev: args.includes('--dev'),
     httpOnly,
+    verifyManagedResignStartup: args.includes(
+      '--verify-managed-resign-startup',
+    ),
   });
+  if (!runtime) process.exit(0);
   console.info(
     httpOnly
       ? '[AllRice Web] HTTP ready; upgrades disabled'

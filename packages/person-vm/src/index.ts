@@ -181,3 +181,4 @@ export {
   createPersonVmResignSwitchover,
   type PersonVmResignRequest,
 } from './resign-switchover.ts';
+export { readPublicImageFlatRoot } from './image-cache.ts';

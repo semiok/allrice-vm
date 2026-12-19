@@ -1,6 +1,8 @@
+import { inspectNativeSession } from './native-session-observation.js';
 import { installModelDisclosureHistory } from './account-capabilities/model-disclosure.js';
 import { isTeamReturnVocationalToolName } from './account-delegation-wire.js';
 import type { z as Zod } from 'zod';
+import type { z as DshZod } from 'zod-dsh';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'node:module';
 import { timingSafeEqual } from 'node:crypto';
@@ -21,6 +23,7 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
 import type * as NativeCommands from '@deepseek-ai/dsh-commands';
 import type * as NativeScope from '@deepseek-ai/dsh-scope';
+import type * as NativeStore from '@deepseek-ai/dsh-session-store';
 import type * as NativeSession from '@deepseek-ai/dsh-session';
 import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import { skillHistoryRecord } from './account-capabilities/skill-history.js';
@@ -124,6 +127,7 @@ import {
 import {
   createAccountDelegationToolFence,
   createAccountToolLeases,
+  prepareAccountTeamTools,
 } from './account-capabilities/team-lease.js';
 import {
   accountTurnBindingMismatch,
@@ -196,6 +200,7 @@ export const inject = [
   'sessionController',
   'sessionPersistence',
   'sessionProjections',
+  'sessionQuery',
   'sessionTitle',
   'sessions',
   'shellEnv',
@@ -489,10 +494,15 @@ export async function apply(ctx: Context, config: Configuration) {
   const { host, secret } = config;
   if (!/^[0-9a-f]{64}$/.test(secret))
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+  const nativeRequire = createRequire(config.cliPath);
+  const { Context: NativeContext } = (await import(
+    pathToFileURL(nativeRequire.resolve('@deepseek-ai/cordis')).href
+  )) as { Context: typeof Context };
+  const nativeRoot = ctx[NativeContext.root];
   const attachments = ctx.attachments as AccountAttachmentStore;
   if (
     typeof attachments.publish !== 'function' ||
-    !hasAccountTerminalProvider(ctx)
+    !hasAccountTerminalProvider(nativeRoot)
   )
     throw Error('D_ENTRY_ACCOUNT_GUEST_PROVIDER_UNAVAILABLE');
 
@@ -644,7 +654,6 @@ export async function apply(ctx: Context, config: Configuration) {
     return readAccountScheduleStartDeadline(response.headers, startedAt);
   }
 
-  const nativeRequire = createRequire(config.cliPath);
   const { z } = nativeRequire('zod') as { z: typeof Zod };
   const metadata = accountMetadataSchemas(z);
   const [{ getPropertyDescriptor }, { remoteErrorOf }] = await Promise.all([
@@ -768,10 +777,11 @@ export async function apply(ctx: Context, config: Configuration) {
       },
     });
   const { appendPluginRecord, pluginRecordOf } = (await import(
-    pathToFileURL(nativeRequire.resolve('@deepseek-ai/dsh-session')).href
-  )) as typeof NativeSession;
+    pathToFileURL(nativeRequire.resolve('@deepseek-ai/dsh-session-store')).href
+  )) as typeof NativeStore;
   const subagentAuthority = createAccountSubagentAuthority(
     ctx,
+    z,
     (id, signal, forExecution, returnProjection) =>
       readAccountGuestSubagentGrant(
         config,
@@ -818,16 +828,18 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   const goal = config.goalEnabled === true ? await enableGoal() : undefined;
   async function enableGoal() {
-    // rc.2 cannot prove disposal of an external child rolled back before it
-    // publishes its lifecycle events. The sealed account profile uses only
-    // continuable in-process providers for Goal families.
+    // The sealed profile's selected in-process providers must expose
+    // continuable Agents. Reject any later external activation provider.
     const subagents = ctx.get('subagents');
-    if (
-      subagents
-        ?.list()
-        .some((name) => !subagents.getProvider(name)?.prepareContinuable)
-    )
-      throw Error('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
+    for (const name of ['spawn', 'fork']) {
+      const provider = subagents?.getProvider(name);
+      if (provider && !provider.continuable)
+        throw Error('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
+    }
+    ctx.on('subagent/provider-added', (provider) => {
+      if (!provider.continuable)
+        throw Error('D_ENTRY_ACCOUNT_GOAL_NOT_ADMITTED');
+    });
     const fromCli = createRequire(config.cliPath);
     const commands: typeof NativeCommands = await import(
       pathToFileURL(fromCli.resolve('@deepseek-ai/dsh-commands')).href
@@ -877,7 +889,7 @@ export async function apply(ctx: Context, config: Configuration) {
     }
     signal.throwIfAborted();
   }
-  installAccountTerminalBroker(ctx, {
+  installAccountTerminalBroker(ctx, nativeRoot, {
     guest: guest.linux,
     lifetime: closing.signal,
     async authorize(id, cwd, signal) {
@@ -923,7 +935,15 @@ export async function apply(ctx: Context, config: Configuration) {
   const { joinContextSections } = (await import(
     pathToFileURL(sdk.resolve('@deepseek-ai/dsh-system-prompt')).href
   )) as Pick<typeof NativeSystemPrompt, 'joinContextSections'>;
-  const preferences = createAccountAntCollabPreferenceStore(ctx, z, true);
+  const storageRequire = createRequire(
+    nativeRequire.resolve('@deepseek-ai/dsh-storage-domain'),
+  );
+  const { z: storageZod } = storageRequire('zod') as { z: typeof DshZod };
+  const preferences = createAccountAntCollabPreferenceStore(
+    ctx,
+    storageZod,
+    true,
+  );
   await preferences.ensureAvailable().catch(() => {
     ctx.logger.warn('Native Team preference storage unavailable');
   });
@@ -1003,6 +1023,36 @@ export async function apply(ctx: Context, config: Configuration) {
     }
     toolLeases.watch(agent);
   };
+  function retainedHumanPrompt(message: Agent['inbox']['nextTurn'][number]) {
+    return (
+      message.source.kind === 'user' &&
+      'principal' in message.source &&
+      message.source.principal?.kind === 'allrice-d-entry' &&
+      'scopeId' in message.source.principal
+    );
+  }
+
+  // Native AgentLoop holds the retained inbox until this hook joins.
+  ctx.on(
+    'agent/created',
+    async ({ agent, signal }) => {
+      if (
+        agent.session.header.parentSession === undefined &&
+        (agent.inbox.nextTurn.some(retainedHumanPrompt) ||
+          agent.inbox.nextStep.some(retainedHumanPrompt))
+      ) {
+        // A retained Team return can legitimately have a blocked lease.
+        await prepareAccountTeamTools(
+          toolLeases,
+          agent,
+          signal ?? closing.signal,
+          false,
+        );
+      }
+      return undefined;
+    },
+    { global: true },
+  );
   if (turnContext)
     ctx.on(
       'agent/inbox/inserted',
@@ -1295,7 +1345,7 @@ export async function apply(ctx: Context, config: Configuration) {
       return null;
     const id = nativeSessionId as SessionId;
     const live = ctx.sessions.get(id);
-    const inspection = await ctx.sessionController.inspect(id, signal);
+    const inspection = await inspectNativeSession(ctx, id, signal);
     const proof = readPendingAccountRecovery(inspection, wanted);
     if (!proof) return null;
     if (
@@ -1325,7 +1375,7 @@ export async function apply(ctx: Context, config: Configuration) {
     config.modelSelection && installAccountModelWriteFence(ctx);
   const commands = {
     ...(turnContext && {
-      [accountStageTurnPreparation](input: unknown, signal: AbortSignal) {
+      async [accountStageTurnPreparation](input: unknown, signal: AbortSignal) {
         const candidate = turnPreparationCandidate.parse(input);
         if (managedCarrier && !('authority' in candidate))
           throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
@@ -1339,8 +1389,33 @@ export async function apply(ctx: Context, config: Configuration) {
             throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
         }
         const { sessionId, scopeId } = candidate.locator;
-        const agent = ctx.agents.get(sessionId as SessionId);
-        return { scopeId, staged: turnContext.stage(agent, candidate, signal) };
+        const { teamIntent, sessionBinding } = candidate.preparation;
+        const anticipatesTeam =
+          teamIntent && ('kind' in teamIntent || teamIntent.enabled);
+        let agent = ctx.agents.get(sessionId as SessionId);
+        if (anticipatesTeam && !agent) {
+          const result = await ctx.sessionController.resolveAgent(
+            sessionId as SessionId,
+          );
+          if ('error' in result) throw result.error;
+          agent = result.agent;
+        }
+        if (anticipatesTeam && agent && !delegationFence.blocks(agent)) {
+          assertNativeEmployeeAgent(ctx, agent, sessionBinding.binding);
+          await prepareAccountTeamTools(toolLeases, agent, signal);
+        }
+        const staged = turnContext.stage(agent, candidate, signal);
+        const prepared = sessionBinding.vocational;
+        if (staged && agent?.status === 'idle' && prepared?.length) {
+          // Reuse the authorized preparation before the native declaration
+          // snapshot. Assembly and dispatch still recheck current authority.
+          await vocational.registration
+            .refresh(agent, signal, prepared)
+            .catch(() => {
+              signal.throwIfAborted();
+            });
+        }
+        return { scopeId, staged };
       },
       [accountDiscardTurnPreparation](input: unknown, signal: AbortSignal) {
         signal.throwIfAborted();
@@ -1384,7 +1459,7 @@ export async function apply(ctx: Context, config: Configuration) {
       }),
       providers:
         readAntBusy &&
-        hasAccountTerminalProvider(ctx) &&
+        hasAccountTerminalProvider(nativeRoot) &&
         typeof (ctx.attachments as AccountAttachmentStore).publish ===
           'function'
           ? accountGuestProviderProof
@@ -1572,6 +1647,8 @@ export async function apply(ctx: Context, config: Configuration) {
           proof.message.id,
           teamReturnProof.optional().parse(args.teamReturn),
         );
+      else if (retainedHumanPrompt(proof.message))
+        await prepareAccountTeamTools(toolLeases, agent, signal);
       const messageId = await activatePendingAccountRecovery(
         agent,
         proof.message,
@@ -1683,7 +1760,7 @@ export async function apply(ctx: Context, config: Configuration) {
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw Error('D_ENTRY_DELEGATION_DENIED');
       return nativeDelegationResult(
-        await ctx.sessionController.inspect(id as SessionId, signal),
+        await inspectNativeSession(ctx, id as SessionId, signal),
         messageId,
         requestId,
         forTeamReturn === true,
@@ -1733,10 +1810,7 @@ export async function apply(ctx: Context, config: Configuration) {
               return { ok: false, error: 'D_ENTRY_DELEGATION_DENIED' };
             try {
               const result = nativeDelegationResult(
-                await ctx.sessionController.inspect(
-                  item.id as SessionId,
-                  signal,
-                ),
+                await inspectNativeSession(ctx, item.id as SessionId, signal),
                 item.messageId,
                 item.requestId,
                 item.forTeamReturn === true,
@@ -1759,7 +1833,14 @@ export async function apply(ctx: Context, config: Configuration) {
       {
         binding,
         receipts,
-      }: { binding: DEntryEmployeeSessionBinding; receipts: string[] },
+        prepareTeamStep,
+        prepareVocationalStep,
+      }: {
+        binding: DEntryEmployeeSessionBinding;
+        receipts: string[];
+        prepareTeamStep?: true;
+        prepareVocationalStep?: true;
+      },
       signal: AbortSignal,
     ) => {
       const id = binding?.nativeSessionId;
@@ -1772,6 +1853,9 @@ export async function apply(ctx: Context, config: Configuration) {
         binding.personId !== host.personId ||
         binding.vmId !== host.vmId ||
         binding.parentNativeSessionId !== null ||
+        (prepareTeamStep !== undefined && prepareTeamStep !== true) ||
+        (prepareVocationalStep !== undefined &&
+          prepareVocationalStep !== true) ||
         !Array.isArray(receipts) ||
         receipts.length > 32 ||
         !receipts.every(
@@ -1780,17 +1864,35 @@ export async function apply(ctx: Context, config: Configuration) {
       )
         throw Error('D_ENTRY_ATTACHMENT_RECEIPT_DENIED');
       signal.throwIfAborted();
-      const live = ctx.agents.get(sessionId);
+      const prepareTools = prepareTeamStep || prepareVocationalStep;
+      let live = ctx.agents.get(sessionId);
+      // Inline images can have no staged receipts. There is still an exact
+      // employee Agent whose tools must be prepared before the first ToolStep.
+      if (!live && prepareTools && !receipts.length) {
+        const result = await ctx.sessionController.resolveAgent(sessionId);
+        if ('error' in result) throw result.error;
+        live = result.agent;
+      }
       if (!live) return false;
       // The Worker supplies its current A1 binding over the Host-only
       // channel. Confirm the exact live agent and that root's receipts here.
       assertNativeEmployeeAgent(ctx, live, binding);
-      return receipts.every((receipt) =>
-        ctx.fileUploads.resolve(
-          live,
-          receipt as Parameters<Context['fileUploads']['resolve']>[1],
-        ),
-      );
+      const hasReceipts = (agent: Agent) =>
+        receipts.every((receipt) =>
+          ctx.fileUploads.resolve(
+            agent,
+            receipt as Parameters<Context['fileUploads']['resolve']>[1],
+          ),
+        );
+      if (!hasReceipts(live)) return false;
+      if (!prepareTools || delegationFence.blocks(live)) return true;
+      if (prepareTeamStep)
+        await prepareAccountTeamTools(toolLeases, live, signal);
+      if (prepareVocationalStep)
+        await vocational.registration.refresh(live, signal, 'projection');
+      signal.throwIfAborted();
+      assertNativeEmployeeAgent(ctx, live, binding);
+      return hasReceipts(live);
     },
     'recover-delegation-inbox': async (
       { id, ...wanted }: NativeDelegationInboxLookup & { id: string },
@@ -1957,34 +2059,30 @@ export async function apply(ctx: Context, config: Configuration) {
 
       // Phase A (async, zero inbox writes): validate content parts, model image
       // modality, staged file receipts, and admit attachments into store.
-      const allowedImageTypes = new Set([
-        'image/png',
-        'image/jpeg',
-        'image/webp',
-        'image/gif',
-      ]);
-      const receiptIds = new Set<string>();
-      let hasImage = false;
-      const resolvedParts: Record<string, unknown>[] = [];
+      type ReceiptId = Parameters<Context['fileUploads']['resolve']>[1];
+      type AdmissionPart = Parameters<
+        Context['attachments']['admitPromptContent']
+      >[0][number];
+      const receiptIds = new Set<ReceiptId>();
+      const resolvedParts: AdmissionPart[] = [];
+      const invalidAttachment = {
+        kind: 'not-steered',
+        reason: 'attachment_invalid',
+      } as const;
       for (const part of content) {
         if (!part || typeof part !== 'object' || Array.isArray(part))
-          return {
-            kind: 'not-steered' as const,
-            reason: 'attachment_invalid' as const,
-          };
+          return invalidAttachment;
         const record = part as Record<string, unknown>;
         if (record.type === 'text' && typeof record.text === 'string') {
           resolvedParts.push({ type: 'text', text: record.text });
-        } else if (
-          record.type === 'image' &&
-          typeof record.mediaType === 'string' &&
-          allowedImageTypes.has(record.mediaType) &&
-          typeof record.data === 'string'
-        ) {
-          hasImage = true;
+        } else if (record.type === 'image' && typeof record.data === 'string') {
+          const mediaType = attachments.imageLimits.mediaTypes.find(
+            (allowed) => allowed === record.mediaType,
+          );
+          if (!mediaType) return invalidAttachment;
           resolvedParts.push({
             type: 'image',
-            mediaType: record.mediaType,
+            mediaType,
             data: record.data,
             ...(typeof record.name === 'string' && { name: record.name }),
           });
@@ -1994,49 +2092,17 @@ export async function apply(ctx: Context, config: Configuration) {
           record.receiptId.length > 0 &&
           record.receiptId.length <= 256
         ) {
-          const attachment = ctx.fileUploads.resolve(
-            agent,
-            record.receiptId as Parameters<
-              Context['fileUploads']['resolve']
-            >[1],
-          );
-          if (attachment === undefined)
-            return {
-              kind: 'not-steered' as const,
-              reason: 'attachment_invalid' as const,
-            };
-          receiptIds.add(record.receiptId);
-          resolvedParts.push({ type: 'file', attachment });
-        } else {
-          return {
-            kind: 'not-steered' as const,
-            reason: 'attachment_invalid' as const,
-          };
-        }
+          const receiptId = record.receiptId as ReceiptId;
+          const staged = ctx.fileUploads.resolve(agent, receiptId);
+          if (!staged) return invalidAttachment;
+          receiptIds.add(receiptId);
+          resolvedParts.push(staged);
+        } else return invalidAttachment;
       }
-
-      if (hasImage) {
-        const llm = ctx.get('llm') as
-          | {
-              resolveModelInfo(
-                provider: string,
-                model: string,
-              ): Promise<{ inputModalities?: readonly string[] }>;
-            }
-          | undefined;
-        const selection = ctx.sessionProjections.snapshot(agent.session, [
-          'modelSelection',
-        ]).values.modelSelection;
-        const installed = (
-          ctx.agents as unknown as {
-            selectionFor?: (a: Agent) => {
-              current?: { provider?: string; model?: string } | null;
-            };
-          }
-        ).selectionFor?.(agent)?.current;
-        const activeModel = installed ?? selection?.next ?? selection?.lastUsed;
-        if (llm && activeModel?.provider && activeModel?.model) {
-          const model = await llm.resolveModelInfo(
+      if (resolvedParts.some((part) => part.type === 'image')) {
+        const activeModel = agent.model.current();
+        if (activeModel) {
+          const model = await ctx.llm.resolveModelInfo(
             activeModel.provider,
             activeModel.model,
           );
@@ -2045,20 +2111,13 @@ export async function apply(ctx: Context, config: Configuration) {
             model.inputModalities !== undefined &&
             !model.inputModalities.includes('image')
           )
-            return {
-              kind: 'not-steered' as const,
-              reason: 'attachment_invalid' as const,
-            };
+            return invalidAttachment;
         }
       }
 
       let admittedContent: Parameters<typeof createUserMessage>[0]['content'];
       try {
-        admittedContent = await ctx.attachments.admitPromptContent(
-          resolvedParts as unknown as Parameters<
-            Context['attachments']['admitPromptContent']
-          >[0],
-        );
+        admittedContent = await attachments.admitPromptContent(resolvedParts);
       } catch (error) {
         signal.throwIfAborted();
         if (
@@ -2111,29 +2170,12 @@ export async function apply(ctx: Context, config: Configuration) {
           kind: 'not-steered' as const,
           reason: 'steer_unavailable' as const,
         };
-      for (const receipt of receiptIds) {
-        if (
-          ctx.fileUploads.resolve(
-            agent,
-            receipt as Parameters<Context['fileUploads']['resolve']>[1],
-          ) === undefined
-        )
-          return {
-            kind: 'not-steered' as const,
-            reason: 'attachment_invalid' as const,
-          };
-      }
+      for (const receipt of receiptIds)
+        if (!ctx.fileUploads.resolve(agent, receipt)) return invalidAttachment;
 
-      const uploadBinding =
-        receiptIds.size > 0
-          ? ctx.fileUploads.bindPrompt(
-              agent,
-              [...receiptIds] as unknown as Parameters<
-                Context['fileUploads']['bindPrompt']
-              >[1],
-              requestId,
-            )
-          : undefined;
+      const uploadBinding = receiptIds.size
+        ? ctx.fileUploads.bindPrompt(agent, [...receiptIds], requestId)
+        : undefined;
       let cursor: number;
       try {
         agent.steer(message);
@@ -2550,7 +2592,12 @@ export async function apply(ctx: Context, config: Configuration) {
       const id = query.get('sessionId');
       const name = query.get('name');
       const operationId = query.get('operationId');
+      const mediaType = query.get('mediaType');
       if (
+        (mediaType !== null &&
+          !attachments.imageLimits.mediaTypes.some(
+            (allowed) => allowed === mediaType,
+          )) ||
         !id ||
         id.length > 256 ||
         (name !== null && name.length > 255) ||
@@ -2572,6 +2619,14 @@ export async function apply(ctx: Context, config: Configuration) {
       }
       if (!origin || origin.binding.parentNativeSessionId !== null)
         return reply(404, 'guest-admission', 'session-denied');
+      const maxBytes =
+        mediaType === null
+          ? config.attachmentUploadMaxBytes
+          : Math.min(
+              config.attachmentUploadMaxBytes,
+              attachments.imageLimits.maxImageBytes,
+              attachments.imageLimits.maxMessageImageBytes,
+            );
       async function* chunks(body: ReadableStream<Uint8Array>) {
         const reader = body.getReader();
         let bytes = 0;
@@ -2586,7 +2641,7 @@ export async function apply(ctx: Context, config: Configuration) {
             signal.throwIfAborted();
             if (piece.done) return;
             bytes += piece.value.length;
-            if (bytes > config.attachmentUploadMaxBytes)
+            if (bytes > maxBytes)
               throw new AccountAttachmentFailure('byte-limit', 413);
             yield piece.value;
           }
@@ -2624,12 +2679,16 @@ export async function apply(ctx: Context, config: Configuration) {
       try {
         await observeAttachmentWrite('begin-attachment', signal);
         stage = 'guest-native-upload';
-        const value = await ctx.fileUploads.uploadStream({
+        const input = {
           sessionId: id as SessionId,
           data: chunks(request.body),
           signal,
           ...(name === null ? {} : { name }),
-        });
+        };
+        const value =
+          mediaType === null
+            ? await ctx.fileUploads.uploadStream(input)
+            : await ctx.fileUploads.uploadImageStream({ ...input, mediaType });
         stage = 'guest-publish';
         const current = await readSession(id, signal);
         if (
@@ -2639,11 +2698,11 @@ export async function apply(ctx: Context, config: Configuration) {
         )
           outcome = reply(404, stage, 'session-denied');
         else {
-          await attachments.publish(
-            value.file,
-            () => observeAttachmentWrite('publish-attachment', signal),
-            signal,
-          );
+          const authorize = () =>
+            observeAttachmentWrite('publish-attachment', signal);
+          if ('file' in value)
+            await attachments.publish(value.file, authorize, signal);
+          else await authorize();
           outcome = Response.json({ ok: true, value });
         }
       } catch (error) {

@@ -255,8 +255,8 @@ export function applyNativeWebOwner(
   } = config;
   mountWorkspacePermissions(ctx);
   const { fiber } = ctx;
-  const providers = Object.entries(fiber.store ?? {}).map(
-    ([name, provider]) => [name, provider.fiber, original(provider.value)],
+  const providers = Object.entries(fiber.committed ?? {}).map(
+    ([name, provider]) => [name, provider.ctx.fiber, original(provider.value)],
   );
   const temporary = `${artifactPath}.${randomUUID()}.tmp`;
   const lifetime = new globalThis.AbortController();
@@ -407,15 +407,16 @@ export function applyNativeWebOwner(
       const observed = ctx.inject(['subprocess', 'sandbox'], () => {});
       try {
         await observed;
-        const runtime = observed.store?.subprocess;
-        const confinement = observed.store?.sandbox;
+        const runtime = observed.committed?.subprocess;
+        const confinement = observed.committed?.sandbox;
+        const runtimeFiber = runtime?.ctx.fiber;
         const subprocess = original(runtime?.value);
         const sandbox = original(confinement?.value);
         if (
           subprocess?.[commandMemoryReady] !== true ||
-          !runtime?.fiber ||
-          runtime.fiber.entry?.options?.name !== commandMemoryPlugin ||
-          confinement?.fiber.parent.fiber !== runtime.fiber ||
+          !runtimeFiber ||
+          runtimeFiber.entry?.options?.name !== commandMemoryPlugin ||
+          confinement?.ctx.fiber.parent.fiber !== runtimeFiber ||
           typeof sandbox?.confine !== 'function'
         )
           throw Error('Native command memory controls are unavailable');
@@ -480,6 +481,22 @@ export function applyNativeWebOwner(
     if (!current()) return;
     let primary;
     try {
+      const entries = [];
+      ctx.emit(ctx.webServer, 'webserver/entry-url', baseUrl, entries);
+      const urls = entries.filter((entry) => entry.open === true);
+      if (urls.length !== 1)
+        throw Error('Native web login entry is unavailable');
+      const login = new URL(urls[0].url);
+      if (
+        login.origin !== new URL(baseUrl).origin ||
+        login.pathname !== '/' ||
+        login.username ||
+        login.password ||
+        login.hash ||
+        [...login.searchParams.keys()].join(',') !== 'token' ||
+        !/^[A-Za-z0-9_-]{43}$/.test(login.searchParams.get('token') ?? '')
+      )
+        throw Error('Invalid native web login entry');
       await writeFile(
         temporary,
         JSON.stringify({
@@ -487,7 +504,7 @@ export function applyNativeWebOwner(
           nonce,
           modelAdapterId: registeredModel?.id,
           rootModelRouting: registeredModel?.rootModelRouting,
-          authenticatedUrl: ctx.connection.authenticatedUrl(baseUrl),
+          authenticatedUrl: login.href,
         }),
         { flag: 'wx', mode: 0o600 },
       );

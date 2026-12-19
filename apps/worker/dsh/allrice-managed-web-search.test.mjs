@@ -1,14 +1,19 @@
 import { TextDecoder } from 'node:util';
 import { Context } from '@deepseek-ai/cordis';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import Tools from '@deepseek-ai/dsh-tools';
+import AgentRegistry, { agentEvents } from '@deepseek-ai/dsh-agent';
+import { createScope } from '@deepseek-ai/dsh-scope';
 import Web, { WebError } from '@deepseek-ai/dsh-web';
 import * as NativeWeb from '@deepseek-ai/dsh-tool-web';
 import { afterEach, expect, it, vi } from 'vitest';
 import {
   apply,
+  limitManagedSearchRequest,
   observeManagedSearchCalls,
 } from './allrice-managed-web-search.mjs';
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../test/native-tool-call.fixture.ts';
 
 afterEach(() => vi.unstubAllGlobals());
 
@@ -161,17 +166,33 @@ it('runs native web_search with the unchanged DeepSeek provider selection and ou
   const fetch = vi.fn(async () => globalThis.Response.json(result));
   vi.stubGlobal('fetch', fetch);
   try {
-    await ctx.plugin(SystemPrompt);
-    await ctx.plugin(Tools);
-    await ctx.plugin(Web, { searchProvider: 'deepseek-official' });
+    await loadFixtureToolRuntime(ctx);
+    await ctx.plugin(AgentRegistry).await();
+    await ctx.plugin(Web, { searchProvider: 'deepseek-official' }).await();
     const turn = new globalThis.AbortController();
     observeManagedSearchCalls(ctx, settings.adapterId, turn.signal, () =>
       origin(turn.signal),
     );
     await apply({ web: ctx.web }, settings, WebError);
-    await ctx.plugin(NativeWeb, { fetch: false });
-    const assembly = await ctx.systemPrompt.assemble();
-    expect(assembly.tools).toContainEqual(
+    await ctx.plugin(NativeWeb, { fetch: false, searchMaxResults: 8 }).await();
+    const agent = {
+      ...execution('ready').agent,
+      session: { id: 'child', requestContext: () => undefined },
+      model: { current: () => ({ provider: 'fixture', model: 'fixture' }) },
+    };
+    await ctx
+      .plugin({
+        inject: ['tools'],
+        apply(scope) {
+          agent.ctx = createScope(scope, agent).ctx;
+        },
+      })
+      .await();
+    await agentEvents(ctx, agent).serial('agent/created', {
+      source: 'startup',
+    });
+    const assembly = await ctx.systemPrompt.assemble({ scope: agent, agent });
+    expect(limitManagedSearchRequest(assembly).tools).toContainEqual(
       expect.objectContaining({
         name: 'web_search',
         parameters: expect.objectContaining({
@@ -185,8 +206,9 @@ it('runs native web_search with the unchanged DeepSeek provider selection and ou
       }),
     );
     const attempt = (callId, queries) =>
-      ctx.tools.execute({
+      executeNativeTool(ctx.tools, {
         ...execution(callId),
+        agent,
         arguments: { queries },
       });
     for (const [query, limit] of [

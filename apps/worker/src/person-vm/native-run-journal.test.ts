@@ -13,17 +13,21 @@ import { dirname, join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
+import { SessionStore } from '@deepseek-ai/dsh-session-store';
 import {
   buildForkSeed,
-  Session,
+  type Session,
   SessionId,
   SessionLogOffset,
   SessionSeq,
-  SessionStore,
   SESSION_FORMAT_VERSION,
   type SessionEvent,
   type SessionHeader,
 } from '@deepseek-ai/dsh-session';
+import {
+  createDetachedFixtureSession,
+  createDetachedFixtureSessionData,
+} from '../../test/native-session.fixture.js';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
 import type { AgentMessageSource } from '@deepseek-ai/dsh-subagent';
 import { expect, it } from 'vitest';
@@ -505,9 +509,14 @@ it('flushes a witnessed live terminal before its JSONL batch is durable', async 
     const native = ctx.get('sessionPersistence') as SessionPersistence;
     const sessions = ctx.get('sessions');
     if (!sessions) throw Error('Native SessionStore did not mount');
-    const session = sessions.prepare(SessionId(sessionId), {
-      meta: { cwd: root },
+    const data = await createDetachedFixtureSessionData({
+      version: SESSION_FORMAT_VERSION,
+      id: SessionId(sessionId),
+      cwd: root,
+      createdAt: Date.now(),
+      isSeeded: false,
     });
+    const session = sessions.prepare(data, { mode: 'create' });
     const detach = sessions.enter(session);
     try {
       sessions.announce(session);
@@ -573,9 +582,14 @@ it('requires the same attached rc.2 turn and terminal fact as the durable journa
     const native = ctx.get('sessionPersistence') as SessionPersistence;
     const sessions = ctx.get('sessions');
     if (!sessions) throw new Error('Native SessionStore did not mount');
-    const session = sessions.prepare(SessionId(sessionId), {
-      meta: { cwd: root },
+    const data = await createDetachedFixtureSessionData({
+      version: SESSION_FORMAT_VERSION,
+      id: SessionId(sessionId),
+      cwd: root,
+      createdAt: Date.now(),
+      isSeeded: false,
     });
+    const session = sessions.prepare(data, { mode: 'create' });
     const detach = sessions.enter(session);
     const attested = createNativeRunTerminalAttestations();
     ctx.on('session/created', (subject) => attested.attach(subject), {
@@ -666,12 +680,14 @@ it('requires the same attached rc.2 turn and terminal fact as the durable journa
     expect(await attested.read(current, native, selected, active)).toEqual(
       expected,
     );
-    const replacement = sessions.prepare(SessionId(sessionId), {
-      meta: session.header,
-      seed: structuredClone(rows),
-      inheritedEventCount: session.inheritedEventCount,
-      eventState: 'detached',
-    });
+    const replacementData = await createDetachedFixtureSessionData(
+      session.header,
+      {
+        seed: structuredClone(rows),
+        inheritedEventCount: session.inheritedEventCount,
+      },
+    );
+    const replacement = sessions.prepare(replacementData, { mode: 'restore' });
     const nextRequestId = randomUUID();
     let next: SessionEvent[];
     const writer = await native.open(session.id, 'write');
@@ -723,10 +739,10 @@ it('requires the same attached rc.2 turn and terminal fact as the durable journa
   }
 });
 
-it('attests only a fork’s own physical turn with its registered source', () => {
+it('attests only a fork’s own physical turn with its registered source', async () => {
   const parentId = SessionId('native-parent');
   const forkId = SessionId('native-fork');
-  const parent = Session.create(parentId, undefined, {
+  const parent = await createDetachedFixtureSession({
     version: SESSION_FORMAT_VERSION,
     id: parentId,
     createdAt: 1,
@@ -735,16 +751,14 @@ it('attests only a fork’s own physical turn with its registered source', () =>
   const source = { kind: 'user' as const, rpcId: selection.nativeRequestId };
   const prefix = appendTurn(parent, 1, source, true);
   const seed = buildForkSeed(prefix, SessionSeq(prefix.length - 1));
-  const fork = Session.create(
-    forkId,
-    seed,
+  const fork = await createDetachedFixtureSession(
     {
       ...parent.header,
       id: forkId,
       isSeeded: true,
       parentSession: parentId,
     },
-    SessionLogOffset(prefix.length),
+    { seed, inheritedEventCount: SessionLogOffset(prefix.length) },
   );
   const own = appendTurn(fork, 2, source, true);
   const observed = {
@@ -805,13 +819,11 @@ it('matches a derived turn only inside its physical child or root-wake bracket',
       createdAt: Date.now(),
       isSeeded: false,
     };
-    const parent = Session.create(parentId, undefined, header);
+    const parent = await createDetachedFixtureSession(header);
     const human = { kind: 'user' as const, rpcId: selection.nativeRequestId };
     const prefix = appendTurn(parent, 1, human, false);
     const seed = buildForkSeed(prefix, SessionSeq(prefix.length - 1));
-    const child = Session.create(
-      childId,
-      seed,
+    const child = await createDetachedFixtureSession(
       {
         ...header,
         id: childId,
@@ -820,7 +832,7 @@ it('matches a derived turn only inside its physical child or root-wake bracket',
         origin: 'subagent',
         delegationDepth: 1,
       },
-      SessionLogOffset(prefix.length),
+      { seed, inheritedEventCount: SessionLogOffset(prefix.length) },
     );
     const own = appendTurn(child, 2, { kind: 'user' }, true);
     const childJournal = await writeAndRead(native, child, [...seed, ...own]);

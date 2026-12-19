@@ -21,8 +21,6 @@ export function nativeWebBundlePatches() {
 }
 
 export function nativeSearchToolPatches(webSearchEnabled: boolean) {
-  if (webSearchEnabled) return [];
-
   // The Web bundle disables the root tool and mounts tools inside presets.
   // Cordis replaces preset config as a whole, so preserve the native config.
   const patches = composeEntries(nativeWebBundlePatches()).flatMap((entry) => {
@@ -38,7 +36,15 @@ export function nativeSearchToolPatches(webSearchEnabled: boolean) {
           ...entry.config,
           plugins: plugins.map((plugin) =>
             plugin.name === '@deepseek-ai/dsh-tool-web'
-              ? { ...plugin, config: { ...plugin.config, search: false } }
+              ? {
+                  ...plugin,
+                  config: {
+                    ...plugin.config,
+                    ...(webSearchEnabled
+                      ? { searchMaxResults: 8 }
+                      : { search: false }),
+                  },
+                }
               : plugin,
           ),
         },

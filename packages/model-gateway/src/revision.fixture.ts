@@ -3,7 +3,7 @@ import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { createModels, fauxProvider } from '@earendil-works/pi-ai';
 import type { Credential } from '@earendil-works/pi-ai';
-import { recordKeyFor } from '@deepseek-ai/dsh-llm-pi-ai';
+import { credentialKey } from '@deepseek-ai/dsh-credentials';
 import { parseCredentialsDocument } from '@deepseek-ai/dsh-credentials-local';
 import type { GatewayProvider } from './contract.ts';
 import { withGatewayAuthTransaction } from './transport.ts';
@@ -40,7 +40,7 @@ export async function nativeRefreshFixture() {
   const upstream = await upstreamFixture();
   const native = await nativeProviderFixture(upstream.url);
   const id = 'synthetic-oauth';
-  const key = recordKeyFor(id);
+  const key = credentialKey('llm-pi-ai', id);
   const initial: Credential = {
     type: 'oauth',
     access: 'synthetic-expired-access',

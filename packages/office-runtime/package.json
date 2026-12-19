@@ -24,10 +24,10 @@
   },
   "dependencies": {
     "@allrice/contracts": "workspace:*",
-    "@deepseek-ai/cordis": "4.0.5",
-    "@deepseek-ai/dsh-office-to-pdf": "0.2.1-rc.2",
+    "@deepseek-ai/cordis": "4.2.1",
+    "@deepseek-ai/dsh-office-kit": "0.3.0-rc.4",
     "pdf-parse": "2.4.5",
-    "@deepseek-ai/cordis-plugin-include": "1.0.10",
-    "@deepseek-ai/cordis-plugin-loader": "1.0.6"
+    "@deepseek-ai/cordis-plugin-include": "1.2.1",
+    "@deepseek-ai/cordis-plugin-loader": "1.2.1"
   }
 }

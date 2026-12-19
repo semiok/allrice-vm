@@ -30,6 +30,7 @@ export function canTransferProtectedReply(name: string) {
   return (
     name === 'web_search' ||
     name === 'schedule_create' ||
+    name === 'schedule_edit' ||
     name === 'schedule_update'
   );
 }

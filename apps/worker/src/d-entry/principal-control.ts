@@ -479,12 +479,14 @@ export function createDEntryPrincipalControl(
               modelRevisions = revisions;
             } else if (
               modelRevisions === revisions &&
-              frame.key === 'modelSelection' &&
               frame.seq >= (revisions.get(frame.sessionId) ?? 0)
             ) {
-              if (completeModelSelection(frame.value))
-                revisions.set(frame.sessionId, frame.seq);
-              else revisions.delete(frame.sessionId);
+              for (const { key, val } of frame.changes) {
+                if (key !== 'modelSelection') continue;
+                if (completeModelSelection(val))
+                  revisions.set(frame.sessionId, frame.seq);
+                else revisions.delete(frame.sessionId);
+              }
             }
           }
         } finally {

@@ -131,7 +131,7 @@ describe('AllRice restricted DSH profile', () => {
         const stored = await store.readImage(ref);
         expect(stored.ref).toMatchObject({ width: 4096, height: 256 });
       } finally {
-        await ctx.root.fiber.dispose();
+        await ctx.fiber.dispose();
         await rm(root, { recursive: true, force: true });
       }
     },

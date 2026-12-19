@@ -919,7 +919,7 @@ suite(
       ).toHaveLength(0);
     });
     it('MET-309 03/08 atomically retires an original calendar arm and a fixed task in the same partition', async () => {
-      const { codec } = await scheduleV2Rehearsal(true);
+      const { codec } = scheduleV2Rehearsal();
       const combined = createNativeRecurringV2SqlStore({
         ...options,
         decodeTask: codec.decodeControlTask,

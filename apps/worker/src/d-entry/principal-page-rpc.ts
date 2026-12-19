@@ -324,8 +324,7 @@ export function createDEntryPageRpc(
                 endpoint === 'session/create' ||
                 endpoint === 'session/fork' ||
                 endpoint === 'session/rename' ||
-                endpoint === 'schedule/update' ||
-                endpoint === 'schedule/delete'
+                endpoint === 'schedule/edit'
               )
                 await page.runThreadWrite(invoke);
               else await invoke();

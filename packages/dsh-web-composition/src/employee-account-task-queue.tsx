@@ -82,6 +82,7 @@ type ConversationSendServiceLike = {
     attachmentIds: readonly string[],
     mode: 'queue' | 'steer',
     signal?: AbortSignal,
+    accept?: () => void,
   ): Promise<{ kind: 'success' | 'error'; text?: string }>;
   resolveDraftAttachments?(ids: readonly string[]): readonly unknown[];
   releaseDraftAttachments?(attachments: readonly unknown[]): void;
@@ -184,6 +185,7 @@ export function bindCancelledQueuedPromptConvergence(
       attachmentIds,
       mode,
       signal,
+      accept,
     ) {
       const sessionId =
         typeof session.sessionId === 'string' ? session.sessionId : undefined;
@@ -282,6 +284,7 @@ export function bindCancelledQueuedPromptConvergence(
           attachmentIds,
           mode,
           signal,
+          accept,
         );
         if (
           track &&

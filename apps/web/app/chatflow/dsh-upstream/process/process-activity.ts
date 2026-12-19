@@ -1,11 +1,11 @@
 /** Tool-category and live-detail interpretation owned by Chat grouping. */
 import type { ToolArgs } from '@deepseek-ai/dsh-client-ui-conversation/client'
-import type { ProcessActivity, ProcessActivitySummary } from '@deepseek-ai/dsh-client-ui-chat/client'
+import type { ProcessActivity, ProcessActivitySummary, RunningProcessActivity } from '@deepseek-ai/dsh-client-ui-chat/client'
 import type { ChatNode } from '@deepseek-ai/dsh-client-ui-chat/client'
 import { isRunningTool } from './tool-state'
 import type { ToolCallBlock } from '@deepseek-ai/dsh-client-ui-chat/client'
 
-function activity(name: string): ProcessActivity {
+function activity(name: string): RunningProcessActivity {
   if (name === 'read') return 'read'
   if (name === 'read_image') return 'readImage'
   if (name === 'grep' || name === 'glob' || name.endsWith('_inspect')) return 'search'
@@ -128,7 +128,7 @@ function liveToolDetail(name: string, args: ToolArgs): string {
 export function processActivity(nodes: readonly ChatNode[]): ProcessActivitySummary {
   const counts = new Map<ProcessActivity, number>()
   const seen = new Set<string>()
-  let running: ProcessActivity | undefined
+  let running: RunningProcessActivity | undefined
   let runningDetail = ''
   let runningTime = -Infinity
   let preparing: boolean | undefined

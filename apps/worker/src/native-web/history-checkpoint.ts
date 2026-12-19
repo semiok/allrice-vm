@@ -1,7 +1,7 @@
+import { validateSessionLog } from '@deepseek-ai/dsh-session-store';
 import { addAbortListener } from 'node:events';
 import { z } from 'zod';
 import {
-  Session,
   SessionId,
   SessionLogOffset,
   type SessionEvent,
@@ -93,12 +93,11 @@ function decodeCut(text: string): NativeHistoryCut {
       // Native restoration may append an in-memory end-seed/resume marker to
       // its detached log. Use it ONLY for validation: never return that log or
       // a derived projection as the observed source prefix.
-      Session.fromRestore(
-        SessionId(row.meta.id),
-        row.events as SessionEvent[],
+      validateSessionLog(
         row.meta as unknown as SessionHeader,
+        row.events as SessionEvent[],
         SessionLogOffset(row.inheritedEventCount),
-        'detached',
+        undefined,
         currentSessionMessageProjections,
       );
       if (

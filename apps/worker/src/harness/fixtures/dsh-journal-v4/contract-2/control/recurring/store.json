@@ -1,0 +1,179 @@
+{
+  "controls": [
+    {
+      "kind": "recurring",
+      "partitionId": "allrice-recurring-v1",
+      "controlId": "01217960-72df-48d6-9bfe-687176c1b401",
+      "organizationId": "51591bf3-8478-4827-8821-583e0e598b83",
+      "workspaceId": "070b3d3c-206d-455d-ad4e-a324a9fbda3d",
+      "ownerId": "220c8714-313e-4b78-828f-715e501ef7bc",
+      "automationId": "f791077c-af91-4637-b502-c724663b588a",
+      "revision": 1,
+      "controlSessionId": "recurring-b7885c2d-96cb-49c6-a70f-94327be69f10",
+      "rule": {
+        "kind": "every",
+        "seconds": 60
+      },
+      "appliedRevision": 1,
+      "appliedRule": {
+        "kind": "every",
+        "seconds": 60
+      },
+      "sessionState": "ready",
+      "nativeTaskId": "schedule-c9d5b1d7-9181-4cce-a4ec-cc8a1bb9b499",
+      "taskDeleted": false,
+      "command": {
+        "id": "e38c9344-4082-499d-8698-423849d8d4e4",
+        "kind": "create",
+        "status": "confirmed"
+      },
+      "dispatch": {
+        "employeeAssignmentId": "2c9296e7-a890-410c-bfc4-5d0c9aca9f84",
+        "employeeInstanceId": "2c9296e7-a890-410c-bfc4-5d0c9aca9f84",
+        "businessSessionId": "ce920218-e983-4843-9f1d-1b49c916157c"
+      }
+    },
+    {
+      "kind": "recurring",
+      "partitionId": "allrice-recurring-v1",
+      "controlId": "0da460db-29a8-4947-8b20-b34a4fb94c13",
+      "organizationId": "51591bf3-8478-4827-8821-583e0e598b83",
+      "workspaceId": "070b3d3c-206d-455d-ad4e-a324a9fbda3d",
+      "ownerId": "220c8714-313e-4b78-828f-715e501ef7bc",
+      "automationId": "e7750ac6-fd54-4d28-af88-57def4678cc1",
+      "revision": 1,
+      "controlSessionId": "recurring-d62a93df-e8e0-42a5-9cc0-c26ed73f6277",
+      "rule": {
+        "kind": "daily",
+        "time": "11:24:38",
+        "timezone": "Asia/Shanghai"
+      },
+      "appliedRevision": 1,
+      "appliedRule": {
+        "kind": "daily",
+        "time": "11:24:38",
+        "timezone": "Asia/Shanghai"
+      },
+      "sessionState": "ready",
+      "nativeTaskId": "schedule-077b7974-c103-4fe7-8397-7929ea7c0b6a",
+      "taskDeleted": false,
+      "command": {
+        "id": "eeb05b33-af1a-43a6-a947-32eba654bd05",
+        "kind": "create",
+        "status": "confirmed"
+      },
+      "dispatch": {
+        "employeeAssignmentId": "2c9296e7-a890-410c-bfc4-5d0c9aca9f84",
+        "employeeInstanceId": "2c9296e7-a890-410c-bfc4-5d0c9aca9f84",
+        "businessSessionId": "ce920218-e983-4843-9f1d-1b49c916157c"
+      }
+    }
+  ],
+  "tasks": {
+    "schedule-c9d5b1d7-9181-4cce-a4ec-cc8a1bb9b499": {
+      "sessionId": "recurring-b7885c2d-96cb-49c6-a70f-94327be69f10",
+      "record": {
+        "id": "schedule-c9d5b1d7-9181-4cce-a4ec-cc8a1bb9b499",
+        "kind": "every",
+        "title": "AllRice once control",
+        "prompt": "Synthetic schedule control only. Never execute business work.",
+        "everySeconds": 60,
+        "scheduledAt": "2026-12-19T03:25:28.647Z"
+      },
+      "status": "active",
+      "createdAt": "2026-12-19T03:23:28.647Z",
+      "updatedAt": "2026-12-19T03:24:28.676Z",
+      "lastDelivery": {
+        "scheduledAt": "2026-12-19T03:24:28.647Z",
+        "deliveredAt": "2026-12-19T03:24:28.676Z",
+        "messageId": "b0c09983-df71-4d49-bc4e-372906e52909"
+      },
+      "deliveryHistory": {
+        "records": [
+          {
+            "scheduledAt": "2026-12-19T03:24:28.647Z",
+            "deliveredAt": "2026-12-19T03:24:28.676Z",
+            "messageId": "b0c09983-df71-4d49-bc4e-372906e52909",
+            "prompt": "Synthetic schedule control only. Never execute business work."
+          }
+        ],
+        "earlierRecordsUnavailable": false,
+        "earlierRecordsPruned": false
+      }
+    },
+    "schedule-077b7974-c103-4fe7-8397-7929ea7c0b6a": {
+      "sessionId": "recurring-d62a93df-e8e0-42a5-9cc0-c26ed73f6277",
+      "record": {
+        "id": "schedule-077b7974-c103-4fe7-8397-7929ea7c0b6a",
+        "kind": "daily",
+        "title": "AllRice once control",
+        "prompt": "Synthetic schedule control only. Never execute business work.",
+        "time": "11:24:38.000",
+        "timeZone": "Asia/Shanghai",
+        "scheduledAt": "2026-12-20T03:24:38.000Z"
+      },
+      "status": "active",
+      "createdAt": "2026-12-19T03:23:28.687Z",
+      "updatedAt": "2026-12-19T03:24:38.030Z",
+      "lastDelivery": {
+        "scheduledAt": "2026-12-19T03:24:38.000Z",
+        "deliveredAt": "2026-12-19T03:24:38.030Z",
+        "messageId": "00be933c-02d6-4672-a913-1db6127a5acb"
+      },
+      "deliveryHistory": {
+        "records": [
+          {
+            "scheduledAt": "2026-12-19T03:24:38.000Z",
+            "deliveredAt": "2026-12-19T03:24:38.030Z",
+            "messageId": "00be933c-02d6-4672-a913-1db6127a5acb",
+            "prompt": "Synthetic schedule control only. Never execute business work."
+          }
+        ],
+        "earlierRecordsUnavailable": false,
+        "earlierRecordsPruned": false
+      }
+    }
+  },
+  "workspace": {
+    "global": {
+      "initialized": true,
+      "workspaceIds": [],
+      "pinnedSessionIds": [],
+      "archivedSessionIds": []
+    },
+    "tables": {
+      "workspaces": {}
+    },
+    "revision": 1,
+    "unitVersion": 2
+  },
+  "revisions": {
+    "e7750ac6-fd54-4d28-af88-57def4678cc1": [
+      {
+        "name": "daily",
+        "rule": {
+          "kind": "daily",
+          "time": "11:24:38",
+          "timezone": "Asia/Shanghai"
+        },
+        "prompt": "Control corpus daily; no model runs.",
+        "revision": 1,
+        "acceptedAt": "2026-12-19T03:23:28.291Z",
+        "reservationDigest": "sha256:bc38cf01fd51165170d570cb9f802d518e2139e7dc63724f7e154fcf31896f8e"
+      }
+    ],
+    "f791077c-af91-4637-b502-c724663b588a": [
+      {
+        "name": "every minute",
+        "rule": {
+          "kind": "every",
+          "seconds": 60
+        },
+        "prompt": "Control corpus every minute; no model runs.",
+        "revision": 1,
+        "acceptedAt": "2026-12-19T03:23:28.247Z",
+        "reservationDigest": "sha256:8bb4146c90524a91c7207e0846cec662716363df37dd6386d693515a5c47715e"
+      }
+    ]
+  }
+}

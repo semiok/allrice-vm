@@ -18,6 +18,7 @@ import {
   AttachmentId,
   ImageVariantId,
   type ImageAttachmentRef,
+  type ImageRequestTarget,
 } from '@deepseek-ai/dsh-attachment';
 import {
   closeServer,
@@ -1082,7 +1083,7 @@ it('refreshes an expired managed Codex grant and meters an image-capable SSE req
     async (
       binding: typeof selected,
       ref: ImageAttachmentRef,
-      target: { width: number; height: number; maxBytes: number } | null,
+      target: ImageRequestTarget | null,
       signal: AbortSignal,
     ) => {
       expect(binding.vm).toEqual(selected.vm);

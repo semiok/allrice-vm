@@ -34,7 +34,7 @@ const suite =
     : describe.skip;
 
 suite(
-  'MET-309 fixed recurring and calendar batches through real V1 and RC.4 Hosts',
+  'MET-309 fixed recurring and calendar batches through the installed Host and SQL',
   () => {
     let f: Awaited<ReturnType<typeof createP27CodexWorkerFixture>>;
     let stateRoot: string;
@@ -90,7 +90,7 @@ suite(
         allowCiDatabase: true,
         personalProfile: 'writable',
       });
-      rc = await scheduleV2Rehearsal(true);
+      rc = scheduleV2Rehearsal();
       stateRoot = await realpath(
         await mkdtemp(join(tmpdir(), 'allrice-recurring-v2-')),
       );
@@ -286,7 +286,10 @@ suite(
         await host.controller.tick();
         for (const { id, before, updated } of fixed) {
           const changed = await fixedState(id);
-          expect(versions.get(before.control.controlSessionId)).toEqual([null]);
+          const prior = rc.codec.decodeControlTask(before.task);
+          expect(versions.get(before.control.controlSessionId)).toEqual([
+            prior.updatedAt ?? null,
+          ]);
           expect(changed.control).toMatchObject({
             nativeTaskId: before.control.nativeTaskId,
             controlSessionId: before.control.controlSessionId,
@@ -332,7 +335,7 @@ suite(
         stale = false;
         await host.controller.tick();
         expect(versions.get(every.before.control.controlSessionId)).toEqual([
-          null,
+          rc.codec.decodeControlTask(every.before.task).updatedAt ?? null,
           expected,
           expected,
         ]);

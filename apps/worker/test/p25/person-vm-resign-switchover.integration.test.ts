@@ -54,6 +54,10 @@ import { nativeRootDigest } from '../../../../packages/database/src/conversation
 import { readDEntryNativeRetentionManifest } from '../../../../packages/database/src/d-entry-native-root.ts';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import {
+  readNativeJournalContractHighWater,
+  recordNativeJournalContract,
+} from '../../../../packages/database/src/native-journal-contract-store.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
 import {
   authenticateSession,
@@ -1449,8 +1453,12 @@ for (const lane of ['legacy', 'account'] as const) {
           };
           await applyPersonVmReleaseResign(primary, fence);
           const beforeRefusal = await inspectSeal();
-          await sql`update allrice_runtime_metadata set value = jsonb_set(value, '{highWater}', '2')
-            where key='dsh-journal-contract'`;
+          expect(await readNativeJournalContractHighWater(sql)).toMatchObject({
+            highWater: 1,
+          });
+          await expect(
+            recordNativeJournalContract({ current: 2, readsFrom: 1 }, sql),
+          ).resolves.toMatchObject({ highWater: 2 });
           await expect(rollbackPersonVmReleaseResign(fence)).rejects.toThrow(
             'DSH_NATIVE_JOURNAL_CONTRACT_AHEAD',
           );
@@ -1463,7 +1471,15 @@ for (const lane of ['legacy', 'account'] as const) {
         vi.restoreAllMocks();
         try {
           const cleanup = AbortSignal.timeout(30_000);
-          if (nativeMayBeRunning) await run(['stop', sandbox], cleanup);
+          if (nativeMayBeRunning)
+            await run(['stop', sandbox], cleanup).catch((error: unknown) => {
+              if (
+                !(error instanceof Error) ||
+                !('stderr' in error) ||
+                error.stderr !== 'error: sandbox not found: ' + sandbox + '\n'
+              )
+                throw error;
+            });
           await disks.detach(disk, cleanup);
           await disks.verifyOffline(disk, cleanup);
           expect(

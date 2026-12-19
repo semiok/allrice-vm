@@ -55,6 +55,7 @@ const input = z.discriminatedUnion('type', [
     type: z.literal('write'),
     sequence: z.int().positive(),
     data: z.string().refine((data) => Buffer.byteLength(data) <= 64 * 1024),
+    typed: z.boolean().optional(),
   }),
   z.strictObject({
     type: z.literal('resize'),

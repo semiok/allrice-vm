@@ -1,3 +1,4 @@
+import { inspectNativeSession } from '../native-session-observation.js';
 import type {} from '@allrice/d-entry-principal/host';
 import { accountGuestReadTransportFailed } from './guest-control.js';
 import { accountEmployeeToolUnavailable } from './native-proof.js';
@@ -15,6 +16,7 @@ import type {
 import {
   coversStoredSkill,
   emptyScheduleListArguments,
+  isScheduleContentUpdate,
   isPrincipalSkill,
   nativeScheduleView,
   needsLiveSkillProof,
@@ -25,6 +27,7 @@ import {
   scheduleContentFields,
   skillContentDigest as digest,
   skillHistorySource,
+  skillScheduleCatalogDigest,
   type AppendSkillHistory,
   type SkillInputAdmission,
   type SkillLoadProof,
@@ -108,7 +111,10 @@ export function installSkillLoadGuard(
           version: 1,
           phase: 'catalog',
           callId: exec.callId,
-          digest: digest(result.content),
+          digest:
+            exec.name === 'schedule_list' || exec.name === 'schedule_edit'
+              ? skillScheduleCatalogDigest(session.id, result.content)
+              : digest(result.content),
           ...(replaySafe && { replaySession: session.id }),
         });
         return;
@@ -170,16 +176,22 @@ export function installSkillLoadGuard(
       assistantId: string | undefined,
       value: ToolExecutionSuccess['value'],
     ) {
+      const page =
+        exec.name === 'schedule_list' &&
+        value &&
+        typeof value === 'object' &&
+        !Array.isArray(value) &&
+        'items' in value &&
+        Array.isArray(value.items)
+          ? { result: value, items: value.items }
+          : undefined;
+      const rows = page?.items ?? (Array.isArray(value) ? value : undefined);
       let replaySafe =
         exec.name === 'schedule_list' &&
         emptyScheduleListArguments(exec.arguments) &&
-        Array.isArray(value) &&
-        value.every(nativeScheduleView);
-      if (
-        !(Array.isArray(value)
-          ? value.some(nativeScheduleView)
-          : nativeScheduleView(value))
-      ) {
+        rows !== undefined &&
+        rows.every(nativeScheduleView);
+      if (!(rows ? rows.some(nativeScheduleView) : nativeScheduleView(value))) {
         projectedCatalogs.set(exec, replaySafe);
         return value;
       }
@@ -200,7 +212,7 @@ export function installSkillLoadGuard(
         for (const field of scheduleContentFields) {
           if (
             assistantId &&
-            exec.name === 'schedule_update' &&
+            isScheduleContentUpdate(exec.name, args) &&
             args?.id === view.id &&
             scheduleArgumentMatches(args?.[field], view[field])
           )
@@ -214,9 +226,11 @@ export function installSkillLoadGuard(
         }
         return safe;
       }
-      const projected = Array.isArray(value)
-        ? value.map(project)
-        : project(value);
+      const projected = page
+        ? { ...page.result, items: page.items.map(project) }
+        : rows
+          ? rows.map(project)
+          : project(value);
       projectedCatalogs.set(exec, replaySafe);
       return projected;
     },
@@ -262,8 +276,7 @@ export function installSkillLoadGuard(
               (async () => {
                 const events =
                   ctx.get('agents')?.get(parent)?.session.snapshotEvents() ??
-                  (await ctx.get('sessionController')?.inspect(parent, signal))
-                    ?.events;
+                  (await inspectNativeSession(ctx, parent, signal))?.events;
                 return events ? readSkillHistory(events, parent) : undefined;
               })().catch(() => {
                 signal.throwIfAborted();
@@ -338,7 +351,7 @@ export function installSkillLoadGuard(
       const session = agent?.session;
       const inspected = session
         ? undefined
-        : await ctx.get('sessionController')?.inspect(id, signal);
+        : await inspectNativeSession(ctx, id, signal);
       const events = session?.snapshotEvents() ?? inspected?.events;
       if (!events) throw Error('Native skill history is unavailable');
       const origin = (session?.header ?? inspected?.meta)?.origin;

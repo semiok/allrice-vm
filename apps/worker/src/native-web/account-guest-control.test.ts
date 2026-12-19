@@ -1,3 +1,4 @@
+import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 import { nativeDispatchInboxOutcome } from './account-capabilities/native-proof.js';
 import { getEventListeners, once } from 'node:events';
 import { randomUUID } from 'node:crypto';
@@ -21,21 +22,24 @@ import SessionController from '@deepseek-ai/dsh-api-session-controller';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import { GatewayLlmAdapter } from '@allrice/model-gateway';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime, { type ToolExecutionInput } from '@deepseek-ai/dsh-tools';
+import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import LlmRuntime, {
   createAssistantMessage,
   createUserMessage,
+  ReasoningEffortId,
   type GenerateOptions,
 } from '@deepseek-ai/dsh-llm';
+import { SessionStore } from '@deepseek-ai/dsh-session-store';
 import {
   SessionId,
   SessionLogOffset,
   SessionSeq,
-  SessionStore,
 } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -275,9 +279,11 @@ it.for(modelSyncOutcomes)('joins a lost %s model ACK', async (expected) => {
   try {
     await ctx.plugin(AgentRegistry);
     await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
     let guarded!: ReturnType<typeof installAccountModelWriteFence>;
@@ -317,7 +323,7 @@ it.for(modelSyncOutcomes)('joins a lost %s model ACK', async (expected) => {
     const selected = {
       provider: 'openai-codex',
       model: 'fixture',
-      reasoningEffort: 'high',
+      reasoningEffort: ReasoningEffortId('high'),
     } as const;
     receipts.prepare(agent, binding, operation);
     const siblingFinished = vi.fn();
@@ -447,7 +453,7 @@ it.each([false, true])(
     const selection = {
       provider: 'openai-codex',
       model: 'gpt-6.2-sol',
-      reasoningEffort: 'high',
+      reasoningEffort: ReasoningEffortId('high'),
     } as const;
     const expired = Error('login expired');
     let loginCurrent = true;
@@ -462,9 +468,11 @@ it.each([false, true])(
     try {
       await ctx.plugin(AgentRegistry);
       await ctx.plugin(SessionStore);
-      await ctx.plugin(SessionProjectionRegistry);
+      await ctx.plugin(SessionData).await();
+      await ctx.plugin(SessionProjectionRegistry).await();
       await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(ToolRuntime, {}).await();
+      await ctx.plugin(NativeTools).await();
       await ctx.plugin(LlmRuntime);
       await ctx.plugin(AgentLoop, {});
       const sessions = ctx.sessions;
@@ -639,9 +647,11 @@ it('mounts the production Guest and resolves both turn hooks over HTTP', async (
     // Supply native services at the Cordis boundary. The staged Guest and
     // its terminal guard, tool plugins and HTTP readers run unmodified.
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     vi.spyOn(ctx.sessionProjections, 'stateOf').mockReturnValue(
       binding.preset.agentPreset,
     );
@@ -856,9 +866,11 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     ) as typeof ProductionGuest;
 
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     const services = {
       workspaceRegistry: { list: () => [] },
       agentPresets: {
@@ -985,7 +997,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     // Forced direct invocation is denied on both root and child without touching userQuestions.
     for (const target of [agent, child]) {
       expect(
-        await ctx.tools.execute({
+        await executeNativeTool(ctx.tools, {
           name: 'ask_user_question',
           arguments: { questions: [{ id: 'q1', question: 'Proceed?' }] },
           callId: 'direct-ask' as ToolExecutionInput['callId'],
@@ -997,7 +1009,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
         error: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
       });
       expect(
-        await ctx.tools.execute({
+        await executeNativeTool(ctx.tools, {
           name: 'exit_plan_mode',
           arguments: { plan: '# Plan\n- step 1' },
           callId: 'direct-plan' as ToolExecutionInput['callId'],
@@ -1028,7 +1040,7 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     );
     expect(proveResponse.status).toBe(200);
     await expect(proveResponse.json()).resolves.toMatchObject({
-      value: { toolPrompt: 'account-employee-tool-prompt-v23' },
+      value: { toolPrompt: 'account-employee-tool-prompt-v24' },
     });
   } finally {
     await ctx.fiber.dispose();
@@ -1849,9 +1861,11 @@ async function verifyNativeRemoval(source: 'prompt' | 'delegation') {
     await ctx.plugin(AgentRegistry);
     await ctx.plugin(JsonlPersistence, { root: path, compression: 'none' });
     await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     await ctx.plugin(LlmRuntime);
     await ctx.plugin(AgentLoop, {});
     ctx.llm.registerAdapter(
@@ -1903,7 +1917,6 @@ async function verifyNativeRemoval(source: 'prompt' | 'delegation') {
       retirePrompt() {},
     } as unknown as Context['fileUploads']);
     const controller = new SessionController(successor, {
-      nativeOpen: false,
       listWorkSliceMs: 16,
     });
     expect(agent.inbox.nextTurn.map(({ id }) => id)).toEqual([retained.id]);
@@ -2737,9 +2750,11 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
       { ...completed, seq: SessionSeq(4) },
     ];
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     const services = {
       workspaceRegistry: { list: () => [] },
       agentPresets: { composedPreset: () => 'fixture' },
@@ -3045,9 +3060,11 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
     ) as typeof ProductionGuest;
 
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     vi.spyOn(ctx.sessionProjections, 'stateOf').mockReturnValue(
       binding.preset.agentPreset,
     );
@@ -3266,7 +3283,7 @@ it('bypasses non-projection vocational refresh on delegation-fenced teamReturnTo
 
       // Execution guard still blocks vocational tool execution during teamReturnToLead.
       expect(
-        await ctx.tools.execute({
+        await executeNativeTool(ctx.tools, {
           name: vocationalToolName,
           arguments: { symbol: 'AAPL' },
           callId: 'blocked-return-vocational' as ToolExecutionInput['callId'],
@@ -3447,6 +3464,11 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
   let steerFallsIntoNextTurn = false;
   let imageSupported = true;
   let stagedReceipts = new Set<string>(['receipt-ok']);
+  const fileRef = {
+    attachmentId: 'sha256:' + 'a'.repeat(64),
+    name: 'doc.pdf',
+    bytes: 128,
+  };
   const nextStep: Array<{ id: string; source: unknown }> = [];
   const nextTurn: Array<{ id: string; source: unknown }> = [];
   const events: SessionEvent[] = [
@@ -3483,6 +3505,7 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
       return currentStatus;
     },
     options: { preset: binding.preset.agentPreset },
+    model: { current: () => ({ provider: 'openai-codex', model: 'gpt-5' }) },
     session,
     inbox: {
       nextStep,
@@ -3553,20 +3576,11 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
     ) as typeof ProductionGuest;
 
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SessionProjectionRegistry);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
     await ctx.plugin(SkillRegistry, {});
-    await ctx.plugin(ToolRuntime, {});
-    vi.spyOn(ctx.sessionProjections, 'snapshot').mockImplementation(
-      () =>
-        ({
-          values: {
-            modelSelection: {
-              next: { provider: 'openai-codex', model: 'gpt-5' },
-              lastUsed: { provider: 'openai-codex', model: 'gpt-5' },
-            },
-          },
-        }) as never,
-    );
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
     vi.spyOn(ctx.sessionProjections, 'stateOf').mockImplementation(((
       _session: unknown,
       key: string,
@@ -3595,12 +3609,13 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
       workspaceRegistry: { archivedSessionIds: [], list: () => [] },
       attachments: {
         publish() {},
+        imageLimits: { mediaTypes: ['image/png'] },
         admitPromptContent: async (parts: unknown[]) => parts,
       },
       fileUploads: {
         resolve: (_agent: unknown, receipt: string) =>
           stagedReceipts.has(receipt)
-            ? { attachmentId: `att-${receipt}`, name: 'doc.pdf', bytes: 128 }
+            ? { type: 'file', attachment: fileRef }
             : undefined,
         bindPrompt: () => ({
           commit() {},
@@ -3681,6 +3696,10 @@ it('steers a queued prompt into nextStep synchronously, cleans up abort-race nex
     });
     expect(nextStep).toHaveLength(1);
     expect(nextStep[0]).toMatchObject({
+      content: [
+        { type: 'text', text: '先跳过第二章' },
+        { type: 'file', attachment: fileRef },
+      ],
       source: {
         principal: { scopeId: scope1, steerTargetMessageId: rootOccurrence.id },
       },

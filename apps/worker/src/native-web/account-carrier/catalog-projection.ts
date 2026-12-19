@@ -1,5 +1,8 @@
+import type {} from '@deepseek-ai/dsh-token-meter';
 import {
   dEntryModelProjectionKeys,
+  dEntryProjectionChanges,
+  isDEntryHostReadingEndpoint,
   type DEntryAccountDirectory,
 } from '@allrice/contracts';
 import { type DEntryAccountPublicationSource } from '@allrice/database';
@@ -33,15 +36,22 @@ const sessionEvents = new Set([
 ]);
 export const nativeStatusArgs = z.tuple([z.string().min(1), z.boolean()]);
 export const nativeRemovalArgs = z.tuple([z.string().min(1)]);
-export const nativeSettledTimingFrame = z.object({
-  type: z.literal('projection'),
-  key: z.literal('subagentTiming'),
-  value: z.object({
-    active: z.undefined().optional(),
-    lastTurnCompleted: z.boolean(),
-  }),
-  seq: z.int().nonnegative(),
+const settledTiming = z.object({
+  active: z.undefined().optional(),
+  lastTurnCompleted: z.boolean(),
 });
+export const nativeSettledTimingFrame = z
+  .object({
+    type: z.literal('projection'),
+    changes: dEntryProjectionChanges,
+    seq: z.int().nonnegative(),
+  })
+  .refine(({ changes }) =>
+    changes.some(
+      ({ key, val }) =>
+        key === 'subagentTiming' && settledTiming.safeParse(val).success,
+    ),
+  );
 
 export const nativeSessionList =
   TYPERT_REMOTE.methods['session/list'].result.create();
@@ -247,15 +257,14 @@ export function projectAccountJobRows(
   });
 }
 
-export function catalogProjectionValues<T extends Record<string, JsonValue>>(
-  values: T,
-) {
+export function catalogProjectionValues<T extends object>(values: T) {
   // A catalog can span multiple roots. The exact session's follow and
   // projection entry points carry the source proof for model-derived values.
   if (!dEntryModelProjectionKeys.some((key) => Object.hasOwn(values, key)))
     return values;
   const catalog = { ...values };
-  for (const key of dEntryModelProjectionKeys) delete catalog[key];
+  for (const key of dEntryModelProjectionKeys)
+    Reflect.deleteProperty(catalog, key);
   return catalog;
 }
 
@@ -358,10 +367,19 @@ export function projectAccountCatalog(
         return undefined;
       // For managed roots the Worker supplies the current choice. Keep
       // lastUsed and the native sequence for historical display.
-      return frame.key === 'modelSelection' &&
-        usesManagedModel?.(frame.sessionId)
-        ? { ...frame, value: managedNext(frame.value) }
-        : frame;
+      const changes = dEntryProjectionChanges.parse(frame.changes);
+      return {
+        ...frame,
+        changes: changes.map(({ key, val }) => ({
+          key,
+          val:
+            key === 'modelSelection' &&
+            val !== null &&
+            usesManagedModel?.(frame.sessionId as string)
+              ? managedNext(val)
+              : val,
+        })),
+      };
     }
     if (frame.type !== 'baseline') throw denied();
     const { projections } = jsonObject.parse(frame.value);
@@ -453,11 +471,13 @@ export function projectAccountCatalog(
       const grant = jsonObject.parse(raw);
       if (!allowed(grant.resource)) return undefined;
       if (!Array.isArray(grant.actions)) return grant;
-      // Account A1 does not expose session/fork; strip it from remoteAccess
-      // snapshots so native fork buttons stay aligned with the backend allowlist.
+      // Align the advertised grant with the account's native gateway.
       return {
         ...grant,
-        actions: grant.actions.filter((action) => action !== 'session/fork'),
+        actions: grant.actions.filter(
+          (action) =>
+            action !== 'session/fork' && !isDEntryHostReadingEndpoint(action),
+        ),
       };
     };
     if (frame.type === 'baseline' && frame.owner === false)

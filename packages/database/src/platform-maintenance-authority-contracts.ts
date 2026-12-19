@@ -94,7 +94,7 @@ export const MaintenanceDiagnosisProofSchema = z
     producerManifestDigest: ChecksumSchema,
     producerArtifactDigest: ChecksumSchema,
     producerBootId: UuidSchema,
-    producerNodeVersion: z.string().regex(/^v22\.\d+\.\d+$/),
+    producerNodeVersion: z.string().regex(/^(?:v22\.\d+\.\d+|v24\.22\.3)$/),
     producerRuntimeGraphDigest: ChecksumSchema,
     sourceMapping: MaintenanceSourceMappingSchema,
     sourceMappingDigest: ChecksumSchema,

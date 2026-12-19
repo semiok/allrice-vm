@@ -35,7 +35,7 @@
 # written to <result.md>, everything it changed to <result>.patch.
 set -euo pipefail
 BIN=$(cd "$(dirname "$0")" && pwd -P); . "$BIN/lib.sh"
-export PATH="$HOME/.local/opt/node-22.23.2/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+export PATH="$HOME/.local/opt/node-24.22.3/bin:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
 HOST=${M5_TEST_HOST:-m5} REPO=${M5_TEST_REPO:-$HOME/allrice40-repo} LOGS=$HOME/allrice40-dev/qa/m5-test
 REPOSITORY=semiok/allrice-vm REPOSITORY_ID=1469490636
 # Keep the existing namespace: old installed callers must see new callers' live leases.

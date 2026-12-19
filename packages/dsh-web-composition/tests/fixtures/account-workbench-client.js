@@ -13,6 +13,7 @@ window.__ModuleLoader__.load({
       'connection',
       'conversation',
       'remote',
+      'remote.models',
       'remote.session',
     ],
     apply(ctx) {
@@ -63,6 +64,55 @@ window.__ModuleLoader__.load({
               ?.root.target.threadId,
             panels: !!ctx.get('allriceEmployeePanels'),
           }),
+          inspectSidebar(threadId, nativeId) {
+            const { ids, byId } = ctx.sessions.list.getSnapshot();
+            const item = byId[nativeId];
+            const row = sidebar
+              .getSnapshot()
+              ?.tree.sessions.find(({ id }) => id === threadId);
+            const binding = ctx.sessions.binding(nativeId);
+            const input =
+              binding &&
+              ctx.conversation.input.for(binding.ctx).state.getSnapshot();
+            const schedule = ctx.slots
+              .entriesOfSlot('sidebar.session.row.leading')
+              .find(({ options }) => options.id === 'schedule-mark')
+              ?.inject?.()
+              ?.hooks?.catalog?.getSnapshot();
+            return {
+              listed: ids.includes(nativeId),
+              native: item && {
+                blank: item.blank,
+                running: item.running,
+                projectedBlank:
+                  item.projectionValues?.sessionListMetadata?.blank,
+                turnOutline: item.projectionValues?.turnOutline?.length,
+              },
+              row: row && {
+                blank: row.blank,
+                running: row.running,
+                pendingInteraction: row.pendingInteraction,
+                awaitingFirstPrompt: row.awaitingFirstPrompt,
+                nativeTask: row.nativeTask?.state,
+                activeRuns: row.activeRunIds?.length,
+              },
+              draft: input && {
+                phase: input.phase,
+                draftLength: input.draft.length,
+                occurrences: input.occurrences.length,
+                attachments: input.attachmentIds.length,
+                queued: input.queue.length,
+              },
+              schedule: schedule && {
+                status: schedule.status,
+                settled: schedule.settled,
+              },
+              authorizedCatalog: !!Reflect.get(
+                document,
+                Symbol.for('allrice.d-entry.schedule-directory'),
+              )?.catalog,
+            };
+          },
           generation: () => ctx.connection.generation.getSnapshot()?.id ?? null,
           refreshSessions: () => ctx.sessions.refresh(),
           setTheme: (mode) => ctx.theme.setTheme(mode),
@@ -112,7 +162,7 @@ window.__ModuleLoader__.load({
             ctx.layout.beginNavigation();
           },
           async readModelCatalog() {
-            const reply = await ctx.remote.session.modelCatalog();
+            const reply = await ctx.remote.models.catalog();
             return reply.ok;
           },
           get replacementNavigationAborted() {

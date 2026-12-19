@@ -5922,10 +5922,9 @@ suite(
                           scopeId,
                           value: {
                             type: 'projection',
-                            key: 'title',
                             seq: 1,
                             sessionId,
-                            value: title,
+                            changes: [{ key: 'title', val: title }],
                           },
                         };
                     },
@@ -6371,10 +6370,9 @@ suite(
               },
               {
                 type: 'projection',
-                key: 'title',
                 sessionId: root.nativeSessionId,
                 seq: 1,
-                value: title,
+                changes: [{ key: 'title', val: title }],
               },
             ]),
           );

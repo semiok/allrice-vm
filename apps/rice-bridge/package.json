@@ -30,9 +30,9 @@
     "chokidar": "4.0.3",
     "@allrice/project-runtime": "workspace:*",
     "@allrice/file-archives": "workspace:*",
-    "@deepseek-ai/cordis": "4.0.5",
-    "@deepseek-ai/dsh-api-terminal-controller": "0.2.1-rc.2",
-    "@deepseek-ai/dsh-subprocess-local": "0.2.1-rc.2"
+    "@deepseek-ai/cordis": "4.2.1",
+    "@deepseek-ai/dsh-api-terminal-controller": "0.3.0-rc.4",
+    "@deepseek-ai/dsh-subprocess-local": "0.3.0-rc.4"
   },
   "devDependencies": {
     "@types/ws": "8.18.1",

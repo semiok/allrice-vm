@@ -85,7 +85,7 @@ function loaderFixture() {
       packages: names.map((name) => ({
         path: 'packages/' + name,
         name: '@deepseek-ai/' + name,
-        version: name === 'cordis' ? '4.0.5' : '0.2.1-rc.2',
+        version: name === 'cordis' ? '4.2.1' : '0.2.1-rc.2',
         files: 1,
         bytes: 1,
         checksum: 'sha256:' + 'b'.repeat(64),
@@ -133,7 +133,10 @@ function v2LoaderFixture() {
   const mapping = {
     cordis: { specifier: '@deepseek-ai/cordis', anchor: 'factory' },
     llm: { specifier: '@deepseek-ai/dsh-llm', anchor: 'factory' },
-    sessions: { specifier: '@deepseek-ai/dsh-session', anchor: 'factory' },
+    sessions: {
+      specifier: '@deepseek-ai/dsh-session-store',
+      anchor: 'factory',
+    },
     projections: {
       specifier: '@deepseek-ai/dsh-session-projection',
       anchor: 'factory',

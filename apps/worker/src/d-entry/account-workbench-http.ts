@@ -2229,7 +2229,7 @@ export function createDEntryAccountWorkbenchHandlers(
             'publish' in guard &&
             Boolean(capture.owner) &&
             teamDelegation &&
-            (rpc.endpoint === 'session/page' ||
+            (rpc.endpoint === 'session/events' ||
               rpc.endpoint === 'session/attachment') &&
             capture.sources.length > 0 &&
             capture.sources.every((source) => source.a2WriteOpen === true);
@@ -2267,7 +2267,7 @@ export function createDEntryAccountWorkbenchHandlers(
             });
             if (capture.modelDisclosure) {
               if (
-                (rpc.endpoint !== 'session/page' &&
+                (rpc.endpoint !== 'session/events' &&
                   rpc.endpoint !== 'session/projections') ||
                 contentType !== 'application/json' ||
                 !reply.ok
@@ -2365,7 +2365,7 @@ export function createDEntryAccountWorkbenchHandlers(
               accountId,
               active,
               () => write(),
-              rpc.endpoint === 'officeToPdf/generation' ? [] : undefined,
+              rpc.endpoint === 'officeKit/generation' ? [] : undefined,
             );
           } else if (guard && 'publish' in guard)
             await guard.publish(write, active);

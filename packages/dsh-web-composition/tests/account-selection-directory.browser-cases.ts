@@ -243,7 +243,6 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           import.meta.url,
         ),
         {
-          expectedDshVersion: '0.2.1-rc.2',
           stockLayout: true,
           hostFixture: {
             source: new URL(

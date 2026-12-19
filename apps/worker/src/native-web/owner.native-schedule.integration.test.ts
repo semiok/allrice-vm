@@ -1,3 +1,9 @@
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+  scheduleFixtureRrule,
+} from '../../test/native-tool-call.fixture.js';
+import { createDetachedFixtureSession } from '../../test/native-session.fixture.js';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { copyFile, mkdir, readFile, rm } from 'node:fs/promises';
@@ -10,13 +16,17 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import {
+  createAssistantMessage,
+  createUserMessage,
+  ReasoningEffortId,
+  type UserMessage,
+} from '@deepseek-ai/dsh-llm';
 import ScheduleService from '@deepseek-ai/dsh-schedule';
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import ToolRuntime, { type ToolExecutionInput } from '@deepseek-ai/dsh-tools';
+import type { ToolExecutionInput } from '@deepseek-ai/dsh-tools';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { TYPERT_REMOTE as Schedule } from '@deepseek-ai/dsh-schedule/remote';
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { afterEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
@@ -69,11 +79,14 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     const ctx = new Context();
     cleanup.push(async () => ctx.fiber.dispose());
     const nativeSessionId = SessionId(randomUUID());
+    const otherSessionId = SessionId(randomUUID());
     const lifetime = new AbortController();
+    const session = await createDetachedFixtureSession(nativeSessionId);
+    const otherSession = await createDetachedFixtureSession(otherSessionId);
     const agent = {
       id: nativeSessionId,
       options: {},
-      session: { id: nativeSessionId, header: {} },
+      session,
       status: 'running',
     } as unknown as Agent;
     const scope = createScope(ctx, agent);
@@ -84,8 +97,21 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     const queued = deferredPromptFact<void>();
     const tasks = new Map<string, object>();
     let puts = 0;
+    const otherAgent = {
+      id: otherSessionId,
+      options: {},
+      status: 'idle',
+      session: otherSession,
+    } as unknown as Agent;
+    const otherScope = createScope(ctx, otherAgent);
+    Object.defineProperty(otherAgent, 'ctx', { value: otherScope.ctx });
+    cleanup.push(async () => otherScope.dispose());
+    const agents = new Map([
+      [nativeSessionId, agent],
+      [otherSessionId, otherAgent],
+    ]);
     ctx.provide('agents', {
-      get: (id: string) => (id === nativeSessionId ? agent : undefined),
+      get: (id: SessionId) => agents.get(id),
       withoutInitiator: (work: () => Promise<void>) => work(),
     } as unknown as Context['agents']);
     ctx.provide('sessions', {} as Context['sessions']);
@@ -104,6 +130,7 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
       open: async () => ({
         table: () => ({
           entries: () => tasks.entries(),
+          get: (key: string) => tasks.get(key),
           async put(key: string, value: object) {
             if (++puts === 1) {
               occupying.resolve();
@@ -115,14 +142,19 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
         async close() {},
       }),
     } as unknown as Context['storageDomain']);
-    await ctx.plugin(ScheduleService, {});
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(ScheduleService, {}).await();
+    await loadFixtureToolRuntime(ctx);
     const modules = await loadAccountEmployeeToolModules(import.meta.filename);
-    await ctx.plugin(modules.tools.get('@deepseek-ai/dsh-tool-schedule')!, {});
-    const mutations = ['schedule_create', 'schedule_update', 'schedule_delete'];
+    await ctx
+      .plugin(modules.tools.get('@deepseek-ai/dsh-tool-schedule')!, {})
+      .await();
+    const toolsAvailable = [
+      'schedule_create',
+      'schedule_edit',
+      'schedule_list',
+    ];
     const admitted = new Map(
-      mutations.map((name) => [name, ctx.tools.get(name)!]),
+      toolsAvailable.map((name) => [name, ctx.tools.get(name)!]),
     );
     const binding: DEntryEmployeeSessionBinding = {
       organizationId: randomUUID(),
@@ -141,7 +173,6 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
         employeeRevision: 1,
       },
     };
-    const messageId = randomUUID();
     const callId = randomUUID() as ToolExecutionInput['callId'];
     const inputSource =
       kind === 'goal'
@@ -152,15 +183,10 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
             round: liveGoal.roundsStarted,
           }
         : { kind };
-    const proof = {
-      ...inputSource,
-      ...(kind === 'goal' && { turn: 1, turnStart: 2 }),
-      messageId,
-      cursor: 3,
-    };
     let discarded = 0;
     installAccountEmployeeToolGuard(ctx, {
       admitted: () => admitted,
+      scheduleList: modules.scheduleList,
       delegationDepthOf: () => 0,
       current: new AsyncLocalStorage(),
       lifetime: lifetime.signal,
@@ -172,10 +198,7 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
         },
         async registerSchedule(id, _attempt, schedule) {
           expect(id).toBe(nativeSessionId);
-          expect(schedule).toEqual({
-            source: proof,
-            callCursor: 9,
-          });
+          expect(schedule).toEqual(writeProof);
           queued.resolve();
           return performance.now() + (kind === 'goal' ? 700 : 100);
         },
@@ -197,36 +220,78 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
       signal: lifetime.signal,
     });
     expect(tools.map(({ name }) => name)).toEqual(
-      expect.arrayContaining(mutations),
+      expect.arrayContaining(toolsAvailable),
     );
-    const record = (event: unknown) =>
-      ctx.emit(
-        scopeTarget(agent.session, agent),
-        'session/event',
-        agent.session,
-        event as SessionEvent,
-      );
-    record({ type: 'turn/start', seq: 2, data: { turn: 1 } });
-    record({
-      type: 'user/message',
-      seq: 3,
-      data: { id: messageId, source: inputSource },
-    });
-    record({ type: 'assistant/message', seq: 8, data: { turn: 1, step: 1 } });
-    record({
-      type: 'tool/call',
-      seq: 9,
-      data: { turn: 1, step: 1, name: 'schedule_create', callId },
-    });
     const request = {
       title: 'Earlier reminder',
       prompt: 'Earlier reminder',
-      after_seconds: 86_400,
+      rrule: scheduleFixtureRrule(Date.now() + 86_400_000),
+      target: 'this_session',
     };
-    const previous = ctx.schedule.create(nativeSessionId, request);
+    const argumentsJson = JSON.stringify({
+      ...request,
+      title: 'Expired reminder',
+    });
+    const call = {
+      name: 'schedule_create',
+      id: callId,
+      arguments: argumentsJson,
+    };
+    const message = createUserMessage({
+      content: [{ type: 'text', text: request.prompt }],
+      source: inputSource as UserMessage['source'],
+    });
+    const publish = (event: SessionEvent) => {
+      ctx.emit(scopeTarget(session, agent), 'session/event', session, event);
+      return event.seq;
+    };
+    const turnStart = publish(session.append('turn/start', { turn: 1 }));
+    publish(session.append('step/start', { turn: 1, step: 1 }));
+    const cursor = publish(
+      session.append('user/message', message, { surfaceOp: 'append' }),
+    );
+    publish(
+      session.append(
+        'assistant/message',
+        {
+          turn: 1,
+          step: 1,
+          message: createAssistantMessage({
+            content: [{ type: 'tool-call', ...call }],
+            source: { provider: 'fixture', model: 'fixture' },
+          }),
+          stream: [],
+        },
+        { surfaceOp: 'append' },
+      ),
+    );
+    const callCursor = publish(
+      session.append('tool/call', {
+        turn: 1,
+        step: 1,
+        name: call.name,
+        callId,
+        arguments: argumentsJson,
+      }),
+    );
+    const writeProof: AccountScheduleWrite = {
+      source: {
+        ...inputSource,
+        ...(inputSource.kind === 'goal' && { turn: 1, turnStart }),
+        messageId: message.id,
+        cursor,
+      } as AccountScheduleWrite['source'],
+      callCursor,
+    };
+    const previous = ctx.schedule.create({
+      title: request.title,
+      prompt: request.prompt,
+      timing: { kind: 'rrule', rrule: request.rrule },
+      target: { kind: 'session', sessionId: nativeSessionId },
+    });
     try {
       await occupying.promise;
-      const mutation = ctx.tools.execute({
+      const mutation = executeNativeTool(ctx.tools, {
         name: 'schedule_create',
         agent,
         callId,
@@ -257,6 +322,65 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     expect(await ctx.schedule.catalog()).toEqual([
       expect.objectContaining({ id: (await previous).id }),
     ]);
+
+    if (kind === 'goal') return;
+    const foreign = await ctx.schedule.create({
+      title: 'Other root reminder',
+      prompt: 'Other root private prompt',
+      timing: { kind: 'rrule', rrule: request.rrule },
+      target: { kind: 'session', sessionId: otherSessionId },
+    });
+    const own = await previous;
+    for (const offset of [0, 1]) {
+      const result = await executeNativeTool(ctx.tools, {
+        name: 'schedule_list',
+        agent,
+        callId: randomUUID() as ToolExecutionInput['callId'],
+        arguments: { limit: 1, offset },
+        signal: lifetime.signal,
+      });
+      expect(result).toMatchObject({
+        value: {
+          items: offset === 0 ? [expect.objectContaining({ id: own.id })] : [],
+          shown: 1 - offset,
+          total: 1,
+          limit: 1,
+          offset,
+        },
+      });
+      expect(JSON.stringify(result)).not.toContain(foreign.id);
+      expect(JSON.stringify(result)).not.toContain(otherSessionId);
+    }
+    for (const action of ['update', 'delete'] as const) {
+      const editId = randomUUID() as ToolExecutionInput['callId'];
+      const args = {
+        id: foreign.id,
+        action,
+        ...(action === 'update' && { title: 'Denied' }),
+      };
+      publish(
+        session.append('tool/call', {
+          turn: 1,
+          step: 1,
+          name: 'schedule_edit',
+          callId: editId,
+          arguments: JSON.stringify(args),
+        }),
+      );
+      await expect(
+        executeNativeTool(ctx.tools, {
+          name: 'schedule_edit',
+          agent,
+          callId: editId,
+          arguments: args,
+          signal: lifetime.signal,
+        }),
+      ).resolves.toMatchObject({
+        value: { id: foreign.id, code: 'schedule_not_found' },
+      });
+      expect(puts).toBe(2);
+      expect(await ctx.schedule.view({ id: foreign.id })).toEqual(foreign);
+    }
   },
 );
 
@@ -476,8 +600,26 @@ it.skipIf(!cli).each([
     };
     const wireFailure = deferredPromptFact<never>();
     void wireFailure.promise.catch(() => {});
-    const checkWire = <T>(fact: Promise<T>) =>
-      waitForPromptFact(Promise.race([wireFailure.promise, fact]), signal);
+    const checkWire = async <T>(fact: Promise<T>, stage?: string) => {
+      try {
+        return await waitForPromptFact(
+          Promise.race([wireFailure.promise, fact]),
+          signal,
+        );
+      } catch (cause) {
+        if (stage) {
+          const timeline = await readFile(
+            join(roots.at(-1)!, 'dsh/native-web/fixture-schedule-events.jsonl'),
+            'utf8',
+          ).catch(() => '');
+          throw Error(
+            'Missing Schedule fixture receipt for ' + stage + '\n' + timeline,
+            { cause },
+          );
+        }
+        throw cause;
+      }
+    };
     const capability = 'a'.repeat(43);
     let ordinaryStreams = 0;
     let streamRequests = 0;
@@ -659,12 +801,31 @@ it.skipIf(!cli).each([
           }
           if (scheduledArmed && request.url === '/v1/reference') {
             const wanted = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+            if (denyScheduledModel && refusedScheduledReference) {
+              response.writeHead(403).end();
+              return;
+            }
             try {
               const scheduleOwner = await readScheduleOwner();
-              const attempt = await scheduleOwner.readNativeAttemptFor(
-                context,
-                { kind: 'session', sessionId: SessionId(wanted.sessionId) },
-                signal,
+              const attempt = await vi.waitFor(
+                async () => {
+                  const observation = await scheduleOwner.readNativeAttemptFor(
+                    context,
+                    { kind: 'session', sessionId: SessionId(wanted.sessionId) },
+                    signal,
+                  );
+                  if (observation?.recipient !== wanted.recipient)
+                    throw Error(
+                      'The scheduled attempt is not observable yet: ' +
+                        JSON.stringify({
+                          attempt: !!observation,
+                          turn: observation?.turn,
+                          scheduled: observation?.scheduled?.length,
+                        }),
+                    );
+                  return observation;
+                },
+                { interval: 40, timeout: 1500 },
               );
               expect(attempt?.prompts).toEqual([]);
               expect(attempt?.recipient).toBe(wanted.recipient);
@@ -717,6 +878,9 @@ it.skipIf(!cli).each([
         references.delete(reference);
         const body = Buffer.concat(chunks);
         const payload = wireArguments.parse(JSON.parse(body.toString('utf8')));
+        expect(JSON.stringify(payload.messages)).not.toContain(
+          '[SCHEDULE CHANGE]',
+        );
         const reread = kind === 'ordinary' && replay ? replay : undefined;
         const list = reread && !reread.started;
         if (skillHistoryReplay) {
@@ -812,7 +976,8 @@ it.skipIf(!cli).each([
                   argumentsDelta: JSON.stringify({
                     title,
                     prompt,
-                    after_seconds: 600,
+                    rrule: scheduleFixtureRrule(Date.now() + 600_000),
+                    target: 'this_session',
                   }),
                 }
               : list && reread
@@ -909,11 +1074,21 @@ it.skipIf(!cli).each([
             accountHost: true,
             nativeMemoryEnabled: true,
           }),
+          onScheduleDiagnostic: (warning) => console.warn(warning),
           nativeToolEvidenceProbe: `
+          import { appendFileSync } from 'node:fs';
           import { writeFile } from 'node:fs/promises';
           import { withNativeToolEvidence, withNativeMemoryToolPublication } from './owner.mjs';
           export const inject = ['tools'];
           export function apply(ctx) {
+            ctx.on('session/event', (_session, event) => {
+              if (event.type !== 'turn/end' && event.type !== 'user/message') return;
+              const receipt = event.type === 'turn/end'
+                ? { turn: event.data.turn, reason: event.data.reason }
+                : { input: event.data.source.kind };
+              appendFileSync(new URL('./fixture-schedule-events.jsonl', import.meta.url),
+                JSON.stringify(receipt) + '\\n');
+            }, { global: true });
             ctx.tools.register(withNativeToolEvidence({
               name: 'fixture_tool_evidence',
               description: 'Record an isolated handler invocation.',
@@ -1171,7 +1346,7 @@ it.skipIf(!cli).each([
     expect(await submit(nativeRequestId, humanText, 'queue')).toMatchObject({
       value: { accepted: true },
     });
-    const nativeAttempt = await checkWire(selected.promise);
+    const nativeAttempt = await checkWire(selected.promise, 'original prompt');
     if (fixtureMemory) {
       try {
         expect(await checkWire(memoryStarted.promise)).toMatchObject({
@@ -1197,7 +1372,7 @@ it.skipIf(!cli).each([
         commitMemory.resolve('committed-private-fixture-call');
       }
     }
-    const tool = await checkWire(proofs.promise);
+    const tool = await checkWire(proofs.promise, 'native schedule tool');
     const schedule = fixtureMemory
       ? await checkWire(scheduleAttempt.promise)
       : nativeAttempt;
@@ -1225,7 +1400,7 @@ it.skipIf(!cli).each([
     expect(tool.human).toEqual(schedule.observation);
     expect(tool.assistantSequence).toBeGreaterThan(schedule.cursor);
     expect(tool.sequence).toBeGreaterThan(tool.assistantSequence);
-    await checkWire(nextChange());
+    await checkWire(nextChange(), 'schedule change event');
 
     const observation = await checkWire(opened.promise);
     if (fixtureMemory) {
@@ -1250,7 +1425,9 @@ it.skipIf(!cli).each([
         dispatch: { kind: 'sealed-handler', version: handlerVersion },
       });
     }
-    expect(await checkWire(observation.settled)).toBe('ended');
+    expect(
+      await checkWire(observation.settled, 'original turn settlement'),
+    ).toBe('ended');
     if (revokeConfirmation) {
       expect(refusedConfirmation).toBe(true);
       expect(ordinaryStreams).toBe(1);
@@ -1263,7 +1440,7 @@ it.skipIf(!cli).each([
         ),
       ).toMatchObject({ reason: 'error' });
     } else {
-      await checkWire(wires.title.promise);
+      await checkWire(wires.title.promise, 'title model request');
       expect(ordinaryStreams).toBeGreaterThanOrEqual(2);
     }
     if (fixtureMemory) {
@@ -1317,10 +1494,18 @@ it.skipIf(!cli).each([
     expect(nativeSchedules).toHaveLength(1);
     const [task] = nativeSchedules;
     if (!task) throw Error('The native tool did not persist a reminder');
-    expect(task).toMatchObject({ sessionId, title, prompt, status: 'active' });
+    expect(task).toMatchObject({
+      target: { kind: 'session', sessionId },
+      title,
+      prompt,
+      status: 'active',
+    });
     expect(await catalog()).toEqual([task]);
     if (!fixtureMemory) {
-      const follow = await checkWire(confirmation.promise);
+      const follow = await checkWire(
+        confirmation.promise,
+        'schedule confirmation',
+      );
       expect(follow.digest).toBe(firstRequestDigest);
       expect(confirmationId).toBe(task.id);
       if (revokeConfirmation) expect(confirmationPayload).toBeUndefined();
@@ -1364,7 +1549,7 @@ it.skipIf(!cli).each([
 
     const [expected] = Schedule.methods['schedule/list'].result
       .create()
-      .parse(await invoke('schedule/list', { request: { sessionId } }));
+      .parse(await invoke('schedule/list', { request: {} })).items;
     if (!expected)
       throw Error('The native Session list did not include the reminder');
     expect(expected).toMatchObject({ id: task.id, title, prompt });
@@ -1390,11 +1575,14 @@ it.skipIf(!cli).each([
           },
           signal,
         ),
-      ).toMatchObject({ value: [{ id: task.id, sessionId }] });
+      ).toMatchObject({
+        value: [{ id: task.id, target: { kind: 'session', sessionId } }],
+      });
     } finally {
       await reconnected.close();
     }
-    const selector = { sessionId, id: task.id };
+    const selector = { id: task.id };
+    const boundSessionId = sessionId;
     let scheduleNotifications = 0;
     await owner.watchScheduleChanges({ ...identity, threadId: null }, () => {
       scheduleNotifications++;
@@ -1405,13 +1593,15 @@ it.skipIf(!cli).each([
     expect(
       await owner.runSchedule(
         'schedule/history',
-        { request: { ...selector, limit: 10 } },
+        { boundSessionId, request: { ...selector, limit: 10 } },
         assertCurrent,
         signal,
       ),
     ).toMatchObject({ ok: true, value: { id: task.id, records: [] } });
     expect(
-      await invoke('schedule/history', { request: { ...selector, limit: 10 } }),
+      await invoke('schedule/history', {
+        request: { ...selector, limit: 10 },
+      }),
     ).toMatchObject({ id: task.id, records: [] });
     if (realDelivery) {
       const streamsBeforeDelivery = streamRequests;
@@ -1419,14 +1609,17 @@ it.skipIf(!cli).each([
       const time = new Date(due).toISOString().slice(11, 23);
       scheduledArmed = !coldDelivery;
       expect(
-        await invoke('schedule/update', {
+        await invoke('schedule/edit', {
           request: {
             ...selector,
-            expected,
-            change: { kind: 'daily', daily: { time, time_zone: 'UTC' } },
+            action: 'update',
+            expectedUpdatedAt: expected.updatedAt ?? null,
+            patch: {
+              timing: { kind: 'daily', daily: { time, time_zone: 'UTC' } },
+            },
           },
         }),
-      ).toMatchObject({ id: task.id, updated: true });
+      ).toMatchObject({ id: task.id, kind: 'daily' });
       if (coldDelivery) {
         await notifications.close();
         await events.return?.();
@@ -1437,7 +1630,10 @@ it.skipIf(!cli).each([
         const next = await restartRetained(adapter);
         restarted.resolve(next.owner);
       }
-      const { messages, turn } = await checkWire(delivered.promise);
+      const { messages, turn } = await checkWire(
+        delivered.promise,
+        'scheduled delivery',
+      );
       expect(messages).toHaveLength(1);
       expect(messages[0]?.scheduleIds).toEqual([task.id]);
       if (coldDelivery)
@@ -1445,7 +1641,9 @@ it.skipIf(!cli).each([
           await (
             await readScheduleOwner()
           ).readScheduleCatalog(assertCurrent, signal),
-        ).toMatchObject([{ id: task.id, sessionId }]);
+        ).toMatchObject([
+          { id: task.id, target: { kind: 'session', sessionId } },
+        ]);
       expect(refusedScheduledReference).toBe(denyScheduledModel === true);
       if (denyScheduledModel) {
         const terminal = await checkWire(
@@ -1459,7 +1657,7 @@ it.skipIf(!cli).each([
         expect(terminal.reason).toBe('error');
         expect(streamRequests).toBe(streamsBeforeDelivery);
       } else {
-        await checkWire(wires.reminder.promise);
+        await checkWire(wires.reminder.promise, 'scheduled model stream');
       }
       if (skillHistoryReplay) {
         const address = {
@@ -1526,7 +1724,7 @@ it.skipIf(!cli).each([
               signal,
             ),
           ).resolves.toMatchObject({ value: { accepted: true } });
-          await checkWire(result.promise);
+          await checkWire(result.promise, 'skill history replay ' + phase);
           expect(
             await owner.waitNativeTurnEnd(
               context,
@@ -1542,7 +1740,7 @@ it.skipIf(!cli).each([
       if (coldDelivery) return;
       expect(await hostCatalog()).toMatchObject([
         {
-          sessionId,
+          target: { kind: 'session', sessionId },
           id: task.id,
           status: 'active',
           lastDelivery: { messageId: messages[0]?.messageId },
@@ -1558,7 +1756,9 @@ it.skipIf(!cli).each([
         ),
       ).toMatchObject({ messageId: messages[0]!.messageId });
       expect(
-        await invoke('schedule/delete', { request: selector }),
+        await invoke('schedule/edit', {
+          request: { ...selector, action: 'delete' },
+        }),
       ).toMatchObject({ deleted: true });
       await expect(
         assertScheduledDelivery(
@@ -1578,12 +1778,14 @@ it.skipIf(!cli).each([
     const at = new Date(Date.now() + 1_200_000).toISOString();
     expect(
       await owner.runSchedule(
-        'schedule/update',
+        'schedule/edit',
         {
+          boundSessionId,
           request: {
             ...selector,
-            expected,
-            change: { kind: 'at', at },
+            action: 'update',
+            expectedUpdatedAt: expected.updatedAt ?? null,
+            patch: { timing: { kind: 'at', at } },
           },
         },
         assertCurrent,
@@ -1591,7 +1793,7 @@ it.skipIf(!cli).each([
       ),
     ).toMatchObject({
       ok: true,
-      value: { id: task.id, updated: true, record: { scheduledAt: at } },
+      value: { id: task.id, scheduledAt: at },
     });
     await nextChange();
     await expect
@@ -1603,16 +1805,22 @@ it.skipIf(!cli).each([
 
     const other = await owner.createRootFor(context, {}, signal);
     if (!other.ok) throw Error('Second native root unavailable');
-    expect(
-      await invoke('schedule/delete', {
-        request: { ...selector, sessionId: other.value.sessionId },
-      }),
-    ).toEqual({ id: task.id, deleted: false, code: 'schedule_not_found' });
+    await expect(
+      owner.runSchedule(
+        'schedule/edit',
+        {
+          boundSessionId: other.value.sessionId,
+          request: { ...selector, action: 'delete' },
+        },
+        assertCurrent,
+        signal,
+      ),
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
     expect(await hostCatalog()).toEqual(updated);
     expect(
       await owner.runSchedule(
-        'schedule/delete',
-        { request: selector },
+        'schedule/edit',
+        { boundSessionId, request: { ...selector, action: 'delete' } },
         assertCurrent,
         signal,
       ),

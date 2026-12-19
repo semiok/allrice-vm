@@ -1,3 +1,4 @@
+import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   mkdir,
@@ -51,7 +52,7 @@ import {
 import * as database from '@allrice/database';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import { ToolCallId } from '@deepseek-ai/dsh-llm/brand';
+import { ToolCallId } from '@deepseek-ai/dsh-llm';
 import { SessionSeq, type SessionId } from '@deepseek-ai/dsh-session/types';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
@@ -2118,7 +2119,7 @@ suite(
             initialManifest('10.9999/fake-test-doi'),
           );
           emitCallObservation(1, 20, 'account-host-fake-doi');
-          const fakeResult = await ctx.tools.execute({
+          const fakeResult = await executeNativeTool(ctx.tools, {
             name: 'present',
             arguments: {
               files: [
@@ -2140,7 +2141,7 @@ suite(
           // 2. Valid DOI via real present tool -> acknowledged, official deliverable + v1 science bundle persisted!
           await writeFile(manifestPath, initialManifest('10.1063/1.4812323'));
           emitCallObservation(2, 21, 'account-host-valid-doi');
-          const validResult = await ctx.tools.execute({
+          const validResult = await executeNativeTool(ctx.tools, {
             name: 'present',
             arguments: {
               files: [
@@ -2307,7 +2308,7 @@ suite(
             const callId = 'revision-' + step;
             await writeFile(join(deliveryRoot, 'manifest.json'), contents);
             emitCallObservation(step, 19 + step, callId);
-            return ctx.tools.execute({
+            return executeNativeTool(ctx.tools, {
               name: 'present',
               arguments: {
                 files: [

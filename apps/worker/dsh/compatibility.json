@@ -2,10 +2,20 @@
   "schemaVersion": 1,
   "harness": "dsh",
   "wireProtocol": "allrice-dsh-jsonrpc-v1",
-  "sessionFormat": "dsh-session-jsonl-v4@0.2.1-rc.2",
+  "sessionFormat": "dsh-session-jsonl-v4@0.3.0-rc.4",
   "runtimeProfile": "apps/worker/dsh/allrice-restricted.cordis.yml",
   "runtimeAdapter": "apps/worker/dsh/allrice-jsonrpc-runtime.mjs",
   "privateInterfaces": [],
+  "nativeSessionCompatibility": [
+    {
+      "birthGeneration": "dsh-0.2.1-rc.2-687f282",
+      "runtimeGeneration": "dsh-0.3.0-rc.4-22a53e1",
+      "profileId": "account",
+      "birthJournalContract": 1,
+      "journalContract": 2,
+      "replayEvidence": "sha256:300c8342df07822eedad0172a81953d75138dbf05368f9fced960c330d5e16c2"
+    }
+  ],
   "configurationTree": [
     "credentials",
     "authorization",
@@ -18,11 +28,13 @@
     "session-title",
     "system-prompt",
     "tools",
+    "tool-registry-native",
     "agent",
     "agent-loop",
     "skill-registry",
     "tool-skill",
     "sessions",
+    "session-data-persisted",
     "session-checkpoints",
     "llm-retry",
     "tool-call-timeout-policy",
@@ -43,7 +55,6 @@
     "native-tool-subagent",
     "native-tool-subagent-fork",
     "native-subagent-control",
-    "native-list-agents",
     "native-session-query"
   ],
   "securityBoundaries": {

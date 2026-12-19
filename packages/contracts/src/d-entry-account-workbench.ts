@@ -9,6 +9,7 @@ import {
 } from './d-entry.ts';
 import { EmployeeAccentColorSchema } from './employee-colors.ts';
 import { UuidSchema } from './common.ts';
+import { ImageMediaTypeSchema } from './storage.ts';
 import { DEntryAccountWorkbenchRootSchema } from './d-entry-employee-session.ts';
 import {
   DEntryDraftModelSchema,
@@ -32,23 +33,16 @@ export const accountNativeProfileRestrictions = Object.freeze([
     'bash-sandbox',
     'workspace-changes',
     'file-reference-local',
-    'office-to-pdf',
+    'office-kit',
     'mcp-resources',
+    'web-search-deepseek',
+    'web-deepseek-api',
+    'web-fetch-http',
     'ui-settings-shell',
     'cordis-client-runner',
     'ui-cordis',
     'tool-subagent-control',
-    'tool-subagent-list-agents',
   ].map((id) => Object.freeze({ id, disabled: true })),
-  {
-    insert: [
-      { id: 'agent-team', name: '@deepseek-ai/dsh-experimental-agent-team' },
-      {
-        id: 'ui-agent-team',
-        name: '@deepseek-ai/dsh-experimental-client-ui-agent-team',
-      },
-    ],
-  },
 ]);
 
 const employeeVersion = z.object({
@@ -191,7 +185,11 @@ export const accountAttachmentMaxBytes = 50 * 1024 * 1024;
 export const accountAttachmentQuerySchema = z.strictObject({
   sessionId: z.string().min(1).max(256),
   name: z.string().max(255).optional(),
+  mediaType: ImageMediaTypeSchema.optional(),
 });
+export type AccountAttachmentQuery = z.infer<
+  typeof accountAttachmentQuerySchema
+>;
 
 const accountUnaryMaxEnvelopeBytes = 1024 * 1024;
 export const accountPromptImageBytes = 5 * 1024 * 1024;
@@ -282,7 +280,7 @@ export const accountRpcSchema = z
   .refine(
     ({ endpoint, teamThreadId }) =>
       teamThreadId === undefined ||
-      endpoint === 'session/page' ||
+      endpoint === 'session/events' ||
       endpoint === 'session/attachment' ||
       endpoint === 'session/cancel',
   )

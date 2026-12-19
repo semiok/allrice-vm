@@ -1,7 +1,8 @@
 import { expect, it } from 'vitest';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DSH_INSTALLED_DISTRIBUTION } from '../packages/contracts/src/dsh-distribution.generated.ts';
 import { sensitivePageCapability } from '../packages/d-entry-principal/src/page-capability-policy.ts';
 import {
@@ -50,11 +51,10 @@ it('reads public generated metadata for the pinned release while old store entri
 });
 
 it('binds workbench codec descriptions to exact package and mode', async () => {
-  const baseline = await readFile(
-    new URL('./dsh-page-endpoints-baseline.tsv', import.meta.url),
-    'utf8',
+  const rows = await collectPageEndpoints(
+    fileURLToPath(new URL('../node_modules/.pnpm', import.meta.url)),
+    DSH_INSTALLED_DISTRIBUTION.version,
   );
-  const rows = baseline.trimEnd().split('\n').slice(1);
   expect(() => checkWorkbenchEndpointMetadata(rows)).not.toThrow();
   const changed = rows.map((row) =>
     row.includes('\tsession/follow\t') ? row.replace(/stream$/u, 'unary') : row,
@@ -73,6 +73,12 @@ it('groups new methods by managed DSH capability and leaves the peer snapshot an
   );
   expect(sensitivePageCapability(endpoint('account', 'newSignIn'))).toBe(
     'native-identity',
+  );
+  expect(sensitivePageCapability(endpoint('sessionStatus', 'follow'))).toBe(
+    'session-reading',
+  );
+  expect(sensitivePageCapability(endpoint('sessionStatus', 'mark'))).toBe(
+    'session-reading',
   );
   expect(
     sensitivePageCapability(endpoint('addon', 'activate', 'pluginManager')),

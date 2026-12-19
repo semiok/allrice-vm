@@ -633,6 +633,27 @@ export async function publicImageCacheBytes(
   );
 }
 
+/** Read the exact flat root from a pinned public cache seal. Copy from the
+ * descriptor whose immutable bytes were verified, never from a VM cache. */
+export async function readPublicImageFlatRoot(
+  input: PublicImageCache,
+  image: string,
+  signal: AbortSignal,
+) {
+  const entries = await readSeed(input, image, signal);
+  const roots = [...entries].filter(([path]) => path.startsWith('flat/blobs/'));
+  if (roots.length !== 1) invalid();
+  const [path, proof] = roots[0]!;
+  const source = join(input.directory, path);
+  await verifyFile(source, proof, signal, true);
+  return {
+    ...proof,
+    copyTo(destination: string, active: AbortSignal) {
+      return verifyFile(source, proof, active, true, destination);
+    },
+  };
+}
+
 async function verifyFile(
   path: string,
   expected: CacheFile,

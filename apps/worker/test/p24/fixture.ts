@@ -22,19 +22,26 @@ export interface ModelReply {
 // choose their task before the native trailing runtime-context metadata, while
 // retaining real tool replies and settled parent notifications in order.
 export function latestTaskMessage(request: ModelRequest) {
-  return request.messages
-    .filter(
-      (message) =>
-        !(
-          message.role === 'user' &&
-          typeof message.content === 'string' &&
-          message.content.startsWith(
-            'Current runtime context. This snapshot supersedes earlier runtime-context snapshots.',
-          )
-        ),
-    )
-    .at(-1);
+  const runtimeContext = [
+    'Current runtime context. This snapshot supersedes earlier runtime-context snapshots.',
+    '<system-reminder>\nCurrent runtime context: none. Earlier runtime-context snapshots no longer apply.',
+    '<system-reminder>\nThe following information describes your current session',
+  ];
+  const isRuntimeContext = (text: string) =>
+    runtimeContext.some((prefix) => text.startsWith(prefix));
+  return request.messages.findLast((message) => {
+    if (message.role !== 'user') return true;
+    if (typeof message.content === 'string')
+      return !isRuntimeContext(message.content);
+    return (
+      !Array.isArray(message.content) ||
+      !message.content.every(
+        (part) => part.type === 'text' && isRuntimeContext(part.text),
+      )
+    );
+  });
 }
+
 export interface NativeSnapshot {
   live: boolean;
   status?: string;

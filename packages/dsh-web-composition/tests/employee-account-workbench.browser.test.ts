@@ -51,6 +51,8 @@ import {
   accountNativeProfileRestrictions,
   dEntryEmployeeAgentPresetId,
   dEntryNewSessionTitle,
+  dEntryProjectionChanges,
+  isDEntryHostReadingEndpoint,
 } from '@allrice/contracts';
 import type {
   DEntryPageInput,
@@ -64,6 +66,7 @@ import {
   assertDEntryAccountHostReader,
   assertDEntryBrandMediaCutoverAdmission,
   authenticateSession,
+  authorizeDEntryAccountPreviewTransaction,
   changeEmployeeInstanceLifecycle,
   claimDEntryEmployeeSessionRoot,
   closeDEntryAuthorityFeeds,
@@ -86,6 +89,7 @@ import {
   subscribeDEntryEmployeeArchive,
   subscribeDEntryTaskWakeups,
   prepareDEntryAccountThread,
+  type DEntryAccountPublicationSource,
 } from '../../database/src/index';
 import * as database from '../../database/src/core/client';
 import { preparePersonNativeWebRoster } from '../../database/src/employees/native-web-roster';
@@ -281,6 +285,7 @@ declare global {
         outcome: string;
       }>;
       inspect(): unknown;
+      inspectSidebar(threadId: string, nativeId: string): unknown;
       generation(): number | null;
     };
     __a6SlowSelection?: {
@@ -383,7 +388,7 @@ suite('Account document presentation', () => {
   }, 30_000);
 });
 
-suite('A6 account workbench with the stock rc.2 AppFrame', () => {
+suite('A6 account workbench with the stock DSH AppFrame', () => {
   it(
     'uses one native document and mux, switches real sessions and survives reconnect',
     { timeout: 120_000 },
@@ -391,7 +396,6 @@ suite('A6 account workbench with the stock rc.2 AppFrame', () => {
       const host = await startInstalledProfile(
         new URL('./fixtures/account-workbench-client.js', import.meta.url),
         {
-          expectedDshVersion: '0.2.1-rc.2',
           stockLayout: true,
           hostFixture: {
             source: new URL(
@@ -1371,7 +1375,7 @@ function visibleText(page: Page, text: string) {
     .waitFor();
 }
 
-suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
+suite('Authored Skill cards in the stock DSH AppFrame', () => {
   it(
     'shows native Skill and Team cards in the same conversation and filters all three Skill sources',
     { timeout: 120_000 },
@@ -1379,7 +1383,6 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
       const host = await startInstalledProfile(
         new URL('./fixtures/account-workbench-client.js', import.meta.url),
         {
-          expectedDshVersion: '0.2.1-rc.2',
           stockLayout: true,
           hostFixture: {
             source: new URL(
@@ -2468,12 +2471,12 @@ suite('Authored Skill cards in the stock rc.2 AppFrame', () => {
 });
 
 suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
-  'A8 managed account transport with genuine rc.2 and PostgreSQL',
+  'A8 managed account transport with the pinned DSH and PostgreSQL',
   () => {
     const brandMediaBenchmark =
       process.env.ALLRICE_RUN_BRAND_MEDIA_BENCHMARK === '1';
     it(
-      'joins the Web gateway and Worker account owner to one rc.2 socket and withdraws on authority loss',
+      'joins the Web gateway and Worker account owner to one native socket and withdraws on authority loss',
       { timeout: 360_000 },
       async ({ onTestFinished }) => {
         let hostOpening: ReturnType<typeof startInstalledProfile> | undefined;
@@ -3229,11 +3232,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let emitScheduleChange: (() => void) | undefined;
           let scheduledTasks: Array<{
             id: string;
-            sessionId: string;
+            target: { kind: 'session'; sessionId: string };
+            involvedSessionIds: string[];
             title: string;
             prompt: string;
-            kind: 'every';
-            everySeconds: number;
+            kind: 'rrule';
+            rrule: string;
             scheduledAt: string;
             status: 'active';
           }> = [];
@@ -3274,8 +3278,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   const value = frame.value;
                   const target = pendingNativeTitle?.sessionId;
                   if (target && call.endpoint === 'session/control') {
-                    if (value.type === 'projection' && value.key === 'title')
-                      await holdNativeTitle(value.sessionId, value.value);
+                    if (value.type === 'projection') {
+                      const title = dEntryProjectionChanges
+                        .parse(value.changes)
+                        .find(({ key }) => key === 'title');
+                      if (title)
+                        await holdNativeTitle(value.sessionId, title.val);
+                    }
                     if (value.type === 'baseline')
                       await holdNativeTitle(
                         target,
@@ -3385,6 +3394,50 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             connectionId,
             openAiSolHigh: () => offerOfficialApi,
           };
+          async function authorizeFixturePreview(
+            login: typeof context,
+            id: string,
+            { path }: { path: string },
+            signal: AbortSignal,
+          ) {
+            const root = directory.roots.find(
+              ({ nativeSessionId }) => nativeSessionId === id,
+            );
+            const loginSessionId = login.sessionId;
+            const name = basename(path);
+            const absolute = join(
+              host.root,
+              'fixture-plugin',
+              'employee-a',
+              name,
+            );
+            if (
+              !root ||
+              id !== roots[0]!.nativeSessionId ||
+              !loginSessionId ||
+              path !== absolute ||
+              !['second-note.txt', 'pixel.png'].includes(name)
+            )
+              throw new DataAccessError('authorization_denied');
+            signal.throwIfAborted();
+            const { sources } = await db.begin((tx) =>
+              authorizeDEntryAccountPreviewTransaction(
+                tx,
+                {
+                  organizationId,
+                  workspaceId,
+                  personId: viewerId,
+                  loginSessionId,
+                  rootEmployeeInstanceId: root.employeeInstanceId,
+                  rootThreadId: root.threadId,
+                  rootNativeSessionId: root.nativeSessionId,
+                  employeeIds: [root.employeeInstanceId],
+                },
+                signal,
+              ),
+            );
+            return { absolute, sources };
+          }
           try {
             assertOpen();
             carrierOpening = createProductionAccountCarrier(
@@ -3450,38 +3503,26 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                     return result.value;
                   },
-                  async authorizePreview(
-                    _login: typeof context,
-                    _id: string,
-                    { path }: { path: string },
-                  ) {
-                    return {
-                      absolute: join(
-                        host.root,
-                        'fixture-plugin',
-                        'employee-a',
-                        basename(path),
-                      ),
-                    };
-                  },
+                  authorizePreview: authorizeFixturePreview,
                   async readWorkspacePreview(
-                    _login: typeof context,
+                    login: typeof context,
                     id: string,
                     { path, mode }: { path: string; mode: string },
                     signal: AbortSignal,
+                    options?: {
+                      onAuthorized?: (
+                        sources: readonly DEntryAccountPublicationSource[],
+                      ) => void;
+                    },
                   ) {
-                    signal.throwIfAborted();
-                    if (
-                      id !== roots[0]!.nativeSessionId ||
-                      !['second-note.txt', 'pixel.png'].includes(basename(path))
-                    )
-                      return null;
-                    const absolutePath = join(
-                      host.root,
-                      'fixture-plugin',
-                      'employee-a',
-                      basename(path),
+                    const input = await authorizeFixturePreview(
+                      login,
+                      id,
+                      { path },
+                      signal,
                     );
+                    options?.onAuthorized?.(input.sources);
+                    const absolutePath = input.absolute;
                     const bytes = await readFile(absolutePath, { signal });
                     const header = Buffer.from(
                       JSON.stringify({
@@ -3505,12 +3546,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     signal: AbortSignal,
                   ) {
                     signal.throwIfAborted();
-                    if (id !== roots[0]!.nativeSessionId)
+                    if (
+                      id !== roots[0]!.nativeSessionId &&
+                      !explicitCreates.some(
+                        (root) => root.nativeSessionId === id,
+                      )
+                    )
                       throw Error('Unexpected fixture upload root');
                   },
                   async uploadAttachment(
                     _login: typeof context,
-                    { sessionId, name }: { sessionId: string; name?: string },
+                    {
+                      sessionId,
+                      name,
+                      mediaType,
+                    }: {
+                      sessionId: string;
+                      name?: string;
+                      mediaType?: string;
+                    },
                     data: (intake: AbortSignal) => AsyncIterable<Uint8Array>,
                     signal: AbortSignal,
                   ) {
@@ -3523,6 +3577,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                     url.searchParams.set('sessionId', sessionId);
                     if (name !== undefined) url.searchParams.set('name', name);
+                    if (mediaType !== undefined)
+                      url.searchParams.set('mediaType', mediaType);
                     const reply = await page.request.post(url.toString(), {
                       headers: {
                         'content-type': 'application/octet-stream',
@@ -3726,9 +3782,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ({ id }) => id === target.threadId,
             )!;
             directory.workspace.sessions.push({
-              ...previous,
               id: threadId,
+              ownerId: previous.ownerId,
+              employeeAssignmentId: previous.employeeAssignmentId,
+              employeeInstanceId: target.employeeInstanceId,
+              employeeVersionId: previous.employeeVersionId,
               title: dEntryNewSessionTitle,
+              visibility: 'private',
+              updatedAt: new Date().toISOString(),
+              archivedAt: null,
               ...(draft && { awaitingFirstPrompt: true as const }),
             });
             directory.roots.push(root);
@@ -4026,7 +4088,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   const value = frame.value;
                   if (
                     value?.type === 'projection' &&
-                    value.key === 'modelSelection'
+                    dEntryProjectionChanges
+                      .parse(value.changes)
+                      .some(({ key }) => key === 'modelSelection')
                   )
                     modelProjections.push(value);
                   if (
@@ -4074,6 +4138,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         frame.endpoint === 'workspace/follow' ||
                         frame.endpoint === 'session/control' ||
                         frame.endpoint === 'workspaceFiles/changes' ||
+                        isDEntryHostReadingEndpoint(frame.endpoint) ||
                         frame.endpoint.startsWith('terminal/')
                       )
                         streams.add(frame.streamId);
@@ -4513,9 +4578,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             void serving.then(finished, finished);
           });
           const sockets: string[] = [];
-          page.on('websocket', (socket) =>
-            sockets.push(new URL(socket.url()).pathname),
-          );
+          let lastBrandCheckpoint: string | undefined;
+          page.on('websocket', (socket) => {
+            sockets.push(new URL(socket.url()).pathname);
+          });
           const errors: string[] = [];
           const consoleErrors: string[] = [];
           let phase = 'first';
@@ -4626,7 +4692,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .safeParse(reply.data.result.value).data?.epoch,
               };
             }
-            if (endpoint === 'session/modelCatalog' && reply.success)
+            if (endpoint === 'models/catalog' && reply.success)
               browserModelCatalog = reply.data.result;
             if (!reply.success) call.wireFailure = 'bad-envelope';
             else if (!reply.data.result.ok) {
@@ -4655,8 +4721,22 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .safeParse(reply.data.result.value).success);
           }
           page.on('pageerror', (error) => errors.push(error.message));
+          const failedResponses: { status: number; path: string }[] = [];
+          const bootWarnings: string[] = [];
+          page.on('response', (response) => {
+            if (response.status() >= 400)
+              failedResponses.push({
+                status: response.status(),
+                path: new URL(response.url()).pathname,
+              });
+          });
           page.on('console', (message) => {
             if (message.type() === 'error') consoleErrors.push(message.text());
+            if (
+              message.type() === 'warning' &&
+              message.text().startsWith('web boot:')
+            )
+              bootWarnings.push(message.text());
           });
           await guestRpc('session/selectModel', {
             request: {
@@ -4733,7 +4813,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 throw Error(
                   JSON.stringify({
                     errors,
+                    consoleErrors,
+                    bootWarnings,
+                    failedResponses,
                     ui: await page.locator('body').ariaSnapshot(),
+                    hasAccountFixture: await page.evaluate(() =>
+                      Boolean(window.__a6Observed),
+                    ),
                     sockets,
                     exchanges,
                   }),
@@ -5464,16 +5550,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ));
           const retiredTeamRequests: string[] = [];
           const teamAccessRoots: string[] = [];
+          const teamAccessSession = (request: PlaywrightRequest) => {
+            if (request.url() !== teamRpcUrl || request.method() !== 'POST')
+              return undefined;
+            const body = request.postDataJSON();
+            if (body?.endpoint !== 'allrice-delegation/access')
+              return undefined;
+            return z
+              .string()
+              .parse(JSON.parse(body.envelope).payload.args.sessionId);
+          };
           page.on('request', (request) => {
             if (isRetiredTeamRequest(request))
               retiredTeamRequests.push(request.url());
-            if (request.url() !== teamRpcUrl || request.method() !== 'POST')
-              return;
-            const body = request.postDataJSON();
-            if (body?.endpoint === 'allrice-delegation/access')
-              teamAccessRoots.push(
-                JSON.parse(body.envelope).payload.args.sessionId,
-              );
+            const session = teamAccessSession(request);
+            if (session) teamAccessRoots.push(session);
           });
           const vocational = page.getByRole('region', { name: '职业技能' });
           const teamCard = vocational.getByRole('article', {
@@ -6026,10 +6117,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
 
           offerOfficialApi = false;
-          const refreshedCatalog = await requestModel(
-            'session/modelCatalog',
-            {},
-          );
+          const refreshedCatalog = await requestModel('models/catalog', {});
           const catalog = await refreshedCatalog.json();
           expect(catalog).toMatchObject({ result: { ok: true } });
           expect(JSON.stringify(catalog)).not.toContain(
@@ -6210,7 +6298,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(
             sendNativeRpc.mock.calls.some(
               ([call]) =>
-                call.endpoint === 'session/modelCatalog' &&
+                call.endpoint === 'models/catalog' &&
                 Object.keys(call.args).length === 0,
             ),
           ).toBe(true);
@@ -6222,7 +6310,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               requestModel(endpoint, args),
             );
           await expect(
-            requestRejectedRpc('session/modelCatalog', { unexpected: true }),
+            requestRejectedRpc('models/catalog', { unexpected: true }),
           ).rejects.toThrow();
           for (const choice of [
             { model: 'gpt-6-luna' },
@@ -6295,7 +6383,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
             }),
             nativeRpcProbe.run(liveCatalogCalls, () =>
-              requestModel('session/modelCatalog', {}),
+              requestModel('models/catalog', {}),
             ),
           ]);
           expect(await foreignModel.json()).toMatchObject({
@@ -6306,7 +6394,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           expect(
             liveCatalogCalls.map(({ endpoint, args }) => ({ endpoint, args })),
-          ).toEqual([{ endpoint: 'session/modelCatalog', args: {} }]);
+          ).toEqual([{ endpoint: 'models/catalog', args: {} }]);
           const fallbackChoice = {
             model: 'gpt-6.1-sol',
             reasoningEffort: 'high',
@@ -6683,24 +6771,38 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: /^(?:员工)?记忆(?:，|$)/ })
               .count(),
           ).toBe(0);
-          for (const name of ['企业资料', '交付成果']) {
-            await page
-              .getByRole('button', { name: new RegExp(name) })
-              .waitFor()
-              .catch(async (cause: unknown) => {
-                throw Error(
-                  JSON.stringify({
-                    name,
-                    consoleErrors,
-                    ui: await page.locator('body').ariaSnapshot(),
-                    native: await page.evaluate(() =>
-                      window.__a6Observed?.inspect(),
-                    ),
-                  }),
-                  { cause },
-                );
-              });
+          // The cancelled first prompt leaves a blank conversation. Verify
+          // both panel actions through the guide that this phase displays.
+          const cancelledSessionGuide = blankSessionGuide(page);
+          await cancelledSessionGuide
+            .getByRole('button', { name: /^使用指南/ })
+            .click();
+          for (const [guideItem, panelName] of [
+            ['企业资料', '企业资料'],
+            ['交付资料', '交付成果'],
+          ]) {
+            await cancelledSessionGuide
+              .getByRole('button', { name: new RegExp('^' + guideItem) })
+              .click();
+            const example = page.getByRole('dialog', {
+              name: guideItem,
+              exact: true,
+            });
+            await example
+              .getByRole('button', { name: '打开' + panelName, exact: true })
+              .click();
+            await example.waitFor({ state: 'hidden' });
+            const tab = page.getByRole('tab', {
+              name: new RegExp('^' + panelName),
+            });
+            await tab
+              .getByRole('button', { name: '关闭', exact: true })
+              .click();
+            await tab.waitFor({ state: 'hidden' });
           }
+          await cancelledSessionGuide
+            .getByRole('button', { name: '返回新会话', exact: true })
+            .click();
           const artifacts = process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR;
           if (artifacts) {
             const viewport = page.viewportSize()!;
@@ -6852,6 +6954,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ]);
             },
             async openFromCatalog(captureVocationalCatalog) {
+              lastBrandCheckpoint = 'open-from-catalog';
               const collapseRight = page.getByRole('button', {
                 name: '收起右侧边栏',
                 exact: true,
@@ -7137,6 +7240,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               const beforeDirectOpen =
                 await db`select id from allrice_chat_sessions order by id`;
+              lastBrandCheckpoint = 'direct-open';
               const promptCount = () =>
                 calls.filter(({ method }) => method === 'session/prompt')
                   .length;
@@ -7223,13 +7327,29 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .count(),
               ).toBe(0);
 
-              const publishDirectory = publishFixtureDirectory;
-              if (!publishDirectory)
-                throw Error('Missing account mux publisher');
-              const unloadBrandThread = async () => {
+              async function publishDirectory(directory: AccountDirectory) {
+                await expect
+                  .poll(() =>
+                    Boolean(
+                      publishFixtureDirectory && !fixtureMuxSignal?.aborted,
+                    ),
+                  )
+                  .toBe(true);
+                await publishFixtureDirectory!(directory);
+              }
+              const unloadBrandThread = async (
+                afterPublish?: () => Promise<void>,
+              ) => {
                 unlistedThread = pendingB.threadId;
                 directory.revision++;
-                await publishDirectory(browserDirectory());
+                await publishDirectory(browserDirectory()).catch(
+                  (cause: unknown) => {
+                    throw Error('Publish the unloaded BrandMedia thread', {
+                      cause,
+                    });
+                  },
+                );
+                await afterPublish?.();
                 await sidebar
                   .getByText(unloadedTitle, { exact: true })
                   .waitFor();
@@ -7287,6 +7407,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 'close-opening-panel',
                 'deny-restoration',
               ] as const) {
+                lastBrandCheckpoint = 'brand-opening:' + invalidate;
                 await waitForFocusedRoot(directory.roots[0]!);
                 await page.evaluate(() =>
                   window.__a6Observed!.closeForegroundTabs(),
@@ -7874,6 +7995,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
               // The preceding cancelled launch loaded B and restored A.
               // Delay the next B request before the Host sees it.
+              lastBrandCheckpoint = 'delay-next-brand-selection';
               expect(
                 await page.evaluate(
                   (threadId) =>
@@ -8459,6 +8581,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
 
               const timingEntries = ['focused', 'cross-employee'] as const;
+              lastBrandCheckpoint = 'brand-navigation-timings';
               const rounds = brandMediaBenchmark ? 30 : 3;
               const muxSignal = fixtureMuxSignal;
               if (brandMediaBenchmark && (!muxSignal || muxSignal.aborted))
@@ -8636,11 +8759,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               }
 
               await page.setViewportSize({ width: 390, height: 900 });
-              await expandSidebar.waitFor();
-              await prepareSidebar();
               // A directory update can retire the acknowledged B root while
               // retaining the employee and thread in the visible directory.
-              await unloadBrandThread();
+              await unloadBrandThread(async () => {
+                await page
+                  .getByText('当前会话不可用', { exact: true })
+                  .waitFor();
+                await expandSidebar.waitFor();
+                await expandSidebar.click();
+              });
               await expectPluginGrid(await openDetails('数据分析'), true);
               const reloaded = page.waitForResponse(
                 (reply) =>
@@ -8667,6 +8794,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await prepareSidebar();
 
               const original = await draft.innerText();
+              lastBrandCheckpoint = 'vocational-navigation';
               const before =
                 await db`select id from allrice_chat_sessions order by id`;
               const navigation = page.getByRole('button', {
@@ -9288,6 +9416,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .click();
             },
             async capture(state) {
+              lastBrandCheckpoint = state;
               if (!brandArtifacts) return;
               for (const width of [1440, 390]) {
                 await page.setViewportSize({
@@ -9420,6 +9549,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             throw Error(
               JSON.stringify({
                 browser: browser?.version(),
+                lastBrandCheckpoint,
                 ui: await page.locator('body').ariaSnapshot(),
                 exchanges,
                 consoleErrors,
@@ -10260,6 +10390,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           );
           expect(legacyMentionReplies.length).toBeGreaterThan(0);
           expect(
+            calls.filter(({ method }) => isDEntryHostReadingEndpoint(method)),
+          ).toEqual([]);
+          expect(
             legacyMentionReplies.every(({ status }) => status === 404),
           ).toBe(true);
           expect(
@@ -10340,7 +10473,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /选择模型，当前.*Codex OAuth.*High/,
           });
           await selectedModel.waitFor();
-          function startDraftPromptRuntime() {
+          function startDraftPromptRuntime(beforeSend?: () => Promise<void>) {
             const accepted = new Map<
               string,
               Extract<DEntryTaskInboxReceipt, { kind: 'accepted' }>
@@ -10374,6 +10507,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 recoveryAuthority: { withCurrent: unexpected },
                 nativeInbox: {
                   async send(task, signal) {
+                    await beforeSend?.();
+                    signal.throwIfAborted();
                     await expect(
                       guestRpc('session/prompt', {
                         request: task.input.request,
@@ -10451,6 +10586,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '自动化任务', exact: true })
               .click();
             await automationPanel.waitFor();
+            await automationPanel
+              .getByRole('button', { name: '全部', exact: true })
+              .click();
           };
           const backToSaved = async () => {
             await expandComposerSidebar();
@@ -10519,7 +10657,32 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await automationEmpty.waitFor();
           const coldAutomationMs = performance.now() - coldAutomationStart;
           await backToSaved();
-          await sessionRow(blank.threadId).waitFor({ state: 'hidden' });
+          await sessionRow(blank.threadId)
+            .waitFor({ state: 'hidden' })
+            .catch(async (cause: unknown) => {
+              const { items } = await guestRpc('session/list', {
+                _request: {},
+              });
+              const native = items.find(
+                ({ sessionId }: { sessionId: string }) =>
+                  sessionId === blank.nativeSessionId,
+              );
+              throw Error(
+                JSON.stringify({
+                  browser: await page.evaluate(
+                    ({ threadId, nativeSessionId }) =>
+                      window.__a6Observed?.inspectSidebar(
+                        threadId,
+                        nativeSessionId,
+                      ),
+                    blank,
+                  ),
+                  hostBlank: native?.blank,
+                  hostRunning: native?.running,
+                }),
+                { cause },
+              );
+            });
 
           const refreshStarted = Promise.withResolvers<void>();
           const releaseSchedules = Promise.withResolvers<void>();
@@ -10729,11 +10892,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const taskB = '目录验收任务 B';
           scheduledTasks = [taskA, taskB].map((title) => ({
             id: randomUUID(),
-            sessionId: created.nativeSessionId,
+            target: { kind: 'session', sessionId: created.nativeSessionId },
+            involvedSessionIds: [created.nativeSessionId],
             title,
             prompt: title + '的已保存内容',
-            kind: 'every',
-            everySeconds: 60,
+            kind: 'rrule',
+            rrule: 'DTSTART:20280101T000000Z\nRRULE:FREQ=MINUTELY',
             scheduledAt: '2028-01-01T00:00:00.000Z',
             status: 'active',
           }));
@@ -10788,12 +10952,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .waitFor();
             expect(await editedTask.inputValue()).toBe(label);
             await editedTask.fill('');
-            await automationPanel
-              .getByRole('button', { name: '保存修改', exact: true })
-              .click();
-            await page
-              .getByText('请输入不超过 120 个字符的任务名称', { exact: true })
-              .waitFor();
+            expect(await editedTask.inputValue()).toBe('');
+            expect(await editedTask.getAttribute('aria-required')).toBe('true');
+            expect(
+              await automationPanel
+                .getByRole('button', { name: '保存修改', exact: true })
+                .isDisabled(),
+            ).toBe(true);
             denyRefresh = true;
             emitScheduleChange();
             await automationPanel
@@ -10929,6 +11094,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 )
                 .toBe(true);
               await local.getByRole('textbox').fill(text);
+              await local.locator('input[type="file"]').setInputFiles({
+                name: 'cold-first.png',
+                mimeType: 'image/png',
+                buffer: Buffer.from(
+                  'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC',
+                  'base64',
+                ),
+              });
               await local.getByRole('button', { name: '发送消息' }).click();
               const recheck = local.getByRole('button', {
                 name: '核对状态',
@@ -10951,7 +11124,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const recovered = explicitCreates[0]!;
               const pickerBeforeDefaultSend = await savedEmployeeChoices();
               await taskQueue.configureAccount(viewerId, 2);
-              const draftRuntime = startDraftPromptRuntime();
+              const releaseNativeIntake = Promise.withResolvers<void>();
+              const draftRuntime = startDraftPromptRuntime(
+                () => releaseNativeIntake.promise,
+              );
+              const receiptUnavailable = Promise.withResolvers<void>();
               let failedReceiptReads = 0;
               const holdFirst = async (route: Route) => {
                 const body = route.request().postDataJSON();
@@ -10961,10 +11138,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   return route.fallback();
                 if (body.promptReceipt) {
                   failedReceiptReads++;
-                  return route.fulfill({ status: 503 });
+                  await route.fulfill({ status: 503 });
+                  receiptUnavailable.resolve();
+                  return;
                 }
                 nativePrompts++;
-                expect(request.content).toEqual([{ type: 'text', text }]);
+                expect(request.content).toEqual([
+                  { type: 'file', receiptId: expect.any(String) },
+                  { type: 'text', text },
+                ]);
                 expect(body).not.toHaveProperty('draftTeam');
                 expect(retiredTeamRequests).toEqual([]);
                 expect(teamAccessRoots).not.toContain(
@@ -10986,6 +11168,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               };
               await page.route(teamRpcUrl, holdFirst);
               try {
+                const staged = page.waitForResponse((reply) => {
+                  const url = new URL(reply.url());
+                  return (
+                    url.pathname === '/api/v1/d-entry/account/attachment' &&
+                    url.searchParams.get('sessionId') ===
+                      recovered.nativeSessionId &&
+                    url.searchParams.get('mediaType') === 'image/png'
+                  );
+                });
                 await page.evaluate(() => {
                   Object.defineProperty(document, 'visibilityState', {
                     value: 'hidden',
@@ -11019,6 +11210,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     { cause },
                   );
                 });
+                const upload = await staged;
+                expect(upload.status()).toBe(200);
+                const imageReceipt = await upload.json();
+                expect(imageReceipt).toMatchObject({
+                  ok: true,
+                  value: {
+                    image: { mediaType: 'image/png', width: 1, height: 1 },
+                  },
+                });
+                expect(
+                  JSON.parse(heldPrompt.request().postDataJSON().envelope)
+                    .payload.args.request.content[0].receiptId,
+                ).toBe(imageReceipt.value.receiptId);
                 expect(await page.evaluate(() => document.hidden)).toBe(true);
                 await local
                   .locator('[data-allrice-draft-pending]')
@@ -11076,6 +11280,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   release: releaseTitle.promise,
                 };
                 releasePrompt.resolve();
+                await waitForAccountFixture(
+                  'unavailable receipt lookup before the native intake',
+                  receiptUnavailable.promise,
+                );
+                expect(await recoveredRow.count()).toBe(0);
+                releaseNativeIntake.resolve();
                 await expectBuiltInDraftAdmission(recovered.nativeSessionId);
                 await waitForThreadAddress(recovered.threadId);
                 await expect
@@ -11144,6 +11354,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(nativePrompts).toBe(1);
                 expect(explicitCreates).toHaveLength(1);
               } finally {
+                releaseNativeIntake.resolve();
                 releasePrompt.resolve();
                 releaseTitle.resolve();
                 pendingNativeTitle = undefined;
@@ -11347,24 +11558,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               previousLocaleRevision,
             ),
           );
-          expect(calls).toEqual(
+          expect(
+            calls.filter(({ wireOk }) => wireOk).map(({ method }) => method),
+          ).toEqual(
             expect.arrayContaining([
-              expect.objectContaining({
-                method: 'session/create',
-                wireOk: true,
-              }),
-              expect.objectContaining({
-                method: 'commands/list',
-                wireOk: true,
-              }),
-              expect.objectContaining({
-                method: 'schedule/list',
-                wireOk: true,
-              }),
-              expect.objectContaining({
-                method: 'settings/mutate',
-                wireOk: true,
-              }),
+              'session/create',
+              'commands/list',
+              'schedule/catalog',
+              'settings/mutate',
             ]),
           );
           const appearanceLogin = await createSession(viewerId);
@@ -11859,8 +12060,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               refusedPrompt
             )
               return route.fallback();
-            refusedPrompt = route.request();
             const { request } = JSON.parse(body.envelope).payload.args;
+            if (
+              request.sessionId !==
+              explicitCreates[creationsBeforeOff]?.nativeSessionId
+            )
+              return route.fallback();
+            refusedPrompt = route.request();
             const refused = await route.fetch({
               postData: {
                 ...body,
@@ -11920,6 +12126,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(new URL(page.url()).searchParams.get('threadId')).not.toBe(
               replayAttempts[0],
             );
+          } catch (error) {
+            console.error('A8 draft replay RPCs', {
+              replayAttempts,
+              refusedPrompt: !!refusedPrompt,
+              rpc: calls.filter((call) => call.phase === phase),
+            });
+            throw error;
           } finally {
             await page.unroute(selectUrl, denyFirst);
           }
@@ -11971,6 +12184,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(retiredTeamRequests).toEqual([]);
           await page.unroute(teamRpcUrl, rejectStaleModel);
           await offRuntime.close();
+          await waitForFocusedRoot(offRoot);
           phase = 'draft-zero-history';
           const zeroName = '新入职科研助理';
           const zero = await createEmployeeInstance(context, {
@@ -11992,7 +12206,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             versions: [zeroVersion],
           });
           directory.revision++;
+          // A roster update refreshes Team access on the current root.
+          // Observe that exact authorized reply before opening the draft or
+          // changing the shared fixture's authority from a second page.
+          const rosterTeam = page.waitForResponse(
+            (reply) =>
+              teamAccessSession(reply.request()) === offRoot.nativeSessionId,
+            { timeout: 15_000 },
+          );
+          void rosterTeam.catch(() => {});
           await publishFixtureDirectory!(browserDirectory());
+          const rosterReply = await rosterTeam;
+          expect(rosterReply.status()).toBe(200);
+          expect(await rosterReply.json()).toMatchObject({
+            result: { ok: true },
+          });
           const zeroPlus = page.getByRole('button', {
             name: `和 ${zeroName} 开新会话`,
           });
@@ -12063,7 +12291,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 const style = getComputedStyle(send);
                 return [style.width, style.height, style.borderRadius];
               });
-            expect(sendStyle).toEqual(['34px', '34px', '50%']);
+            expect(sendStyle).toEqual(['32px', '32px', '50%']);
             const catalogBox = newDraft.locator('[data-guide-catalog-state]');
             const placeholder = (await catalogBox.boundingBox())!;
             const picker = newDraft.getByLabel('选择模型', { exact: true });
@@ -12123,7 +12351,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .addCookies(await page.context().cookies(origin));
             const coldTeamRequests: string[] = [];
             coldPage.on('request', (request) => {
-              if (isRetiredTeamRequest(request))
+              if (isRetiredTeamRequest(request) || teamAccessSession(request))
                 coldTeamRequests.push(request.url());
             });
             const draftUrl = new URL(createdUrl);
@@ -12363,6 +12591,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ({ method, status }) =>
                 method === 'allrice-delegation/access' && status === 404,
             ),
+            JSON.stringify({
+              previousRoot: offRoot.nativeSessionId,
+              withdrawnEmployeeRoot: pendingB.nativeSessionId,
+            }),
           ).toEqual([staleTeamReceipt]);
           expect(errors).toEqual([]);
         } finally {

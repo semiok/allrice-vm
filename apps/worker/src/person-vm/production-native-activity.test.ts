@@ -74,7 +74,8 @@ function harness(openedForStop = false) {
       const rows: ScheduleCatalogEntry[] = [
         {
           id: ScheduleId('scheduled-fixture'),
-          sessionId: SessionId('session'),
+          target: { kind: 'session', sessionId: SessionId('session') },
+          involvedSessionIds: [SessionId('session')],
           kind: 'at',
           status: 'active',
           scheduledAt: new Date(now() + offsetMs).toISOString(),

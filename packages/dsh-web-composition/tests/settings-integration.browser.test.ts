@@ -136,7 +136,7 @@ suite(
           {
             browser: browser.version(),
             node: process.version,
-            nativeVersion: '0.2.1-rc.2',
+            nativeVersion: host.dshVersion,
             clock: '2026-11-21T12:00:00.000Z',
             dpr: 1,
             reducedMotion: 'reduce',

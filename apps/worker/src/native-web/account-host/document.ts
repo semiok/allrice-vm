@@ -1,5 +1,6 @@
 import { readDEntryTeamAccess } from '@allrice/database/team-task-plugin';
 import type {
+  AccountAttachmentQuery,
   DEntryGoalMutation,
   DEntryAccountHostKey,
   RequestContext,
@@ -496,7 +497,7 @@ export function createAccountHostDocument(
       },
       async uploadAttachment(
         context: RequestContext,
-        request: { sessionId: string; name?: string | undefined },
+        request: AccountAttachmentQuery,
         body: AccountAttachmentBody,
         signal: AbortSignal,
       ) {

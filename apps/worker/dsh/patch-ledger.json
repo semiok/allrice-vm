@@ -4,7 +4,7 @@
     {
       "id": "allrice-person-vm-entry-admission-v1",
       "issue": "MET-271",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "packages/database/src/d-entry-admission.ts",
       "reason": "Shared Web/Worker host-injected consumer of the public c041 person VM admission boundary. Preserve original native call identity and current SaaS authority; fulfil business outcomes only after the actual owner joins all children. Unknown acquisition/close rejects; always finally finish and retain the original error chain. Fixed n3 supplies the reviewed producer; entry consumes its public boundary and does not construct a host, SQL authority, VM or Agent lifecycle. Full execution owner, per-request transports and physical fence remain unbound."
@@ -12,7 +12,7 @@
     {
       "id": "allrice-d-entry-native-root-v1",
       "issue": "MET-271",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "packages/database/src/d-entry-native-root.ts",
       "reason": "Persist the actual host-owned generated session/create reply on the existing 4.0 business Session, scoped by tenant/person/persistent employee profile and VM. Immutable birth receipt and release provenance is not a live lease or new Agent state. Commit an immutable full-scope at-most-once operation claim before native create; unknown commit/result never authorizes replay or a new operation key. Recheck current authority/config under final write locks, never rewrite legacy origin or synthesize a Run/Job. Normal VM instance/lease restarts do not recreate the persistent root. DSH remains native Session authority."
@@ -20,15 +20,15 @@
     {
       "id": "allrice-native-web-entry-guard-v1",
       "issue": "MET-271",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/src/d-entry/native-invocation.ts",
-      "reason": "SaaS current-session/employee/release and immutable thread-root guard on existing Web/Worker listeners. Reuse public rc.2 generated Remote strict codecs and Mux frame parsers, with an explicit source-verified endpoint/effect map. Each logical stream is authorized; child browser writes, unclassified global/plugin methods and arbitrary uplink are denied. Harmless late cancel/end tails follow native Mux semantics. Transactional PG authority notifications trigger current SQL rechecks after subscribe-before-recheck; real session expiry or notification disconnect aborts idle I/O and joins pending checks. Native authentication and actual joined-close handles must be injected by their trusted owner; discovery controlReady never grants editor/send readiness. No new listener, provider, identity authority, VM table or Agent state machine."
+      "reason": "SaaS current-session/employee/release and immutable thread-root guard on existing Web/Worker listeners. Reuse public generated Remote strict codecs and Mux frame parsers, with an explicit source-verified endpoint/effect map. Each logical stream is authorized; child browser writes, unclassified global/plugin methods and arbitrary uplink are denied. Harmless late cancel/end tails follow native Mux semantics. Transactional PG authority notifications trigger current SQL rechecks after subscribe-before-recheck; real session expiry or notification disconnect aborts idle I/O and joins pending checks. Native authentication and actual joined-close handles must be injected by their trusted owner; discovery controlReady never grants editor/send readiness. No new listener, provider, identity authority, VM table or Agent state machine. MET-309 binds native file and image uploads to the same authorized Session and joins the write receipt before returning it. Native Schedule V2 catalog results are paged after fixed-Session filtering, and the native edit compares the same authorized record revision inside its write FIFO. Qualified Team turns join their lease before the native ToolStep capture. Outbound and execution checks still recheck the current grant."
     },
     {
       "id": "allrice-managed-web-search-v1",
       "issue": "MET-268",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-managed-web-search.mjs",
       "reason": "Register the existing deepseek-official provider ID through public DSH Web APIs. The Person VM capability is scoped to its current host gateway, and the host rechecks the native prompt, user and epoch. The 4.1 account Host admits the root-session tool only for an authorized A4 prompt and A5 Run. DeepSeek or the pinned platform Codex subscription runs on the host and is joined on revocation. Native web tool, output and rendering remain DSH-owned."
@@ -36,15 +36,15 @@
     {
       "id": "allrice-host-model-gateway-v1",
       "issue": "MET-268",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "packages/model-gateway/src/index.ts",
-      "reason": "Opt-in host gateway uses public LlmAdapter, prepared native calls and StreamChunk vocabulary. SaaS owns current person/VM epoch/native-call authority, per-HTTP model/refresh receipts and global per-person eight-stream leases. Provider credentials remain in the host loader. Scoped host policy validates the provider/model sealed to the authenticated native session and attempt. Public DSH request and preset configuration mirror that route before native preparation; standalone Search is disabled in scoped presets and Fetch is retained. Approved Responses models use the existing metered Fetch seam for hosted search and actual citations. MET-308 PR-7 uses the same public attachment reader for attempt-local material rasters prepared in Host memory. The guarded model write rechecks the publication and immutable original, and keeps its proof through the complete bounded request. The Guest journal retains the existing locator only. An ordinary follow-up with a material-source proof uses the existing reference request and full-body authorization. No new Guest frames, native loop, agent state machine, pricing or automatic 4.0 activation."
+      "reason": "Opt-in host gateway uses public LlmAdapter, prepared native calls and StreamChunk vocabulary. SaaS owns current person/VM epoch/native-call authority, per-HTTP model/refresh receipts and global per-person eight-stream leases. Provider credentials remain in the host loader. Scoped host policy validates the provider/model sealed to the authenticated native session and attempt. Public DSH request and preset configuration mirror that route before native preparation; standalone Search is disabled in scoped presets and Fetch is retained. Approved Responses models use the existing metered Fetch seam for hosted search and actual citations. MET-308 PR-7 uses the same public attachment reader for attempt-local material rasters prepared in Host memory. The guarded model write rechecks the publication and immutable original, and keeps its proof through the complete bounded request. The Guest journal retains the existing locator only. An ordinary follow-up with a material-source proof uses the existing reference request and full-body authorization. MET-309 adapts the same final tool-disclosure guard to the public SystemPrompt result after RC.4 snapshots ToolStep. The native step still owns tool identity and the gateway rechecks current authority before publication. RC.4 Schedule management notices remain in the journal and are withheld from provider requests. A scheduled model call still needs a separately adopted and verified delivery receipt. No new Guest frames, native loop, agent state machine, pricing or automatic 4.0 activation."
     },
     {
       "id": "allrice-reference-read-v1",
       "issue": "MET-247",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-reference-native-tools.mjs",
       "reason": "Public defineTool adapters expose publication search, exact text reads and static PNG/JPEG image reads, bounded ZIP directories and selected member reads through the existing tenant Tool Broker. Public DSH attachment saveImages, route resolution and image ContentBlock rendering retain image normalization, persistence and native history. AllRice owns current publication ACL, immutable source/type facts, Worker lease, v1.8 read budgets and actual-read receipts. MET-308 records static WebP facts for the Host visual quote path. ZIP members use the existing file-archives path checks and selective yauzl reads; document text reuses the full reference parser. Confirmed native failures project the strict Broker code/reason/message/retryable envelope into the existing display ledger, with source-unavailable redaction and no new state. No core patch, arbitrary path, model-supplied authority or second image lifecycle."
@@ -52,7 +52,7 @@
     {
       "id": "allrice-brand-content-read-v1",
       "issue": "MET-194",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-brand-content-native-tools.mjs",
       "reason": "Expose only a current-Run scoped read of the custom employee's native brand business records. Writes run through the existing durable Workflow and human review APIs; no DSH core edits, shadow agent loop, model-supplied identity or scheduling clock."
@@ -60,7 +60,7 @@
     {
       "id": "allrice-observed-model-recovery-v1",
       "issue": "Run 12a3b810; Run 9620a5c1",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-model-transport.mjs",
       "reason": "Request-scoped SSE diagnostics and session-scoped public pi-ai cleanup. A local idle failure reaches existing bounded native retry only after read/iterator/transport drain, quiescent tools and acknowledged observational accounting. Preserve completed tools, files, unknown usage and current authority; no DSH core edits or whole-Run replay."
@@ -68,7 +68,7 @@
     {
       "id": "allrice-progressive-scene-provider-v1",
       "issue": "MET-179 / MET-227",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-scene-provider.mjs",
       "reason": "Public native Skill Provider keeps the backend frozen scene/adoption contract and connects personal Runs to current authorized packages with their native author name, whenToUse, metadata and invocation flags; historical unnamed packages keep their UUID names. Native invalidation refreshes the directory; exact resource locators, Worker ACL/lease and durable reads protect every returned byte and retained history. No core patch, stage credential, alternative cache, agent loop or permission grant."
@@ -76,7 +76,7 @@
     {
       "id": "allrice-employee-content-authorization-v1",
       "issue": "MET-179",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-content-guard.mjs",
       "reason": "Recheck Worker-owned frozen content provenance at the public llm/stream seam, including native retry and compaction across ordinary Run routes. A revoked generation cannot dispatch or replay its old native log. No DSH core edit, alternative loop or model-supplied permission is introduced."
@@ -84,7 +84,7 @@
     {
       "id": "allrice-codex-overload-normalization-v1",
       "issue": "Run 95cc7925; Run 22664651",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-model-errors.mjs",
       "reason": "Normalize only the exact openai-codex PI_AI_ERROR overload receipt to SERVER at the public llm/stream seam, before accounting observers. Reuse native bounded request retries; preserve unknown usage, settlement ACK gates and completed tools. Generic processing errors remain unchanged. No DSH source, dependency, policy or whole-Run replay changes. Retirement criteria and wire evidence are recorded in the reuse decisions. In 0.2.1 the exact premature Codex WebSocket 1000/1006 PI_AI_ERROR forms also map to TRANSPORT here; native retry priority, bounds, no whole-Run replay and unknown settlement remain unchanged. The rc.2 connection-closed diagnostic is localized without promoting it to a native retryable TRANSPORT failure. The gateway separately handles joined zero-write reconnects within the metered attempt."
@@ -92,7 +92,7 @@
     {
       "id": "allrice-office-native-v1",
       "issue": "MET-157",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-workbench-native-tools.mjs",
       "reason": "Expose structured Office creation/edit arguments and document structure reads to the actual native model; move authorized file listing into the same native loop. Broker validation, source checksums and tenant permissions remain authoritative. Real pinned-DSH transport tests cover all three formats and edits."
@@ -100,7 +100,7 @@
     {
       "id": "allrice-durable-native-question-wait-v1",
       "issue": "MET-153",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-dsh-waits.mjs",
       "reason": "Checkpoint a sole root's quiescent user question, drain and release its host, adopt the exact typed answer from the durable journal and continue the existing conversation once. MET-231 joins public waitForChildren and rechecks the same root/question, in-flight input, active agents/tools and current Worker lease before cancel; full accounting flush follows root idle, then rechecks the lease. The 2026-10-30 user-approved hot-wait guard refuses handoff when existing current-Run admission identities include a real child or public root inbox still holds non-root subagent-settled/agent-message input, because native dispose clears it. No extra history flag, queue or lifecycle state; ordinary stop still clears input. Host-generated questionId carries the original program Run/pause through strict v1 checkpoints; resume verifies it before adoption. Model item/call IDs cannot choose that outer ID. Active tools/children exclude parking; unknown dispatch is never replayed. No second Agent loop or implicit action approval."
@@ -108,7 +108,7 @@
     {
       "id": "allrice-durable-progress-guard-v1",
       "issue": "MET-153",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-task-progress.mjs",
       "reason": "Native middleware records request/tool receipts and pauses repeated failures through the actual authorized root Ask User transport. MET-231 binds trusted program-question provenance, Run and pause identity; only that pending question accepts an idle-root typed answer after Worker lease revalidation. Expiry fences native admission and closes the exact Host before returning the existing durable pause. Child ask remains DELEGATED_CALLER and needsLogin remains unresolved for native parent delivery. No extra Agent loop, LLM judge or implicit approval."
@@ -116,7 +116,7 @@
     {
       "id": "allrice-durable-task-clock-v1",
       "issue": "MET-153",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-task-progress.mjs",
       "reason": "Project ordinary Run activity into the durable SaaS task-clock ledger through the public agent and tool events; no legacy assistant lifecycle or descendant join."
@@ -124,7 +124,7 @@
     {
       "id": "allrice-repository-review-native-v1",
       "issue": "MET-210",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-technical-native-tools.mjs",
       "reason": "Business tool on the public dsh-tools defineTool/register/restrict seams: platform_repository_review forwards inspect/review/deliver to the ordinary independent review Job through the existing Host Broker; agent.ctx.tools.restrict limits the complete inherited profile to this tool. AllRice keeps current tenant/credential/lease authority, frozen candidate and immutable opinion/delivery accounting. Explicit employee revocation permanently invalidates completed proof through the existing Job cancellation ledger without changing succeeded history. No XML fallback, assistant report, additional agent loop or new execution authority."
@@ -132,7 +132,7 @@
     {
       "id": "allrice-workbench-native-changeset-v1",
       "issue": "MET-147",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-workbench-native-tools.mjs",
       "reason": "Expose the existing Broker changeset proposal schema to the actual native model; preserve server target binding, exact approval and file CAS. Contract tests keep native/Broker artifact and format enums aligned."
@@ -140,7 +140,7 @@
     {
       "id": "allrice-bounded-native-search-v1",
       "issue": "MET-223",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-native-web.mjs",
       "reason": "Use unmodified public dsh-tool-web definitions, rendering, timeout policy and ctx.web providers. AllRice retains frozen Run/tenant Tool Broker authority, hosted search, pinned public-network fetch and existing audit. Public tools/execute binds provider identity; call-local signal forwarding joins remote work without a second timeout/retry/lifecycle. User-approved fetchMaxOutputChars=12000; search keeps native source-count limits. Web-only preview/full-result export is retired; WeChat contracts remain unchanged."
@@ -148,14 +148,14 @@
     {
       "id": "allrice-jsonrpc-lifecycle-v1",
       "issue": "MET-85",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-jsonrpc-runtime.mjs",
       "reason": "Single Host composes public SDK AgentHandles and bounded resume-only recovery. MET-228 PR3a adds Run admission, live parent/cwd identity, tool-seam authority, frozen model-route preflight and Run-scoped input receipts through allrice-run-admission.mjs. Tool admission shares tenant/member/employee/Run/lease/deadline checks with PR1, without delivery-only workbench/execute constraints or changes to per-action policy. Public drainDescendants precedes root cancel without keepInbox and SDK shutdown. Identity/start observations and queued receipt attribution are one-way only; no child lifecycle controller, PG state, private SDK access or production delegation tool enablement. MET-229 PR3b-1a adds an existing-root-only subagent summary RPC and a separate read-only public query composition (openAt:never): catalog/header/own-descriptor authorization, per-Session live/prepared cuts, native timing/usage and text-only own output. No execution recovery, search index, external endpoint or tenant routing is added. MET-231 selects the public spawn/fork/control/list composition only for ordinary employee Runs with original server-frozen eligibility and the existing authority/accounting ports. Public Cordis disabled entries are not installed for other callers. Native defaults and frozen preferences enter the existing Host fingerprint; no child controller, new policy switch, PG state, cumulative cap or model selection is added. MET-222 reads the existing provider foreground map through session/projection, freezing original Run identity only after publication. Versioned complete snapshots and exact execution identities flow through existing WorkerOperations diagnostics JSON; missing coverage is unknown. No question/answer content, new run event, wait policy, shutdown barrier or new state is added. MET-230 controls C2 forwards only public subagents.prompt/interruptByParent after exact direct-child/root/Run/Job/generation/source checks. The existing input/cancel window and current authority deadline revoke pending native prompt admission; local command errors do not interrupt the root. Native queue/steer, cold-child same-ID continuation, inbox retention and wake convergence remain native. Verified durable-child stop preserves absent/idle/ended accepted no-op. All run-authorize authority/preflight returns recheck the captured execution before allowing or interrupting, isolating a reused Host from old callbacks. ACK means acceptance only, with no retry, new Host, child lease or command persistence in this slice. MET-230 C3 claims the existing immutable ledger once in the owning Worker command pump and exposes authenticated recorded/accepted/unknown receipts. A frozen-source prepared query may recover only real own-suffix user rpcId/messageId evidence; it never dispatches or creates a Host. C3 refusal receipt alignment preserves the seven public RemoteError admission refusal codes in the existing subagents/control result, because SDK error frames lose native codes; cancelled/internal and missing ACK remain unknown. This is one-way ledger projection only, without retries or new execution state. MET-230 Stop Q checks the native signal before tool-call dispatch and awaits the original Worker RPC after dispatch, without SDK caller abandonment. Batch web.search awaits all dispatched replies before rethrowing its first failure. This aligns native body quiescence; it does not physically cancel Worker cloud tools, extend root receipt drain or add state/protocols. MET-249 U1 projects only the three approved owner text-method tools for server-verified base Rice through existing public native tool registration. The existing Host fingerprint and initialize acknowledgement prevent reusing a shared schema or silently accepting an older artifact without projection. Current DB owner, source, lease, frozen grant, CAS and package-file confirmation remain independent gates; no new table, persisted state, private interface, shared authorization or child lifecycle change. MET-249 CSV refusal alignment extends the existing call-bound file-read denial reply to locally confirmed non-retryable type, size and pagination refusals after successful audit. Public HarnessError and DSH tool-result handling preserve the original error code and let the same turn correct its reader choice. Unknown outcomes, failed audit and cancellation stay terminal; no MIME expansion, automatic rerouting or new failure framework."
     },
     {
       "id": "allrice-session-reference-v1",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-session-references.mjs",
       "reason": "Adapt server-authorized frozen Allrice message text to the native SessionReferenceResolver. Use an isolated query port and native pre-step durable context; no runtime journal discovery, new tools or additional model loop. Platform ACL, input idempotency, visibility and queued-start rechecks remain authoritative."
@@ -163,7 +163,7 @@
     {
       "id": "allrice-managed-native-mcp-public-v2",
       "issue": "MET-192",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/src/mcp/native-transport.ts",
       "reason": "Official MCP SDK 2.2 owns connection/pagination. Its explicit injected fetch preserves AllRice current authorization, pinned egress and OAuth, with reconnect retries disabled. The exported DSH createMcpToolDefinition owns native tool output validation/materialization; frozen qualified names remain deterministic. No plugin fork or automatic write replay."
@@ -171,7 +171,7 @@
     {
       "id": "allrice-private-v4-payload-validation-v2",
       "issue": "MET-192",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-session-compatibility.mjs",
       "reason": "AllRice validates its own exact four private payloads and chronology before public V4 resume. Old private V0/V3 histories are refused by the installed generation. No unknown required event is ignored and no original journal is rewritten to bypass refusal."
@@ -179,7 +179,7 @@
     {
       "id": "allrice-final-delivery-v1",
       "issue": "MET-184; MET-192; MET-210; MET-231",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-final-delivery.mjs",
       "reason": "SaaS authority and persistence gate: root-Run-only reply origin and artifact/Office evidence bind the native message to atomic Job completion. Worker awaits public session/wait, pauses input, and may request one same-Agent/Run/model text repair via public steer with platform source (a new native turn). Public runMaintenance holds the candidate during validation; tools, retries and compaction are denied for repair, with existing content/task-progress accounting and cancellation. MET-231 follows native completed-turn closing: the latest anchored turn's last finalized nonblank public append body survives later silent steps without an inbox-source allowlist or inbox replay. Body selection grants no branch/control authority. Candidate and publication metadata share that record; full-head, lease, facts, commit and usage guards remain. No extra model call, DSH core/private API or eligibility expansion."
@@ -187,7 +187,7 @@
     {
       "id": "allrice-observed-native-close-v1",
       "issue": "MET-195",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-jsonrpc-runtime.mjs",
       "reason": "AllRice wrapper reports safe results of awaited public shutdown, root disposal and prior transport flush; its own final-response flush controls exit status. Worker records the original close request and exact owned child close with immutable per-boot readback. Nonzero/forced/unknown closure remains distinct from physical exit; no DSH core or dependency change, no historical success backfill."
@@ -195,7 +195,7 @@
     {
       "id": "allrice-employee-documents-v1",
       "issue": "MET-246",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-employee-documents.mjs",
       "reason": "Supply current V2 memory and identity-only frozen employee documents through public systemPrompt.context and exact-Agent PERSONA_PREFIX_SECTION shadowing on an admitted root. Optional PERSONA has an independent 16384-byte budget and derives only from verified frozen source; admitted descendants read only current PERSONA. Ordinary human USER/MEMORY keep existing owner/instance eligibility; V2 human Runs carry all summary ordinals and complete native text reads metered only by the existing memory Run ledger. Persona-only and scheduled inputs carry empty MEMORY and no memory tools or read ledger; retired V1 documents, source/search tools and budgets are rejected. Native persona, snapshot update/clear/resume/fork and history stay native. No new permission, private interface or alternate lifecycle."
@@ -203,7 +203,7 @@
     {
       "id": "allrice-host-native-history-v1",
       "issue": "MET-274",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/src/harness/host-history.ts",
       "reason": "Host-only append-origin transcript projection through public SessionController.inspect and dsh-session exports. Current D-entry root admission and exact immutable attachment authorization guard cold reads; version/hash/source-cursor storage never resumes an Agent, starts a VM, refreshes model auth or replays a tool. Native interrupted, unfinished, TOOL_OUTCOME_UNKNOWN and TOOL_NOT_STARTED remain distinct; native tool records do not establish external effects."
@@ -211,15 +211,15 @@
     {
       "id": "allrice-native-web-local-auth-v1",
       "issue": "MET-273",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/dsh/allrice-native-web-owner.mjs",
-      "reason": "Host-only local-auth publication through public connection.authenticatedUrl and Cordis lifecycle. The current appReady and loader generation must settle before one credential-free Upgrade confirms the existing native mux on the bound listener. A host-minted nonce and exact predeclared loopback endpoint bind bounded private retrieval to the current VM bootstrap lease. Native Connection, Gateway and SessionController own protocol and control. The employee Host uses the public WorkspaceRegistry to register its current work directory and attach matching persisted sessions before publishing local auth. The Worker joins its own HTTP/WS and exact native job. The authenticated employee owner compares native Session event receipts from this process with the original physical journal via the public SessionPersistence reader. A separate exclusive read of the attached retained disk yields observations only. An unattested or ambiguous terminal leaves the Run untouched. The Web launch stages exact current employee instructions under its private DSH_HOME/AGENTS.md and uses public system-prompt and stock preset config for identity defaults, with upstream development orientation disabled for employee profiles. Profile refresh retains the exact owner fence and job join. The managed Guest uses the public rc.2 sandbox-policy, approval and permission preset configuration plus PermissionPresetService.set to normalize restored session knobs. Workspace write retains the native confinement and uses never (local escalation denies without dispatch to an answerer); read-only remains available and Full access is unavailable. The browser can read the native permission catalog, but its generic settings writer cannot change the managed default. The Automations manager can observe an unopened employee schedule through the same authenticated owner on the exact running VM. The read is fixed to the pinned rc.2 atomically committed schedule domain under that authorized employee home and uses the native domain schema. It does not start a scheduler or write the domain. Management writes continue through the original DSH schedule RPC. For 4.2.5 Materials Science (PR-2A), the existing authenticated owner channel also carries two pure gatekeeper extensions without adding any state machine: `delivery-reject` returns immediate `[SCIENCE_CITATION_BLOCKED]` feedback through `allrice-native-delivery-capture.mjs` when L1 citation verification hard-blocks retracted/fabricated DOIs, and `observe-science-proxy-call` binds single-use root-turn proofs for the opt-in `materials_project_query` tool (registered via public `scope.tools.register` with `output: { schema, render }` and admitted via `admitScienceProxyTool` only when `allrice.materials-science` is enabled) so `ALLRICE_MP_API_KEY`/`MP_API_KEY` stays strictly in host worker memory."
+      "reason": "Host-only local-auth publication through the native webserver/entry-url event and Cordis lifecycle. Only the single authenticated token entry for the bound loopback listener can be published. The current appReady and loader generation must settle before one credential-free Upgrade confirms the existing native mux on the bound listener. A host-minted nonce and exact predeclared loopback endpoint bind bounded private retrieval to the current VM bootstrap lease. Native Connection, Gateway and SessionController own protocol and control. The employee Host uses the public WorkspaceRegistry to register its current work directory and attach matching persisted sessions before publishing local auth. The Worker joins its own HTTP/WS and exact native job. The authenticated employee owner compares native Session event receipts from this process with the original physical journal via the public SessionPersistence reader. A separate exclusive read of the attached retained disk yields observations only. An unattested or ambiguous terminal leaves the Run untouched. The Web launch stages exact current employee instructions under its private DSH_HOME/AGENTS.md and uses public system-prompt and stock preset config for identity defaults, with upstream development orientation disabled for employee profiles. Profile refresh retains the exact owner fence and job join. The managed Guest uses the public rc.2 sandbox-policy, approval and permission preset configuration plus PermissionPresetService.set to normalize restored session knobs. Workspace write retains the native confinement and uses never (local escalation denies without dispatch to an answerer); read-only remains available and Full access is unavailable. The browser can read the native permission catalog, but its generic settings writer cannot change the managed default. The Automations manager can observe an unopened employee schedule through the same authenticated owner on the exact running VM. The read uses the pinned V2 schedule domain under that authorized employee home and its public codec for retained V1 data. It does not start a scheduler or write the domain. Management writes continue through the original DSH schedule RPC. For 4.2.5 Materials Science (PR-2A), the existing authenticated owner channel also carries two pure gatekeeper extensions without adding any state machine: `delivery-reject` returns immediate `[SCIENCE_CITATION_BLOCKED]` feedback through `allrice-native-delivery-capture.mjs` when L1 citation verification hard-blocks retracted/fabricated DOIs, and `observe-science-proxy-call` binds single-use root-turn proofs for the opt-in `materials_project_query` tool (registered via public `scope.tools.register` with `output: { schema, render }` and admitted via `admitScienceProxyTool` only when `allrice.materials-science` is enabled) so `ALLRICE_MP_API_KEY`/`MP_API_KEY` stays strictly in host worker memory."
     },
     {
       "id": "allrice-native-history-source-v1",
       "issue": "MET-273",
-      "upstreamVersion": "0.2.1-rc.2",
+      "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "packages/dsh-native-history-source/src/host.ts",
       "reason": "Fixed readonly cut exporter on the existing authenticated native Host/Gateway, using one public SessionQuery observation for each exact header/event/catalog prefix and the official Typert generator. A string codec transports original JSON; host native validation never persists generated end-seed markers. Committed host manifests pin original scope/configuration and ancestry across a cold request without waking/resuming, issuing execution rights, adding a listener or Agent state. Installation, original facts writer and attachment ACL remain unbound."

@@ -150,7 +150,11 @@ export async function host({
     },
   );
   cleanups.push(async () => {
-    await ctx.subagents.drainDescendants(ctx.agents.roots());
+    await ctx.subagents.drainDescendants(
+      ctx.agents
+        .list()
+        .filter((agent) => ctx.subagents.rootOf(agent) === agent),
+    );
     await server.shutdown();
     await ctx.fiber.dispose();
   });
@@ -214,7 +218,8 @@ export async function host({
     ctx.subagents.startActivation({
       provider: 'spawn',
       label: prompt,
-      request: { parent, prompt: text(prompt) },
+      parent,
+      prompt: text(prompt),
       signal: new AbortController().signal,
       delivery: 'parent',
       ...options,

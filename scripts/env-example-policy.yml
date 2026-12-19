@@ -96,10 +96,10 @@ auditSources:
   apps/web/lib/portal/session.ts: bd502d92d9b6659b68c37a0cabd1da8933be57450578475f04cd8fc71a78f66e
   apps/web/server/portal-hosts.mjs: 968f35fbeda9e72108d0a1b55d77b6259f6d2ee952cb3d70c933ba4eaf311491
   apps/worker/src/harness/dsh-egress-environment.ts: 315fc969e7e880f139ea06e3be3c8208e0f411fb6fa760e583bbccb6aefa5594
-  apps/worker/src/harness/dsh-native-artifact.ts: 4bfaa959a69c0be3bbcbd3ed924a867889551934c6f58482b07b56691d879792
-  apps/worker/src/index.ts: 2a6d18425f532cda1616823ae4382c9f75398c868bc0f845ddc79e8f17a21e40
+  apps/worker/src/harness/dsh-native-artifact.ts: 2de7117adc81cf58f6b0e0c115e20750a16d1a1e50ccea4bcfb3d2403cdfbb92
+  apps/worker/src/index.ts: ead4dabd43d38dc18a087359c56a0c3d5967b2edb3d4aac76fe52233534a1fd0
   packages/dsh-web-composition/build.mjs: 2bbf3f0ba915c2b8e55329c662bb1b035aca6bce7cee9bfb4ade91b3d7478a98
-  packages/dsh-web-composition/build-web-entry.mjs: 6f6059d2c702f5ac01eaac952917b706571ae49a9f8b5d99a33b3d54c7a1cb62
+  packages/dsh-web-composition/build-web-entry.mjs: 442133f9127ce5acc20878c270ea0df014969370a44afe6e089d5418a3c0d3b8
   packages/contracts/src/project-resolution-script.ts: d4261249ef18115e6293d804a0d14a770e2c0df5b14a5a6db133444dd76ff9ee
   packages/contracts/src/runtime-feature-flags.ts: 9545293314ee45ed2d42dd9393a50123fad67250c4454346c341d0955bb200f9
   packages/contracts/src/runtime-v2/cloud-command-limits.ts: a6c831b9b3c85c016e88a292cf0c2baf8ff3ebc47d00cdec6bca3dc313b1ad6f

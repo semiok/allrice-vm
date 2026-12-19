@@ -87,6 +87,7 @@ import {
 } from './employee-account-navigation-panels';
 import { bindEmployeeAutomations } from './employee-automations';
 import {
+  getSchedulePresentation,
   getScheduleSnapshot,
   hasAccountScheduleDirectory,
   subscribeScheduleDirectory,
@@ -432,9 +433,11 @@ export function bindEmployeeAccountWorkbench(
       'workspaces',
       'uiWorkspace',
       'uiSession',
+      'uiSession.sessionStatus',
       'conversation',
       'remote',
       'remote.session',
+      'remote.models',
       'sidebarRight',
       'sidebarRightTabs',
       'layout',
@@ -522,13 +525,23 @@ export function bindEmployeeAccountWorkbench(
         );
       const nativeSelection = trackEmployeePluginSelection(native);
       const observedDrafts = new WeakMap<AccountWorkbenchRoot, boolean>();
-      const scheduleSeat = 'sidebar.session.row.leading';
       type ScheduleSource = HostObservable<{
         settled: boolean;
         status: 'loading' | 'ready' | 'error';
-        records: readonly { sessionId: string; status: string }[];
+        readRequest: number;
+        records: readonly {
+          status: string;
+          target:
+            | { kind: 'new' }
+            | {
+                kind: 'session' | 'new_once';
+                sessionId: string;
+              };
+        }[];
       }>;
       let scheduleSource: ScheduleSource | undefined;
+      let retrySchedule: ((since: number) => Promise<void>) | undefined;
+      let hadAuthorizedSchedule = false;
       let scheduleReady = !hasAccountScheduleDirectory();
       let sidebarScheduleKnown = scheduleReady;
       let scheduled = new Set<string>();
@@ -962,7 +975,7 @@ export function bindEmployeeAccountWorkbench(
 
       async function readDraftModels(signal: AbortSignal) {
         signal.throwIfAborted();
-        const result = await native.remote.session.modelCatalog();
+        const result = await native.remote.models.catalog();
         if (!result.ok || signal.aborted) return;
         const options: DraftModel[] = result.value.groups.flatMap((group) =>
           group.models.map((model) => ({
@@ -1088,8 +1101,8 @@ export function bindEmployeeAccountWorkbench(
           ]);
           const queue = taskQueue;
           if (!queue) throw Error('Draft queue unavailable');
-          attachments = conversation.createDrafts(id, input.files);
-          const files = attachments.filter(({ kind }) => kind === 'file');
+          attachments = conversation.createDrafts(id, input.files, true);
+          const files = attachments;
           const [, , catalog] = await Promise.all([
             waitForDraftSnapshot(
               () => (queue.ready(root) ? true : undefined),
@@ -1345,28 +1358,18 @@ export function bindEmployeeAccountWorkbench(
         const binding = native.sessions.binding(id);
         if (!binding || revokedBindings.has(binding)) return;
         revokedBindings.add(binding);
-        const info = native.sessions.retainInfo(id);
-        if (!info.getSnapshot().referenceCount) return;
-        // Explicit native tabs can own a view after the main reference moves.
-        // Give the normal React unmount its commit before recycling the entry.
-        const checkRetirement = () => {
-          if (active.aborted) return;
-          const cleanup = () => clearTimeout(check);
-          const check = setTimeout(() => {
-            active.removeEventListener('abort', cleanup);
-            if (
-              native.sessions.binding(id) === binding &&
-              info.getSnapshot().referenceCount
-            )
-              port.replaceNativeDocument?.(getSelected()?.root.target);
-          }, 150);
-          active.addEventListener('abort', cleanup, { once: true });
-        };
-        if (request?.creating && !request.signal.aborted)
-          request.signal.addEventListener('abort', checkRetirement, {
-            once: true,
-          });
-        else checkRetirement();
+        // Hide the old view and withdraw its Host scope before disposing its
+        // RC.4 Session scope. Native tabs may still hold the old reference.
+        void Promise.resolve().then(async () => {
+          if (active.aborted || native.sessions.binding(id) !== binding) return;
+          try {
+            await binding.ctx.fiber.dispose();
+          } catch {
+            // If Cordis could not retire the generation, recycle the document.
+          }
+          if (!active.aborted && native.sessions.binding(id) === binding)
+            port.replaceNativeDocument?.(getSelected()?.root.target);
+        });
       }
 
       function watchNativeAuthority(
@@ -1437,58 +1440,8 @@ export function bindEmployeeAccountWorkbench(
             mounted &&
             (mounted === id ||
               native.sessions.subagentAddress(mounted)?.parentSessionId === id)
-          ) {
+          )
             retireNativeBinding(mounted);
-            if (revoked && request?.creating && !request.signal.aborted) {
-              // The pending panel already shields the old view. Let the
-              // intended native open consume this navigation and release it.
-              request.signal.addEventListener(
-                'abort',
-                () => {
-                  queueMicrotask(() => {
-                    if (
-                      !active.aborted &&
-                      !selected &&
-                      nativeSelection.selected() === mounted
-                    )
-                      withdrawCurrent(true, false, revoked);
-                  });
-                },
-                { once: true },
-              );
-              return;
-            }
-            // rc.2 releases the native main reference when another authorized
-            // root known to the Session Controller takes ownership. The
-            // unavailable panel masks the native selection change.
-            const { archivedSessionIds } = native.workspaces.list.getSnapshot();
-            const { ids } = native.sessions.list.getSnapshot();
-            const fallback = port.getDirectory()?.roots.find((root) => {
-              const target = root.target
-                .nativeSessionId as SessionReference['sessionId'];
-              const binding = native.sessions.binding(target);
-              return (
-                target !== id &&
-                !archivedSessionIds.includes(target) &&
-                (binding || ids.includes(target)) &&
-                (!binding || !revokedBindings.has(binding)) &&
-                rootFor(root.target) === root
-              );
-            });
-            if (fallback) {
-              const panel = native.layout.panelInfo.getSnapshot().activePanelId;
-              try {
-                const target = fallback.target
-                  .nativeSessionId as SessionReference['sessionId'];
-                watchNativeAuthority(fallback, target);
-                native.uiWorkspace.openSession(target);
-                if (panel && panel !== unavailable)
-                  native.layout.selectPanel(panel);
-              } catch {
-                port.replaceNativeDocument?.();
-              }
-            } else port.replaceNativeDocument?.();
-          }
         };
 
         pluginNavigation.preserveDuringWithdrawal(
@@ -2312,10 +2265,7 @@ export function bindEmployeeAccountWorkbench(
           if (!id) return 'pending';
           markAccountRootTiming(root.signal, 'nativeSessionSeen');
           const binding = native.sessions.binding(id);
-          if (binding && revokedBindings.has(binding)) {
-            port.replaceNativeDocument?.(root.target);
-            return 'unavailable';
-          }
+          if (binding && revokedBindings.has(binding)) return 'pending';
           const prepareNow =
             (preparingNew || root === startupRoot) &&
             (!authorized || authorized());
@@ -2835,43 +2785,71 @@ export function bindEmployeeAccountWorkbench(
       const offStatus = sidebarStatus.subscribe(publish);
       let offSchedule: (() => void) | undefined;
       function updateSchedule() {
-        const native = scheduleSource?.getSnapshot();
+        const observation = scheduleSource?.getSnapshot();
         const account = hasAccountScheduleDirectory();
         const catalog = getScheduleSnapshot()?.catalog;
+        const withdrawn = hadAuthorizedSchedule && !catalog;
+        hadAuthorizedSchedule = !!catalog;
+        const retry = retrySchedule;
+        // A directory change can withdraw the authorized pair without a Host
+        // schedule event. Ask the passive native catalog to read it again.
+        if (
+          account &&
+          withdrawn &&
+          observation?.status === 'ready' &&
+          !getSchedulePresentation().refreshing &&
+          retry
+        ) {
+          queueMicrotask(() => {
+            if (
+              !active.aborted &&
+              retrySchedule === retry &&
+              !getScheduleSnapshot()?.catalog
+            )
+              void retry(observation.readRequest).catch(() => {});
+          });
+        }
         scheduleReady =
-          (!account && !native) ||
-          (native?.status === 'ready' &&
-            native.settled &&
+          (!account && !observation) ||
+          (observation?.status === 'ready' &&
+            observation.settled &&
             (!account || !!catalog));
         // An authorized pair still describes the sidebar during revalidation.
         // Reuse additionally requires the current native read to have settled.
         sidebarScheduleKnown =
-          scheduleReady || (native?.status === 'loading' && !!catalog);
-        const records = catalog?.records ?? (account ? [] : native?.records);
+          scheduleReady || (observation?.status === 'loading' && !!catalog);
+        const records =
+          catalog?.records ?? (account ? [] : observation?.records);
         scheduled = new Set(
-          records
-            ?.filter(({ status }) => status === 'active')
-            .map(({ sessionId }) => sessionId),
+          records?.flatMap(({ status, target }) =>
+            status === 'active' && target.kind !== 'new'
+              ? [target.sessionId]
+              : [],
+          ),
         );
         publish();
       }
       const offScheduleDirectory = subscribeScheduleDirectory(updateSchedule);
       function syncScheduleSource() {
         const entry = native.slots
-          .entriesOfSlot(scheduleSeat)
-          .find(({ options }) => options.id === 'schedule-mark');
-        const next = (
-          entry?.inject?.() as
-            { hooks?: { catalog?: ScheduleSource } } | undefined
-        )?.hooks?.catalog;
-        if (next === scheduleSource) return;
+          .entriesOfSlot('main')
+          .find(({ options }) => options.key === 'schedules');
+        const props = entry?.inject?.() as
+          | {
+              readonly hooks: { readonly catalog: ScheduleSource };
+              readonly onRetry: (since: number) => Promise<void>;
+            }
+          | undefined;
+        const next = props?.hooks.catalog;
+        if (next === scheduleSource && props?.onRetry === retrySchedule) return;
         offSchedule?.();
         scheduleSource = next;
+        retrySchedule = props?.onRetry;
         offSchedule = next?.subscribe(updateSchedule);
         updateSchedule();
       }
       const offScheduleSlot = native.on('slots/changed', (name) => {
-        if (name === scheduleSeat) syncScheduleSource();
+        if (name === 'main') syncScheduleSource();
       });
       active.addEventListener(
         'abort',

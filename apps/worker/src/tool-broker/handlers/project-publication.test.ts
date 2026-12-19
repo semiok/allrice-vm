@@ -1,3 +1,4 @@
+import { executeNativeTool } from '../../../test/native-tool-call.fixture.js';
 import { randomUUID, createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as DatabaseModule from '@allrice/database';
@@ -241,7 +242,7 @@ async function nativeAttempt(
         },
       }),
     );
-    const result = await ctx.tools.execute({
+    const result = await executeNativeTool(ctx.tools, {
       name: 'workspace_project',
       callId: f.input.call.id as ToolExecutionInput['callId'],
       arguments: {},

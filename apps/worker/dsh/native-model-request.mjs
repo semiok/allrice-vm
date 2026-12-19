@@ -16,6 +16,7 @@ import {
 
 import { installDeferredAutomationCompaction } from './native-compaction.mjs';
 import {
+  isNativeScheduleChangeNotice,
   observeDelegatedInputs,
   observePromptOrigins,
   readSkillInputAdmission,
@@ -469,6 +470,18 @@ export function mountNativeModel({
               ?.brandMediaSearchGrant?.(agent, input),
         );
       }
+      const limitSearch = openSearch && managed.limitManagedSearchRequest;
+      const withSearchLimits = (proof) =>
+        limitSearch
+          ? {
+              ...proof,
+              completeRequest(request, grants) {
+                return limitSearch(
+                  proof.completeRequest?.(request, grants) ?? request,
+                );
+              },
+            }
+          : proof;
       const terminalAttestations = createNativeRunTerminalAttestations(
         (session) => scope.sessions.flush(session),
       );
@@ -1240,19 +1253,29 @@ export function mountNativeModel({
               ...(retained && { historicalModels: retained }),
               lifetime: signal,
               resolveCallReference,
-              prepareSkillHistory:
-                account?.prepareSkillHistory &&
-                ((request, active) =>
-                  account.prepareSkillHistory(request, active, () =>
-                    readSkillInputAdmission(
-                      scope,
-                      currentSession(request.sessionId),
-                      request,
-                      delegations,
-                      active,
-                      promptFacts.canCompactBeforeStep,
-                    ),
-                  )),
+              prepareSkillHistory: (outgoing, active) => {
+                // A management notice carries display text. The Host proves
+                // the actual reminder independently before provider dispatch.
+                const messages = outgoing.messages.filter(
+                  (message) => !isNativeScheduleChangeNotice(message),
+                );
+                const request =
+                  messages.length === outgoing.messages.length
+                    ? outgoing
+                    : { ...outgoing, messages };
+                return account?.prepareSkillHistory
+                  ? account.prepareSkillHistory(request, active, () =>
+                      readSkillInputAdmission(
+                        scope,
+                        currentSession(request.sessionId),
+                        request,
+                        delegations,
+                        active,
+                        promptFacts.canCompactBeforeStep,
+                      ),
+                    )
+                  : Promise.resolve({ request });
+              },
               observeSkillLoadContext: account?.observeSkillLoadContext,
               ...(modelAdapter.managedStream && account?.takeManagedTurnReceipt
                 ? { managedStream: true }
@@ -1310,51 +1333,57 @@ export function mountNativeModel({
                         vocationalClaim,
                         active,
                       )) ?? request;
-                    const team = (await account.prepareTeamModelRequest(
-                      projected,
-                      async (sessionId, proofSignal) => {
-                        if (delegations.isTeamChild(sessionId)) return true;
-                        const session = scope.sessions.get(sessionId);
-                        const turn = session ? delegations.turn(session) : null;
-                        if (!session || turn === null) return false;
-                        const origin = await observePromptOrigins(
-                          scope,
-                          session,
-                          session.seq - 1,
-                          turn,
-                          'compaction',
-                          delegations,
-                          proofSignal,
-                          promptFacts.canCompactBeforeStep,
-                        );
-                        return origin?.teamRelay === true;
-                      },
-                      readSubagent
-                        ? {
-                            epoch:
-                              adopted?.subagentGrantEpoch ??
-                              account.subagentChildEpoch(session.id),
-                            tools:
-                              !!adopted &&
-                              !adopted.scheduled?.length &&
-                              !adopted.goal &&
-                              !adopted.teamRelay &&
-                              (!adopted.delegated ||
-                                !!adopted.subagentGrantEpoch),
-                          }
-                        : undefined,
-                      {
-                        personalMemoryInput:
-                          !request.purpose && request.sessionId
-                            ? delegations.personalMemoryInput(request.sessionId)
-                            : undefined,
-                        automationInputId:
-                          !request.purpose && request.sessionId
-                            ? delegations.automationInput(request.sessionId)
-                            : undefined,
-                        signal: active,
-                      },
-                    )) ?? { request: projected };
+                    const team = withSearchLimits(
+                      (await account.prepareTeamModelRequest(
+                        projected,
+                        async (sessionId, proofSignal) => {
+                          if (delegations.isTeamChild(sessionId)) return true;
+                          const session = scope.sessions.get(sessionId);
+                          const turn = session
+                            ? delegations.turn(session)
+                            : null;
+                          if (!session || turn === null) return false;
+                          const origin = await observePromptOrigins(
+                            scope,
+                            session,
+                            session.seq - 1,
+                            turn,
+                            'compaction',
+                            delegations,
+                            proofSignal,
+                            promptFacts.canCompactBeforeStep,
+                          );
+                          return origin?.teamRelay === true;
+                        },
+                        readSubagent
+                          ? {
+                              epoch:
+                                adopted?.subagentGrantEpoch ??
+                                account.subagentChildEpoch(session.id),
+                              tools:
+                                !!adopted &&
+                                !adopted.scheduled?.length &&
+                                !adopted.goal &&
+                                !adopted.teamRelay &&
+                                (!adopted.delegated ||
+                                  !!adopted.subagentGrantEpoch),
+                            }
+                          : undefined,
+                        {
+                          personalMemoryInput:
+                            !request.purpose && request.sessionId
+                              ? delegations.personalMemoryInput(
+                                  request.sessionId,
+                                )
+                              : undefined,
+                          automationInputId:
+                            !request.purpose && request.sessionId
+                              ? delegations.automationInput(request.sessionId)
+                              : undefined,
+                          signal: active,
+                        },
+                      )) ?? { request: projected },
+                    );
                     if (vocationalClaim !== 'team-return') return team;
                     if (!team.finalize) {
                       promptFacts.recordVocationalDispatch(
@@ -1375,7 +1404,9 @@ export function mountNativeModel({
                       },
                     };
                   }
-                : undefined,
+                : limitSearch
+                  ? async (request) => withSearchLimits({ request })
+                  : undefined,
             },
           }),
         );

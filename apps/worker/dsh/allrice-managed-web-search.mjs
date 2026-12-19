@@ -54,6 +54,12 @@ function withManagedSearchLimits(schema) {
   };
 }
 
+export function limitManagedSearchRequest(request) {
+  return request.tools
+    ? { ...request, tools: request.tools.map(withManagedSearchLimits) }
+    : request;
+}
+
 /** One proof per invocation of the native provider, owned by its tool body. */
 export function observeManagedSearchCalls(
   scope,
@@ -63,17 +69,6 @@ export function observeManagedSearchCalls(
   readBrandMediaGrant,
 ) {
   const pending = new Map();
-  scope.on(
-    'system-prompt/assemble',
-    async (_assembly, _context, next) => {
-      const assembled = await next();
-      return {
-        ...assembled,
-        tools: assembled.tools.map(withManagedSearchLimits),
-      };
-    },
-    { global: true, prepend: true },
-  );
   scope.on(
     'tools/execute',
     async (exec, next) => {

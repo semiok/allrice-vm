@@ -31,7 +31,10 @@ const require = createRequire(import.meta.url);
 const packageRoot = fileURLToPath(new URL('../', import.meta.url));
 const repoRoot = resolve(packageRoot, '../..');
 const layoutPackage = '@deepseek-ai/dsh-client-ui-layout';
-const layoutVersion = '0.2.1-rc.2';
+const installedDsh = require('@deepseek-ai/dsh/package.json') as {
+  version: string;
+};
+const layoutVersion = installedDsh.version;
 
 /** Reuse the installed repository graph without reading a user's pnpm config. */
 export async function prepareInstalledProfileLock(
@@ -330,7 +333,7 @@ export async function startInstalledProfile(
         join(profile, 'node_modules', layoutPackage, 'lib/client.js'),
       );
       expect(createHash('sha256').update(layout).digest('hex')).toBe(
-        '686fb83c91c8ff8d03c365bb666ef34dacc3dd110eb768deacbc7998b885c8c1',
+        'd6648aaaf9cca96387c3b835c7fbd1d9eddcfe4751336b50b59597756023b9ec',
       );
     }
     const installed = join(
@@ -349,7 +352,8 @@ export async function startInstalledProfile(
         ? resolve(process.env.ALLRICE_DSH_WEB_HOST_ANCHOR)
         : require.resolve('@deepseek-ai/dsh/package.json'),
     );
-    const expectedDshVersion = options.expectedDshVersion ?? '0.2.1-rc.2';
+    const expectedDshVersion =
+      options.expectedDshVersion ?? installedDsh.version;
     expect(hostRequire('@deepseek-ai/dsh/package.json').version).toBe(
       expectedDshVersion,
     );
@@ -507,9 +511,19 @@ export async function startInstalledProfile(
       if (authUrl) break;
       await delay(100);
     }
-    if (!authUrl)
-      throw new Error('Native test Host did not publish its own Web login URL');
-    return { root, origin, authUrl, close };
+    if (!authUrl) {
+      const diagnostics = output
+        .replace(/https?:\/\/[^\s]+/g, '[URL]')
+        .replace(/(?:token|authorization|password)[=:]\s*[^\s]+/gi, '[secret]')
+        .slice(-4000);
+      throw new Error(
+        'Native test Host did not publish its own Web login URL',
+        {
+          cause: new Error(diagnostics || 'Host produced no output'),
+        },
+      );
+    }
+    return { root, origin, authUrl, close, dshVersion: expectedDshVersion };
   } catch (error) {
     await close();
     throw error;

@@ -146,6 +146,18 @@ export class AccountToolLeaseUnconfirmedError extends Error {
   }
 }
 
+/** Join the exact Agent's lease before admitting work to native ToolStep. */
+export async function prepareAccountTeamTools(
+  leases: Pick<ReturnType<typeof createAccountToolLeases>, 'watch' | 'ready'>,
+  agent: Agent,
+  signal: AbortSignal,
+  requireUnblocked = true,
+) {
+  leases.watch(agent);
+  await leases.ready(agent, signal, requireUnblocked);
+  signal.throwIfAborted();
+}
+
 export function createAccountToolLeases(input: {
   lifetime: AbortSignal;
   generation: string;

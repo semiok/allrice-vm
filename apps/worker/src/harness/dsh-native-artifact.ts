@@ -3,7 +3,15 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import { createRequire, isBuiltin } from 'node:module';
 import { readFile, readdir, lstat, realpath } from 'node:fs/promises';
-import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import {
+  basename,
+  dirname,
+  isAbsolute,
+  join,
+  relative,
+  resolve,
+  sep,
+} from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { parse } from 'acorn';
 import { parseDocument, isMap, isSeq, isScalar } from 'yaml';
@@ -79,7 +87,7 @@ interface NativeInstallationFact {
   distribution: { generation: string; version: string; commit: string };
   nativeLoaderExtension: null | {
     package: 'node-addon-native-custom-loader';
-    version: '0.1.9';
+    version: '0.1.9' | '0.1.10';
     optionalDependencies: Record<string, string>;
   };
 }
@@ -155,6 +163,7 @@ function rootDistribution(bytes: Buffer) {
       generation?: unknown;
       version?: unknown;
       commit?: unknown;
+      cordisVersion?: unknown;
     }[];
   };
   const selected = Array.isArray(catalog.generations)
@@ -175,6 +184,13 @@ function rootDistribution(bytes: Buffer) {
   return {
     generation: selected.generation as string,
     version: selected.version,
+    cordisVersion:
+      typeof selected.cordisVersion === 'string' &&
+      /^\d+\.\d+\.\d+$/.test(selected.cordisVersion)
+        ? selected.cordisVersion
+        : selected.generation === 'dsh-0.2.1-rc.2-687f282'
+          ? '4.0.5'
+          : undefined,
   };
 }
 
@@ -214,7 +230,8 @@ export async function measureDshNativeArtifact(
   };
   const native = join(root, nativeDirectory);
   const distributionBytes = await bytesAt(join(native, 'distribution.json'));
-  const distribution = rootDistribution(distributionBytes);
+  const { cordisVersion, ...distribution } =
+    rootDistribution(distributionBytes);
   let installation: NativeInstallationFact | undefined;
   let contractsRuntime: ContractsRuntimeFact | undefined;
   if (format === 2) {
@@ -528,6 +545,12 @@ export async function measureDshNativeArtifact(
       files: members.sort((a, b) => order(a.path, b.path)),
     };
   };
+  const nativeLoaderVersion =
+    distribution.version === '0.2.1-rc.2'
+      ? '0.1.9'
+      : distribution.version === '0.3.0-rc.4'
+        ? '0.1.10'
+        : undefined;
   const visit = async (path: string): Promise<void> => {
     const cached = packages.has(path);
     observeNative(observer, { kind: 'cache', hit: cached });
@@ -549,7 +572,7 @@ export async function measureDshNativeArtifact(
     if (
       format === 2 &&
       metadata.name === 'node-addon-native-custom-loader' &&
-      metadata.version !== '0.1.9'
+      metadata.version !== nativeLoaderVersion
     )
       fail('NATIVE_LOADER_UNSUPPORTED');
     const item: PackageFact = {
@@ -706,9 +729,9 @@ export async function measureDshNativeArtifact(
     // effective optional edges explicitly. Historical approved roots retain
     // their original v1 identity and are never reinterpreted by this rule.
     if (
-      distribution.version === '0.2.1-rc.2' &&
+      nativeLoaderVersion &&
       metadata.name === 'node-addon-native-custom-loader' &&
-      metadata.version === '0.1.9'
+      metadata.version === nativeLoaderVersion
     ) {
       const loader =
         format === 1
@@ -720,7 +743,9 @@ export async function measureDshNativeArtifact(
         format === 2
           ? dependencyEdges.find(
               (edge) =>
-                edge.name === metadata.name && edge.target === inside(path),
+                edge.name === metadata.name &&
+                edge.target === inside(path) &&
+                basename(edge.importer) === 'node-addon-require-builtin',
             )
           : undefined;
       const entry =
@@ -738,12 +763,12 @@ export async function measureDshNativeArtifact(
       if (workspace.errors.length) fail('NATIVE_LOADER_EXTENSION');
       const extension =
         workspace.toJS()?.packageExtensions?.[
-          'node-addon-native-custom-loader@0.1.9'
+          'node-addon-native-custom-loader@' + nativeLoaderVersion
         ]?.optionalDependencies;
       if (format === 2) {
         const selectedExtension =
           workspace.toJS()?.packageExtensions?.[
-            'node-addon-native-custom-loader@0.1.9'
+            'node-addon-native-custom-loader@' + nativeLoaderVersion
           ];
         if (
           !selectedExtension ||
@@ -769,21 +794,23 @@ export async function measureDshNativeArtifact(
         .sort(order);
       if (
         published.name !== 'node-addon-require-builtin' ||
-        published.version !== '0.1.9' ||
+        published.version !== nativeLoaderVersion ||
         !extension ||
         JSON.stringify(Object.keys(platforms).sort(order)) !==
           JSON.stringify(expected) ||
         JSON.stringify(Object.keys(extension).sort(order)) !==
           JSON.stringify(expected) ||
         expected.some(
-          (name) => platforms[name] !== '0.1.9' || extension[name] !== '0.1.9',
+          (name) =>
+            platforms[name] !== nativeLoaderVersion ||
+            extension[name] !== nativeLoaderVersion,
         )
       )
         fail('NATIVE_LOADER_EXTENSION');
       if (format === 2)
         installation!.nativeLoaderExtension = {
           package: 'node-addon-native-custom-loader',
-          version: '0.1.9',
+          version: nativeLoaderVersion,
           optionalDependencies: Object.fromEntries(
             expected.map((name) => [name, platforms[name]!]),
           ),
@@ -803,7 +830,7 @@ export async function measureDshNativeArtifact(
         const binary = JSON.parse(
           (await bytesAt(join(target, 'package.json'))).toString(),
         ) as PackageMetadata;
-        if (binary.name !== name || binary.version !== '0.1.9')
+        if (binary.name !== name || binary.version !== nativeLoaderVersion)
           fail('NATIVE_LOADER_PLATFORM_MISMATCH');
         if (name === host) hostPresent = true;
       }
@@ -1113,6 +1140,16 @@ export async function measureDshNativeArtifact(
         typeof name.value !== 'string'
       )
         fail('PROFILE_DYNAMIC_NAME');
+      const disabled = entry.get('disabled', true);
+      if (
+        distribution.version === '0.3.0-rc.4' &&
+        profile === nativeProfiles.restricted &&
+        (name.value === '@deepseek-ai/dsh-cua' ||
+          name.value === '@deepseek-ai/dsh-cua/runtime-group') &&
+        isScalar(disabled) &&
+        Object.is(disabled.value, true)
+      )
+        continue;
       nativeImports.push({
         importer: profile,
         specifier: name.value,
@@ -1233,7 +1270,9 @@ export async function measureDshNativeArtifact(
       if (
         metadata.name !== name ||
         metadata.version !==
-          (name === '@deepseek-ai/cordis' ? '4.0.5' : distribution.version)
+          (name === '@deepseek-ai/cordis'
+            ? cordisVersion
+            : distribution.version)
       )
         fail('CONTROL_OR_METADATA_VERSION');
       if (

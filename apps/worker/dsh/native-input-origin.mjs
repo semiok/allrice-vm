@@ -1,7 +1,9 @@
+import { hasDirectNativeParent } from './allrice-agent-tree.mjs';
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { isNativeRuntimeContext } from './allrice-native-run-journal.mjs';
 import { isNativeOrdinaryRoot, original } from './native-object-identity.mjs';
+import { isNativeScheduleMutation } from './native-tool-proof.mjs';
 
 function nativeOriginInput(source) {
   return ['user', 'agent-message', 'subagent-settled'].includes(source?.kind);
@@ -70,6 +72,43 @@ export function readScheduledMessage(message) {
     };
   } catch {
     return null;
+  }
+}
+
+/** RC.4 also stamps management notices with the Schedule source. */
+export function isNativeScheduleChangeNotice(message) {
+  const block = message.content?.[0];
+  if (
+    message.source?.kind !== 'schedule' ||
+    message.content?.length !== 1 ||
+    block?.type !== 'text' ||
+    typeof block.text !== 'string' ||
+    block.text.length > 2048
+  )
+    return false;
+  const lines = block.text.split('\n');
+  const idField = 'schedule_id_json: ';
+  const titleField = 'schedule_title_json: ';
+  if (
+    lines.length !== 6 ||
+    lines[0] !== '[SCHEDULE CHANGE]' ||
+    !/^change: (created|updated|deleted)$/u.test(lines[3]) ||
+    !lines[4].startsWith(idField) ||
+    !lines[5].startsWith(titleField)
+  )
+    return false;
+  try {
+    const id = JSON.parse(lines[4].slice(idField.length));
+    const title = JSON.parse(lines[5].slice(titleField.length));
+    return (
+      typeof id === 'string' &&
+      id.length > 0 &&
+      id.length <= 256 &&
+      typeof title === 'string' &&
+      title.length > 0
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -180,6 +219,7 @@ export function readPromptOrigins(
     if (goal && source?.kind === 'tool-goal' && source.form === 'notice')
       continue;
     if (source?.kind === 'schedule') {
+      if (isNativeScheduleChangeNotice(event.data)) continue;
       const delivery = readScheduledMessage(event.data);
       if (!delivery || scheduled.length === 64) return null;
       scheduled.push(delivery);
@@ -526,9 +566,12 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
   );
   let group = [];
   let cleanMemoryTurn = true;
+  let lastScheduleCall = -1;
   let originalGroup;
   let latestGroup;
   for (const event of currentTurn) {
+    if (event.type === 'tool/call' && isNativeScheduleMutation(event.data.name))
+      lastScheduleCall = event.seq;
     if (event.type === 'step/start') {
       if (group.length) {
         originalGroup ??= group;
@@ -538,6 +581,7 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
     }
     if (
       event.type === 'user/message' &&
+      !isNativeScheduleChangeNotice(event.data) &&
       ((event.data.source?.kind !== 'user' &&
         (event.data.source?.kind === 'compact-checkpoint' ||
           !isNativeRuntimeContext(event.data.source, event))) ||
@@ -581,7 +625,12 @@ export function observeOriginalRequest(observed, cursor, turn, origin) {
     ...empty,
     human: latest?.proof ?? null,
     memoryWriteText:
-      cleanMemoryTurn && latest?.textOnly && originalHuman ? latest.text : null,
+      cleanMemoryTurn &&
+      latest?.textOnly &&
+      originalHuman &&
+      latest.proof.sequence > lastScheduleCall
+        ? latest.text
+        : null,
     vocationalFiles,
     originalHuman: latest?.textOnly === false ? null : originalHuman,
     firstMemoryAttempt:
@@ -775,10 +824,22 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       const child = liveAgent(id);
       const parentId = child?.session.header.parentSession;
       const parent = parentId && liveAgent(parentId);
-      if (!parent || !scope.agents.isOwnedBy(id, parent)) return;
-      const team = scope.get?.('agentTeams')?.tryMembership(child);
-      const teamMember =
-        team?.role === 'teammate' && original(team.root) === parent;
+      if (!hasDirectNativeParent(scope, child, parent)) return;
+      try {
+        const runtime = scope.get?.('subagents');
+        if (!runtime || runtime.rootOf(child) !== runtime.rootOf(parent))
+          return;
+      } catch {
+        return;
+      }
+      const account = scope.get?.('allriceAccountGuestReady');
+      const teamMount = account?.teamMountSignal?.(child);
+      const teamMember = Boolean(
+        teamMount &&
+        !teamMount.aborted &&
+        scope.get?.('agentTeams')?.isEnabled(child) &&
+        runtimeRoot(child) === parent,
+      );
       const subagentEpoch = teamMember
         ? undefined
         : scope.get?.('allriceAccountGuestReady')?.subagentChildEpoch?.(id);
@@ -838,6 +899,13 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     },
     global,
   );
+  function runtimeRoot(agent) {
+    try {
+      return original(scope.get?.('subagents')?.rootOf(agent));
+    } catch {
+      return undefined;
+    }
+  }
   function sameNativeTeam(sender, receiver, from, to) {
     const lead = from?.child === sender ? from.parent : sender;
     if (
@@ -847,13 +915,11 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
     )
       return false;
     const teams = scope.get?.('agentTeams');
-    const first = teams?.tryMembership(sender);
-    const second = teams?.tryMembership(receiver);
     return (
-      first?.role === (sender === lead ? 'lead' : 'teammate') &&
-      second?.role === (receiver === lead ? 'lead' : 'teammate') &&
-      original(first.root) === lead &&
-      original(second.root) === lead
+      runtimeRoot(sender) === lead &&
+      runtimeRoot(receiver) === lead &&
+      teams?.isEnabled(sender) &&
+      teams.isEnabled(receiver)
     );
   }
 
@@ -929,7 +995,11 @@ export function observeDelegatedInputs(scope, observedClaim = () => false) {
       const state = turns.get(session);
       if (state?.turn !== turn) return;
       if (record) state.claimed.set(message.id, record);
-      if (!isNativeOrdinaryRoot(session.header)) return;
+      if (
+        !isNativeOrdinaryRoot(session.header) ||
+        isNativeScheduleChangeNotice(message)
+      )
+        return;
       const direct = nativePromptOccurrence(session, message, turn);
       // An undefined slot has seen no claim. Any competing input closes it.
       state.preStepPrompt = state.preStepPrompt === undefined ? direct : null;

@@ -25,8 +25,7 @@ export const dynamic = 'force-dynamic';
 const scheduleMethods = new Set([
   'schedule/catalog',
   'schedule/history',
-  'schedule/update',
-  'schedule/delete',
+  'schedule/edit',
 ]);
 const directoryEmployee = z.object({ id: UuidSchema, workspaceId: UuidSchema });
 const catalogReply = z.object({
@@ -39,8 +38,16 @@ const catalogReply = z.object({
 });
 const scheduleActionTarget = z.object({
   args: z.object({
-    request: z.object({ id: z.string().min(1), sessionId: z.string().min(1) }),
+    request: z.object({ id: z.string().min(1) }),
   }),
+});
+const scheduleActionReply = z.object({
+  type: z.literal('server-response'),
+  rpcId: z.string(),
+  result: z.discriminatedUnion('ok', [
+    z.object({ ok: z.literal(false) }),
+    z.object({ ok: z.literal(true), value: z.object({ id: z.string() }) }),
+  ]),
 });
 
 function scheduleEmployeeId(id: string, local: string) {
@@ -85,9 +92,18 @@ async function authorizeSchedulePublication(
     }
   } else {
     const { request } = scheduleActionTarget.parse(fields.payload).args;
-    const employee = scheduleEmployeeId(request.id, local);
-    if (employee !== scheduleEmployeeId(request.sessionId, local))
+    const reply = scheduleActionReply.safeParse(
+      JSON.parse(new TextDecoder().decode(bytes)),
+    );
+    // V2 requests name the task alone. Worker proves its fixed Session before
+    // dispatch. Bind the returned task to the request before checking its owner.
+    if (
+      !reply.success ||
+      reply.data.rpcId !== fields.rpcId ||
+      (reply.data.result.ok && reply.data.result.value.id !== request.id)
+    )
       throw new DataAccessError('authorization_denied');
+    const employee = scheduleEmployeeId(request.id, local);
     if (employee !== local) required.set(employee, undefined);
   }
   const { actor, organizationId, sessionId } = input.context;

@@ -22,25 +22,25 @@ import { pipeline } from 'node:stream/promises';
 import { pathToFileURL } from 'node:url';
 
 const basePin =
-  'af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2';
+  'ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903';
 export const source = Object.freeze({
   baseImage: 'docker.io/library/node@sha256:' + basePin,
-  nodeVersion: '22.23.2',
-  dshVersion: '0.2.1-rc.2',
+  nodeVersion: '24.22.3',
+  dshVersion: '0.3.0-rc.4',
   descriptorSha256:
-    'c445d4472b9e523b3a671102ec26576df36b05327b2d704b8cec1390b6b2d2d4',
+    '5d2fe233a8aee476a03315ce280e95b91515d23e2e68268459e07dc0c4602beb',
   manifestSha256:
-    '6f5832697bc55c9bb31badd3a76afdb45ae0289bcedf52c01d68fa116ff261ca',
+    'e7fabfe1aeadcf2a4dd94bf1719e6e6882d01911785f032eae810e0f2246afdb',
   artifactSha256:
-    '24b043342743f063f4dbacdffbf825d7bc82b20d519566ba093215f765286543',
+    'c942e3bf2a15b74571f9ea03f0688f064b02bea2dda5f74c8c8c5243de6c6e25',
   originalDshTarSha256:
-    '306d3e314b50b7a369642de939fea21616f582bcbe7b74f2936a00c2240699b8',
+    '73595a8c6766ef6219f4853a83f94a81dfe49beb9ffb73115dc5ceed6d2cdf93',
   originalDshManifestSha256:
-    '44973b86f10555e9cf1ae07c4376fa97801fb15eec56fdc35549582a8b4cdd6f',
+    '2b3fa340d2aeb83412018645be68511651500efb394cfec68c7755d851e9526f',
   originalDshTreeSha256:
-    'e18d3f608aeab12e19918eddd7846af1659530949303a94a58a4ba3f3b74f310',
+    '6daf6c30c055c031cf711ffbb42826ee0374167a18d35c126b1957d635898016',
   treeSha256:
-    'b1c66947f6e9d4f4da0fbb2a3315223657f60e21e002b928d2f4f532b190e20b',
+    '8d9bf67ba4b66a0bbb6c9b2ec0d0ca854cb9a37e4ac8add3b6b0b77d7af995e0',
   bubblewrapVersion: '0.8.0-2+deb12u1',
   bubblewrapDebSha256:
     'd044ba1d7961d835669035fcd1e11121f1dc960a1a2e1c6489a93ea44e083557',

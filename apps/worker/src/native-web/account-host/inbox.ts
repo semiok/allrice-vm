@@ -1,3 +1,4 @@
+import { isFixedSessionSchedule } from '../../d-entry/schedule-snapshot.js';
 import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
 import { randomUUID } from 'node:crypto';
 import {
@@ -403,27 +404,33 @@ export function createAccountHostInbox(
           const catalog = await owner.readScheduleCatalog(current, signal);
           return catalog
             .filter(({ status }) => status === 'active')
-            .map(({ id, sessionId }) => ({
+            .filter(isFixedSessionSchedule)
+            .map(({ id, target: { sessionId } }) => ({
               id: String(id),
               sessionId: String(sessionId),
             }));
         },
         async delete(request, signal) {
           const result = await owner.runSchedule(
-            'schedule/delete',
-            { request },
+            'schedule/edit',
+            {
+              request: { id: request.id, action: 'delete' },
+              boundSessionId: request.sessionId,
+            },
             current,
             signal,
           );
           if (!result.ok) throw unavailable();
           const readBack = await owner.readScheduleCatalog(current, signal);
           if (
-            readBack.some(
-              ({ id, sessionId, status }) =>
-                id === request.id &&
-                sessionId === request.sessionId &&
-                status === 'active',
-            )
+            readBack
+              .filter(isFixedSessionSchedule)
+              .some(
+                ({ id, target: { sessionId }, status }) =>
+                  id === request.id &&
+                  sessionId === request.sessionId &&
+                  status === 'active',
+              )
           )
             throw unavailable();
         },

@@ -10,24 +10,27 @@ change. Native mount and startup validation belong to the later runtime PR.
 ## Prepare local inputs
 
 Use an isolated operator-owned directory. Obtain the official Node OCI manifest
-`af0bb4bf5b7318e3269417a7684a9e116c3c22eaf05382578b0d0d33de597ad2`
+`ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903`
 and its config and layer blobs. Put their original bytes under
 `base/blobs/sha256/<hex>`. Retain the bytes of the pinned manifest itself.
 Tag resolution and transcoding are outside the offline build. This manifest
-is Linux arm64 with Node 22.23.2. Acquisition may use the registry; both tools
+is Linux arm64 with Node 24.22.3. Acquisition may use the registry. Both tools
 below consume only local inputs.
 
-Stage the three files from the formal MET-267 `24b04334…` release separately
-from any runtime directory. Use the already verified `descriptor.json`,
-`manifest.json` and `artifact.tar`. The receipt preserves the association with
-the unchanged DSH 0.2.1-rc.2 tar/manifest and the Debian Bookworm arm64
+Stage the three files from the MET-309 `c942e3bf…` release separately from
+any runtime directory. Use the verified `descriptor.json`, `manifest.json`
+and `artifact.tar`. The receipt binds the Linux arm64 install of DSH
+0.3.0-rc.4 and Cordis 4.2.1 to the Debian Bookworm arm64
 bubblewrap 0.8.0-2+deb12u1 package and ELF. The signed Debian index and
 license provenance remain the formal publisher's records. This build verifies
 those sealed input bytes against fixed pins and carries the bundled copyright
 and license files. It accepts no npm installs, credential inputs, profiles,
 user homes, or mutable service directories.
 
-Required tools on the isolated builder's PATH are Node 22.23.2, Python 3.9+,
+Keep the MET-267 `24b04334…` release and its Node 22.23.2 and DSH 0.2.1-rc.2
+references available for the original release's rollback checks.
+
+Required tools on the isolated builder's PATH are Node 24.22.3, Python 3.9+,
 LLVM objdump, and e2fsprogs 1.47.4 with libarchive tar population and debugfs.
 Record the Git commit and tool versions for byte comparisons. Plan for roughly 8 GiB of temporary disk
 space for a build or verification, plus space for the inputs and final output.
@@ -73,3 +76,19 @@ any later publication behind the existing owner's review and release process.
 
 See the [OCI image manifest specification](https://github.com/opencontainers/image-spec/blob/v1.1.1/manifest.md)
 for the image layout descriptor and digest semantics.
+
+## Managed cross-generation release
+
+Stage the candidate Host configuration at a separate private absolute path
+and pass it with `deploy-dev --resign-retained-person-vms --person-vm-config`.
+The release keeps the original Host configuration sealed with the previous
+release. The managed switch snapshots PostgreSQL and the service state while
+stopped, verifies the target image and runtime disk, and validates the
+candidate Worker and Web entrypoints before starting producers.
+
+If validation fails while the journal high-water is still 1, the stopped
+switch can restore the previous system image and Node 22 launcher using the
+saved seal. Once the Worker records high-water 2, recovery resumes the sealed
+Node 24 release. A failed write-producing smoke remains a release failure.
+Its recovery preserves the current disk and PostgreSQL data with the new
+journal contract.

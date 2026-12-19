@@ -23,7 +23,7 @@ import { isManagedPageEvent } from './page-capability-policy.js';
 export { DEntryScopeIssueSchema as issueSchema } from './types.js';
 export const readEndpoints = [
   'session/attachment',
-  'session/page',
+  'session/events',
   'session/follow',
   'session/projections',
   'skills/list',
@@ -165,43 +165,36 @@ export function projectPageSessions(
   if (
     descriptors.some((method) => pageEndpoint(method) === 'subagents/prompt')
   ) {
-    const entries = new Map(
-      items.map((item) => [String(item.sessionId), item]),
-    );
-    const grant: Extract<
-      RemoteAccessBinding,
-      { resource: { kind: 'global' } }
-    > = {
-      role: {
-        name: 'allrice-current-vm-child-prompt',
-        resource: 'global',
-        actions: ['subagents/prompt'],
-      },
-      resource: { kind: 'global' },
-      condition: ({ args }) => {
-        const request = args?.request;
-        if (
-          entries.size === items.length &&
-          request &&
-          typeof request === 'object' &&
-          'childSessionId' in request &&
-          typeof request.childSessionId === 'string' &&
-          'parentSessionId' in request &&
-          typeof request.parentSessionId === 'string'
-        ) {
-          const parent = entries.get(request.parentSessionId);
-          const child = entries.get(request.childSessionId);
-          if (
-            parent?.agentAvailable &&
-            child?.origin === 'subagent' &&
-            child.parentSessionId === parent.sessionId
-          )
-            return { kind: 'allow' };
-        }
-        return { kind: 'deny', reason: 'child-address-required' };
-      },
+    const entries = new Map(items.map((item) => [item.sessionId, item]));
+    const role: RemoteAccessRole<'session'> = {
+      name: 'allrice-current-vm-child-prompt',
+      resource: 'session',
+      actions: ['subagents/prompt'],
     };
-    bindings.push(grant);
+    if (entries.size !== items.length) return [];
+    for (const child of items) {
+      const parent =
+        child.parentSessionId && entries.get(child.parentSessionId);
+      if (child.origin !== 'subagent' || !parent || !parent.agentAvailable)
+        continue;
+      const binding: Extract<
+        RemoteAccessBinding,
+        { resource: { kind: 'session' } }
+      > = {
+        role,
+        resource: { kind: 'session', id: child.sessionId },
+        condition: ({ args }) => {
+          const request = args?.request;
+          return request &&
+            typeof request === 'object' &&
+            'childSessionId' in request &&
+            request.childSessionId === child.sessionId
+            ? { kind: 'allow' }
+            : { kind: 'deny', reason: 'child-address-required' };
+        },
+      };
+      bindings.push(binding);
+    }
   }
   return bindings;
 }

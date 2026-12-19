@@ -1,3 +1,8 @@
+import { provideFixtureSessionQuery } from '../../test/native-session.fixture.js';
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../../test/native-tool-call.fixture.js';
 import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
@@ -27,36 +32,34 @@ import LlmRuntime, {
 } from '@deepseek-ai/dsh-llm';
 import SessionStore, {
   appendPluginRecord,
+} from '@deepseek-ai/dsh-session-store';
+import {
   buildForkSeed,
   SessionId,
   SessionLogOffset,
   type SessionSeq,
 } from '@deepseek-ai/dsh-session';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
-import SystemPrompt, {
-  joinContextSections,
-} from '@deepseek-ai/dsh-system-prompt';
+import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import { SubagentRunId } from '@deepseek-ai/dsh-subagent';
 import {
   GatewayLlmAdapter,
   type GatewayModelInput,
 } from '@allrice/model-gateway';
-import ToolRuntime, {
-  defineTool,
-  type ToolDefinition,
-} from '@deepseek-ai/dsh-tools';
+import { defineTool, type ToolDefinition } from '@deepseek-ai/dsh-tools';
 import type { Agent } from '@deepseek-ai/dsh-agent';
-import type { TeamService } from '@deepseek-ai/dsh-experimental-agent-team';
+import type { TeamService, TeamTaskView } from '@deepseek-ai/dsh-agent-team';
 import Storage from '@deepseek-ai/dsh-storage';
 import * as domainPlugin from '@deepseek-ai/dsh-storage-domain';
 import { z } from 'zod';
+import { z as storageZod } from 'zod-dsh';
 import { describe, expect, it, vi } from 'vitest';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
 import {
   AccountToolLeaseUnconfirmedError,
   createAccountDelegationToolFence,
   createAccountToolLeases,
+  prepareAccountTeamTools,
 } from './account-capabilities/team-lease.js';
 import {
   accountSubagentGrantRevoked,
@@ -118,7 +121,7 @@ it('isolates restored preferences, CAS and lost write acknowledgements by native
       list: () => [{ id: 'employee', sessionIds }],
     });
     ctx.provide('agents', { get: () => undefined });
-    const legacy = await openAccountAntCollabPreferences(ctx, z);
+    const legacy = await openAccountAntCollabPreferences(ctx, storageZod);
     await legacy
       .table('sessions')
       .put('a', { enabled: true, revision: 8, grantEpoch: epoch });
@@ -130,7 +133,7 @@ it('isolates restored preferences, CAS and lost write acknowledgements by native
     });
     await legacy.close();
 
-    const store = createAccountAntCollabPreferenceStore(ctx, z);
+    const store = createAccountAntCollabPreferenceStore(ctx, storageZod);
     vi.spyOn(ctx.storageDomain, 'open').mockRejectedValueOnce(
       Error('startup offline'),
     );
@@ -194,7 +197,7 @@ it('isolates restored preferences, CAS and lost write acknowledgements by native
       store.compareAndSet('a', epoch, 10, { enabled: true, revision: 11 }),
     ).rejects.toThrow('ANT_COLLAB_REVISION_CHANGED');
     await store.close();
-    const reopened = createAccountAntCollabPreferenceStore(ctx, z);
+    const reopened = createAccountAntCollabPreferenceStore(ctx, storageZod);
     try {
       await reopened.ensureAvailable();
       expect(reopened.get('a', epoch)).toEqual({
@@ -220,6 +223,15 @@ it('isolates restored preferences, CAS and lost write acknowledgements by native
   }
 });
 
+async function loadAccountTeamLoop(ctx: Context, path: string) {
+  await ctx.plugin(jsonl, { root: path, compression: 'none' }).await();
+  await loadFixtureToolRuntime(ctx);
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(AgentRegistry).await();
+  await ctx.plugin(LlmRuntime).await();
+  await ctx.plugin(AgentLoop, {}).await();
+}
+
 function fixture(admittedTurns?: true) {
   const { ctx, control } = teamFixture(admittedTurns);
   return control(ctx);
@@ -227,17 +239,24 @@ function fixture(admittedTurns?: true) {
 
 function teamFixture(admittedTurns?: true) {
   const ctx = new Context();
-  const a = { id: 'lead-a' } as Agent;
-  const b = { id: 'lead-b' } as Agent;
-  const sibling = { id: 'lead-a-sibling' } as Agent;
+  const a = { id: 'lead-a', session: { header: {} } } as Agent;
+  const b = { id: 'lead-b', session: { header: {} } } as Agent;
+  const sibling = { id: 'lead-a-sibling', session: { header: {} } } as Agent;
   const live = new Set([a, b, sibling]);
   const views: TeamService[] = [];
   const scopes: Context[] = [];
-  ctx.provide('agents', { list: () => [...live] });
+  const findAgent = (id: SessionId) =>
+    [...live].find((agent) => agent.id === id);
+  const rootOf = vi.fn((agent: Agent) => {
+    if (findAgent(agent.id) !== agent) throw Error('Unowned fixture agent');
+    return agent;
+  });
+  ctx.provide('agents', { get: findAgent, list: () => [...live] });
+  ctx.provide('subagents', { rootOf });
   const byAgent = new Map<Agent, object>();
   ctx.provide('tools', {
     get: (name: string, agent: Agent) =>
-      name === 'spawn_teammate' ? byAgent.get(agent) : undefined,
+      name === 'team_task_create' ? byAgent.get(agent) : undefined,
   });
   const finish = vi.fn(async () => {});
   const assertExecution = vi.fn(
@@ -246,23 +265,38 @@ function teamFixture(admittedTurns?: true) {
       finish,
     }),
   );
-  const spawnTeammate = vi.fn(async () => ({ member: 'spawned' }));
-  const sendMessage = vi.fn(async () => ({ messageId: 'native-receipt' }));
-  const tryMembership = vi.fn((agent: Agent) =>
-    live.has(agent) ? { root: agent, role: 'lead' } : undefined,
-  );
-  ctx.provide('agentTeams', {
-    tryMembership,
-    spawnTeammate,
-    sendMessage,
-    listMembers: () => [{ id: 'child', name: 'child' }],
-    waitForChange(_agent: Agent, _timeout: number, signal: AbortSignal) {
-      return new Promise((_, reject) => {
-        signal.addEventListener('abort', () => reject(signal.reason), {
-          once: true,
-        });
+  const task: TeamTaskView = {
+    id: randomUUID() as TeamTaskView['id'],
+    revision: 1,
+    subject: 'Fixture task',
+    description: 'Fixture detail',
+    status: 'pending',
+    blockedBy: [],
+    writeScopes: [],
+    ready: true,
+    writeScopeWarnings: [],
+  };
+  const createTask = vi.fn<TeamService['createTask']>(async () => task);
+  const updateTask = vi.fn<TeamService['updateTask']>(async () => task);
+  const waitForAbort: TeamService['updateTask'] = async (
+    _agent,
+    _request,
+    signal,
+  ) => {
+    if (!signal) throw Error('Missing scoped Team signal');
+    signal.throwIfAborted();
+    return new Promise((_, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), {
+        once: true,
       });
-    },
+    });
+  };
+  ctx.provide('agentTeams', {
+    isEnabled: (agent: Agent) => live.has(agent),
+    async setEnabled() {},
+    createTask,
+    updateTask,
+    listTasks: () => [task],
   });
   function control(owner: Context) {
     const records = new Map<
@@ -301,7 +335,7 @@ function teamFixture(admittedTurns?: true) {
           scopes.push(scope);
           const registered = new Map<Agent, object>();
           for (const agent of live) {
-            if (!scope.agentTeams.tryMembership(agent)) continue;
+            if (!scope.agentTeams.isEnabled(agent)) continue;
             const definition = {};
             registered.set(agent, definition);
             byAgent.set(agent, definition);
@@ -335,19 +369,8 @@ function teamFixture(admittedTurns?: true) {
       },
     );
     const signals = {
-      spawn: {
-        name: 'child',
-        description: 'Fixture',
-        prompt: [],
-        provider: 'spawn',
-        context: 'fresh' as const,
-        signal: new AbortController().signal,
-      },
-      relay: {
-        target: 'child',
-        content: [],
-        signal: new AbortController().signal,
-      },
+      create: new AbortController().signal,
+      update: new AbortController().signal,
     };
     return {
       a,
@@ -366,9 +389,18 @@ function teamFixture(admittedTurns?: true) {
       records,
       generation,
       service,
-      sendMessage,
-      spawnTeammate,
-      tryMembership,
+      createTask,
+      updateTask,
+      rootOf,
+      task,
+      waitForAbort,
+      create: { subject: task.subject, description: task.description },
+      update: {
+        taskId: task.id,
+        expectedRevision: task.revision,
+        action: 'edit' as const,
+        subject: 'New subject',
+      },
       views,
       scopes,
       signals,
@@ -394,33 +426,33 @@ describe('scoped native Ant Collaboration composition', () => {
       await f.service.set(f.a.id, { enabled: true, revision: 0 }, f.epoch);
       await f.service.set(f.b.id, { enabled: true, revision: 0 }, f.otherEpoch);
       expect(f.views).toHaveLength(2);
-      expect(f.views[0]!.tryMembership(f.b)).toBeUndefined();
-      expect(f.views[1]!.tryMembership(f.a)).toBeUndefined();
+      expect(f.views[0]!.isEnabled(f.b)).toBe(false);
+      expect(f.views[1]!.isEnabled(f.a)).toBe(false);
       const toolsA = f.scopes[0]!.fiber;
       const toolsB = f.scopes[1]!.fiber;
       const providerA = toolsA.parent.fiber;
       const providerB = toolsB.parent.fiber;
 
       await f.service.set(f.a.id, { enabled: false, revision: 1 }, f.epoch);
-      expect(owner.agentTeams.tryMembership(f.a)?.root.id).toBe(f.a.id);
+      expect(owner.agentTeams.isEnabled(f.a)).toBe(true);
       expect(owner.tools.get).toBeTypeOf('function');
       expect(toolsA.uid).toBeNull();
       expect(providerA.uid).toBeNull();
       expect(toolsB.uid).not.toBeNull();
       expect(providerB.uid).not.toBeNull();
       expect(f.byAgent.has(f.a)).toBe(false);
-      expect(f.service.definition(f.b, 'spawn_teammate')).toBeDefined();
+      expect(f.service.definition(f.b, 'team_task_create')).toBeDefined();
 
       await f.service.set(
         f.b.id,
         { enabled: false, revision: 1 },
         f.otherEpoch,
       );
-      expect(owner.agentTeams.listMembers(f.b)).toEqual(
-        originalTeams.listMembers(f.b),
+      expect(owner.agentTeams.listTasks(f.b)).toEqual(
+        originalTeams.listTasks(f.b),
       );
       await f.service.set(f.a.id, { enabled: true, revision: 2 }, f.epoch);
-      expect(f.service.definition(f.a, 'spawn_teammate')).toBeDefined();
+      expect(f.service.definition(f.a, 'team_task_create')).toBeDefined();
     } finally {
       await f.service.close();
       await ctx.fiber.dispose();
@@ -435,12 +467,13 @@ describe('scoped native Ant Collaboration composition', () => {
         f.a,
         f.generation.signal,
       );
-      expect(restored?.has('spawn_teammate')).toBe(true);
+      expect(restored?.has('team_task_create')).toBe(true);
 
-      // A pending native wait joins as soon as the model-side permission check
+      // A pending native task edit joins as soon as the model-side permission check
       // sees withdrawal. A missing grant must not affect another employee.
       await f.service.set(f.b.id, { enabled: true, revision: 0 }, f.otherEpoch);
-      const wait = f.views[0]!.waitForChange(f.a, 60_000, f.generation.signal);
+      f.updateTask.mockImplementationOnce(f.waitForAbort);
+      const wait = f.views[0]!.updateTask(f.a, f.update, f.generation.signal);
       const outcome = expect(wait).rejects.toMatchObject({
         name: 'AbortError',
       });
@@ -450,8 +483,8 @@ describe('scoped native Ant Collaboration composition', () => {
       await expect(
         f.service.liveDefinitions(f.a, f.generation.signal),
       ).resolves.toBeUndefined();
-      expect(f.service.definition(f.a, 'spawn_teammate')).toBeUndefined();
-      expect(f.service.definition(f.b, 'spawn_teammate')).toBeDefined();
+      expect(f.service.definition(f.a, 'team_task_create')).toBeUndefined();
+      expect(f.service.definition(f.b, 'team_task_create')).toBeDefined();
       await outcome;
 
       const fresh = randomUUID();
@@ -464,7 +497,7 @@ describe('scoped native Ant Collaboration composition', () => {
       await expect(
         f.service.set(f.a.id, { enabled: true, revision: 1 }, f.epoch),
       ).rejects.toThrow();
-      expect(f.service.definition(f.a, 'spawn_teammate')).toBeUndefined();
+      expect(f.service.definition(f.a, 'team_task_create')).toBeUndefined();
       await f.service.set(f.a.id, { enabled: true, revision: 0 }, fresh);
       expect(f.service.read(f.a.id)).toEqual({ enabled: true, revision: 1 });
     } finally {
@@ -515,41 +548,43 @@ describe('scoped native Ant Collaboration composition', () => {
         f.service.set(f.a.id, { enabled: true, revision: 0 }, f.epoch),
       ).resolves.toEqual({ enabled: true, revision: 1 });
       const [scope] = f.views;
-      expect(scope!.tryMembership(f.a)?.root).toBe(f.a);
-      expect(scope!.tryMembership(f.b)).toBeUndefined();
-      await expect(
-        scope!.spawnTeammate(f.b, f.signals.spawn),
-      ).rejects.toThrow();
+      expect(scope!.isEnabled(f.a)).toBe(true);
+      expect(scope!.isEnabled(f.b)).toBe(false);
+      expect(() =>
+        scope!.createTask(f.b, f.create, f.signals.create),
+      ).toThrow();
       await expect(
         f.service.executeTool(
           f.b,
-          'spawn_teammate',
-          f.signals.spawn.signal,
+          'team_task_create',
+          f.signals.create,
           async () => {},
         ),
       ).rejects.toThrow();
       expect(f.assertExecution).not.toHaveBeenCalled();
       await f.service.executeTool(
         f.a,
-        'spawn_teammate',
-        f.signals.spawn.signal,
+        'team_task_create',
+        f.signals.create,
         async () => {},
       );
       await expect(
-        scope!.spawnTeammate(f.a, f.signals.spawn),
-      ).resolves.toMatchObject({ member: 'spawned' });
+        scope!.createTask(f.a, f.create, f.signals.create),
+      ).resolves.toEqual(f.task);
       expect(f.assertExecution).toHaveBeenCalledWith(
         f.a,
         f.a,
         expect.any(AbortSignal),
-        'spawn_teammate',
+        'team_task_create',
         f.epoch,
       );
       await expect(
         f.service.set(f.a.id, { enabled: false, revision: 1 }, f.epoch),
       ).resolves.toEqual({ enabled: false, revision: 2 });
-      await expect(scope!.sendMessage(f.a, f.signals.relay)).rejects.toThrow();
-      expect(f.sendMessage).not.toHaveBeenCalled();
+      expect(() =>
+        scope!.updateTask(f.a, f.update, f.signals.update),
+      ).toThrow();
+      expect(f.updateTask).not.toHaveBeenCalled();
       expect(f.service.read(f.b.id)).toEqual({ enabled: false, revision: 0 });
     } finally {
       await f.service.close();
@@ -676,13 +711,13 @@ describe('scoped native Ant Collaboration composition', () => {
         revision: 1,
       });
       expect(f.compareAndSet).toHaveBeenCalledOnce();
-      expect(f.service.definition(f.a, 'spawn_teammate')).toBeDefined();
+      expect(f.service.definition(f.a, 'team_task_create')).toBeDefined();
     } finally {
       await f.service.close();
     }
   });
 
-  it('rejects a stale revision, fork and a stale Agent or generation before native dispatch', async () => {
+  it('rejects a stale revision, a cloned Agent and a stale Agent or generation before native dispatch', async () => {
     const f = fixture();
     try {
       await f.service.set(f.a.id, { enabled: true, revision: 0 }, f.epoch);
@@ -690,25 +725,29 @@ describe('scoped native Ant Collaboration composition', () => {
       await expect(
         f.service.set(f.a.id, { enabled: false, revision: 0 }, f.epoch),
       ).rejects.toThrow();
-      await expect(
-        scope!.spawnTeammate(f.a, { ...f.signals.spawn, context: 'fork' }),
-      ).rejects.toThrow();
+      expect(() =>
+        scope!.createTask({ ...f.a } as Agent, f.create, f.signals.create),
+      ).toThrow();
       f.byAgent.set(f.a, {});
       await expect(
         f.service.executeTool(
           f.a,
-          'spawn_teammate',
-          f.signals.spawn.signal,
+          'team_task_create',
+          f.signals.create,
           async () => {},
         ),
       ).rejects.toThrow();
       f.live.delete(f.a);
-      await expect(scope!.sendMessage(f.a, f.signals.relay)).rejects.toThrow();
+      expect(() =>
+        scope!.updateTask(f.a, f.update, f.signals.update),
+      ).toThrow();
       f.live.add(f.a);
       f.generation.abort();
-      await expect(scope!.sendMessage(f.a, f.signals.relay)).rejects.toThrow();
-      expect(f.spawnTeammate).not.toHaveBeenCalled();
-      expect(f.sendMessage).not.toHaveBeenCalled();
+      expect(() =>
+        scope!.updateTask(f.a, f.update, f.signals.update),
+      ).toThrow();
+      expect(f.createTask).not.toHaveBeenCalled();
+      expect(f.updateTask).not.toHaveBeenCalled();
     } finally {
       await f.service.close();
     }
@@ -763,15 +802,15 @@ describe('scoped native Ant Collaboration composition', () => {
         'rejected',
       ]);
       expect(f.views).toHaveLength(1);
-      let resolve!: (value: { messageId: string }) => void;
-      f.sendMessage.mockImplementationOnce(
+      let resolve!: (value: TeamTaskView) => void;
+      f.updateTask.mockImplementationOnce(
         () =>
           new Promise((settle) => {
             resolve = settle;
           }),
       );
-      const inFlight = f.views[0]!.sendMessage(f.a, f.signals.relay);
-      await vi.waitFor(() => expect(f.sendMessage).toHaveBeenCalledTimes(1));
+      const inFlight = f.views[0]!.updateTask(f.a, f.update, f.signals.update);
+      await vi.waitFor(() => expect(f.updateTask).toHaveBeenCalledTimes(1));
       const off = f.service.set(
         f.a.id,
         { enabled: false, revision: 1 },
@@ -783,10 +822,10 @@ describe('scoped native Ant Collaboration composition', () => {
         expect(f.service.read(f.a.id).enabled).toBe(false),
       );
       expect(joined).not.toHaveBeenCalled();
-      await expect(
-        f.views[0]!.sendMessage(f.a, f.signals.relay),
-      ).rejects.toThrow();
-      resolve({ messageId: 'same-native-receipt' });
+      expect(() =>
+        f.views[0]!.updateTask(f.a, f.update, f.signals.update),
+      ).toThrow();
+      resolve(f.task);
       await inFlight;
       await expect(off).resolves.toEqual({ enabled: false, revision: 2 });
     } finally {
@@ -797,31 +836,28 @@ describe('scoped native Ant Collaboration composition', () => {
     const f = fixture();
     try {
       expect(f.service.definitions(f.a)).toBeUndefined();
-      expect(f.tryMembership).not.toHaveBeenCalled();
+      expect(f.rootOf).not.toHaveBeenCalled();
       await f.service.set(f.a.id, { enabled: true, revision: 0 }, f.epoch);
-      f.tryMembership.mockClear();
-      expect(f.service.definitions(f.a)?.get('spawn_teammate')).toBe(
+      f.rootOf.mockClear();
+      expect(f.service.definitions(f.a)?.get('team_task_create')).toBe(
         f.byAgent.get(f.a),
       );
-      expect(f.tryMembership).toHaveBeenCalledExactlyOnceWith(f.a);
-      f.tryMembership.mockClear();
+      expect(f.rootOf).toHaveBeenCalledExactlyOnceWith(f.a);
+      f.rootOf.mockClear();
       expect(f.service.definitions(f.b)).toBeUndefined();
-      expect(f.tryMembership).toHaveBeenCalledExactlyOnceWith(f.b);
+      expect(f.rootOf).toHaveBeenCalledExactlyOnceWith(f.b);
       f.live.delete(f.a);
       expect(f.service.definitions(f.a)).toBeUndefined();
     } finally {
       await f.service.close();
     }
   });
-  it('cancels the native team wait before joining a disabled scope', async () => {
+  it('cancels the native Team task edit before joining a disabled scope', async () => {
     const f = fixture();
     try {
       await f.service.set(f.a.id, { enabled: true, revision: 0 }, f.epoch);
-      const wait = f.views[0]!.waitForChange(
-        f.a,
-        60_000,
-        f.signals.spawn.signal,
-      );
+      f.updateTask.mockImplementationOnce(f.waitForAbort);
+      const wait = f.views[0]!.updateTask(f.a, f.update, f.signals.update);
       const outcome = expect(wait).rejects.toMatchObject({
         name: 'AbortError',
       });
@@ -842,7 +878,7 @@ describe('scoped native Ant Collaboration composition', () => {
         f.service.set(f.a.id, { enabled: false, revision: 1 }, f.epoch),
       ).rejects.toThrow();
       expect(() => f.service.read(f.a.id, f.epoch, true)).toThrow();
-      expect(f.service.definition(f.a, 'spawn_teammate')).toBeUndefined();
+      expect(f.service.definition(f.a, 'team_task_create')).toBeUndefined();
       f.records.set(JSON.stringify([f.b.id, f.otherEpoch]), {
         enabled: true,
         revision: 1,
@@ -851,12 +887,12 @@ describe('scoped native Ant Collaboration composition', () => {
       await expect(
         f.service.restoreAfterReadFailure(f.b, f.generation.signal),
       ).resolves.toBe(true);
-      expect(f.service.definition(f.b, 'spawn_teammate')).toBeDefined();
+      expect(f.service.definition(f.b, 'team_task_create')).toBeDefined();
       await expect(
         f.service.executeTool(
           f.a,
-          'spawn_teammate',
-          f.signals.spawn.signal,
+          'team_task_create',
+          f.signals.create,
           async () => {},
         ),
       ).rejects.toThrow();
@@ -871,7 +907,7 @@ describe('scoped native Ant Collaboration composition', () => {
         enabled: false,
         revision: 2,
       });
-      expect(f.service.definition(f.a, 'spawn_teammate')).toBeUndefined();
+      expect(f.service.definition(f.a, 'team_task_create')).toBeUndefined();
     } finally {
       await f.service.close();
     }
@@ -943,8 +979,8 @@ describe('scoped native Ant Collaboration composition', () => {
       const invoked = vi.fn(async () => {});
       const tool = f.service.executeTool(
         f.a,
-        'spawn_teammate',
-        f.signals.spawn.signal,
+        'team_task_create',
+        f.signals.create,
         invoked,
       );
       await vi.waitFor(() => expect(f.finish).toHaveBeenCalledOnce());
@@ -967,41 +1003,33 @@ describe('scoped native Ant Collaboration composition', () => {
   });
 });
 
-it('revokes Team from a continuing rc.2 agent loop at the actual model request boundary', async () => {
+it('revokes Team from a continuing rc.4 agent loop at the actual model request boundary', async () => {
   const composition = createRequire(
     new URL(
       '../../../../packages/dsh-web-composition/package.json',
       import.meta.url,
     ),
   );
-  const dsh = createRequire(
-    composition.resolve('@deepseek-ai/dsh/package.json'),
+  const web = createRequire(
+    composition.resolve('@deepseek-ai/dsh-web-app/package.json'),
   );
   const teamTools = await import(
-    pathToFileURL(dsh.resolve('@deepseek-ai/dsh-experimental-tool-agent-team'))
-      .href
+    pathToFileURL(web.resolve('@deepseek-ai/dsh-tool-agent-team')).href
   );
   const ctx = new Context();
   const path = await mkdtemp(join(tmpdir(), 'allrice-account-team-loop-'));
   const lifetime = new AbortController();
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
+    await loadAccountTeamLoop(ctx, path);
+    provideFixtureSessionQuery(ctx);
     const memberId = SessionId(randomUUID());
     const listTasks = vi.fn(() => []);
+    ctx.provide('subagents', { rootOf: (agent: Agent) => agent });
     ctx.provide('agentTeams', {
       listTasks,
-      tryMembership: (agent: Agent) =>
-        agent.id === memberId
-          ? { root: agent, role: 'lead', name: 'lead' }
-          : undefined,
-    } as unknown as Context['agentTeams']);
+      isEnabled: (agent: Agent) => agent.id === memberId,
+      async setEnabled() {},
+    });
     const records = new Map<string, ReturnType<AntCollabStore['get']>>();
     const epoch = randomUUID();
     let grant: string | null = epoch;
@@ -1039,6 +1067,18 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
         }),
       },
     );
+    const teamPolicy = 'Agent Teams is available in this session';
+    const teamToolNames = [
+      'team_task_create',
+      'team_task_get',
+      'team_task_list',
+      'team_task_update',
+    ];
+    const offeredTeamTools = (request?: GatewayModelInput) =>
+      request?.tools
+        ?.map(({ name }) => name)
+        .filter(isAccountAntCollabTool)
+        .sort() ?? [];
     const employeeInstanceId = randomUUID();
     const binding = {
       organizationId: randomUUID(),
@@ -1167,18 +1207,15 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       failRead = true;
       await team.restore(memberId);
       expect(team.read(memberId).enabled).toBe(false);
+      await team.restore(memberId);
       await send('请团队帮我整理调研材料。');
       expect(calls).toHaveLength(1);
-      expect(
-        calls[0]?.tools?.filter(({ name }) => isAccountAntCollabTool(name)),
-      ).toHaveLength(9);
+      expect(offeredTeamTools(calls[0])).toEqual(teamToolNames);
       expect(epochs).toEqual([epoch]);
-      expect(JSON.stringify(calls[0]?.messages)).toContain(
-        'You are the Team Lead',
-      );
+      expect(JSON.stringify(calls[0]?.messages)).toContain(teamPolicy);
       const prior = agent.session.requestHeader()!;
       const oldTools = [...prior.tools!];
-      expect(oldTools).toHaveLength(9);
+      expect(oldTools.map(({ name }) => name).sort()).toEqual(teamToolNames);
       async function compact() {
         for await (const chunk of ctx.llm.stream({
           ...prior.config,
@@ -1194,9 +1231,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
         const summary = calls.pop()!;
         expect(summary.purpose).toBe('compaction');
         expect(summary.tools).toEqual([]);
-        expect(JSON.stringify(summary.messages)).not.toContain(
-          'You are the Team Lead',
-        );
+        expect(JSON.stringify(summary.messages)).not.toContain(teamPolicy);
         return epochs.pop();
       }
       const renewed = randomUUID();
@@ -1220,13 +1255,10 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
         calls[1]?.tools?.filter(({ name }) => isAccountAntCollabTool(name)) ??
           [],
       ).toEqual([]);
-      expect(JSON.stringify(calls[1]?.messages)).not.toContain(
-        'You are the Team Lead',
-      );
+      expect(JSON.stringify(calls[1]?.messages)).not.toContain(teamPolicy);
+      await team.restore(memberId);
       await send('再核对一次。');
-      expect(
-        calls[2]?.tools?.filter(({ name }) => isAccountAntCollabTool(name)),
-      ).toHaveLength(9);
+      expect(offeredTeamTools(calls[2])).toEqual(teamToolNames);
 
       const oldStep = new AbortController().signal;
       await ctx.systemPrompt.assemble({ scope: agent, agent, signal: oldStep });
@@ -1241,7 +1273,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
       holdReference = false;
 
       const list = (signal: AbortSignal) =>
-        ctx.tools.execute({
+        executeNativeTool(ctx.tools, {
           agent,
           signal,
           name: 'team_task_list',
@@ -1271,9 +1303,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
         last.tools?.filter(({ name }) => isAccountAntCollabTool(name)) ?? [],
       ).toEqual([]);
       expect(JSON.stringify(last.toolHistory)).not.toContain('spawn_teammate');
-      expect(JSON.stringify(last.messages)).not.toContain(
-        'You are the Team Lead',
-      );
+      expect(JSON.stringify(last.messages)).not.toContain(teamPolicy);
       expect(JSON.stringify(last.messages)).not.toContain(
         'Agent Teams is available',
       );
@@ -1285,7 +1315,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
         '这段普通上下文需要继续提供给模型。',
       );
       expect(JSON.stringify(agent.session.deriveMessages())).toContain(
-        'You are the Team Lead',
+        teamPolicy,
       );
 
       grant = epoch;
@@ -1318,9 +1348,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
         expect(epochs.at(-1)).toBeUndefined();
         const goal = calls.at(-1)!;
         expect(goal.tools?.map(({ name }) => name)).toEqual([goalTool]);
-        expect(JSON.stringify(goal.messages)).not.toContain(
-          'You are the Team Lead',
-        );
+        expect(JSON.stringify(goal.messages)).not.toContain(teamPolicy);
         expect(JSON.stringify(goal.messages)).not.toContain(
           'Agent Teams is available',
         );
@@ -1349,9 +1377,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
         await send('请团队继续整理已经核对过的资料。');
         expect(epochs.at(-1)).toBe(epoch);
         const tools = calls.at(-1)?.tools ?? [];
-        expect(
-          tools.filter(({ name }) => isAccountAntCollabTool(name)),
-        ).toHaveLength(9);
+        expect(offeredTeamTools(calls.at(-1))).toEqual(teamToolNames);
         expect(tools.find(({ name }) => name === 'web_search')).toBeDefined();
 
         grant = null;
@@ -1365,7 +1391,7 @@ it('revokes Team from a continuing rc.2 agent loop at the actual model request b
           afterRevocation.find(({ name }) => name === 'web_search'),
         ).toBeDefined();
         expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
-          'You are the Team Lead',
+          teamPolicy,
         );
       } finally {
         ordinary.delete(webSearch.name);
@@ -1399,37 +1425,18 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
   );
   const lifetime = new AbortController();
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
+    await loadAccountTeamLoop(ctx, path);
     let omitToolResultCitations = false;
     if (leased) {
-      await ctx.plugin(TokenMeter);
-      await ctx.plugin(BasicCompaction);
-      ctx.provide('sessionController', {
-        async inspect(
-          id: SessionId,
-        ): ReturnType<Context['sessionController']['inspect']> {
-          const session = ctx.sessions.get(id);
-          if (!session) throw Error('Missing test session');
-          return {
-            meta: session.header,
-            inheritedEventCount: session.inheritedEventCount,
-            events: session
-              .snapshotEvents()
-              .map((event) =>
-                omitToolResultCitations && event.type === 'tool/result'
-                  ? { ...event, sourceEventSeqs: undefined }
-                  : event,
-              ),
-          };
-        },
-      } as Context['sessionController']);
+      await ctx.plugin(TokenMeter).await();
+      await ctx.plugin(BasicCompaction).await();
+      provideFixtureSessionQuery(ctx, (events) =>
+        events.map((event) =>
+          omitToolResultCitations && event.type === 'tool/result'
+            ? { ...event, sourceEventSeqs: undefined }
+            : event,
+        ),
+      );
     }
     const delegationFence = createAccountDelegationToolFence();
     ctx.on(
@@ -1470,7 +1477,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
     const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
       toolContext = scope;
     });
-    await releaseToolContext;
+    await releaseToolContext.await();
     if (!toolContext) throw Error('Missing native scope for delegation tools');
     let hasColleague = false;
     let builtInEvidence: BuiltInDelegationEvidence | undefined;
@@ -1611,6 +1618,19 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
     let restoreLeaseForHistory = false;
     let revokeSubagentAt: 'brand' | 'reference' | undefined;
     let forkedAgent: SessionId | undefined;
+    ctx.provide('subagents', {
+      rootOf(agent: Agent) {
+        if (agent.id === forkedAgent) {
+          const parent = ctx.agents.get(id);
+          if (!parent) throw Error('Missing live fixture root');
+          return parent;
+        }
+        return agent;
+      },
+      async listDescendants() {
+        return [];
+      },
+    });
     let subagentOnlyRoot: SessionId | undefined;
     let restrictedModelRoot: SessionId | undefined;
     let scheduledModelRoot: SessionId | undefined;
@@ -1627,6 +1647,17 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
         ? subagentGrant
         : null,
     );
+    const emptyCatalog = { running: 0, limit: 4, agents: [] };
+    const includesEmptyCatalog = (request?: GatewayModelInput) =>
+      request?.messages.some(
+        (message) =>
+          message.role === 'tool' &&
+          message.content.some(
+            (block) =>
+              block.type === 'text' &&
+              block.text === JSON.stringify(emptyCatalog),
+          ),
+      );
     let catalogLabel: string | undefined;
     let publishCatalog = false;
     const catalogId = SessionId(randomUUID());
@@ -1637,7 +1668,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
       output: {
         schema: {
           oneOf: [
-            { type: 'string' },
+            { type: 'object', additionalProperties: true },
             {
               type: 'array',
               items: {
@@ -1655,7 +1686,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
         render: (_args, value) => [
           {
             type: 'text',
-            text: typeof value === 'string' ? value : JSON.stringify(value),
+            text: JSON.stringify(value),
           },
         ],
       },
@@ -1664,7 +1695,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
           failNextList = false;
           throw Error('PRIVATE_NATIVE_TOOL_ERROR');
         }
-        if (!catalogLabel) return 'No active subagents.';
+        if (!catalogLabel) return emptyCatalog;
         if (publishCatalog) {
           publishCatalog = false;
           exec.agent!.session.append('subagent/catalog', {
@@ -1681,6 +1712,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
     const removeNativeList = ctx.tools.register(nativeList);
     const subagentAuthority = createAccountSubagentAuthority(
       ctx,
+      z,
       readSubagentGrant,
     );
     const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
@@ -2360,7 +2392,6 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
         forkedAgent = SessionId(randomUUID());
         const child = await ctx.agents.create({
           sessionId: forkedAgent,
-          parentAgent: owner.agent,
           meta: {
             origin: 'subagent',
             parentSession: id,
@@ -2372,6 +2403,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
           agentOptions: { provider: 'fixture', model: 'model' },
         });
         const activation = {
+          parentSessionId: id,
           id: forkedAgent,
           runId: SubagentRunId(randomUUID()),
           local: true,
@@ -2786,9 +2818,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
           DEntryDelegationToolName,
           employeeSkillAuthorTool,
         ]);
-        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(
-          'No active subagents.',
-        );
+        expect(includesEmptyCatalog(calls.at(-1))).toBe(true);
         failNextList = true;
         replyText = 'PRIVATE_NATIVE_TOOL_ERROR_EXPLANATION';
         nextTool = {
@@ -2808,9 +2838,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
           DEntryDelegationToolName,
           employeeSkillAuthorTool,
         ]);
-        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
-          'No active subagents.',
-        );
+        expect(includesEmptyCatalog(calls.at(-1))).toBe(false);
         expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
           'PRIVATE_NATIVE_TOOL_ERROR',
         );
@@ -2850,9 +2878,18 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
         ...lastNativeRequest,
         signal: new AbortController().signal,
       });
-      await expect(
-        ctx.llm.stream(stale)[Symbol.asyncIterator]().next(),
-      ).rejects.toThrow('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
+      const denied = ctx.llm.stream(stale)[Symbol.asyncIterator]();
+      await expect(denied.next()).resolves.toMatchObject({
+        done: false,
+        value: {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+          },
+        },
+      });
+      await expect(denied.next()).resolves.toMatchObject({ done: true });
       expect(calls).toHaveLength(priorCalls);
       const retiringOwner = new AbortController();
       const retired = Error('model owner retired during vocational disclosure');
@@ -2994,9 +3031,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
           arguments: '{}',
         };
         await send(colleague.agent, [nativeList.name]);
-        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(
-          'No active subagents.',
-        );
+        expect(includesEmptyCatalog(calls.at(-1))).toBe(true);
         for (const revoked of [false, true]) {
           leaseAvailable = false;
           restoreLeaseForHistory = true;
@@ -3021,9 +3056,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
             });
           } else {
             expect(calls).toHaveLength(before + 1);
-            expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
-              'No active subagents.',
-            );
+            expect(includesEmptyCatalog(calls.at(-1))).toBe(false);
           }
         }
         leaseAvailable = true;
@@ -3069,7 +3102,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
         signal: step,
       });
       const execute = (signal: AbortSignal) =>
-        ctx.tools.execute({
+        executeNativeTool(ctx.tools, {
           agent: owner.agent,
           signal,
           name: DEntryDelegationToolName,
@@ -3168,6 +3201,15 @@ it(
   55_000,
 );
 
+function currentUserInputs(calls: readonly GatewayModelInput[]) {
+  return calls.map(
+    ({ messages }) =>
+      messages.findLast(
+        ({ role, source }) => role === 'user' && source?.kind === 'user',
+      )?.id,
+  );
+}
+
 async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
   const path = await mkdtemp(join(tmpdir(), 'allrice-team-lease-jitter-'));
   const ctx = new Context();
@@ -3201,31 +3243,14 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
     preset: binding.preset,
   };
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
-    ctx.provide('sessionController', {
-      async inspect(id: SessionId) {
-        const session = ctx.sessions.get(id);
-        if (!session) throw Error('Missing session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    await loadAccountTeamLoop(ctx, path);
+    provideFixtureSessionQuery(ctx);
 
     let toolContext: Context | undefined;
     const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
       toolContext = scope;
     });
-    await releaseToolContext;
+    await releaseToolContext.await();
     if (!toolContext) throw Error('Missing tool scope');
 
     type LiveMode = 'granted' | 'timeout' | 'revoked';
@@ -3521,15 +3546,13 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
     const agent = owner.agent;
     const session = agent.session;
     const runTurn = async (text: string) => {
-      agent.send(
-        createUserMessage({
-          content: [{ type: 'text', text }],
-          source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
-        }),
-        'next-turn',
-        true,
-      );
+      const message = createUserMessage({
+        content: [{ type: 'text', text }],
+        source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
+      });
+      agent.send(message, 'next-turn', true);
       await agent.whenIdle();
+      return message.id;
     };
 
     try {
@@ -3630,7 +3653,7 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
       // turn fails safely with AccountToolLeaseUnconfirmedError, ZERO amputated LLM call!
       liveMode = 'timeout';
       const beforeOutageCalls = calls.length;
-      await runTurn('Attempt during total authority outage');
+      const retained = await runTurn('Attempt during total authority outage');
       expect(calls).toHaveLength(beforeOutageCalls);
       const outageTurnEnd = session
         .snapshotEvents()
@@ -3648,8 +3671,11 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
       liveMode = 'granted';
       streamMode = 'open';
       nextReply = 'Recovered cleanly';
-      await runTurn('Resume after outage recovery');
-      expect(calls).toHaveLength(beforeOutageCalls + 1);
+      const resumed = await runTurn('Resume after outage recovery');
+      expect(currentUserInputs(calls.slice(beforeOutageCalls))).toEqual([
+        retained,
+        resumed,
+      ]);
       expect(JSON.stringify(calls.at(-1)?.messages)).toContain(secretColleague);
       expect(calls.at(-1)?.tools?.map(({ name }) => name)).toContain(
         DEntryDelegationToolName,
@@ -3661,7 +3687,7 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
       await vi.waitFor(() => expect(ant.mountGrant(agent)).toBeUndefined());
       nextReply = 'Post-revocation ordinary reply';
       await runTurn('Chat after explicit revocation');
-      expect(calls).toHaveLength(beforeOutageCalls + 2);
+      expect(calls).toHaveLength(beforeOutageCalls + 3);
       expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
         secretColleague,
       );
@@ -3677,7 +3703,7 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
       nextReply =
         'Ordinary chat succeeds despite outage when Team is already revoked';
       await runTurn('Ordinary chat while revoked during lease outage');
-      expect(calls).toHaveLength(beforeOutageCalls + 3);
+      expect(calls).toHaveLength(beforeOutageCalls + 4);
       expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
         secretColleague,
       );
@@ -3757,31 +3783,14 @@ it('handles partial lease frames per capability, isolates concurrent coalesced w
     },
   };
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
-    ctx.provide('sessionController', {
-      async inspect(id: SessionId) {
-        const session = ctx.sessions.get(id);
-        if (!session) throw Error('Missing session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    await loadAccountTeamLoop(ctx, path);
+    provideFixtureSessionQuery(ctx);
 
     let toolContext: Context | undefined;
     const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
       toolContext = scope;
     });
-    await releaseToolContext;
+    await releaseToolContext.await();
     if (!toolContext) throw Error('Missing tool scope');
 
     let teamLiveMode: 'granted' | 'timeout' = 'granted';
@@ -3828,7 +3837,7 @@ it('handles partial lease frames per capability, isolates concurrent coalesced w
           description: 'List colleagues before delegating.',
           parameters: { type: 'object', additionalProperties: true },
           output: {
-            schema: { type: 'object' },
+            schema: { type: 'object', additionalProperties: true },
             render: (_args, value) => [
               { type: 'text', text: JSON.stringify(value) },
             ],
@@ -3844,21 +3853,45 @@ it('handles partial lease frames per capability, isolates concurrent coalesced w
       { signal: lifetime.signal, readGrant: liveTeamReads },
     );
 
+    const childId = SessionId(randomUUID());
+    ctx.provide('subagents', {
+      rootOf: (agent: Agent) => agent,
+      listDescendants: async () => [
+        {
+          kind: 'child',
+          mode: 'continuable',
+          parentId: sessionId,
+          depth: 1,
+          id: childId,
+          path: secretSubagent,
+          activity: 'inactive',
+          hasChildren: false,
+          label: 'Fixture child',
+        },
+      ],
+    });
     const nativeList = defineTool({
       name: 'list_agents',
       description: 'List ordinary native subagents.',
       parameters: {},
       output: {
-        schema: { type: 'string' },
-        render: (_args, value) => [{ type: 'text', text: value }],
+        schema: { type: 'object', additionalProperties: true },
+        render: (_args, value) => [
+          { type: 'text', text: JSON.stringify(value) },
+        ],
       },
       async execute() {
-        return secretSubagent;
+        return {
+          running: 0,
+          limit: 4,
+          agents: [{ name: secretSubagent, status: 'inactive' }],
+        };
       },
     });
     const removeNativeList = ctx.tools.register(nativeList);
     const subagentAuthority = createAccountSubagentAuthority(
       ctx,
+      z,
       liveSubagentReads,
     );
 
@@ -4217,31 +4250,14 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
     },
   };
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
-    ctx.provide('sessionController', {
-      async inspect(id: SessionId) {
-        const session = ctx.sessions.get(id);
-        if (!session) throw Error('Missing session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    await loadAccountTeamLoop(ctx, path);
+    provideFixtureSessionQuery(ctx);
 
     let toolContext: Context | undefined;
     const releaseToolContext = ctx.inject(['tools', 'agents'], (scope) => {
       toolContext = scope;
     });
-    await releaseToolContext;
+    await releaseToolContext.await();
     if (!toolContext) throw Error('Missing tool scope');
 
     let currentTeamEpoch = teamEpoch;
@@ -4425,15 +4441,13 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
     });
     const agent = owner.agent;
     const runTurn = async (text: string) => {
-      agent.send(
-        createUserMessage({
-          content: [{ type: 'text', text }],
-          source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
-        }),
-        'next-turn',
-        true,
-      );
+      const message = createUserMessage({
+        content: [{ type: 'text', text }],
+        source: { kind: 'user', rpcId: randomUUID() as SessionRequestId },
+      });
+      agent.send(message, 'next-turn', true);
       await agent.whenIdle();
+      return message.id;
     };
     const toolChurnEvents = () =>
       agent.session
@@ -4469,7 +4483,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       leaseMode = 'outage';
       liveMode = 'timeout';
       const beforeColdOutage = calls.length;
-      await runTurn('Chat during cold-start transient 503');
+      const cold = await runTurn('Chat during cold-start transient 503');
       expect(calls).toHaveLength(beforeColdOutage);
       expect(toolChurnEvents()).toEqual([]);
       expect(
@@ -4487,7 +4501,9 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       // MUST fail closed with AccountToolLeaseUnconfirmedError, ZERO tool-removal churn!
       leaseMode = 'slow-mounting';
       liveMode = 'granted';
-      await runTurn('Chat while valid Team frame is still mounting');
+      const mounting = await runTurn(
+        'Chat while valid Team frame is still mounting',
+      );
       expect(calls).toHaveLength(beforeColdOutage);
       expect(toolChurnEvents()).toEqual([]);
       expect(
@@ -4598,8 +4614,12 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       expect(ant.mountGrant(agent)?.epoch).toBe(teamEpoch);
       leaseMode = 'healthy';
       nextReply = 'Recovered cleanly after cold mount';
-      await runTurn('Resume after mount finishes');
-      expect(calls).toHaveLength(beforeColdOutage + 1);
+      const resumed = await runTurn('Resume after mount finishes');
+      expect(currentUserInputs(calls.slice(beforeColdOutage))).toEqual([
+        cold,
+        mounting,
+        resumed,
+      ]);
       expect(toolChurnEvents()).toEqual([]);
       expect(JSON.stringify(calls.at(-1)?.messages)).toContain(secretColleague);
       expect(calls.at(-1)?.tools?.map(({ name }) => name)).toContain(
@@ -4655,7 +4675,7 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       liveMode = 'timeout';
       const beforeRotatedOutage = calls.length;
       const beforeRotatedChurn = toolChurnEvents().length;
-      await runTurn(
+      const rotated = await runTurn(
         'Chat under disabled-E1 history + enabled-E2 header during 503',
       );
       expect(calls).toHaveLength(beforeRotatedOutage);
@@ -4686,8 +4706,17 @@ it('fails closed without silent tool-removal or history loss on cold-start unmou
       const beforeDisabledOutage = calls.length;
       nextReply =
         'Ordinary chat succeeds while locally disabled during SSE 503';
-      await runTurn('Chat after locally disabling Team during SSE 503');
-      expect(calls).toHaveLength(beforeDisabledOutage + 1);
+      const disabled = await runTurn(
+        'Chat after locally disabling Team during SSE 503',
+      );
+      const recovered = calls.slice(beforeDisabledOutage);
+      expect(currentUserInputs(recovered)).toEqual([rotated, disabled]);
+      for (const request of recovered) {
+        expect(JSON.stringify(request.messages)).not.toContain(secretColleague);
+        expect(request.tools?.map(({ name }) => name) ?? []).not.toContain(
+          DEntryDelegationToolName,
+        );
+      }
       expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
         secretColleague,
       );
@@ -4734,25 +4763,8 @@ it('waits for returnNotices on cold start instead of silently stripping ordinary
   // teamReturnNotice shape) + ordinary assistant reply with NO Team usage.
   const seedCtx = new Context();
   try {
-    await seedCtx.plugin(AgentRegistry);
-    await seedCtx.plugin(jsonl, { root: path, compression: 'none' });
-    await seedCtx.plugin(SessionStore);
-    await seedCtx.plugin(SessionProjectionRegistry);
-    await seedCtx.plugin(SystemPrompt, {});
-    await seedCtx.plugin(ToolRuntime, {});
-    await seedCtx.plugin(LlmRuntime);
-    await seedCtx.plugin(AgentLoop, {});
-    seedCtx.provide('sessionController', {
-      async inspect(id: SessionId) {
-        const session = seedCtx.sessions.get(id);
-        if (!session) throw Error('Missing session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    await loadAccountTeamLoop(seedCtx, path);
+    provideFixtureSessionQuery(seedCtx);
     seedCtx.llm.registerAdapter(
       ['fixture'],
       new GatewayLlmAdapter('http://fixture.invalid/v1/stream', 'test', {
@@ -4813,25 +4825,8 @@ it('waits for returnNotices on cold start instead of silently stripping ordinary
   // not yet received the opening SSE snapshot (returnNotices === undefined).
   const ctx = new Context();
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
-    ctx.provide('sessionController', {
-      async inspect(id: SessionId) {
-        const session = ctx.sessions.get(id);
-        if (!session) throw Error('Missing session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    await loadAccountTeamLoop(ctx, path);
+    provideFixtureSessionQuery(ctx);
 
     let knownNotices:
       readonly { requestId: string; messageId: string }[] | undefined;
@@ -5024,25 +5019,8 @@ it('keeps header-mounted subagent tools fail-closed across SSE outage with zero 
     },
   };
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
-    ctx.provide('sessionController', {
-      async inspect(id: SessionId) {
-        const session = ctx.sessions.get(id);
-        if (!session) throw Error('Missing session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    await loadAccountTeamLoop(ctx, path);
+    provideFixtureSessionQuery(ctx);
 
     const listAgentsDef: ToolDefinition = {
       name: 'list_agents',
@@ -5473,25 +5451,8 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
     },
   };
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
-    ctx.provide('sessionController', {
-      async inspect(id: SessionId) {
-        const session = ctx.sessions.get(id);
-        if (!session) throw Error('Missing session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    await loadAccountTeamLoop(ctx, path);
+    provideFixtureSessionQuery(ctx);
 
     const teamToolDef: ToolDefinition = {
       name: DEntryDelegationToolName,
@@ -5763,25 +5724,8 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
         const coldPath = await mkdtemp(join(tmpdir(), 'allrice-cold-history-'));
         const coldLifetime = new AbortController();
         try {
-          await coldCtx.plugin(AgentRegistry);
-          await coldCtx.plugin(jsonl, { root: coldPath, compression: 'none' });
-          await coldCtx.plugin(SessionStore);
-          await coldCtx.plugin(SessionProjectionRegistry);
-          await coldCtx.plugin(SystemPrompt, {});
-          await coldCtx.plugin(ToolRuntime, {});
-          await coldCtx.plugin(LlmRuntime);
-          await coldCtx.plugin(AgentLoop, {});
-          coldCtx.provide('sessionController', {
-            async inspect(id: SessionId) {
-              const session = coldCtx.sessions.get(id);
-              if (!session) throw Error('Missing session');
-              return {
-                meta: session.header,
-                inheritedEventCount: session.inheritedEventCount,
-                events: session.snapshotEvents(),
-              };
-            },
-          } as Context['sessionController']);
+          await loadAccountTeamLoop(coldCtx, coldPath);
+          provideFixtureSessionQuery(coldCtx);
 
           const coldEpoch = randomUUID();
           const coldExcludedSubject = randomUUID();
@@ -6011,25 +5955,8 @@ it('P1-13 Round 8 P2-1 & P2-3: SSE-fallback Team dispatch honors mid-flight SSE 
         const rotPath = await mkdtemp(join(tmpdir(), 'allrice-team-rot503-'));
         const rotLifetime = new AbortController();
         try {
-          await rotCtx.plugin(AgentRegistry);
-          await rotCtx.plugin(jsonl, { root: rotPath, compression: 'none' });
-          await rotCtx.plugin(SessionStore);
-          await rotCtx.plugin(SessionProjectionRegistry);
-          await rotCtx.plugin(SystemPrompt, {});
-          await rotCtx.plugin(ToolRuntime, {});
-          await rotCtx.plugin(LlmRuntime);
-          await rotCtx.plugin(AgentLoop, {});
-          rotCtx.provide('sessionController', {
-            async inspect(id: SessionId) {
-              const session = rotCtx.sessions.get(id);
-              if (!session) throw Error('Missing session');
-              return {
-                meta: session.header,
-                inheritedEventCount: session.inheritedEventCount,
-                events: session.snapshotEvents(),
-              };
-            },
-          } as Context['sessionController']);
+          await loadAccountTeamLoop(rotCtx, rotPath);
+          provideFixtureSessionQuery(rotCtx);
           const rotSessionId = SessionId(randomUUID());
           const rotEpoch1 = randomUUID();
           const rotBinding = {
@@ -6141,27 +6068,8 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
   const subagentExecute = vi.fn(async () => 'subagent-ran');
   const humanExecute = vi.fn(async () => 'human-ran');
   try {
-    await ctx.plugin(AgentRegistry);
-    await ctx.plugin(jsonl, { root: path, compression: 'none' });
-    await ctx.plugin(SessionStore);
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(ToolRuntime, {});
-    await ctx.plugin(LlmRuntime);
-    await ctx.plugin(AgentLoop, {});
-    ctx.provide('sessionController', {
-      async inspect(
-        targetId: SessionId,
-      ): ReturnType<Context['sessionController']['inspect']> {
-        const session = ctx.sessions.get(targetId);
-        if (!session) throw Error('Missing test session');
-        return {
-          meta: session.header,
-          inheritedEventCount: session.inheritedEventCount,
-          events: session.snapshotEvents(),
-        };
-      },
-    } as Context['sessionController']);
+    await loadAccountTeamLoop(ctx, path);
+    provideFixtureSessionQuery(ctx);
 
     const delegationFence = createAccountDelegationToolFence();
     ctx.on(
@@ -6250,6 +6158,7 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
 
     const subagentAuthority = createAccountSubagentAuthority(
       ctx,
+      z,
       async (sessionId) => (sessionId === id ? activeSubagentEpoch : null),
     );
     const binding = {
@@ -6468,24 +6377,33 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
       agentOptions: { provider: 'fixture', model: 'model' },
     });
     try {
-      toolLeases.watch(owner.agent);
+      // Restore an enabled Team on a cold root. Hold the grant frame until
+      // admission is waiting and observe the first real provider request.
+      records.set(teamEpoch, { enabled: true, revision: 1 });
+      const first = (async () => {
+        await prepareAccountTeamTools(toolLeases, owner.agent, lifetime.signal);
+        owner.agent.send(
+          createUserMessage({
+            content: [{ type: 'text', text: '请委派团队处理任务。' }],
+            source: { kind: 'user' },
+          }),
+          'next-turn',
+          true,
+        );
+        await owner.agent.whenIdle();
+      })();
+      await leaseOpened.promise;
+      expect(ant.mountGrant(owner.agent)).toBeUndefined();
+      expect(outboundRequests).toEqual([]);
       await pushLease({
         team: activeTeamEpoch,
         subagent: activeSubagentEpoch,
         delegationActive: false,
       });
-      await ant.set(id, { enabled: true, revision: 0 }, teamEpoch);
-
-      // Turn 1: human turn establishing Team + Subagent + Memory tools.
-      owner.agent.send(
-        createUserMessage({
-          content: [{ type: 'text', text: '请委派团队处理任务。' }],
-          source: { kind: 'user' },
-        }),
-        'next-turn',
-        true,
+      await first;
+      expect(outboundRequests[0]?.tools?.map(({ name }) => name)).toContain(
+        DEntryDelegationToolName,
       );
-      await owner.agent.whenIdle();
       const afterTurn1Seq = owner.agent.session.seq;
       const turn1HeaderNames = (
         owner.agent.session.requestHeader()?.tools ?? []

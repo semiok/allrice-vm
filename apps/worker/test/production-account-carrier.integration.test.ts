@@ -32,15 +32,14 @@ import LlmRuntime, {
   type StreamChunk,
 } from '@deepseek-ai/dsh-llm';
 import * as jsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SqliteSessionQueryEngine from '@deepseek-ai/dsh-session-query-sqlite';
-import {
-  pluginRecordOf,
-  SessionLogOffset,
-  SessionStore,
-} from '@deepseek-ai/dsh-session';
+import { pluginRecordOf, SessionStore } from '@deepseek-ai/dsh-session-store';
+import { SessionLogOffset } from '@deepseek-ai/dsh-session';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
+import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
@@ -297,9 +296,11 @@ async function startNativeMemberTurn(
   await ctx.plugin(AgentRegistry);
   await ctx.plugin(jsonlPersistence, { root: journal, compression: 'none' });
   await ctx.plugin(SessionStore);
-  await ctx.plugin(SessionProjectionRegistry);
+  await ctx.plugin(SessionData).await();
+  await ctx.plugin(SessionProjectionRegistry).await();
   await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(ToolRuntime, {});
+  await ctx.plugin(ToolRuntime, {}).await();
+  await ctx.plugin(NativeTools).await();
   await ctx.plugin(LlmRuntime);
   await ctx.plugin(AgentLoop, {});
   await ctx.plugin(TypertRegistry);
@@ -318,7 +319,7 @@ async function startNativeMemberTurn(
     permits: async (target) =>
       target.employeeInstanceId === identity.employeeInstanceId,
   });
-  const controller = new SessionController(ctx, { nativeOpen: false });
+  const controller = new SessionController(ctx, {});
   fixture.host.provide('agents', ctx.agents);
   fixture.host.provide('sessionQuery', ctx.sessionQuery);
   Object.assign(fixture.catalog, {
@@ -429,6 +430,8 @@ async function startNativeMemberTurn(
         {
           agents: ctx.agents,
           sessions: ctx.sessions,
+          get: ctx.get.bind(ctx),
+          sessionQuery: ctx.sessionQuery,
           sessionPersistence: ctx.sessionPersistence,
           sessionController: controller,
         },
@@ -1836,9 +1839,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const title = (sessionId: string, seq: number) => ({
         type: 'projection',
         sessionId,
-        key: 'title',
         seq,
-        value: '控制帧中的标题提示',
+        changes: [{ key: 'title', val: '控制帧中的标题提示' }],
       });
       const workspace = {
         workspaceId: initial.nativeWorkspaceId,
@@ -2387,7 +2389,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         } as unknown as Context['fileUploads']);
       const controller =
         nativeContext.get('sessionController') ??
-        new SessionController(nativeContext, { nativeOpen: false });
+        new SessionController(nativeContext, {});
       const terminalFrames = new Map<string, SessionControlFrame>();
       cleanup.push(
         nativeContext.sessionProjections.onChanged(
@@ -2401,8 +2403,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               terminalFrames.set(session.id, {
                 type: 'projection',
                 sessionId: session.id,
-                key,
-                value: timing,
+                changes: [{ key, val: timing }],
                 seq,
               });
           },
@@ -2419,7 +2420,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             label,
             delivery: 'caller',
             signal,
-            request: { parent, prompt: [{ type: 'text', text: label }] },
+            parent,
+            prompt: [{ type: 'text', text: label }],
           }),
         ),
       );
@@ -2609,8 +2611,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const ordinaryProjection = {
         type: 'projection',
         sessionId: other.nativeSessionId,
-        key: 'tokenUsage',
-        value: tokenUsage,
+        changes: [{ key: 'tokenUsage', val: tokenUsage }],
         seq: 1,
       };
       const invokePage = vi.fn(
@@ -2820,8 +2821,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                         value: {
                           type: 'projection',
                           sessionId: leaf,
-                          key: 'tokenUsage',
-                          value: tokenUsage,
+                          changes: [{ key: 'tokenUsage', val: tokenUsage }],
                           seq: sequence,
                         },
                       };
@@ -3168,9 +3168,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         type Delta = {
           type: 'projection';
           sessionId: string;
-          key: string;
           seq: number;
-          value: unknown;
+          changes: { key: string; val: unknown }[];
         };
         let count = 0;
         const baselines: Baseline[] = [];
@@ -3268,8 +3267,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         value: expect.objectContaining({
           type: 'projection',
           sessionId: initial.nativeSessionId,
-          key: 'modelSelection',
-          value: { next: { model, provider, reasoningEffort }, lastUsed: null },
+          changes: [
+            {
+              key: 'modelSelection',
+              val: {
+                next: { model, provider, reasoningEffort },
+                lastUsed: null,
+              },
+            },
+          ],
         }),
       });
       await expect.poll(() => frames).toContainEqual(expectedModel('control'));
@@ -3387,9 +3393,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           value: {
             type: 'projection',
             sessionId: leaf,
-            key: 'tokenUsage',
             seq: 19,
-            value: { ...tokenUsage, outputTokens: 32 },
+            changes: [
+              { key: 'tokenUsage', val: { ...tokenUsage, outputTokens: 32 } },
+            ],
           },
         });
       await parallelRunningPublished.promise;
@@ -3565,8 +3572,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         type: 'projection',
         sessionId: leaf,
         seq: sequence,
-        key: 'tokenUsage',
-        value: { ...tokenUsage, outputTokens: 32 },
+        changes: [
+          { key: 'tokenUsage', val: { ...tokenUsage, outputTokens: 32 } },
+        ],
       });
       await expect
         .poll(scheduleInvalidations)

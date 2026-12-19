@@ -1,3 +1,4 @@
+import { executeNativeTool } from '../../test/native-tool-call.fixture.js';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdtemp, realpath, rm, stat, writeFile } from 'node:fs/promises';
@@ -8,10 +9,12 @@ import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
+import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
 import { describe, expect, it, vi } from 'vitest';
 import { loadAccountEmployeeToolModules } from '../native-web/account-capabilities/registry.js';
 import { installAccountEmployeeTools } from '../native-web/account-employee-tool-guard.js';
@@ -324,8 +327,10 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
   it('blocks real dsh-tool-present ctx.fs probes with a uniform error across missing vs existing vs directory paths', async () => {
     const ctx = new Context();
     await ctx.plugin(SystemPrompt, {});
-    await ctx.plugin(SessionProjectionRegistry);
-    await ctx.plugin(ToolRuntime, {});
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
 
     const fsSpy = {
       lstat: vi.fn(async () => ({ type: 'file' })),
@@ -379,7 +384,7 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
         '/work/employees/emp-b/subdir',
       ]) {
         results.push(
-          await ctx.tools.execute({
+          await executeNativeTool(ctx.tools, {
             agent,
             signal: new AbortController().signal,
             name: 'present',
@@ -421,7 +426,8 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
       );
       const ctx = new Context();
       await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(ToolRuntime, {});
+      await ctx.plugin(ToolRuntime, {}).await();
+      await ctx.plugin(NativeTools).await();
       ctx.provide('sessionProjections', {
         register: () => () => {},
         stateOf: () => ({ openTurnStartSeq: 1, lastTurn: 1 }),
@@ -588,7 +594,7 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
       try {
         // 1. Ack path: real /proc/self/fd file bytes read and acked.
         emitCallObservation(1, 2, 'linux-present-ack');
-        const ackCall = ctx.tools.execute({
+        const ackCall = executeNativeTool(ctx.tools, {
           agent,
           signal: lifetime.signal,
           name: 'present',
@@ -619,7 +625,7 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
 
         // 2. Science L1 delivery-reject path.
         emitCallObservation(2, 6, 'linux-present-reject');
-        const rejectCall = ctx.tools.execute({
+        const rejectCall = executeNativeTool(ctx.tools, {
           agent,
           signal: lifetime.signal,
           name: 'present',
@@ -648,7 +654,7 @@ describe('observeNativeDeliveries fail-closed present guard (P2-2)', () => {
 
         // 3. Revocation mid-delivery immediately drops offer & fails closed.
         emitCallObservation(3, 10, 'linux-present-revoke');
-        const revokeCall = ctx.tools.execute({
+        const revokeCall = executeNativeTool(ctx.tools, {
           agent,
           signal: lifetime.signal,
           name: 'present',

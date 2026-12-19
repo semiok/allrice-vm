@@ -1,14 +1,21 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
+import { z } from 'zod';
 import {
-  decodeScheduleRecord,
-  scheduleDomain,
   type ScheduleCatalogEntry,
   type ScheduleService,
 } from '@deepseek-ai/dsh-schedule';
 
+import { TYPERT_REMOTE } from '@deepseek-ai/dsh-schedule/remote';
+import { isFixedSessionSchedule } from './d-entry/schedule-snapshot.js';
+
+const catalogCodec = TYPERT_REMOTE.methods['schedule/catalog'].result.create();
+const instant = z.iso.datetime({ offset: true });
+
 export type NativeScheduleObservation = Readonly<
-  Pick<ScheduleCatalogEntry, 'id' | 'sessionId' | 'status' | 'scheduledAt'> & {
+  Pick<ScheduleCatalogEntry, 'id' | 'scheduledAt'> & {
+    sessionId: string;
+    status: 'active' | 'inactive';
     fingerprint: `sha256:${string}`;
   }
 >;
@@ -74,31 +81,27 @@ function observe(value: unknown): NativeScheduleObservation {
   const serialized = canonical(value);
   if (!value || typeof value !== 'object' || Array.isArray(value))
     return invalid();
-  const { sessionId, status, lastDelivery, ...rawRecord } = value as Record<
-    string,
-    unknown
-  >;
-  const record = decodeScheduleRecord(rawRecord);
-  const task = scheduleDomain.tables.tasks.valueSchema.parse({
-    sessionId,
-    status,
-    record,
-    ...(lastDelivery === undefined ? {} : { lastDelivery }),
-  });
-  const entry = {
-    ...task.record,
-    sessionId: task.sessionId,
-    status: task.status,
-    ...(task.lastDelivery === undefined
-      ? {}
-      : { lastDelivery: task.lastDelivery }),
-  };
-  // Defaults, dropped unknown fields, and normalization cannot certify a row.
-  if (!isDeepStrictEqual(entry, value)) return invalid();
+  const [entry] = catalogCodec.parse([value]);
+  if (
+    !entry ||
+    !isFixedSessionSchedule(entry) ||
+    !instant.safeParse(entry.scheduledAt).success ||
+    (entry.kind === 'weekly' &&
+      entry.weekdays.some(
+        (day, index) => index > 0 && day <= entry.weekdays[index - 1]!,
+      )) ||
+    (entry.lastDelivery &&
+      (!entry.lastDelivery.messageId ||
+        entry.lastDelivery.targetSessionId !== entry.target.sessionId ||
+        !instant.safeParse(entry.lastDelivery.scheduledAt).success ||
+        !instant.safeParse(entry.lastDelivery.deliveredAt).success)) ||
+    !isDeepStrictEqual(entry, value)
+  )
+    return invalid();
   return Object.freeze({
     id: entry.id,
-    sessionId: entry.sessionId,
-    status: entry.status,
+    sessionId: entry.target.sessionId,
+    status: entry.status === 'active' ? 'active' : 'inactive',
     scheduledAt: entry.scheduledAt,
     fingerprint: fingerprint(serialized),
   });

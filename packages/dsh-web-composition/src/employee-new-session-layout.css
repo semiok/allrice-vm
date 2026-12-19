@@ -1,13 +1,17 @@
 /* Loaded by the account document before the native composer can paint. */
-[data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
-  > [data-conversation-scroll] {
+.allrice-account-workbench
+  [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
+  > [data-slot='conversation.hero.frame']
+  [data-conversation-scroll]:not([data-conversation-scroll] *) {
   justify-content: flex-end;
   overflow: hidden;
   scrollbar-gutter: auto;
 }
 
-[data-conversation-content][data-content-phase='hero']
-  > [data-conversation-scroll]
+.allrice-account-workbench
+  [data-conversation-content][data-content-phase='hero']
+  > [data-slot='conversation.hero.frame']
+  [data-conversation-scroll]:not([data-conversation-scroll] *)
   > [data-composer-seat] {
   flex: 1;
   min-block-size: 0;
@@ -60,12 +64,12 @@
 /* The primary conversation's hero has no header, including its focus targets. */
 .allrice-account-workbench
   [data-phase='hero']:has(
-    > [data-conversation-content][data-conversation-region='chat']
+    [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
   )
   > header[data-window-drag],
 .allrice-account-workbench
   [data-phase='hero']:has(
-    > [data-conversation-content][data-conversation-region='chat']
+    [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
   )
   > [data-slot='conversation.header']
   > header[data-window-drag] {

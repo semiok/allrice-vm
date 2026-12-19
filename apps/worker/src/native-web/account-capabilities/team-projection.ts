@@ -25,12 +25,13 @@ import {
 import './turn-facts.js';
 import { withoutSubagentPolicy } from './subagent-policy.js';
 
-// rc.2 system messages retain whole rendered prompts without section names.
+// Retained system messages can contain whole rendered prompts.
 // Match the complete stock Team policy (with and without interrupt) only in
 // model system input. The journal and user-authored messages are untouched.
 const teamPolicyDigests = new Set([
   '037bf24c517d841f5f0b8d33498a88b20486e112c635f1fbb58ec02daa62c756',
   '5bd4afc3ff159a0c3ea7b39e800215b5f3f1be3d5151e19f9729aad363b78580',
+  '3568126e35077421f5e0d0751da70afa01d0b9dcb43c775840ff72c52b576680',
 ]);
 
 function withoutTeamPolicy(text: string) {
@@ -38,7 +39,7 @@ function withoutTeamPolicy(text: string) {
   if (!text.includes(start)) return text;
   const sections = text.split('\n\n');
   for (let i = sections.length - 4; i >= 0; i--) {
-    if (sections[i] !== start) continue;
+    if (sections[i] !== start && sections[i] !== start + '.') continue;
     const candidate = sections.slice(i, i + 4).join('\n\n');
     if (
       teamPolicyDigests.has(

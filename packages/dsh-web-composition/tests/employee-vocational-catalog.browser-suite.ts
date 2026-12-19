@@ -401,7 +401,6 @@ export function registerVocationalCatalogTests() {
       const host = await startInstalledProfile(
         new URL('./fixtures/account-workbench-client.js', import.meta.url),
         {
-          expectedDshVersion: '0.2.1-rc.2',
           stockLayout: true,
           hostFixture: {
             source: new URL(
@@ -3511,7 +3510,7 @@ export function registerVocationalCatalogTests() {
                   encoding: 'utf8',
                 }).trim(),
                 browser: browser.version(),
-                nativeVersion: '0.2.1-rc.2',
+                nativeVersion: host.dshVersion,
                 dpr: 1,
                 productSha256: createHash('sha256')
                   .update(
