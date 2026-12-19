@@ -1429,9 +1429,38 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         dispatch.abort();
         if (ack.kind !== 'accepted')
           throw Error('Native inbox denied the prompt');
-        await expect(
-          Promise.race([waitForPromptFact(ack.settled, signal), error.promise]),
-        ).resolves.toBe('ended');
+        const settling = AbortSignal.any([signal, AbortSignal.timeout(30_000)]);
+        try {
+          await expect(
+            Promise.race([
+              waitForPromptFact(ack.settled, settling),
+              error.promise,
+            ]),
+          ).resolves.toBe('ended');
+        } catch (cause) {
+          const reading = AbortSignal.any([signal, AbortSignal.timeout(4_000)]);
+          const journal = (id: string) =>
+            readControl(
+              'fixture-subagent-turn',
+              { id, inspect: true },
+              reading,
+            );
+          throw Error(
+            JSON.stringify({
+              rootRequests: rootTools.slice(rootRequests),
+              childCalls: childCalls.length,
+              firstCalls: childSkillCalls.size,
+              registeredChildren: children.size,
+              droppedTeamReads,
+              journal: await Promise.allSettled([
+                journal(id),
+                ...[...children.keys()].map(journal),
+              ]),
+              diagnostics: fixture.nativeDiagnostics(),
+            }),
+            { cause },
+          );
+        }
         const readTurn = () => {
           const toolCallId = expected?.persisted?.toolCallId();
           if (expected?.persisted && !toolCallId) return null;
