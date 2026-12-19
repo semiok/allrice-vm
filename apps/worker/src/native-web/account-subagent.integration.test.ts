@@ -1242,6 +1242,27 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   default:
                     try {
                       expect(phase.rootCalls).toBe(4);
+                      const settlement = input.messages.findLast(
+                        (entry) =>
+                          entry.source?.kind === 'subagent-settled' &&
+                          entry.source.senderSessionId === phase.childId,
+                      );
+                      if (
+                        settlement?.source?.kind === 'subagent-settled' &&
+                        settlement.source.stopReason !== 'completed'
+                      ) {
+                        const journal = await readControl(
+                          'fixture-subagent-turn',
+                          {
+                            id: phase.childId,
+                            inspect: true,
+                          },
+                          active,
+                        );
+                        throw Error(
+                          `Child completed with ${settlement.source.stopReason}: ${JSON.stringify(journal)}`,
+                        );
+                      }
                       expect(messages).toContain('热重装子级完成：4');
                       expect(messages).not.toContain('热重装子级中继：4');
                       expect(messages).not.toContain(market.name);
