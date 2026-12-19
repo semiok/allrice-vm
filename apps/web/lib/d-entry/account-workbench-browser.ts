@@ -2831,11 +2831,10 @@ export function createAccountWorkbenchBrowser(
               )
             ) {
               if (!(error instanceof TemporarySelectionFailure)) {
-                if (
-                  error instanceof AccountThreadDataUnavailable ||
-                  (error instanceof DOMException &&
-                    error.name === 'NotAllowedError')
-                )
+                const denied =
+                  error instanceof DOMException &&
+                  error.name === 'NotAllowedError';
+                if (error instanceof AccountThreadDataUnavailable || denied)
                   directory.retire(
                     expected,
                     error instanceof AccountThreadDataUnavailable
@@ -2843,6 +2842,12 @@ export function createAccountWorkbenchBrowser(
                       : undefined,
                   );
                 focusFailures.forEach((listener) => listener(expected));
+                if (
+                  denied &&
+                  sameSelection(selection, catalogSelection) &&
+                  !directory.getDirectory()?.roots.length
+                )
+                  replaceNativeDocument();
               }
             }
           }

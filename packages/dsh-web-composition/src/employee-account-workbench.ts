@@ -1388,7 +1388,7 @@ export function bindEmployeeAccountWorkbench(
         ),
       );
       type NativeId = SessionReference['sessionId'];
-      const withdrawnRoots = new Set<NativeId>();
+      const withdrawnRoots = new Map<NativeId, AccountWorkbenchRoot>();
       function belongsTo(id: NativeId, root: NativeId) {
         const visited = new Set<NativeId>();
         let current: NativeId | undefined = id;
@@ -1400,8 +1400,8 @@ export function bindEmployeeAccountWorkbench(
         return false;
       }
 
-      // A stock RecentSessionViews reference cannot reopen an owner-revoked
-      // root, including after the native Session scope itself was disposed.
+      // Native main and recent views share the same authorization boundary.
+      // Keep withdrawn trees closed until the Host confirms a new root grant.
       const sessions = native.sessions;
       const originalRetain = Object.getOwnPropertyDescriptor(
         sessions,
@@ -1410,14 +1410,12 @@ export function bindEmployeeAccountWorkbench(
       const retain = sessions.retain;
       const guardedRetain: typeof retain = (target, options) => {
         const id = typeof target === 'string' ? target : target.parentSessionId;
-        if (
-          options?.source === 'recentViews' &&
-          [...withdrawnRoots].some((root) => belongsTo(id, root))
-        )
-          throw new DOMException(
-            'Session history withdrawn',
-            'NotAllowedError',
-          );
+        for (const root of withdrawnRoots.keys())
+          if (belongsTo(id, root))
+            throw new DOMException(
+              'Session history withdrawn',
+              'NotAllowedError',
+            );
         return retain.call(sessions, target, options);
       };
       Object.defineProperty(sessions, 'retain', {
@@ -1435,11 +1433,26 @@ export function bindEmployeeAccountWorkbench(
           Object.defineProperty(sessions, 'retain', originalRetain);
         else Reflect.deleteProperty(sessions, 'retain');
       });
-      function retireNativeTree(id: NativeId) {
-        withdrawnRoots.add(id);
-        for (const child of sessions.list.getSnapshot().ids)
+      function retireNativeTree(id: NativeId, root: AccountWorkbenchRoot) {
+        withdrawnRoots.set(id, root);
+        for (const child of Object.keys(
+          sessions.list.getSnapshot().byId,
+        ) as NativeId[])
           if (child !== id && belongsTo(child, id)) retireNativeBinding(child);
         retireNativeBinding(id);
+      }
+
+      function admitNativeTree(id: NativeId, root: AccountWorkbenchRoot) {
+        const withdrawn = withdrawnRoots.get(id);
+        if (!withdrawn) return true;
+        if (
+          withdrawn === root ||
+          root.signal.aborted ||
+          port.isHostSelectionCurrent?.(root.target) !== true
+        )
+          return false;
+        withdrawnRoots.delete(id);
+        return true;
       }
 
       function retireNativeBinding(id: SessionReference['sessionId']) {
@@ -1479,7 +1492,7 @@ export function bindEmployeeAccountWorkbench(
               native.sessions.subagentAddress(mounted)?.parentSessionId === id)
           )
             withdrawCurrent(true, false, root);
-          else retireNativeTree(id);
+          else retireNativeTree(id, root);
         };
         const done = () => {
           off();
@@ -1506,7 +1519,7 @@ export function bindEmployeeAccountWorkbench(
           if (revoked && id) {
             keepalive.withdraw(revoked);
             reauthorize.add(revoked.target.threadId);
-            retireNativeTree(id);
+            retireNativeTree(id, revoked);
           } else if (releaseKeepalive) keepalive.clear();
           clearSelected?.();
           selected = null;
@@ -1756,8 +1769,7 @@ export function bindEmployeeAccountWorkbench(
           return 'unavailable';
         const nativeSessionId = id;
         if (authorized && !authorized()) return 'recheck';
-        if (port.isHostSelectionCurrent?.(root.target) === true)
-          withdrawnRoots.delete(id);
+        if (!admitNativeTree(id, root)) return 'unavailable';
         const confirmSelection = (
           signal: AbortSignal,
           retainViewOnTemporaryFailure?: true,
@@ -2362,6 +2374,7 @@ export function bindEmployeeAccountWorkbench(
           if (prepareNow) {
             if (port.isHostSelectionCurrent?.(root.target) === false)
               return 'unavailable';
+            if (!admitNativeTree(id, root)) return 'unavailable';
             if (!preparation) {
               const deferred = deferNavigation
                 ? native.layout.beginNavigation()
