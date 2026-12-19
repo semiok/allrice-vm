@@ -10,6 +10,7 @@ import {
 } from 'react';
 import { SelectField } from '../../components/select-field';
 import { SearchField } from '../../components/search-field';
+import { WorkbenchInlineIcon } from '../../components/workbench-inline-icon';
 import {
   UuidSchema,
   type ReferenceRevision,
@@ -32,11 +33,7 @@ import {
   type WorkbenchKeyPart,
   type WorkbenchQueryScope,
 } from '@allrice/ui/workbench';
-import {
-  IconEllipsisOutlineRegular,
-  IconPlusOutlineRegular,
-  Tooltip,
-} from '@deepseek-ai/dsh-client-ui-primitives';
+import { Tooltip } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { WorkbenchDeliverablesActionsCatalog } from '../../lib/chatflow/workbench-file-actions';
 import type { EmployeePanelDataClient } from '../../lib/chatflow/employee-panel-data';
 import {
@@ -916,7 +913,7 @@ function FileMenu({
             disabled={disabled}
             onClick={onUse}
           >
-            <IconPlusOutlineRegular size={15} />
+            <WorkbenchInlineIcon icon="plus" size={15} />
           </IconButton>
         </span>
       </Tooltip>
@@ -931,7 +928,7 @@ function FileMenu({
                   className={`${nativeFiles.tool} ${css.rowIconButton}`}
                   aria-label={`文件选项 ${file.fileName}`}
                 >
-                  <IconEllipsisOutlineRegular size={15} />
+                  <WorkbenchInlineIcon icon="more" size={15} />
                 </IconButton>
               }
             />

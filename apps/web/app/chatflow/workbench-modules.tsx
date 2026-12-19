@@ -9,13 +9,13 @@ import {
 } from 'react';
 import {
   Button,
-  IconFolderOpenOutlineRegular,
   IconClockOutlineRegular,
   IconPanelLeftOutlineRegular,
   IconChevronRightOutlineRegular,
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import { z } from 'zod';
+import { WorkbenchInlineIcon } from '../../components/workbench-inline-icon';
 import { workbenchJson } from '../../lib/chatflow/workbench-model';
 import css from './workbench-modules.module.css';
 const workbenchModules = ['files', 'materials'] as const;
@@ -47,7 +47,9 @@ export function WorkbenchIcon({
   strokeWidth?: number;
 }) {
   if (kind === 'files')
-    return <IconFolderOpenOutlineRegular size={size} className={css.glyph} />;
+    return (
+      <WorkbenchInlineIcon icon="folder" size={size} className={css.glyph} />
+    );
   if (kind === 'schedule')
     return <IconClockOutlineRegular size={size} className={css.glyph} />;
   if (kind === 'panel')

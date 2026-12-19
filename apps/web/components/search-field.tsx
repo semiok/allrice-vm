@@ -1,8 +1,8 @@
 'use client';
 
 import { forwardRef, type InputHTMLAttributes } from 'react';
-import { IconSearchOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import css from './search-field.module.css';
+import { WorkbenchInlineIcon } from './workbench-inline-icon';
 
 /** Shared search chrome, matching the deliverables “查找文件” field. */
 export const SearchField = forwardRef<
@@ -15,7 +15,7 @@ export const SearchField = forwardRef<
       style={style}
       data-search-field
     >
-      <IconSearchOutlineRegular size={18} aria-hidden="true" />
+      <WorkbenchInlineIcon icon="search" size={18} />
       <input {...props} ref={ref} type="search" className={css.input} />
     </label>
   );
