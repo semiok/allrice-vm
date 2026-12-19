@@ -136,10 +136,10 @@ integration('MET-151 management UI -> HTTP -> real isolated PostgreSQL', () => {
     });
     const js = built.outputFiles.find((f: { path: string }) =>
         f.path.endsWith('/tenant-administration-page.js'),
-      ).contents,
+      )!.contents,
       css = built.outputFiles.find((f: { path: string }) =>
         f.path.endsWith('/tenant-administration-page.css'),
-      ).contents;
+      )!.contents;
     const assets = new Map<string, Uint8Array>(
       built.outputFiles.map((file: { path: string; contents: Uint8Array }) => [
         file.path.slice(file.path.lastIndexOf('/')),

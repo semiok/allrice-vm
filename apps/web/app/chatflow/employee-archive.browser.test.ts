@@ -324,7 +324,7 @@ suite('U1 employee archive lifecycle', () => {
       jsx: 'automatic',
       loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
       define: { 'process.env.NODE_ENV': '"development"', 'process.env': '{}' },
-    };
+    } as const;
     const result = await build({
       ...options,
       entryPoints: ['apps/web/test/employee-archive-page.tsx'],

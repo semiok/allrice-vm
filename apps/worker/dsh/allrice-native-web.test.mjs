@@ -1,13 +1,15 @@
 /* global AbortController */
 import { Context } from '@deepseek-ai/cordis';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
-import Tools from '@deepseek-ai/dsh-tools';
 import Web from '@deepseek-ai/dsh-web';
 import * as Timeout from '@deepseek-ai/dsh-tool-call-timeout-policy';
 import * as NativeWeb from '@deepseek-ai/dsh-tool-web';
 import { afterEach, expect, it, vi } from 'vitest';
 import { installNativeWeb } from './allrice-native-web.mjs';
 import { executeResearchTool } from '../src/tool-broker/handlers/research.ts';
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../test/native-tool-call.fixture.ts';
 import {
   createWebCallScope,
   requestCancellableWeb,
@@ -21,10 +23,9 @@ afterEach(async () => {
 async function fixture(broker, enabled = ['web.search', 'web.fetch']) {
   const ctx = new Context();
   contexts.push(ctx);
-  await ctx.plugin(SystemPrompt);
-  await ctx.plugin(Tools);
-  await ctx.plugin(Web, {});
-  await ctx.plugin(Timeout);
+  await loadFixtureToolRuntime(ctx);
+  await ctx.plugin(Web, {}).await();
+  await ctx.plugin(Timeout).await();
   installNativeWeb(ctx, broker)(new Set(enabled));
   return {
     ctx,
@@ -35,7 +36,7 @@ async function fixture(broker, enabled = ['web.search', 'web.fetch']) {
       agent = 'root',
       signal = new AbortController().signal,
     ) =>
-      ctx.tools.execute({
+      executeNativeTool(ctx.tools, {
         name,
         arguments: args,
         callId: id,
@@ -58,14 +59,15 @@ it('uses upstream schemas, guidance and budgets; only the frozen tools are regis
   const f = await fixture(vi.fn(), ['web.fetch']);
   const upstream = new Context();
   contexts.push(upstream);
-  await upstream.plugin(SystemPrompt);
-  await upstream.plugin(Tools);
+  await loadFixtureToolRuntime(upstream);
   await upstream.plugin(Web, {});
   await upstream.plugin(NativeWeb, {
     search: false,
     fetchMaxOutputChars: 12000,
   });
-  expect(f.ctx.tools.schemas()).toEqual(upstream.tools.schemas());
+  expect((await f.ctx.systemPrompt.assemble()).tools).toEqual(
+    (await upstream.systemPrompt.assemble()).tools,
+  );
   expect(f.ctx.tools.get('web_fetch').timeoutMs).toBe(30000);
   expect(f.ctx.tools.get('web_search')).toBeUndefined();
 });
@@ -75,8 +77,7 @@ it('assembles visible native web tools and guidance after Skill dedup', async ()
   const f = await fixture(broker);
   const upstream = new Context();
   contexts.push(upstream);
-  await upstream.plugin(SystemPrompt);
-  await upstream.plugin(Tools);
+  await loadFixtureToolRuntime(upstream);
   await upstream.plugin(Web, {});
   await upstream.plugin(Timeout);
   await upstream.plugin(NativeWeb, { fetchMaxOutputChars: 12000 });

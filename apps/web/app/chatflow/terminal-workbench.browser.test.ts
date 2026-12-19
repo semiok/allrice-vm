@@ -111,10 +111,10 @@ suite('official terminal browser adapter', { timeout: 30000 }, () => {
     });
     const javascript = output.outputFiles.find((file: { path: string }) =>
       file.path.endsWith('.js'),
-    ).contents;
+    )!.contents;
     const stylesheet = output.outputFiles.find((file: { path: string }) =>
       file.path.endsWith('.css'),
-    ).contents;
+    )!.contents;
     server = createServer(async (request, response) => {
       if (request.url === '/app.js') {
         response.setHeader('content-type', 'text/javascript');

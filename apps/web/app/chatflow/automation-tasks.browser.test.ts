@@ -133,10 +133,10 @@ suite(
       });
       javascript = output.outputFiles.find((f: { path: string }) =>
         f.path.endsWith('.js'),
-      ).contents;
+      )!.contents;
       stylesheet = output.outputFiles.find((f: { path: string }) =>
         f.path.endsWith('.css'),
-      ).contents;
+      )!.contents;
       server = createServer((request, response) => {
         if (request.url === '/app.js') {
           response.setHeader('content-type', 'application/javascript');

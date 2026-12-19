@@ -384,7 +384,7 @@ it('never observes or wakes a cold child and removes disposed instances from the
   expect(h.server.childDisplay.agents.has(child)).toBe(false);
   const observe = vi.spyOn(h.ctx.sessionQuery, 'observeSession'),
     ensure = vi.spyOn(h.server, 'ensureRoot'),
-    create = vi.spyOn(h.ctx.sessions, 'create'),
+    create = vi.spyOn(h.ctx.sessionData, 'create'),
     calls = h.calls.length;
   await expect(query(h, activation.childId)).rejects.toThrow(
     'NATIVE_QUERY_CHILD_NOT_LIVE',

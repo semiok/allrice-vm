@@ -53,7 +53,7 @@ suite('Platform tenant feedback', () => {
         ext
           ? result.outputFiles.find((file: { path: string }) =>
               file.path.endsWith(ext),
-            ).contents
+            )!.contents
           : '<meta charset="utf-8"><link rel="stylesheet" href="/app.css"><div id="root"></div><script src="/app.js"></script>',
       );
     });

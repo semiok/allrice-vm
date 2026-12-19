@@ -431,7 +431,8 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
       type: 'projection',
       sessionId: disclosure.sourceNativeSessionId,
       seq: 9,
-      changes: [{ key: 'todos', val: value }],
+      key: 'todos',
+      value,
     };
     f.publishAccount.mockImplementationOnce(
       async (scope, _token, signal, write) => {
@@ -458,7 +459,7 @@ it('filters a claimed follow snapshot using the final browser WebSocket verdict'
       streamId: 'control',
       value: {
         ...projection,
-        changes: [{ key: 'todos', val: current ? value : null }],
+        value: current ? value : null,
       },
     });
   }

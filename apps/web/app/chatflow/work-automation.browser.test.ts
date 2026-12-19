@@ -70,10 +70,10 @@ suite('member work settings: real browser, route and PostgreSQL', () => {
     });
     const js = assets.outputFiles.find((f: { path: string }) =>
       f.path.endsWith('.js'),
-    ).text;
+    )!.text;
     const css = assets.outputFiles.find((f: { path: string }) =>
       f.path.endsWith('.css'),
-    ).text;
+    )!.text;
     server = createServer((req, res) => {
       void (async () => {
         const path = new URL(req.url!, origin).pathname;

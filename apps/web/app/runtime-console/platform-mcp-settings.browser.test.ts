@@ -35,7 +35,7 @@ suite('Platform application configuration (synthetic HTTP)', () => {
         css || js
           ? built.outputFiles.find((file: { path: string }) =>
               file.path.endsWith(css ? '.css' : '.js'),
-            ).contents
+            )!.contents
           : '<html><head><meta charset="utf-8"><link rel="stylesheet" href="/app.css"></head><body><div id="root"></div><script src="/app.js"></script></body></html>',
       );
     });

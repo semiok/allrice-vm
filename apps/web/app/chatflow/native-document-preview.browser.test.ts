@@ -108,10 +108,10 @@ suite('DSH native document previews', () => {
     });
     const js = built.outputFiles.find((f: { path: string }) =>
       f.path.endsWith('.js'),
-    ).contents;
+    )!.contents;
     const css = built.outputFiles.find((f: { path: string }) =>
       f.path.endsWith('.css'),
-    ).contents;
+    )!.contents;
     const chunks = await Promise.all(
       ['pdf', 'excel'].map((name) =>
         readFile(

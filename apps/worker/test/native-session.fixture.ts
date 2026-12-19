@@ -49,10 +49,13 @@ export async function createDetachedFixtureSession(
 export async function createFixtureSession(
   ctx: Context,
   id: SessionId,
-  options: { meta?: SessionHeaderMeta } = {},
+  options: {
+    meta?: SessionHeaderMeta;
+    data?: Parameters<Context['sessionData']['create']>[2];
+  } = {},
 ) {
   if (!ctx.get('sessionData')) await ctx.plugin(SessionData).await();
-  const data = await ctx.sessionData.create(id, options.meta);
+  const data = await ctx.sessionData.create(id, options.meta, options.data);
   let leave: (() => void) | undefined;
   try {
     const session = ctx.sessions.prepare(data, { mode: 'create' });

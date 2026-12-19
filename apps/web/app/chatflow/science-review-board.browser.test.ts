@@ -1076,7 +1076,7 @@ integration(
       });
       const js = built.outputFiles.find((f: { path: string }) =>
         f.path.endsWith('/science-review-board-e2e-page.js'),
-      ).contents;
+      )!.contents;
       const bundleCss =
         built.outputFiles.find((f: { path: string }) =>
           f.path.endsWith('/science-review-board-e2e-page.css'),

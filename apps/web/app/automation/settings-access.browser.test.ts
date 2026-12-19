@@ -136,7 +136,7 @@ createRoot(document.getElementById('root')).render(location.pathname === '/prefs
           suffix
             ? assets.outputFiles.find((file: { path: string }) =>
                 file.path.endsWith(suffix),
-              ).contents
+              )!.contents
             : '<meta charset="utf-8"><link rel="stylesheet" href="/app.css"><div id="root"></div><script src="/app.js"></script>',
         );
       });

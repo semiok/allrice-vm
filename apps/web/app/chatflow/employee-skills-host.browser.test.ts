@@ -73,7 +73,7 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
       jsx: 'automatic',
       loader: { '.woff2': 'dataurl', '.woff': 'dataurl', '.ttf': 'dataurl' },
       define: { 'process.env.NODE_ENV': '"development"', 'process.env': '{}' },
-    };
+    } as const;
     const [skills, vocational] = await Promise.all([
       build({
         ...browserOptions,

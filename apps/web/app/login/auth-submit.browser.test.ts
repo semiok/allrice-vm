@@ -19,7 +19,7 @@ const assetLoaders = {
   '.woff2': 'dataurl',
   '.woff': 'dataurl',
   '.ttf': 'dataurl',
-};
+} as const;
 
 suite('auth submission before and after hydration', () => {
   let server: Server, browser: Browser, origin: string;
@@ -69,7 +69,7 @@ suite('auth submission before and after hydration', () => {
       }
       if (path === '/app.js') {
         response.writeHead(200, { 'content-type': 'application/javascript' });
-        response.end(built.outputFiles[0].contents);
+        response.end(built.outputFiles[0]!.contents);
         return;
       }
       if (path === '/app.css') {

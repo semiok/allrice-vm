@@ -5,8 +5,13 @@ import { once } from 'node:events';
 import { promisify } from 'node:util';
 import { chmod, readdir, readFile, stat } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
+import { buildSessionHeader } from '@deepseek-ai/dsh-session';
 import { expect, it, vi } from 'vitest';
 import { gate, hold, host, text } from '../test/native-subagent/fixture.mjs';
+import {
+  createDetachedFixtureSession,
+  createFixtureSession,
+} from '../test/native-session.fixture.ts';
 import {
   readNativeSubagentSummary,
   withNativeQueryReader,
@@ -75,7 +80,7 @@ it('shows the child result through the actual Host and reads the same cold summa
       expect(ctx.get('agents')).toBeUndefined();
       expect(ctx.get('llm')).toBeUndefined();
       expect(ctx.sessions.list()).toHaveLength(0);
-      const create = vi.spyOn(ctx.sessions, 'create');
+      const create = vi.spyOn(ctx.sessionData, 'create');
       const open = vi.spyOn(ctx.sessionPersistence, 'open');
       const observe = ctx.sessionQuery.observeSession.bind(ctx.sessionQuery);
       let held = 0,
@@ -254,9 +259,8 @@ it('uses only fork-owned output and requires an own descriptor rather than an in
   });
   const source = await h.ctx.sessionQuery.observeSession(activation.childId);
   try {
-    const child = h.ctx.sessions.create('inherited-descriptor', {
-      seed: source.events,
-      inheritedEventCount: source.events.length,
+    const child = await createFixtureSession(h.ctx, 'inherited-descriptor', {
+      data: { seed: source.events, inheritedEventCount: source.events.length },
       meta: { isSeeded: true, parentSession: h.root.id, cwd: h.directory },
     });
     h.root.session.append('subagent/catalog', {
@@ -297,7 +301,7 @@ it.each([false, true])(
       task: '只检查自己的任务',
     });
     h.inject(child, '下个 step 再处理');
-    await h.ctx.subagents.interruptByParent(child.id, h.root.id, 'continuable');
+    h.ctx.subagents.interrupt(child.id, { kind: 'ancestor', agent: h.root });
     await child.whenIdle();
     await h.wait();
     const calls = h.calls.length;
@@ -548,9 +552,9 @@ it('preserves missing and corrupt branch diagnostics and rejects catalog/header/
     ['no-descriptor', h.root.id, false],
     ['corrupt', h.root.id, true],
   ]) {
-    const child = h.ctx.sessions.create(id, {
-      meta: { parentSession, createdAt: 1, cwd: h.directory },
-    });
+    const child = await createDetachedFixtureSession(
+      buildSessionHeader(id, { parentSession, createdAt: 1, cwd: h.directory }),
+    );
     if (descriptor)
       child.append('subagent/descriptor', {
         version: 3,

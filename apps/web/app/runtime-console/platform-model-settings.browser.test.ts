@@ -33,7 +33,7 @@ suite('MET-163 platform model settings (synthetic HTTP)', () => {
         js || css
           ? built.outputFiles.find((f: { path: string }) =>
               f.path.endsWith(css ? '.css' : '.js'),
-            ).contents
+            )!.contents
           : '<html><head><meta charset="utf-8"><link rel="stylesheet" href="/app.css"></head><body style="padding:24px;font-family:system-ui;background:#181b20;color:white"><div id="root"></div><script src="/app.js"></script></body></html>',
       );
     });

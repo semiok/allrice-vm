@@ -29,7 +29,7 @@ const dshReactSources: Plugin = {
   },
 };
 
-export function build<Options extends BuildOptions>(
+export function build<const Options extends BuildOptions>(
   options: Options,
 ): Promise<BuildResult<Options>>;
 export function build(options: BuildOptions) {
