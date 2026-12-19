@@ -10453,7 +10453,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: /选择模型，当前.*Codex OAuth.*High/,
           });
           await selectedModel.waitFor();
-          function startDraftPromptRuntime() {
+          function startDraftPromptRuntime(beforeSend?: () => Promise<void>) {
             const accepted = new Map<
               string,
               Extract<DEntryTaskInboxReceipt, { kind: 'accepted' }>
@@ -10487,6 +10487,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 recoveryAuthority: { withCurrent: unexpected },
                 nativeInbox: {
                   async send(task, signal) {
+                    await beforeSend?.();
+                    signal.throwIfAborted();
                     await expect(
                       guestRpc('session/prompt', {
                         request: task.input.request,
@@ -11094,7 +11096,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const recovered = explicitCreates[0]!;
               const pickerBeforeDefaultSend = await savedEmployeeChoices();
               await taskQueue.configureAccount(viewerId, 2);
-              const draftRuntime = startDraftPromptRuntime();
+              const releaseNativeIntake = Promise.withResolvers<void>();
+              const draftRuntime = startDraftPromptRuntime(
+                () => releaseNativeIntake.promise,
+              );
+              const receiptUnavailable = Promise.withResolvers<void>();
               let failedReceiptReads = 0;
               const holdFirst = async (route: Route) => {
                 const body = route.request().postDataJSON();
@@ -11104,7 +11110,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   return route.fallback();
                 if (body.promptReceipt) {
                   failedReceiptReads++;
-                  return route.fulfill({ status: 503 });
+                  await route.fulfill({ status: 503 });
+                  receiptUnavailable.resolve();
+                  return;
                 }
                 nativePrompts++;
                 expect(request.content).toEqual([{ type: 'text', text }]);
@@ -11219,6 +11227,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   release: releaseTitle.promise,
                 };
                 releasePrompt.resolve();
+                await waitForAccountFixture(
+                  'unavailable receipt lookup before the native intake',
+                  receiptUnavailable.promise,
+                );
+                expect(await recoveredRow.count()).toBe(0);
+                releaseNativeIntake.resolve();
                 await expectBuiltInDraftAdmission(recovered.nativeSessionId);
                 await waitForThreadAddress(recovered.threadId);
                 await expect
@@ -11287,6 +11301,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(nativePrompts).toBe(1);
                 expect(explicitCreates).toHaveLength(1);
               } finally {
+                releaseNativeIntake.resolve();
                 releasePrompt.resolve();
                 releaseTitle.resolve();
                 pendingNativeTitle = undefined;

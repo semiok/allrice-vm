@@ -16,6 +16,7 @@ import {
 
 import { installDeferredAutomationCompaction } from './native-compaction.mjs';
 import {
+  isNativeScheduleChangeNotice,
   observeDelegatedInputs,
   observePromptOrigins,
   readSkillInputAdmission,
@@ -1252,19 +1253,29 @@ export function mountNativeModel({
               ...(retained && { historicalModels: retained }),
               lifetime: signal,
               resolveCallReference,
-              prepareSkillHistory:
-                account?.prepareSkillHistory &&
-                ((request, active) =>
-                  account.prepareSkillHistory(request, active, () =>
-                    readSkillInputAdmission(
-                      scope,
-                      currentSession(request.sessionId),
-                      request,
-                      delegations,
-                      active,
-                      promptFacts.canCompactBeforeStep,
-                    ),
-                  )),
+              prepareSkillHistory: (outgoing, active) => {
+                // A management notice carries display text. The Host proves
+                // the actual reminder independently before provider dispatch.
+                const messages = outgoing.messages.filter(
+                  (message) => !isNativeScheduleChangeNotice(message),
+                );
+                const request =
+                  messages.length === outgoing.messages.length
+                    ? outgoing
+                    : { ...outgoing, messages };
+                return account?.prepareSkillHistory
+                  ? account.prepareSkillHistory(request, active, () =>
+                      readSkillInputAdmission(
+                        scope,
+                        currentSession(request.sessionId),
+                        request,
+                        delegations,
+                        active,
+                        promptFacts.canCompactBeforeStep,
+                      ),
+                    )
+                  : Promise.resolve({ request });
+              },
               observeSkillLoadContext: account?.observeSkillLoadContext,
               ...(modelAdapter.managedStream && account?.takeManagedTurnReceipt
                 ? { managedStream: true }

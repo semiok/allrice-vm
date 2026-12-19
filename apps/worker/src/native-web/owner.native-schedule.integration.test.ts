@@ -800,6 +800,9 @@ it.skipIf(!cli).each([
         references.delete(reference);
         const body = Buffer.concat(chunks);
         const payload = wireArguments.parse(JSON.parse(body.toString('utf8')));
+        expect(JSON.stringify(payload.messages)).not.toContain(
+          '[SCHEDULE CHANGE]',
+        );
         const reread = kind === 'ordinary' && replay ? replay : undefined;
         const list = reread && !reread.started;
         if (skillHistoryReplay) {
