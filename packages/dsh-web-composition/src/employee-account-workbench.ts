@@ -1002,22 +1002,6 @@ export function bindEmployeeAccountWorkbench(
         return JSON.stringify([provider, model]);
       }
 
-      async function readDraftModels(signal: AbortSignal) {
-        signal.throwIfAborted();
-        const result = await native.remote.models.catalog();
-        if (!result.ok || signal.aborted) return;
-        const options: DraftModel[] = result.value.groups.flatMap((group) =>
-          group.models.map((model) => ({
-            key: draftModelKey(group.id, model.id),
-            label: model.name,
-            provider: group.id,
-            model: model.id,
-            reasoningEffort: model.reasoning?.defaultEffort,
-          })),
-        );
-        return options;
-      }
-
       function firstMessageTitle(text: string) {
         const characters = Array.from(text.trim().replace(/\s+/g, ' '));
         return characters.length > 36
@@ -1134,7 +1118,7 @@ export function bindEmployeeAccountWorkbench(
           if (!queue) throw Error('Draft queue unavailable');
           attachments = conversation.createDrafts(id, input.files, true);
           const files = attachments;
-          const [, , catalog] = await Promise.all([
+          await Promise.all([
             waitForDraftSnapshot(
               () => (queue.ready(root) ? true : undefined),
               queue.subscribe,
@@ -1154,24 +1138,26 @@ export function bindEmployeeAccountWorkbench(
               ).then((ok) => {
                 if (!ok) throw Error('Draft attachment upload failed');
               }),
-            input.model && readDraftModels(signal),
           ]);
           const intendedModel = input.model;
           let draftModel: DEntryDraftModel | undefined;
           if (intendedModel) {
-            const wanted = catalog?.find((option) =>
-              sameDraftModel(option, intendedModel),
-            );
-            if (!wanted || port.isHostSelectionCurrent?.(root.target) === false)
+            if (port.isHostSelectionCurrent?.(root.target) === false)
               throw Error('Draft model unavailable');
             signal.throwIfAborted();
             try {
-              draftModel = await port.selectDraftModel?.(root, wanted, signal);
-              if (!draftModel || !sameDraftModel(draftModel, wanted))
+              // The root-scoped write rechecks the current provider grant and
+              // returns the revision required by admission of the first prompt.
+              draftModel = await port.selectDraftModel?.(
+                root,
+                intendedModel,
+                signal,
+              );
+              if (!draftModel || !sameDraftModel(draftModel, intendedModel))
                 throw Error('Draft model unavailable');
               view.patch({
                 currentModel: {
-                  ...wanted,
+                  ...intendedModel,
                   reasoningEffort: draftModel.reasoningEffort,
                 },
               });
