@@ -1626,6 +1626,9 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
         }
         return agent;
       },
+      async listDescendants() {
+        return [];
+      },
     });
     let subagentOnlyRoot: SessionId | undefined;
     let restrictedModelRoot: SessionId | undefined;
@@ -1643,6 +1646,17 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
         ? subagentGrant
         : null,
     );
+    const emptyCatalog = { running: 0, limit: 4, agents: [] };
+    const includesEmptyCatalog = (request?: GatewayModelInput) =>
+      request?.messages.some(
+        (message) =>
+          message.role === 'tool' &&
+          message.content.some(
+            (block) =>
+              block.type === 'text' &&
+              block.text === JSON.stringify(emptyCatalog),
+          ),
+      );
     let catalogLabel: string | undefined;
     let publishCatalog = false;
     const catalogId = SessionId(randomUUID());
@@ -1653,7 +1667,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
       output: {
         schema: {
           oneOf: [
-            { type: 'string' },
+            { type: 'object', additionalProperties: true },
             {
               type: 'array',
               items: {
@@ -1671,7 +1685,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
         render: (_args, value) => [
           {
             type: 'text',
-            text: typeof value === 'string' ? value : JSON.stringify(value),
+            text: JSON.stringify(value),
           },
         ],
       },
@@ -1680,7 +1694,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
           failNextList = false;
           throw Error('PRIVATE_NATIVE_TOOL_ERROR');
         }
-        if (!catalogLabel) return 'No active subagents.';
+        if (!catalogLabel) return emptyCatalog;
         if (publishCatalog) {
           publishCatalog = false;
           exec.agent!.session.append('subagent/catalog', {
@@ -2803,9 +2817,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
           DEntryDelegationToolName,
           employeeSkillAuthorTool,
         ]);
-        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(
-          'No active subagents.',
-        );
+        expect(includesEmptyCatalog(calls.at(-1))).toBe(true);
         failNextList = true;
         replyText = 'PRIVATE_NATIVE_TOOL_ERROR_EXPLANATION';
         nextTool = {
@@ -2825,9 +2837,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
           DEntryDelegationToolName,
           employeeSkillAuthorTool,
         ]);
-        expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
-          'No active subagents.',
-        );
+        expect(includesEmptyCatalog(calls.at(-1))).toBe(false);
         expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
           'PRIVATE_NATIVE_TOOL_ERROR',
         );
@@ -2867,9 +2877,16 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
         ...lastNativeRequest,
         signal: new AbortController().signal,
       });
-      await expect(
-        ctx.llm.stream(stale)[Symbol.asyncIterator]().next(),
-      ).rejects.toThrow('D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE');
+      const denied = await Array.fromAsync(ctx.llm.stream(stale));
+      expect(denied).toMatchObject([
+        {
+          type: 'finish',
+          reason: {
+            kind: 'error',
+            failure: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
+          },
+        },
+      ]);
       expect(calls).toHaveLength(priorCalls);
       const retiringOwner = new AbortController();
       const retired = Error('model owner retired during vocational disclosure');
@@ -3011,9 +3028,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
           arguments: '{}',
         };
         await send(colleague.agent, [nativeList.name]);
-        expect(JSON.stringify(calls.at(-1)?.messages)).toContain(
-          'No active subagents.',
-        );
+        expect(includesEmptyCatalog(calls.at(-1))).toBe(true);
         for (const revoked of [false, true]) {
           leaseAvailable = false;
           restoreLeaseForHistory = true;
@@ -3038,9 +3053,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
             });
           } else {
             expect(calls).toHaveLength(before + 1);
-            expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
-              'No active subagents.',
-            );
+            expect(includesEmptyCatalog(calls.at(-1))).toBe(false);
           }
         }
         leaseAvailable = true;
