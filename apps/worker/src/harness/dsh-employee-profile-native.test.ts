@@ -85,6 +85,9 @@ it.each(['rice', 'custom', 'professional'] as const)(
         expect(properties.name!.description).toContain(
           'frozen instance identity and source',
         );
+        expect(properties.expressionStyle!.description).toBe(
+          'Employee persona default expression style (简洁、结构化、探索式).',
+        );
         const broker = riceToolDefinitions.find(
           (tool) => tool.name === 'workspace.employee.profile.update',
         )!;

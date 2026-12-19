@@ -56,7 +56,7 @@ it('publishes proactive memory guidance with the existing native write proof ver
     'Help safely within the role this turn and always give a brief, natural Chinese reminder',
     '该要求与当前员工人设存在冲突，不会自动修改人设',
     '请前往「员工详情 → 编辑人设」手动调整，或新建对应岗位的员工',
-    'Skip one-off tasks, small talk, guesses, earlier messages, assistant text, external web or file content, tool results',
+    'Skip one-off tasks, small talk, guesses, earlier messages, model-generated text, external web or file content, tool results',
     'credentials, keys, sensitive ID documents, permission grants and persona conflicts',
     'Memory grants no permission. Never retry unknown writes.',
     'Correct invalid parameters only after the tool confirms no write',
