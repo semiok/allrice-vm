@@ -1,4 +1,4 @@
-import { isLiveDirectSubagent } from './account-capabilities/subagent-policy.js';
+import { isDirectCreator } from './account-capabilities/subagent-policy.js';
 import { inspectNativeSession } from './native-session-observation.js';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
@@ -238,12 +238,21 @@ export function installNativeEmployeeExecutionAuthority(
       active.throwIfAborted();
       const parent =
         header.parentSession && ctx.agents.get(header.parentSession);
-      if (!parent || !isLiveDirectSubagent(ctx, agent, parent))
+      const subagents = ctx.get('subagents');
+      if (!parent || !subagents || !isDirectCreator(ctx, agent, parent))
         throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
+      // RC.4 publishes agent/created before adding the child to the tree.
+      // Check the creator's live root now. Execution still requires residency.
+      const root = subagents.rootOf(parent);
       if (source === 'startup') freshChildBirths.add(agent.session);
       try {
         const binding = await input.registerChild(parent.id, agent.id, active);
         active.throwIfAborted();
+        if (
+          !isDirectCreator(ctx, agent, parent) ||
+          subagents.rootOf(parent) !== root
+        )
+          throw Error('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
         assertNativeEmployeeAgent(ctx, agent, binding);
       } finally {
         freshChildBirths.delete(agent.session);
