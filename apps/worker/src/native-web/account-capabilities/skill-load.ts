@@ -372,14 +372,18 @@ export function installSkillLoadGuard(
         (needsProof || history.inherited.size > 0)
           ? await readAdmittedInputs?.()
           : undefined;
+      const readOptions =
+        origin === 'subagent' && admittedInputs?.independentOfHuman
+          ? { allowRetiredScope: true }
+          : undefined;
       const live =
         needsProof && agent
           ? await principal
-              ?.readCurrent(agent, signal)
+              ?.readCurrent(agent, signal, readOptions)
               .catch((error: unknown) => {
                 signal.throwIfAborted();
                 if (!accountGuestReadTransportFailed(error)) throw error;
-                return principal.readCurrent(agent, signal);
+                return principal.readCurrent(agent, signal, readOptions);
               })
           : undefined;
       // The Owner proves the current native input. The Host reauthorizes its

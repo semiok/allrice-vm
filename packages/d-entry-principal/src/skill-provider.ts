@@ -948,12 +948,21 @@ export function installPrincipalSkillProvider(
         claim?.firstCatalogChange?.aborted || claim?.catalog?.changed.aborted,
       );
     },
-    async readCurrent(routedAgent: Agent, signal: AbortSignal) {
+    async readCurrent(
+      routedAgent: Agent,
+      signal: AbortSignal,
+      options?: { allowRetiredScope?: boolean },
+    ) {
+      signal.throwIfAborted();
       const agent = nativeAgent(routedAgent);
       const claim = turns.get(agent);
       if (!claim) return;
       const scope = liveScope(claim.scope);
-      if (!scope) throw unavailable();
+      if (!scope) {
+        if (options?.allowRetiredScope && claim.scope?.abort.signal.aborted)
+          return;
+        throw unavailable();
+      }
       const catalog = await scope.current(async () => {
         await scope.skills.whenStable(signal);
         if (claim.catalog && !claim.catalog.changed.aborted)
