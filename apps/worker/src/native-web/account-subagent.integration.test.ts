@@ -1000,14 +1000,36 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   // a real catalog check before returning the final result.
                   chunks = [toolCall('list_agents', {}, phase.childListId)];
                 } else {
-                  expect(phase.childCalls).toBe(3);
-                  expect(input.messages).toContainEqual(
-                    expect.objectContaining({
-                      role: 'tool',
-                      toolCallId: phase.childListId,
-                      isError: false,
-                    }),
-                  );
+                  try {
+                    expect(phase.childCalls).toBe(3);
+                    const journal = await readControl(
+                      'fixture-subagent-turn',
+                      {
+                        id: phase.childId,
+                        inspect: true,
+                      },
+                      active,
+                    );
+                    expect(journal).toContainEqual(
+                      expect.objectContaining({
+                        type: 'tool/result',
+                        callId: phase.childListId,
+                        isError: false,
+                      }),
+                    );
+                    // The result is durable, but its earlier catalog authority
+                    // ended with the parent prompt's scope.
+                    expect(input.messages).not.toContainEqual(
+                      expect.objectContaining({
+                        role: 'tool',
+                        toolCallId: phase.childListId,
+                      }),
+                    );
+                    expect(messages).toContain('计算 2+2。');
+                  } catch (cause) {
+                    error.reject(cause);
+                    throw cause;
+                  }
                   chunks = [
                     { type: 'text-delta', index: 0, text: '热重装子级完成：4' },
                   ];

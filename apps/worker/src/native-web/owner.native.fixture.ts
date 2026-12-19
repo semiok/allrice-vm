@@ -765,6 +765,11 @@ export async function setupNativeWebFixture(
                      type: event.type, seq: event.seq,
                      ...(event.type === 'turn/end' && { reason: event.data.reason }),
                      ...(event.type === 'user/message' && { id: event.data.id, source: event.data.source.kind }),
+                     ...(event.type === 'tool/result' && {
+                       callId: event.data.message.toolCallId,
+                       isError: event.data.message.isError,
+                       code: event.data.error?.code,
+                     }),
                    })) });
                    const anchor = events.findIndex(event =>
                      body.args.toolCallId
