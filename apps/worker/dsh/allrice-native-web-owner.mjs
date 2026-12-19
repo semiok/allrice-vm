@@ -49,6 +49,7 @@ export const inject = [
   'workspaceRegistry',
   'sessionPersistence',
   'sessions',
+  'agents',
   'permissionPresets',
   'sandboxPolicy',
   'approval',
@@ -207,7 +208,7 @@ export async function unloadNativeWebOwner(fiber) {
 /** Native local login only. This file never establishes an AllRice principal. */
 
 function mountWorkspacePermissions(ctx) {
-  const { approval, permissionPresets, sandboxPolicy, sessions } = ctx;
+  const { approval, permissionPresets, sandboxPolicy, agents } = ctx;
   const catalog = permissionPresets.catalog();
   if (
     approval.config.policy !== 'never' ||
@@ -221,8 +222,8 @@ function mountWorkspacePermissions(ctx) {
   )
     throw Error('Invalid managed workspace permission presets');
 
-  // rc.2 restores the last per-session knob events ahead of deployment
-  // defaults. Use its setter so existing sessions and forks keep their log.
+  // The native Agent announces its Session before opening journal writes.
+  // Pin the managed defaults before the Agent can run with restored knobs.
   const pin = (session) => {
     const { mode } = sandboxPolicy.resolve({ session });
     permissionPresets.set(
@@ -230,8 +231,8 @@ function mountWorkspacePermissions(ctx) {
       mode === 'read-only' ? 'read-only' : 'workspace-write',
     );
   };
-  ctx.on('session/created', pin);
-  for (const session of sessions.list()) pin(session);
+  ctx.on('agent/created', ({ agent }) => pin(agent.session), { prepend: true });
+  for (const agent of agents.list()) pin(agent.session);
 }
 
 export function apply(ctx, config) {

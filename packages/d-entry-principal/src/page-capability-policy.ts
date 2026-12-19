@@ -1,3 +1,4 @@
+import { accountPresentationMutationArgs } from '@allrice/contracts';
 import { z } from 'zod';
 
 export type SensitivePageCapability =
@@ -295,8 +296,14 @@ export function sensitivePageCapability(
     if (
       !configuration.providerSettings ||
       typeof ns !== 'string' ||
-      !personalSettings.has(ns) ||
       configuration.providerSettings.has(ns)
+    ) {
+      return 'provider-configuration';
+    }
+    if (
+      !personalSettings.has(ns) &&
+      (method !== 'mutate' ||
+        !accountPresentationMutationArgs.safeParse(configuration.args).success)
     ) {
       return 'provider-configuration';
     }

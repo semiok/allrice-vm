@@ -72,6 +72,8 @@ import { Context } from '@deepseek-ai/cordis';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import LocalFileSystem from '@deepseek-ai/dsh-fs-local';
+import WorkingDirectory from '@deepseek-ai/dsh-working-directory';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime from '@deepseek-ai/dsh-tools';
 import * as NativeTools from '@deepseek-ai/dsh-tool-registry-native';
@@ -276,6 +278,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       expect(marketNames).toHaveLength(2);
       const capability = randomBytes(32).toString('base64url');
       const controlSecret = '3'.repeat(64);
+      const host: DEntryAccountHostKey = {
+        personId: user,
+        organizationId: org,
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        leaseEpoch: 1,
+        generation: randomUUID(),
+      };
       const provider = 'openai-codex' as const;
       const model = 'gpt-6.2-sol';
       const selected = { provider, model, reasoningEffort: 'high' as const };
@@ -615,6 +625,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         undefined,
         {
           accountHost: true,
+          accountHostKey: host,
           accountVocationalControl: true,
           accountSubagentControl: true,
           accountControlSecret: controlSecret,
@@ -643,7 +654,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           true,
         ),
       );
-      const host = fixture.accountHost;
+      expect(fixture.accountHost).toEqual(host);
       const { binding } = fixture.scope;
       const preset = {
         employeeRevision: identity.employeeRevision,
@@ -2055,6 +2066,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await ctx.plugin(SessionStore);
       await ctx.plugin(SessionData).await();
       await ctx.plugin(SessionProjectionRegistry).await();
+      await ctx.plugin(LocalFileSystem, { cwd: root });
+      await ctx.plugin(WorkingDirectory, { defaultDirectory: root });
       await ctx.plugin(SystemPrompt, {});
       await ctx.plugin(ToolRuntime, {}).await();
       await ctx.plugin(NativeTools).await();
@@ -2063,9 +2076,6 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await ctx.plugin(AgentLoop, {});
       ctx.provide('shellEnv', { collect: () => ({}) });
       ctx.provide('sandboxPolicy', { resolve: () => ({ mode: 'read-only' }) });
-      ctx.provide('workingDirectory', {
-        ensure: async () => root,
-      } as unknown as Context['workingDirectory']);
       const bindings = new Map(
         [lead, member].map(({ binding }) => [binding.nativeSessionId, binding]),
       );

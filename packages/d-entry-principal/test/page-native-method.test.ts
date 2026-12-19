@@ -202,6 +202,49 @@ it('allows inventories and ordinary settings through the same native boundary', 
   }
 });
 
+it('admits audited presentation mutations without opening other settings writes', () => {
+  const theme = {
+    ns: 'ui-theme',
+    ops: [{ op: 'set', path: ['fontSize'], value: 18 }],
+  };
+  const invoke = (
+    method: string,
+    args: typeof theme,
+    providers = new Set<string>(),
+  ) =>
+    requirePageNativeMethod(
+      { get: () => descriptor('settings', method) },
+      `settings/${method}`,
+      'unary',
+      args,
+      providers,
+    );
+  expect(invoke('mutate', theme).method).toBe('mutate');
+  for (const method of ['replace', 'update'])
+    expect(() => invoke(method, theme)).toThrow('此操作由平台管理');
+  expect(() => invoke('mutate', theme, new Set(['ui-theme']))).toThrow(
+    '此操作由平台管理',
+  );
+  expect(() =>
+    invoke('mutate', {
+      ...theme,
+      ops: [{ op: 'set', path: ['fontSize'], value: 100 }],
+    }),
+  ).toThrow('此操作由平台管理');
+  expect(() =>
+    requirePageNativeMethod(
+      { get: () => descriptor('settings', 'mutate') },
+      'settings/mutate',
+      'unary',
+      {
+        ns: 'ui-conversation',
+        ops: [{ op: 'set', path: ['busyEnter'], value: 'steer' }],
+      },
+      new Set(),
+    ),
+  ).toThrow('此操作由平台管理');
+});
+
 it('keeps sensitive Host effects and file preview unavailable even when registered', () => {
   const settings = descriptor('settings', 'update');
   expect(() =>

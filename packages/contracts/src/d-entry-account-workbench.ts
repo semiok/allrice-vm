@@ -9,6 +9,7 @@ import {
 } from './d-entry.ts';
 import { EmployeeAccentColorSchema } from './employee-colors.ts';
 import { UuidSchema } from './common.ts';
+import { AppearanceSchema } from './user-preferences.ts';
 import { ImageMediaTypeSchema } from './storage.ts';
 import { DEntryAccountWorkbenchRootSchema } from './d-entry-employee-session.ts';
 import {
@@ -252,6 +253,85 @@ export const accountRpcEndpointSchema = z.union([
   z.literal(accountTeamAccessEndpoint),
   z.literal(accountDraftModelCatalogEndpoint),
   DEntryPageUnarySchema,
+]);
+
+function setSetting<Path extends string, Value extends z.ZodType>(
+  path: Path,
+  value: Value,
+) {
+  return z.strictObject({
+    op: z.literal('set'),
+    path: z.tuple([z.literal(path)]),
+    value,
+  });
+}
+
+// The three roles and ranges are defined by the pinned DSH theme runtime.
+const fontSizeSetting = z.union([
+  setSetting('fontSize', z.int().min(10).max(22)),
+  setSetting('codeFontSize', z.int().min(10).max(16)),
+  setSetting('terminalFontSize', z.int().min(10).max(20)),
+]);
+const fontFamilies = z
+  .string()
+  .max(512)
+  .refine(
+    (value) =>
+      value === '' ||
+      value
+        .split(', ')
+        .every((name) =>
+          /^(?:"[^"'\\<>\p{Cc},]+"|-?[a-z]+(?:-[a-z]+)*)$/iu.test(name),
+        ),
+  );
+const themeSettingChange = z.union([
+  setSetting('preference', AppearanceSchema),
+  fontSizeSetting,
+  setSetting('textFontFamily', fontFamilies),
+  setSetting('codeFontFamily', fontFamilies),
+  setSetting('terminalFontFamily', fontFamilies),
+]);
+
+export const accountPresentationMutationArgs = z.discriminatedUnion('ns', [
+  z.strictObject({
+    ns: z.literal('ui-theme'),
+    ops: z.union([
+      z.tuple([themeSettingChange]),
+      // DSH's font-size shortcut can change the three roles in one write.
+      z
+        .array(fontSizeSetting)
+        .min(2)
+        .max(3)
+        .refine(
+          (ops) => new Set(ops.map(({ path }) => path[0])).size === ops.length,
+        ),
+    ]),
+    expectedRevision: z.number().int().nonnegative().optional(),
+  }),
+  z.strictObject({
+    ns: z.literal('ui-chat'),
+    ops: z.tuple([
+      z.union([
+        setSetting('performanceUsage', z.enum(['compact', 'detailed'])),
+        setSetting(
+          'transcriptView',
+          z.enum(['compact', 'standard', 'detailed', 'verbose']),
+        ),
+        setSetting('collapseTiming', z.enum(['completion', 'next-input'])),
+      ]),
+    ]),
+    expectedRevision: z.number().int().nonnegative().optional(),
+  }),
+  z.strictObject({
+    ns: z.literal('ui-conversation'),
+    ops: z.tuple([setSetting('busyEnter', z.literal('queue'))]),
+    expectedRevision: z.number().int().nonnegative().optional(),
+  }),
+  z.strictObject({
+    ns: z.literal('ui-settings'),
+    ops: z.tuple([setSetting('enabled', z.boolean())]),
+    expectedRevision: z.number().int().nonnegative().optional(),
+  }),
 ]);
 
 export const accountPromptPendingSchema = z.strictObject({
