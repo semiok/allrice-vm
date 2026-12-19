@@ -9,6 +9,15 @@ import type { BaselineEntry } from './dsh-convergence-gate.ts';
 
 export const baseline: readonly BaselineEntry[] = [
   {
+    kind: 'patch',
+    id: 'employee-preset-plugin-management-boundary',
+    category: '门卫',
+    basis:
+      'RC.4 在已安装的 Web 预设内单独注册可安装插件的工具。复用公开 AgentPresetRegistry.register，在注册前移除该工具，保留原生预设选择和本地盘存。',
+    approvedBy:
+      '2026-12-20 用户下发 MET-309 U4 Neon R1 P0-1 和 P0-8，要求封死未审批的插件安装并验收全部受限 Profile。',
+  },
+  {
     kind: 'table',
     id: 'allrice_d_entry_account_model_selections',
     category: '门卫',

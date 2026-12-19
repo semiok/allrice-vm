@@ -362,6 +362,10 @@ MET-309 U4 统一复用 RC.4 primitives 和 dockkit 的 npm 公开 `./src/*` 导
 
 以下条目的复核日期/版本统一继承“本轮复核”。测试路径以仓库根目录为起点。退役必须在同一 PR 删除相应旧实现、更新机器清单并留下验证结果；一项适配中的少量机制可退役，不代表它承担的整项治理责任可以删除。
 
+### `employee-preset-plugin-management-boundary`
+
+MET-309 U4 Neon R1 P0-1 和 P0-8。RC.4 会在已安装的 Web 预设内单独注册 `plugin_manager`，根级 `tool-plugin-manager` 开关只影响根级注册。员工 Profile 在公开的 `AgentPresetRegistry.register` 入口移除该工具的插件定义，再由原生服务完成加载、选择和会话生命周期。本地插件盘存保留在现有页面授权内。
+
 ### `allrice-d-entry-native-root-v1`
 
 - MET-271，用户 2026-11-21 已批准可信本人/员工、线程单代入口，主线续派 271 自有 root producer；四类为存储后端。DSH rc.2 `session/create` 返回真实普通根，可能与请求 id 不同；直接消费生成 input/result codec，不从 catalog 列表或 guest JSON 任选根。

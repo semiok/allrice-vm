@@ -303,19 +303,27 @@ declare global {
   }
 }
 
-const receipt = z.object({
-  roots: z
-    .array(
-      z.object({
-        employee: z.enum(['a', 'b']),
-        nativeWorkspaceId: z.string().min(1),
-        nativeSessionId: z.string().min(1),
-        referenceNativeSessionId: z.string().min(1),
-        referenceTitle: z.string().min(1),
-      }),
-    )
-    .length(2),
-});
+const receipt = z
+  .union([
+    z.object({
+      roots: z
+        .array(
+          z.object({
+            employee: z.enum(['a', 'b']),
+            nativeWorkspaceId: z.string().min(1),
+            nativeSessionId: z.string().min(1),
+            referenceNativeSessionId: z.string().min(1),
+            referenceTitle: z.string().min(1),
+          }),
+        )
+        .length(2),
+    }),
+    z.object({ error: z.string().min(1) }),
+  ])
+  .transform((value) => {
+    if ('error' in value) throw Error(value.error);
+    return value;
+  });
 
 const rates = (values: number[]) => {
   const sorted = [...values].sort((a, b) => a - b);
