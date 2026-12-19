@@ -174,9 +174,10 @@ it('runs native web_search with the unchanged DeepSeek provider selection and ou
       origin(turn.signal),
     );
     await apply({ web: ctx.web }, settings, WebError);
-    await ctx.plugin(NativeWeb, { fetch: false }).await();
+    await ctx.plugin(NativeWeb, { fetch: false, searchMaxResults: 8 }).await();
     const agent = {
       ...execution('ready').agent,
+      session: { id: 'child', requestContext: () => undefined },
       model: { current: () => ({ provider: 'fixture', model: 'fixture' }) },
     };
     await ctx

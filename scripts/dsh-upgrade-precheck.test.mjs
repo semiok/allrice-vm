@@ -21,7 +21,7 @@ import {
 const root = resolve(import.meta.dirname, '..');
 vi.setConfig({ testTimeout: 30_000 });
 const repoLocal = join(root, '.local');
-const rc3 = '0.3.0-rc.3';
+const candidateVersion = '0.3.0-rc.5';
 const sha = 'a'.repeat(64);
 const script = join(root, 'scripts/dsh-upgrade-precheck.mjs');
 const names = [
@@ -49,9 +49,9 @@ const candidateDisables = {
   'cua-runtime': '@deepseek-ai/dsh-cua/runtime-group',
   'device-hub': '@deepseek-ai/dsh-device-hub',
   'ui-device-info': '@deepseek-ai/dsh-client-ui-device-info',
-  'remote-connection': '@deepseek-ai/dsh-remote-connection',
+  'remote-connection': '@deepseek-ai/dsh-client-remote-connection',
   'shared-texture': '@deepseek-ai/dsh-shared-texture',
-  'authentication-token': '@deepseek-ai/dsh-host-authentication-token',
+  'mcp-manager': '@deepseek-ai/dsh-mcp-manager',
 };
 const webProfiles = ['guest', 'ordinary-employee', 'web-client', 'person-vm'];
 
@@ -162,7 +162,7 @@ beforeAll(async () => {
     const paths = [native(manifest).dsh.bundle.patch].flat();
     packages.push({
       name,
-      version: rc3,
+      version: candidateVersion,
       dsh: { bundle: { patch: paths } },
     });
     for (const path of paths)
@@ -171,37 +171,21 @@ beforeAll(async () => {
         'utf8',
       );
   }
-  packages[0].dependencies = { '@deepseek-ai/dsh-cua': rc3 };
+  packages[0].dependencies = { '@deepseek-ai/dsh-cua': candidateVersion };
   packages[1].dsh.bundle.patch.push('./cua.patch.yml');
-  packages.push({ name: '@deepseek-ai/dsh-cua', version: rc3 });
+  packages.push({ name: '@deepseek-ai/dsh-cua', version: candidateVersion });
   packages.push({
     name: officialBundles,
-    version: rc3,
+    version: candidateVersion,
     main: './lib/index.js',
   });
-  const deniedRows = Object.entries(candidateDisables).map(([id, pkg]) => ({
-    id,
-    name: pkg,
-  }));
-  bundlePatches[webBundle + '/cua.patch.yml'] =
-    stringify([{ insert: deniedRows }]) +
-    "- id: ui-cua\n  disabled: !!js \"process.platform !== 'darwin' && process.platform !== 'win32'\"\n";
+  // RC.4 already publishes the restricted entries. The extra candidate bundle
+  // starts empty so individual cases can change the on-disk composition.
+  bundlePatches[webBundle + '/cua.patch.yml'] = '[]\n';
   const referenceProfiles = copy(profiles);
-  for (const profile of ['upstream-default', ...webProfiles])
-    profiles[profile].plugins.push(
-      ...deniedRows.map(({ id, name: pkg }) => ({
-        id,
-        path: id,
-        package: pkg,
-        state:
-          profile === 'upstream-default' && id !== 'ui-cua'
-            ? 'enabled'
-            : 'disabled',
-      })),
-    );
   snapshot = {
     schemaVersion: 1,
-    version: rc3,
+    version: candidateVersion,
     packages,
     webTemplateBundles: installedBundles.installedWebTemplateBundles,
     bundlePatches,
@@ -225,21 +209,21 @@ beforeAll(async () => {
         Object.keys(contract.artifacts.before).map((key) => [
           key,
           {
-            version: rc3,
+            version: candidateVersion,
             sha256: sha,
             ...(['guest', 'person-vm'].includes(key)
-              ? { nodeVersion: '22.23.2' }
+              ? { nodeVersion: contract.artifacts.before.guest.nodeVersion }
               : {}),
           },
         ]),
       ),
       ledger: contract.patchLedger.before.map((item) => ({
         ...item,
-        upstreamVersion: rc3,
+        upstreamVersion: candidateVersion,
       })),
       compatibility: {
         ...contract.compatibility.before,
-        sessionFormat: `dsh-session-jsonl-v4@${rc3}`,
+        sessionFormat: `dsh-session-jsonl-v4@${candidateVersion}`,
       },
       assets: contract.privateAssets.before,
     },
@@ -263,18 +247,20 @@ it('requires the canonical contracts binding for a dynamic Principal version', (
   const binding =
     "import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';";
   const declaration = 'const dshVersion = DSH_INSTALLED_DISTRIBUTION.version;';
-  expect(principalBuildVersion(binding + declaration, rc3)).toBe(rc3);
-  expect(principalBuildVersion("const dshVersion = '0.2.1-rc.2';", rc3)).toBe(
-    '0.2.1-rc.2',
+  expect(principalBuildVersion(binding + declaration, candidateVersion)).toBe(
+    candidateVersion,
   );
+  expect(
+    principalBuildVersion("const dshVersion = '0.2.1-rc.2';", candidateVersion),
+  ).toBe('0.2.1-rc.2');
   expect(
     principalBuildVersion(
       binding.replace('@allrice/contracts', './local.js') + declaration,
-      rc3,
+      candidateVersion,
     ),
   ).toBeUndefined();
   expect(
-    principalBuildVersion(`/* ${binding} */` + declaration, rc3),
+    principalBuildVersion(`/* ${binding} */` + declaration, candidateVersion),
   ).toBeUndefined();
 });
 
@@ -288,11 +274,14 @@ it('requires both Person VM checks to bind their default to the installed distri
       if (descriptor.dshVersion !== version) throw Error();
     }
   `;
-  expect(personVmArtifactVersions(source, rc3)).toEqual([rc3, rc3]);
+  expect(personVmArtifactVersions(source, candidateVersion)).toEqual([
+    candidateVersion,
+    candidateVersion,
+  ]);
   expect(
     personVmArtifactVersions(
       source.replace('@allrice/contracts', './local.js'),
-      rc3,
+      candidateVersion,
     ),
   ).toEqual([undefined, undefined]);
   expect(
@@ -301,18 +290,18 @@ it('requires both Person VM checks to bind their default to the installed distri
         'descriptor.dshVersion !== version',
         'descriptor.dshVersion !== unrelated',
       ),
-      rc3,
+      candidateVersion,
     ),
-  ).toEqual([rc3, undefined]);
+  ).toEqual([candidateVersion, undefined]);
   expect(
     personVmArtifactVersions(
       source.replace(
         'source.dshVersion !== version',
         "source.dshVersion !== '0.2.1-rc.2'",
       ),
-      rc3,
+      candidateVersion,
     ),
-  ).toEqual(['0.2.1-rc.2', rc3]);
+  ).toEqual(['0.2.1-rc.2', candidateVersion]);
 });
 
 it('reports the pinned current installation with four deterministic JSON files', async () => {
@@ -344,14 +333,19 @@ it('reports the pinned current installation with four deterministic JSON files',
     ),
   ).toBe(true);
   const composed = baseline['plugin-profile-diff'].installedComposition;
-  for (const id of ['ui-cordis', 'office-to-pdf']) {
+  for (const id of ['ui-cordis', 'office-kit']) {
     expect(composed['web-client'].plugins[id].state).toBe('enabled');
     expect(composed.guest.plugins[id].state).toBe('disabled');
   }
   for (const id of ['agent-team', 'ui-agent-team']) {
-    expect(composed['web-client'].plugins).not.toHaveProperty(id);
+    expect(composed['web-client'].plugins[id].state).toBe('enabled');
     expect(composed.guest.plugins[id].state).toBe('enabled');
   }
+  expect(composed.guest.plugins['authentication-token']).toMatchObject({
+    package: '@deepseek-ai/dsh-host-authentication-token',
+    state: 'enabled',
+  });
+  expect(composed.guest.plugins['remote-connection'].state).toBe('disabled');
   const require = createRequire(join(root, composition, 'package.json'));
   const overlay = 'cordis.upgrade-deny.patch.yml';
   expect(require('./package.json').files).toContain(overlay);
@@ -373,12 +367,15 @@ it('accepts a snapshot only when its actual merged patch disables candidate defa
   expect(
     closed['distribution-diff'].packages.changed['@deepseek-ai/dsh-base']
       .after[0].dependencies,
-  ).toEqual({ '@deepseek-ai/dsh-cua': rc3 });
+  ).toEqual({ '@deepseek-ai/dsh-cua': candidateVersion });
 });
 
 it('requires explicit candidate disables even when a platform resolves the runtime row to disabled', async () => {
   const linuxOnly = await useSnapshot((candidate) => {
-    bindPatch(candidate, installedPatch);
+    bindPatch(
+      candidate,
+      stringify(parse(patch).filter(({ id }) => !(id in candidateDisables))),
+    );
   }, 'linux-runtime-no-deny-overlay.json');
   expect(linuxOnly['plugin-profile-diff'].findings).toEqual(
     expect.arrayContaining([
@@ -577,19 +574,19 @@ it('uses native bundle order and group disabling on manifest directories without
   ]);
   await writeJson(join(base, 'package.json'), {
     name: '@deepseek-ai/dsh-base',
-    version: rc3,
+    version: candidateVersion,
     dsh: { bundle: { patch: './cordis.patch.yml' } },
   });
   await writeFile(join(base, 'cordis.patch.yml'), '[]');
   await writeJson(join(web, 'package.json'), {
     name: '@deepseek-ai/dsh-web-app',
-    version: rc3,
+    version: candidateVersion,
     main: './boom.js',
     dsh: { bundle: { patch: './cordis.patch.yml' } },
   });
   await writeJson(join(boot, 'package.json'), {
     name: '@deepseek-ai/dsh-app-boot',
-    version: rc3,
+    version: candidateVersion,
     main: './boot.js',
   });
   await writeFile(
@@ -603,7 +600,7 @@ it('uses native bundle order and group disabling on manifest directories without
   );
   await writeJson(join(desktop, 'package.json'), {
     name: desktopBundle,
-    version: rc3,
+    version: candidateVersion,
     dsh: { bundle: { patch: './cua.patch.yml' } },
   });
   await writeFile(
@@ -757,7 +754,7 @@ it('accepts removed rc.4 legacy ids and reconciles disk composition with isolate
   for (const entry of candidate.runtime.ledger) entry.upstreamVersion = rc4;
   candidate.runtime.compatibility.sessionFormat = `dsh-session-jsonl-v4@${rc4}`;
 
-  const retired = ['ui-settings-plugins', 'ui-settings-plugin-inventory'];
+  const retired = ['ui-settings-shell', 'ui-settings-subagent'];
   const key = webBundle + '/cordis.patch.yml';
   const nativePatch = parseDocument(candidate.bundlePatches[key]);
   for (const layer of nativePatch.contents.items) {
@@ -828,7 +825,7 @@ it('reports duplicate snapshot and Cordis ids as structured blocking findings', 
     package: '@deepseek-ai/dsh-shadow',
   });
   const key = webBundle + '/cua.patch.yml';
-  input.bundlePatches[key] +=
+  input.bundlePatches[key] =
     "- insert:\n    - id: agent-team\n      name: '@deepseek-ai/dsh-agent-team'\n";
   input.bundlePatchSha256 = bundleDigests(input.bundlePatches);
   const file = fixture('plugin-conflict.json');
@@ -863,7 +860,7 @@ it('reports duplicate snapshot and Cordis ids as structured blocking findings', 
 it('rejects mixed DSH versions, unowned private interfaces, inconsistent assets and artifact pins', async () => {
   const reports = await useSnapshot((candidate) => {
     candidate.packages[2].version = '0.2.1-rc.2';
-    candidate.packages[1].engines = { node: '>=24' };
+    candidate.packages[1].engines = { node: '>=26' };
     candidate.packages[1].peerDependencies = {
       '@deepseek-ai/dsh-agent': '0.2.1-rc.2',
     };
@@ -879,12 +876,12 @@ it('rejects mixed DSH versions, unowned private interfaces, inconsistent assets 
     candidate.runtime.assets[Object.keys(candidate.runtime.assets)[0]].sha256 =
       'f'.repeat(64);
     candidate.runtime.artifacts.guest.nodeVersion = '22.23.4';
-    candidate.runtime.compatibility.sessionFormat = `other-format@${rc3}`;
+    candidate.runtime.compatibility.sessionFormat = `other-format@${candidateVersion}`;
     candidate.runtime.ledger.pop();
     candidate.runtime.privateInterfaces.push({
       upstreamInterface: '@deepseek-ai/dsh-subagent/internal',
       adapter: 'apps/worker/dsh/adapter.mjs',
-      upstreamVersion: rc3,
+      upstreamVersion: candidateVersion,
       ledgerId: 'missing',
     });
     candidate.runtime.endpoints.push(
@@ -1028,8 +1025,17 @@ it('blocks sensitive outbound receipts on both sides of a matching self-reported
 
 it('blocks changes to telemetry activation even when both Linux receipts report no egress', async () => {
   const reports = await useSnapshot((candidate) => {
+    bindPatch(
+      candidate,
+      stringify(
+        parse(patch).filter(
+          ({ id }) =>
+            id !== 'desktop-product-telemetry' && id !== 'product-analytics',
+        ),
+      ),
+    );
     const key = webBundle + '/cua.patch.yml';
-    candidate.bundlePatches[key] += `
+    candidate.bundlePatches[key] = `
 - id: desktop-product-telemetry
   disabled: !!js "process.platform !== 'darwin'"
 - id: product-analytics
@@ -1041,7 +1047,7 @@ it('blocks changes to telemetry activation even when both Linux receipts report 
   for (const id of ['desktop-product-telemetry', 'product-analytics']) {
     const key = 'web-client:' + id;
     const { before, after } = report.configured.changed[key];
-    expect(before.state).toBe('conditional');
+    expect(before.state).toBe('disabled');
     expect(after.state).toBe('conditional');
     expect(after.conditionSha256).not.toBe(before.conditionSha256);
     expect(report.findings).toContainEqual(
@@ -1203,7 +1209,10 @@ it('keeps disk and isolated asset digests independently and accounts for added p
   const pkg = join(dir, 'document-preview');
   await mkdir(join(pkg, 'lib'), { recursive: true });
   const name = '@deepseek-ai/dsh-client-ui-sidebar-documentpreview';
-  await writeJson(join(pkg, 'package.json'), { name, version: rc3 });
+  await writeJson(join(pkg, 'package.json'), {
+    name,
+    version: candidateVersion,
+  });
   const require = createRequire(join(root, 'apps/web/package.json'));
   const installed = dirname(require.resolve(name + '/package.json'));
   const bytes = await readFile(join(installed, 'lib/client.pdf.js'));
