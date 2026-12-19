@@ -372,6 +372,10 @@ Allrice 的公开事件不含原生推理正文，因此不伪造 ReasoningRow �
 - 数据面必须注入真实每请求 owner handle、完整原 envelope 和真实撤权 signal；未知 acquire/close 仍 finally finish，不能把 iterator.return/AbortSignal 当物理 fence。原生已结束/未知流的无效果 cancel/end 尾帧丢弃，不拆其他流；所有写 open 与非法 uplink 仍严格门卫。现树无273 transport/full resolver正式组合，未装配时503；controlReady 不是 editorReady/canSend。
 - 验证为原 cookie/共享 DB、同 listener HTTP/WS、严格 codec、跨 root、子会话写入、空闲取消及真实 close Promise 的受影响完整文件。替身只证明 consumer 调用，生产 PG/物理 fence、原生页面可发送与联合验收仍待真实组合，不声称通过。
 
+### `allrice-account-prompt-tool-declarations-v1`
+
+MET-309 的账号工具披露门卫。DSH RC.4 在异步提示词检查前固定 `ToolStep`，继续负责工具身份、系统消息和 Session 写入。账号 profile 通过公开 `SystemPrompt` 服务在组装结果中发布已经核权的声明。执行和模型发送仍各自检查当前授权。黄金回放覆盖团队返回、工具身份和撤权后的披露。上游提供可在声明提交前异步核权的公开接缝后，移除此适配。
+
 ### `allrice-person-vm-entry-admission-v1`
 
 - MET-271 F4 consumer 准备，用户 2026-11-21 已批准门卫/租约及 join 语义；当前 DSH `0.2.1-rc.2`，原生 source `687f282e8625c6b8d11ff58211a90524be2e4317`。原生 turn/子会话/等待/重试与 call 身份直接复用，不修改 DSH 或另建 Agent 状态机。
