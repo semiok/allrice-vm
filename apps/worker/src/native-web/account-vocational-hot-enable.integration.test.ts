@@ -1235,12 +1235,18 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         verify = (checking: AbortSignal) =>
           fixture.current(context, binding, checking),
       ) {
-        const reply = await fixture.owner.readAccountControl(
-          '3'.repeat(64),
-          JSON.stringify({ generation: host.generation, command, args }),
-          verify,
-          active,
-        );
+        const reply = await fixture.owner
+          .readAccountControl(
+            '3'.repeat(64),
+            JSON.stringify({ generation: host.generation, command, args }),
+            verify,
+            active,
+          )
+          .catch((cause: unknown) => {
+            throw Error('Native account control failed for ' + command, {
+              cause,
+            });
+          });
         if (!reply || typeof reply !== 'object' || !('value' in reply))
           throw Error(
             'Missing authenticated native control result for ' + command,

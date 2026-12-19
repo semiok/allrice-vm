@@ -564,7 +564,10 @@ it.skipIf(!cli)(
       callId: string;
       args: unknown;
     };
-    const wire = new Map<string, { offers: Offer[]; tools: string[] }>();
+    const wire = new Map<
+      string,
+      { assistant: boolean; offers: Offer[]; tools: string[] }
+    >();
     const selected = { sessionId: '', refs: [] as string[], offered: false };
     const witnesses = new Map<string, string>();
     const arrived = new Set<string>();
@@ -585,11 +588,12 @@ it.skipIf(!cli)(
         }
         expect(request.headers.authorization).toBe('Bearer ' + capability);
         if (request.url?.startsWith('/v1/reference')) {
-          const expected =
+          const assistant =
             request.url === '/v1/reference' &&
-            body.sessionId === selected.sessionId
-              ? vocationalTools.filter(({ ref }) => selected.refs.includes(ref))
-              : [];
+            body.sessionId === selected.sessionId;
+          const expected = assistant
+            ? vocationalTools.filter(({ ref }) => selected.refs.includes(ref))
+            : [];
           const offers =
             expected.length && !selected.offered
               ? expected.map(({ name, ref, version }) => ({
@@ -698,6 +702,7 @@ it.skipIf(!cli)(
           }
           const reference = randomBytes(32).toString('base64url');
           wire.set(reference, {
+            assistant,
             offers,
             tools: expected.map(({ name }) => name).sort(),
           });
@@ -711,24 +716,27 @@ it.skipIf(!cli)(
         );
         const entry = wire.get(reference);
         wire.delete(reference);
-        expect(entry).toBeDefined();
-        expect(body.tools).toBeInstanceOf(Array);
-        const toolNames = body.tools.map(({ name }: { name: string }) => name);
-        expect(toolNames.length).toBeGreaterThan(0);
+        if (!entry) throw Error('Missing issued model reference');
+        const toolNames = z.array(z.object({ name: z.string() }));
+        const active = toolNames
+          .parse(body.tools ?? [])
+          .map(({ name }) => name);
+        const retained = toolNames
+          .parse(body.toolHistory?.tools ?? [])
+          .map(({ name }) => name);
+        if (entry.assistant) expect(active.length).toBeGreaterThan(0);
         expect(
-          toolNames.filter((name: string) =>
+          [...active, ...retained].filter((name) =>
             /^(?:cua|computer(?:_use)?)(?:_|$)/.test(name),
           ),
         ).toEqual([]);
-        const tools = toolNames
-          .filter((name: string) =>
-            name.startsWith('mcp__allrice__vocational_'),
-          )
+        const tools = active
+          .filter((name) => name.startsWith('mcp__allrice__vocational_'))
           .sort();
-        expect(tools).toEqual(entry!.tools);
+        expect(tools).toEqual(entry.tools);
         for (const id of witnesses.keys())
           if (payload.includes('voc-qa:' + id)) arrived.add(id);
-        const { offers } = entry!;
+        const { offers } = entry;
         response.writeHead(200, { 'content-type': 'application/x-ndjson' });
         response.end(
           [

@@ -1653,6 +1653,8 @@ export async function openNativeWebOwner(input: {
     await setup(() => root.plugin(GatewayClient));
     stage('mount-session');
     await setup(() => root.remote.$mount(TYPERT_REMOTE));
+    stage('mount-models');
+    await setup(() => root.remote.$mount(ModelsRemote));
     stage('mount-job');
     await setup(() => root.remote.$mount(JOB_REMOTE));
     stage('mount-principal');
