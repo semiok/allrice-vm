@@ -3,7 +3,6 @@
 import { resolve } from 'node:path';
 import { boot, installFailLoud } from '@deepseek-ai/dsh-app-boot';
 import { createUserMessage } from '@deepseek-ai/dsh-llm';
-import { queueHostSubagentPrompt } from '@deepseek-ai/dsh-subagent/internal';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import { JsonRpcLineTransport } from '@deepseek-ai/dsh-sdk-protocol';
 
@@ -128,17 +127,30 @@ async function request(method, p) {
     accepted.result.catch(() => {});
     return { childId: accepted.childId, messageId: accepted.messageId };
   }
-  if (method === 'followup')
+  if (method === 'followup') {
+    const parent = live(p.parentId);
+    const active = signal();
+    const children = await ctx.subagents.listDescendants(parent.id, active);
+    if (
+      !children.some(
+        (entry) =>
+          entry.kind === 'child' &&
+          entry.id === p.id &&
+          entry.depth === 1 &&
+          entry.parentId === parent.id &&
+          entry.mode === 'continuable',
+      )
+    )
+      throw new Error('fixture_child_not_owned_by_parent');
     return {
-      messageId: await queueHostSubagentPrompt(
-        ctx.subagents,
-        live(p.parentId),
+      messageId: await ctx.subagents.sendMessage(
+        parent,
         p.id,
         content(p.text),
-        { kind: 'coordinator', form: 'relay', senderSessionId: p.parentId },
-        signal(),
+        { signal: active },
       ),
     };
+  }
   if (method === 'message')
     return {
       messageId: await ctx.subagents.sendMessage(

@@ -363,6 +363,14 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         threadId: thread.id,
       };
       const identity = await requireEmployeePanelsAccess(context, selection);
+      const host = {
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        personId: identity.personId,
+        organizationId: identity.organizationId,
+        leaseEpoch: 1,
+        generation: randomUUID(),
+      };
       const { skills, read } = await readOfficialSkillSources(
         signal,
         vocationalManagedTools,
@@ -1190,6 +1198,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         undefined,
         {
           accountHost: true,
+          accountHostKey: host,
           accountVocationalControl: true,
           accountSubagentControl: true,
           additionalAccountEmployees: [
@@ -1218,9 +1227,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           employeeVersionId,
         ),
       };
-      const accountHost = fixture.accountHost;
-      if (!accountHost) throw Error('Missing rc.2 account Host generation');
-      const host = accountHost;
+      expect(fixture.accountHost).toEqual(host);
       async function fixtureControl(
         command: string,
         args: object,

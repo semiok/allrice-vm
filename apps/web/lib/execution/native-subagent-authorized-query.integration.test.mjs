@@ -32,6 +32,8 @@ import {
   revokeSession,
   getSessionNativeSubagentTarget,
 } from '@allrice/database';
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
+import { buildSessionHeader } from '@deepseek-ai/dsh-session';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
@@ -114,8 +116,8 @@ suite(
       // checkout; the reader module and all its public DSH services are real.
       vi.mocked(artifact.currentDshNativeLaunch).mockReturnValue({
         artifactId: 'sha256:' + 'b'.repeat(64),
-        generation: 'dsh-0.2.1-rc.2-687f282',
-        version: '0.2.1-rc.2',
+        generation: DSH_INSTALLED_DISTRIBUTION.generation,
+        version: DSH_INSTALLED_DISTRIBUTION.version,
         command: process.execPath,
         args: [
           resolve(
@@ -1813,16 +1815,21 @@ suite(
       });
       // Malformed fixture through the public Session append/flush API, without
       // an Agent for that root, JSONL paths or changes to the native parser.
-      const root = h.ctx.sessions.create(f.descriptor.nativeSessionId, {
-        meta: { createdAt: 1, cwd: h.directory },
-      });
-      root.append('subagent/catalog', { bad: true });
-      const writer = await h.ctx.sessionPersistence.create(root.header);
+      const data = await h.ctx.sessionData.create(
+        buildSessionHeader(f.descriptor.nativeSessionId, {
+          createdAt: 1,
+          cwd: h.directory,
+        }),
+      );
+      const root = h.ctx.sessions.prepare(data, { mode: 'create' });
+      const detach = h.ctx.sessions.enter(root);
       try {
-        await writer.append(root.snapshotEvents());
-        await writer.flush();
+        h.ctx.sessions.announce(root);
+        root.append([{ type: 'subagent/catalog', data: { bad: true } }]);
+        await h.ctx.sessions.flush(root);
       } finally {
-        await writer.close();
+        detach();
+        await data.close();
       }
       const before = await files(f.descriptor.storageNamespace),
         api = await start(f);

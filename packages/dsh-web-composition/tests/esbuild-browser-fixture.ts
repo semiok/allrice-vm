@@ -30,5 +30,11 @@ export function build<Options extends BuildOptions>(options: Options) {
   return esbuild({
     ...options,
     plugins: [...(options.plugins ?? []), dshReactSources],
+    loader: {
+      '.woff': 'dataurl',
+      '.woff2': 'dataurl',
+      '.ttf': 'dataurl',
+      ...options.loader,
+    },
   });
 }
