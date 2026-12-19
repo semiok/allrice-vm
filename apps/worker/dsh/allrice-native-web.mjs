@@ -56,7 +56,7 @@ export function installNativeWeb(ctx, broker) {
     if (tools.has('web.search') && !registered.has('web.search')) {
       applyWebSearchTool(
         ctx,
-        WEB_SEARCH_MAX_RESULTS,
+        Math.min(WEB_SEARCH_MAX_RESULTS, 8),
         WEB_SEARCH_MAX_QUERIES,
         800,
         DEFAULT_WEB_TOOL_TIMEOUT_MS,

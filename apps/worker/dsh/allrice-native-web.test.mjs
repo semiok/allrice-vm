@@ -147,7 +147,7 @@ it('keeps >12k search summaries/snippets intact; native count cap and renderer o
     nativeSessionId: 'root',
     toolCallId: 'call:0',
     name: 'web.search',
-    arguments: { query: 'query', maxResults: NativeWeb.WEB_SEARCH_MAX_RESULTS },
+    arguments: { query: 'query', maxResults: 8 },
   });
 });
 
