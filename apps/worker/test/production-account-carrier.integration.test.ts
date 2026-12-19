@@ -3428,6 +3428,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   values: expect.objectContaining({
                     subagentTiming: {
                       lastTurnCompleted: true,
+                      lastTurnEndedAt: expect.any(Number),
                       settledMs: expect.any(Number),
                     },
                     tokenUsage: expect.objectContaining({ outputTokens }),
