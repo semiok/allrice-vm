@@ -55,7 +55,7 @@ export function nativeSearchToolPatches(webSearchEnabled: boolean) {
   return patches;
 }
 
-/** Keep filesystem Skill discovery and unadmitted Goal dispatch out of
+/** Keep filesystem Skill discovery, plugin management and unadmitted Goal dispatch out of
  * every employee preset, including presets restored from old sessions. */
 export function nativeEmployeePresetPatches(
   overlays: ReturnType<typeof nativeSearchToolPatches>,
@@ -64,6 +64,7 @@ export function nativeEmployeePresetPatches(
     '@deepseek-ai/dsh-command-goal',
     '@deepseek-ai/dsh-tool-goal',
     '@deepseek-ai/dsh-goal-round-driver',
+    '@deepseek-ai/dsh-plugin-manager/tools',
   ]);
   return composeEntries([...nativeWebBundlePatches(), overlays]).flatMap(
     (entry) => {

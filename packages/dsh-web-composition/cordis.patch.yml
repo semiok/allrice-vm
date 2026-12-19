@@ -13,6 +13,11 @@
       name: '@allrice/dsh-web-composition/host/plugin-manager'
       config:
         registryProbeEnabled: false
+    - id: allrice-employee-agent-presets
+      name: '@allrice/dsh-web-composition/host/employee-agent-presets'
+      config:
+        default: standard
+        selectedDefault: standard
     - id: employee-directory-picker-host
       name: '@deepseek-ai/dsh-host-directory-picker-browse'
     - id: employee-directory-picker-ui
@@ -49,9 +54,7 @@
 - id: ui-permission
   disabled: true
 - id: agent-preset-registry
-  config:
-    default: standard
-    selectedDefault: standard
+  disabled: true
 - id: ui-settings-agent-loop
   disabled: true
 - id: ui-settings-shell
@@ -137,6 +140,8 @@
 - id: tool-agent-team
   disabled: true
 # Managed employees cannot install recommended plugins or export plugin inventory.
+- id: tool-plugin-manager
+  disabled: true
 - id: action-cards
   disabled: true
 - id: client-ui-action-cards

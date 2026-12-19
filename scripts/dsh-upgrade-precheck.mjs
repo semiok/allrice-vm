@@ -127,6 +127,7 @@ const upgradeDisabled = [
   'remote-connection',
   'shared-texture',
   'mcp-manager',
+  'tool-plugin-manager',
   'action-cards',
   'client-ui-action-cards',
   'creation-recommendations',
@@ -1472,9 +1473,12 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
       for (const kind of capabilityKeys.filter((key) => key !== 'promptSha256'))
         for (const entry of profile?.capabilities?.[kind] ?? []) {
           const id = typeof entry === 'string' ? entry : entry.name;
-          const denied = surfaces(id).find((surface) =>
-            deniedSurfaces.includes(surface),
-          );
+          const denied =
+            kind === 'tools' && id === 'plugin_manager'
+              ? 'plugin-installation'
+              : surfaces(id).find((surface) =>
+                  deniedSurfaces.includes(surface),
+                );
           if (!denied && !legacyCapability(goalAllowed, kind, id, inventory))
             continue;
           blocks.push({

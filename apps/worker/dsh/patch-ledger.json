@@ -2,6 +2,14 @@
   "schemaVersion": 2,
   "patches": [
     {
+      "id": "employee-preset-plugin-management-boundary",
+      "issue": "MET-309",
+      "upstreamVersion": "0.3.0-rc.4",
+      "kind": "protocol-extension",
+      "path": "packages/dsh-web-composition/host/employee-agent-presets.mjs",
+      "reason": "Filters the native plugin management tool before the public AgentPresetRegistry registers an employee preset. Retains the native preset service, validation, lifecycle and read-only plugin inventory."
+    },
+    {
       "id": "allrice-person-vm-entry-admission-v1",
       "issue": "MET-271",
       "upstreamVersion": "0.3.0-rc.4",

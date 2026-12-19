@@ -17,6 +17,8 @@
 - id: mcp-manager
   disabled: true
 # Managed employees cannot install recommended plugins or export plugin inventory.
+- id: tool-plugin-manager
+  disabled: true
 - id: action-cards
   disabled: true
 - id: client-ui-action-cards

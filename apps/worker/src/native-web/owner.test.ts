@@ -62,6 +62,7 @@ it('keeps scoped native tools and enables employee instructions in every stock W
     ({ name }) => name === '@deepseek-ai/dsh-agent-preset',
   );
   expect(presets.map(({ id }) => id).sort()).toEqual([
+    'preset-chat',
     'preset-cordis',
     'preset-minimal',
     'preset-ptc',
@@ -346,8 +347,9 @@ it('stage实际native Host插件/patch，独立员工HOME并保原生no-open CLI
     DSH_AGENTS_HOME: config.agentsHome,
   });
   expect(a.files[0]!.contents).toContain(
-    'ctx.connection.authenticatedUrl(baseUrl)',
+    "ctx.emit(ctx.webServer, 'webserver/entry-url', baseUrl, entries)",
   );
+  expect(a.files[0]!.contents).toContain('authenticatedUrl: login.href');
   const patch = a.files.find((file) => file.path.endsWith('/owner.patch.json'));
   if (!patch) throw Error('actual native owner patch missing');
   const entries = JSON.parse(patch.contents);
@@ -460,7 +462,7 @@ it('stage实际native Host插件/patch，独立员工HOME并保原生no-open CLI
     ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
 });
 
-it('closes filesystem Skill discovery and Goal entry points in every effective preset', () => {
+it('closes filesystem Skill discovery, plugin management and Goal entry points in every effective preset', () => {
   const scoped = nativeScopedModelPatches({
     compaction: { provider: 'openai', model: 'compact-model' },
   });
@@ -475,7 +477,7 @@ it('closes filesystem Skill discovery and Goal entry points in every effective p
       plugins: original.plugins
         .filter(
           ({ id }: { id: string }) =>
-            !['command-goal', 'tool-goal'].includes(id),
+            !['command-goal', 'tool-goal', 'tool-plugin-manager'].includes(id),
         )
         .map((plugin: { id: string }) =>
           plugin.id === 'skill-filesystem'
@@ -489,6 +491,7 @@ it('closes filesystem Skill discovery and Goal entry points in every effective p
         expect.objectContaining({ id: 'tool-skill' }),
         expect.objectContaining({ id: 'command-goal' }),
         expect.objectContaining({ id: 'tool-goal' }),
+        expect.objectContaining({ id: 'tool-plugin-manager' }),
       ]),
     );
   }

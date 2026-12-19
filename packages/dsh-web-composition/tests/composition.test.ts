@@ -190,6 +190,8 @@ it('assembles the independent profile with native question, document and catalog
   }
   for (const id of [
     'ui-agent-preset',
+    'agent-preset-registry',
+    'tool-plugin-manager',
     'ui-permission',
     'session-log-deepseek',
     'ui-settings-session-log',
@@ -199,12 +201,12 @@ it('assembles the independent profile with native question, document and catalog
     'ui-message-feedback',
   ])
     expect(entry(id)?.disabled, id).toBe(true);
-  expect(entry('agent-preset-registry')?.config).toMatchObject({
-    default: 'standard',
-    selectedDefault: 'standard',
+  expect(entry('allrice-employee-agent-presets')).toMatchObject({
+    name: '@allrice/dsh-web-composition/host/employee-agent-presets',
+    config: { default: 'standard', selectedDefault: 'standard' },
   });
   for (const id of [
-    'agent-preset-registry',
+    'allrice-employee-agent-presets',
     'permission',
     'sandbox',
     'approval',
