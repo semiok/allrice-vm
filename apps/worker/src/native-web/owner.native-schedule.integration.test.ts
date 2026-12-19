@@ -1252,12 +1252,13 @@ it.skipIf(!cli).each([
       expect(result.endpoint).toBe(endpoint);
       return result.value;
     }
-    const catalog = () => invoke('schedule/catalog', {});
-    const hostCatalog = () =>
-      owner.readScheduleCatalog(async (active) => {
-        active.throwIfAborted();
-      }, signal);
-    expect(await catalog()).toEqual([]);
+    const assertCurrent = async (active: AbortSignal) => {
+      active.throwIfAborted();
+    };
+    const hostCatalog = () => owner.readScheduleCatalog(assertCurrent, signal);
+    await expect(invoke('schedule/catalog', {})).rejects.toMatchObject({
+      code: 'remote-access/denied',
+    });
     expect(await hostCatalog()).toEqual([]);
     const notifications = scope.stream(
       { kind: 'events', scopeId: pageId, payload: { args: {} } },
@@ -1500,7 +1501,6 @@ it.skipIf(!cli).each([
       prompt,
       status: 'active',
     });
-    expect(await catalog()).toEqual([task]);
     if (!fixtureMemory) {
       const follow = await checkWire(
         confirmation.promise,
@@ -1547,12 +1547,9 @@ it.skipIf(!cli).each([
       await owner.readScheduleSnapshot(randomUUID(), async () => {}, signal),
     ).toEqual([]);
 
-    const [expected] = Schedule.methods['schedule/list'].result
-      .create()
-      .parse(await invoke('schedule/list', { request: {} })).items;
-    if (!expected)
-      throw Error('The native Session list did not include the reminder');
-    expect(expected).toMatchObject({ id: task.id, title, prompt });
+    await expect(
+      invoke('schedule/list', { request: {} }),
+    ).rejects.toMatchObject({ code: 'remote-access/denied' });
     const reconnectId = randomUUID();
     const reconnected = owner.acquirePrincipal(
       {
@@ -1565,8 +1562,9 @@ it.skipIf(!cli).each([
     );
     try {
       const reconnect = await reconnected.run(signal);
-      expect(
-        await reconnect.invokePage(
+      expect(reconnect.opened.baseline.owner).toBe(false);
+      await expect(
+        reconnect.invokePage(
           {
             kind: 'page',
             endpoint: 'schedule/catalog',
@@ -1575,9 +1573,10 @@ it.skipIf(!cli).each([
           },
           signal,
         ),
-      ).toMatchObject({
-        value: [{ id: task.id, target: { kind: 'session', sessionId } }],
+      ).rejects.toMatchObject({
+        code: 'remote-access/denied',
       });
+      expect(await hostCatalog()).toEqual([task]);
     } finally {
       await reconnected.close();
     }
@@ -1587,9 +1586,6 @@ it.skipIf(!cli).each([
     await owner.watchScheduleChanges({ ...identity, threadId: null }, () => {
       scheduleNotifications++;
     });
-    const assertCurrent = async (active: AbortSignal) => {
-      active.throwIfAborted();
-    };
     expect(
       await owner.runSchedule(
         'schedule/history',
@@ -1598,28 +1594,41 @@ it.skipIf(!cli).each([
         signal,
       ),
     ).toMatchObject({ ok: true, value: { id: task.id, records: [] } });
-    expect(
-      await invoke('schedule/history', {
+    await expect(
+      invoke('schedule/history', {
         request: { ...selector, limit: 10 },
       }),
-    ).toMatchObject({ id: task.id, records: [] });
+    ).rejects.toMatchObject({ code: 'remote-access/denied' });
+    await expect(
+      invoke('schedule/edit', { request: { ...selector, action: 'delete' } }),
+    ).rejects.toMatchObject({ code: 'remote-access/denied' });
+    expect(await hostCatalog()).toEqual([task]);
     if (realDelivery) {
       const streamsBeforeDelivery = streamRequests;
       const due = Date.now() + (coldDelivery ? 5000 : 2000);
       const time = new Date(due).toISOString().slice(11, 23);
       scheduledArmed = !coldDelivery;
       expect(
-        await invoke('schedule/edit', {
-          request: {
-            ...selector,
-            action: 'update',
-            expectedUpdatedAt: expected.updatedAt ?? null,
-            patch: {
-              timing: { kind: 'daily', daily: { time, time_zone: 'UTC' } },
+        await owner.runSchedule(
+          'schedule/edit',
+          {
+            boundSessionId,
+            request: {
+              ...selector,
+              action: 'update',
+              expectedUpdatedAt: task.updatedAt ?? null,
+              patch: {
+                timing: { kind: 'daily', daily: { time, time_zone: 'UTC' } },
+              },
             },
           },
-        }),
-      ).toMatchObject({ id: task.id, kind: 'daily' });
+          assertCurrent,
+          signal,
+        ),
+      ).toMatchObject({
+        ok: true,
+        value: { id: task.id, kind: 'daily' },
+      });
       if (coldDelivery) {
         await notifications.close();
         await events.return?.();
@@ -1756,10 +1765,13 @@ it.skipIf(!cli).each([
         ),
       ).toMatchObject({ messageId: messages[0]!.messageId });
       expect(
-        await invoke('schedule/edit', {
-          request: { ...selector, action: 'delete' },
-        }),
-      ).toMatchObject({ deleted: true });
+        await owner.runSchedule(
+          'schedule/edit',
+          { boundSessionId, request: { ...selector, action: 'delete' } },
+          assertCurrent,
+          signal,
+        ),
+      ).toMatchObject({ ok: true, value: { id: task.id, deleted: true } });
       await expect(
         assertScheduledDelivery(
           hostCatalog,
@@ -1784,7 +1796,7 @@ it.skipIf(!cli).each([
           request: {
             ...selector,
             action: 'update',
-            expectedUpdatedAt: expected.updatedAt ?? null,
+            expectedUpdatedAt: task.updatedAt ?? null,
             patch: { timing: { kind: 'at', at } },
           },
         },
@@ -1801,7 +1813,6 @@ it.skipIf(!cli).each([
       .toBeGreaterThan(beforeUpdate);
     const updated = await hostCatalog();
     expect(updated).toMatchObject([{ ...selector, scheduledAt: at }]);
-    expect(await catalog()).toEqual(updated);
 
     const other = await owner.createRootFor(context, {}, signal);
     if (!other.ok) throw Error('Second native root unavailable');
@@ -1829,11 +1840,10 @@ it.skipIf(!cli).each([
       value: { id: task.id, deleted: true },
     });
     await nextChange();
-    expect(await catalog()).toEqual([]);
     expect(await hostCatalog()).toEqual([]);
     await notifications.close();
     await events.return?.();
     await page.close();
-    await expect(catalog()).rejects.toBeDefined();
+    await expect(invoke('schedule/catalog', {})).rejects.toBeDefined();
   },
 );
