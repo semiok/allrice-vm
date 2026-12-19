@@ -13,6 +13,10 @@ import { dirname, join } from 'node:path';
 import { pathToFileURL, URL } from 'node:url';
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
+const deniedProfileModule =
+  /(?:^|[/:-])(?:cua|action-cards|plugin-recommendations|creation-recommendations|entry-customization|plugin-package-inventory-deepseek)(?:$|[-/:])/;
+const deniedProfileTool =
+  /^(?:cua(?:_|$)|computer_(?:use|screenshot|click|type)(?:_|$))/;
 
 /** Run only inside the isolated build child, using the released launcher's
  * real application-readiness lifecycle. Never a SaaS Host or identity source. */
@@ -145,6 +149,20 @@ export async function collectProfileArtifacts({
       throw new Error('Employee profile enables an unadmitted Goal mutation');
     }
     const graph = modules.graph();
+    const tools = root.tools.getAll();
+    if (
+      tools.some(({ name }) => deniedProfileTool.test(name)) ||
+      graph.entries.some(({ id }) => deniedProfileModule.test(id)) ||
+      [...root.loader.entries()].some(
+        ({ disabled, options }) =>
+          !disabled &&
+          (deniedProfileModule.test(options.id) ||
+            deniedProfileModule.test(options.name)),
+      )
+    )
+      throw new Error(
+        'Managed employee profile exposes computer use or an unapproved recommendation plugin',
+      );
     const terminalUi = graph.entries.some(
       ({ id }) => id === '@deepseek-ai/dsh-client-ui-sidebar-terminal',
     );

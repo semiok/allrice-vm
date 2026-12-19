@@ -364,6 +364,47 @@ suite('A4 replay of rows persisted before the queue split', () => {
     expect(
       await live.readPromptReceipt(context, binding.threadId, randomUUID()),
     ).toBeNull();
+    await live.retireUnrecordedPrompt(context, binding.threadId, requestId);
+    expect(
+      await live.readPromptReceipt(context, binding.threadId, requestId),
+    ).toEqual({
+      requestId,
+      state: 'queued',
+      nativeAccepted: false,
+    });
+    const neverAdmitted = randomUUID();
+    await live.retireUnrecordedPrompt(context, binding.threadId, neverAdmitted);
+    const retired = await live.readPromptReceipt(
+      context,
+      binding.threadId,
+      neverAdmitted,
+    );
+    expect(retired).toEqual({
+      requestId: neverAdmitted,
+      state: 'cancelled',
+      nativeAccepted: false,
+      nativeNotAccepted: true,
+    });
+    const delayedAfterRetirement = await live.enqueuePrompt(
+      context,
+      binding,
+      {
+        requestId: neverAdmitted,
+        input: {
+          request: {
+            requestId: neverAdmitted,
+            content: [{ type: 'text', text: '迟到的原提交' }],
+          },
+        },
+      },
+      AbortSignal.timeout(5_000),
+      undefined,
+      { guardFirstPrompt: true },
+    );
+    expect(delayedAfterRetirement.state).toBe('cancelled');
+    expect(
+      await live.readPromptReceipt(context, binding.threadId, neverAdmitted),
+    ).toEqual(retired);
     expect(
       (await live.read(context, undefined, binding.threadId)).firstPrompt,
     ).toEqual({

@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, realpath, rename, rm } from 'node:fs/promises';
+import { lstat, open, readdir, realpath, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { PersonVmBinding } from './contract.ts';
@@ -46,7 +46,11 @@ type Receipt = Readonly<{
   workDigest: string;
   original: FileRevision;
   candidate: FileRevision;
-  systemDisk?: { original: SystemDiskProof; candidate: SystemDiskProof };
+  systemDisk?: {
+    original: SystemDiskProof;
+    candidate: SystemDiskProof;
+    rollbackJournalContract?: number;
+  };
 }>;
 
 export type PersonVmResignRequest = Readonly<{
@@ -72,6 +76,7 @@ export type PersonVmResignRequest = Readonly<{
   candidate?: {
     controlsHost: string;
     systemDisk?: ResignSystemDisk;
+    rollbackJournalContract?: number;
     prepare: (
       original: unknown,
       mount: string,
@@ -83,6 +88,8 @@ export type PersonVmResignRequest = Readonly<{
 
 const maxSeal = 1024 * 1024;
 const maxReceipt = 8 * maxSeal;
+const resignOperationId =
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
 const sha = (bytes: Uint8Array) =>
   'sha256:' + createHash('sha256').update(bytes).digest('hex');
 
@@ -181,6 +188,93 @@ async function hasStaging(...paths: string[]) {
   return found.some(Boolean);
 }
 
+/** Called after a verified boot. The previous Worker contract must already
+ * be below the durable high-water before its private disk backup can go. */
+export async function finalizePersonVmResignSystemDisk(
+  home: string,
+  nativeName: string,
+  scope: Scope,
+  systemDisk: string,
+  highWater: number,
+  signal: AbortSignal,
+) {
+  if (!Number.isSafeInteger(highWater) || highWater < 2) return;
+  const systemDirectory = dirname(systemDisk);
+  if (
+    systemDisk !== join(home, 'sandboxes', nativeName, 'rootfs.raw') ||
+    (await realpath(systemDirectory)) !== systemDirectory
+  )
+    return;
+  const device = (await lstat(home, { bigint: true })).dev;
+  const pending = join(home, resignSystemDiskPending);
+  if (await hasStaging(pending)) return;
+  const activeSealPath = join(home, READONLY_ARTIFACT_REFERENCE);
+  const activeSeal = await privateBytes(
+    activeSealPath,
+    maxSeal,
+    device,
+    signal,
+  );
+  if (!activeSeal) return;
+  const digest = sha(activeSeal);
+  for (const name of await readdir(systemDirectory)) {
+    const operation = /^\.allrice-system-disk-(.*)\.raw$/.exec(name)?.[1];
+    if (!operation || !resignOperationId.test(operation)) continue;
+    const bytes = await privateBytes(
+      join(home, '.allrice-dsh-resign-' + operation + '.json'),
+      maxReceipt,
+      device,
+      signal,
+      true,
+    );
+    if (!bytes) continue;
+    const receipt = JSON.parse(bytes.toString()) as Receipt;
+    const previous = receipt.systemDisk?.rollbackJournalContract;
+    if (
+      receipt.version !== 1 ||
+      receipt.state !== 'prepared' ||
+      receipt.operationId !== operation ||
+      receipt.nativeName !== nativeName ||
+      receipt.scope.vmId !== scope.vmId ||
+      receipt.scope.personId !== scope.personId ||
+      receipt.scope.organizationId !== scope.organizationId ||
+      receipt.candidate.digest !== digest ||
+      receipt.original.digest === digest ||
+      !activeSeal.equals(referenceBytes(receipt.candidate)) ||
+      previous === undefined ||
+      !Number.isSafeInteger(previous) ||
+      previous < 1 ||
+      previous >= highWater
+    )
+      continue;
+    const backup = join(systemDirectory, name);
+    const stat = await lstat(backup, { bigint: true });
+    requireResign(
+      stat.isFile() &&
+        stat.dev === device &&
+        stat.nlink === 1n &&
+        stat.uid === BigInt(process.getuid?.() ?? -1) &&
+        (stat.mode & 0o022n) === 0n &&
+        stat.size === BigInt(receipt.systemDisk!.original.bytes),
+      'backup_identity',
+    );
+    signal.throwIfAborted();
+    if (
+      (await hasStaging(pending)) ||
+      !(await privateBytes(activeSealPath, maxSeal, device, signal))?.equals(
+        activeSeal,
+      )
+    )
+      return;
+    await personVmResignSystemDisk(
+      systemDisk,
+      operation,
+      device,
+      signal,
+    ).discardBackup();
+  }
+}
+
 export function createPersonVmResignSwitchover(
   disks: Pick<ApfsPersonVmDisk, 'withResignMount'>,
 ) {
@@ -190,12 +284,7 @@ export function createPersonVmResignSwitchover(
     planned?: Receipt,
   ) {
     const { scope, operationId, signal, candidate } = input;
-    requireResign(
-      /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(
-        operationId,
-      ),
-      'operation_id',
-    );
+    requireResign(resignOperationId.test(operationId), 'operation_id');
     const disk = { vmId: scope.vmId, tier: input.tier };
     const writable = action === 'apply' || action === 'rollback';
     const guard = async () => {
@@ -390,6 +479,9 @@ export function createPersonVmResignSwitchover(
                   bytes: newSystemDisk.bytes,
                   sha256: newSystemDisk.sha256,
                 },
+                ...(candidate.rollbackJournalContract !== undefined && {
+                  rollbackJournalContract: candidate.rollbackJournalContract,
+                }),
               },
             }),
           };

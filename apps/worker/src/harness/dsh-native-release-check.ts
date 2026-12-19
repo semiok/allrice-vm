@@ -2081,7 +2081,10 @@ async function runStoppedResign(
           candidate: {
             controlsHost:
               host.native.readonlyCommandMemoryDirectory.hostDirectory,
-            ...(baseUpgrade && { systemDisk: replacementSystemDisk }),
+            ...(baseUpgrade && {
+              systemDisk: replacementSystemDisk,
+              rollbackJournalContract: old.journalContract.current,
+            }),
             async prepare(original, mount, backing) {
               if (scope.lane === 'account')
                 await candidate.verifyAccountLaunch(signal);

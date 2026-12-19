@@ -73,6 +73,16 @@
   overflow-wrap: anywhere;
 }
 
+.scheduleSurface :global(button[aria-haspopup='menu'][aria-label='']),
+.scheduleSurface
+  :global(fieldset button[aria-haspopup='menu']:has(> span:first-child:empty)),
+.scheduleSurface[data-no-schedule-recommendations]
+  :global([data-testid='schedule-recommendations']),
+.scheduleCardScope:has(.scheduleSurface)
+  :global([role='menu'] button[role='menuitem']:has(> span:only-child:empty)) {
+  display: none !important;
+}
+
 .panel :global([data-testid='task-manager-page']) :global(h1) {
   font: var(--dsw-font-xl-24);
 }

@@ -62,6 +62,7 @@ export async function createProductionPersonVmProviders(
   account?: {
     lane: 'account';
     database: ReturnType<typeof getDatabase>;
+    finalizedJournalHighWater?: number;
   },
 ) {
   const loaded = await readVerifiedProductionPersonVmInputs(signal);
@@ -178,6 +179,9 @@ export async function createProductionPersonVmProviders(
   const native = new MicrosandboxPersonVm({
     ...nativeConfiguration,
     ...(launch && { launch }),
+    ...(account?.finalizedJournalHighWater && {
+      finalizedJournalHighWater: account.finalizedJournalHighWater,
+    }),
     image: platformLaunch.imageRef,
     publicImageCache: imageCache,
     memoryMiB: platformLaunch.memoryMiB,

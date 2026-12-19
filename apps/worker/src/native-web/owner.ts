@@ -2382,6 +2382,18 @@ export async function openNativeWebOwner(input: {
             (await readFixedSchedule(id, active))?.target.sessionId,
         );
       },
+      async readScheduleTask(
+        id: string,
+        assertCurrent: (signal: AbortSignal) => Promise<void>,
+        caller: AbortSignal,
+      ) {
+        using current = createLinkedAbortSignal([caller], {
+          timeoutMs: input.launch.auth.timeoutMs,
+        });
+        return await readCurrent(current.signal, assertCurrent, (active) =>
+          readFixedSchedule(id, active),
+        );
+      },
       async readScheduleDelivery(
         sessionId: string,
         id: string,

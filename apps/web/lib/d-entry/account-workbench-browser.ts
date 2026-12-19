@@ -3680,7 +3680,7 @@ export function createAccountWorkbenchBrowser(
       draftModelListeners.add(listener);
       return () => draftModelListeners.delete(listener);
     },
-    async readDraftReceipt(selection, caller, threadId) {
+    async readDraftReceipt(selection, caller, threadId, retireUnrecorded) {
       if (!directory.isWorkspace(selection)) return;
       const active = AbortSignal.any([caller, signal]);
       const scope = draftPromptScope(selection);
@@ -3702,6 +3702,7 @@ export function createAccountWorkbenchBrowser(
         },
         requestId,
         reading,
+        retireUnrecorded,
       ).catch(() => undefined);
       active.throwIfAborted();
       const receipt = result?.receipt;

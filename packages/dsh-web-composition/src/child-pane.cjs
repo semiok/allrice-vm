@@ -96,7 +96,7 @@ exports.registerChildPane = function registerChildPane(ctx, React) {
               return {
                 ...navigation,
                 openAside(
-                  /** @type {import('@deepseek-ai/dsh-session').SessionId} */ id,
+                  /** @type {Parameters<typeof ctx.sessions.subagentAddress>[0]} */ id,
                   /** @type {string | undefined} */ paneId,
                 ) {
                   const address = ctx.sessions.subagentAddress(id);

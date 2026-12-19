@@ -77,11 +77,17 @@ export async function readAccountPromptReceipt(
   },
   requestId: string,
   signal: AbortSignal,
+  retireUnrecorded = false,
 ) {
   const response = await fetch(
     '/api/v1/me/native-task-queue?' +
-      new URLSearchParams({ threadId, requestId }),
+      new URLSearchParams({
+        threadId,
+        requestId,
+        ...(retireUnrecorded && { action: 'retire-unrecorded' }),
+      }),
     {
+      method: retireUnrecorded ? 'POST' : 'GET',
       credentials: 'same-origin',
       cache: 'no-store',
       signal,
@@ -206,11 +212,13 @@ export function createAccountFirstPromptTracker(
     root: AccountWorkbenchRoot,
     requestId: string,
     signal: AbortSignal,
+    retireUnrecorded = false,
   ) {
     const { withdrawn, receipt } = await readAccountPromptReceipt(
       { ...root.target, loginSessionId },
       requestId,
       signal,
+      retireUnrecorded,
     );
     if (withdrawn) tracker.withdraw(root);
     return receipt;
@@ -453,17 +461,29 @@ export function createAccountFirstPromptTracker(
         .finally(() => intentReads.delete(root.signal));
       intentReads.set(root.signal, checking);
     },
-    reconcile(root: AccountWorkbenchRoot, caller: AbortSignal) {
+    reconcile(
+      root: AccountWorkbenchRoot,
+      caller: AbortSignal,
+      retireUnrecorded = false,
+    ): Promise<void> {
       const record = get(root);
       if (!record || record.value.phase !== 'checking')
         return Promise.resolve();
-      if (record.checking) return record.checking;
+      if (record.checking)
+        return retireUnrecorded
+          ? record.checking.then(() => tracker.reconcile(root, caller, true))
+          : record.checking;
       const signal = AbortSignal.any([
         record.signal,
         caller,
         AbortSignal.timeout(4000),
       ]);
-      record.checking = readReceipt(root, record.value.requestId, signal)
+      record.checking = readReceipt(
+        root,
+        record.value.requestId,
+        signal,
+        retireUnrecorded,
+      )
         .then((receipt) => {
           if (!receipt || signal.aborted) return;
           applyReceipt(record, receipt);

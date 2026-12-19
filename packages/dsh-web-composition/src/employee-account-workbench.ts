@@ -286,6 +286,7 @@ export interface EmployeeAccountWorkbenchPort {
     selection: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
     signal: AbortSignal,
     threadId?: string,
+    retireUnrecorded?: boolean,
   ): Promise<
     | {
         threadId: string;
@@ -701,6 +702,16 @@ export function bindEmployeeAccountWorkbench(
       const pendingWelcome = 'allrice-new-session-pending' as MainPanelId;
       const draftPanel = 'allrice-new-session-draft' as MainPanelId;
       const retryPanel = 'allrice-session-history-retry' as MainPanelId;
+      function reconcileDraft(owner: DraftOwner, retireUnrecorded = false) {
+        if (!owner.view.snapshot().checkingReceipt) return;
+        if (owner.releasePending && owner.opening)
+          void port.firstPrompt?.reconcile(
+            owner.opening,
+            owner.view.signal,
+            retireUnrecorded,
+          );
+        else void recoverDraftReceipt(owner, retireUnrecorded);
+      }
       function DraftPanel() {
         const owner = useSyncExternalStore(subscribe, () => draft);
         const binding = useSyncExternalStore(
@@ -713,15 +724,8 @@ export function bindEmployeeAccountWorkbench(
           draft: owner.view,
           renderGuide: (input) => binding?.renderDraft(input),
           send: () => void sendDraft(owner),
-          checkReceipt: () => {
-            if (owner.view.snapshot().checkingReceipt && !owner.releasePending)
-              void recoverDraftReceipt(owner);
-            else if (owner.opening)
-              void port.firstPrompt?.reconcile(
-                owner.opening,
-                owner.view.signal,
-              );
-          },
+          checkReceipt: () => reconcileDraft(owner),
+          retireUnrecorded: () => reconcileDraft(owner, true),
         });
       }
       native.slots.inject('main', () =>
@@ -744,8 +748,8 @@ export function bindEmployeeAccountWorkbench(
                 draft: owner.view,
                 renderGuide: () => null,
                 send: () => {},
-                checkReceipt: () =>
-                  void port.firstPrompt?.reconcile(root, owner.view.signal),
+                checkReceipt: () => reconcileDraft(owner),
+                retireUnrecorded: () => reconcileDraft(owner, true),
                 overlay: true,
               }),
           );
@@ -791,7 +795,7 @@ export function bindEmployeeAccountWorkbench(
         publish();
       }
 
-      function startDraft(employeeInstanceId: string) {
+      function startDraft(employeeInstanceId: string, prompt?: string) {
         const workspace = port.getDirectory()?.workspace;
         const { organizationId, personId } = port.principal;
         if (
@@ -808,6 +812,16 @@ export function bindEmployeeAccountWorkbench(
         const owner =
           draft && draftKey(draft) === key ? draft : retainedDrafts.get(key);
         if (owner && !owner.view.signal.aborted) {
+          const input = owner.view.snapshot();
+          if (prompt && !input.busy && !owner.receivedCreation) {
+            const text = [input.text, prompt].filter(Boolean).join('\n\n');
+            owner.view.patch({ text });
+            owner.view.selection = {
+              start: text.length,
+              end: text.length,
+              direction: 'none',
+            };
+          }
           if (draft !== owner) {
             suspendDraft();
             draft = owner;
@@ -850,6 +864,7 @@ export function bindEmployeeAccountWorkbench(
           signal,
         );
         const next = { view, stop, authority };
+        if (prompt) view.patch({ text: prompt });
         draft = next;
         authority.addEventListener('abort', () => closeDraft(next), {
           once: true,
@@ -861,12 +876,26 @@ export function bindEmployeeAccountWorkbench(
         void recoverDraftReceipt(next);
       }
 
-      function recoverDraftReceipt(owner: DraftOwner) {
+      function recoverDraftReceipt(
+        owner: DraftOwner,
+        retireUnrecorded = false,
+      ): Promise<void> | undefined {
         if (!port.readDraftReceipt || owner.view.signal.aborted) return;
-        if (owner.recovery) return owner.recovery;
+        if (owner.recovery)
+          return retireUnrecorded
+            ? owner.recovery.then(() => {
+                if (owner.view.snapshot().checkingReceipt)
+                  return recoverDraftReceipt(owner, true);
+              })
+            : owner.recovery;
         const { view } = owner;
         owner.recovery = port
-          .readDraftReceipt(view.scope, view.signal, owner.threadId)
+          .readDraftReceipt(
+            view.scope,
+            view.signal,
+            owner.threadId,
+            retireUnrecorded,
+          )
           .then((receipt) => {
             if (view.signal.aborted || !receipt) return;
             if (receipt.state === 'withdrawn') {
@@ -3206,7 +3235,11 @@ export function bindEmployeeAccountWorkbench(
             )?.opening === root,
         );
         bindEmployeeAutomations(native, {
-          create: (employee) => {
+          recommendations: true,
+          canReadSession: (sessionId) =>
+            getSelected()?.root.target.nativeSessionId === sessionId,
+          subscribe,
+          create: (employee, prompt) => {
             if (
               port.getDirectory()?.workspace.workspaceId ===
                 employee.workspaceId &&
@@ -3215,7 +3248,7 @@ export function bindEmployeeAccountWorkbench(
                 employeeInstanceId: employee.id,
               })
             )
-              startDraft(employee.id);
+              startDraft(employee.id, prompt);
           },
           open: (employee, threadId) => {
             const target = {

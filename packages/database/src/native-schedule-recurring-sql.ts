@@ -407,7 +407,7 @@ function nativeRecurringSqlStore(options: NativeRecurringSqlOptions) {
       if (keys.length) {
         const found = await tx<ReceiptEvidence[]>`
           with wanted as (
-            select ordinality - 1 as ordinal, value->>'control_id' as control_id,
+            select ordinality - 1 as ordinal, (value->>'control_id')::uuid as control_id,
               value->>'task_id' as task_id, value->'receipt' as receipt
             from jsonb_array_elements(${json(tx, keys)}::jsonb) with ordinality
           )

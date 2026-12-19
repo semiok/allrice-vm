@@ -1,4 +1,5 @@
 import type { ScheduleCatalogEntry } from '@deepseek-ai/dsh-schedule';
+import { isDeepStrictEqual } from 'node:util';
 import { isFixedSessionSchedule } from './schedule-snapshot.js';
 import {
   sameDEntryIdentity,
@@ -9,6 +10,7 @@ import {
   DataAccessError,
   EmployeeInstanceError,
   getDEntryPageNativeRoot,
+  readDEntryPageScheduleRoster,
   readPersonAutomationRoster,
 } from '@allrice/database';
 import { PersonVmError } from '@allrice/person-vm';
@@ -18,6 +20,7 @@ import { z } from 'zod';
 import {
   DEntryNativeUnavailable,
   DEntryScheduleSnapshotTooLarge,
+  type DEntryNativeOwnerPort,
   type ResolvedDEntryNativeOwner,
   currentDEntryNativeOwner,
   sameDEntryVmBinding,
@@ -181,6 +184,7 @@ export function createDEntryScheduleReader(
       context,
       signal: target.signal,
       run,
+      readTask: target.owner.readScheduleTask?.bind(target.owner),
       async authorize(caller: AbortSignal) {
         const active = AbortSignal.any([caller, target.signal]);
         await source.assertCurrent(active);
@@ -190,12 +194,26 @@ export function createDEntryScheduleReader(
     };
   }
 
+  type NativeCatalogs = Awaited<
+    ReturnType<NonNullable<DEntryNativeOwnerPort['resolveScheduleCatalogs']>>
+  >;
   async function readCatalog(
     employee: Employee,
     signal: AbortSignal,
     includeUnopened: boolean,
+    batch?: { identity: DEntryIdentity; owner: NativeCatalogs },
   ) {
     try {
+      if (batch) {
+        return {
+          employee: { ...employee, available: true },
+          records: (await batch.owner.read(batch.identity)).filter(
+            isFixedSessionSchedule,
+          ),
+          selection: undefined,
+          authorize: undefined,
+        };
+      }
       const selection = await identifyTarget(employee, signal);
       const target = await getTarget(selection, signal, false).catch(
         (error: unknown) => {
@@ -229,109 +247,127 @@ export function createDEntryScheduleReader(
         return TYPERT_REMOTE.methods['schedule/catalog'].result
           .create()
           .parse(result.value);
-      })().catch((error: unknown) => {
-        reading.throwIfAborted();
-        if (transientNativeFailure(error)) throw new DEntryNativeUnavailable();
-        throw error;
-      });
-      const scoped = records.filter(isFixedSessionSchedule);
-      const ids = [...new Set(scoped.map(({ target }) => target.sessionId))];
-      const links = new Map(
-        await joinAll(
-          ids.map(async (nativeId) => {
-            try {
-              const root = await findRoot(
-                selection.context,
-                selection.identity,
-                source.binding.vmId,
-                nativeId,
-                { includeTitle: true },
-              );
-              reading.throwIfAborted();
-              return [
-                nativeId,
-                root &&
-                root.rootNativeSessionId === nativeId &&
-                root.vmId === source.binding.vmId &&
-                sameDEntryIdentity(root.identity, {
-                  ...selection.identity,
-                  threadId: root.identity.threadId,
-                })
-                  ? {
-                      threadId: root.identity.threadId ?? undefined,
-                      sessionTitle: root.sessionTitle,
-                    }
-                  : undefined,
-              ] as const;
-            } catch (error) {
-              reading.throwIfAborted();
-              if (!unavailable(error)) throw error;
-              return [nativeId, undefined] as const;
-            }
-          }),
-        ),
-      );
+      })();
       await authorize(signal);
       return {
         employee: { ...employee, available: true },
+        records: records.filter(isFixedSessionSchedule),
+        selection,
         authorize,
-        rows: scoped.flatMap((record) => {
-          const { sessionId } = record.target;
-          const link = links.get(sessionId);
-          if (!link) return [];
-          // Reserve the adapter namespace, even for local IDs that require
-          // no translation. Never let a guest create a cross-owner alias.
-          if (
-            record.id.startsWith(aliasPrefix) ||
-            sessionId.startsWith(aliasPrefix)
-          )
-            throw new DEntryNativeUnavailable();
-          const translated =
-            employee.id === local
-              ? record
-              : {
-                  ...record,
-                  id: alias(employee, record.id),
-                  target: {
-                    kind: 'session' as const,
-                    sessionId: alias(employee, sessionId),
-                  },
-                  involvedSessionIds: [alias(employee, sessionId)],
-                  ...(record.lastDelivery && {
-                    lastDelivery: {
-                      ...record.lastDelivery,
-                      targetSessionId: alias(employee, sessionId),
-                    },
-                  }),
-                };
-          return [
-            {
-              record: translated,
-              fact: {
-                id: translated.id,
-                sessionId: translated.target.sessionId,
-                employeeId: employee.id,
-                threadId: link?.threadId,
-                sessionTitle: link.sessionTitle,
-              },
-            },
-          ];
-        }),
       };
     } catch (error) {
       signal.throwIfAborted();
       const oversized = error instanceof DEntryScheduleSnapshotTooLarge;
-      if (!oversized && !unavailable(error)) throw error;
+      if (!oversized && !unavailable(error) && !transientNativeFailure(error))
+        throw error;
       return {
         employee: {
           ...employee,
           available: false,
           ...(oversized && { snapshotTooLarge: true }),
         },
-        rows: [],
+        records: [],
+        selection: undefined,
         authorize: undefined,
       };
     }
+  }
+
+  function linkKey(employeeId: string, sessionId: string) {
+    return JSON.stringify([employeeId, sessionId]);
+  }
+
+  type Link = { threadId?: string; sessionTitle?: string };
+  async function readFixtureLinks(
+    catalogs: readonly Awaited<ReturnType<typeof readCatalog>>[],
+    signal: AbortSignal,
+  ) {
+    const links = await joinAll(
+      catalogs.flatMap(({ employee, records, selection }) =>
+        selection
+          ? [...new Set(records.map(({ target }) => target.sessionId))].map(
+              async (nativeId) => {
+                try {
+                  const root = await findRoot(
+                    selection.context,
+                    selection.identity,
+                    source.binding.vmId,
+                    nativeId,
+                    {
+                      includeTitle: true,
+                    },
+                  );
+                  signal.throwIfAborted();
+                  if (
+                    root?.rootNativeSessionId === nativeId &&
+                    root.vmId === source.binding.vmId &&
+                    sameDEntryIdentity(root.identity, {
+                      ...selection.identity,
+                      threadId: root.identity.threadId,
+                    })
+                  )
+                    return [
+                      linkKey(employee.id, nativeId),
+                      {
+                        threadId: root.identity.threadId ?? undefined,
+                        sessionTitle: root.sessionTitle,
+                      },
+                    ] as const;
+                } catch (error) {
+                  signal.throwIfAborted();
+                  if (!unavailable(error)) throw error;
+                }
+              },
+            )
+          : [],
+      ),
+    );
+    return new Map<string, Link>(links.filter((entry) => entry !== undefined));
+  }
+
+  function mapCatalogRows(
+    catalogs: readonly Awaited<ReturnType<typeof readCatalog>>[],
+    links: ReadonlyMap<string, Link>,
+  ) {
+    return catalogs.flatMap(({ employee, records }) =>
+      records.flatMap((row) => {
+        const { sessionId } = row.target;
+        const link = links.get(linkKey(employee.id, sessionId));
+        if (!link) return [];
+        // The adapter namespace may never originate in a guest reply.
+        if (row.id.startsWith(aliasPrefix) || sessionId.startsWith(aliasPrefix))
+          throw new DEntryNativeUnavailable();
+        const record =
+          employee.id === local
+            ? row
+            : {
+                ...row,
+                id: alias(employee, row.id),
+                target: {
+                  kind: 'session' as const,
+                  sessionId: alias(employee, sessionId),
+                },
+                involvedSessionIds: [alias(employee, sessionId)],
+                ...(row.lastDelivery && {
+                  lastDelivery: {
+                    ...row.lastDelivery,
+                    targetSessionId: alias(employee, sessionId),
+                  },
+                }),
+              };
+        return [
+          {
+            record,
+            fact: {
+              ...link,
+              id: record.id,
+              sessionId: record.target.sessionId,
+              employeeId: employee.id,
+            },
+          },
+        ];
+      }),
+    );
   }
 
   return async (
@@ -348,13 +384,74 @@ export function createDEntryScheduleReader(
         .input({ strict: true })
         .create()
         .parse(native);
-      const roster = await readDirectory(signal);
+      const canBatch =
+        directory === readPersonAutomationRoster &&
+        deps.owners.resolveScheduleCatalogs;
+      const anchor =
+        canBatch &&
+        (await readDEntryPageScheduleRoster(source.context, signal));
+      const keys = anchor ? anchor.roster.map(({ identity }) => identity) : [];
+      const localIdentity = keys.find((identity) =>
+        sameDEntryIdentity(identity, { ...source.identity, threadId: null }),
+      );
+      if (anchor && !localIdentity)
+        throw new DataAccessError('authorization_denied');
+      const nativeCatalogs =
+        anchor &&
+        (await canBatch!(
+          source.context,
+          source.binding,
+          localIdentity!,
+          keys,
+          includeSnapshots,
+          signal,
+        ));
+      const roster = anchor
+        ? anchor.roster.map(({ employee }) => employee)
+        : await readDirectory(signal);
       const catalogs = await joinAll(
-        roster.map((employee) =>
-          readCatalog(employee, signal, includeSnapshots),
+        roster.map((employee, index) =>
+          readCatalog(
+            employee,
+            signal,
+            includeSnapshots,
+            nativeCatalogs
+              ? { owner: nativeCatalogs, identity: keys[index]! }
+              : undefined,
+          ),
         ),
       );
-      const rows = catalogs.flatMap(({ rows }) => rows);
+      const sessions = catalogs.flatMap(({ employee, records }) =>
+        [...new Set(records.map(({ target }) => target.sessionId))].map(
+          (nativeSessionId) => ({
+            employeeId: employee.id,
+            nativeSessionId,
+          }),
+        ),
+      );
+      const readAnchors = (active: AbortSignal) =>
+        readDEntryPageScheduleRoster(source.context, active, {
+          vmId: source.binding.vmId,
+          sessions,
+        });
+      const proven = nativeCatalogs && (await readAnchors(signal));
+      if (proven && !isDeepStrictEqual(proven.roster, anchor && anchor.roster))
+        throw new DataAccessError('authorization_denied');
+      const links = proven
+        ? new Map(
+            [...proven.roots].map(
+              ([key, pin]) =>
+                [
+                  key,
+                  {
+                    threadId: pin.identity.threadId ?? undefined,
+                    sessionTitle: pin.sessionTitle,
+                  },
+                ] as const,
+            ),
+          )
+        : await readFixtureLinks(catalogs, signal);
+      const rows = mapCatalogRows(catalogs, links);
       if (new Set(rows.map(({ fact }) => fact.id)).size !== rows.length)
         throw new DEntryNativeUnavailable();
       return {
@@ -364,6 +461,14 @@ export function createDEntryScheduleReader(
           tasks: rows.map(({ fact }) => fact),
         },
         async authorize(active) {
+          if (nativeCatalogs && proven) {
+            await source.assertCurrent(active);
+            await nativeCatalogs.assertCurrent(active);
+            const current = await readAnchors(active);
+            if (!isDeepStrictEqual(proven, current))
+              throw new DataAccessError('authorization_denied');
+            return;
+          }
           await joinAll(
             catalogs.flatMap(({ authorize }) =>
               authorize ? [authorize(active)] : [],
@@ -418,13 +523,9 @@ export function createDEntryScheduleReader(
         authorize: source.assertCurrent,
       };
     }
-    const catalog = await target.run('schedule/catalog', {}, target.signal);
-    if (!catalog.ok) throw new DEntryNativeUnavailable();
-    const task = TYPERT_REMOTE.methods['schedule/catalog'].result
-      .create()
-      .parse(catalog.value)
-      .find((row) => row.id === id.value);
-    if (!task || !isFixedSessionSchedule(task))
+    if (!target.readTask) throw new DEntryNativeUnavailable();
+    const task = await target.readTask(id.value, target.signal);
+    if (!task || task.id !== id.value || !isFixedSessionSchedule(task))
       throw new DataAccessError('authorization_denied');
     const expectedRoot = task.target.sessionId;
     const root = await findRoot(

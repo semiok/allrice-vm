@@ -59,6 +59,15 @@ function setup() {
     throw Error('Unexpected Schedule endpoint ' + endpoint);
   });
   let allowed = true;
+  const readTask = vi.fn<
+    NonNullable<ResolvedDEntryNativeOwner['readScheduleTask']>
+  >(async (id) =>
+    id === record.id
+      ? TYPERT_REMOTE.methods['schedule/catalog'].result
+          .create()
+          .parse([record])[0]
+      : undefined,
+  );
   const target = {
     ...f.identity,
     workspaceId: targetWorkspace,
@@ -83,13 +92,18 @@ function setup() {
     owners: {
       resolve: vi.fn(async (_context, identity) => {
         if (identity.employeeInstanceId !== targetId)
-          return { ...f.owner, runSchedule: runLocal };
+          return {
+            ...f.owner,
+            runSchedule: runLocal,
+            readScheduleTask: readTask,
+          };
         return {
           ...f.owner,
           receipt: { ...f.owner.receipt, endpoints: [targetEndpoint] },
           endpoint: targetEndpoint,
           assertCurrent: assertTarget,
           runSchedule: runTarget,
+          readScheduleTask: readTask,
         };
       }),
     },
@@ -152,6 +166,7 @@ function setup() {
     target,
     targetThread,
     runTarget,
+    readTask,
     runLocal,
     deps,
     read,
@@ -197,6 +212,13 @@ it('distinguishes equal native IDs and keeps the native revision and exact Sessi
     expect.any(AbortSignal),
   );
   expect(f.runLocal).toHaveBeenCalledOnce();
+  expect(f.readTask).toHaveBeenCalledExactlyOnceWith(
+    f.task.id,
+    expect.any(AbortSignal),
+  );
+  expect(
+    f.runTarget.mock.calls.filter(([method]) => method === 'schedule/catalog'),
+  ).toHaveLength(1);
   expect(updated.result).toMatchObject({
     ok: true,
     value: { id: foreign!.id },
@@ -344,8 +366,11 @@ it('reads a cold target without occupying a slot, retries, and hot-starts only o
     },
     expect.any(AbortSignal),
   );
+  expect(f.readTask).toHaveBeenCalledExactlyOnceWith(
+    f.task.id,
+    expect.any(AbortSignal),
+  );
   expect(f.runTarget.mock.calls.map(([endpoint]) => endpoint)).toEqual([
-    'schedule/catalog',
     'schedule/edit',
   ]);
 });

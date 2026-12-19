@@ -167,7 +167,7 @@ describe('bindCancelledQueuedPromptConvergence', () => {
         ctx,
         undefined,
         { tracker, selection },
-        new WeakMap([[signal, report]]),
+        new WeakMap([[signal, { begin: report }]]),
       ),
     );
     await scope;

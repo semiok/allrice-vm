@@ -665,6 +665,13 @@ export function installEmployeeProductOwner(ctx: Context) {
   });
   ctx.inject(['layout'], (native) =>
     bindEmployeeAutomations(native, {
+      canReadSession(sessionId) {
+        return (
+          !signal.aborted &&
+          !switchingScope &&
+          activeNativeSession === sessionId
+        );
+      },
       create(employee) {
         if (signal.aborted || switchingScope) return;
         native.layout.selectPanel(null);

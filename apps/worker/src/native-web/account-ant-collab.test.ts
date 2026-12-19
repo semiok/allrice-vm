@@ -3699,8 +3699,12 @@ async function verifyNativeTeamLeaseContinuity(builtIn: boolean) {
       currentController?.close();
       nextReply =
         'Ordinary chat succeeds despite outage when Team is already revoked';
-      await runTurn('Ordinary chat while revoked during lease outage');
-      expect(calls).toHaveLength(beforeOutageCalls + 4);
+      const whileRevoked = await runTurn(
+        'Ordinary chat while revoked during lease outage',
+      );
+      expect(currentUserInputs(calls.slice(beforeOutageCalls + 2))).toEqual([
+        whileRevoked,
+      ]);
       expect(JSON.stringify(calls.at(-1)?.messages)).not.toContain(
         secretColleague,
       );

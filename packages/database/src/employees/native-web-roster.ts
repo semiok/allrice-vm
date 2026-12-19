@@ -1,6 +1,10 @@
 import { createHash } from 'node:crypto';
 import type postgres from 'postgres';
-import { UuidSchema, type RequestContext } from '@allrice/contracts';
+import {
+  UuidSchema,
+  type DEntryIdentity,
+  type RequestContext,
+} from '@allrice/contracts';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
 import { PersonVmError } from '@allrice/person-vm';
@@ -100,7 +104,24 @@ export async function readPersonAutomationRoster(
   context: RequestContext,
   signal: AbortSignal,
   sql = getDatabase(),
-): Promise<{ id: string; name: string; workspaceId: string }[]> {
+) {
+  const roster = await sql.begin(
+    'isolation level repeatable read read only',
+    (tx) => readPersonAutomationRosterInTransaction(context, signal, tx),
+  );
+  return roster.map(({ employee }) => employee);
+}
+
+export async function readPersonAutomationRosterInTransaction(
+  context: RequestContext,
+  signal: AbortSignal,
+  tx: Tx,
+): Promise<
+  {
+    employee: { id: string; name: string; workspaceId: string };
+    identity: DEntryIdentity;
+  }[]
+> {
   if (context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
   const owner = {
@@ -108,17 +129,25 @@ export async function readPersonAutomationRoster(
     organizationId: context.organizationId,
   };
   signal.throwIfAborted();
-  return sql.begin('isolation level repeatable read read only', async (tx) => {
-    const workspaces = await rosterWorkspaces(
-      tx,
-      owner,
-      false,
-      context.sessionId,
-    );
-    if (!workspaces.length) throw new DataAccessError('authorization_denied');
-    signal.throwIfAborted();
-    const rows = await tx<{ id: string; name: string; workspaceId: string }[]>`
-      select i.id,coalesce(i.profile->>'name',v.name) as name,i.workspace_id as "workspaceId"
+  const workspaces = await rosterWorkspaces(
+    tx,
+    owner,
+    false,
+    context.sessionId,
+  );
+  if (!workspaces.length) throw new DataAccessError('authorization_denied');
+  signal.throwIfAborted();
+  const rows = await tx<
+    {
+      id: string;
+      name: string;
+      workspaceId: string;
+      revision: number;
+      version: string;
+    }[]
+  >`
+      select i.id,coalesce(i.profile->>'name',v.name) as name,
+        i.workspace_id as "workspaceId",i.revision,v.id as version
       from allrice_employee_instances i
       join allrice_employee_assignments a on a.id=i.assignment_id and a.user_id=i.owner_id
         and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
@@ -131,9 +160,18 @@ export async function readPersonAutomationRoster(
         and i.archived_at is null and ${activeAssignmentPredicate(tx)}
         and coalesce(i.profile->>'name',v.name)<>''
       order by i.workspace_id,i.kind desc,i.created_at,i.id`;
-    signal.throwIfAborted();
-    return rows;
-  });
+  signal.throwIfAborted();
+  return rows.map(({ id, name, workspaceId, revision, version }) => ({
+    employee: { id, name, workspaceId },
+    identity: {
+      ...owner,
+      workspaceId,
+      employeeInstanceId: id,
+      employeeRevision: revision,
+      employeeVersionId: version,
+      threadId: null,
+    },
+  }));
 }
 
 function hasAssignmentRoot(tx: Tx) {

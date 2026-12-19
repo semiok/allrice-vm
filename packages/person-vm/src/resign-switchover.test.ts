@@ -15,6 +15,7 @@ import { retainedReadonlyMounts } from './readonly-artifact.ts';
 import { resignSystemDiskPending } from './resign-system-disk.ts';
 import {
   createPersonVmResignSwitchover,
+  finalizePersonVmResignSystemDisk,
   type PersonVmResignRequest,
 } from './resign-switchover.ts';
 
@@ -48,13 +49,16 @@ async function setup(rotateBase = false) {
   const backup = join(dir, '.allrice-dsh-resign-' + operationId + '.json');
   const dbPath = join(dir, 'db/msb.db');
   const endpointPath = join(dir, 'allrice-native-web-endpoints.json');
-  const systemPath = join(dir, 'rootfs.raw');
+  const systemPath = join(dir, 'sandboxes', nativeName, 'rootfs.raw');
   const originalSystem = Buffer.from(
     'Node 22 old system and mutable boot records',
   );
   const replacementSystem = Buffer.from('Node 24 sealed system');
   await mkdir(dirname(dbPath), { recursive: true, mode: 0o700 });
-  if (rotateBase) await writeFile(systemPath, originalSystem, { mode: 0o600 });
+  if (rotateBase) {
+    await mkdir(dirname(systemPath), { recursive: true, mode: 0o700 });
+    await writeFile(systemPath, originalSystem, { mode: 0o600 });
+  }
   function reference(label: string) {
     const artifactSha256 = digest(label);
     const imageDigest = label === 'old' ? oldImage : newImage;
@@ -230,6 +234,7 @@ async function setup(rotateBase = false) {
     candidate: {
       controlsHost: '',
       ...(rotateBase && {
+        rollbackJournalContract: 1,
         systemDisk: {
           bytes: replacementSystem.length,
           sha256: digest(replacementSystem),
@@ -255,6 +260,11 @@ async function setup(rotateBase = false) {
     request,
     path,
     systemPath,
+    systemBackup: join(
+      dirname(systemPath),
+      '.allrice-system-disk-' + operationId + '.raw',
+    ),
+    nativeName,
     originalSystem,
     replacementSystem,
     pending: join(dir, resignSystemDiskPending),
@@ -391,6 +401,69 @@ it('restores the old root, catalog and seal when the candidate fails independent
   expect(await readFile(f.path)).toEqual(f.raw);
   expect(f.readCatalog()).toEqual({ config: f.config, overrides: f.overrides });
   await expect(readFile(f.pending)).rejects.toMatchObject({ code: 'ENOENT' });
+});
+
+it('disables the old seal before replacing the root and recovers a crash at that boundary', async () => {
+  const f = await setup(true);
+  const interrupted = new AbortController();
+  const fault = Error('stop after the pending seal is durable');
+  await expect(
+    f.runner.apply({
+      ...f.request,
+      signal: interrupted.signal,
+      candidate: {
+        ...f.request.candidate!,
+        systemDisk: {
+          ...f.request.candidate!.systemDisk!,
+          async copyTo() {
+            expect(await readFile(f.systemPath)).toEqual(f.originalSystem);
+            expect(JSON.parse(await readFile(f.path, 'utf8'))).toEqual({
+              resignPending: f.request.operationId,
+            });
+            expect(await readFile(f.systemBackup)).toEqual(f.originalSystem);
+            interrupted.abort(fault);
+            throw fault;
+          },
+        },
+      },
+    }),
+  ).rejects.toBe(fault);
+  await expect(f.runner.inspect(f.request)).resolves.toMatchObject({
+    status: 'interrupted',
+  });
+  await f.runner.rollback(f.request);
+  expect(await readFile(f.path)).toEqual(f.raw);
+  expect(await readFile(f.systemPath)).toEqual(f.originalSystem);
+  await expect(readFile(f.systemBackup)).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+});
+
+it('keeps the system disk backup until the new seal is active and the old journal contract is retired', async () => {
+  const f = await setup(true);
+  await f.runner.apply(f.request);
+  const current = await readFile(f.path);
+  const finalize = (highWater: number) =>
+    finalizePersonVmResignSystemDisk(
+      dirname(f.path),
+      f.nativeName,
+      f.request.scope,
+      f.systemPath,
+      highWater,
+      f.request.signal,
+    );
+  await finalize(1);
+  expect(await readFile(f.systemBackup)).toEqual(f.originalSystem);
+  await writeFile(f.pending, f.request.operationId, { mode: 0o600 });
+  await finalize(2);
+  expect(await readFile(f.systemBackup)).toEqual(f.originalSystem);
+  await rm(f.pending);
+  await finalize(2);
+  await expect(readFile(f.systemBackup)).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+  expect(await readFile(f.path)).toEqual(current);
+  expect(await readFile(f.backup)).toBeDefined();
 });
 
 it('recovers after the catalog commits and the seal rename is interrupted', async () => {

@@ -20477,6 +20477,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       catalogReplies?: string[];
       control?: true;
       projectionReplies?: string[];
+      eventReplies?: string[];
+      beforeHistoryWrite?(
+        endpoint: 'session/events' | 'session/projections',
+        frame: unknown,
+      ): Promise<void>;
       nativeClaim?: {
         baseline?: Pick<
           Extract<SessionFollowFrame, { type: 'snapshot' }>,
@@ -20845,6 +20850,22 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               browserScope,
               active,
               'session/projections',
+              options.beforeHistoryWrite &&
+                ((frame) =>
+                  options.beforeHistoryWrite!('session/projections', frame)),
+            ),
+          );
+        if (options?.eventReplies)
+          options.eventReplies.push(
+            await readWorkbenchHistoryRpc(
+              f,
+              carrier,
+              browserScope,
+              active,
+              'session/events',
+              options.beforeHistoryWrite &&
+                ((frame) =>
+                  options.beforeHistoryWrite!('session/events', frame)),
             ),
           );
         let finished = false;
@@ -21031,7 +21052,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       owner: { accountId: string; vmId: string };
     },
     active: AbortSignal,
-    endpoint: 'session/list' | 'session/projections' = 'session/list',
+    endpoint:
+      | 'session/list'
+      | 'session/projections'
+      | 'session/events' = 'session/list',
+    beforeWrite?: (frame: unknown) => Promise<void>,
   ) {
     const { organizationId, personId, workspaceId, owner } = scope;
     const { accountId, vmId } = owner;
@@ -21107,7 +21132,16 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
                     args:
                       endpoint === 'session/list'
                         ? { _request: {} }
-                        : { request: { sessionId: f.a.nativeSessionId } },
+                        : endpoint === 'session/events'
+                          ? {
+                              request: {
+                                address: {
+                                  kind: 'session',
+                                  sessionId: f.a.nativeSessionId,
+                                },
+                              },
+                            }
+                          : { request: { sessionId: f.a.nativeSessionId } },
                   },
                 }),
               }),
@@ -21127,6 +21161,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             publication: DEntryAccountPublication;
             frame: unknown;
           };
+          await beforeWrite?.(frame);
           bindDEntryAccountHttpPublication(publication);
           response.writeHead(200, { 'content-type': 'application/json' });
           response.end(JSON.stringify(frame));
@@ -27809,6 +27844,67 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           await Promise.allSettled([follow]);
           if (delivery !== 'pruned')
             await db`update allrice_sessions set revoked_at=null where id=${steerLoginId}`;
+        }
+      }
+      const privateTodo = 'current steered turn todo';
+      const todos = [{ content: privateTodo, status: 'pending' as const }];
+      const todo = session.append('todo/write', { todos });
+      const cut = NativeSession.methods['session/projections'].result
+        .create()
+        .parse({
+          kind: 'sequenced',
+          asOfSeq: todo.seq,
+          values: { todos },
+        });
+      if (cut?.kind !== 'sequenced')
+        throw Error('Missing the steered projection');
+      const baseline = {
+        records: (await session.readEvents()).map((event) => ({
+          type: 'event' as const,
+          event,
+        })),
+        projections: { asOfSeq: cut.asOfSeq, values: cut.values },
+      };
+      for (const endpoint of [
+        'session/events',
+        'session/projections',
+      ] as const) {
+        await db`update allrice_sessions set revoked_at=null where id=${steerLoginId}`;
+        const replies: string[] = [];
+        const writing = vi.fn(async (method: string, frame: unknown) => {
+          expect(JSON.stringify(frame)).toContain(
+            method === 'session/events' ? text : privateTodo,
+          );
+          await db`update allrice_sessions set revoked_at=clock_timestamp() where id=${steerLoginId}`;
+        });
+        await followModelInWorkbench(
+          f,
+          async function* () {},
+          test.signal,
+          [],
+          {
+            observe,
+            nativeClaim: { baseline },
+            ...(endpoint === 'session/events'
+              ? { eventReplies: replies }
+              : { projectionReplies: replies }),
+            beforeHistoryWrite: writing,
+          },
+        );
+        expect(writing).toHaveBeenCalledExactlyOnceWith(
+          endpoint,
+          expect.any(Object),
+        );
+        expect(replies).toHaveLength(1);
+        expect(replies[0]).not.toContain(text);
+        expect(replies[0]).not.toContain(toolText);
+        expect(replies[0]).not.toContain(privateTodo);
+        const result = JSON.parse(replies[0]!).result;
+        expect(result.ok).toBe(true);
+        if (endpoint === 'session/events') {
+          expect(replies[0]).toContain('history-unavailable');
+        } else {
+          expect(result.value.values?.todos ?? []).toEqual([]);
         }
       }
       const completed = session.append('turn/end', {

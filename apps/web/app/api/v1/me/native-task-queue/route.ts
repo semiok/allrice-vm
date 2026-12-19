@@ -67,13 +67,13 @@ async function readEditBody(request: Request): Promise<unknown> {
 
 async function handle(
   request: Request,
-  action: 'read' | 'cancel' | 'edit' | 'skip',
+  action: 'read' | 'cancel' | 'edit' | 'skip' | 'retire-unrecorded',
 ) {
   if (action !== 'read' && !sameOriginBrowserWrite(request))
     return errorResponse(403, 'forbidden');
   try {
     const context =
-      action === 'skip'
+      action === 'skip' || action === 'retire-unrecorded'
         ? await bindRequestContext(request)()
         : await getRequestContext(request);
     if (!context || context.actor.type !== 'user')
@@ -95,6 +95,24 @@ async function handle(
       signal: request.signal,
     };
     const params = new URL(request.url).searchParams;
+    if (action === 'retire-unrecorded') {
+      const thread = UuidSchema.safeParse(params.get('threadId'));
+      const prompt = DEntryPromptRequestIdSchema.safeParse(
+        params.get('requestId'),
+      );
+      if (!thread.success || !prompt.success)
+        return errorResponse(400, 'invalid_prompt_receipt');
+      const queue = createDEntryTaskQueue();
+      await retryPgConcurrency(
+        () => queue.retireUnrecordedPrompt(context, thread.data, prompt.data),
+        retryOptions,
+      );
+      const receipt = await retryPgConcurrency(
+        () => queue.readPromptReceipt(context, thread.data, prompt.data),
+        retryOptions,
+      );
+      return Response.json({ receipt }, { headers });
+    }
     if (action !== 'read') {
       const id = UuidSchema.safeParse(params.get('id'));
       if (!id.success) return errorResponse(400, 'invalid_id');
@@ -225,4 +243,10 @@ async function handle(
 export const GET = (request: Request) => handle(request, 'read');
 export const DELETE = (request: Request) => handle(request, 'cancel');
 export const PATCH = (request: Request) => handle(request, 'edit');
-export const POST = (request: Request) => handle(request, 'skip');
+export const POST = (request: Request) =>
+  handle(
+    request,
+    new URL(request.url).searchParams.get('action') === 'retire-unrecorded'
+      ? 'retire-unrecorded'
+      : 'skip',
+  );

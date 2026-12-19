@@ -507,6 +507,7 @@ const personVmHost = startCurrentDEntryPersonVmHost(
         account: {
           prepareGuestModelAdapter: execution.prepareGuestModelAdapter,
           accountWebSearchEnabled: execution.accountWebSearchEnabled,
+          finalizedJournalHighWater: nativeJournalContract.highWater,
           waitForStartupMemory: (signal, alreadyReady) =>
             waitForVmStartupMemory(memoryGate, signal, alreadyReady),
         },

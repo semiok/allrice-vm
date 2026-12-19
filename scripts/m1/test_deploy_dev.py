@@ -694,7 +694,7 @@ class DeployDevMigrations(unittest.TestCase):
         )))
 
     def test_recovery_starts_missing_web_without_draining_the_restored_worker(self):
-        for mode in ('healthy', 'wake-pending', 'worker-exited', 'worker-stopping'):
+        for mode in ('healthy', 'wake-pending', 'wake-unready', 'worker-exited', 'worker-stopping'):
             with self.subTest(mode=mode):
                 self.saved_release(self.initial_release)
                 p = self.run_dd(r'''
@@ -706,11 +706,15 @@ class DeployDevMigrations(unittest.TestCase):
                   }
                   worker_vm_recovery() {
                     if [ "$MODE" = worker-stopping ] && [ -f "$STATE/web-ready" ]; then return 1; fi
-                    echo '661e00de-c0fc-45e6-a1db-bfd158aedad8 wake-ready'
+                    if [ "$MODE" = wake-unready ] && [ -f "$STATE/web-ready" ]; then
+                      echo '661e00de-c0fc-45e6-a1db-bfd158aedad8 host-ready'
+                    else
+                      echo '661e00de-c0fc-45e6-a1db-bfd158aedad8 wake-ready'
+                    fi
                   }
                   start_job() { test "$1" = "$WEB_LABEL" && echo web-started; }
                   wait_ready() { touch "$STATE/web-ready"; }
-                  verify_no_committed_vm_wakes() { test "$MODE" != wake-pending; }
+                  verify_no_committed_vm_wakes() { [[ "$MODE" != wake-* ]]; }
                   vm_upgrade_candidates() { echo 0; }
                   stop_both() { echo unexpected-stop; return 1; }
                   rm -f "$STATE/web-ready"
@@ -718,10 +722,11 @@ class DeployDevMigrations(unittest.TestCase):
                 ''', FILES, CONTRACT='row:1', MODE=mode)
                 self.assertIn('web-started', p.stdout)
                 self.assertNotIn('unexpected-stop', p.stdout)
-                self.assertEqual(p.returncode == 0, mode == 'healthy', p.stdout + p.stderr)
+                recovered = mode in ('healthy', 'wake-pending')
+                self.assertEqual(p.returncode == 0, recovered, p.stdout + p.stderr)
                 self.assertEqual(os.path.isfile(os.path.join(
                     self.home, 'allrice40-dev/qa/deploy-inflight/state',
-                )), mode != 'healthy')
+                )), not recovered)
 
     def test_failed_deploy_does_not_restore_a_version_that_cannot_read_the_journals(self):
         self.saved_release(self.release(store=False))
@@ -739,8 +744,10 @@ class DeployDevMigrations(unittest.TestCase):
     def assert_recovery_guidance(self, output):
         self.assertIn('Restore the pre-migration snapshot', output)
         self.assertIn('docs/runbooks/m1-database.md or fix forward', output)
-        self.assertIn('move %s aside first' % os.path.join(self.home, 'allrice40-dev/qa/deploy-inflight'), output)
-        self.assertIn('keep %s for the next deploy' % os.path.join(self.home, 'allrice40-dev/qa/deploy-disabled'), output)
+        inflight = os.path.join(self.home, 'allrice40-dev/qa/deploy-inflight')
+        parked = os.path.join(self.home, 'allrice40-dev/qa/deploy-disabled')
+        self.assertIn(f'Keep {inflight} and {parked} for --recover.', output)
+        self.assertNotIn(f'move {inflight} aside', output)
         self.assertNotIn('Do not log out or reboot M1', output)
 
     def assert_parked(self):

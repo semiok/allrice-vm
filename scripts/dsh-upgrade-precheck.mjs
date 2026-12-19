@@ -647,24 +647,45 @@ async function composeProfiles(
   packages,
   patch,
   root,
-  { webTemplateBundles, bundlePatches = {} } = {},
+  {
+    webTemplateBundles,
+    bundlePatches = {},
+    useWorkspaceProfile = !webTemplateBundles,
+  } = {},
 ) {
   // Use the pinned installation's native Cordis patch algorithm on data.
   // Candidate JS and !!js expressions are never evaluated.
   const require = createRequire(join(root, web, 'package.json'));
-  const { composeEntries, resolveTelemetryPatch } = await import(
+  const boot = await import(
     pathToFileURL(require.resolve('@deepseek-ai/dsh-app-boot'))
   );
-  const fromBoot = createRequire(
-    require.resolve('@deepseek-ai/dsh-app-boot/package.json'),
-  );
-  const { PROFILE_TEMPLATES } = await import(
-    pathToFileURL(fromBoot.resolve('@deepseek-ai/dsh-official-bundles'))
-  );
+  const { composeEntries, resolveTelemetryPatch } = boot;
+  // RC.2 exports the templates itself. RC.4 moved them to official-bundles.
+  const templates =
+    boot.PROFILE_TEMPLATES ??
+    (
+      await import(
+        pathToFileURL(
+          createRequire(
+            require.resolve('@deepseek-ai/dsh-app-boot/package.json'),
+          ).resolve('@deepseek-ai/dsh-official-bundles'),
+        )
+      )
+    ).PROFILE_TEMPLATES;
   const profile = await json(
     join(root, web, 'profiles/allrice-web/package.json'),
   );
-  const template = webTemplateBundles ?? PROFILE_TEMPLATES.web.bundles;
+  const restrictions =
+    root === repo
+      ? accountNativeProfileRestrictions
+      : (
+          await import(
+            pathToFileURL(
+              join(root, 'packages/contracts/src/d-entry-account-workbench.ts'),
+            )
+          )
+        ).accountNativeProfileRestrictions;
+  const template = webTemplateBundles ?? templates.web.bundles;
   const evidence = {
     webTemplateBundles: template,
     missingBundles: new Set(),
@@ -674,9 +695,9 @@ async function composeProfiles(
   const readBundles = (names) =>
     bundleLayers(packages, names, bundlePatches, evidence);
   const upstream = await readBundles(template);
-  const allrice = webTemplateBundles
-    ? upstream
-    : await readBundles(profile.dsh.profile.bundles.filter(isDsh));
+  const allrice = useWorkspaceProfile
+    ? await readBundles(profile.dsh.profile.bundles.filter(isDsh))
+    : upstream;
   const assemble = (layers, managed = false) => {
     const warnings = [];
     const rows = composeEntries(layers, (message) =>
@@ -708,7 +729,7 @@ async function composeProfiles(
     const account = assemble(
       [
         ...layers,
-        accountNativeProfileRestrictions,
+        restrictions,
         [
           { id: 'subprocess', disabled: true },
           { id: 'attachment-local', disabled: true },
@@ -872,6 +893,7 @@ async function currentFacts(root) {
     vm,
     nextConfig,
     importedPrivate,
+    sealedGuest,
   ] = await Promise.all([
     ...['distribution', 'compatibility', 'patch-ledger', 'upstream'].map(
       (name) => json(join(root, worker, name + '.json')),
@@ -885,6 +907,11 @@ async function currentFacts(root) {
     readFile(join(root, 'packages/person-vm/src/readonly-artifact.ts'), 'utf8'),
     readFile(join(root, 'apps/web/next.config.ts'), 'utf8'),
     collectPrivateDshImports(root),
+    root === repo
+      ? guestImage
+      : import(
+          pathToFileURL(join(root, 'scripts/person-vm-image/verify.mjs'))
+        ).then((module) => module.source),
   ]);
   const { installed, candidate } = distributionFacts(distribution);
   const patch = yamlEntries(patchSource);
@@ -951,9 +978,9 @@ async function currentFacts(root) {
       ],
     },
     guest: {
-      version: guestImage.dshVersion,
-      nodeVersion: guestImage.nodeVersion,
-      sha256: guestImage.artifactSha256,
+      version: sealedGuest.dshVersion,
+      nodeVersion: sealedGuest.nodeVersion,
+      sha256: sealedGuest.artifactSha256,
     },
     'person-vm': {
       versions: personVmArtifactVersions(vm, version),
@@ -1254,7 +1281,7 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
     new Map(originalDisabled.map((id) => [id, installedNames.get(id)])),
   );
   const candidateOverlay = patchChecks(
-    baseline.upgradePatch,
+    current.upgradePatch ?? baseline.upgradePatch,
     new Map(upgradeDisabled.map((id) => [id, undefined])),
   );
   for (const [id, disabled] of entries(candidateOverlay))
@@ -1316,7 +1343,7 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
       [],
       unique([
         ...baseline.runtime.endpoints,
-        ...(current.runtime?.endpoints ?? []),
+        ...(current.diskEndpoints ?? current.runtime?.endpoints ?? []),
       ]),
     ),
     (endpoint) => endpoint.endpoint,
@@ -1654,7 +1681,7 @@ function runtimeChecks(baseline, current, blocks, reviews, supplied) {
   const { version, runtime } = current;
   const before = baseline.runtime;
   const after = runtime ?? {};
-  const proposedEndpoints = after.endpoints ?? [];
+  const proposedEndpoints = current.diskEndpoints ?? after.endpoints ?? [];
   const endpointChanges = delta(
     Object.fromEntries(before.endpoints.map((row) => [row, true])),
     Object.fromEntries(proposedEndpoints.map((row) => [row, true])),
@@ -1674,9 +1701,14 @@ function runtimeChecks(baseline, current, blocks, reviews, supplied) {
   }
   for (const entry of newSensitiveEndpoints)
     reviews.push({ code: 'new-sensitive-endpoint', ...entry });
-  if (!proposedEndpoints.length)
+  if (!after.endpoints?.length)
     blocks.push({ code: 'missing-endpoint-inventory' });
-  else if (Object.keys(endpointChanges.removed).length)
+  else if (
+    current.diskEndpoints &&
+    !isDeepStrictEqual(unique(after.endpoints), unique(current.diskEndpoints))
+  )
+    blocks.push({ code: 'candidate-endpoint-inventory-mismatch' });
+  if (proposedEndpoints.length && Object.keys(endpointChanges.removed).length)
     reviews.push({
       code: 'removed-endpoint-contracts',
       count: Object.keys(endpointChanges.removed).length,
@@ -2102,11 +2134,20 @@ function candidateDependencies(packages, version, issues) {
   }
 }
 
-async function candidateFacts(path, baseline, root) {
+async function candidateFacts(path, baseline, root, evidence) {
   const directory = (await stat(path)).isDirectory() ? path : null;
-  const snapshot = directory
-    ? await optional(json(join(directory, 'precheck-snapshot.json')))
-    : await json(path);
+  const workspace =
+    directory &&
+    (await optional(stat(join(directory, worker, 'distribution.json'))))
+      ? directory
+      : undefined;
+  if (evidence && !directory)
+    throw new Error('An evidence file requires a candidate directory');
+  const snapshot = evidence
+    ? await json(evidence)
+    : directory
+      ? await optional(json(join(directory, 'precheck-snapshot.json')))
+      : await json(path);
   if (snapshot !== undefined) validateSnapshot(snapshot);
   if (snapshot?.reference !== undefined) validateSnapshot(snapshot.reference);
   const packages = directory ? await loadPackages(directory) : [];
@@ -2117,10 +2158,25 @@ async function candidateFacts(path, baseline, root) {
   const version =
     snapshot?.version ?? (versionsFound.length === 1 ? versionsFound[0] : null);
   const issues = [];
+  const diskEndpoints =
+    workspace && version
+      ? await collectPageEndpoints(
+          join(workspace, 'node_modules/.pnpm'),
+          version,
+        )
+      : undefined;
   const pluginIssues = [];
   const candidatePackages = directory ? manifests : (snapshot?.packages ?? []);
   const diskPatch = directory
-    ? await optional(readFile(join(directory, 'cordis.patch.yml'), 'utf8'))
+    ? await optional(
+        readFile(
+          join(directory, workspace ? webPatch : 'cordis.patch.yml'),
+          'utf8',
+        ),
+      )
+    : undefined;
+  const upgradePatch = workspace
+    ? yamlEntries(await readFile(join(workspace, upgradePatchPath), 'utf8'))
     : undefined;
   const patchSource = directory ? diskPatch : snapshot?.cordisPatch;
   const patchSha256 = patchSource ? sha256(patchSource) : null;
@@ -2152,10 +2208,11 @@ async function candidateFacts(path, baseline, root) {
   const composition = await composeProfiles(
     directory ? packages : candidatePackages.map((meta) => ({ meta })),
     patch,
-    root,
+    workspace ?? root,
     {
       webTemplateBundles: validWebTemplate(template) ? template : [],
       bundlePatches: directory ? undefined : snapshot?.bundlePatches,
+      ...(workspace && { useWorkspaceProfile: true }),
     },
   );
   for (const path of composition.missingBundles)
@@ -2233,10 +2290,12 @@ async function candidateFacts(path, baseline, root) {
   }
   return {
     version,
+    diskEndpoints,
     packages: candidatePackages,
     profiles: snapshot?.profiles ?? {},
     composed: composition.profiles,
     patch,
+    upgradePatch,
     patchEvidence,
     pluginIssues,
     issues,
@@ -2252,12 +2311,24 @@ async function candidateFacts(path, baseline, root) {
   };
 }
 
-export async function runPrecheck({ root = repo, candidate, out } = {}) {
+export async function runPrecheck({
+  root = repo,
+  candidate,
+  evidence,
+  out,
+} = {}) {
   if (candidate !== undefined && !candidate.trim())
     throw new Error('Candidate path is empty');
-  const baseline = await currentFacts(root);
+  if (evidence && !candidate)
+    throw new Error('An evidence file requires a candidate directory');
+  const baseline = await currentFacts(resolve(root));
   const current = candidate
-    ? await candidateFacts(candidate, baseline, root)
+    ? await candidateFacts(
+        resolve(candidate),
+        baseline,
+        resolve(root),
+        evidence,
+      )
     : baseline;
   const supplied = Boolean(candidate);
   const distributionBlocks = [...(current.issues ?? [])];
@@ -2370,14 +2441,18 @@ if (
   try {
     const { values } = parseArgs({
       options: {
+        baseline: { type: 'string' },
         candidate: { type: 'string' },
+        evidence: { type: 'string' },
         out: {
           type: 'string',
           default: join(repo, '.local/dsh-upgrade-precheck'),
         },
       },
     });
-    const reports = await runPrecheck(values);
+    if (values.baseline && !values.candidate)
+      throw new Error('A separate baseline requires a candidate');
+    const reports = await runPrecheck({ ...values, root: values.baseline });
     for (const [name, { status, findings, reviews }] of Object.entries(reports))
       console.log(
         `${name}.json ${status} (${findings.length} blocking, ${reviews.length} review)`,

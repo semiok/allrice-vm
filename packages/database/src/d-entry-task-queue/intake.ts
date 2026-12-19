@@ -563,10 +563,11 @@ export function createIntakeMethods(
         >`
           select id,state,(vm_id=${binding.vmId}
             and native_session_id=${binding.nativeSessionId} and login_session_id=${login}
-            and input - ${terminalTurnKey} - ${dispatchReplayedKey} - 'teamReturnDismissed'
+            and ((state='cancelled' and native_prompt_not_accepted and input='{}'::jsonb)
+              or input - ${terminalTurnKey} - ${dispatchReplayedKey} - 'teamReturnDismissed'
               - ${dEntryTaskModelSelectionKey} - ${dEntryAdmittedTeamIntentKey} - ${dEntryBuiltInDelegationKey} - ${dEntryDraftModelKey}
               - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey}
-              = ${tx.json(input.input)}::jsonb) is true as same_request
+              = ${tx.json(input.input)}::jsonb)) is true as same_request
           from allrice_d_entry_task_queue where person_id=${binding.personId}
             and organization_id=${binding.organizationId} and source='prompt'
             and request_id=${input.requestId}`;
@@ -1153,6 +1154,74 @@ export function createIntakeMethods(
         };
       };
       return signal ? readSnapshot(signal, receipt) : transaction(receipt);
+    },
+
+    /** Allow the same login to retire an exact request that has never joined
+     * the queue. The cancelled receipt fences any delayed POST, even on a
+     * different Worker. Existing tickets remain under their original owner. */
+    async retireUnrecordedPrompt(
+      context: RequestContext,
+      threadId: string,
+      originalRequestId: string,
+    ) {
+      const { actor, sessionId, organizationId, workspaceId } = context;
+      if (!sessionId || !workspaceId || actor.type !== 'user') return deny();
+      const thread = UuidSchema.parse(threadId);
+      const requestId = DEntryPromptRequestIdSchema.parse(originalRequestId);
+      await transaction(async (tx) => {
+        if (options.requireCutover) {
+          const { assertDEntryCutoverAdmission } =
+            await import('../d-entry-account-cutover.ts');
+          await assertDEntryCutoverAdmission(tx, 'account');
+        }
+        if (!(await readContentPrincipal(context, tx, true))?.writable)
+          return deny();
+        const [root] = await tx<
+          {
+            vm_id: string;
+            native_session_id: string;
+            employee_instance_id: string;
+          }[]
+        >`
+          select n.vm_id,n.native_session_id,n.employee_instance_id
+          from allrice_d_entry_employee_sessions n
+          join person_virtual_machines v on v.vm_id=n.vm_id
+            and v.person_id=n.person_id and v.organization_id=n.organization_id
+          join allrice_chat_sessions s on s.id=n.thread_id
+            and s.employee_instance_id=n.employee_instance_id
+          where n.thread_id=${thread} and n.organization_id=${organizationId}
+            and n.workspace_id=${workspaceId} and n.person_id=${actor.id}
+            and n.parent_native_session_id is null and v.disk_retained and v.phase<>'deleted'
+            and v.lease_owner is null and not ${accountBrandMediaRoot(tx)}
+          for share of v`;
+        if (
+          !root ||
+          !(
+            await tx`select 1 where ${authorizedQueueThread(tx, context, thread, true)}`
+          ).length
+        )
+          return deny();
+        await tx`insert into allrice_d_entry_task_quotas(person_id)
+          values (${actor.id}) on conflict (person_id) do nothing`;
+        if ((await lockQuota(tx, actor.id)) === null) return deny();
+        if (
+          (
+            await tx`select 1 from allrice_d_entry_task_queue
+          where person_id=${actor.id} and organization_id=${organizationId}
+            and source='prompt' and request_id=${requestId}`
+          ).length
+        )
+          return;
+        const position = await allocateQuotaPosition(tx, actor.id);
+        if (position === null) return deny();
+        await tx`insert into allrice_d_entry_task_queue
+          (person_id,position,dispatch_position,organization_id,workspace_id,employee_instance_id,
+           thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state,native_prompt_not_accepted)
+          values (${actor.id},${position},${position},${organizationId},${workspaceId},
+            ${root.employee_instance_id},${thread},${root.vm_id},${root.native_session_id},
+            'prompt',${requestId},${sessionId},'{}'::jsonb,'cancelled',true)
+          on conflict (person_id,organization_id,source,request_id) do nothing`;
+      });
     },
 
     /** Recover the original prompt receipt after losing the HTTP response.

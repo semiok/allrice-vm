@@ -10,7 +10,10 @@ const webRequire = createRequire(
   new URL('./apps/web/package.json', import.meta.url),
 );
 const nativeUiSources = Object.entries(dshClientSourceAliases).map(
-  ([find, entry]) => ({ find, replacement: webRequire.resolve(entry) }),
+  ([find, entry]) => ({
+    find: new RegExp(`^${find.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`),
+    replacement: webRequire.resolve(entry),
+  }),
 );
 
 export default defineConfig({

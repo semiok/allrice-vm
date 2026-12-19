@@ -64,7 +64,7 @@ WEB_LABEL=ai.bplabs.allrice40-dev-web; WORKER_LABEL=ai.bplabs.allrice40-dev-work
 WEB_PLIST="$HOME/Library/LaunchAgents/$WEB_LABEL.plist"
 WORKER_PLIST="$HOME/Library/LaunchAgents/$WORKER_LABEL.plist"
 DEPLOY_COMMAND='~/allrice40-dev/bin/deploy-dev'
-RECOVERY_HINT="Keep $INFLIGHT and $DISABLED for --recover. See docs/runbooks/m1-database.md for pre-migration snapshot recovery."
+RECOVERY_HINT="Restore the pre-migration snapshot per docs/runbooks/m1-database.md or fix forward. Keep $INFLIGHT and $DISABLED for --recover."
 
 release_node_bin() { "$M1_PY" "$M1_TOOLS/service_target.py" release-node-bin "$1"; }
 

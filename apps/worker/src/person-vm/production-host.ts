@@ -331,6 +331,7 @@ export function createProductionPersonVmHost(input: {
   workerUpgradeActive?(): boolean;
   account?: {
     accountWebSearchEnabled?(): boolean;
+    finalizedJournalHighWater?: number;
     waitForStartupMemory?: VmStartupMemoryWait;
     prepareGuestModelAdapter: Parameters<
       typeof createProductionStageAAccountControl
@@ -887,7 +888,11 @@ export function createProductionPersonVmHost(input: {
             commitRunning: assertCurrent,
           };
         },
-        accountDatabase && { lane: 'account', database: accountDatabase },
+        accountDatabase && {
+          lane: 'account',
+          database: accountDatabase,
+          finalizedJournalHighWater: input.account?.finalizedJournalHighWater,
+        },
       );
       await primeWorkerEmployeeWebRelease(
         lifetime,
