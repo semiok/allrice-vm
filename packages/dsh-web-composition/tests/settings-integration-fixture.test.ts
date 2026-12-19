@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
+import type * as Slots from '@deepseek-ai/dsh-client-ui-slots';
 import {
   type SlotCore,
   type LiveCompositionNode,
@@ -13,7 +14,7 @@ import { nativeClientModule } from './native-client-module.mjs';
 
 const slotsClient = nativeClientModule(
   '@deepseek-ai/dsh-client-ui-slots',
-) as typeof import('@deepseek-ai/dsh-client-ui-slots');
+) as typeof Slots;
 
 interface Recorder {
   markStage(name: string): void;

@@ -137,9 +137,12 @@ export function observeNativePrompts(
             previous?.turn === turn && previous.pending ? null : message.id,
         });
       }
-      for (const observer of matches(agent, message)) {
-        if (observer.itemId !== message.id || observer.turn !== undefined)
-          continue;
+      const claiming = [...matches(agent, message)].filter(
+        (observer) =>
+          observer.itemId === message.id && observer.turn === undefined,
+      );
+      if (claiming.length === 1) claiming[0].selectModel?.(agent);
+      for (const observer of claiming) {
         observer.turn = turn;
         if (capture?.())
           observer.contentDigest = adoptedInput(message)?.digest ?? null;
@@ -442,7 +445,7 @@ export function observeNativePrompts(
     attempt.memoryWriteText = memoryWriteText;
     return { human: attempt.human, proofState: 'adopted' };
   }
-  const read = (value, request) => {
+  const read = (value, request, selectModel) => {
     const notFound = () => new globalThis.Response(null, { status: 404 });
     if (
       typeof value?.id !== 'string' ||
@@ -531,6 +534,7 @@ export function observeNativePrompts(
           id,
           key,
           existing,
+          selectModel,
           allowPreStepCompaction: value.allowPreStepCompaction === true,
           handlerRecords: 0,
           registryResult: false,
