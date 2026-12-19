@@ -529,10 +529,16 @@ it.skipIf(!cli).each([
           signal,
         );
       } catch (cause) {
-        if (signal.aborted && stage)
-          throw Error('Missing Schedule fixture receipt for ' + stage, {
-            cause,
-          });
+        if (stage) {
+          const timeline = await readFile(
+            join(roots.at(-1)!, 'dsh/native-web/fixture-schedule-events.jsonl'),
+            'utf8',
+          ).catch(() => '');
+          throw Error(
+            'Missing Schedule fixture receipt for ' + stage + '\n' + timeline,
+            { cause },
+          );
+        }
         throw cause;
       }
     };
@@ -731,7 +737,14 @@ it.skipIf(!cli).each([
                     signal,
                   );
                   if (observation?.recipient !== wanted.recipient)
-                    throw Error('The scheduled attempt is not observable yet');
+                    throw Error(
+                      'The scheduled attempt is not observable yet: ' +
+                        JSON.stringify({
+                          attempt: !!observation,
+                          turn: observation?.turn,
+                          scheduled: observation?.scheduled?.length,
+                        }),
+                    );
                   return observation;
                 },
                 { interval: 40, timeout: 1500 },
@@ -980,11 +993,21 @@ it.skipIf(!cli).each([
             accountHost: true,
             nativeMemoryEnabled: true,
           }),
+          onScheduleDiagnostic: (warning) => console.warn(warning),
           nativeToolEvidenceProbe: `
+          import { appendFileSync } from 'node:fs';
           import { writeFile } from 'node:fs/promises';
           import { withNativeToolEvidence, withNativeMemoryToolPublication } from './owner.mjs';
           export const inject = ['tools'];
           export function apply(ctx) {
+            ctx.on('session/event', (_session, event) => {
+              if (event.type !== 'turn/end' && event.type !== 'user/message') return;
+              const receipt = event.type === 'turn/end'
+                ? { turn: event.data.turn, reason: event.data.reason }
+                : { input: event.data.source.kind };
+              appendFileSync(new URL('./fixture-schedule-events.jsonl', import.meta.url),
+                JSON.stringify(receipt) + '\\n');
+            }, { global: true });
             ctx.tools.register(withNativeToolEvidence({
               name: 'fixture_tool_evidence',
               description: 'Record an isolated handler invocation.',
