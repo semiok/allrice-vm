@@ -11505,24 +11505,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               previousLocaleRevision,
             ),
           );
-          expect(calls).toEqual(
+          expect(
+            calls.filter(({ wireOk }) => wireOk).map(({ method }) => method),
+          ).toEqual(
             expect.arrayContaining([
-              expect.objectContaining({
-                method: 'session/create',
-                wireOk: true,
-              }),
-              expect.objectContaining({
-                method: 'commands/list',
-                wireOk: true,
-              }),
-              expect.objectContaining({
-                method: 'schedule/list',
-                wireOk: true,
-              }),
-              expect.objectContaining({
-                method: 'settings/mutate',
-                wireOk: true,
-              }),
+              'session/create',
+              'commands/list',
+              'schedule/catalog',
+              'settings/mutate',
             ]),
           );
           const appearanceLogin = await createSession(viewerId);

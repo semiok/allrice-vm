@@ -164,7 +164,6 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
             round: liveGoal.roundsStarted,
           }
         : { kind };
-    let writeProof: AccountScheduleWrite;
     let discarded = 0;
     installAccountEmployeeToolGuard(ctx, {
       admitted: () => admitted,
@@ -255,7 +254,7 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
         arguments: argumentsJson,
       }),
     );
-    writeProof = {
+    const writeProof: AccountScheduleWrite = {
       source: {
         ...inputSource,
         ...(inputSource.kind === 'goal' && { turn: 1, turnStart }),
