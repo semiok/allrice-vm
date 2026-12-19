@@ -700,7 +700,7 @@ it('escalates a natural family join and retains failed descendant teardown after
   const joining = gate();
   const joined = gate();
   const f = await fixture();
-  const waitForTreeWork = vi.fn(async (_root: Agent) => {});
+  const waitForTreeWork = vi.fn<(root: Agent) => Promise<void>>(async () => {});
   waitForTreeWork.mockImplementationOnce(async (root: Agent) => {
     expect(root).toBe(f.agent);
     joining.open();
@@ -801,7 +801,7 @@ it('joins the selected child tree and leaves the original parent open for later 
   const entered = gate();
   const released = gate();
   const f = await fixture();
-  const waitForTreeWork = vi.fn(async (_root: Agent) => {});
+  const waitForTreeWork = vi.fn<(root: Agent) => Promise<void>>(async () => {});
   f.ctx.provide('subagents', {
     rootOf: () => f.agent,
     waitForTreeWork,

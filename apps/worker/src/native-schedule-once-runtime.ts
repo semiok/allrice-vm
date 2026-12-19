@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import { access, stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
+import type * as Database from '@allrice/database';
 import type {
   NativeOnceClosedProof,
   NativeOnceSqlOptions,
@@ -219,7 +220,7 @@ async function productionDatabase(
     'dispatchNextNativeOnceOccurrence',
   ];
   assertDatabaseApis(module, required);
-  const db = module as typeof import('@allrice/database');
+  const db = module as typeof Database;
   return {
     ...db,
     createNativeOnceSqlStore(options) {

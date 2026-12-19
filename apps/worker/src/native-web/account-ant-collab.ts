@@ -95,12 +95,6 @@ type TeamRelay = {
 };
 
 const defaultPreference = Object.freeze({ enabled: false, revision: 0 });
-const operationNames = [
-  'createTask',
-  'getTask',
-  'listTasks',
-  'updateTask',
-] as const;
 const toolNames = [
   'spawn_teammate',
   'send_message',
@@ -364,7 +358,7 @@ function attachAntTools(
   }
   const access: Pick<
     TeamService,
-    'isEnabled' | (typeof operationNames)[number]
+    'isEnabled' | 'createTask' | 'getTask' | 'listTasks' | 'updateTask'
   > = {
     isEnabled(agent) {
       return Boolean(observeInstall(agent) && team.isEnabled(agent));

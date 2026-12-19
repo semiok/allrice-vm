@@ -394,12 +394,10 @@ it('reads a real ScheduleService.catalog with zero Agent/model work and closes t
     },
   });
   const nativeEntry = entries[1]!;
-  const {
-    target: _,
-    involvedSessionIds: _sessions,
-    status: _status,
-    ...record
-  } = nativeEntry;
+  const { target, involvedSessionIds, status, ...record } = nativeEntry;
+  expect(target).toEqual({ kind: 'session', sessionId });
+  expect(involvedSessionIds).toEqual([sessionId]);
+  expect(status).toBe('active');
   const codec = createNativeScheduleV2Codec({
     scheduleDomain: modules.schedule.scheduleDomain,
     StorageError,

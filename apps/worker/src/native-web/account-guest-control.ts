@@ -496,7 +496,7 @@ export async function apply(ctx: Context, config: Configuration) {
   const nativeRequire = createRequire(config.cliPath);
   const { Context: NativeContext } = (await import(
     pathToFileURL(nativeRequire.resolve('@deepseek-ai/cordis')).href
-  )) as Pick<typeof import('@deepseek-ai/cordis'), 'Context'>;
+  )) as { Context: typeof Context };
   const nativeRoot = ctx[NativeContext.root];
   const attachments = ctx.attachments as AccountAttachmentStore;
   if (

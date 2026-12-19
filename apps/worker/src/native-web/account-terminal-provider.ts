@@ -163,7 +163,7 @@ export async function apply(ctx: Context, config: { cliPath: string }) {
   const cli = createRequire(config.cliPath);
   const { Context: NativeContext } = (await import(
     pathToFileURL(cli.resolve('@deepseek-ai/cordis')).href
-  )) as Pick<typeof import('@deepseek-ai/cordis'), 'Context'>;
+  )) as { Context: typeof Context };
   const root = ctx[NativeContext.root];
   const base = createRequire(cli.resolve('@deepseek-ai/dsh-base/package.json'));
   const { LocalSubprocessRuntime } = (await import(

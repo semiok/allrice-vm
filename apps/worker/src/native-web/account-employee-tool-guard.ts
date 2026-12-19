@@ -889,12 +889,7 @@ export function installAccountEmployeeToolGuard(
         ))
       )
         return ctx.systemPrompt.assemble(context);
-      const {
-        turn,
-        automated,
-        aiRoot,
-        human: humanTools,
-      } = toolVisibility(agent);
+      const { automated, aiRoot, human: humanTools } = toolVisibility(agent);
       const special = automated || aiRoot;
       const teamReturn = !special && initialReturn;
       const active = signal ?? options.lifetime;

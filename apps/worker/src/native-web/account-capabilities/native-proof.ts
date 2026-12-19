@@ -898,9 +898,8 @@ async function observeColdInbox(
 ) {
   const stop = new AbortController();
   const active = AbortSignal.any([signal, stop.signal]);
-  const projection = controller
-    .observeProjections({ sessionId }, active)
-    [Symbol.asyncIterator]();
+  const observations = controller.observeProjections({ sessionId }, active);
+  const projection = observations[Symbol.asyncIterator]();
   let changed = false;
   let update: Promise<unknown> | undefined;
   let view: Awaited<ReturnType<typeof controller.projections>> | undefined;

@@ -29,7 +29,7 @@ function load(file, modules) {
     { filename: file },
   );
   if (!factory)
-    throw new Error(`Native client artifact did not register: ${name}`);
+    throw new Error(`Native client artifact did not register: ${file}`);
   const require = createRequire(file);
   const value = factory((specifier) =>
     /^@deepseek-ai\/dsh-.*\/client$/.test(specifier)
