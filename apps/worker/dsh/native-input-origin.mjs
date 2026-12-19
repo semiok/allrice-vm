@@ -391,7 +391,6 @@ export async function readSkillInputAdmission(
 ) {
   if (
     !session ||
-    !isNativeOrdinaryRoot(session.header) ||
     request.purpose === 'session-title' ||
     delegations.toolTurn(session.id) === 'human'
   )
@@ -413,6 +412,18 @@ export async function readSkillInputAdmission(
     origin.delegated &&
     origin.prompts.length === origin.inherited.length &&
     (origin.teamRelay || !!origin.subagentGrantEpoch);
+  // A child can still finish an admitted turn after the parent's principal
+  // scope closes. Carry only its exact relay; protected Skill history still
+  // requires a current grant, and the Host reauthorizes the model request.
+  if (
+    !isNativeOrdinaryRoot(session.header) &&
+    (session.header.origin !== 'subagent' ||
+      !inheritedRelay ||
+      !origin.subagentGrantEpoch ||
+      session.header.parentSession !== origin.rootSessionId ||
+      delegations.root(session)?.id !== origin.rootSessionId)
+  )
+    return;
   if (!origin.goal && !origin.scheduled && !inheritedRelay) return;
   const ids = new Set([
     ...(origin.goal ? [origin.goal.messageId] : []),

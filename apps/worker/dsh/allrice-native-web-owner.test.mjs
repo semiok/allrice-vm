@@ -459,13 +459,16 @@ it('uses the native title source sequence after a later turn has started', () =>
   });
 });
 
-it.each(['schedule', 'subagent-settled'])(
+it.each(['schedule', 'subagent-settled', 'agent-message'])(
   'binds a %s Skill history exception to the adopted message and bytes',
   async (kind) => {
+    const delegated = kind === 'agent-message';
     const source =
       kind === 'schedule'
         ? { kind }
-        : { kind, form: 'notice', senderSessionId: 'child' };
+        : delegated
+          ? { kind, form: 'relay', senderSessionId: promptRoot.id }
+          : { kind, form: 'notice', senderSessionId: 'child' };
     const content = [
       {
         type: 'text',
@@ -490,6 +493,10 @@ it.each(['schedule', 'subagent-settled'])(
     ].map((event, seq) => ({ ...event, seq }));
     const session = {
       ...promptRoot,
+      ...(delegated && {
+        id: 'child',
+        header: { origin: 'subagent', parentSession: promptRoot.id },
+      }),
       seq: events.length,
       snapshotEvents: () => events,
     };
@@ -511,8 +518,9 @@ it.each(['schedule', 'subagent-settled'])(
       1,
     );
     let epoch = 'live-subagent-epoch';
+    let rootActive = true;
     const delegations = {
-      root: () => session,
+      root: () => (rootActive ? promptRoot : null),
       turn: () => 2,
       toolTurn: () => (kind === 'schedule' ? 'schedule' : 'other'),
       claimed: (_session, message, turn) =>
@@ -537,8 +545,11 @@ it.each(['schedule', 'subagent-settled'])(
       turn: 2,
       independentOfHuman: true,
     });
-    if (kind === 'subagent-settled') {
+    if (kind !== 'schedule') {
       epoch = undefined;
+      expect(await read()).toBeUndefined();
+      epoch = 'live-subagent-epoch';
+      rootActive = false;
       expect(await read()).toBeUndefined();
     }
   },
