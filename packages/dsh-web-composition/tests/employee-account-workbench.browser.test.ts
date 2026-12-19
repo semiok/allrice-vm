@@ -4436,6 +4436,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 }
                 const receiptThreadId = url.searchParams.get('threadId');
                 const receiptRequestId = url.searchParams.get('requestId');
+                if (request.method === 'POST') {
+                  expect(url.searchParams.get('action')).toBe(
+                    'retire-unrecorded',
+                  );
+                  await taskQueue.retireUnrecordedPrompt(
+                    context,
+                    z.uuid().parse(receiptThreadId),
+                    z.string().min(1).parse(receiptRequestId),
+                  );
+                }
                 if (receiptThreadId && receiptRequestId)
                   return send(
                     JSON.stringify({
@@ -11156,55 +11166,79 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
           // The mounted blank Session exposes the same exact retirement as
           // the local draft. Lose the first write before Worker admission.
+          const beforeUnrecorded = page.url();
+          const unrecordedStarted = Promise.withResolvers<string>();
           let unrecordedRequest: string | undefined;
+          let canReadRetirement = false;
           const unrecorded = async (route: Route) => {
             const data = route.request().postDataJSON();
-            if (data?.endpoint !== 'session/prompt' || data.promptReceipt)
-              return route.fallback();
+            if (data?.endpoint !== 'session/prompt') return route.fallback();
             const { request } = JSON.parse(data.envelope).payload.args;
             if (request.sessionId !== blank.nativeSessionId)
               return route.fallback();
-            unrecordedRequest = request.requestId;
+            if (data.promptReceipt) {
+              expect(request.requestId).toBe(unrecordedRequest);
+              if (canReadRetirement) return route.fallback();
+            } else {
+              expect(unrecordedRequest).toBeUndefined();
+              unrecordedRequest = z.string().min(1).parse(request.requestId);
+              unrecordedStarted.resolve(unrecordedRequest);
+            }
             await route.fulfill({ status: 503 });
           };
           await page.route(teamRpcUrl, unrecorded);
           try {
+            const blankQueue = page.waitForResponse((reply) => {
+              const url = new URL(reply.url());
+              return (
+                url.pathname === '/api/v1/me/native-task-queue' &&
+                url.searchParams.get('threadId') === blank.threadId &&
+                !url.searchParams.has('requestId') &&
+                reply.status() === 200
+              );
+            });
             await navigateTo(blankUrl.href);
             await waitForFocusedRoot(blank);
+            await (await blankQueue).finished();
             await editor(blank).fill('撤销这条还未受理的首问。');
             await page
               .getByRole('button', { name: '发送消息', exact: true })
               .click();
+            const requestId = await waitForAccountFixture(
+              'unrecorded native first prompt',
+              unrecordedStarted.promise,
+            );
             const retire = page
               .locator('[data-allrice-first-prompt="checking"]')
               .getByRole('button', { name: '撤销尚未受理的提交', exact: true });
-            await retire.waitFor();
-            expect(unrecordedRequest).toEqual(expect.any(String));
+            await retire.waitFor({ timeout: 12_000 });
             expect(
-              await db`select id from allrice_d_entry_task_queue where request_id=${unrecordedRequest!}`,
+              await db`select id from allrice_d_entry_task_queue where request_id=${requestId}`,
             ).toEqual([]);
             const retired = page.waitForResponse((reply) => {
               const query = new URL(reply.url());
               return (
                 query.pathname === '/api/v1/me/native-task-queue' &&
                 query.searchParams.get('action') === 'retire-unrecorded' &&
-                query.searchParams.get('requestId') === unrecordedRequest &&
+                query.searchParams.get('requestId') === requestId &&
                 reply.request().method() === 'POST'
               );
             });
             await retire.click();
             expect((await retired).status()).toBe(200);
+            canReadRetirement = true;
             await retire.waitFor({ state: 'hidden' });
             expect(
-              await db`select state, native_prompt_not_accepted from allrice_d_entry_task_queue where request_id=${unrecordedRequest!}`,
+              await db`select state, native_prompt_not_accepted from allrice_d_entry_task_queue where request_id=${requestId}`,
             ).toEqual([
               { state: 'cancelled', native_prompt_not_accepted: true },
             ]);
-            expect(await editor(blank).isEditable()).toBe(true);
+            await expect.poll(() => editor(blank).isEditable()).toBe(true);
           } finally {
             await page.unroute(teamRpcUrl, unrecorded);
           }
-          await backToSaved();
+          await navigateTo(beforeUnrecorded);
+          await waitForFocusedRoot(created);
 
           const rejectedQuestion = '请保留这条明确未接收的首问。';
           let rejectedRequestId: string | undefined;
