@@ -136,6 +136,8 @@ async function isolatedCli(
     ),
   );
   dependencies.add('@deepseek-ai/dsh-llm');
+  // The built Account owner imports ToolStep from the public tools pipeline.
+  dependencies.add('@deepseek-ai/dsh-tools');
   // The flattened Guest runtime exposes this public package to its CLI.
   if (goalEnabled) dependencies.add('@deepseek-ai/dsh-scope');
   for (const dependency of dependencies) {
