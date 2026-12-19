@@ -35,6 +35,7 @@ const guestInputs = [
   'host/settings-models.mjs',
   'host/settings-account.mjs',
   'host/plugin-manager.mjs',
+  'host/employee-agent-presets.mjs',
   'host/readonly-goal.mjs',
 ];
 const diagnostics = [
