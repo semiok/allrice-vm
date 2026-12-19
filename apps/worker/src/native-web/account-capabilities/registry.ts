@@ -9,7 +9,7 @@ import type { GenerateOptions, HarnessError } from '@deepseek-ai/dsh-llm';
 import type * as NativeScope from '@deepseek-ai/dsh-scope';
 import type { ShellExecutor } from '@deepseek-ai/dsh-shell';
 import type { renderSkillContent } from '@deepseek-ai/dsh-skill';
-import type { ToolDefinition } from '@deepseek-ai/dsh-tools';
+import type { ToolArgsError, ToolDefinition } from '@deepseek-ai/dsh-tools';
 import { DEntryDelegationToolName } from '../account-delegation-wire.js';
 import type { NativeWebModelAdapter } from '../launch.js';
 import {
@@ -140,6 +140,7 @@ export function accountEmployeePresetTools(
 export type AccountEmployeeToolModules = {
   shell: ShellExecutorClass;
   HarnessError: typeof HarnessError;
+  ToolArgsError: typeof ToolArgsError;
   renderSkillContent: typeof renderSkillContent;
   scheduleList: ScheduleListFormat;
   delegationDepthOf(agent: Agent): number;
@@ -179,12 +180,12 @@ export async function loadAccountEmployeeToolModules(
   const skillRequire = createRequire(
     webRequire.resolve('@deepseek-ai/dsh-tool-skill'),
   );
-  const toolRequire = createRequire(
-    skillRequire.resolve('@deepseek-ai/dsh-tools'),
-  );
+  const toolModule = skillRequire.resolve('@deepseek-ai/dsh-tools');
+  const toolRequire = createRequire(toolModule);
   const [
     { delegationDepthOf },
     { HarnessError },
+    { ToolArgsError },
     { renderSkillContent },
     scheduleList,
   ] = await Promise.all([
@@ -194,6 +195,9 @@ export async function loadAccountEmployeeToolModules(
     import(
       pathToFileURL(toolRequire.resolve('@deepseek-ai/dsh-llm')).href
     ) as Promise<Pick<AccountEmployeeToolModules, 'HarnessError'>>,
+    import(pathToFileURL(toolModule).href) as Promise<
+      Pick<AccountEmployeeToolModules, 'ToolArgsError'>
+    >,
     import(
       pathToFileURL(skillRequire.resolve('@deepseek-ai/dsh-skill')).href
     ) as Promise<Pick<AccountEmployeeToolModules, 'renderSkillContent'>>,
@@ -204,6 +208,7 @@ export async function loadAccountEmployeeToolModules(
   if (
     typeof delegationDepthOf !== 'function' ||
     typeof HarnessError !== 'function' ||
+    typeof ToolArgsError !== 'function' ||
     typeof renderSkillContent !== 'function' ||
     typeof scheduleList.formatScheduleLocalTime !== 'function'
   )
@@ -213,6 +218,7 @@ export async function loadAccountEmployeeToolModules(
     tools,
     delegationDepthOf,
     HarnessError,
+    ToolArgsError,
     renderSkillContent,
     scheduleList,
   };

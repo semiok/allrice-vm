@@ -41,6 +41,7 @@ import type {} from '@deepseek-ai/dsh-goal';
 import type {} from '@deepseek-ai/dsh-subagent';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import type {
+  ToolArgsError,
   ToolDefinition,
   ToolDispatchExecution,
   ToolExecutionSuccess,
@@ -231,7 +232,8 @@ export function installAccountEmployeeToolGuard(
     current: AsyncLocalStorage<ShellAuthority>;
     lifetime: AbortSignal;
     skillLoads?: ReturnType<typeof installSkillLoadGuard>;
-    toolInputError?: typeof HarnessError;
+    shellInputError?: typeof HarnessError;
+    catalogInputError?: typeof ToolArgsError;
     writes?: AccountEmployeeWriteObservation;
     scheduleList?: ScheduleListFormat;
   } & AssemblyReads,
@@ -1815,7 +1817,7 @@ export function installAccountEmployeeToolGuard(
         const args = exec.arguments;
         if (
           shell &&
-          options.toolInputError &&
+          options.shellInputError &&
           args &&
           typeof args === 'object'
         ) {
@@ -1830,16 +1832,16 @@ export function installAccountEmployeeToolGuard(
               'sandboxMode',
               'stdoutMaxBytes',
             ].filter((field) => Object.hasOwn(args, field)),
-            options.toolInputError,
+            options.shellInputError,
           );
           if ('workdir' in args)
             normalizeShellWorkdir(
               binding.cwd,
               args.workdir,
-              options.toolInputError,
+              options.shellInputError,
             );
           if ('timeoutMs' in args)
-            assertShellTimeout(args.timeoutMs, options.toolInputError);
+            assertShellTimeout(args.timeoutMs, options.shellInputError);
         }
         if (
           subagent &&
@@ -1921,8 +1923,8 @@ export function installAccountEmployeeToolGuard(
             Object.keys(exec.arguments).length !== 0)
         ) {
           const message = 'list_agents accepts only an empty object';
-          throw options.toolInputError
-            ? new options.toolInputError(message, 'INVALID_ARGS')
+          throw options.catalogInputError
+            ? new options.catalogInputError([message])
             : Error(message);
         }
         if (isScheduleMutation(exec.name)) {
@@ -3295,7 +3297,8 @@ export async function installAccountEmployeeTools(
     lifetime: input.lifetime,
     writes: input.writes,
     skillLoads,
-    toolInputError: input.modules.HarnessError,
+    shellInputError: input.modules.HarnessError,
+    catalogInputError: input.modules.ToolArgsError,
     scheduleList: input.modules.scheduleList,
   });
   await ctx.plugin(
