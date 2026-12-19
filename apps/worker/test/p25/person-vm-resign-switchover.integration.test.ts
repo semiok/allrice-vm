@@ -211,11 +211,14 @@ async function sealBuild(
 }
 
 for (const lane of ['legacy', 'account'] as const) {
+  // The Account lane checks both encrypted disks and uses the real provider
+  // for each boot. Keep time for detach and resource cleanup after the rehearsal.
+  const rehearsalTimeoutMs = lane === 'account' ? 1_920_000 : 1_380_000;
   it.skipIf(!enabled)(
     'switches and rolls back the actual encrypted ' + lane + ' Person VM',
     {
       tags: ['platform:macos', 'manual:ALLRICE_MET309_EXT4_TOOLS', manual],
-      timeout: 1_410_000,
+      timeout: rehearsalTimeoutMs + (lane === 'account' ? 60_000 : 30_000),
     },
     async () => {
       const dbFixture = await createRuntimeFixtureDatabase({
@@ -241,7 +244,7 @@ for (const lane of ['legacy', 'account'] as const) {
         keys: new FilePersonVmKeyStore(keyRoot),
         capacityGiB,
       });
-      const signal = AbortSignal.timeout(1_380_000);
+      const signal = AbortSignal.timeout(rehearsalTimeoutMs);
       const debugfs = join(ext4Tools!, 'debugfs');
       const msb = join(nativeTools!, 'msb');
       const libkrunfw = join(nativeTools!, 'libkrunfw.5.dylib');
@@ -1209,6 +1212,9 @@ for (const lane of ['legacy', 'account'] as const) {
         expect(await inspectSeal()).toEqual(oldBytes);
         await bootAndRead(old);
         expect(await readBirth()).toEqual(storedBirth);
+        console.info(
+          'Verified the original, candidate and rolled-back Guest boots and retained data',
+        );
         {
           const beforeStop = await capture();
           const time = new Date(Date.now() - 60_000);
@@ -1610,6 +1616,9 @@ for (const lane of ['legacy', 'account'] as const) {
             await disks.verifyOffline(lateDisk, signal);
             await sql`update person_virtual_machines set disk_retained=false
               where vm_id=${lateVm} and phase='stopped'`;
+            console.info(
+              'Verified both account disks after partial and final publication failures',
+            );
           } finally {
             const cleanup = AbortSignal.timeout(30_000);
             try {
@@ -1642,6 +1651,9 @@ for (const lane of ['legacy', 'account'] as const) {
           await bootAndRead(next, 2);
           expect(await inspectSeal()).toEqual(beforeRefusal);
           expect(await readBirth()).toEqual(storedBirth);
+          console.info(
+            'Verified a new-generation boot and backup cleanup after journal high-water 2',
+          );
         }
       } finally {
         process.argv = originalArgv;

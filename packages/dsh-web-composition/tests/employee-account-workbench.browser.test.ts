@@ -11114,16 +11114,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               'in-flight Schedule edit',
               editStarted.promise,
             );
+            // Catalog reads cannot pass the write fence while the edit is
+            // pending. Deliver the revocation on the held edit's own reply.
             denyRefresh = true;
-            const deniedCatalog = page.waitForResponse(
+            const deniedEdit = page.waitForResponse(
               (reply) =>
                 reply.url() === teamRpcUrl &&
-                reply.request().postDataJSON()?.endpoint ===
-                  'schedule/catalog' &&
-                reply.status() === 403,
+                reply.request().postDataJSON()?.endpoint === 'schedule/edit',
             );
-            emitScheduleChange();
-            await deniedCatalog;
+            releaseEdit.resolve();
+            expect((await deniedEdit).status()).toBe(403);
             await automationPanel
               .getByRole('button', { name: taskA, exact: true })
               .waitFor({ state: 'detached' });
@@ -11138,13 +11138,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .locator('[data-session-schedule-mark]')
                 .count(),
             ).toBe(0);
-            const deniedEdit = page.waitForResponse(
-              (reply) =>
-                reply.url() === teamRpcUrl &&
-                reply.request().postDataJSON()?.endpoint === 'schedule/edit',
-            );
-            releaseEdit.resolve();
-            expect((await deniedEdit).status()).toBe(403);
             denyRefresh = false;
             emitScheduleChange();
             await automationPanel
