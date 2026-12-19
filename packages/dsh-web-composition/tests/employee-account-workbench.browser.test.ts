@@ -10914,7 +10914,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           }
 
           // Use a real tool result and Turn tail before testing catalog edits.
-          const turnRoot = directory.roots[0]!;
+          const turnRoot = pendingB;
           const turnTitle = '会话定时任务验收';
           expect(
             await guestRpc('session/prompt', {
@@ -10962,7 +10962,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             scheduledTasks = [nativeTask];
             emitScheduleChange();
             await expandComposerSidebar();
-            await clickSidebarSession(/产品策划.*个工作/, turnRoot.threadId);
+            await clickSidebarSession(/数据分析.*个工作/, turnRoot.threadId);
             await waitForFocusedRoot(turnRoot);
             const card = page
               .locator('[data-tool="schedule_create"]')

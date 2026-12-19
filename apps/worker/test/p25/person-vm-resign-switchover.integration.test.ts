@@ -1367,7 +1367,9 @@ for (const lane of ['legacy', 'account'] as const) {
             { executionGeneration: '4.0' },
           );
           const lateTarget = {
-            ...lateBinding,
+            vmId: lateBinding.vmId,
+            organizationId: lateBinding.organizationId,
+            personId: lateBinding.personId,
             workspaceId: late.workspace,
             threadId: lateThread.id,
             employeeInstanceId: lateEmployee.id,
