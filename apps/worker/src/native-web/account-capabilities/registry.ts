@@ -219,22 +219,19 @@ const computerUseTools = [
 ];
 
 export function createAccountEmployeeToolRegistry(ctx: Context) {
+  const withheldNames = [...computerUseTools, 'schedule_view', 'wait_agent'];
   function assertNoComputerUseTool() {
     if (computerUseTools.some((name) => ctx.tools.get(name)))
       throw Error(unavailable);
   }
   assertNoComputerUseTool();
   ctx.tools.guard(({ name }) =>
-    computerUseTools.includes(name) || name === 'schedule_view'
-      ? unavailable
-      : undefined,
+    withheldNames.includes(name) ? unavailable : undefined,
   );
   ctx.on(
     'agent/created',
     ({ agent }) => {
-      agent.ctx.tools.restrict({
-        deny: [...computerUseTools, 'schedule_view'],
-      });
+      agent.ctx.tools.restrict({ deny: withheldNames });
       return undefined;
     },
     { global: true },
@@ -279,20 +276,26 @@ export function createAccountEmployeeToolRegistry(ctx: Context) {
         names.some((name) => ctx.tools.get(name))
       )
         throw Error(unavailable);
+      const config =
+        pkg === '@deepseek-ai/dsh-tool-bash'
+          ? {
+              ...source?.config,
+              enableRunInBackground: false,
+              promoteOnTimeout: false,
+            }
+          : pkg === '@deepseek-ai/dsh-tool-web'
+            ? { ...source?.config, search: true, fetch: false }
+            : pkg === '@deepseek-ai/dsh-tool-subagent'
+              ? { provider: 'spawn', toolName: 'subagent', maxDepth: 1 }
+              : source?.config;
       await scope
         .plugin(
           plugin,
-          pkg === '@deepseek-ai/dsh-tool-bash'
-            ? {
-                ...source?.config,
-                enableRunInBackground: false,
-                promoteOnTimeout: false,
-              }
-            : pkg === '@deepseek-ai/dsh-tool-web'
-              ? { ...source?.config, search: true, fetch: false }
-              : pkg === '@deepseek-ai/dsh-tool-subagent'
-                ? { provider: 'spawn', toolName: 'subagent', maxDepth: 1 }
-                : source?.config,
+          // RC.4 honors the stock preset's interrupt: false. The account
+          // role already admits interrupt_agent through its direct-child gate.
+          pkg === '@deepseek-ai/dsh-tool-subagent-control'
+            ? { ...config, interrupt: true }
+            : config,
         )
         .await();
       for (const name of names) {

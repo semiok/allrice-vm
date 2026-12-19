@@ -1,6 +1,6 @@
 import { basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { build } from 'esbuild';
+import { build } from './esbuild-browser-fixture';
 import type { Page } from 'playwright-core';
 import { employeeWebKernelOptions } from '../build-web-entry.mjs';
 import { retainedBrandPublication } from './fixtures/retained-brand-publication';

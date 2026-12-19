@@ -11,8 +11,8 @@ const suite =
 
 suite('Platform tenant feedback', () => {
   it('reads the associated question and saves the follow-up with its reviewed version', async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const result = await build({
       stdin: {
         sourcefile: 'tenant-feedback-page.tsx',

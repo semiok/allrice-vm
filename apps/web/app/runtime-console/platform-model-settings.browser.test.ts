@@ -9,8 +9,8 @@ const suite =
     : describe.skip;
 suite('MET-163 platform model settings (synthetic HTTP)', () => {
   it('saves one platform image choice and displays unknown receipts without false zero usage', async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const built = await build({
       entryPoints: ['apps/web/test/met163-model-page.tsx'],
       bundle: true,

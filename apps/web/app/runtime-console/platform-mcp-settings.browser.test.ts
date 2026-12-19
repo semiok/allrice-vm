@@ -11,8 +11,8 @@ const suite =
 
 suite('Platform application configuration (synthetic HTTP)', () => {
   it('submits OAuth configuration, preserves the stored secret and reports revision conflicts', async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const built = await build({
       entryPoints: ['apps/web/test/platform-mcp-settings-page.tsx'],
       bundle: true,

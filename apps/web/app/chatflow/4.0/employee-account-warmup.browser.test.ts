@@ -35,8 +35,8 @@ function deferred() {
 
 suite('4.1 account entry cache warmup', () => {
   it('overlaps public downloads with navigation and consumes the HTTP cache in the admitted document', async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const { outputFiles }: { outputFiles: { path: string; text: string }[] } =
       await build({
         stdin: {

@@ -94,8 +94,8 @@ suite('MET-214 native subagent directory design', () => {
   let browser: Browser, server: Server, origin: string;
   const feed = new NativeSubagentFixtureFeed();
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     // Reuse the existing real page and transport fixture, not a mock component.
     const component = await build({
       entryPoints: ['apps/web/test/native-subagent-page.tsx'],

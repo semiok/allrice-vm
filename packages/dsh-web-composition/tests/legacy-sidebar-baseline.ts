@@ -4,7 +4,8 @@ import { existsSync } from 'node:fs';
 import { readFile, writeFile } from 'node:fs/promises';
 import { dirname, extname, join, relative, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { build, type Loader, type Plugin } from 'esbuild';
+import type { Loader, Plugin } from 'esbuild';
+import { build } from './esbuild-browser-fixture';
 import { createSidebarFixtureData } from './fixtures/sidebar-data.mjs';
 
 export const sidebarBaselineHead = 'd8f6ed3fa01bdd6e5d72e55702eb703e5e670d00';

@@ -113,8 +113,8 @@ suite('native child Stop request identity and truthful receipts', () => {
   const feed = new NativeSubagentFixtureFeed();
   const scenarios = new Map<string, Scenario>();
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const bundle = await build({
       entryPoints: ['apps/web/test/native-subagent-page.tsx'],
       bundle: true,

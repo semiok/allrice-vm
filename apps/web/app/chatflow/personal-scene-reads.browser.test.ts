@@ -125,8 +125,8 @@ suite(
         new EmployeeInstanceError('instance_archived'),
       );
       archivedFailure = json(await failure.json(), failure.status);
-      const require = createRequire(import.meta.url),
-        { build } = createRequire(require.resolve('tsx'))('esbuild');
+      const { build } =
+        await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
       const built = await build({
         entryPoints: ['apps/web/test/personal-scene-reads-page.tsx'],
         bundle: true,

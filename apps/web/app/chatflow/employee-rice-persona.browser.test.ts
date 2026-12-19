@@ -40,8 +40,8 @@ suite('U1 Rice full persona from the real employee entry', () => {
   let browser: Browser, server: Server, origin: string;
   const evidence = resolve('.local/met249-u1-rice-persona');
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const result = await build({
       entryPoints: ['apps/web/test/employee-rice-persona-page.tsx'],
       bundle: true,

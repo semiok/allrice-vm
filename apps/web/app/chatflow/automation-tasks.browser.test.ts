@@ -78,8 +78,8 @@ suite(
       javascript: Uint8Array,
       stylesheet: Uint8Array;
     beforeAll(async () => {
-      const require = createRequire(resolve(root, 'package.json'));
-      const { build } = createRequire(require.resolve('tsx'))('esbuild');
+      const { build } =
+        await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
       const output = await build({
         stdin: {
           contents: `

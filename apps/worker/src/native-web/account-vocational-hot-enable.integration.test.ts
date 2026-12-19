@@ -815,6 +815,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const teamOnThisTurn = teamEnabled && !turn.delegated;
             const names: string[] =
               body.tools?.map(({ name }: { name: string }) => name) ?? [];
+            expect(names).not.toContain('wait_agent');
             const staleListAgents = upgradeGrantTimeout && turn.frames === 2;
             const withoutSubagents = Boolean(turn.delegated || staleListAgents);
             expect(names.includes('subagent')).toBe(!withoutSubagents);

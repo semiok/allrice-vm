@@ -14,8 +14,8 @@ const suite =
 suite('MET247 native nested scrolling', () => {
   let browser: Browser, server: Server, origin: string;
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const result = await build({
       entryPoints: ['apps/web/test/native-scroll-chain-page.tsx'],
       bundle: true,

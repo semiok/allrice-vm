@@ -21,8 +21,8 @@ const suite =
     : describe.skip;
 suite('report-only historical repair view', () => {
   it('allows refresh, historical details and cancellation while refusing new repair controls', async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const built = await build({
       entryPoints: ['apps/web/test/platform-report-only-page.tsx'],
       bundle: true,
@@ -139,8 +139,8 @@ suite('report-only historical repair view', () => {
     }
   }, 15000);
   it('loads the actual combined console with current maintenance controls and read-only history, without writes', async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const built = await build({
       entryPoints: ['apps/web/test/technical-assistant-page.tsx'],
       bundle: true,

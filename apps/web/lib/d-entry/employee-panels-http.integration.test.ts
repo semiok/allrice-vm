@@ -2654,7 +2654,8 @@ suite(
         const input = uploadInput(p, '浏览器本人交付.txt');
         const original = await p.client.uploadDeliverable(input, signal());
         const require = createRequire(import.meta.url);
-        const { build } = createRequire(require.resolve('tsx'))('esbuild');
+        const { build } =
+          await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
         const output = await build({
           absWorkingDir: process.cwd(),
           entryPoints: [

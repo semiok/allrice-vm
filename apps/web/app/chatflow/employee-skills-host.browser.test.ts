@@ -62,8 +62,8 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
   let browser: Browser, server: Server, origin: string;
   const evidence = resolve('.local/met249-u1-skills-host');
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const browserOptions = {
       bundle: true,
       format: 'esm',

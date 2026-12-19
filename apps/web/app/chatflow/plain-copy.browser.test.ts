@@ -38,8 +38,8 @@ const banned = [
 suite('plain words in settings and automation for ordinary employees', () => {
   let browser: Browser, server: Server, origin: string;
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const result = await build({
       entryPoints: ['apps/web/test/plain-copy-page.tsx'],
       bundle: true,

@@ -8,8 +8,8 @@ const suite =
     : describe.skip;
 suite('Codex authorization UX', () => {
   it('keeps reauthorization secondary, shows compact codes, and handles clipboard denial', async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const built = await build({
       entryPoints: ['apps/web/test/codex-authorization-page.tsx'],
       bundle: true,

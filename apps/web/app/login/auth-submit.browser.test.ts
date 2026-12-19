@@ -25,8 +25,8 @@ suite('auth submission before and after hydration', () => {
   let server: Server, browser: Browser, origin: string;
   const submitted: { method: string; url: string; body: string }[] = [];
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const built = await build({
       absWorkingDir: process.cwd(),
       stdin: {
@@ -749,8 +749,8 @@ async function expectLoginFits(page: Page) {
 suite('login V1 layout, teams and failures in plain words', () => {
   let server: Server, browser: Browser, origin: string;
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const result = await build({
       entryPoints: ['apps/web/test/login-page.tsx'],
       bundle: true,

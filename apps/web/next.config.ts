@@ -1,6 +1,16 @@
 import type { NextConfig } from 'next';
 import { PHASE_PRODUCTION_BUILD } from 'next/constants.js';
 
+// RC.4 publishes the React controls at these client source entries.
+export const dshClientSourceAliases = {
+  '@deepseek-ai/dsh-client-ui-primitives':
+    '@deepseek-ai/dsh-client-ui-primitives/src/client/index.ts',
+  '@deepseek-ai/dsh-client-ui-primitives/client':
+    '@deepseek-ai/dsh-client-ui-primitives/src/client/index.ts',
+  '@deepseek-ai/dsh-client-ui-dockkit':
+    '@deepseek-ai/dsh-client-ui-dockkit/src/client/index.ts',
+};
+
 const nextConfig: NextConfig = {
   poweredByHeader: false,
   compress: true,
@@ -13,14 +23,7 @@ const nextConfig: NextConfig = {
   // these public React exports from the upstream client source entries,
   // the same resolution upstream uses for Node-based consumers.
   turbopack: {
-    resolveAlias: {
-      '@deepseek-ai/dsh-client-ui-primitives':
-        '@deepseek-ai/dsh-client-ui-primitives/src/client/index.ts',
-      '@deepseek-ai/dsh-client-ui-primitives/client':
-        '@deepseek-ai/dsh-client-ui-primitives/src/client/index.ts',
-      '@deepseek-ai/dsh-client-ui-dockkit':
-        '@deepseek-ai/dsh-client-ui-dockkit/src/client/index.ts',
-    },
+    resolveAlias: dshClientSourceAliases,
   },
   transpilePackages: [
     '@deepseek-ai/dsh-client-ui-primitives',

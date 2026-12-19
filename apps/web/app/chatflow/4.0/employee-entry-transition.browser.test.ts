@@ -98,8 +98,8 @@ suite('4.1 single-document workbench entry', () => {
   let entryStyles: string;
 
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const {
       outputFiles,
     }: {

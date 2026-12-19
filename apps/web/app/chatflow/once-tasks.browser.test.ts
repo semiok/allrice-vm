@@ -236,8 +236,8 @@ suite('once task header: scoped UI with synthetic HTTP', () => {
   let stylesheet: Uint8Array;
 
   beforeAll(async () => {
-    const require = createRequire(resolve(dependencyRoot, 'package.json'));
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const result = await build({
       stdin: {
         contents: `

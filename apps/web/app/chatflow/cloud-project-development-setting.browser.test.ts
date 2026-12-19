@@ -53,8 +53,8 @@ const screenshots = resolve('.local/feedback/met223-cloud-project-settings');
 suite('account cloud project development in work settings', () => {
   let browser: Browser, server: Server, origin: string;
   beforeAll(async () => {
-    const require = createRequire(import.meta.url);
-    const { build } = createRequire(require.resolve('tsx'))('esbuild');
+    const { build } =
+      await import('../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture');
     const result = await build({
       stdin: {
         contents: `import React,{useState} from 'react';
