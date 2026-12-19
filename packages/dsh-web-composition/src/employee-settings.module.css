@@ -62,7 +62,6 @@
   grid-template-columns: auto minmax(0, 1fr) auto;
   grid-template-rows: auto minmax(0, 1fr);
   grid-template-areas: 'title nav header' 'options options options';
-  align-items: center;
   inline-size: min(640px, calc(100% - 2 * var(--settings-gutter)));
   max-inline-size: none;
   block-size: auto;
@@ -79,11 +78,17 @@
 }
 
 .workbenchAppearance :global([data-shortcut-modal='settings'] > nav) {
+  grid-area: nav;
   justify-self: start;
+  align-self: center;
+  position: relative;
+  z-index: 1;
   padding: var(--ar-space-5) 0 var(--ar-space-4);
 }
 
 .workbenchAppearance :global([data-shortcut-modal='settings'] > :first-child) {
+  grid-area: title;
+  align-self: center;
   padding: var(--ar-space-5) var(--ar-space-10) var(--ar-space-4)
     var(--settings-gutter);
   font: var(--ar-font-title);
@@ -123,6 +128,8 @@
 }
 
 .workbenchAppearance :global([data-shortcut-modal='settings'] > nav + div) {
+  grid-area: header;
+  align-self: center;
   align-items: center;
   block-size: auto;
   padding: var(--ar-space-5) var(--settings-gutter) var(--ar-space-4)
@@ -136,7 +143,9 @@
 }
 
 .workbenchAppearance :global([data-shortcut-modal='settings'] > :last-child) {
+  grid-area: options;
   align-self: stretch;
+  min-block-size: 0;
   padding: 0 var(--settings-gutter) var(--settings-gutter);
 }
 
