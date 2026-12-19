@@ -24,6 +24,7 @@ import TypertRegistry from '@deepseek-ai/dsh-typert-registry';
 import { GatewayLlmAdapter } from '@allrice/model-gateway';
 import SessionData from '@deepseek-ai/dsh-session-data-persisted';
 import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
+import { SessionQueryError } from '@deepseek-ai/dsh-session-query';
 import SkillRegistry from '@deepseek-ai/dsh-skill';
 import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import ToolRuntime, { type ToolExecutionInput } from '@deepseek-ai/dsh-tools';
@@ -497,7 +498,7 @@ it.each([false, true])(
       const response = guarded(agent, selection, assertLogin, append);
       const observed = shutdown
         ? expect(response).rejects.toBeDefined()
-        : expect(response).rejects.toBe(expired);
+        : expect(response).rejects.toMatchObject({ errors: [expired] });
       const secondWrite = vi.fn(async () => {});
       await expect(
         guarded(agent, selection, assertLogin, secondWrite),
@@ -2770,14 +2771,19 @@ it('batches read-delegation-results over one reverse read-sessions call, rejects
           },
         },
       },
-      sessionController: {
-        async inspect(id: SessionId) {
-          if (id === missingSession) {
-            const err = Error('Missing session');
-            err.name = 'ApiSessionNotFound';
-            throw err;
-          }
-          return log(sampleEvents);
+      sessionQuery: {
+        async observeSession(id: SessionId) {
+          if (id === missingSession)
+            throw new SessionQueryError(
+              'Missing session',
+              'SESSION_QUERY_SESSION_NOT_FOUND',
+            );
+          expect(id).toBe(allowedSession);
+          return {
+            ...log(sampleEvents),
+            header: { id },
+            [Symbol.dispose]() {},
+          };
         },
       },
       shellEnv: { collect: () => ({}) },

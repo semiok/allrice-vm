@@ -246,6 +246,14 @@ function matches(expected: string, supplied: string | null) {
   );
 }
 
+function nativeSessionNotFound(error: unknown) {
+  return (
+    error instanceof Error &&
+    (error.name === 'ApiSessionNotFound' ||
+      ('code' in error && error.code === 'SESSION_QUERY_SESSION_NOT_FOUND'))
+  );
+}
+
 class AccountModelWriteExpired extends AccountModelSelectionError {
   constructor() {
     super('timeout');
@@ -1818,7 +1826,7 @@ export async function apply(ctx: Context, config: Configuration) {
               return { ok: true, result };
             } catch (error) {
               signal.throwIfAborted();
-              if (error instanceof Error && error.name === 'ApiSessionNotFound')
+              if (nativeSessionNotFound(error))
                 return { ok: false, error: 'session/not-found' };
               return { ok: false, error: 'unavailable' };
             }
@@ -2453,7 +2461,7 @@ export async function apply(ctx: Context, config: Configuration) {
             },
             { status: 400 },
           );
-        if (error instanceof Error && error.name === 'ApiSessionNotFound')
+        if (nativeSessionNotFound(error))
           return Response.json({ code: 'session/not-found' }, { status: 404 });
         if (
           error &&

@@ -125,14 +125,19 @@ it('reattaches a verified blank native birth instead of creating a second Sessio
   const path = '/work/employees/' + randomUUID();
   const attachSession = vi.fn(async () => {});
   const create = vi.fn();
+  const disposeObservation = vi.fn();
+  const observeSession = vi.fn(async () => ({
+    header: { id: sessionId, cwd: path, agentPreset },
+    inheritedEventCount: 0,
+    events: [],
+    [Symbol.dispose]: disposeObservation,
+  }));
   const context = {
     effect() {},
     sessions: { get: () => undefined },
     sessionPersistence: { stat: async () => ({ header: { id: sessionId } }) },
-    sessionController: {
-      create,
-      inspect: async () => ({ meta: { cwd: path, agentPreset }, events: [] }),
-    },
+    sessionController: { create },
+    sessionQuery: { observeSession },
     workspaceRegistry: {
       get: () => ({ path, attachSession }),
       archivedSessionIds: [],
@@ -147,6 +152,11 @@ it('reattaches a verified blank native birth instead of creating a second Sessio
   ).rejects.toThrow('PRINCIPAL_EMPLOYEE_SESSION_DENIED');
   expect(attachSession).toHaveBeenCalledExactlyOnceWith(sessionId);
   expect(create).not.toHaveBeenCalled();
+  expect(observeSession).toHaveBeenCalledWith(sessionId, {
+    projectionMode: 'none',
+    signal: undefined,
+  });
+  expect(disposeObservation).toHaveBeenCalledTimes(2);
 });
 
 function delegatedRoot(operationId: string) {
