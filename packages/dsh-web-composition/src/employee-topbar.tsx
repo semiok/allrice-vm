@@ -390,7 +390,7 @@ function createScrollToBottomController(): {
         const scroller = content.querySelector(conversationScroller);
         if (!scroller) continue;
         for (
-          let node = scroller;
+          let node: Element | null = scroller;
           node && node !== content;
           node = node.parentElement
         )
