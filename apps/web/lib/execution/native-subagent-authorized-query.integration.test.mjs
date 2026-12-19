@@ -33,7 +33,6 @@ import {
   getSessionNativeSubagentTarget,
 } from '@allrice/database';
 import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
-import { buildSessionHeader } from '@deepseek-ai/dsh-session';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { createRunAuthorityFixture } from '../../../../packages/database/src/run-authority.fixture.ts';
@@ -52,6 +51,7 @@ import {
   gate,
   hold,
   host,
+  seedSessionEventWithoutAgent,
   text,
 } from '../../../worker/test/native-subagent/fixture.mjs';
 const cookie = vi.hoisted(() => ({ token: '' }));
@@ -1249,7 +1249,7 @@ suite(
         const spies = ['acquire', 'lease', 'touch'].map((key) =>
           vi.spyOn(pool, key),
         );
-        const create = vi.spyOn(f.h.ctx.sessions, 'create'),
+        const create = vi.spyOn(f.h.ctx.sessionData, 'create'),
           activity = runtime.lastActivityAt,
           sql = await writes(f);
         const expectedA = {
@@ -1815,22 +1815,12 @@ suite(
       });
       // Malformed fixture through the public Session append/flush API, without
       // an Agent for that root, JSONL paths or changes to the native parser.
-      const data = await h.ctx.sessionData.create(
-        buildSessionHeader(f.descriptor.nativeSessionId, {
-          createdAt: 1,
-          cwd: h.directory,
-        }),
+      await seedSessionEventWithoutAgent(
+        h.ctx,
+        f.descriptor.nativeSessionId,
+        { createdAt: 1, cwd: h.directory },
+        ['subagent/catalog', { bad: true }],
       );
-      const root = h.ctx.sessions.prepare(data, { mode: 'create' });
-      const detach = h.ctx.sessions.enter(root);
-      try {
-        h.ctx.sessions.announce(root);
-        root.append([{ type: 'subagent/catalog', data: { bad: true } }]);
-        await h.ctx.sessions.flush(root);
-      } finally {
-        detach();
-        await data.close();
-      }
       const before = await files(f.descriptor.storageNamespace),
         api = await start(f);
       const response = await api.request();

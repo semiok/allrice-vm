@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import type * as NativeFs from 'node:fs/promises';
 import type * as Database from '@allrice/database';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
@@ -45,6 +46,9 @@ function loaderFixture() {
     'cordis',
     'dsh-llm',
     'dsh-session',
+    'dsh-session-store',
+    'dsh-session-data-persisted',
+    'dsh-tool-registry-native',
     'dsh-session-projection',
     'dsh-system-prompt',
     'dsh-fs-local',
@@ -70,7 +74,7 @@ function loaderFixture() {
   ];
   const artifact: ApprovedDshNativeControlArtifact = {
     artifactId: reference.artifactId,
-    generation: 'dsh-0.2.1-rc.2-687f282',
+    generation: DSH_INSTALLED_DISTRIBUTION.generation,
     root,
     content: {
       schemaVersion: 1,
@@ -85,7 +89,10 @@ function loaderFixture() {
       packages: names.map((name) => ({
         path: 'packages/' + name,
         name: '@deepseek-ai/' + name,
-        version: name === 'cordis' ? '4.2.1' : '0.2.1-rc.2',
+        version:
+          name === 'cordis'
+            ? DSH_INSTALLED_DISTRIBUTION.cordisVersion
+            : DSH_INSTALLED_DISTRIBUTION.version,
         files: 1,
         bytes: 1,
         checksum: 'sha256:' + 'b'.repeat(64),
@@ -95,7 +102,7 @@ function loaderFixture() {
   const open = vi.fn();
   const imports = vi.fn(
     async (path: string): Promise<Record<string, unknown>> =>
-      path === factory ? { openNativeScheduleControlHost: open } : { path },
+      path === factory ? { openNativeScheduleV2ControlHost: open } : { path },
   );
   const resolveModule = vi.fn(
     (_from: string, name: string) =>
@@ -133,8 +140,17 @@ function v2LoaderFixture() {
   const mapping = {
     cordis: { specifier: '@deepseek-ai/cordis', anchor: 'factory' },
     llm: { specifier: '@deepseek-ai/dsh-llm', anchor: 'factory' },
-    sessions: {
+    sessions: { specifier: '@deepseek-ai/dsh-session', anchor: 'factory' },
+    sessionStore: {
       specifier: '@deepseek-ai/dsh-session-store',
+      anchor: 'factory',
+    },
+    sessionData: {
+      specifier: '@deepseek-ai/dsh-session-data-persisted',
+      anchor: 'factory',
+    },
+    nativeTools: {
+      specifier: '@deepseek-ai/dsh-tool-registry-native',
       anchor: 'factory',
     },
     projections: {
@@ -202,7 +218,7 @@ function v2LoaderFixture() {
   f.imports.mockImplementation(async (path: string) =>
     path === f.factory
       ? {
-          openNativeScheduleControlHost: f.open,
+          openNativeScheduleV2ControlHost: f.open,
           nativeScheduleModuleMap: mapping,
         }
       : { path },
@@ -228,7 +244,7 @@ describe('approved native once loader', () => {
   });
   it('v2 rejects a missing measured map before importing a dependency', async () => {
     const f = v2LoaderFixture();
-    f.imports.mockResolvedValue({ openNativeScheduleControlHost: f.open });
+    f.imports.mockResolvedValue({ openNativeScheduleV2ControlHost: f.open });
     const source = createNativeOnceControlSource(f.reference, f.ports);
     await expect(source.loadModules()).rejects.toThrow('BINDING_INVALID');
     expect(f.imports.mock.calls.map(([path]) => path)).toEqual([f.factory]);
@@ -332,11 +348,11 @@ describe('approved native once loader', () => {
     const first = source.loadModules();
     expect(source.loadModules()).toBe(first);
     const loaded = await first;
-    expect(Object.keys(loaded)).toHaveLength(25);
+    expect(Object.keys(loaded)).toHaveLength(28);
     const host = source.loadHostFactory();
     expect(source.loadHostFactory()).toBe(host);
     expect(await host).toBe(f.open);
-    expect(f.imports).toHaveBeenCalledTimes(26);
+    expect(f.imports).toHaveBeenCalledTimes(29);
     expect(
       f.imports.mock.calls.every(([path]) => path.startsWith(f.root + '/')),
     ).toBe(true);

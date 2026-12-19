@@ -263,12 +263,17 @@ export async function setupNativeWebFixture(
   await once(server, 'listening');
   const port = (server.address() as { port: number }).port;
   await new Promise<void>((done) => server.close(() => done()));
-  const binding = isolated?.accountHostKey ?? {
-    vmId: randomUUID(),
-    instanceId: randomUUID(),
-    personId: isolated?.identity?.personId ?? randomUUID(),
-    organizationId: isolated?.identity?.organizationId ?? randomUUID(),
-    leaseEpoch: 1,
+  const accountHost = isolated?.accountHostKey;
+  const binding = {
+    vmId: accountHost?.vmId ?? randomUUID(),
+    instanceId: accountHost?.instanceId ?? randomUUID(),
+    personId:
+      accountHost?.personId ?? isolated?.identity?.personId ?? randomUUID(),
+    organizationId:
+      accountHost?.organizationId ??
+      isolated?.identity?.organizationId ??
+      randomUUID(),
+    leaseEpoch: accountHost?.leaseEpoch ?? 1,
   };
   // Test-owned endpoint facts; no production roster or authority is manufactured.
   const principalProfile = {
@@ -298,7 +303,7 @@ export async function setupNativeWebFixture(
     employeeInstructions: isolated?.employeeInstructions,
     ...(isolated?.accountHost && {
       account: {
-        host: isolated.accountHostKey ?? {
+        host: accountHost ?? {
           ...binding,
           generation: randomUUID(),
         },

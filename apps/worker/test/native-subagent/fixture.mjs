@@ -11,6 +11,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach, vi } from 'vitest';
 import { LlmAdapter, createUserMessage } from '@deepseek-ai/dsh-llm';
+import { buildSessionHeader } from '@deepseek-ai/dsh-session';
 import { isMemoryIndexDocuments } from '@allrice/contracts';
 import { createAllRiceRuntime } from '../../dsh/allrice-jsonrpc-implementation.mjs';
 import { DSH_DISTRIBUTION_CURRENT_VERSION } from '../../src/harness/dsh-distribution.ts';
@@ -21,6 +22,19 @@ afterEach(async () => {
   vi.unstubAllEnvs();
 });
 export const text = (value) => [{ type: 'text', text: value }];
+export async function seedSessionEventWithoutAgent(ctx, id, meta, input) {
+  const data = await ctx.sessionData.create(buildSessionHeader(id, meta));
+  const session = ctx.sessions.prepare(data, { mode: 'create' });
+  const detach = ctx.sessions.enter(session);
+  try {
+    ctx.sessions.announce(session);
+    session.append([input]);
+    await ctx.sessions.flush(session);
+  } finally {
+    detach();
+    await data.close();
+  }
+}
 export function gate() {
   let resolve;
   const promise = new Promise((done) => {
