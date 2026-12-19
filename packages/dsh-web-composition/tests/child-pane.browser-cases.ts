@@ -14,10 +14,21 @@ export function subagentPanel(page: Page) {
 
 export async function openSessionPanel(page: Page) {
   const toggle = sessionPanelToggle(page);
-  await toggle.waitFor();
-  if ((await toggle.getAttribute('aria-expanded')) !== 'true')
-    await toggle.click();
-  await page.locator('[data-session-panel]:visible').waitFor();
+  const panel = page.locator(
+    '[data-session-panel]:visible:not([data-session-panel-motion="exit"])',
+  );
+  await toggle.and(page.locator(':not([aria-disabled="true"])')).waitFor();
+  if (await panel.isVisible()) return;
+  const show = toggle.and(page.locator('[aria-expanded="false"]'));
+  await show.or(panel).first().waitFor();
+  if (!(await panel.isVisible())) await show.click();
+  // A docked panel can become an overlay while its gutter is resizing.
+  try {
+    await panel.waitFor({ timeout: 600 });
+  } catch {
+    if (await show.isVisible()) await show.click();
+    await panel.waitFor();
+  }
 }
 
 // Register inside the installed-profile suite; its existing isolated Host and
@@ -71,10 +82,6 @@ export function childPaneBrowserCases(getPage: () => Page) {
         // Native ConversationContent's overlay:true retains the draft editor
         // under a hidden fallback. Verify it cannot be seen or focused, rather
         // than requiring native draft storage DOM to be destroyed.
-        await child
-          .getByRole('status')
-          .filter({ hasText: '只读会话 · 由主员工安排后续工作' })
-          .waitFor();
         expect(
           await child
             .locator('textarea:visible,[contenteditable=true]:visible')

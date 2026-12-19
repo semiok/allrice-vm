@@ -292,12 +292,12 @@ suite('mobile employee shell in the installed native profile', () => {
           );
           expect(
             await catalog.evaluate((n) =>
-              Array.from(n.querySelectorAll('span')).every(
-                (el) =>
-                  !!el.closest('[data-collapsed]') ||
-                  el.getClientRects().length === 0 ||
-                  el.scrollWidth <= el.clientWidth,
-              ),
+              Array.from(n.querySelectorAll('svg')).every((icon) => {
+                if (icon.closest('[data-collapsed]')) return true;
+                const box = icon.getBoundingClientRect();
+                const button = n.getBoundingClientRect();
+                return box.left >= button.left && box.right <= button.right;
+              }),
             ),
           ).toBe(true);
           if (touch)

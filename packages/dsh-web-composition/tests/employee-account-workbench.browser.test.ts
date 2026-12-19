@@ -10939,7 +10939,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const refreshedTitle = taskB + ' 已更新';
           let holdRefresh = false;
           let denyRefresh = false;
+          const editStarted = Promise.withResolvers<void>();
+          const releaseEdit = Promise.withResolvers<void>();
           const interceptTaskRefresh = async (route: Route) => {
+            if (route.request().postDataJSON()?.endpoint === 'schedule/edit') {
+              editStarted.resolve();
+              await releaseEdit.promise;
+              await route.fulfill({ status: 403 });
+              return;
+            }
             if (route.request().postDataJSON()?.endpoint !== 'schedule/catalog')
               return route.fallback();
             if (denyRefresh) return route.fulfill({ status: 403 });
@@ -11009,6 +11017,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .getByRole('button', { name: '保存修改', exact: true })
                 .isDisabled(),
             ).toBe(true);
+            await editedTask.fill('撤权后的迟到编辑不得恢复');
+            await automationPanel
+              .getByRole('button', { name: '保存修改', exact: true })
+              .click();
+            await waitForAccountFixture(
+              'in-flight Schedule edit',
+              editStarted.promise,
+            );
             denyRefresh = true;
             emitScheduleChange();
             await automationPanel
@@ -11025,12 +11041,78 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 .locator('[data-session-schedule-mark]')
                 .count(),
             ).toBe(0);
+            const deniedEdit = page.waitForResponse(
+              (reply) =>
+                reply.url() === teamRpcUrl &&
+                reply.request().postDataJSON()?.endpoint === 'schedule/edit',
+            );
+            releaseEdit.resolve();
+            expect((await deniedEdit).status()).toBe(403);
+            denyRefresh = false;
+            emitScheduleChange();
+            await automationPanel
+              .getByRole('button', { name: taskA, exact: true })
+              .click();
+            expect(await editedTask.inputValue()).toBe(taskA);
           } finally {
+            releaseEdit.resolve();
             scheduledTasks = [];
             holdRefresh = denyRefresh = false;
             refreshedTask.resolve();
             await page.unroute(teamRpcUrl, interceptTaskRefresh);
             emitScheduleChange();
+          }
+          await backToSaved();
+
+          // The mounted blank Session exposes the same exact retirement as
+          // the local draft. Lose the first write before Worker admission.
+          let unrecordedRequest: string | undefined;
+          const unrecorded = async (route: Route) => {
+            const data = route.request().postDataJSON();
+            if (data?.endpoint !== 'session/prompt' || data.promptReceipt)
+              return route.fallback();
+            const { request } = JSON.parse(data.envelope).payload.args;
+            if (request.sessionId !== blank.nativeSessionId)
+              return route.fallback();
+            unrecordedRequest = request.requestId;
+            await route.fulfill({ status: 503 });
+          };
+          await page.route(teamRpcUrl, unrecorded);
+          try {
+            await navigateTo(blankUrl.href);
+            await waitForFocusedRoot(blank);
+            await editor(blank).fill('撤销这条还未受理的首问。');
+            await page
+              .getByRole('button', { name: '发送消息', exact: true })
+              .click();
+            const retire = page
+              .locator('[data-allrice-first-prompt="checking"]')
+              .getByRole('button', { name: '撤销尚未受理的提交', exact: true });
+            await retire.waitFor();
+            expect(unrecordedRequest).toEqual(expect.any(String));
+            expect(
+              await db`select id from allrice_d_entry_task_queue where request_id=${unrecordedRequest!}`,
+            ).toEqual([]);
+            const retired = page.waitForResponse((reply) => {
+              const query = new URL(reply.url());
+              return (
+                query.pathname === '/api/v1/me/native-task-queue' &&
+                query.searchParams.get('action') === 'retire-unrecorded' &&
+                query.searchParams.get('requestId') === unrecordedRequest &&
+                reply.request().method() === 'POST'
+              );
+            });
+            await retire.click();
+            expect((await retired).status()).toBe(200);
+            await retire.waitFor({ state: 'hidden' });
+            expect(
+              await db`select state, native_prompt_not_accepted from allrice_d_entry_task_queue where request_id=${unrecordedRequest!}`,
+            ).toEqual([
+              { state: 'cancelled', native_prompt_not_accepted: true },
+            ]);
+            expect(await editor(blank).isEditable()).toBe(true);
+          } finally {
+            await page.unroute(teamRpcUrl, unrecorded);
           }
           await backToSaved();
 

@@ -1,5 +1,7 @@
-import { loadFixtureToolRuntime } from '../test/native-tool-call.fixture.js';
-import { executeNativeTool } from '../test/native-tool-call.fixture.js';
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../test/native-tool-call.fixture.js';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -8,7 +10,11 @@ import ts from 'typescript';
 
 import { allRiceToolManifest, employeeToolCatalog } from '@allrice/contracts';
 import { Context } from '@deepseek-ai/cordis';
-import { ToolCallId } from '@deepseek-ai/dsh-llm';
+import Llm, { ToolCallId } from '@deepseek-ai/dsh-llm';
+import AgentRegistry from '@deepseek-ai/dsh-agent';
+import AgentLoop from '@deepseek-ai/dsh-agent-loop';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import SessionStore from '@deepseek-ai/dsh-session-store';
 import { defineTool } from '@deepseek-ai/dsh-tools';
 import Web from '@deepseek-ai/dsh-web';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -349,7 +355,11 @@ describe('AllRice worker tool manifest contract', () => {
     );
     const ctx = new Context();
     try {
+      await ctx.plugin(SessionStore).await();
+      await ctx.plugin(Llm).await();
       await loadFixtureToolRuntime(ctx);
+      await ctx.plugin(AgentRegistry).await();
+      await ctx.plugin(AgentLoop, { agents: [] }).await();
       await ctx.plugin(Web, {}).await();
       const calls: { name: string }[] = [];
       installNativeWeb(ctx, async (params: { name: string }) => {
@@ -363,17 +373,18 @@ describe('AllRice worker tool manifest contract', () => {
           }),
         };
       })(new Set(['web.fetch']));
-      const nativeFetch = ctx.tools.get('web_fetch');
+      const owner = await ctx.agents.create({
+        sessionId: SessionId('manifest-root'),
+        agentOptions: { provider: 'fixture', model: 'fixture' },
+      });
+      const nativeFetch = ctx.tools.get('web_fetch', owner.agent);
       expect(nativeFetch).toBeDefined();
-      expect(ctx.tools.get('web_search')).toBeUndefined();
+      expect(ctx.tools.get('web_search', owner.agent)).toBeUndefined();
       const result = await executeNativeTool(ctx.tools, {
         name: nativeFetch!.name,
         arguments: { url: 'https://example.com/' },
         callId: ToolCallId('manifest-fetch'),
-        // This fixture exercises the tool pipeline's identity projection only.
-        agent: { id: 'manifest-root' } as NonNullable<
-          Parameters<typeof ctx.tools.execute>[0]['agent']
-        >,
+        agent: owner.agent,
         signal: new AbortController().signal,
       });
       expect(result.isError).toBe(false);

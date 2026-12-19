@@ -2504,8 +2504,16 @@ describe('one focused real public Host composition test, zero provider/tool bodi
           signal: new AbortController().signal,
         });
         expect(denied.isError).toBe(true);
+        expect(denied.content).toEqual([
+          expect.objectContaining({
+            type: 'text',
+            text: expect.stringContaining('synthetic_control_sentinel'),
+          }),
+        ]);
+        expect(ctx.tools.getAll(controlAgent)).toEqual([]);
         expect(toolBodies).toBe(0);
-        expect(first.status().stats.toolDenials).toBe(1);
+        // The empty RC.4 native allowlist refuses the call before execution policy.
+        expect(first.status().stats.toolDenials).toBe(0);
         const originalId = f.rows[0]!.nativeTaskId;
         expect([...f.records.values()][0]?.lastDelivery?.scheduledAt).toBe(
           control.at,

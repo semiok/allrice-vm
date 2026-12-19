@@ -206,19 +206,20 @@ describe('P24 pinned native DSH continuable delegation (test-only composition)',
       hold.release();
       // The unrelated tree must still settle and wake its own parent normally.
       // No model request may come from the drained root or its descendants.
-      await expect
-        .poll(
-          () =>
-            f.requests
-              .slice(4)
-              .filter((r) => JSON.stringify(r).includes(unrelated)).length,
-        )
-        .toBe(1);
+      await expect.poll(() => f.requests.length).toBe(5);
       await c.call('idle', { id: other });
       expect(f.requests.slice(4)).toHaveLength(1);
-      expect(JSON.stringify(f.requests.slice(4))).toContain(unrelated);
+      expect(JSON.stringify(f.requests[4])).toContain('LATE_REPLY');
+      expect((await c.snapshot(other)).events).toContainEqual(
+        expect.objectContaining({ type: 'assistant/message' }),
+      );
+      expect(
+        (await c.snapshot(root)).events.filter(
+          ({ type }) => type === 'assistant/message',
+        ),
+      ).toEqual([]);
       for (const id of [child, grandchild, sibling])
-        expect(JSON.stringify(f.requests.slice(4))).not.toContain(id);
+        expect(JSON.stringify(f.requests[4])).not.toContain(id);
       expect((await c.snapshot(root)).status).toBe('idle');
       await c.close();
       expect(await f.logs()).not.toContain('late followup');

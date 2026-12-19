@@ -97,7 +97,7 @@
 .header [aria-expanded='false'] .expandIcon {
   transform: rotate(-90deg);
 }
-.info {
+.header .info {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -268,7 +268,7 @@
   display: none;
 }
 
-.newChat {
+.header .newChat {
   display: grid;
   place-items: center;
   flex: none;
@@ -295,7 +295,7 @@
   background: var(--allrice-session-selected);
 }
 @media (pointer: coarse) {
-  .newChat {
+  .header .newChat {
     width: 44px;
     height: 44px;
   }

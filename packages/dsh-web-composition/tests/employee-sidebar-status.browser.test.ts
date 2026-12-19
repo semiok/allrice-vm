@@ -16,7 +16,7 @@ declare global {
     __withdrawSidebarQueue: () => void;
     __sidebarStatusFixture: {
       pending(sessionId: string, kind?: string): void;
-      deleteSchedule(sessionId: string, id: string): Promise<boolean>;
+      deleteSchedule(id: string): Promise<boolean>;
       theme(mode: 'light' | 'dark'): void;
     };
   }
@@ -358,12 +358,10 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       await aClock.waitFor();
       await composer(a.nativeSessionId).hover();
       await aRow.getByRole('img', { name: '已置顶' }).waitFor();
-      const sessionId = a.referenceNativeSessionId;
       expect(
         await page.evaluate(
-          ({ sessionId, id }) =>
-            window.__sidebarStatusFixture.deleteSchedule(sessionId, id),
-          { sessionId, id: schedules[sessionId]! },
+          (id) => window.__sidebarStatusFixture.deleteSchedule(id),
+          schedules[a.referenceNativeSessionId]!,
         ),
       ).toBe(true);
       await referenceClock.waitFor({ state: 'hidden' });

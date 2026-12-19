@@ -1213,7 +1213,9 @@ suite('real AllRice sidebar in installed native profiles', () => {
     const afterRelease = await page.evaluate(() =>
       window.__allriceSidebarTest!.nativeRetention(),
     );
-    expect(afterRelease.referenceCount).toBe(0);
+    expect(afterRelease.retainedBy.workspaceOperation).toBeUndefined();
+    expect(afterRelease.retainedBy.draft).toBe(1);
+    expect(afterRelease.retainedBy.recentViews).toBe(1);
     await page.evaluate(
       (id) => window.__allriceSidebarTest!.openSession(id),
       processSession,
@@ -1224,8 +1226,21 @@ suite('real AllRice sidebar in installed native profiles', () => {
     );
     expect(reopened).toEqual({
       draft: '员工 A 的未发送草稿',
-      attachmentCount: 0,
+      attachmentCount: 1,
     });
+    await page
+      .getByRole('button', { name: '移除文件 合成草稿附件.txt', exact: true })
+      .click();
+    await expect
+      .poll(() =>
+        page.evaluate(
+          () => window.__allriceSidebarTest!.nativeRetention().retainedBy.draft,
+        ),
+      )
+      .toBeUndefined();
+    expect(
+      await page.evaluate(() => window.__allriceSidebarTest!.nativeInput()),
+    ).toEqual({ draft: '员工 A 的未发送草稿', attachmentCount: 0 });
     expect(
       await other.evaluate(() => window.__allriceSidebarTest!.nativeInput()),
     ).toEqual({ draft: '', attachmentCount: 0 });
@@ -1271,7 +1286,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
               window.__allriceSidebarTest!.nativeInput(),
             ),
             conclusion:
-              'Draft persistence is origin/session-scoped. Attachments survive only while a Session reference keeps the input scope alive; after the final release they are absent even in the same Host. The fixture retain is not a bound production owner. No authenticated route or cross-root receipt restore is proven.',
+              'Draft text follows the native origin and Session. RC.4 retains attachments in their live draft scope after the explicit view reference releases. The other Host and the second browser root receive only their own attachments.',
           },
           null,
           2,
@@ -1569,7 +1584,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
     // so wheel movement (rather than a synthetic saved value) owns the anchor.
     // Keep the native default disclosure state on both sides of the switch;
     // expanded local details are not a persisted reading-position contract.
-    await page.setViewportSize({ width: 1440, height: 300 });
+    await page.setViewportSize({ width: 1040, height: 220 });
     await page.evaluate(
       (id) => window.__allriceSidebarTest!.openSession(id),
       processSession,
