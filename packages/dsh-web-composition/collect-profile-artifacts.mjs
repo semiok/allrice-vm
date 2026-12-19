@@ -14,7 +14,7 @@ import { pathToFileURL, URL } from 'node:url';
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const deniedProfileModule =
-  /(?:^|[/:-])(?:cua|action-cards|plugin-recommendations|creation-recommendations|entry-customization|plugin-package-inventory-deepseek|upstream-skills|skill-office|account-notifications)(?:$|[-/:])/;
+  /(?:^|[/:-])(?:cua|computer-use|app-cast|frame-forwarding|action-cards|plugin-recommendations|creation-recommendations|entry-customization|plugin-package-inventory-deepseek|upstream-skills|skill-office|account-notifications)(?:$|[-/:])/;
 const deniedProfileTool =
   /^(?:cua(?:_|$)|computer_(?:use|screenshot|click|type)(?:_|$))/;
 
@@ -149,19 +149,27 @@ export async function collectProfileArtifacts({
       throw new Error('Employee profile enables an unadmitted Goal mutation');
     }
     const graph = modules.graph();
-    const tools = root.tools.getAll();
-    if (
-      tools.some(({ name }) => deniedProfileTool.test(name)) ||
-      graph.entries.some(({ id }) => deniedProfileModule.test(id)) ||
-      [...root.loader.entries()].some(
+    const deniedTools = root.tools
+      .getAll()
+      .map(({ name }) => name)
+      .filter((name) => deniedProfileTool.test(name));
+    const deniedModules = graph.entries
+      .map(({ id }) => id)
+      .filter((id) => deniedProfileModule.test(id));
+    const deniedEntries = [...root.loader.entries()]
+      .filter(
         ({ disabled, options }) =>
-          !disabled &&
           (deniedProfileModule.test(options.id) ||
-            deniedProfileModule.test(options.name)),
+            deniedProfileModule.test(options.name)) &&
+          // Cordis reports group containers as enabled even when every leaf
+          // inherits the group's disabled flag. Require the explicit pin too.
+          (options.group === true ? options.disabled !== true : !disabled),
       )
-    )
+      .map(({ options }) => options.id);
+    if (deniedTools.length || deniedModules.length || deniedEntries.length)
       throw new Error(
-        'Managed employee profile exposes computer use or an unapproved recommendation plugin',
+        'Managed employee profile exposes prohibited capabilities ' +
+          JSON.stringify({ deniedTools, deniedModules, deniedEntries }),
       );
     const terminalUi = graph.entries.some(
       ({ id }) => id === '@deepseek-ai/dsh-client-ui-sidebar-terminal',

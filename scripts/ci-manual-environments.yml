@@ -223,8 +223,8 @@ tags:
     reason: macOS retained-disk fixtures require local e2fsprogs with debugfs/debugfs and misc/mke2fs. The encrypted-storage fixture also requires APFS.
     command: test -n "$ALLRICE_MET309_EXT4_TOOLS" && pnpm exec vitest run {file} --maxWorkers=1
   manual:ALLRICE_MET309_RESIGN_MSB_DIR:
-    reason: Encrypted APFS with local e2fsprogs, a private PostgreSQL fixture, checksummed Microsandbox 0.7.16 msb/libkrunfw/agentd, and image-proof.json for the pinned arm64 Node image.
-    command: test -n "$ALLRICE_MET309_EXT4_TOOLS" && test -n "$ALLRICE_MET309_RESIGN_MSB_DIR" && ALLRICE_RUN_DB_INTEGRATION=1 pnpm exec vitest run {file} --maxWorkers=1
+    reason: Encrypted APFS with local e2fsprogs sbin, a private PostgreSQL fixture, checksummed Microsandbox 0.7.16 msb/libkrunfw/agentd, image-proof.json, and verified Node 22 and Node 24 arm64 Guest seals.
+    command: test -n "$ALLRICE_MET309_EXT4_TOOLS" && test -n "$ALLRICE_MET309_RESIGN_MSB_DIR" && test -f "$ALLRICE_MET309_RESIGN_SEALS" && ALLRICE_RUN_DB_INTEGRATION=1 pnpm exec vitest run {file} --maxWorkers=1
   manual:ALLRICE_NATIVE_WEB_TEST_CLI:
     reason: Complete compatible-OS public DSH 0.2.1-rc.2 package artifact with pinned CLI hash; starts its actual Web profile in a synthetic HOME. No dummy protocol server, credentials, model or shared Dev.
     command: >-

@@ -6,7 +6,6 @@ import { execFile } from 'node:child_process';
 import {
   chmod,
   cp,
-  lstat,
   mkdir,
   mkdtemp,
   readFile,

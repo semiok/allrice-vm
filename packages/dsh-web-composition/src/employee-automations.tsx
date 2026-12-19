@@ -506,6 +506,7 @@ function wrapSchedule(
           onClickCapture={(event) => {
             if (!(event.target instanceof Element) || !manager) return;
             const button = event.target.closest('button');
+            // r1-exempt(own-text): Match the label of the native empty-state button that this adapter renders.
             if (
               button?.closest(
                 '[data-testid="task-manager-page"] [role="status"]',
