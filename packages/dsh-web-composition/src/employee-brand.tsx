@@ -113,6 +113,11 @@ function bindAccent(ctx: Context) {
 /** Presentation for the sealed employee Web profile. The native shell
  * retains its composer, session ownership, settings and accessibility. */
 export function apply(ctx: Context) {
+  ctx.effect(() => {
+    const root = document.documentElement;
+    root.classList.add('allrice-employee-profile');
+    return () => root.classList.remove('allrice-employee-profile');
+  });
   const hero = 'conversation.hero.brand.mark';
   ctx.slots.inject(hero, () =>
     ctx.slots.register({ name: hero, priority: -100 }, EmployeeHero),

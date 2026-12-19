@@ -78,16 +78,11 @@ ${js}
     exports.apply = (ctx) => {
       baseApply(ctx);
       ctx.effect(() => {
-        const root = document.documentElement;
         const style = document.createElement('style');
         style.dataset.allriceEmployeeSidebar = '';
         style.textContent = ${JSON.stringify(css)};
         document.head.append(style);
-        root.classList.add('allrice-employee-profile');
-        return () => {
-          root.classList.remove('allrice-employee-profile');
-          style.remove();
-        };
+        return () => style.remove();
       });
       sidebar.apply(ctx);
       brand.apply(ctx);
