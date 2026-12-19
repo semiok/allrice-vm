@@ -249,9 +249,8 @@ function failedClaimedTurn(
       if (claimed === turn) {
         const reason = event.data.reason.kind;
         const managedBeforeStep = prompt?.managed && !stepped;
-        const abortedClaim =
+        const discardedClaim =
           reason === 'aborted' &&
-          managedBeforeStep &&
           !inbox['next-turn'].includes(messageId) &&
           !inbox['next-step'].includes(messageId) &&
           !events.some(
@@ -263,8 +262,7 @@ function failedClaimedTurn(
         const failed = !prompt
           ? reason !== 'completed' && reason !== 'interrupted'
           : claims === 1 &&
-            (abortedClaim ||
-              (compactedBeforeStep && reason === 'aborted') ||
+            (((compactedBeforeStep || managedBeforeStep) && discardedClaim) ||
               ((compactedBeforeStep || managedBeforeStep) &&
                 (reason === 'error' || reason === 'blocked')));
         return failed ? turn : undefined;

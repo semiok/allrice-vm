@@ -1511,17 +1511,41 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 ]),
                 AbortSignal.any([signal, AbortSignal.timeout(12_000)]),
               );
-              await scope.invoke(
-                {
-                  endpoint: 'session/cancel',
-                  scopeId: issue.scopeId,
-                  args: TYPERT_REMOTE.methods['session/cancel']
-                    .input({ strict: true })
-                    .create()
-                    .parse({ request: { sessionId: id } }),
-                },
+              const events = (await readControl(
+                'fixture-subagent-turn',
+                { id, inspect: true },
                 signal,
+              )) as { type: string; seq: number }[];
+              const turn = events.findLast(
+                ({ type }) => type === 'turn/start' || type === 'turn/end',
               );
+              if (turn?.type !== 'turn/start')
+                throw Error('Missing open native turn');
+              const pageScopeId = randomUUID();
+              const page = fixture.owner.acquirePrincipal(
+                { ...issue, scopeId: pageScopeId, access: 'page' },
+                signal,
+                context!,
+              );
+              try {
+                const control = await page.run(signal);
+                const stopped = await control.invokePage(
+                  {
+                    kind: 'page',
+                    scopeId: pageScopeId,
+                    endpoint: 'session/cancel',
+                    args: {
+                      request: { sessionId: id },
+                      allriceOccurrence: messageId,
+                      allriceTurnStart: turn.seq,
+                    },
+                  },
+                  signal,
+                );
+                expect(stopped.value).toEqual({ accepted: true });
+              } finally {
+                await page.close();
+              }
             }
             return {
               kind: 'accepted' as const,
@@ -2067,6 +2091,13 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           })),
         ]);
       }
+      expect(
+        await readControl(
+          'fixture-subagent-turn',
+          { id, messageId: canceled },
+          signal,
+        ),
+      ).toBeNull();
     } finally {
       try {
         for (const close of cleanup.reverse()) await close();

@@ -113,6 +113,59 @@ const accountCancelArgs = z.strictObject({
   allriceMemberAttemptId: UuidSchema.optional(),
 });
 
+/** Prove the one durable human input removed for a step that has yet to open. */
+function hasUnopenedAccountClaim(
+  events: readonly SessionEvent[],
+  turnStart: number,
+  messageId: string,
+): boolean {
+  type InboxItem = Extract<
+    SessionEvent,
+    { type: 'agent/inbox/spliced' }
+  >['data']['inserted'][number];
+  const queues = {
+    'next-turn': [] as InboxItem[],
+    'next-step': [] as InboxItem[],
+  };
+  let claimed = false;
+  for (const event of events) {
+    if (
+      event.seq > turnStart &&
+      (event.type === 'step/start' || event.type === 'user/message')
+    )
+      return false;
+    if (event.type !== 'agent/inbox/spliced') continue;
+    const { target, start, removedCount = 0, inserted, outcome } = event.data;
+    const queue = queues[target];
+    if (start < 0 || start + removedCount > queue.length) return false;
+    const removed = queue.splice(start, removedCount, ...inserted);
+    if (event.seq <= turnStart || outcome !== undefined || !removed.length)
+      continue;
+    const [item] = removed;
+    if (
+      claimed ||
+      target !== 'next-turn' ||
+      start !== 0 ||
+      inserted.length ||
+      removed.length !== 1 ||
+      item?.id !== messageId ||
+      item.source?.kind !== 'user' ||
+      !('rpcId' in item.source) ||
+      typeof item.source.rpcId !== 'string' ||
+      item.source.principal?.kind !== 'allrice-d-entry' ||
+      !('scopeId' in item.source.principal)
+    )
+      return false;
+    claimed = true;
+  }
+  return (
+    claimed &&
+    Object.values(queues).every((queue) =>
+      queue.every(({ id }) => id !== messageId),
+    )
+  );
+}
+
 declare module '@deepseek-ai/dsh-session/types' {
   interface PluginRecordMap {
     [dEntryMemberCancelRecord]: DEntryMemberCancelRecord;
@@ -2559,6 +2612,7 @@ class PrincipalService extends TypertRemoteService {
             Disposable & {
               readonly source: 'live' | 'prepared';
               readonly events: readonly SessionEvent[];
+              readonly inheritedEventCount: number;
             }
           >;
         }
@@ -2576,26 +2630,37 @@ class PrincipalService extends TypertRemoteService {
     const boundary = events.findLast(
       (event) => event.type === 'turn/start' || event.type === 'turn/end',
     );
+    const adopted = events
+      .slice(allriceTurnStart + 1)
+      .some(
+        (event) =>
+          event.type === 'user/message' &&
+          event.data.id === allriceOccurrence &&
+          (allriceMemberAttemptId === undefined ||
+            (event.data.source?.kind === 'user' &&
+              'rpcId' in event.data.source &&
+              event.data.source.principal?.kind === 'allrice-d-entry' &&
+              'scopeId' in event.data.source.principal &&
+              event.data.source.principal.scopeId === allriceMemberAttemptId)),
+      );
+    const unopened =
+      !adopted &&
+      allriceMemberAttemptId === undefined &&
+      Number.isSafeInteger(observed.inheritedEventCount) &&
+      observed.inheritedEventCount >= 0 &&
+      observed.inheritedEventCount <= allriceTurnStart &&
+      hasUnopenedAccountClaim(
+        events.slice(observed.inheritedEventCount),
+        allriceTurnStart,
+        allriceOccurrence,
+      );
     // The journal links A4's accepted message to the open native turn.
     // The final sequence/Agent check and native cancel share a synchronous
     // step so this proof cannot stop a successor turn.
     if (
       boundary?.type !== 'turn/start' ||
       boundary.seq !== allriceTurnStart ||
-      !events
-        .slice(boundary.seq + 1)
-        .some(
-          (event) =>
-            event.type === 'user/message' &&
-            event.data.id === allriceOccurrence &&
-            (allriceMemberAttemptId === undefined ||
-              (event.data.source?.kind === 'user' &&
-                'rpcId' in event.data.source &&
-                event.data.source.principal?.kind === 'allrice-d-entry' &&
-                'scopeId' in event.data.source.principal &&
-                event.data.source.principal.scopeId ===
-                  allriceMemberAttemptId)),
-        ) ||
+      (!adopted && !unopened) ||
       agents?.get(sessionId) !== agent ||
       agent.status !== 'running' ||
       agent.session.seq !== events.length ||
@@ -2605,9 +2670,29 @@ class PrincipalService extends TypertRemoteService {
     )
       throw notCurrent();
     signal.throwIfAborted();
-    const { accepted } = cancelReply.parse(
-      this.ctx.sessionController.cancel(request),
-    );
+    // RC.4 returns an unopened claim before ending an aborted turn. Remove
+    // just the occurrence this Stop admitted while retaining any other work.
+    const discardReturned = unopened
+      ? this.ctx.on(
+          'agent/inbox/inserted',
+          (event) => {
+            if (event.agent === agent && event.message.id === allriceOccurrence)
+              agent.inbox.remove(event.message.id);
+          },
+          { global: true },
+        )
+      : undefined;
+    let accepted: boolean;
+    try {
+      ({ accepted } = cancelReply.parse(
+        this.ctx.sessionController.cancel(request),
+      ));
+    } catch (error) {
+      discardReturned?.();
+      throw error;
+    }
+    if (discardReturned)
+      void agent.whenIdle().then(discardReturned, discardReturned);
     // DSH also uses the user abort cause when archiving. Attribute this
     // exact native stop separately, in the same synchronous step as cancel.
     if (accepted && allriceMemberAttemptId !== undefined)
