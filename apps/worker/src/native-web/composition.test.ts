@@ -2404,6 +2404,7 @@ it('stages the existing governed Bash overlay for every employee from the same p
             },
           ],
         },
+        { id: 'attachment-local', config: { maxImageBytes: 20 * 1024 ** 2 } },
         { id: 'sandbox', disabled: true },
         { id: 'subprocess', disabled: true },
         {
