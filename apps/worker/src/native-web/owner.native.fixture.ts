@@ -822,14 +822,14 @@ export async function setupNativeWebFixture(
                    const results = await Promise.all(items.map(async (item) => {
                      if (frozenIds.includes(item.id)) return { ok: false, error: 'unavailable' };
                      if (!allowedIds.includes(item.id)) return { ok: false, error: 'D_ENTRY_DELEGATION_DENIED' };
-                     const journal = await ctx.sessionController.inspect(item.id, signal);
+                     const journal = await readNativeDelegationJournal(ctx, item.id, signal);
                      return { ok: true, result: nativeDelegationResult(journal, item.messageId, item.requestId, item.forTeamReturn === true) };
                    }));
                    return Response.json({ value: { results } });
                  }
                  if (body.command === 'read-delegation-result')
                    return Response.json({
-                     value: nativeDelegationResult(await ctx.sessionController.inspect(id, signal), body.args.messageId, body.args.requestId, body.args.forTeamReturn === true),
+                     value: nativeDelegationResult(await readNativeDelegationJournal(ctx, id, signal), body.args.messageId, body.args.requestId, body.args.forTeamReturn === true),
                    });
                  if (body.command === 'fixture-session-workspace')
                    return Response.json({
@@ -838,7 +838,7 @@ export async function setupNativeWebFixture(
                  if (${isolated.scheduleClock === true} && body.command === 'fixture-advance-schedule-clock')
                    return Response.json({ value: globalThis.advanceFixtureScheduleClock(body.args.scheduledAt) });
                  if (${isolated.timeContextRefreshMs !== undefined} && body.command === 'fixture-turn-facts') {
-                   const { events } = await ctx.sessionController.inspect(id, signal);
+                   const { events } = await readNativeDelegationJournal(ctx, id, signal);
                    const turn = events.slice(events.findLastIndex(event => event.type === 'turn/start'));
                    return Response.json({ value: {
                      sources: turn.filter(event => event.type === 'user/message').map(event => event.data.source.kind),
