@@ -123,13 +123,13 @@ export function apply(ctx: Context) {
       <span hidden data-allrice-managed-workspace />
     )),
   );
-  const general = 'settings.general.item';
-  ctx.slots.inject(general, () => {
-    const remove = ['language', 'current-version'].map((id) =>
-      ctx.slots.register({ name: general, id, priority: -100 }, () => null),
+  for (const [name, id] of [
+    ['settings.general.item', 'language'],
+    ['settings.general.group.updates.item', 'current-version'],
+  ] as const)
+    ctx.slots.inject(name, () =>
+      ctx.slots.register({ name, id, priority: -100 }, () => null),
     );
-    return () => remove.reverse().forEach((dispose) => dispose());
-  });
 
   ctx.inject(['locale', 'configForms'], (scope) => {
     scope.effect(() => {

@@ -392,6 +392,10 @@ async function setupSlots(
         children: {
           'settings.section': { kind: 'list', scope: 'root' },
           'settings.general.item': { kind: 'list', scope: 'root' },
+          'settings.general.group.display.item': {
+            kind: 'list',
+            scope: 'root',
+          },
           'settings.launcher': { kind: 'single', scope: 'root' },
           'settings.action': { kind: 'list', scope: 'root' },
         },
@@ -633,10 +637,11 @@ describe('public native settings assembly', () => {
       'font-size',
       'transcript-view',
       'current-version',
-      'permission',
-      'developer-tools',
     ])
       ctx.slots.register({ name: 'settings.general.item', id }, native);
+    const display = 'settings.general.group.display.item';
+    for (const id of ['permission', 'developer-tools'])
+      ctx.slots.register({ name: display, id }, native);
     ctx.slots.register(
       { name: 'settings.action', id: 'open-document' },
       native,
@@ -654,13 +659,20 @@ describe('public native settings assembly', () => {
       'current-version',
     ]);
     expect(
+      ctx.slots.entriesOfSlot(display).map(({ component }) => component),
+    ).not.toContain(native);
+    expect(
       (
         ctx.slots.entriesOfSlot('settings.action')[0]!.component as () => null
       )(),
     ).toBeNull();
     await plugin.dispose();
-    expect(nativeIds()).toContain('permission');
-    expect(nativeIds()).toContain('developer-tools');
+    expect(
+      ctx.slots
+        .entriesOfSlot(display)
+        .filter(({ component }) => component === native)
+        .map(({ options }) => options.id),
+    ).toEqual(['permission', 'developer-tools']);
     expect(ctx.slots.entries('settings.section')).toHaveLength(0);
     expect(ctx.slots.entriesOfSlot('settings.action')[0]?.component).toBe(
       native,
@@ -760,21 +772,27 @@ describe('public native settings assembly', () => {
         name: 'root',
         children: {
           'settings.general.item': { kind: 'list', scope: 'root' },
+          'settings.general.group.display.item': {
+            kind: 'list',
+            scope: 'root',
+          },
+          'settings.general.group.interaction.item': {
+            kind: 'list',
+            scope: 'root',
+          },
           'settings.action': { kind: 'list', scope: 'root' },
         },
       },
       owner,
     );
     const native = () => createElement('span', {}, 'native');
-    for (const id of [
-      'appearance',
-      'font-size',
-      'transcript-view',
-      'composer-enter',
-      'permission',
-      'developer-tools',
-    ])
+    for (const id of ['appearance', 'font-size', 'transcript-view'])
       ctx.slots.register({ name: 'settings.general.item', id }, native);
+    const display = 'settings.general.group.display.item';
+    const interaction = 'settings.general.group.interaction.item';
+    for (const id of ['permission', 'developer-tools'])
+      ctx.slots.register({ name: display, id }, native);
+    ctx.slots.register({ name: interaction, id: 'composer-enter' }, native);
     const plugin = ctx.plugin(
       { name: 'allrice-employee-settings-workbench', inject: ['slots'], apply },
       { workbench: true },
@@ -787,6 +805,10 @@ describe('public native settings assembly', () => {
         .filter((entry) => entry.component === native)
         .map((entry) => entry.options.id);
     expect(nativeIds()).toEqual(['appearance', 'font-size', 'transcript-view']);
+    for (const name of [display, interaction])
+      expect(
+        ctx.slots.entriesOfSlot(name).map(({ component }) => component),
+      ).not.toContain(native);
     // Read-only / loading host must not issue a doomed settings/mutate write.
     expect(set).not.toHaveBeenCalled();
 

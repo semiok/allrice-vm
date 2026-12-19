@@ -7,7 +7,10 @@ import {
 import { chromium, type Browser, type Page } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { startInstalledProfile } from './installed-profile';
-import { registerSubagentPanelBrowserTest } from './subagent-panel-browser';
+import {
+  registerSubagentPanelBrowserTest,
+  setSessionPanelVisible,
+} from './subagent-panel-browser';
 import {
   deliveryName,
   documentSession,
@@ -33,7 +36,7 @@ const suite =
   process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
     ? describe
     : describe.skip;
-suite('installed rc.2 subagent sidebar', registerSubagentPanelBrowserTest);
+suite('installed native subagent sidebar', registerSubagentPanelBrowserTest);
 suite('installed AllRice native Web composition', () => {
   let browser: Browser, page: Page;
   let host: Awaited<ReturnType<typeof startInstalledProfile>>;
@@ -127,9 +130,12 @@ suite('installed AllRice native Web composition', () => {
               .first()
               .isVisible(),
           ).toBe(true);
+          await setSessionPanelVisible(page, true);
           await page
-            .getByRole('button', { name: '1 个子智能体', exact: true })
+            .getByRole('region', { name: '子智能体', exact: true })
+            .getByText('共 1 项', { exact: true })
             .waitFor();
+          await setSessionPanelVisible(page, false);
           expect(
             await page
               .getByRole('tab', { name: /^(Chat|Trajectory|对话|轨迹)$/ })
@@ -244,7 +250,7 @@ suite('installed AllRice native Web composition', () => {
       throw error;
     }
   }, 60_000);
-  it('renders native controls and live work from a real rc.2 turn', async () => {
+  it('renders native controls and live work from a real current-generation turn', async () => {
     try {
       await page.evaluate(
         (id) => window.__allriceCompositionTest!.openSession(id),

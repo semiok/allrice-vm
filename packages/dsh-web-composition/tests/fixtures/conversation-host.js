@@ -32,15 +32,21 @@ class ConversationFixture extends LlmAdapter {
         provider,
         id: 'fixture-sol',
         name: 'Fixture Sol',
-        contextWindow: 1_000_000,
       },
       {
         provider,
         id: 'fixture-nova',
         name: 'Fixture Nova',
-        contextWindow: 1_000_000,
       },
     ]);
+  }
+
+  async resolveModel(provider, id) {
+    const model = (await this.listModels(provider)).find(
+      (row) => row.id === id,
+    );
+    if (!model) throw Error('Unknown native browser fixture model');
+    return { ...model, context: { contextWindow: 1_000_000 } };
   }
 
   async *stream({ messages, model, signal, tools }) {

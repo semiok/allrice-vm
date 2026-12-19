@@ -40,6 +40,7 @@ import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type {} from '@deepseek-ai/dsh-goal';
 import type {} from '@deepseek-ai/dsh-subagent';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
+import { ToolArgsError } from '@deepseek-ai/dsh-tools';
 import type {
   ToolDefinition,
   ToolDispatchExecution,
@@ -1910,6 +1911,17 @@ export function installAccountEmployeeToolGuard(
       exec.signal = active;
       let result: ToolExecutionResult;
       try {
+        // RC.4 compiles empty parameter maps as open objects. The account
+        // catalog has no options, and its result must only follow that call.
+        if (
+          subagent &&
+          exec.name === 'list_agents' &&
+          (typeof exec.arguments !== 'object' ||
+            exec.arguments === null ||
+            Array.isArray(exec.arguments) ||
+            Object.keys(exec.arguments).length !== 0)
+        )
+          throw new ToolArgsError(['list_agents accepts only an empty object']);
         if (isScheduleMutation(exec.name)) {
           if (!keepsAccountScheduleTarget(exec.name, exec.arguments))
             throw Error(

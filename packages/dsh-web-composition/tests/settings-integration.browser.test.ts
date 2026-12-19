@@ -353,9 +353,9 @@ suite(
       ).toBe(0);
       expect(
         await general.evaluate((slot) => {
-          const firstRow = [...slot.children].find(
-            (child) => child.getClientRects().length > 0,
-          );
+          const firstRow = [
+            ...slot.querySelectorAll(':scope > [data-slot-item] > *'),
+          ].find((child) => child.getClientRects().length > 0);
           return {
             title:
               firstRow?.firstElementChild?.textContent ?? firstRow?.textContent,
@@ -1080,7 +1080,7 @@ suite('production settings owner in the installed rc.2 workbench', () => {
       await appearance.waitFor();
       expect(await general.getAttribute('aria-current')).toBe('true');
       expect(await dialog.getByText('语言', { exact: true }).count()).toBe(0);
-      expect(await dialog.getByText(/当前版本|0\.2\.1-rc\.2/).count()).toBe(0);
+      expect(await dialog.getByText(/当前版本|0\.3\.0-rc\.4/).count()).toBe(0);
 
       for (const mode of ['light', 'dark'] as const) {
         await setTheme(mode);
