@@ -1,5 +1,6 @@
 /* Loaded by the account document before the native composer can paint. */
-[data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
+.allrice-account-workbench
+  [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
   > [data-slot='conversation.hero.frame']
   [data-conversation-scroll]:not([data-conversation-scroll] *) {
   justify-content: flex-end;
@@ -7,7 +8,8 @@
   scrollbar-gutter: auto;
 }
 
-[data-conversation-content][data-content-phase='hero']
+.allrice-account-workbench
+  [data-conversation-content][data-content-phase='hero']
   > [data-slot='conversation.hero.frame']
   [data-conversation-scroll]:not([data-conversation-scroll] *)
   > [data-composer-seat] {
