@@ -1192,12 +1192,21 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
                 [ "$3 $4" = 'running 73001 managed' ] && [ "$(contract_row)" = row:2 ] || return 99
                 [ -z "${5:-}" ] || [ "$5" = 661e00de-c0fc-45e6-a1db-bfd158aedad8 ] || return 99
                 echo owner >> "$TRACE"
+                if [ "$CASE" = boot-before-smoke ]; then
+                    touch "$INFLIGHT/restarted"
+                    [ "$(job_state)" = "$3" ] || return 1
+                fi
                 if [ -n "${5:-}" ]; then
                     case "$CASE" in boot-changed|boot-and-smoke) return 1 ;; esac
                 fi
                 echo 661e00de-c0fc-45e6-a1db-bfd158aedad8
             }
-            job_state() { echo 'running 73001'; }
+            job_state() {
+                if [ -f "$INFLIGHT/restarted" ]; then echo 'running 73002'; else echo 'running 73001'; fi
+            }
+            # The first-owner timeout needs no wall-clock delay in this fixture.
+            seq() { printf '1\n2\n'; }
+            sleep() { :; }
             deploy_smoke() {
                 [ -f "$INFLIGHT/person-vm-resign.json" ] || return 99
                 echo smoke >> "$TRACE"
@@ -1215,6 +1224,7 @@ if (process.env.FAIL_SMOKE_PREFLIGHT === '1') {
             ('verify', ['stop:restore'] + reverse[1:], 4),
             ('startup-early', ['start:bbbbbbbb'] + reverse, 1),
             ('startup-late', ['start:bbbbbbbb', 'forward'], 1),
+            ('boot-before-smoke', ['start:bbbbbbbb', 'owner', 'owner'], 1),
             ('smoke', ['start:bbbbbbbb', 'owner', 'smoke', 'owner', 'forward'], 5),
             ('boot-changed', ['start:bbbbbbbb', 'owner', 'smoke', 'owner'], 1),
             ('boot-and-smoke', ['start:bbbbbbbb', 'owner', 'smoke', 'owner'], 5),

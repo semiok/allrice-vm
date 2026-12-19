@@ -1175,6 +1175,7 @@ class Config(unittest.TestCase):
                     script = release / entry
                     script.parent.mkdir(parents=True)
                     script.touch()
+                (release / 'package.json').write_text('{"engines":{"node":">=22.0.0"}}')
                 (release / '.local').mkdir()
                 (release / '.local/dev-build-identity.json').write_text(json.dumps(dict(
                     repository='semiok/allrice-vm', repositoryId=1469490636, environment='dev',

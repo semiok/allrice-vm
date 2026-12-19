@@ -1366,10 +1366,10 @@ deploy() {
   local downtime=$(( $(date +%s) - down_at ))
   if [ "$resign" = 1 ]; then
     local candidate_process boot smoke_rc=0
+    MANAGED_BOOT_UNCONFIRMED=1
     candidate_process=$(job_state "$WORKER_LABEL" "$WORKER_PLIST" "$rel") &&
       boot=$(wait_for_managed_vm_owner "$rel" no "$candidate_process") ||
       die "candidate Person VM Host readiness is unconfirmed"
-    MANAGED_BOOT_UNCONFIRMED=1
     deploy_smoke "$rel" "$sha" "$smoke_out" || smoke_rc=$?
     verify_restored_vm_owner "$rel" no "$candidate_process" managed "$boot" >/dev/null ||
       die "candidate Person VM Host readiness changed during smoke. See $smoke_out/result.json" "$((smoke_rc == 0 ? 1 : smoke_rc))"

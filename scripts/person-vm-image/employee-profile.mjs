@@ -8,7 +8,7 @@ import {
   runCommand,
   hostEnvironment,
 } from '../../packages/person-vm/dist/process.js';
-import { stageEmployeeProfileNativeInputs } from './verify.mjs';
+import { source, stageEmployeeProfileNativeInputs } from './verify.mjs';
 import {
   checkProfileArchiveReceipt,
   guestProfileArchivePath,
@@ -48,7 +48,7 @@ const addresses = (networkInterfaces().eth0 ?? []).filter(row => row.family === 
 const [entry] = addresses;
 const fields = entry?.address.split('.').map(Number);
 if (process.platform !== 'linux' || process.arch !== 'arm64' ||
-    process.version !== 'v22.23.2' || addresses.length !== 1 || entry.internal ||
+    process.version !== 'v${source.nodeVersion}' || addresses.length !== 1 || entry.internal ||
     entry.cidr !== entry.address + '/30' || fields[3] % 4 !== 2 ||
     !(fields[0] === 10 || (fields[0] === 172 && fields[1] >= 16 && fields[1] <= 31) ||
       (fields[0] === 192 && fields[1] === 168)))
