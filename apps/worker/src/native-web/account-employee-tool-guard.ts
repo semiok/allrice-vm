@@ -30,17 +30,16 @@ import type * as LinuxAccount from '@allrice/person-vm/linux-account-guest';
 import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PresetDefinition } from '@deepseek-ai/dsh-agent-preset-registry';
-import type {
-  AssistantMessage,
-  GenerateOptions,
+import {
+  type AssistantMessage,
+  type GenerateOptions,
   HarnessError,
-  ToolSchema,
+  type ToolSchema,
 } from '@deepseek-ai/dsh-llm';
 import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type {} from '@deepseek-ai/dsh-goal';
 import type {} from '@deepseek-ai/dsh-subagent';
 import type { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
-import { ToolArgsError } from '@deepseek-ai/dsh-tools';
 import type {
   ToolDefinition,
   ToolDispatchExecution,
@@ -1921,7 +1920,10 @@ export function installAccountEmployeeToolGuard(
             Array.isArray(exec.arguments) ||
             Object.keys(exec.arguments).length !== 0)
         )
-          throw new ToolArgsError(['list_agents accepts only an empty object']);
+          throw new HarnessError(
+            'list_agents accepts only an empty object',
+            'INVALID_ARGS',
+          );
         if (isScheduleMutation(exec.name)) {
           if (!keepsAccountScheduleTarget(exec.name, exec.arguments))
             throw Error(
