@@ -16,6 +16,7 @@ import {
   personVmArtifactVersions,
   principalBuildVersion,
   runPrecheck,
+  verifiedReferenceRetirement,
 } from './dsh-upgrade-precheck.mjs';
 
 const root = resolve(import.meta.dirname, '..');
@@ -1090,6 +1091,89 @@ it('requires the observed model provider to be present and active in the isolate
     id: 'llm-deepseek',
     surface: 'model-requests',
   });
+});
+
+it('requires matching captures, explicit disable and no observed outbound for an RC.2 retirement', () => {
+  const name = 'web-client';
+  const priorVersion = '0.2.1-rc.2';
+  const input = copy(snapshot);
+  input.version = '0.3.0-rc.4';
+  const reference = input.reference.profiles[name];
+  const actual = input.profiles[name];
+  const id = 'plugin-package-inventory-deepseek';
+  const retired = { kind: 'plugin', id, surface: 'plugin-inventory' };
+  const installed = { id, package: '@deepseek-ai/dsh-' + id, state: 'enabled' };
+  reference.plugins = reference.plugins.filter((row) => row.id !== id);
+  reference.plugins.push(installed);
+  actual.plugins = actual.plugins.filter((row) => row.id !== id);
+  actual.plugins.push({ ...installed, state: 'disabled' });
+  input.composed = copy(input.profiles);
+  const verify = () =>
+    verifiedReferenceRetirement(priorVersion, input, name, retired);
+
+  expect(verify()).toBe(true);
+  expect(verifiedReferenceRetirement(input.version, input, name, retired)).toBe(
+    false,
+  );
+  actual.contextSha256 = 'b'.repeat(64);
+  expect(verify()).toBe(false);
+  actual.contextSha256 = reference.contextSha256;
+  actual.plugins.at(-1).state = 'enabled';
+  expect(verify()).toBe(false);
+  actual.plugins.at(-1).state = 'disabled';
+  input.reference.outbound.observations.push({
+    profile: name,
+    id: 'llm-deepseek',
+    purpose: 'authorized-model-turn',
+    state: 'enabled',
+    surface: 'model-requests',
+    fields: ['dsh_plugin_packages'],
+    destinations: ['local'],
+  });
+  expect(verify()).toBe(false);
+});
+
+it('blocks a plugin inventory field even when the outbound observation labels it as a model request', async () => {
+  const reports = await useSnapshot((candidate) => {
+    for (const { outbound } of [candidate.reference, candidate]) {
+      const row = outbound.observations.find(
+        (item) => item.profile === 'worker',
+      );
+      row.fields.push('dsh_plugin_packages');
+    }
+  }, 'unapproved-plugin-inventory-field.json');
+  expect(reports['outbound-surface-diff'].findings).toEqual(
+    ['reference', 'candidate'].map((source) => ({
+      code: 'unapproved-outbound-surface',
+      source,
+      profile: 'worker',
+      id: 'llm-deepseek',
+      surface: 'model-requests',
+    })),
+  );
+});
+
+it('requires the old registry probe to be absent from the active candidate and disabled on disk', () => {
+  const name = 'web-client';
+  const input = copy(snapshot);
+  input.version = '0.3.0-rc.4';
+  input.composed = copy(input.profiles);
+  const host = input.composed[name].plugins.find(
+    ({ id }) => id === 'allrice-plugin-manager-host',
+  );
+  host.config = { registryProbeEnabled: false };
+  const id = 'pluginRegistryProbe/fastest';
+  input.reference.profiles[name].capabilities.rpc.push(id);
+  const retirement = { kind: 'rpc', id, surface: 'plugin-installation' };
+  const verify = () =>
+    verifiedReferenceRetirement('0.2.1-rc.2', input, name, retirement);
+
+  expect(verify()).toBe(true);
+  host.config.registryProbeEnabled = true;
+  expect(verify()).toBe(false);
+  host.config.registryProbeEnabled = false;
+  input.profiles[name].capabilities.rpc.push(id);
+  expect(verify()).toBe(false);
 });
 
 it('blocks model-facing Goal tools on the ordinary Web profile while retaining history RPC', async () => {

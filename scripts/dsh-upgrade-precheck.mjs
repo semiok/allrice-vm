@@ -8,7 +8,10 @@ import { parse } from 'yaml';
 import semver from 'semver';
 import ts from 'typescript';
 import { accountNativeProfileRestrictions } from '../packages/contracts/src/d-entry-account-workbench.ts';
-import { sensitivePageUpgradeCapability } from '../packages/d-entry-principal/src/page-capability-policy.ts';
+import {
+  isPageNativeMethod,
+  sensitivePageUpgradeCapability,
+} from '../packages/d-entry-principal/src/page-capability-policy.ts';
 import {
   collectPrivateDshImports,
   distributionFacts,
@@ -61,6 +64,14 @@ const managedGoalRows = ['command-goal', 'goal-round-driver'];
 const presetGoalPackages = new Set(
   [...managedGoalRows, 'tool-goal'].map((id) => '@deepseek-ai/dsh-' + id),
 );
+const managedPresetExcludedPackages = new Set([
+  ...presetGoalPackages,
+  '@deepseek-ai/dsh-plugin-manager/tools',
+]);
+const stockNativePickerPackages = new Set([
+  '@deepseek-ai/dsh-host-directory-picker-native',
+  '@deepseek-ai/dsh-client-ui-directory-picker-native',
+]);
 const packageSections = [
   'dependencies',
   'optionalDependencies',
@@ -183,6 +194,14 @@ function surfaces(...identities) {
   return Object.keys(surfacePatterns).filter((key) =>
     surfacePatterns[key].test(names),
   );
+}
+
+function observedSurfaces(row) {
+  return new Set([
+    row.surface,
+    ...surfaces(row.id, row.purpose),
+    ...(row.fields.includes('dsh_plugin_packages') ? ['plugin-inventory'] : []),
+  ]);
 }
 
 function delta(before, after) {
@@ -414,12 +433,12 @@ function profileRows(
       ? config.plugins.filter((entry) => typeof entry?.name === 'string')
       : [];
     const children = group && Array.isArray(config) ? config : pluginList;
-    // Mirror nativeEmployeePresetPatches: ordinary employee presets suppress
-    // the stock Goal entries. CUA and any other nested contributions stay visible.
+    // Mirror the ordinary employee's native preset restrictions. Other nested
+    // contributions still have to match the running profile.
     const selected =
       managed && preset
         ? children
-            .filter(({ name }) => !presetGoalPackages.has(name))
+            .filter(({ name }) => !managedPresetExcludedPackages.has(name))
             .map((entry) =>
               entry.name === '@deepseek-ai/dsh-skill-filesystem'
                 ? { ...entry, disabled: true }
@@ -1236,6 +1255,17 @@ function reconcileProfile(name, configured, runtime, source, blocks) {
   const observed = new Map(runtime.plugins.map((row) => [key(row), row]));
   const webPresets =
     name === 'web-client' ? presetPaths(configured.plugins) : [];
+  const stockPicker =
+    name === 'upstream-default' &&
+    [configured, runtime].every(({ plugins }) =>
+      plugins.some(
+        (row) =>
+          row.id === 'directory-picker' &&
+          pluginPath(row) === row.id &&
+          row.package === '@deepseek-ai/dsh-host-directory-picker-auto' &&
+          row.state === 'enabled',
+      ),
+    );
   const mismatch = (row, reason) =>
     blocks.push({
       code: 'profile-composition-mismatch',
@@ -1261,13 +1291,94 @@ function reconcileProfile(name, configured, runtime, source, blocks) {
         name !== 'upstream-default' &&
         row.id.startsWith('allrice-') &&
         /^local-path-sha256:[a-f0-9]{64}$/.test(profileIdentity(row.package));
-      if (!launchService) mismatch(row, 'unexpected-runtime-entry');
+      // The stock picker loads its platform backend with a Cordis-generated
+      // entry ID. Managed profiles use the explicitly configured browse picker.
+      const platformPicker =
+        stockPicker &&
+        stockNativePickerPackages.has(row.package) &&
+        /^[a-f0-9]{8}$/.test(row.id) &&
+        pluginPath(row) === row.id;
+      if (!launchService && !platformPicker)
+        mismatch(row, 'unexpected-runtime-entry');
     } else if (
       configuredRow.state === 'disabled' &&
       !accountGoalPlugin(name, runtime, row)
     )
       mismatch(row, 'disabled-entry-active');
   }
+}
+
+export function verifiedReferenceRetirement(
+  baselineVersion,
+  current,
+  name,
+  { kind, id, surface },
+) {
+  const inventory =
+    kind === 'plugin' &&
+    id === 'plugin-package-inventory-deepseek' &&
+    surface === 'plugin-inventory';
+  const registry =
+    name === 'web-client' &&
+    kind === 'rpc' &&
+    id === 'pluginRegistryProbe/fastest' &&
+    surface === 'plugin-installation';
+  const reference = current.reference?.profiles?.[name];
+  const actual = current.profiles[name];
+  const composition = current.composed?.[name];
+  if (
+    (!inventory && !registry) ||
+    baselineVersion !== '0.2.1-rc.2' ||
+    current.version !== '0.3.0-rc.4' ||
+    !webProfiles.includes(name) ||
+    !hasProfileEvidence(reference, name) ||
+    !hasProfileEvidence(actual, name) ||
+    reference.contextSha256 !== actual.contextSha256 ||
+    [current.reference.outbound, current.outbound].some(
+      (outbound) =>
+        outbound?.coverage?.[name]?.[surface] !== 'none' ||
+        outbound.observations.some(
+          (row) =>
+            row.profile === name &&
+            row.state !== 'disabled' &&
+            observedSurfaces(row).has(surface),
+        ),
+    )
+  )
+    return false;
+
+  // These two RC.2 registrations were retired in RC.4. The reference must
+  // still pass the outbound gate, including any observed inventory export.
+  if (inventory)
+    return [
+      [reference, 'enabled'],
+      [composition, 'disabled'],
+      [actual, 'disabled'],
+    ].every(([profile, state]) =>
+      profile?.plugins.some(
+        (row) =>
+          row.id === id &&
+          pluginPath(row) === id &&
+          row.package ===
+            '@deepseek-ai/dsh-plugin-package-inventory-deepseek' &&
+          row.state === state,
+      ),
+    );
+
+  return (
+    !isPageNativeMethod(id) &&
+    reference.capabilities.rpc.includes(id) &&
+    !actual.capabilities.rpc.includes(id) &&
+    !actual.capabilities.internalRequests.includes(id) &&
+    composition?.plugins.some(
+      (row) =>
+        row.id === 'allrice-plugin-manager-host' &&
+        pluginPath(row) === row.id &&
+        row.package === '@allrice/dsh-web-composition/host/plugin-manager' &&
+        row.state === 'enabled' &&
+        row.config?.registryProbeEnabled === false,
+    ) === true
+  );
 }
 
 function pluginChecks(baseline, current, blocks, reviews, supplied) {
@@ -1461,7 +1572,24 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
           id: safeProfileLabel(row.id),
           package: safeProfileLabel(row.package),
         };
-        if (denied || legacy)
+        const retiredReference =
+          source === 'reference' &&
+          row.state === 'enabled' &&
+          pluginPath(row) === row.id &&
+          row.package ===
+            '@deepseek-ai/dsh-plugin-package-inventory-deepseek' &&
+          verifiedReferenceRetirement(baseline.version, current, name, {
+            kind: 'plugin',
+            id: row.id,
+            surface: denied,
+          });
+        if (retiredReference)
+          reviews.push({
+            code: 'retired-reference-plugin',
+            ...detail,
+            surface: denied,
+          });
+        else if (denied || legacy)
           blocks.push({
             code: denied ? 'unauthorized-plugin' : 'legacy-plugin-reopened',
             ...detail,
@@ -1481,6 +1609,24 @@ function pluginChecks(baseline, current, blocks, reviews, supplied) {
                 );
           if (!denied && !legacyCapability(goalAllowed, kind, id, inventory))
             continue;
+          if (
+            source === 'reference' &&
+            verifiedReferenceRetirement(baseline.version, current, name, {
+              kind,
+              id,
+              surface: denied,
+            })
+          ) {
+            reviews.push({
+              code: 'retired-reference-capability',
+              profile: name,
+              source,
+              kind,
+              id,
+              surface: denied,
+            });
+            continue;
+          }
           blocks.push({
             code: denied
               ? 'unauthorized-capability'
@@ -1620,7 +1766,7 @@ function outboundChecks(baseline, current, blocks, supplied) {
     ['candidate', observed, current.profiles],
   ]) {
     for (const row of proof?.observations ?? []) {
-      const { profile, id, state, surface, purpose } = row;
+      const { profile, id, state, surface } = row;
       if (state === 'disabled') continue;
       const isolated = profiles?.[profile];
       const plugins =
@@ -1643,7 +1789,7 @@ function outboundChecks(baseline, current, blocks, supplied) {
           surface,
         });
       if (profile === 'upstream-default') continue;
-      const labels = new Set([surface, ...surfaces(id, purpose)]);
+      const labels = observedSurfaces(row);
       const denied = deniedSurfaces.some((key) => labels.has(key));
       const sensitive = privateOutboundSurfaces.some((key) => labels.has(key));
       const approved = approvals.some((prior) => matchesOutbound(row, prior));
