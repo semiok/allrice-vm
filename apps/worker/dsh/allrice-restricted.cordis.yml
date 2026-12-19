@@ -72,6 +72,9 @@
             contextWindow: !!js Number(process.env.DSH_CONTEXT_WINDOW ?? 200000)
             maxTokens: !!js Number(process.env.DSH_MAX_OUTPUT_TOKENS ?? 32768)
 
+- id: deepseek-auth
+  name: '@deepseek-ai/dsh-deepseek-auth'
+
 - id: llm-deepseek
   name: '@deepseek-ai/dsh-llm-deepseek-api-key'
   config:

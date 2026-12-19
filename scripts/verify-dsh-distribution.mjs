@@ -232,6 +232,7 @@ const allowedProfilePackages = new Set(
     'authorization',
     'attachment-local',
     'llm-pi-ai',
+    'deepseek-auth',
     'llm-deepseek-api-key',
     'llm',
     'session-store',

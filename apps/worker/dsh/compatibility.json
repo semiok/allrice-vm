@@ -33,6 +33,7 @@
     "authorization",
     "attachments",
     "llm-provider-router",
+    "deepseek-auth",
     "llm-deepseek",
     "timer",
     "llm",
