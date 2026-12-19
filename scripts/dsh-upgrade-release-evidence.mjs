@@ -184,6 +184,56 @@ export function verifyU4CaptureBinding(capture, expected, companions) {
     compare(part, capture, 'all capture parts must come from one runtime');
 }
 
+export const u4ProbeSessionId = (runId) => 'met309-' + runId;
+export const u4ProbePrompt = (sessionId) =>
+  'MET309 observation for ' + sessionId;
+
+export function verifyU4NativeProbe({ sessionId, events }) {
+  assert(
+    typeof sessionId === 'string' && sessionId.length,
+    'native probe session',
+  );
+  const containsText = (message, text) =>
+    message.content.some(
+      (block) => block.type === 'text' && block.text === text,
+    );
+  const starts = events.filter((event) => event.type === 'turn/start');
+  const ends = events.filter((event) => event.type === 'turn/end');
+  assert(
+    starts.length === 1 && ends.length === 1,
+    'one completed native probe turn',
+  );
+  const [start] = starts;
+  const [end] = ends;
+  const turn = start.data.turn;
+  const input = events.find(
+    ({ type, data }) =>
+      type === 'user/message' &&
+      data.role === 'user' &&
+      data.source.kind === 'user' &&
+      containsText(data, u4ProbePrompt(sessionId)),
+  );
+  const output = events.find(
+    ({ type, data }) =>
+      type === 'assistant/message' &&
+      data.turn === turn &&
+      data.message.role === 'assistant' &&
+      data.message.source.kind === 'model' &&
+      containsText(data.message, 'MET309_LOCAL_RECEIPT'),
+  );
+  assert(
+    input?.data.id &&
+      output?.data.message.id &&
+      start.seq < input.seq &&
+      input.seq < output.seq &&
+      output.seq < end.seq &&
+      end.data.turn === turn &&
+      end.data.reason.kind === 'completed' &&
+      !events.some(({ type }) => type === 'assistant/attempt'),
+    'native probe did not commit its reply and completed turn',
+  );
+}
+
 export function verifyU4CaptureResult(
   profile,
   side,
@@ -237,10 +287,11 @@ export function verifyU4CaptureResult(
     }
   } else {
     assert.equal(
-      receipt.checks.nativeReply,
-      true,
-      'native model reply was not delivered',
+      receipt.nativeProbe?.sessionId,
+      u4ProbeSessionId(receipt.capture.runId),
+      'native probe must belong to the captured session',
     );
+    verifyU4NativeProbe(receipt.nativeProbe);
     compare(receipt.checks.activeDenied, [], 'forbidden active Profile plugin');
     compare(receipt.checks.toolsDenied, [], 'forbidden tool in Profile');
   }
@@ -398,6 +449,11 @@ export async function verifyU4ReleaseEvidence({
       ),
     ).href
   );
+  const { compilePrincipalHost } = await import(
+    pathToFileURL(resolve(workspace, 'packages/d-entry-principal/build.mjs'))
+      .href
+  );
+  const compiledPrincipal = await compilePrincipalHost();
   const webStages = new Map();
   for (const role of ['web-client', 'account-web']) {
     const artifactPath = loadedArtifacts[role];
@@ -432,6 +488,11 @@ export async function verifyU4ReleaseEvidence({
       directory,
       manifestSha256: manifest.artifacts[role].sha256,
     });
+    assert.equal(
+      principal,
+      compiledPrincipal.source,
+      'released Principal must match its compiled policy source',
+    );
     webStages.set(role, u4WebStageIdentity(files, principal));
   }
   const sources = [u4SourceIdentity(workspace, baselineHead), candidateSource];

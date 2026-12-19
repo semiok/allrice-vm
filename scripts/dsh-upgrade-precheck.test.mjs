@@ -14,10 +14,12 @@ import { afterAll, beforeAll, expect, it, vi } from 'vitest';
 import { parse, parseDocument, stringify } from 'yaml';
 import {
   summarizeU4ModelTraffic,
+  u4ProbePrompt,
   verifyU4CaptureBinding,
   verifyU4CaptureResult,
   verifyU4ModelRequestCorrelation,
   verifyU4ModelTraffic,
+  verifyU4NativeProbe,
 } from './dsh-upgrade-release-evidence.mjs';
 import {
   personVmArtifactVersions,
@@ -1221,6 +1223,56 @@ it('rejects a complete set of Profile files from a failed or unsafe capture', ()
       },
     }),
   ).toThrow('forbidden module in effective client graph');
+});
+
+it('requires the matched native input, committed message, and completed turn', () => {
+  const sessionId = 'met309-native-probe';
+  const input = {
+    type: 'user/message',
+    seq: 2,
+    data: {
+      role: 'user',
+      id: 'input',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: u4ProbePrompt(sessionId) }],
+    },
+  };
+  const start = { type: 'turn/start', seq: 1, data: { turn: 1 } };
+  const output = {
+    type: 'assistant/message',
+    seq: 3,
+    data: {
+      turn: 1,
+      message: {
+        role: 'assistant',
+        id: 'reply',
+        source: { kind: 'model' },
+        content: [{ type: 'text', text: 'MET309_LOCAL_RECEIPT' }],
+      },
+    },
+  };
+  const end = {
+    type: 'turn/end',
+    seq: 4,
+    data: { turn: 1, reason: { kind: 'completed' } },
+  };
+  expect(() =>
+    verifyU4NativeProbe({ sessionId, events: [start, input, output, end] }),
+  ).not.toThrow();
+  expect(() =>
+    verifyU4NativeProbe({
+      sessionId,
+      events: [
+        start,
+        input,
+        { ...output, type: 'assistant/attempt' },
+        {
+          ...end,
+          data: { ...end.data, reason: { kind: 'error' } },
+        },
+      ],
+    }),
+  ).toThrow('native probe did not commit its reply and completed turn');
 });
 
 it('matches repeated requests by observation group without leaving unmatched records', () => {

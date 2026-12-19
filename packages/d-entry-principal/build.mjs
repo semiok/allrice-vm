@@ -294,47 +294,7 @@ export async function sealPrincipalArtifacts(
   );
 }
 
-async function buildPrincipal() {
-  // A partial generation/build is never a prepared artifact: remove the old
-  // receipt first and only publish the new receipt after all outputs validate.
-  await rm(resolve(lib, 'current-principal.manifest.json'), { force: true });
-  await mkdir(lib, { recursive: true });
-  const { generated, expectedGenerated } = await withPrincipalGeneratorInput(
-    (options) => {
-      const analysis = new WorkspaceAnalyzer(options).analyze();
-      const host = analysis.faces.find((face) => face.face === 'host');
-      if (!host) throw Error('PRINCIPAL_HOST_MODEL_MISSING');
-      const generated = new FaceModelEmitter(host).emit(manifest.name);
-      if (!generated.remote) throw Error('PRINCIPAL_REMOTE_MODEL_MISSING');
-      // Keep the emitter's immutable strings before running any output writers.
-      const expectedGenerated = Object.freeze({
-        'typert.host.js': generated.js,
-        'typert.host.d.ts': generated.dts,
-        'typert.remote-client.js': generated.remote.js,
-        'typert.remote-client.d.ts': generated.remote.dts,
-        'typert.remote-client.d.ts.map': generated.remote.dtsMap,
-      });
-      return { generated, expectedGenerated };
-    },
-  );
-  writePackageArtifacts(root, [
-    { ...generated, packageRoot: relative(workspace, root) },
-  ]);
-  await writeFile(
-    resolve(lib, 'artifacts.js'),
-    "export { TYPERT } from './typert.host.js';\nexport { TYPERT_REMOTE } from './typert.remote-client.js';\n",
-  );
-  await build({
-    absWorkingDir: root,
-    entryPoints: { types: 'src/types.ts', policy: 'src/policy.ts' },
-    outdir: 'lib',
-    bundle: true,
-    platform: 'node',
-    target: 'node22',
-    format: 'esm',
-    external: ['@deepseek-ai/*'],
-  });
-
+export async function compilePrincipalHost() {
   // Source, contracts, Zod and both generated contributions are one closure.
   // Only public guest DSH/Cordis exports stay external so class/service identity
   // is the actual Host's identity, resolved from its trusted CLI, not this tree.
@@ -416,6 +376,51 @@ ${compiled.text}
   return module.exports.apply(ctx, config);
 }
 `;
+  return { source, modules };
+}
+
+async function buildPrincipal() {
+  // A partial generation/build is never a prepared artifact: remove the old
+  // receipt first and only publish the new receipt after all outputs validate.
+  await rm(resolve(lib, 'current-principal.manifest.json'), { force: true });
+  await mkdir(lib, { recursive: true });
+  const { generated, expectedGenerated } = await withPrincipalGeneratorInput(
+    (options) => {
+      const analysis = new WorkspaceAnalyzer(options).analyze();
+      const host = analysis.faces.find((face) => face.face === 'host');
+      if (!host) throw Error('PRINCIPAL_HOST_MODEL_MISSING');
+      const generated = new FaceModelEmitter(host).emit(manifest.name);
+      if (!generated.remote) throw Error('PRINCIPAL_REMOTE_MODEL_MISSING');
+      // Keep the emitter's immutable strings before running any output writers.
+      const expectedGenerated = Object.freeze({
+        'typert.host.js': generated.js,
+        'typert.host.d.ts': generated.dts,
+        'typert.remote-client.js': generated.remote.js,
+        'typert.remote-client.d.ts': generated.remote.dts,
+        'typert.remote-client.d.ts.map': generated.remote.dtsMap,
+      });
+      return { generated, expectedGenerated };
+    },
+  );
+  writePackageArtifacts(root, [
+    { ...generated, packageRoot: relative(workspace, root) },
+  ]);
+  await writeFile(
+    resolve(lib, 'artifacts.js'),
+    "export { TYPERT } from './typert.host.js';\nexport { TYPERT_REMOTE } from './typert.remote-client.js';\n",
+  );
+  await build({
+    absWorkingDir: root,
+    entryPoints: { types: 'src/types.ts', policy: 'src/policy.ts' },
+    outdir: 'lib',
+    bundle: true,
+    platform: 'node',
+    target: 'node22',
+    format: 'esm',
+    external: ['@deepseek-ai/*'],
+  });
+
+  const { source, modules } = await compilePrincipalHost();
   await writeFile(resolve(lib, 'host.js'), source);
   const declarations = spawnSync(
     process.execPath,
