@@ -19,6 +19,7 @@ import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
 import {
   createAssistantMessage,
   createUserMessage,
+  ReasoningEffortId,
   type UserMessage,
 } from '@deepseek-ai/dsh-llm';
 import ScheduleService from '@deepseek-ai/dsh-schedule';
@@ -26,7 +27,6 @@ import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import type { ToolExecutionInput } from '@deepseek-ai/dsh-tools';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { TYPERT_REMOTE as Schedule } from '@deepseek-ai/dsh-schedule/remote';
-import { ReasoningEffortId } from '@deepseek-ai/dsh-llm';
 import { afterEach, expect, it, vi } from 'vitest';
 import { z } from 'zod';
 import {
@@ -522,8 +522,20 @@ it.skipIf(!cli).each([
     };
     const wireFailure = deferredPromptFact<never>();
     void wireFailure.promise.catch(() => {});
-    const checkWire = <T>(fact: Promise<T>) =>
-      waitForPromptFact(Promise.race([wireFailure.promise, fact]), signal);
+    const checkWire = async <T>(fact: Promise<T>, stage?: string) => {
+      try {
+        return await waitForPromptFact(
+          Promise.race([wireFailure.promise, fact]),
+          signal,
+        );
+      } catch (cause) {
+        if (signal.aborted && stage)
+          throw Error('Missing Schedule fixture receipt for ' + stage, {
+            cause,
+          });
+        throw cause;
+      }
+    };
     const capability = 'a'.repeat(43);
     let ordinaryStreams = 0;
     let streamRequests = 0;
@@ -1218,7 +1230,7 @@ it.skipIf(!cli).each([
     expect(await submit(nativeRequestId, humanText, 'queue')).toMatchObject({
       value: { accepted: true },
     });
-    const nativeAttempt = await checkWire(selected.promise);
+    const nativeAttempt = await checkWire(selected.promise, 'original prompt');
     if (fixtureMemory) {
       try {
         expect(await checkWire(memoryStarted.promise)).toMatchObject({
@@ -1244,7 +1256,7 @@ it.skipIf(!cli).each([
         commitMemory.resolve('committed-private-fixture-call');
       }
     }
-    const tool = await checkWire(proofs.promise);
+    const tool = await checkWire(proofs.promise, 'native schedule tool');
     const schedule = fixtureMemory
       ? await checkWire(scheduleAttempt.promise)
       : nativeAttempt;
@@ -1272,7 +1284,7 @@ it.skipIf(!cli).each([
     expect(tool.human).toEqual(schedule.observation);
     expect(tool.assistantSequence).toBeGreaterThan(schedule.cursor);
     expect(tool.sequence).toBeGreaterThan(tool.assistantSequence);
-    await checkWire(nextChange());
+    await checkWire(nextChange(), 'schedule change event');
 
     const observation = await checkWire(opened.promise);
     if (fixtureMemory) {
@@ -1297,7 +1309,9 @@ it.skipIf(!cli).each([
         dispatch: { kind: 'sealed-handler', version: handlerVersion },
       });
     }
-    expect(await checkWire(observation.settled)).toBe('ended');
+    expect(
+      await checkWire(observation.settled, 'original turn settlement'),
+    ).toBe('ended');
     if (revokeConfirmation) {
       expect(refusedConfirmation).toBe(true);
       expect(ordinaryStreams).toBe(1);
@@ -1310,7 +1324,7 @@ it.skipIf(!cli).each([
         ),
       ).toMatchObject({ reason: 'error' });
     } else {
-      await checkWire(wires.title.promise);
+      await checkWire(wires.title.promise, 'title model request');
       expect(ordinaryStreams).toBeGreaterThanOrEqual(2);
     }
     if (fixtureMemory) {
@@ -1372,7 +1386,10 @@ it.skipIf(!cli).each([
     });
     expect(await catalog()).toEqual([task]);
     if (!fixtureMemory) {
-      const follow = await checkWire(confirmation.promise);
+      const follow = await checkWire(
+        confirmation.promise,
+        'schedule confirmation',
+      );
       expect(follow.digest).toBe(firstRequestDigest);
       expect(confirmationId).toBe(task.id);
       if (revokeConfirmation) expect(confirmationPayload).toBeUndefined();
@@ -1497,7 +1514,10 @@ it.skipIf(!cli).each([
         const next = await restartRetained(adapter);
         restarted.resolve(next.owner);
       }
-      const { messages, turn } = await checkWire(delivered.promise);
+      const { messages, turn } = await checkWire(
+        delivered.promise,
+        'scheduled delivery',
+      );
       expect(messages).toHaveLength(1);
       expect(messages[0]?.scheduleIds).toEqual([task.id]);
       if (coldDelivery)
@@ -1521,7 +1541,7 @@ it.skipIf(!cli).each([
         expect(terminal.reason).toBe('error');
         expect(streamRequests).toBe(streamsBeforeDelivery);
       } else {
-        await checkWire(wires.reminder.promise);
+        await checkWire(wires.reminder.promise, 'scheduled model stream');
       }
       if (skillHistoryReplay) {
         const address = {
@@ -1588,7 +1608,7 @@ it.skipIf(!cli).each([
               signal,
             ),
           ).resolves.toMatchObject({ value: { accepted: true } });
-          await checkWire(result.promise);
+          await checkWire(result.promise, 'skill history replay ' + phase);
           expect(
             await owner.waitNativeTurnEnd(
               context,

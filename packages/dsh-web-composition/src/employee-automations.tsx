@@ -70,6 +70,7 @@ type TaskTabProps = {
     read(sessionId: string, tab: TabTarget): { id: string } | undefined;
   };
 };
+type TaskEditorState = { drafts: Record<string, unknown> };
 type NativeProps = {
   useSessions: <T>(select: (value: Sessions) => T) => T;
   useCatalog: <T>(select: (value: Catalog) => T) => T;
@@ -77,6 +78,8 @@ type NativeProps = {
   onDelete?(id: string): Promise<string>;
   onNewTask?(): void;
   onRetry(): Promise<void>;
+  useStore: <T>(select: (value: TaskEditorState) => T) => T;
+  actions: { clearDraft(key: string): void };
   t(key: string, ...values: unknown[]): string;
 };
 
@@ -168,6 +171,28 @@ function wrapSchedule(
         ? lastSchedule.current.schedule
         : null;
     const directory = schedule?.directory;
+    const editor = props.useStore((state) => state);
+    const authorizedEditor = (snapshot ?? retained)?.catalog;
+    const authorizedDraftIds = new Set(
+      authorizedEditor?.records.map(({ id }) => `task:${id}`),
+    );
+    if (authorizedEditor) authorizedDraftIds.add('new');
+    const retiredDrafts = account
+      ? Object.keys(editor.drafts).filter((key) => !authorizedDraftIds.has(key))
+      : [];
+    const editorView = retiredDrafts.length
+      ? {
+          ...editor,
+          drafts: Object.fromEntries(
+            Object.entries(editor.drafts).filter(([key]) =>
+              authorizedDraftIds.has(key),
+            ),
+          ),
+        }
+      : editor;
+    useLayoutEffect(() => {
+      for (const key of retiredDrafts) props.actions.clearDraft(key);
+    }, [retiredDrafts, props.actions]);
     const [selection, setSelection] = useState<string>();
     const [editorRevision, resetEditor] = useState(0);
     if (
@@ -359,6 +384,7 @@ function wrapSchedule(
         {...props}
         useSessions={(select) => select(projected)}
         useCatalog={(select) => select(panelCatalog)}
+        useStore={(select) => select(editorView)}
         onDelete={
           props.onDelete &&
           (async (id) => {
@@ -620,7 +646,15 @@ export function bindEmployeeAutomations(ctx: Context, navigation: Navigation) {
               name === 'main',
               () => scope.layout.beginNavigation(),
             );
-            dispose = scope.slots.register({ name, key, ...shared }, Wrapper);
+            dispose = scope.slots.register(
+              {
+                name,
+                key,
+                ...(next.store && { store: next.store }),
+                ...shared,
+              },
+              Wrapper,
+            );
           } else {
             const Wrapper = wrapScheduleCatalog(
               next.component as ComponentType<ScheduleCatalogProps>,
