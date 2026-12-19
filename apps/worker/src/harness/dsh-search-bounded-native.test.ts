@@ -1,3 +1,4 @@
+import { WEB_SEARCH_MAX_RESULTS } from '@deepseek-ai/dsh-tool-web';
 import { describe, it } from 'vitest';
 import { nativeBrokerRoundtrip } from './dsh-native-broker.fixture.js';
 import { boundToolResult } from '../tool-broker/result-budget.js';
@@ -9,7 +10,10 @@ describe('native web_search owns rendering and count limits', () => {
       canonicalName: 'web.search',
       wireName: 'web_search',
       args: { queries: ['fixture query'] },
-      brokerArgs: { query: 'fixture query', maxResults: 8 },
+      brokerArgs: {
+        query: 'fixture query',
+        maxResults: WEB_SEARCH_MAX_RESULTS,
+      },
       invalidArgs: { queries: [] },
       modelResultIncludes: 'Search source text. '.repeat(3000),
       onToolCall: (call) =>

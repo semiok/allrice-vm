@@ -42,7 +42,10 @@ export function installNativeWeb(ctx, broker) {
   ctx.web.registerSearchProvider({
     id: 'allrice',
     available: () => true,
-    search: (request, signal) => invoke('web.search', request, signal),
+    // DSH uses llmProvider to select a provider. Broker arguments contain
+    // only the public search input once DSH has selected this provider.
+    search: ({ query, maxResults }, signal) =>
+      invoke('web.search', { query, maxResults }, signal),
   });
   ctx.web.registerFetchProvider({
     id: 'allrice',
