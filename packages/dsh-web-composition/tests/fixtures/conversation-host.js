@@ -28,8 +28,18 @@ async function waitForBrowser(gate, signal) {
 class ConversationFixture extends LlmAdapter {
   listModels(provider) {
     return Promise.resolve([
-      { provider, id: 'fixture-sol', name: 'Fixture Sol' },
-      { provider, id: 'fixture-nova', name: 'Fixture Nova' },
+      {
+        provider,
+        id: 'fixture-sol',
+        name: 'Fixture Sol',
+        contextWindow: 1_000_000,
+      },
+      {
+        provider,
+        id: 'fixture-nova',
+        name: 'Fixture Nova',
+        contextWindow: 1_000_000,
+      },
     ]);
   }
 
