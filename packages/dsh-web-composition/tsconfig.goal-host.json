@@ -6,5 +6,5 @@
     "noEmit": true,
     "types": ["node"]
   },
-  "include": ["host/readonly-goal.mjs"]
+  "include": ["host/readonly-goal.mjs", "host/employee-agent-presets.mjs"]
 }

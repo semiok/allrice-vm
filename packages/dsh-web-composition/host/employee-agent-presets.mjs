@@ -1,5 +1,11 @@
 import AgentPresetRegistry from '@deepseek-ai/dsh-agent-preset-registry';
 
+/** @typedef {Parameters<AgentPresetRegistry['register']>[0]} Preset */
+
+/**
+ * @param {Preset['plugins']} plugins
+ * @returns {Preset['plugins']}
+ */
 function managedPlugins(plugins) {
   return plugins
     .filter(({ name }) => name !== '@deepseek-ai/dsh-plugin-manager/tools')
@@ -16,6 +22,7 @@ function managedPlugins(plugins) {
 
 /** Apply the employee tool boundary before the native registry mounts presets. */
 export default class EmployeeAgentPresets extends AgentPresetRegistry {
+  /** @override @param {Preset} definition */
   register(definition) {
     return super.register({
       ...definition,
