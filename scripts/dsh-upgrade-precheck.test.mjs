@@ -172,16 +172,12 @@ beforeAll(async () => {
       );
   }
   packages[0].dependencies = { '@deepseek-ai/dsh-cua': candidateVersion };
-  packages[1].dsh.bundle.patch.push('./cua.patch.yml');
   packages.push({ name: '@deepseek-ai/dsh-cua', version: candidateVersion });
   packages.push({
     name: officialBundles,
     version: candidateVersion,
     main: './lib/index.js',
   });
-  // RC.4 already publishes the restricted entries. The extra candidate bundle
-  // starts empty so individual cases can change the on-disk composition.
-  bundlePatches[webBundle + '/cua.patch.yml'] = '[]\n';
   const referenceProfiles = copy(profiles);
   snapshot = {
     schemaVersion: 1,
@@ -743,7 +739,7 @@ it('blocks a directory missing applied Cordis files even when the receipt contai
   });
 });
 
-it('accepts removed rc.4 legacy ids and reconciles disk composition with isolated profiles', async () => {
+it('accepts retired UI ids and reconciles disk composition with isolated profiles', async () => {
   const candidate = copy(snapshot);
   const rc4 = '0.3.0-rc.4';
   candidate.version = rc4;
@@ -754,7 +750,7 @@ it('accepts removed rc.4 legacy ids and reconciles disk composition with isolate
   for (const entry of candidate.runtime.ledger) entry.upstreamVersion = rc4;
   candidate.runtime.compatibility.sessionFormat = `dsh-session-jsonl-v4@${rc4}`;
 
-  const retired = ['ui-settings-shell', 'ui-settings-subagent'];
+  const retired = ['ui-settings-agent-loop', 'ui-settings-subagent'];
   const key = webBundle + '/cordis.patch.yml';
   const nativePatch = parseDocument(candidate.bundlePatches[key]);
   for (const layer of nativePatch.contents.items) {
@@ -825,7 +821,7 @@ it('reports duplicate snapshot and Cordis ids as structured blocking findings', 
     package: '@deepseek-ai/dsh-shadow',
   });
   const key = webBundle + '/cua.patch.yml';
-  input.bundlePatches[key] =
+  input.bundlePatches[key] +=
     "- insert:\n    - id: agent-team\n      name: '@deepseek-ai/dsh-agent-team'\n";
   input.bundlePatchSha256 = bundleDigests(input.bundlePatches);
   const file = fixture('plugin-conflict.json');
@@ -1035,7 +1031,7 @@ it('blocks changes to telemetry activation even when both Linux receipts report 
       ),
     );
     const key = webBundle + '/cua.patch.yml';
-    candidate.bundlePatches[key] = `
+    candidate.bundlePatches[key] += `
 - id: desktop-product-telemetry
   disabled: !!js "process.platform !== 'darwin'"
 - id: product-analytics

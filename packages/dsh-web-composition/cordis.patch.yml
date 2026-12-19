@@ -18,11 +18,6 @@
 # The sealed employee profile and the VM must select the same native pair.
 - id: directory-picker
   disabled: true
-# RC.4 retains recent views by default. Managed tabs use the existing
-# account-controlled retention policy so withdrawn bindings can retire.
-- id: ui-workspace
-  config:
-    recentViewLimit: 0
 - id: ui-directory-picker-browse
   disabled: true
 - id: ui-directory-picker-native

@@ -1355,28 +1355,18 @@ export function bindEmployeeAccountWorkbench(
         const binding = native.sessions.binding(id);
         if (!binding || revokedBindings.has(binding)) return;
         revokedBindings.add(binding);
-        const info = native.sessions.retainInfo(id);
-        if (!info.getSnapshot().referenceCount) return;
-        // Explicit native tabs can own a view after the main reference moves.
-        // Give the normal React unmount its commit before recycling the entry.
-        const checkRetirement = () => {
-          if (active.aborted) return;
-          const cleanup = () => clearTimeout(check);
-          const check = setTimeout(() => {
-            active.removeEventListener('abort', cleanup);
-            if (
-              native.sessions.binding(id) === binding &&
-              info.getSnapshot().referenceCount
-            )
-              port.replaceNativeDocument?.(getSelected()?.root.target);
-          }, 150);
-          active.addEventListener('abort', cleanup, { once: true });
-        };
-        if (request?.creating && !request.signal.aborted)
-          request.signal.addEventListener('abort', checkRetirement, {
-            once: true,
-          });
-        else checkRetirement();
+        // Hide the old view and withdraw its Host scope before disposing its
+        // RC.4 Session scope. Native tabs may still hold the old reference.
+        void Promise.resolve().then(async () => {
+          if (active.aborted || native.sessions.binding(id) !== binding) return;
+          try {
+            await binding.ctx.fiber.dispose();
+          } catch {
+            // If Cordis could not retire the generation, recycle the document.
+          }
+          if (!active.aborted && native.sessions.binding(id) === binding)
+            port.replaceNativeDocument?.(getSelected()?.root.target);
+        });
       }
 
       function watchNativeAuthority(
@@ -1447,58 +1437,8 @@ export function bindEmployeeAccountWorkbench(
             mounted &&
             (mounted === id ||
               native.sessions.subagentAddress(mounted)?.parentSessionId === id)
-          ) {
+          )
             retireNativeBinding(mounted);
-            if (revoked && request?.creating && !request.signal.aborted) {
-              // The pending panel already shields the old view. Let the
-              // intended native open consume this navigation and release it.
-              request.signal.addEventListener(
-                'abort',
-                () => {
-                  queueMicrotask(() => {
-                    if (
-                      !active.aborted &&
-                      !selected &&
-                      nativeSelection.selected() === mounted
-                    )
-                      withdrawCurrent(true, false, revoked);
-                  });
-                },
-                { once: true },
-              );
-              return;
-            }
-            // rc.2 releases the native main reference when another authorized
-            // root known to the Session Controller takes ownership. The
-            // unavailable panel masks the native selection change.
-            const { archivedSessionIds } = native.workspaces.list.getSnapshot();
-            const { ids } = native.sessions.list.getSnapshot();
-            const fallback = port.getDirectory()?.roots.find((root) => {
-              const target = root.target
-                .nativeSessionId as SessionReference['sessionId'];
-              const binding = native.sessions.binding(target);
-              return (
-                target !== id &&
-                !archivedSessionIds.includes(target) &&
-                (binding || ids.includes(target)) &&
-                (!binding || !revokedBindings.has(binding)) &&
-                rootFor(root.target) === root
-              );
-            });
-            if (fallback) {
-              const panel = native.layout.panelInfo.getSnapshot().activePanelId;
-              try {
-                const target = fallback.target
-                  .nativeSessionId as SessionReference['sessionId'];
-                watchNativeAuthority(fallback, target);
-                native.uiWorkspace.openSession(target);
-                if (panel && panel !== unavailable)
-                  native.layout.selectPanel(panel);
-              } catch {
-                port.replaceNativeDocument?.();
-              }
-            } else port.replaceNativeDocument?.();
-          }
         };
 
         pluginNavigation.preserveDuringWithdrawal(
@@ -2322,10 +2262,7 @@ export function bindEmployeeAccountWorkbench(
           if (!id) return 'pending';
           markAccountRootTiming(root.signal, 'nativeSessionSeen');
           const binding = native.sessions.binding(id);
-          if (binding && revokedBindings.has(binding)) {
-            port.replaceNativeDocument?.(root.target);
-            return 'unavailable';
-          }
+          if (binding && revokedBindings.has(binding)) return 'pending';
           const prepareNow =
             (preparingNew || root === startupRoot) &&
             (!authorized || authorized());
