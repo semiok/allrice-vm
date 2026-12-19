@@ -33,10 +33,12 @@ import * as LlmRetry from '@deepseek-ai/dsh-llm-retry';
 import SessionStore from '@deepseek-ai/dsh-session-store';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
-import SessionProjectionRegistry from '@deepseek-ai/dsh-session-projection';
-import SystemPrompt from '@deepseek-ai/dsh-system-prompt';
 import TokenMeter from '@deepseek-ai/dsh-token-meter';
-import Tools, { defineTool } from '@deepseek-ai/dsh-tools';
+import { defineTool } from '@deepseek-ai/dsh-tools';
+import {
+  executeNativeTool,
+  loadFixtureToolRuntime,
+} from '../test/native-tool-call.fixture.ts';
 import { nativeEventView } from '../src/harness/dsh/event-projector.ts';
 import { readNativeOwnerModules } from '../src/native-web/account-guest-artifacts.ts';
 import { nativeInboxFacts } from '../src/native-web/account-capabilities/native-proof.ts';
@@ -491,23 +493,32 @@ function fixture(claimed = () => true) {
   const teams = new Map();
   const teamRelays = new Set();
   const teamMounts = new Map();
+  const activeTeam = new globalThis.AbortController().signal;
   const delegations = observeDelegatedInputs(
     {
       on: (name, callback) => callbacks.set(name, callback),
       sessions,
       get(name) {
         if (name === 'agentTeams')
-          return { tryMembership: (agent) => teams.get(agent) };
+          return { isEnabled: (agent) => teams.has(agent) };
+        if (name === 'subagents')
+          return {
+            rootOf(agent) {
+              while (agent.parent) agent = agent.parent;
+              return agent;
+            },
+          };
         if (name === 'allriceAccountGuestReady')
           return {
-            teamMountSignal: (agent) => teamMounts.get(agent),
+            teamMountSignal: (agent) =>
+              teamMounts.get(agent) ??
+              (teams.has(agent) ? activeTeam : undefined),
             isAntRelay: (sender, recipient) =>
               teamRelays.has(sender + ':' + recipient),
           };
       },
       agents: {
         get: (id) => agents.get(id),
-        isOwnedBy: (id, parent) => agents.get(id)?.parent === parent,
       },
     },
     claimed,
@@ -518,7 +529,10 @@ function fixture(claimed = () => true) {
   function agent(id, parent) {
     const session = {
       id,
-      header: { parentSession: parent?.id, createdAt: Date.now() },
+      header: {
+        ...(parent && { origin: 'subagent', parentSession: parent.id }),
+        createdAt: Date.now(),
+      },
       events: [],
     };
     const value = { id, session, parent };
@@ -551,17 +565,18 @@ function fixture(claimed = () => true) {
   function createChild(root, id) {
     const child = agent(id, root);
     emit('subagent/start', { id, runId: 'activation', local: true });
-    const message = { id: 'initial', source: { kind: 'user' } };
+    const message = relay('initial', root);
     emit('agent/inbox/inserted', { agent: child, message });
-    append(child, 'turn/start', { turn: 1 });
-    emit('agent/inbox/claimed', { agent: child, message, turn: 1 });
-    // rc.2 writes the parent's catalog edge after accepting the child inbox.
     append(root, 'subagent/catalog', {
-      version: 0,
+      version: 3,
       mode: 'continuable',
       childId: id,
       childCreatedAt: child.session.header.createdAt,
+      name: id,
+      label: id,
     });
+    append(child, 'turn/start', { turn: 1 });
+    emit('agent/inbox/claimed', { agent: child, message, turn: 1 });
     append(child, 'user/message', message);
     return child;
   }
@@ -967,6 +982,7 @@ it.each(['unclaimed', 'discarded', 'unrelated'])(
 function promptFixture(capture = false, tools = new Map(), account) {
   const events = new EventEmitter();
   const agent = {
+    id: 'root',
     session: { id: 'root', header: {}, seq: 5 },
     inbox: { nextTurn: [], nextStep: [] },
   };
@@ -1145,12 +1161,20 @@ it('only attests the sealed tool selected by this native prompt assembly, even w
   const f = promptFixture(true, tools);
   try {
     const [assemble] = f.events.listeners('system-prompt/assemble');
-    const assembly = { tools: [schema] };
+    const assembleStep = (definition) =>
+      assemble(
+        {},
+        {
+          agent: f.agent,
+          toolStep: { agent: f.agent, declarations: [definition] },
+        },
+        async () => ({}),
+      );
     f.events.emit('session/event', f.agent.session, {
       type: 'turn/start',
       data: { turn: 1 },
     });
-    await assemble(assembly, { agent: f.agent }, async () => assembly);
+    await assembleStep(original);
     f.events.emit('agent/assistant-stream', {
       agent: f.agent,
       frame: { type: 'start', attemptId: 'active', turn: 1, step: 1 },
@@ -1172,8 +1196,8 @@ it('only attests the sealed tool selected by this native prompt assembly, even w
     tools.set(schema.name, build('version-two'));
     expect(versions('active').memory_read).toBeNull();
 
-    // rc.2 projects the tool schema before emitting its assembly waterfall.
-    // A same-schema registry change after projection invalidates that step.
+    // RC.4 freezes the declarations before prompting. A same-schema change
+    // after the previous step invalidates the witness for this step.
     f.events.emit('session/event', f.agent.session, {
       type: 'step/end',
       data: { turn: 1, step: 1 },
@@ -1183,7 +1207,7 @@ it('only attests the sealed tool selected by this native prompt assembly, even w
     f.events.emit('tools/change');
     tools.set(schema.name, versionTwo);
     f.events.emit('tools/change');
-    await assemble(assembly, { agent: f.agent }, async () => assembly);
+    await assembleStep(versionTwo);
     f.events.emit('agent/assistant-stream', {
       agent: f.agent,
       frame: {
@@ -1199,7 +1223,7 @@ it('only attests the sealed tool selected by this native prompt assembly, even w
       data: { turn: 1, step: 2 },
     });
     tools.set(schema.name, build('version-two'));
-    await assemble(assembly, { agent: f.agent }, async () => assembly);
+    await assembleStep(tools.get(schema.name));
     f.events.emit('agent/assistant-stream', {
       agent: f.agent,
       frame: {
@@ -1565,8 +1589,14 @@ it.each(['ordinary', 'memory-reference', 'memory-host', 'memory-host-stale'])(
           data: { turn: 1 },
         });
         const [assemble] = f.events.listeners('system-prompt/assemble');
-        const assembly = { tools: [tool] };
-        await assemble(assembly, { agent: f.agent }, async () => assembly);
+        await assemble(
+          {},
+          {
+            agent: f.agent,
+            toolStep: { agent: f.agent, declarations: [tool] },
+          },
+          async () => ({}),
+        );
       }
       const message = {
         ...f.message(request),
@@ -1664,8 +1694,8 @@ it.each(['ordinary', 'memory-reference', 'memory-host', 'memory-host-stale'])(
       });
       expect(runs).toBe(0);
       if (ctx) {
-        await ctx.plugin(SystemPrompt);
-        await ctx.plugin(Tools);
+        f.agent.ctx = ctx;
+        await loadFixtureToolRuntime(ctx);
         ctx.tools.register(tool);
         ctx.on('tools/execute', through);
       }
@@ -1673,9 +1703,9 @@ it.each(['ordinary', 'memory-reference', 'memory-host', 'memory-host-stale'])(
         append('tool/call', sequence++, {
           callId: block.id,
           name: block.name,
-          arguments: args,
+          arguments: JSON.stringify(args),
         });
-        return ctx.tools.execute({
+        return executeNativeTool(ctx.tools, {
           callId: block.id,
           name: block.name,
           arguments: args,
@@ -2253,21 +2283,17 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
       }
     }
     try {
-      await ctx.plugin(jsonl, { root: dir, compression: 'none' });
-      await ctx.plugin(LlmRuntime);
-      await ctx.plugin(SessionStore);
-      await ctx.plugin(SessionProjectionRegistry);
-      await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(Tools, {});
-      await ctx.plugin(AgentRegistry);
-      await ctx.plugin(TokenMeter);
-      await ctx.plugin(BasicCompaction, {
-        auto: true,
-        thresholdRatio: 0.45,
-        headroomTokens: 100,
-        retainTokens: 100,
-      });
-      await ctx.plugin(AgentLoop, {});
+      await installNativeSessionRuntime(ctx, dir);
+      await ctx.plugin(TokenMeter).await();
+      await ctx
+        .plugin(BasicCompaction, {
+          auto: true,
+          thresholdRatio: 0.45,
+          headroomTokens: 100,
+          retainTokens: 100,
+        })
+        .await();
+      await ctx.plugin(AgentLoop, {}).await();
       ctx.provide('sessionQuery', {
         async observeSession(id) {
           const live = ctx.sessions.get(id);
@@ -2816,26 +2842,24 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
       }
     }
     try {
-      await ctx.plugin(jsonl, { root: dir, compression: 'none' });
-      await ctx.plugin(LlmRuntime);
-      await ctx.plugin(SessionStore);
-      await ctx.plugin(SessionProjectionRegistry);
-      await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(Tools, {});
-      await ctx.plugin(AgentRegistry);
-      await ctx.plugin(TokenMeter);
-      await ctx.plugin(ToolResultPruner, {
-        thresholdChars: 500,
-        headChars: 150,
-        tailChars: 150,
-      });
-      await ctx.plugin(BasicCompaction, {
-        auto: true,
-        thresholdRatio: 0.45,
-        headroomTokens: 100,
-        retainTokens: 100,
-      });
-      await ctx.plugin(AgentLoop, {});
+      await installNativeSessionRuntime(ctx, dir);
+      await ctx.plugin(TokenMeter).await();
+      await ctx
+        .plugin(ToolResultPruner, {
+          thresholdChars: 500,
+          headChars: 150,
+          tailChars: 150,
+        })
+        .await();
+      await ctx
+        .plugin(BasicCompaction, {
+          auto: true,
+          thresholdRatio: 0.45,
+          headroomTokens: 100,
+          retainTokens: 100,
+        })
+        .await();
+      await ctx.plugin(AgentLoop, {}).await();
       ctx.tools.register(
         defineTool({
           name: 'big_output',
@@ -3028,21 +3052,17 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
       }
     }
     try {
-      await ctx.plugin(jsonl, { root: dir, compression: 'none' });
-      await ctx.plugin(LlmRuntime);
-      await ctx.plugin(SessionStore);
-      await ctx.plugin(SessionProjectionRegistry);
-      await ctx.plugin(SystemPrompt, {});
-      await ctx.plugin(Tools, {});
-      await ctx.plugin(AgentRegistry);
-      await ctx.plugin(TokenMeter);
-      await ctx.plugin(BasicCompaction, {
-        auto: true,
-        thresholdRatio: 0.45,
-        headroomTokens: 100,
-        retainTokens: 100,
-      });
-      await ctx.plugin(AgentLoop, {});
+      await installNativeSessionRuntime(ctx, dir);
+      await ctx.plugin(TokenMeter).await();
+      await ctx
+        .plugin(BasicCompaction, {
+          auto: true,
+          thresholdRatio: 0.45,
+          headroomTokens: 100,
+          retainTokens: 100,
+        })
+        .await();
+      await ctx.plugin(AgentLoop, {}).await();
       ctx.provide('sessionQuery', {
         async observeSession(id) {
           const live = ctx.sessions.get(id);
@@ -3190,16 +3210,18 @@ it('defers pre-step compaction for pure Schedule, mixed Human+Schedule, and Goal
   }
 }, 25_000);
 
+async function installNativeSessionRuntime(ctx, root) {
+  await ctx.plugin(jsonl, { root, compression: 'none' }).await();
+  await ctx.plugin(LlmRuntime).await();
+  await loadFixtureToolRuntime(ctx);
+  await ctx.plugin(SessionStore).await();
+  await ctx.plugin(AgentRegistry).await();
+}
+
 async function installRetryLoop(ctx, root) {
-  await ctx.plugin(jsonl, { root, compression: 'none' });
-  await ctx.plugin(LlmRuntime);
-  await ctx.plugin(SessionStore);
-  await ctx.plugin(SessionProjectionRegistry);
-  await ctx.plugin(SystemPrompt, {});
-  await ctx.plugin(Tools, {});
-  await ctx.plugin(AgentRegistry);
-  await ctx.plugin(AgentLoop, {});
-  await ctx.plugin(LlmRetry, {});
+  await installNativeSessionRuntime(ctx, root);
+  await ctx.plugin(AgentLoop, {}).await();
+  await ctx.plugin(LlmRetry, {}).await();
 }
 
 function bindManagedRetryFixture(ctx, turns) {
@@ -3707,9 +3729,9 @@ it.each([
     }
     try {
       await installRetryLoop(ctx, dir);
-      await ctx.plugin(TokenMeter);
-      await ctx.plugin(BasicCompaction, { auto: true });
-      await ctx.plugin(ImageOffload);
+      await ctx.plugin(TokenMeter).await();
+      await ctx.plugin(BasicCompaction, { auto: true }).await();
+      await ctx.plugin(ImageOffload).await();
       ctx.llm.registerAdapter([route.provider], new RepairFixtureAdapter());
       const { agent } = await ctx.agents.create({
         sessionId,

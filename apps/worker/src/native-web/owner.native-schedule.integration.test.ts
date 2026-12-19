@@ -20,7 +20,7 @@ import {
   createAssistantMessage,
   createUserMessage,
   type UserMessage,
-} from '@deepseek-ai/dsh-message';
+} from '@deepseek-ai/dsh-llm';
 import ScheduleService from '@deepseek-ai/dsh-schedule';
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import type { ToolExecutionInput } from '@deepseek-ai/dsh-tools';

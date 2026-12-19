@@ -285,6 +285,7 @@ declare global {
         outcome: string;
       }>;
       inspect(): unknown;
+      inspectSidebar(threadId: string, nativeId: string): unknown;
       generation(): number | null;
     };
     __a6SlowSelection?: {
@@ -10634,7 +10635,32 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await automationEmpty.waitFor();
           const coldAutomationMs = performance.now() - coldAutomationStart;
           await backToSaved();
-          await sessionRow(blank.threadId).waitFor({ state: 'hidden' });
+          await sessionRow(blank.threadId)
+            .waitFor({ state: 'hidden' })
+            .catch(async (cause: unknown) => {
+              const { items } = await guestRpc('session/list', {
+                _request: {},
+              });
+              const native = items.find(
+                ({ sessionId }: { sessionId: string }) =>
+                  sessionId === blank.nativeSessionId,
+              );
+              throw Error(
+                JSON.stringify({
+                  browser: await page.evaluate(
+                    ({ threadId, nativeSessionId }) =>
+                      window.__a6Observed?.inspectSidebar(
+                        threadId,
+                        nativeSessionId,
+                      ),
+                    blank,
+                  ),
+                  hostBlank: native?.blank,
+                  hostRunning: native?.running,
+                }),
+                { cause },
+              );
+            });
 
           const refreshStarted = Promise.withResolvers<void>();
           const releaseSchedules = Promise.withResolvers<void>();
