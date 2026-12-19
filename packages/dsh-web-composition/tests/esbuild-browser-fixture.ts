@@ -1,5 +1,10 @@
 import { createRequire } from 'node:module';
-import { build as esbuild, type BuildOptions, type Plugin } from 'esbuild';
+import {
+  build as esbuild,
+  type BuildOptions,
+  type BuildResult,
+  type Plugin,
+} from 'esbuild';
 import { dshClientSourceAliases } from '../../../apps/web/dsh-client-source-entries';
 
 const fromWeb = createRequire(
@@ -24,7 +29,10 @@ const dshReactSources: Plugin = {
   },
 };
 
-export function build<Options extends BuildOptions>(options: Options) {
+export function build<Options extends BuildOptions>(
+  options: Options,
+): Promise<BuildResult<Options>>;
+export function build(options: BuildOptions) {
   if (options.platform && options.platform !== 'browser')
     return esbuild(options);
   return esbuild({

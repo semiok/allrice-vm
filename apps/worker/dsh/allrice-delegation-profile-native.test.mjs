@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect, it, vi } from 'vitest';
 import { gate, hold, host, text } from '../test/native-subagent/fixture.mjs';
+import { latestRuntimeContextSnapshot } from '../test/p24/fixture.ts';
 
 it('the sealed production composition exposes all five tools and uses native child messages, interrupt and continuation', async () => {
   const entered = gate(),
@@ -105,10 +106,8 @@ it('the sealed production composition exposes all five tools and uses native chi
       ),
   ).toBe(true);
   expect(
-    h.calls.some((r) =>
-      JSON.stringify(r.messages).includes('Current runtime context.'),
-    ),
-  ).toBe(true);
+    latestRuntimeContextSnapshot(h.calls.flatMap((r) => r.messages)),
+  ).toBeDefined();
   expect(receipts.filter((p) => p.fact?.phase === 'start')).toHaveLength(
     h.calls.length,
   );

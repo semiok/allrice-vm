@@ -4368,6 +4368,12 @@ async function createPresentFixtureAgent(
   return { agent, session };
 }
 
+function presentedEvents(session: Agent['session']) {
+  return session
+    .snapshotEvents()
+    .filter(({ type }: { type: string }) => type === 'deliverables/presented');
+}
+
 it('keeps present guard supervision alive across tools/execute -> tools/post-execute handoff and aborts immediately on mid-delivery revocation', async () => {
   const ctx = new Context();
   await loadFixtureToolRuntime(ctx);
@@ -4400,10 +4406,7 @@ it('keeps present guard supervision alive across tools/execute -> tools/post-exe
     nativeSessionId,
     cwd,
   );
-  const presented = () =>
-    session
-      .snapshotEvents()
-      .filter(({ type }) => type === 'deliverables/presented');
+  const presented = () => presentedEvents(session);
 
   ctx.provide('shellEnv', { collect: () => ({}) });
   ctx.provide('workingDirectory', {
@@ -4970,10 +4973,7 @@ it('isolates concurrent present calls across two employees and keeps slow presen
       filePath: `${cwd}/${label}.md`,
       session,
       agent,
-      presented: () =>
-        session
-          .snapshotEvents()
-          .filter(({ type }) => type === 'deliverables/presented'),
+      presented: () => presentedEvents(session),
       revoked: new AbortController(),
     };
   };
