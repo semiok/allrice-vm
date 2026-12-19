@@ -16,6 +16,11 @@ import type { Agent } from '@deepseek-ai/dsh-agent';
 import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
 import { SessionId } from '@deepseek-ai/dsh-session';
 import type { SessionEvent } from '@deepseek-ai/dsh-session/types';
+import {
+  createAssistantMessage,
+  createUserMessage,
+  type UserMessage,
+} from '@deepseek-ai/dsh-message';
 import ScheduleService from '@deepseek-ai/dsh-schedule';
 import { createScope, scopeTarget } from '@deepseek-ai/dsh-scope';
 import type { ToolExecutionInput } from '@deepseek-ai/dsh-tools';
@@ -75,10 +80,11 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     cleanup.push(async () => ctx.fiber.dispose());
     const nativeSessionId = SessionId(randomUUID());
     const lifetime = new AbortController();
+    const session = await createDetachedFixtureSession(nativeSessionId);
     const agent = {
       id: nativeSessionId,
       options: {},
-      session: await createDetachedFixtureSession(nativeSessionId),
+      session,
       status: 'running',
     } as unknown as Agent;
     const scope = createScope(ctx, agent);
@@ -148,7 +154,6 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
         employeeRevision: 1,
       },
     };
-    const messageId = randomUUID();
     const callId = randomUUID() as ToolExecutionInput['callId'];
     const inputSource =
       kind === 'goal'
@@ -159,12 +164,7 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
             round: liveGoal.roundsStarted,
           }
         : { kind };
-    const proof = {
-      ...inputSource,
-      ...(kind === 'goal' && { turn: 1, turnStart: 2 }),
-      messageId,
-      cursor: 3,
-    };
+    let writeProof: AccountScheduleWrite;
     let discarded = 0;
     installAccountEmployeeToolGuard(ctx, {
       admitted: () => admitted,
@@ -179,10 +179,7 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
         },
         async registerSchedule(id, _attempt, schedule) {
           expect(id).toBe(nativeSessionId);
-          expect(schedule).toEqual({
-            source: proof,
-            callCursor: 9,
-          });
+          expect(schedule).toEqual(writeProof);
           queued.resolve();
           return performance.now() + (kind === 'goal' ? 700 : 100);
         },
@@ -206,30 +203,66 @@ it.skipIf(!cli).each(['schedule', 'goal'] as const)(
     expect(tools.map(({ name }) => name)).toEqual(
       expect.arrayContaining(mutations),
     );
-    const record = (event: unknown) =>
-      ctx.emit(
-        scopeTarget(agent.session, agent),
-        'session/event',
-        agent.session,
-        event as SessionEvent,
-      );
-    record({ type: 'turn/start', seq: 2, data: { turn: 1 } });
-    record({
-      type: 'user/message',
-      seq: 3,
-      data: { id: messageId, source: inputSource },
-    });
-    record({ type: 'assistant/message', seq: 8, data: { turn: 1, step: 1 } });
-    record({
-      type: 'tool/call',
-      seq: 9,
-      data: { turn: 1, step: 1, name: 'schedule_create', callId },
-    });
     const request = {
       title: 'Earlier reminder',
       prompt: 'Earlier reminder',
       rrule: scheduleFixtureRrule(Date.now() + 86_400_000),
       target: 'this_session',
+    };
+    const argumentsJson = JSON.stringify({
+      ...request,
+      title: 'Expired reminder',
+    });
+    const call = {
+      name: 'schedule_create',
+      id: callId,
+      arguments: argumentsJson,
+    };
+    const message = createUserMessage({
+      content: [{ type: 'text', text: request.prompt }],
+      source: inputSource as UserMessage['source'],
+    });
+    const publish = (event: SessionEvent) => {
+      ctx.emit(scopeTarget(session, agent), 'session/event', session, event);
+      return event.seq;
+    };
+    const turnStart = publish(session.append('turn/start', { turn: 1 }));
+    publish(session.append('step/start', { turn: 1, step: 1 }));
+    const cursor = publish(
+      session.append('user/message', message, { surfaceOp: 'append' }),
+    );
+    publish(
+      session.append(
+        'assistant/message',
+        {
+          turn: 1,
+          step: 1,
+          message: createAssistantMessage({
+            content: [{ type: 'tool-call', ...call }],
+            source: { provider: 'fixture', model: 'fixture' },
+          }),
+          stream: [],
+        },
+        { surfaceOp: 'append' },
+      ),
+    );
+    const callCursor = publish(
+      session.append('tool/call', {
+        turn: 1,
+        step: 1,
+        name: call.name,
+        callId,
+        arguments: argumentsJson,
+      }),
+    );
+    writeProof = {
+      source: {
+        ...inputSource,
+        ...(inputSource.kind === 'goal' && { turn: 1, turnStart }),
+        messageId: message.id,
+        cursor,
+      } as AccountScheduleWrite['source'],
+      callCursor,
     };
     const previous = ctx.schedule.create({
       title: request.title,
@@ -1472,7 +1505,9 @@ it.skipIf(!cli).each([
           await (
             await readScheduleOwner()
           ).readScheduleCatalog(assertCurrent, signal),
-        ).toMatchObject([{ id: task.id, sessionId }]);
+        ).toMatchObject([
+          { id: task.id, target: { kind: 'session', sessionId } },
+        ]);
       expect(refusedScheduledReference).toBe(denyScheduledModel === true);
       if (denyScheduledModel) {
         const terminal = await checkWire(
@@ -1634,8 +1669,8 @@ it.skipIf(!cli).each([
 
     const other = await owner.createRootFor(context, {}, signal);
     if (!other.ok) throw Error('Second native root unavailable');
-    expect(
-      await owner.runSchedule(
+    await expect(
+      owner.runSchedule(
         'schedule/edit',
         {
           boundSessionId: other.value.sessionId,
@@ -1644,10 +1679,7 @@ it.skipIf(!cli).each([
         assertCurrent,
         signal,
       ),
-    ).toMatchObject({
-      ok: true,
-      value: { id: task.id, code: 'schedule_not_found' },
-    });
+    ).rejects.toMatchObject({ code: 'AUTHORIZATION_DENIED' });
     expect(await hostCatalog()).toEqual(updated);
     expect(
       await owner.runSchedule(

@@ -3231,11 +3231,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           let emitScheduleChange: (() => void) | undefined;
           let scheduledTasks: Array<{
             id: string;
-            sessionId: string;
+            target: { kind: 'session'; sessionId: string };
+            involvedSessionIds: string[];
             title: string;
             prompt: string;
-            kind: 'every';
-            everySeconds: number;
+            kind: 'rrule';
+            rrule: string;
             scheduledAt: string;
             status: 'active';
           }> = [];
@@ -10843,11 +10844,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const taskB = '目录验收任务 B';
           scheduledTasks = [taskA, taskB].map((title) => ({
             id: randomUUID(),
-            sessionId: created.nativeSessionId,
+            target: { kind: 'session', sessionId: created.nativeSessionId },
+            involvedSessionIds: [created.nativeSessionId],
             title,
             prompt: title + '的已保存内容',
-            kind: 'every',
-            everySeconds: 60,
+            kind: 'rrule',
+            rrule: 'DTSTART:20280101T000000Z\nRRULE:FREQ=MINUTELY',
             scheduledAt: '2028-01-01T00:00:00.000Z',
             status: 'active',
           }));
