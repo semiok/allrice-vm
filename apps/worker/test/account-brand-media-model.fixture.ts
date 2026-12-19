@@ -238,7 +238,20 @@ export async function openBrandMediaModelFixture(input: {
         expect(body.model).toBe(model.model);
         if (!Array.isArray(body.input) || !body.input.length)
           throw Error('Missing input at the test model endpoint');
-        input.verifyWireInput(json.toString('utf8'), body.tools);
+        const declarations: unknown[] = [];
+        if (body.tools !== undefined) {
+          if (!Array.isArray(body.tools)) throw Error('Malformed model tools');
+          declarations.push(...body.tools);
+        }
+        // Codex RC.4 can publish function declarations as developer input
+        // items. Check the complete outbound list across both locations.
+        for (const item of body.input) {
+          if (item?.type !== 'additional_tools') continue;
+          if (item.role !== 'developer' || !Array.isArray(item.tools))
+            throw Error('Malformed Codex additional_tools item');
+          declarations.push(...item.tools);
+        }
+        input.verifyWireInput(json.toString('utf8'), declarations);
         const event = JSON.stringify({
           type: 'response.completed',
           response: {

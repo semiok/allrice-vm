@@ -2877,16 +2877,18 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
         ...lastNativeRequest,
         signal: new AbortController().signal,
       });
-      const denied = await Array.fromAsync(ctx.llm.stream(stale));
-      expect(denied).toMatchObject([
-        {
+      const denied = ctx.llm.stream(stale)[Symbol.asyncIterator]();
+      await expect(denied.next()).resolves.toMatchObject({
+        done: false,
+        value: {
           type: 'finish',
           reason: {
             kind: 'error',
             failure: { message: 'D_ENTRY_ACCOUNT_EMPLOYEE_TOOL_UNAVAILABLE' },
           },
         },
-      ]);
+      });
+      await expect(denied.next()).resolves.toMatchObject({ done: true });
       expect(calls).toHaveLength(priorCalls);
       const retiringOwner = new AbortController();
       const retired = Error('model owner retired during vocational disclosure');

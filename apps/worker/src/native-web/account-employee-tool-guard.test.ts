@@ -1890,6 +1890,9 @@ it('rejects a late managed tool from a revoked subagent even after reinstall', a
           subagents: {
             authority: {
               readGrant: async () => grant,
+              async projectCatalog() {
+                throw Error('Unexpected catalog lookup');
+              },
               childEpoch: () => oldEpoch,
               spawningEpoch: () => undefined,
               relay: () => undefined,
@@ -1958,6 +1961,9 @@ it('clears an optional tool dispatch after timeout and preserves strict model gr
       subagents: {
         authority: {
           readGrant,
+          async projectCatalog() {
+            throw Error('Unexpected catalog lookup');
+          },
           childEpoch: () => undefined,
           spawningEpoch: () => undefined,
           relay: () => undefined,
@@ -3291,6 +3297,9 @@ it('preserves provably clean ordinary assistant replies for Goal rounds while ke
       subagents: {
         authority: {
           readGrant: async () => null,
+          async projectCatalog() {
+            throw Error('Unexpected catalog lookup');
+          },
           childEpoch: () => undefined,
           spawningEpoch: () => undefined,
           relay: () => undefined,
