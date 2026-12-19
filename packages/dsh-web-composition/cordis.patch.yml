@@ -118,9 +118,6 @@
 - id: shared-texture
   name: '@deepseek-ai/dsh-shared-texture'
   disabled: true
-- id: authentication-token
-  name: '@deepseek-ai/dsh-host-authentication-token'
-  disabled: true
 - id: desktop-product-telemetry
   disabled: true
 - id: product-analytics

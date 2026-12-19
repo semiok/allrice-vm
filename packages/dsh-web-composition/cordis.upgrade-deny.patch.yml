@@ -14,8 +14,5 @@
 - id: shared-texture
   name: '@deepseek-ai/dsh-shared-texture'
   disabled: true
-- id: authentication-token
-  name: '@deepseek-ai/dsh-host-authentication-token'
-  disabled: true
 - id: mcp-manager
   disabled: true

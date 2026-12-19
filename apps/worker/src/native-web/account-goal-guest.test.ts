@@ -487,7 +487,7 @@ it('binds the round to its durable message and live native assistant attempt', a
       provider: 'fixture',
       model: 'fixture',
     });
-    const context = session.append(
+    const checkpoint = session.append(
       'user/message',
       createUserMessage({
         content: summary,
@@ -511,7 +511,10 @@ it('binds the round to its durable message and live native assistant attempt', a
         ],
       },
     );
-    session.append('compaction/end', { compactionId, turn: 1 });
+    const boundary = session.append('compaction/end', {
+      compactionId,
+      turn: 1,
+    });
     const nativeAttemptId = LlmAttemptId('native-attempt-1');
     native.emit('agent/assistant-stream', {
       frame: {
@@ -525,7 +528,7 @@ it('binds the round to its durable message and live native assistant attempt', a
     const request = {
       id: agent.id,
       nativeAttemptId,
-      cursor: context.seq,
+      cursor: boundary.seq,
       turn: 1,
     };
     expect(
@@ -533,6 +536,9 @@ it('binds the round to its durable message and live native assistant attempt', a
     ).toBeNull();
     expect(
       await guest.readRound({ ...request, cursor: input.seq - 1 }, signal),
+    ).toBeNull();
+    expect(
+      await guest.readRound({ ...request, cursor: checkpoint.seq }, signal),
     ).toBeNull();
     const proof = await guest.readRound(request, signal);
     expect(proof).toMatchObject({
@@ -1186,6 +1192,8 @@ it('rejects an unauthorized Goal round before downstream agent/pre-step hooks ru
         compactionId: secondCompactionId,
         turn: 1,
       });
+      const idle = gate();
+      ok.lifecycle.wait = idle.ready;
       const closed = ok.guest.close({ scope: ok.scope, disposition: 'revoke' });
       await expect(
         ok.guest.readRound(
@@ -1206,6 +1214,7 @@ it('rejects an unauthorized Goal round before downstream agent/pre-step hooks ru
       });
       ok.session.append('turn/end', { turn: 1, reason: { kind: 'completed' } });
       ok.lifecycle.status = 'idle';
+      idle.open();
       await closed;
     } finally {
       removeDownstream();

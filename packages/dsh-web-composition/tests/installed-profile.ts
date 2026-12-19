@@ -430,9 +430,6 @@ export async function startInstalledProfile(
         { id: 'agent-instructions', disabled: true },
         ...composition.patch,
         ...(options.hostFixture?.patch ?? []),
-        // The isolated loopback Host supplies a browser login for the test.
-        // Production account traffic continues to authenticate at its carrier.
-        { id: 'authentication-token', disabled: false },
       ]),
     );
     await mkdir(join(dshHome, 'storages'), { recursive: true });

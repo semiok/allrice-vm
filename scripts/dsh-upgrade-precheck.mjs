@@ -126,7 +126,6 @@ const upgradeDisabled = [
   'ui-device-info',
   'remote-connection',
   'shared-texture',
-  'authentication-token',
   'mcp-manager',
 ];
 
@@ -504,6 +503,18 @@ const presetPaths = (plugins) =>
 const containingPreset = (path, presets) =>
   presets.find((parent) => path.startsWith(parent + '/'));
 
+function pluginSurfaces(row) {
+  // The native Web owner uses this exact root entry for its existing token
+  // exchange. Pairing is provided by remote-connection, device-hub and their UI.
+  if (
+    row.id === 'authentication-token' &&
+    pluginPath(row) === row.id &&
+    row.package === '@deepseek-ai/dsh-host-authentication-token'
+  )
+    return ['remote-transport'];
+  return surfaces(row.id, row.package);
+}
+
 function pluginConflicts(plugins) {
   const presets = presetPaths(plugins);
   const groups = Map.groupBy(plugins, (row) =>
@@ -522,7 +533,7 @@ function configuredOutbound(profiles) {
     Object.fromEntries(
       entries(profiles).flatMap(([profile, { plugins }]) =>
         plugins.flatMap((row) => {
-          const labels = surfaces(row.id, row.package);
+          const labels = pluginSurfaces(row);
           const config = outboundConfig(row.config);
           if (!labels.length && !config.destinations.length) return [];
           return [
@@ -1112,7 +1123,7 @@ function legacyCapability(goalAllowed, kind, id, inventory) {
 }
 
 function deniedPluginSurface(row) {
-  return surfaces(row.id, row.package).find((surface) =>
+  return pluginSurfaces(row).find((surface) =>
     deniedSurfaces.includes(surface),
   );
 }
