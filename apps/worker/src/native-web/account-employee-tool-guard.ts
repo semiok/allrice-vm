@@ -120,7 +120,6 @@ import {
   type SubagentAuthority,
   type SubagentModelOrigin,
   projectSubagentLabels,
-  projectNativeSubagentCatalog,
 } from './account-capabilities/subagent-policy.js';
 import {
   committedScheduleId,
@@ -1872,8 +1871,7 @@ export function installAccountEmployeeToolGuard(
             ...result,
             value: Array.isArray(result.value)
               ? await projectLabels(result.value)
-              : await projectNativeSubagentCatalog(
-                  ctx,
+              : await options.subagents!.authority.projectCatalog(
                   access.agent,
                   result.value,
                   active,

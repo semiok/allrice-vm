@@ -2,6 +2,7 @@ import { inspectNativeSession } from './native-session-observation.js';
 import { installModelDisclosureHistory } from './account-capabilities/model-disclosure.js';
 import { isTeamReturnVocationalToolName } from './account-delegation-wire.js';
 import type { z as Zod } from 'zod';
+import type { z as DshZod } from 'zod-dsh';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createRequire } from 'node:module';
 import { timingSafeEqual } from 'node:crypto';
@@ -492,10 +493,15 @@ export async function apply(ctx: Context, config: Configuration) {
   const { host, secret } = config;
   if (!/^[0-9a-f]{64}$/.test(secret))
     throw Error('D_ENTRY_ACCOUNT_GUEST_CONTROL_UNAVAILABLE');
+  const nativeRequire = createRequire(config.cliPath);
+  const { Context: NativeContext } = (await import(
+    pathToFileURL(nativeRequire.resolve('@deepseek-ai/cordis')).href
+  )) as Pick<typeof import('@deepseek-ai/cordis'), 'Context'>;
+  const nativeRoot = ctx[NativeContext.root];
   const attachments = ctx.attachments as AccountAttachmentStore;
   if (
     typeof attachments.publish !== 'function' ||
-    !hasAccountTerminalProvider(ctx)
+    !hasAccountTerminalProvider(nativeRoot)
   )
     throw Error('D_ENTRY_ACCOUNT_GUEST_PROVIDER_UNAVAILABLE');
 
@@ -647,7 +653,6 @@ export async function apply(ctx: Context, config: Configuration) {
     return readAccountScheduleStartDeadline(response.headers, startedAt);
   }
 
-  const nativeRequire = createRequire(config.cliPath);
   const { z } = nativeRequire('zod') as { z: typeof Zod };
   const metadata = accountMetadataSchemas(z);
   const [{ getPropertyDescriptor }, { remoteErrorOf }] = await Promise.all([
@@ -775,6 +780,7 @@ export async function apply(ctx: Context, config: Configuration) {
   )) as typeof NativeStore;
   const subagentAuthority = createAccountSubagentAuthority(
     ctx,
+    z,
     (id, signal, forExecution, returnProjection) =>
       readAccountGuestSubagentGrant(
         config,
@@ -882,7 +888,7 @@ export async function apply(ctx: Context, config: Configuration) {
     }
     signal.throwIfAborted();
   }
-  installAccountTerminalBroker(ctx, {
+  installAccountTerminalBroker(ctx, nativeRoot, {
     guest: guest.linux,
     lifetime: closing.signal,
     async authorize(id, cwd, signal) {
@@ -928,7 +934,15 @@ export async function apply(ctx: Context, config: Configuration) {
   const { joinContextSections } = (await import(
     pathToFileURL(sdk.resolve('@deepseek-ai/dsh-system-prompt')).href
   )) as Pick<typeof NativeSystemPrompt, 'joinContextSections'>;
-  const preferences = createAccountAntCollabPreferenceStore(ctx, true);
+  const storageRequire = createRequire(
+    nativeRequire.resolve('@deepseek-ai/dsh-storage-domain'),
+  );
+  const { z: storageZod } = storageRequire('zod') as { z: typeof DshZod };
+  const preferences = createAccountAntCollabPreferenceStore(
+    ctx,
+    storageZod,
+    true,
+  );
   await preferences.ensureAvailable().catch(() => {
     ctx.logger.warn('Native Team preference storage unavailable');
   });
@@ -1389,7 +1403,7 @@ export async function apply(ctx: Context, config: Configuration) {
       }),
       providers:
         readAntBusy &&
-        hasAccountTerminalProvider(ctx) &&
+        hasAccountTerminalProvider(nativeRoot) &&
         typeof (ctx.attachments as AccountAttachmentStore).publish ===
           'function'
           ? accountGuestProviderProof

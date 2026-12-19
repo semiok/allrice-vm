@@ -12,7 +12,7 @@ import type {} from '@deepseek-ai/dsh-repeat-tool-reminder';
 import type {} from '@deepseek-ai/dsh-goal';
 import type {} from '@deepseek-ai/dsh-subagent';
 import type { SessionId } from '@deepseek-ai/dsh-session';
-import { z } from 'zod';
+import type { z as Zod } from 'zod';
 
 /** Creator attribution may precede the activation event. Execution requires
  * the second check, which proves current native membership as well. */
@@ -50,6 +50,7 @@ export function isLiveDirectSubagent(
  * of the exact live native child. Team mounts have their own authority. */
 export function createAccountSubagentAuthority(
   ctx: Context,
+  z: typeof Zod,
   readGrant: (
     id: string,
     signal: AbortSignal,
@@ -78,11 +79,11 @@ export function createAccountSubagentAuthority(
   };
   ctx.on(
     'subagent/start',
-    ({ id, runId, local }) => {
+    ({ id, runId, local, parentSessionId }) => {
       if (!local) return;
       const child = ctx.agents.get(id);
-      const parentId = child?.session.header.parentSession;
-      const parent = parentId && ctx.agents.get(parentId);
+      if (child?.session.header.parentSession !== parentSessionId) return;
+      const parent = ctx.agents.get(parentSessionId);
       const epoch = parent && spawningEpoch(parent.id);
       if (child && parent && epoch && isLiveDirectSubagent(ctx, child, parent))
         children.set(id, {
@@ -103,8 +104,24 @@ export function createAccountSubagentAuthority(
     { global: true },
   );
   ctx.effect(() => () => children.clear());
+  const catalog = nativeSubagentCatalog(z);
   return {
     readGrant,
+    projectCatalog(
+      agent: Agent,
+      value: unknown,
+      signal: AbortSignal,
+      projectLabels: Parameters<typeof projectNativeSubagentCatalog>[5],
+    ) {
+      return projectNativeSubagentCatalog(
+        ctx,
+        catalog,
+        agent,
+        value,
+        signal,
+        projectLabels,
+      );
+    },
     spawningEpoch,
     childEpoch(id: string) {
       return children.get(id)?.epoch;
@@ -230,28 +247,31 @@ export async function projectSubagentLabels(
   );
 }
 
-const nativeCatalog = z.strictObject({
-  running: z.int().nonnegative(),
-  limit: z.int().positive(),
-  agents: z.array(
-    z.strictObject({
-      name: z.string().min(1),
-      status: z.enum([
-        'running',
-        'inactive',
-        'corrupt',
-        'unsupported',
-        'unavailable',
-      ]),
-      description: z.string().optional(),
-    }),
-  ),
-});
+function nativeSubagentCatalog(z: typeof Zod) {
+  return z.strictObject({
+    running: z.int().nonnegative(),
+    limit: z.int().positive(),
+    agents: z.array(
+      z.strictObject({
+        name: z.string().min(1),
+        status: z.enum([
+          'running',
+          'inactive',
+          'corrupt',
+          'unsupported',
+          'unavailable',
+        ]),
+        description: z.string().optional(),
+      }),
+    ),
+  });
+}
 
 /** The native catalog now sees the entire tree. Employee delegation can
  * publish only children proved by the caller's own catalog edges. */
-export async function projectNativeSubagentCatalog(
+async function projectNativeSubagentCatalog(
   ctx: Context,
+  nativeCatalog: ReturnType<typeof nativeSubagentCatalog>,
   agent: Agent,
   value: unknown,
   signal: AbortSignal,

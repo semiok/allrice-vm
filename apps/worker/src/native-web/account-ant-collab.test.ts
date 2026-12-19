@@ -52,6 +52,7 @@ import type { TeamService, TeamTaskView } from '@deepseek-ai/dsh-agent-team';
 import Storage from '@deepseek-ai/dsh-storage';
 import * as domainPlugin from '@deepseek-ai/dsh-storage-domain';
 import { z } from 'zod';
+import { z as storageZod } from 'zod-dsh';
 import { describe, expect, it, vi } from 'vitest';
 import { deferred } from '../../../../packages/model-gateway/src/gateway.fixture.ts';
 import {
@@ -119,7 +120,7 @@ it('isolates restored preferences, CAS and lost write acknowledgements by native
       list: () => [{ id: 'employee', sessionIds }],
     });
     ctx.provide('agents', { get: () => undefined });
-    const legacy = await openAccountAntCollabPreferences(ctx);
+    const legacy = await openAccountAntCollabPreferences(ctx, storageZod);
     await legacy
       .table('sessions')
       .put('a', { enabled: true, revision: 8, grantEpoch: epoch });
@@ -131,7 +132,7 @@ it('isolates restored preferences, CAS and lost write acknowledgements by native
     });
     await legacy.close();
 
-    const store = createAccountAntCollabPreferenceStore(ctx);
+    const store = createAccountAntCollabPreferenceStore(ctx, storageZod);
     vi.spyOn(ctx.storageDomain, 'open').mockRejectedValueOnce(
       Error('startup offline'),
     );
@@ -195,7 +196,7 @@ it('isolates restored preferences, CAS and lost write acknowledgements by native
       store.compareAndSet('a', epoch, 10, { enabled: true, revision: 11 }),
     ).rejects.toThrow('ANT_COLLAB_REVISION_CHANGED');
     await store.close();
-    const reopened = createAccountAntCollabPreferenceStore(ctx);
+    const reopened = createAccountAntCollabPreferenceStore(ctx, storageZod);
     try {
       await reopened.ensureAvailable();
       expect(reopened.get('a', epoch)).toEqual({
@@ -1688,6 +1689,7 @@ async function verifyNativeDelegationGrants(leased: boolean, builtIn = false) {
     const removeNativeList = ctx.tools.register(nativeList);
     const subagentAuthority = createAccountSubagentAuthority(
       ctx,
+      z,
       readSubagentGrant,
     );
     const prepareTeamModelRequest = installAccountEmployeeToolGuard(ctx, {
@@ -3832,6 +3834,7 @@ it('handles partial lease frames per capability, isolates concurrent coalesced w
     const removeNativeList = ctx.tools.register(nativeList);
     const subagentAuthority = createAccountSubagentAuthority(
       ctx,
+      z,
       liveSubagentReads,
     );
 
@@ -6085,6 +6088,7 @@ it('keeps Team and Subagent tool inventory stable across human -> teamReturn -> 
 
     const subagentAuthority = createAccountSubagentAuthority(
       ctx,
+      z,
       async (sessionId) => (sessionId === id ? activeSubagentEpoch : null),
     );
     const binding = {

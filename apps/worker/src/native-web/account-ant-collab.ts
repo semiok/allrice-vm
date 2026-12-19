@@ -12,7 +12,7 @@ import type { SessionId } from '@deepseek-ai/dsh-session/types';
 import type { createScope } from '@deepseek-ai/dsh-scope';
 import { DEntryDelegationToolName } from './account-delegation-wire.js';
 import { matchesTeamReturnPreference } from './account-capabilities/native-proof.js';
-import { z } from 'zod-dsh';
+import type { z as DshZod } from 'zod-dsh';
 import { isLiveDirectSubagent } from './account-capabilities/subagent-policy.js';
 
 type CordisPlugin = Parameters<Context['plugin']>[0];
@@ -29,6 +29,7 @@ type EmployeePreference = AntCollabPreference & {
 
 export function openAccountAntCollabPreferences(
   ctx: Pick<Context, 'storageDomain'>,
+  z: typeof DshZod,
 ) {
   const preference = z.object({
     enabled: z.boolean(),
@@ -140,9 +141,10 @@ export type AntCollabStore = {
 
 export function createAccountAntCollabPreferenceStore(
   ctx: Pick<Context, 'agents' | 'storageDomain' | 'workspaceRegistry'>,
+  z: typeof DshZod,
   historicalOnly = false,
 ) {
-  const open = () => openAccountAntCollabPreferences(ctx);
+  const open = () => openAccountAntCollabPreferences(ctx, z);
   type Domain = Awaited<ReturnType<typeof open>>;
   type RootPreference = AntCollabPreference & { grantEpoch?: string };
   const confirmed = new Map<string, RootPreference>();

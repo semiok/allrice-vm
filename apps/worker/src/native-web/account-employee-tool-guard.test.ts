@@ -673,6 +673,7 @@ it('retains Team, Subagent, BrandMedia, and human schemas through a Team return 
   );
   const subagentAuthority = createAccountSubagentAuthority(
     ctx,
+    z,
     async (_id, _signal, _forExecution, returnProjection) =>
       delegationBlocked
         ? returnProjection && teamReturnActive
@@ -6124,7 +6125,7 @@ it.for(
             ? { notice: input, claims: {} }
             : undefined,
         subagents: {
-          authority: createAccountSubagentAuthority(ctx, async () => null),
+          authority: createAccountSubagentAuthority(ctx, z, async () => null),
           definitions: new Map(),
         },
         readMaterialHistory,

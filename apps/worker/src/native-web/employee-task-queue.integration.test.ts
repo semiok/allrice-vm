@@ -22655,7 +22655,11 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         appendPluginRecord,
         pluginRecordOf,
       });
-      const authority = createAccountSubagentAuthority(ctx, async () => epoch);
+      const authority = createAccountSubagentAuthority(
+        ctx,
+        z,
+        async () => epoch,
+      );
       ctx.provide('allriceAccountGuestReady', {
         subagentChildEpoch: authority.childEpoch,
       });

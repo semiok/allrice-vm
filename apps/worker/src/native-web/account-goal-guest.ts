@@ -1030,11 +1030,16 @@ export function installAccountGoalGuest(
   );
   ctx.on(
     'subagent/start',
-    function ({ id, runId, local }) {
+    function ({ id, runId, local, parentSessionId }) {
       // The native SDK uses the same carrier to recover the actual delegating
       // Agent, including external runs which have no Agent in the registry.
       const parent = input.carrierKeyOf(this) as Agent | undefined;
-      if (!parent || ctx.agents.get(parent.id) !== parent) return;
+      if (
+        !parent ||
+        parent.id !== parentSessionId ||
+        ctx.agents.get(parent.id) !== parent
+      )
+        return;
       const activation = family(parent);
       if (local) activation?.childRegistrations.delete(id);
       childRuns.set(runId, { id, parent, activation });

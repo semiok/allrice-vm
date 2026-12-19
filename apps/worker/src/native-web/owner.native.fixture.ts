@@ -630,7 +630,7 @@ export async function setupNativeWebFixture(
                  const { installModelDisclosureHistory } = await import(${JSON.stringify(accountModuleUrl('account-capabilities/model-disclosure.js'))});
                  subagentDisclosure = installModelDisclosureHistory(ctx, z, { appendPluginRecord, pluginRecordOf });
                }
-               subagents = createAccountSubagentAuthority(ctx, (id, signal, forExecution, returnProjection) =>
+               subagents = createAccountSubagentAuthority(ctx, z, (id, signal, forExecution, returnProjection) =>
                  readAccountGuestSubagentGrant(config, id, signal, z, forExecution, returnProjection));
                const native = (binding) => {
                  if (!binding) return null;
@@ -666,7 +666,8 @@ export async function setupNativeWebFixture(
                  },
                }));
              }
-             const preferences = createAccountAntCollabPreferenceStore(ctx);
+             const { z: storageZod } = await import(${JSON.stringify(pathToFileURL(createRequire(import.meta.url).resolve('zod-dsh')).href)});
+             const preferences = createAccountAntCollabPreferenceStore(ctx, storageZod);
              await preferences.ensureAvailable();
              antCollab = createAccountAntCollab(ctx, {
                createScope,
