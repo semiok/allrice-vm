@@ -222,22 +222,23 @@ export function observeNativePrompts(
     );
     scope.on(
       'system-prompt/assemble',
-      (assembly, context, next) => {
+      (_presentation, context, next) => {
         const agent = context.agent;
+        const step = context.toolStep;
         if (
           capture() &&
           agent &&
+          step &&
+          original(step.agent) === original(agent) &&
           original(scope.agents.get(agent.session.id)) === original(agent)
         ) {
           const session = original(agent.session);
           const before = beforeMemoryAssembly.get(session);
           const tool = (id) => {
-            const name = 'mcp__allrice__' + id;
-            if (!assembly.tools.some((schema) => schema.name === name))
-              return null;
             const definition = before?.tools[id];
             return currentMemoryTools(before) &&
-              publishedMemoryTools.has(definition)
+              publishedMemoryTools.has(definition) &&
+              step.declarations.some((entry) => original(entry) === definition)
               ? definition
               : null;
           };
@@ -253,8 +254,8 @@ export function observeNativePrompts(
         }
         return next();
       },
-      // Account tool guards run first and can replace the prompt assembly
-      // before continuing the waterfall. Only observe the surviving assembly.
+      // RC.4 presents only the prompt text in this hook. The native ToolStep
+      // owns executable declarations; the model gate still checks disclosure.
       { global: true },
     );
     scope.on(
