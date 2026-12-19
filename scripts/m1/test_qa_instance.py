@@ -266,7 +266,7 @@ class QaInstanceBuildIdentity(unittest.TestCase):
             os.chmod(path, 0o755)
         legacy_bin = Path(self.home, '.local/opt/node-22.23.2/bin')
         legacy_bin.mkdir(parents=True)
-        for name in ('createdb', 'dropdb'):
+        for name in ('createdb', 'dropdb', 'launchctl', 'psql'):
             (legacy_bin / name).symlink_to(Path(node_bin) / name)
         # Keep the actual dispatch, locks, writes and plist generation. The
         # socket probe and launchctl are confined to host stubs.
