@@ -741,19 +741,32 @@ export async function readDEntryDelegationRoots(
   mode: 'status' | 'team',
   lock = false,
 ) {
-  const rows = await tx<
-    (ParticipantRow & {
-      nativeWorkspaceId: string;
-      origin: DEntryEmployeeOriginRow;
-    })[]
-  >`
-    select ${participantColumns(tx)},n.native_workspace_id as "nativeWorkspaceId",
-      ${participantOrigin(tx)} as origin
-    from allrice_d_entry_employee_sessions n ${participantJoins(tx)}
+  type Row = ParticipantRow & {
+    nativeWorkspaceId: string;
+    origin: DEntryEmployeeOriginRow;
+  };
+  const columns = tx`${participantColumns(tx)},
+    n.native_workspace_id as "nativeWorkspaceId", ${participantOrigin(tx)} as origin`;
+  const allowedParticipant = tx`${participantJoins(tx)}
     where ${currentParticipant(tx, host)}
+      ${mode === 'status' ? tx`and ${delegationA2Open(tx)}` : tx``}`;
+  // Keep the read-only joins correlated to each matched root. Flattening
+  // them can repeatedly scan unrelated employee and session rows.
+  const rows = await (lock
+    ? tx<Row[]>`select ${columns}
+      from allrice_d_entry_employee_sessions n ${allowedParticipant}
       and n.native_session_id=any(${nativeIds}::text[])
-      ${mode === 'status' ? tx`and ${delegationA2Open(tx)}` : tx``}
-    ${lock ? tx`order by n.thread_id for share of n,s,i,a,e,w` : tx``}`;
+      order by n.thread_id for share of n,s,i,a,e,w`
+    : tx<Row[]>`select participant.*
+      from allrice_d_entry_employee_sessions root
+      cross join lateral (
+        select ${columns} from (select root.*) n ${allowedParticipant}
+        offset 0
+      ) participant
+      where root.vm_id=${host.vmId} and root.person_id=${host.personId}
+        and root.organization_id=${host.organizationId}
+        and root.native_session_id=any(${nativeIds}::text[])
+        and root.parent_native_session_id is null`);
   return new Map(
     rows.flatMap(({ origin, ...row }) =>
       hasCompatibleDelegationOrigin(origin)

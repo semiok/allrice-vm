@@ -55,6 +55,10 @@ import { Context } from '@deepseek-ai/cordis';
 import { assembleContextFor } from '@deepseek-ai/dsh-agent';
 import type { SessionRequestId } from '@deepseek-ai/dsh-api-session-controller/types';
 import {
+  AttachmentId,
+  type ImageAttachmentRef,
+} from '@deepseek-ai/dsh-attachment';
+import {
   createAssistantMessage,
   createUserMessage,
   HarnessError,
@@ -2843,6 +2847,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         events: [{ seq: 1, type: 'text', text: 'CHILD_SECRET_HISTORY' }],
         hasMore: false,
       };
+      const childAttachment: ImageAttachmentRef = {
+        attachmentId: AttachmentId('att-child-1'),
+        mediaType: 'image/png',
+        bytes: Buffer.byteLength('CHILD_ATTACHMENT'),
+        width: 1,
+        height: 1,
+      };
       const fakeOwner = {
         revoked: stop.signal,
         acquirePrincipal(
@@ -2867,13 +2878,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   return {
                     endpoint: call.endpoint,
                     value: {
-                      attachment: {
-                        attachmentId: 'att-child-1',
-                        mediaType: 'image/png',
-                        bytes: 16,
-                        width: 1,
-                        height: 1,
-                      },
+                      attachment: childAttachment,
                       data: Buffer.from('CHILD_ATTACHMENT').toString('base64'),
                     },
                   };
@@ -3281,7 +3286,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const attRes = await webRpcPost('session/attachment', {
           request: {
             sessionId: directChild.nativeSessionId,
-            attachmentId: 'att-child-1',
+            attachment: childAttachment,
           },
         });
         expect(attRes.status, await attRes.clone().text()).toBe(200);
@@ -3734,6 +3739,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ReturnType<typeof releasedProfile.holdReleasedProfile>
         >);
       const members: Awaited<ReturnType<typeof seedMember>>[] = [];
+      const teamAttachment: ImageAttachmentRef = {
+        attachmentId: AttachmentId('att-team-1'),
+        mediaType: 'image/png',
+        bytes: Buffer.byteLength('TEAM_ATTACHMENT_BYTES'),
+        width: 1,
+        height: 1,
+      };
       let secondFollowGate: ReturnType<typeof deferred<void>> | undefined;
       let followFrameSeq = 0;
       const fakeOwner = {
@@ -3748,13 +3760,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 return {
                   endpoint: call.endpoint,
                   value: {
-                    attachment: {
-                      attachmentId: 'att-team-1',
-                      mediaType: 'image/png',
-                      bytes: 21,
-                      width: 1,
-                      height: 1,
-                    },
+                    attachment: teamAttachment,
                     data: Buffer.from('TEAM_ATTACHMENT_BYTES').toString(
                       'base64',
                     ),
@@ -4323,7 +4329,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           {
             request: {
               sessionId: crossPeer.binding.nativeSessionId,
-              attachmentId: 'att-team-1',
+              attachment: teamAttachment,
             },
           },
           root.threadId,
