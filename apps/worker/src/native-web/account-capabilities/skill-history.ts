@@ -134,7 +134,7 @@ export const scheduleContentFields = ['title', 'prompt'] as const;
 type CatalogTool =
   'list_agents' | 'schedule_list' | 'schedule_update' | 'schedule_edit';
 const catalogArgumentHelp: Record<CatalogTool, string> = {
-  list_agents: 'scope 只能是 children 或 descendants，也可以省略。',
+  list_agents: 'list_agents 不接受参数。请使用空对象。',
   schedule_list:
     'schedule_list 可传入空对象，也可指定 active、limit 或 offset。',
   schedule_update:

@@ -343,6 +343,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       );
       const expectedReply = '合计：' + expectedSum;
       const industrySkill = 'mat-ase-structures';
+      const childSkillRequests = new Map<string, ToolCallId>();
       const childSkillCalls = new Set<string>();
       const children = new Map<string, DEntryEmployeeSessionBinding>();
       const registrationGrants: string[] = [];
@@ -363,6 +364,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       let summary = '';
       const reinstallation = {
         active: false,
+        name: 'retained-fixture-child',
         rootCalls: 0,
         childCalls: 0,
         listId: '',
@@ -976,7 +978,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   expect(schemas).toContain('send_message');
                   chunks = [
                     toolCall('send_message', {
-                      agent_id: root.nativeSessionId,
+                      agent: 'lead',
                       message: '热重装子级中继：4',
                     }),
                   ];
@@ -1007,37 +1009,74 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                           expect.objectContaining({ name: industrySkill }),
                         ]),
                       }),
-                      expect.objectContaining({
-                        kind: 'skill-invocation',
-                        name: industrySkill,
-                      }),
                     ]),
                   );
-                  expect(messages).toContain('AllRice instruction-only Skill');
                   const assignment = assignments.find(({ label }) =>
                     messages.includes(label),
                   );
                   if (!assignment) throw Error('Missing native subagent input');
-                  childSkillCalls.add(call.native.sessionId);
-                  if (childSkillCalls.size === assignments.length)
-                    allChildrenCalling.resolve();
-                  await waitForPromptFact(
-                    allChildrenCalling.promise,
-                    AbortSignal.any([active, AbortSignal.timeout(12_000)]),
+                  const skillCall = childSkillRequests.get(
+                    call.native.sessionId,
                   );
-                  const [slots] = await db<{ count: number }[]>`
+                  if (!skillCall) {
+                    // RC.4 treats the initial task as an Agent relay. Only a
+                    // human message can invoke a skill via a slash gesture.
+                    expect(sources).toContainEqual(
+                      expect.objectContaining({
+                        kind: 'agent-message',
+                        senderSessionId: root.nativeSessionId,
+                      }),
+                    );
+                    expect(sources).not.toContainEqual(
+                      expect.objectContaining({
+                        kind: 'skill-invocation',
+                      }),
+                    );
+                    const callId = ToolCallId(randomUUID());
+                    childSkillRequests.set(call.native.sessionId, callId);
+                    chunks = [
+                      toolCall('skill', { name: industrySkill }, callId),
+                    ];
+                  } else {
+                    expect(input.messages).toContainEqual(
+                      expect.objectContaining({
+                        role: 'tool',
+                        toolCallId: skillCall,
+                        isError: false,
+                        content: expect.arrayContaining([
+                          expect.objectContaining({
+                            type: 'text',
+                            text: expect.stringContaining(
+                              'AllRice instruction-only Skill',
+                            ),
+                          }),
+                        ]),
+                      }),
+                    );
+                    childSkillCalls.add(call.native.sessionId);
+                    if (childSkillCalls.size === assignments.length)
+                      allChildrenCalling.resolve();
+                    await waitForPromptFact(
+                      allChildrenCalling.promise,
+                      AbortSignal.any([active, AbortSignal.timeout(12_000)]),
+                    );
+                    const [slots] = await db<{ count: number }[]>`
                     select count(*)::int count from allrice_model_gateway_slots slot
                     join allrice_model_gateway_attempts a on a.id=slot.attempt_id
                     join allrice_model_gateway_calls c on c.id=a.call_id
                     where c.person_id=${user} and c.binding->'native'->>'parentSessionId'=${root.nativeSessionId}`;
-                  peakChildSlots = Math.max(peakChildSlots, slots?.count ?? 0);
-                  chunks = [
-                    {
-                      type: 'text-delta',
-                      index: 0,
-                      text: '报数结果：' + assignment.number,
-                    },
-                  ];
+                    peakChildSlots = Math.max(
+                      peakChildSlots,
+                      slots?.count ?? 0,
+                    );
+                    chunks = [
+                      {
+                        type: 'text-delta',
+                        index: 0,
+                        text: '报数结果：' + assignment.number,
+                      },
+                    ];
+                  }
                 } catch (cause) {
                   error.reject(cause);
                   throw cause;
@@ -1069,12 +1108,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     const content = JSON.stringify(catalog?.content);
                     if (checkCatalog.invalid) {
                       expect(content).toContain('INVALID_ARGS');
-                      expect(content).toContain(
-                        'scope 只能是 children 或 descendants',
-                      );
+                      expect(content).toContain('list_agents 不接受参数');
                       expect(content).not.toContain(invalidScope);
                     } else {
-                      expect(content).toContain(reinstallation.childId);
+                      expect(content).toContain(reinstallation.name);
                       expect(content.includes(storedLabel), content).toBe(
                         checkCatalog.allowed,
                       );
@@ -1092,7 +1129,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 if (++skillBatch.rootCalls === 1) {
                   chunks = [
                     toolCall('send_message', {
-                      agent_id: reinstallation.childId,
+                      agent: reinstallation.name,
                       message: '请继续核对市场技能。',
                     }),
                   ];
@@ -1148,6 +1185,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     );
                     chunks = [
                       toolCall('subagent', {
+                        name: phase.name,
                         description: storedLabel,
                         prompt:
                           '计算 2+2。先用 send_message 告知主会话，再给出最终结果。',
@@ -1713,7 +1751,7 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         where c.person_id=${user}
           and c.binding->'native'->>'parentSessionId'=${root.nativeSessionId}
         order by a.id`;
-      expect(bills).toHaveLength(assignments.length);
+      expect(bills).toHaveLength(assignments.length * 2);
       for (const { receipt } of bills)
         expect(receipt).toMatchObject({
           dispatchObserved: true,

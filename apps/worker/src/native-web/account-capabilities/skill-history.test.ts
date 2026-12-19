@@ -481,7 +481,7 @@ it('preserves native catalog denials and sanitizes exact argument errors', async
       content: [
         {
           type: 'text',
-          text: '参数无效（INVALID_ARGS）。scope 只能是 children 或 descendants，也可以省略。',
+          text: '参数无效（INVALID_ARGS）。list_agents 不接受参数。请使用空对象。',
         },
       ],
     },

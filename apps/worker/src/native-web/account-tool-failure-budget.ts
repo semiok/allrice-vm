@@ -21,8 +21,7 @@ export const accountTeamReturnToolCorrection =
   '上一步有工具调用在执行前被拒绝。被拒绝的调用没有修改或发布内容，其他工具的成功回执仍然有效。请查看本轮工具列表，只用当前可用的工具读取已授权资料或生成交付稿。若所需能力缺失，请继续汇总可用资料并说明缺项。';
 const noProgressCode = 'ACCOUNT_STEP_NO_PROGRESS';
 const noProgressSteps = 12;
-const listAgentsArguments =
-  /^\s*\{\s*(?:"scope"\s*:\s*"(?:children|descendants)"\s*)?\}\s*$/u;
+const listAgentsArguments = /^\s*\{\s*\}\s*$/u;
 
 type Call = {
   seq: SessionSeq;
@@ -411,7 +410,7 @@ export function installAccountToolFailureBudget(
         step.assistant
       ) {
         // The existing scoped history projection may retain the fixed
-        // list_agents refusal with its argument-free or enum-only call.
+        // list_agents refusal with its argument-free call.
         if (!allowCatalogRefusal || !call.publicCatalogArguments)
           // Persist only the protected occurrence so a later grant cannot
           // make its arguments or result visible.
