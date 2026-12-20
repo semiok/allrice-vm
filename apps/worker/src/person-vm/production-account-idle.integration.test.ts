@@ -15,6 +15,7 @@ import ScheduleService, {
   type ScheduleTask,
 } from '@deepseek-ai/dsh-schedule';
 import { SessionId, SessionSeq } from '@deepseek-ai/dsh-session';
+import SkillRegistry from '@deepseek-ai/dsh-skill';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import SessionStore from '@deepseek-ai/dsh-session-store';
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
@@ -33,6 +34,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import {
   accountBrowserPresenceMs,
   accountBrowserPresencePing,
+  brandMediaConversationSelector,
   brandMediaRelease,
   type DEntryEmployeeSessionBinding,
   dEntryEmployeeAgentPresetId,
@@ -132,6 +134,7 @@ import * as accountSessions from '../native-web/account-host/sessions.js';
 import {
   createAccountGuestBrandMedia,
   createAccountGuestTurnReader,
+  type NativeHumanOrigin,
 } from '../native-web/account-capabilities/guest-control.js';
 import { createGuestTurnContext } from '../native-web/account-capabilities/turn-context.js';
 import { accountBrandMediaDescriptor } from '../native-web/account-brand-media-descriptor.js';
@@ -155,10 +158,10 @@ import {
 import { createProductionAccountModel } from './model-authorization/account-model.js';
 import type { AccountNativeModelGuest } from './model-authorization/contracts.js';
 import type { NativeScheduledMessage } from '../native-web/owner.js';
-// @ts-expect-error The sealed native Guest proof reader is JavaScript.
 import {
   installNativeMemoryTools,
   readScheduledMessage,
+  // @ts-expect-error The sealed native Guest proof reader is JavaScript.
 } from '../../dsh/allrice-native-web-owner.mjs';
 import { createProductionAccountIdle } from './production-account-idle.js';
 import * as upgradeFence from './production-upgrade-fence.js';
@@ -494,17 +497,38 @@ suite('production account idle ownership', () => {
         import.meta.filename,
       );
 
-      async function measure(path: Path, registered: boolean) {
+      async function measure(
+        path: Path,
+        registered: boolean,
+        brandInput?: UserMessage,
+      ) {
         const native = new Context();
         const local = await mkdtemp(join(tmpdir(), 'allrice-u5-c-delta-'));
         const sample: Capture = { model: [], references: [], sql: [], rpc: [] };
-        let notice: UserMessage = payloads.get(path)!;
+        let notice = brandInput ?? payloads.get(path)!;
         const markAccepted = deferred();
         const adapterId = randomBytes(32).toString('hex');
         let opening:
           { attemptId: string; turn: number; cursor: number } | undefined;
         let taskClaim: DEntryTaskClaim | undefined;
         let scheduledProof: NativeScheduledMessage[] | undefined;
+        function brandOrigin(id: string, phase: 'assembly'): AbortSignal | null;
+        function brandOrigin(
+          id: string,
+          phase: 'dispatch',
+        ): ReturnType<NativeHumanOrigin>;
+        function brandOrigin(id: string, phase: 'assembly' | 'dispatch') {
+          if (!brandInput || id !== binding.nativeSessionId || !taskClaim)
+            return null;
+          if (phase === 'assembly') return signal;
+          return {
+            signal,
+            rootSessionId: id,
+            requestId: taskClaim.requestId,
+            messageId: notice.id,
+            cursor: 1,
+          };
+        }
         try {
           await native.plugin(AgentRegistry).await();
           await native
@@ -512,6 +536,7 @@ suite('production account idle ownership', () => {
             .await();
           await native.plugin(SessionStore).await();
           await loadFixtureToolRuntime(native);
+          if (brandInput) await native.plugin(SkillRegistry).await();
           await native.plugin(LlmRuntime).await();
           await native.plugin(AgentLoop, {}).await();
           const turn = createGuestTurnContext({
@@ -541,7 +566,7 @@ suite('production account idle ownership', () => {
               native,
               { ...config, brandMedia: accountBrandMediaDescriptor },
               signal,
-              () => undefined,
+              () => brandOrigin,
               z,
               (context) => {
                 const prep = turn.prepFor(context);
@@ -1021,11 +1046,11 @@ suite('production account idle ownership', () => {
           expect(sample.references).toHaveLength(1);
           expect(sample.rpc.length).toBeGreaterThan(1);
           expect(sample.sql.length).toBeGreaterThan(0);
-          expect(sample.sql).not.toContainEqual(
-            expect.stringMatching(
-              /allrice_(?:employee_module_bindings|brand_media_)/u,
-            ),
+          const brandSql = expect.stringMatching(
+            /allrice_(?:employee_module_bindings|brand_media_)/u,
           );
+          if (brandInput) expect(sample.sql).toContainEqual(brandSql);
+          else expect(sample.sql).not.toContainEqual(brandSql);
           if (path === 'memory') {
             const output = JSON.stringify(sample.model);
             expect(output).toContain(toolDefinitions[1]!.description);
@@ -1124,6 +1149,29 @@ suite('production account idle ownership', () => {
         await enabled(revoked.binding.revision, true);
         expect(await readGrant()).toMatch(/^sha256:[a-f0-9]{64}$/u);
         await compare('enabled', true);
+        const selected = await measure(
+          'memory',
+          true,
+          createUserMessage({
+            source: { kind: 'user' },
+            content: [
+              {
+                type: 'text',
+                text: `${brandMediaConversationSelector}\n请读取当前品牌选题。`,
+              },
+            ],
+          }),
+        );
+        expect(selected.model[0]?.tools?.map(({ name }) => name)).toEqual(
+          expect.arrayContaining([
+            accountBrandMediaDescriptor.readTool.name,
+            'mcp__allrice__memory_read',
+            'mcp__allrice__memory_remember',
+          ]),
+        );
+        expect(selected.references).toEqual([
+          expect.objectContaining({ brandMediaGrant: await readGrant() }),
+        ]);
       } finally {
         await db`delete from allrice_employee_module_bindings where instance_id=${binding.employeeInstanceId}
           and module_id=${brandMediaRelease.moduleId}`;
