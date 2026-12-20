@@ -99,6 +99,10 @@ import {
   type DEntryAccountDocument,
 } from '../src/d-entry/account-workbench-http.js';
 type Emit = typeof publishDEntryAccountOutput;
+type PanelHandler = (
+  request: Request,
+  route: { params: Promise<{ panelEmployeeInstanceId: string }> },
+) => Promise<Response>;
 type RealtimeGateway = {
   matches(request: IncomingMessage): boolean;
   upgrade: (
@@ -193,8 +197,10 @@ async function runBrandHistoryTurn(input: {
   const roots: string[] = [];
   let model: Awaited<ReturnType<typeof openBrandMediaModelFixture>> | undefined;
   const accepted = deferred<void>();
+  const referenceArrived = deferred<void>();
   const errors: unknown[] = [];
   const server = createServer((req, res) => {
+    if (req.url === '/v1/reference') referenceArrived.resolve();
     const serve =
       req.url === '/v1/account-control'
         ? relay.handle(req, res)
@@ -330,6 +336,14 @@ async function runBrandHistoryTurn(input: {
         markAccepted();
         const messageId = await observer.readInsertedMessageId(signal);
         if (!messageId) throw Error('Missing Guest inbox evidence');
+        await Promise.race([
+          referenceArrived.promise,
+          observer.settled.then((outcome) => {
+            throw Error(
+              'Native prompt ended before reference issuance: ' + outcome,
+            );
+          }),
+        ]);
         const proof = await fixture.owner.readNativeAttemptFor(
           context,
           { kind: 'session', sessionId },
@@ -543,12 +557,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             route: { params: Promise<{ id: string }> },
           ): Promise<Response>;
         }>('../../web/app/api/v1/sessions/[id]/route.ts'),
-        vi.importActual<
-          typeof import('../../web/lib/d-entry/employee-brand-media-http.ts')
-        >('../../web/lib/d-entry/employee-brand-media-http.ts'),
-        vi.importActual<
-          typeof import('../../web/lib/d-entry/employee-capability-reads.ts')
-        >('../../web/lib/d-entry/employee-capability-reads.ts'),
+        vi.importActual<{
+          commandEmployeeBrandMedia: PanelHandler;
+          readEmployeeBrandMedia: PanelHandler;
+          readEmployeeBrandMediaContext: PanelHandler;
+          employeeBrandMediaAi: PanelHandler;
+        }>('../../web/lib/d-entry/employee-brand-media-http.ts'),
+        vi.importActual<{
+          readCapabilityBrandMedia: PanelHandler;
+        }>('../../web/lib/d-entry/employee-capability-reads.ts'),
         // Benchmark tooling is loaded with its own TS runtime settings.
         vi.importActual<{
           authoritySinks: readonly AuthoritySink[];
@@ -2939,6 +2956,8 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const raw = TYPERT_REMOTE.methods['session/events'].result
         .create()
         .parse(observedNative.page);
+      if (!observedNative.proof.records)
+        throw Error('Missing seq-level Guest history proof');
       const privateRecords = new Set(
         observedNative.proof.records.map(([seq]) => seq),
       );

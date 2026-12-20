@@ -1653,7 +1653,7 @@ suite('production account idle ownership', () => {
                  thread_id,vm_id,native_session_id,source,request_id,login_session_id,input,state,
                  claim_id,claim_instance_id,claim_epoch,claim_generation,
                  native_attempt_id,native_operation,native_instance_id,native_epoch,native_generation)
-                values (${id},1,1,${host.personId},${host.organizationId},${workspaceId},${employeeInstanceId},
+                values (${id},1000,1000,${host.personId},${host.organizationId},${workspaceId},${employeeInstanceId},
                   ${thread.id},${host.vmId},${root.nativeSessionId},'prompt',${id},${login.id},${tx.json(source)},'dispatching',
                   ${id},${host.instanceId},${host.leaseEpoch},${host.generation},
                   ${id},'dispatch',${host.instanceId},${host.leaseEpoch},${host.generation})`;

@@ -3157,6 +3157,86 @@ suite(
         { title: '冬日新品故事', summary: '面向已有客户' },
       ],
     };
+    it('keeps 3.x ordinary Run prompts, frozen tools and SQL equal across Brand publication states', async () => {
+      const a = await actor();
+      const database = vi.mocked(client.getDatabase);
+      let statements: string[] = [];
+      const recording = client.createDedicatedDatabase({
+        options: {
+          ...f.db.options,
+          debug(_, sql) {
+            statements.push(sql);
+          },
+        },
+      });
+      async function snapshot() {
+        const scope = {
+          organizationId: a.context.organizationId,
+          workspaceId: a.scope.workspaceId,
+          ownerId: a.context.actor.id,
+        };
+        const session = await createChatSession(a.context, {
+          workspaceId: a.scope.workspaceId,
+          employeeInstanceId: a.scope.instanceId,
+          title: '普通会话差分',
+        });
+        statements = [];
+        database.mockReturnValue(recording);
+        try {
+          const sent = await sendChatMessage(
+            a.context,
+            a.scope.workspaceId,
+            session.id,
+            {
+              text: '请总结今日工作。',
+              clientMessageId: randomUUID(),
+            },
+          );
+          const execution = await resolveEmployeeExecution({
+            ...scope,
+            sessionId: session.id,
+            runId: sent.run.id,
+          });
+          const [row] = await f.db<{ prompt_snapshot: unknown }[]>`
+            select prompt_snapshot from allrice_employee_runs
+            where run_id=${sent.run.id}`;
+          if (!row || !execution.executionSnapshot)
+            throw Error('Missing frozen Run evidence');
+          return {
+            prompt: row.prompt_snapshot,
+            tools:
+              execution.executionSnapshot.capabilitySnapshot.bindings.toolNames,
+            skills: execution.nativeSkills,
+            sql: statements.toSorted(),
+          };
+        } finally {
+          database.mockReturnValue(f.db);
+        }
+      }
+      try {
+        const uninstalled = await snapshot();
+        expect(uninstalled.sql.length).toBeGreaterThan(0);
+        expect(uninstalled.sql).not.toContainEqual(
+          expect.stringContaining('allrice_employee_module_bindings'),
+        );
+        const { binding } = await install(a);
+        expect(binding.revision).toBe(1);
+        const enabled = await snapshot();
+        await f.db`update allrice_employee_module_bindings
+          set revoked_at=clock_timestamp(),revision=revision+1
+          where instance_id=${a.scope.instanceId}`;
+        const revoked = await snapshot();
+        expect(enabled).toEqual(uninstalled);
+        expect(revoked).toEqual(uninstalled);
+        console.info('[U5-C] legacy ordinary Run delta', {
+          sqlCount: enabled.sql.length,
+          tools: enabled.tools.length,
+        });
+      } finally {
+        await recording.end();
+      }
+    });
+
     it('removes BrandMedia from ordinary sends and rejects an already admitted Run and tool after the employee grant is withdrawn', async () => {
       const a = await generationActor();
       const b = {
