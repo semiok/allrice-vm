@@ -63,6 +63,12 @@ const candidateDisables = {
   'mcp-manager': '@deepseek-ai/dsh-mcp-manager',
 };
 const webProfiles = ['guest', 'ordinary-employee', 'web-client', 'person-vm'];
+const forbiddenCuaTools = [
+  'CUAClick',
+  'computer_click',
+  'computer_screenshot',
+  'computer_type',
+];
 // Assert the policy independently of both the precheck's list and the YAML.
 const requiredUpgradeIds = [
   'ui-cua',
@@ -783,6 +789,112 @@ it.each(
   },
 );
 
+it.each(['root', 'group'])(
+  'blocks a denied package under a new %s entry even when configuration and capture agree',
+  async (placement) => {
+    const candidate = copy(snapshot);
+    const id = 'workspace-extension';
+    const group = 'workspace-layer';
+    const pkg = candidateDisables['mcp-manager'];
+    const groupPackage = '@deepseek-ai/cordis-plugin-group';
+    const plugin = { id, name: pkg };
+    const grouped = placement === 'group';
+    const path = grouped ? group + '/' + id : id;
+    const insert = grouped
+      ? { id: group, name: groupPackage, group: true, config: [plugin] }
+      : plugin;
+    bindPatch(candidate, stringify([...parse(patch), { insert: [insert] }]));
+    for (const profile of webProfiles) {
+      const { plugins } = candidate.profiles[profile];
+      if (grouped)
+        plugins.push({
+          id: group,
+          path: group,
+          package: groupPackage,
+          state: 'enabled',
+        });
+      plugins.push({ id, path, package: pkg, state: 'enabled' });
+    }
+    const dir = fixture('disabled-package-' + placement);
+    await writeCandidateDirectory(dir, candidate);
+
+    const { 'plugin-profile-diff': report } = await runPrecheck({
+      candidate: dir,
+    });
+    expect(Object.values(report.requiredUpgradeDisables)).toEqual(
+      Array(requiredUpgradeIds.length).fill(true),
+    );
+    expect(report.candidateComposition.guest.plugins[path].state).toBe(
+      'enabled',
+    );
+    expect(report.findings).not.toContainEqual(
+      expect.objectContaining({ code: 'profile-composition-mismatch', id }),
+    );
+    for (const source of ['configured', 'candidate'])
+      expect(report.findings).toContainEqual({
+        code: 'required-upgrade-plugin-active',
+        profile: 'guest',
+        source,
+        id,
+        package: pkg,
+        path,
+      });
+    expect(report.status).toBe('blocked');
+  },
+);
+
+it.each([
+  ['missing', undefined, false],
+  ['wrong', '@deepseek-ai/dsh-unrelated', false],
+  ['native', '@deepseek-ai/dsh-shared-texture', true],
+])(
+  'checks the %s shared-texture package qualifier',
+  async (variant, name, expected) => {
+    const id = 'shared-texture';
+    const report = (
+      await useSnapshot(
+        (candidate) => {
+          const rows = parse(patch);
+          const row = rows.find((entry) => entry.id === id);
+          if (name === undefined) delete row.name;
+          else row.name = name;
+          bindPatch(candidate, stringify(rows));
+        },
+        'texture-qualifier-' + variant + '.json',
+      )
+    )['plugin-profile-diff'];
+    expect(report.requiredUpgradeDisables[id]).toBe(expected);
+    const missing = { code: 'required-upgrade-disable-missing', id };
+    if (expected) expect(report.findings).not.toContainEqual(missing);
+    else expect(report.findings).toContainEqual(missing);
+  },
+);
+
+it('rejects the fenced CUA tools in actual candidate directory and JSON inputs', async () => {
+  const candidate = copy(snapshot);
+  const profile = 'ordinary-employee';
+  candidate.profiles[profile].capabilities.tools.push(
+    ...forbiddenCuaTools.map((name) => ({ name, schemaSha256: sha })),
+  );
+  const dir = fixture('forbidden-cua-tools');
+  await writeCandidateDirectory(dir, candidate);
+  for (const candidatePath of [dir, join(dir, 'precheck-snapshot.json')]) {
+    const { 'plugin-profile-diff': report } = await runPrecheck({
+      candidate: candidatePath,
+    });
+    for (const id of forbiddenCuaTools)
+      expect(report.findings).toContainEqual({
+        code: 'unauthorized-capability',
+        profile,
+        source: 'candidate',
+        kind: 'tools',
+        id,
+        surface: 'computer-use',
+      });
+    expect(report.status).toBe('blocked');
+  }
+});
+
 it('blocks an isolated profile with a final re-enable despite an intact Cordis patch', async () => {
   const id = 'ui-account-notifications';
   const report = (
@@ -1290,6 +1402,9 @@ it('rejects a complete set of Profile files from a failed or unsafe capture', ()
     '@deepseek-ai/dsh-client-remote-connection',
     '@deepseek-ai/dsh-shared-texture',
     '@deepseek-ai/dsh-client-ui-voice-input',
+    '@deepseek-ai/dsh-client-ui-account-notifications',
+    '@deepseek-ai/dsh-upstream-skills',
+    '@deepseek-ai/dsh-skill-office',
   ]) {
     expect(() =>
       verify(completed, receipt, {
@@ -1298,7 +1413,9 @@ it('rejects a complete set of Profile files from a failed or unsafe capture', ()
     ).toThrow('forbidden module in effective client graph');
   }
   for (const capability of [
-    { tools: [{ name: 'CUAClick' }] },
+    ...[...forbiddenCuaTools, 'plugin_manager'].map((name) => ({
+      tools: [{ name }],
+    })),
     { commands: ['/remote-pair'] },
     { shortcuts: ['activateVoiceInput'] },
     { rpc: ['speech/transcribe'] },

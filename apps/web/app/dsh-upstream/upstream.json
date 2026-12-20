@@ -135,6 +135,8 @@
           "version": "0.3.0-rc.4",
           "exports": [
             "Button",
+            "Checkbox",
+            "ZoomControls",
             "CodeBlock",
             "Menu",
             "languageForPath",
@@ -152,6 +154,8 @@
             "IconQuestionOutlineRegular",
             "IconSparkleRegular",
             "IconFolderOpenOutlineRegular",
+            "IconPlusOutlineRegular",
+            "IconEllipsisOutlineRegular",
             "IconDataOutlineRegular",
             "IconRefreshOutlineRegular",
             "Switch",

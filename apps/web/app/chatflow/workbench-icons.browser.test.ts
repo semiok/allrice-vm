@@ -358,6 +358,9 @@ suite('workbench icon scale and supported modules', () => {
             expect([iconBox.width, iconBox.height]).toEqual([20, 20]);
             measured.push(await ink(icon));
           }
+          expect(
+            await buttons[1]!.locator('svg use').getAttribute('href'),
+          ).toBe('#dsw-icon-folder-open-outline-regular');
           const largestPeer = Math.max(
             ...measured.slice(1).flatMap((size) => [size.width, size.height]),
           );
@@ -414,6 +417,37 @@ suite('workbench icon scale and supported modules', () => {
           console.info(
             `${width}px ${theme}: ${JSON.stringify(measured)}; evidence ${directory}`,
           );
+
+          await page.goto(`${origin}/?workbench&compare&theme=${theme}`);
+          const process = page.getByRole('region', {
+            name: '主过程布局对照（测试）',
+          });
+          const disclosure = process.locator('[data-disclosure-row]').first();
+          await disclosure.waitFor();
+          if ((await disclosure.getAttribute('aria-expanded')) === 'true')
+            await disclosure.press('Enter');
+          const think = disclosure.locator(
+            'svg[data-icon="dsw-icon-think-outline-regular"]',
+          );
+          await page.mouse.move(0, 0);
+          await think.waitFor();
+          expect(await think.locator('use').getAttribute('href')).toBe(
+            '#dsw-icon-think-outline-regular',
+          );
+          const painted = await ink(think);
+          expect(Math.min(painted.width, painted.height)).toBeGreaterThan(0);
+          await disclosure.press('Space');
+          expect(await disclosure.getAttribute('aria-expanded')).toBe('true');
+          const step = process.locator('[data-step-id="tool:comparison"]');
+          await step.waitFor();
+          expect(await step.getAttribute('data-status')).toBe('未成功');
+          await disclosure.press('Enter');
+          expect(await disclosure.getAttribute('aria-expanded')).toBe('false');
+          await step.waitFor({ state: 'hidden' });
+          await page.screenshot({
+            path: join(directory, `process-${width}-${theme}.png`),
+            animations: 'disabled',
+          });
         } finally {
           await page.close();
         }
