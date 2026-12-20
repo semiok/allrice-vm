@@ -1,4 +1,5 @@
 import { createLinkedAbortSignal } from '@allrice/person-vm';
+import { createHash } from 'node:crypto';
 import { join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
 import { credentialKey } from '@deepseek-ai/dsh-credentials';
@@ -37,6 +38,14 @@ import type { BusinessTransaction } from './production-dentry-business.js';
 const provider = 'openai-codex';
 const credential = credentialKey('llm-pi-ai', provider);
 const oauthEndpoint = 'https://auth.openai.com/oauth/token';
+
+function replayResponse(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || !('response' in value)) return;
+  const response = value.response;
+  if (!response || typeof response !== 'object' || Array.isArray(response))
+    return;
+  return response as Record<string, unknown>;
+}
 
 export function managedCodexModel(model: string) {
   if (
@@ -395,6 +404,15 @@ export async function createProductionCodexRuntime(
         .prepareCall(config, operation)
         .finally(releasePrepare);
       operation.throwIfAborted();
+      const replayGeneration = createHash('sha256')
+        .update(
+          JSON.stringify([
+            connectionId,
+            selected.selection.slot,
+            selected.selection.revision,
+          ]),
+        )
+        .digest('base64url');
       return {
         ...prepared,
         async *stream(options) {
@@ -407,7 +425,50 @@ export async function createProductionCodexRuntime(
           try {
             await current(active);
             active.throwIfAborted();
-            yield* prepared.stream({ ...options, signal: active });
+            const messages = options.messages.map((message) => {
+              if (
+                message.role !== 'assistant' ||
+                message.source.provider !== provider ||
+                message.source.model !== model
+              )
+                return message;
+              const replay = replayResponse(message.source.replayState);
+              if (!replay || replay.allriceCodexGeneration === replayGeneration)
+                return message;
+              // Older Codex journals do not identify the originating
+              // subscription. Their reasoning requires a proven match.
+              if (
+                replay.allriceCodexGeneration === undefined &&
+                !message.content.some((block) => block.type === 'reasoning')
+              )
+                return message;
+              const source = { ...message.source };
+              delete source.replayState;
+              return { ...message, source };
+            });
+            for await (const chunk of prepared.stream({
+              ...options,
+              messages,
+              signal: active,
+            })) {
+              if (chunk.type === 'finish' && chunk.replayState) {
+                const response = replayResponse(chunk.replayState);
+                if (response) {
+                  yield {
+                    ...chunk,
+                    replayState: {
+                      ...chunk.replayState,
+                      response: {
+                        ...response,
+                        allriceCodexGeneration: replayGeneration,
+                      },
+                    },
+                  };
+                  continue;
+                }
+              }
+              yield chunk;
+            }
           } finally {
             release();
           }

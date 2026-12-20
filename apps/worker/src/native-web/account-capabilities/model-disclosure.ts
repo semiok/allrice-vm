@@ -1364,6 +1364,12 @@ export function installModelDisclosureHistory(
   const object = z.looseObject({});
   const entries = z.array(object);
   const indexes = new WeakMap<Session, ReturnType<typeof historyIndex>>();
+  // Prepared cuts share their immutable event array within one persistence
+  // revision. Cache journal evidence only. Publication still checks current grants.
+  const preparedIndexes = new WeakMap<
+    readonly SessionEvent[],
+    ReturnType<typeof historyIndex>
+  >();
   ctx.on(
     'session/event',
     (session, event) => indexes.get(original(session))?.accept(event),
@@ -1525,6 +1531,7 @@ export function installModelDisclosureHistory(
       signal: AbortSignal,
       cursorState?: DEntryModelFollowCursor,
     ): Promise<DEntryModelDisclosure | undefined> {
+      signal.throwIfAborted();
       const frame = followPart.parse(raw);
       const loaded = ctx.sessions.get(id);
       const index = loaded
@@ -1532,13 +1539,19 @@ export function installModelDisclosureHistory(
         : await (async () => {
             const snapshot = await inspectNativeSession(ctx, id, signal);
             signal.throwIfAborted();
-            return buildIndex(
+            const prepared = snapshot.source === 'prepared';
+            const cached = prepared && preparedIndexes.get(snapshot.events);
+            if (cached) return cached;
+            const index = buildIndex(
               snapshot.events,
               snapshot.inheritedEventCount,
               snapshot.meta.origin,
               id,
             );
+            if (prepared) preparedIndexes.set(snapshot.events, index);
+            return index;
           })();
+      signal.throwIfAborted();
       const proofs: DEntryModelDisclosureProof[] = [];
       const positions = new Map<string, number>();
       function position(

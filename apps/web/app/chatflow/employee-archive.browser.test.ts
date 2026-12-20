@@ -270,6 +270,7 @@ const loginScopeFixture = `
   }
   function Fixture() {
     const [loginSessionId, setLoginSessionId] = useState('${id(90)}');
+    const [sessions, setSessions] = useState(workspace.sessions);
     const [, publishCarrier] = useState(0);
     const [open, setOpen] = useState(true);
     useEffect(() => {
@@ -278,14 +279,17 @@ const loginScopeFixture = `
         account = '${id(93)}';
         publishCarrier((value) => value + 1);
       };
+      const publishDirectory = (event) => setSessions(event.detail);
+      window.addEventListener('test-archive-directory', publishDirectory);
       window.addEventListener('test-new-login', signIn);
       window.addEventListener('test-renew-account', renew);
       return () => {
+        window.removeEventListener('test-archive-directory', publishDirectory);
         window.removeEventListener('test-new-login', signIn);
         window.removeEventListener('test-renew-account', renew);
       };
     }, []);
-    const currentWorkspace = {...workspace, loginSessionId};
+    const currentWorkspace = {...workspace, loginSessionId, sessions};
     if (params.has('confirmation-scope'))
       return <ConfirmationFixture workspace={currentWorkspace} />;
     if (!open) return <button onClick={() => setOpen(true)}>查看归档</button>;
@@ -2034,6 +2038,54 @@ suite('U1 employee archive lifecycle', () => {
       }
     },
   );
+
+  it('ignores running-session heartbeats while refreshing archive metadata and membership', async () => {
+    const f = await fixture({ loginScope: true, sessionArchived: true });
+    const publish = async (rows: object[]) =>
+      f.page.evaluate(async (sessions) => {
+        window.dispatchEvent(
+          new CustomEvent('test-archive-directory', { detail: sessions }),
+        );
+        await new Promise<void>((done) =>
+          requestAnimationFrame(() => requestAnimationFrame(() => done())),
+        );
+      }, rows);
+    try {
+      const dialog = f.page.getByRole('dialog', {
+        name: '已归档',
+        exact: true,
+      });
+      await dialog.getByRole('tab', { name: '对话', exact: true }).click();
+      await dialog.getByText('保留的员工旧对话', { exact: true }).waitFor();
+      const active = { ...session(7), updatedAt: now, archivedAt: null };
+      const archived = { ...session(17), archivedAt: now };
+      const other = { ...active, id: id(167) };
+      await publish([archived, active, other]);
+      await expect.poll(() => f.state.sessionReads.length).toBe(2);
+      await publish([
+        archived,
+        other,
+        {
+          ...active,
+          updatedAt: '2026-11-06T00:00:00Z',
+          running: true,
+          activeRunIds: [id(166)],
+          pendingInteraction: 'question',
+        },
+      ]);
+      expect(f.state.sessionReads).toHaveLength(2);
+      await publish([
+        { ...archived, title: '已改名的归档', pinnedAt: now },
+        active,
+        other,
+      ]);
+      await expect.poll(() => f.state.sessionReads.length).toBe(3);
+      await publish([archived, { ...active, archivedAt: now }, other]);
+      await expect.poll(() => f.state.sessionReads.length).toBe(4);
+    } finally {
+      await f.close();
+    }
+  });
 
   it('does not reuse rows or pending reads when the viewer signs in again in the same workspace', async () => {
     const f = await fixture({ loginScope: true, sessionArchived: true });

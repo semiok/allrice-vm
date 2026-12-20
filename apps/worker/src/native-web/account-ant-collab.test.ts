@@ -43,6 +43,7 @@ import {
   type SessionSeq,
 } from '@deepseek-ai/dsh-session';
 import * as jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
+import SessionQuery from '@deepseek-ai/dsh-session-query';
 import { joinContextSections } from '@deepseek-ai/dsh-system-prompt';
 import { SubagentRunId } from '@deepseek-ai/dsh-subagent';
 import {
@@ -255,6 +256,84 @@ async function loadAccountTeamLoop(ctx: Context, path: string) {
   await ctx.plugin(LlmRuntime).await();
   await ctx.plugin(AgentLoop, {}).await();
 }
+
+it('reuses a prepared native disclosure index until the JSONL revision changes', async () => {
+  const path = await mkdtemp(join(tmpdir(), 'allrice-prepared-disclosure-'));
+  const ctx = new Context();
+  const id = SessionId(randomUUID());
+  const active = new AbortController().signal;
+  try {
+    await loadAccountTeamLoop(ctx, path);
+    await ctx.plugin(SessionQuery, []).await();
+    const readRecord = vi.fn(pluginRecordOf) as typeof pluginRecordOf;
+    const disclosure = installModelDisclosureHistory(ctx, z, {
+      appendPluginRecord,
+      pluginRecordOf: readRecord,
+    });
+    const proofs = [randomUUID(), randomUUID()];
+    const teamGrantEpoch = randomUUID();
+    const source = { provider: 'deepseek', model: 'fixture' };
+    async function appendReply(turn: number) {
+      const data =
+        turn === 1
+          ? await ctx.sessionData.create(id)
+          : await ctx.sessionData.open(id, { mode: 'write' });
+      const session = ctx.sessions.prepare(data, {
+        mode: turn === 1 ? 'create' : 'restore',
+      });
+      await data.flush();
+      const leave = ctx.sessions.enter(session);
+      try {
+        ctx.sessions.announce(session);
+        session.append('turn/start', { turn });
+        const start = session.append('step/start', { turn, step: 1 });
+        disclosure.record(
+          id,
+          { teamGrantEpoch, teamHistorySubjects: [proofs[turn - 1]] },
+          'assistant',
+          { id: randomUUID(), cursor: start.seq },
+        );
+        const reply = session.append(
+          'assistant/message',
+          {
+            turn,
+            step: 1,
+            message: createAssistantMessage({
+              source,
+              content: [{ type: 'text', text: 'authorized reply ' + turn }],
+            }),
+            stream: [],
+          },
+          { surfaceOp: 'append' },
+        );
+        session.append('step/end', { turn, step: 1 });
+        session.append('turn/end', { turn, reason: { kind: 'completed' } });
+        expect(await ctx.sessions.flush(session)).toBe(true);
+        return reply.seq;
+      } finally {
+        leave();
+        await data.close();
+      }
+    }
+    const first = await appendReply(1);
+    expect(ctx.sessions.get(id)).toBeUndefined();
+    const read = (seq: number) =>
+      disclosure.read(id, { records: [{ event: { seq } }] }, active);
+    const original = await read(first);
+    expect(JSON.stringify(original)).toContain(proofs[0]);
+    expect(readRecord).toHaveBeenCalled();
+    const calls = vi.mocked(readRecord).mock.calls.length;
+    expect(await read(first)).toEqual(original);
+    expect(readRecord).toHaveBeenCalledTimes(calls);
+    const second = await appendReply(2);
+    expect(JSON.stringify(await read(second))).toContain(proofs[1]);
+    expect(await read(first)).toEqual(original);
+    expect(vi.mocked(readRecord).mock.calls.length).toBeGreaterThan(calls);
+  } finally {
+    await ctx.fiber.dispose();
+    await rm(path, { recursive: true, force: true });
+  }
+});
 
 it.each([
   { fault: 'repeated rollback', successAt: 0, unknown: false, steps: 12 },

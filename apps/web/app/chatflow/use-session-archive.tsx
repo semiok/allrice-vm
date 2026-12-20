@@ -202,12 +202,33 @@ export function useSessionArchive({
     acceptSessionChangeReply,
   };
   const refreshKey = canRead
-    ? workspace?.sessions
-        .map(
-          (s) =>
-            `${s.id}/${s.archivedAt}/${s.pinnedAt}/${s.updatedAt}/${s.running}/${s.activeRunIds?.join()}/${s.pendingInteraction}`,
+    ? filter === 'only'
+      ? JSON.stringify(
+          workspace?.sessions
+            .map(
+              (row) =>
+                [
+                  row.id,
+                  [
+                    sessionEmployeeKey(row),
+                    row.employeeVersionId,
+                    row.ownerId,
+                    row.visibility,
+                    row.archivedAt,
+                    row.title,
+                    row.pinnedAt,
+                    row.archivedAt ? row.updatedAt : undefined,
+                  ],
+                ] as const,
+            )
+            .sort(([left], [right]) => left.localeCompare(right)),
         )
-        .join(',')
+      : workspace?.sessions
+          .map(
+            (s) =>
+              `${s.id}/${s.archivedAt}/${s.pinnedAt}/${s.updatedAt}/${s.running}/${s.activeRunIds?.join()}/${s.pendingInteraction}`,
+          )
+          .join(',')
     : undefined;
 
   const cancelReads = useCallback(() => {

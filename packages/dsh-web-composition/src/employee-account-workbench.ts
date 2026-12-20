@@ -1679,20 +1679,28 @@ export function bindEmployeeAccountWorkbench(
           port.onSelectionRetained?.(target, address, previousAuthority);
       }
 
-      function occupiedInput(
-        input: ReturnType<
-          ReturnType<
-            Context['conversation']['input']['for']
-          >['state']['getSnapshot']
-        >,
-      ) {
+      type InputState = ReturnType<
+        ReturnType<
+          Context['conversation']['input']['for']
+        >['state']['getSnapshot']
+      >;
+      function submittingInput(input?: InputState) {
+        const phase = input?.phase;
+        return (
+          phase === 'sending' ||
+          phase === 'submitting' ||
+          phase === 'adjudicating'
+        );
+      }
+
+      function occupiedInput(input?: InputState) {
         return Boolean(
-          input.draft ||
-          input.attachmentIds.length ||
-          input.occurrences.length ||
-          input.queue.length ||
-          input.phase === 'submitting' ||
-          input.phase === 'adjudicating',
+          input &&
+          (submittingInput(input) ||
+            input.draft ||
+            input.attachmentIds.length ||
+            input.occurrences.length ||
+            input.queue.length),
         );
       }
 
@@ -2093,26 +2101,18 @@ export function bindEmployeeAccountWorkbench(
               session?.awaitingFirstTurn ||
               session?.openState === 'error' ||
               (session?.openState === 'open' && !session.blank) ||
-              input?.phase === 'submitting' ||
-              input?.phase === 'adjudicating' ||
+              submittingInput(input) ||
               options.blank?.phase === 'sending' ||
               options.blank?.phase === 'accepted' ||
               options.blank?.phase === 'retired'
             )
               historicalThreadId = root.target.threadId;
-            const occupied = (value: typeof input) =>
-              Boolean(
-                value?.draft ||
-                value?.attachmentIds.length ||
-                value?.occurrences.length ||
-                value?.queue.length,
-              );
             const reusable =
               !historicalThreadId &&
               session?.openState === 'open' &&
               session.blank &&
               port.isHostSelectionCurrent?.(root.target) !== false &&
-              !occupied(input);
+              !occupiedInput(input);
             if (
               port.blankCreationIntent &&
               !options.blank &&
@@ -2134,7 +2134,7 @@ export function bindEmployeeAccountWorkbench(
                 if (
                   reusable &&
                   native.sessions.binding(id)?.session.getSnapshot().blank &&
-                  occupied(readInput())
+                  occupiedInput(readInput())
                 )
                   return latest;
                 return (

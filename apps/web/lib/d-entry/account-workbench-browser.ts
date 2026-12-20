@@ -861,6 +861,7 @@ function directoryMateriallyChanged(
 type HistoryFollow = {
   readonly streamId: string;
   readonly authGen: number;
+  readonly reads: Set<AbortController>;
   readonly root: AccountWorkbenchRoot;
   readonly cut: number;
   terminalTurn: number | undefined;
@@ -3159,6 +3160,8 @@ export function createAccountWorkbenchBrowser(
     )
       invalidateDelegationReads();
     delegationWritable = writable;
+    for (const [id, follow] of navigationPeer.history)
+      if (follow.root.signal.aborted) dropHistoryFollow(navigationPeer, id);
     historyCache.removeWhere((scope) => {
       const root = knownRoot(scope);
       return (
@@ -3489,6 +3492,7 @@ export function createAccountWorkbenchBrowser(
     const follow = peer.history.get(id);
     if (streamId !== undefined && follow?.streamId !== streamId) return;
     peer.history.delete(id);
+    for (const read of follow?.reads ?? []) read.abort();
     historyCache.removeWhere(({ nativeSessionId }) => nativeSessionId === id);
   }
 
@@ -3498,10 +3502,18 @@ export function createAccountWorkbenchBrowser(
   ) {
     caller?.throwIfAborted();
     const peer = navigationPeer;
-    const root = hostRoot;
     const native = parseAccountHistoryEnvelope(fields.envelope);
     const id = native && historySessionId(native);
-    const follow = id ? peer.history.get(id) : undefined;
+    if (!native || !id) return request('rpc', fields, caller);
+    const follow = peer.history.get(id);
+    const root =
+      follow?.root ??
+      (id === hostRoot?.target.nativeSessionId
+        ? hostRoot
+        : directory
+            .getDirectory()
+            ?.roots.find(({ target }) => target.nativeSessionId === id));
+    if (!root) return request('rpc', fields, caller);
     const parsedPage =
       native?.method === 'session/events'
         ? accountHistoryPageRequest.safeParse(native.payload.args.request)
@@ -3511,25 +3523,25 @@ export function createAccountWorkbenchBrowser(
       root &&
       follow &&
       page &&
-      id === root.target.nativeSessionId &&
+      root === hostRoot &&
       page.throughSeq === follow.cut &&
       page.beforeSeq <= follow.cut &&
       historyScope(root, peer, follow.authGen);
-    if (!native || !id || !follow || !root)
-      return request('rpc', fields, caller);
-
+    const inFlight = follow && new AbortController();
     const active = AbortSignal.any([
       signal,
       businessReads.signal,
       root.signal,
       peer.controller.signal,
+      ...(inFlight ? [inFlight.signal] : []),
       ...(caller ? [caller] : []),
     ]);
     const epoch = historyEpoch;
-    const terminal = follow.terminalTurn;
+    const terminal = follow?.terminalTurn;
     const currentFollow = () =>
       peer === navigationPeer && peer.history.get(id) === follow;
     const admitted = () =>
+      follow !== undefined &&
       !active.aborted &&
       !openingThread &&
       !inFlightMutatingWrites &&
@@ -3556,15 +3568,24 @@ export function createAccountWorkbenchBrowser(
           },
         );
     }
-    const reply = await request('rpc', fields, caller);
-    const proof = currentFollow()
-      ? await inspectAccountHistoryReply(
+    if (follow && inFlight) follow.reads.add(inFlight);
+    let reply: Response;
+    let proof: Awaited<ReturnType<typeof inspectAccountHistoryReply>>;
+    try {
+      reply = await request('rpc', fields, active);
+      if (follow && currentFollow())
+        proof = await inspectAccountHistoryReply(
           reply,
           native.rpcId,
           active,
           scope && admitted() ? page : undefined,
-        )
-      : undefined;
+        );
+      active.throwIfAborted();
+    } finally {
+      // A denial ends other requests under this follow while remaining
+      // readable by its own caller.
+      if (follow && inFlight) follow.reads.delete(inFlight);
+    }
     if (proof?.kind === 'denied' && currentFollow())
       dropHistoryFollow(peer, id);
     if (proof?.kind === 'page' && scope && pageKey && admitted())
@@ -5358,6 +5379,7 @@ export function createAccountWorkbenchBrowser(
                         peer.history.set(follow.sessionId, {
                           streamId: frame.streamId,
                           authGen: ++historyFollowGen,
+                          reads: new Set(),
                           root: follow.root,
                           cut: opened.data.cursor,
                           terminalTurn,

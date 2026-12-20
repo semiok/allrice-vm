@@ -5662,8 +5662,13 @@ it('consumes reclaim notices on the reserved native-compatible mux stream', () =
   }
 });
 
-it.each(['http', 'native-page', 'native-attachment'] as const)(
-  'reuses an authorized completed native page and drops it on a %s denial',
+it.each([
+  'http',
+  'native-page',
+  'native-attachment',
+  'same-id-version',
+] as const)(
+  'scopes cached and in-flight native pages across %s invalidation',
   async (denial) => {
     const account = fixture(true, true, false);
     const socket = account.mux();
@@ -5678,12 +5683,8 @@ it.each(['http', 'native-page', 'native-attachment'] as const)(
         })),
       },
     };
-    account.publishMux(
-      socket,
-      account.connectionId,
-      snapshot,
-      crypto.randomUUID(),
-    );
+    const generation = crypto.randomUUID();
+    account.publishMux(socket, account.connectionId, snapshot, generation);
     const address = {
       kind: 'session',
       sessionId: account.first.nativeSessionId,
@@ -5723,12 +5724,23 @@ it.each(['http', 'native-page', 'native-attachment'] as const)(
       ],
     };
     const upstream = fetch;
+    let releaseSlowPage!: () => void;
+    const slowPage = new Promise<void>((resolve) => {
+      releaseSlowPage = resolve;
+    });
+    let onSlowStarted!: (signal: RequestInit['signal']) => void;
+    const slowStarted = new Promise<RequestInit['signal']>((resolve) => {
+      onSlowStarted = resolve;
+    });
     const nativeRead = vi.fn(
-      (body: {
-        method: string;
-        rpcId: string;
-        payload: { args: { request: { beforeSeq: number } } };
-      }) => {
+      async (
+        body: {
+          method: string;
+          rpcId: string;
+          payload: { args: { request: { beforeSeq: number } } };
+        },
+        signal: RequestInit['signal'],
+      ) => {
         if (
           body.payload.args.request.beforeSeq === 4 ||
           body.method === 'session/attachment'
@@ -5744,6 +5756,10 @@ it.each(['http', 'native-page', 'native-attachment'] as const)(
                 },
               });
         }
+        if (body.rpcId === 'slow') {
+          onSlowStarted(signal);
+          await slowPage;
+        }
         return Response.json({
           type: 'server-response',
           rpcId: body.rpcId,
@@ -5756,7 +5772,7 @@ it.each(['http', 'native-page', 'native-attachment'] as const)(
       return path.endsWith('/rpc') &&
         (body.endpoint === 'session/events' ||
           body.endpoint === 'session/attachment')
-        ? Promise.resolve(nativeRead(JSON.parse(body.envelope)))
+        ? nativeRead(JSON.parse(body.envelope), init.signal)
         : upstream(path, init);
     });
     const deliver = (item: unknown) =>
@@ -5813,26 +5829,67 @@ it.each(['http', 'native-page', 'native-attachment'] as const)(
         });
         expect(nativeRead).toHaveBeenCalledTimes(calls);
       });
-      const denied =
-        denial === 'native-attachment'
-          ? await account.transport.fetch('api/session/attachment', {
-              method: 'POST',
-              body: rpcEnvelope('session/attachment', 'denied', {
-                request: {
-                  sessionId: address.sessionId,
-                  attachmentId: 'revoked',
-                },
-              }),
-            })
-          : await page('denied', 4);
-      if (denial === 'http') expect(denied.status).toBe(403);
-      else expect((await denied.json()).result).toMatchObject({ ok: false });
-      const prior = nativeRead.mock.calls.length;
-      expect((await (await page('after-denial')).json()).result.value).toEqual(
+      const calls = nativeRead.mock.calls.length;
+      expect((await (await page('earlier', 3)).json()).result.value).toEqual(
         value,
       );
-      expect(nativeRead).toHaveBeenCalledTimes(prior + 1);
+      expect(nativeRead).toHaveBeenCalledTimes(calls + 1);
+
+      const pending = expect(page('slow', 6)).rejects.toMatchObject({
+        name: 'AbortError',
+      });
+      const slowSignal = await slowStarted;
+      if (denial === 'same-id-version') {
+        account.publishMux(
+          socket,
+          account.connectionId,
+          {
+            ...snapshot,
+            revision: snapshot.revision + 1,
+            workspace: {
+              ...snapshot.workspace,
+              sessions: snapshot.workspace.sessions.map((row) =>
+                row.id === account.first.threadId
+                  ? { ...row, employeeVersionId: crypto.randomUUID() }
+                  : row,
+              ),
+            },
+          },
+          generation,
+        );
+      } else {
+        const denied =
+          denial === 'native-attachment'
+            ? await account.transport.fetch('api/session/attachment', {
+                method: 'POST',
+                body: rpcEnvelope('session/attachment', 'denied', {
+                  request: {
+                    sessionId: address.sessionId,
+                    attachmentId: 'revoked',
+                  },
+                }),
+              })
+            : await page('denied', 4);
+        if (denial === 'http') expect(denied.status).toBe(403);
+        else expect((await denied.json()).result).toMatchObject({ ok: false });
+      }
+      expect(slowSignal?.aborted).toBe(true);
+      releaseSlowPage();
+      await pending;
+      const prior = nativeRead.mock.calls.length;
+      if (denial === 'same-id-version') {
+        await expect(page('withdrawn-root')).rejects.toMatchObject({
+          name: 'AbortError',
+        });
+        expect(nativeRead).toHaveBeenCalledTimes(prior);
+      } else {
+        expect(
+          (await (await page('after-denial')).json()).result.value,
+        ).toEqual(value);
+        expect(nativeRead).toHaveBeenCalledTimes(prior + 1);
+      }
     } finally {
+      releaseSlowPage();
       account.cancel();
     }
   },

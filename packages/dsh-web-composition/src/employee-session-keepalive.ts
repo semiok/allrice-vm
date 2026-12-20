@@ -136,6 +136,7 @@ export function bindEmployeeSessionKeepalive(
     if (
       !employeeVersion ||
       !session ||
+      session.archivedAt !== null ||
       isMissingFromCatalog(id) ||
       isArchived(id)
     )
@@ -281,7 +282,10 @@ export function bindEmployeeSessionKeepalive(
       port.holdDirectoryRoot?.(previous, signal);
       let reference: SessionReference;
       try {
-        reference = sessions.retain(id, { source: 'allriceAccountBackground' });
+        reference = sessions.retain(id, {
+          source: 'allriceAccountBackground',
+          connection: true,
+        });
       } catch (error) {
         stop.abort();
         throw error;
@@ -292,7 +296,10 @@ export function bindEmployeeSessionKeepalive(
         const reason = releaseReason(lease);
         if (reason) lease.release(reason);
         else if (next.running) lease.idleSince = undefined;
-        else lease.idleSince ??= ++order;
+        else if (lease.idleSince === undefined) {
+          lease.idleSince = ++order;
+          evictToBudget();
+        }
       };
       const abort = () =>
         lease.release(releaseReason(lease) ?? 'authority-revoked');

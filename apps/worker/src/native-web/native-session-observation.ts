@@ -18,6 +18,7 @@ export async function inspectNativeSession(
       'The native Session observation belongs to a different Session',
     );
   return {
+    source: cut.source,
     meta: cut.header,
     events: cut.events,
     inheritedEventCount: cut.inheritedEventCount,

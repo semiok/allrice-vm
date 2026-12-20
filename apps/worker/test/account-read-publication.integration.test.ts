@@ -2412,7 +2412,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     });
 
-    it('quantifies real reverse read-sessions and ancestor-chain O(1) SQL across 0/1/8/50 entries with real Guest->Host loopback, before/after comparison, and mixed isolation', async () => {
+    it('quantifies real reverse read-sessions and ancestor-chain O(1) SQL across 0/1/8/13/50 entries with real Guest->Host loopback, before/after comparison, and mixed isolation', async () => {
       const f = await setup();
       const { db, host, root } = f;
       const { organizationId, personId } = host;
@@ -2797,7 +2797,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         let firstBatchOriginSql: number | undefined;
         let firstStatusBatchSql: number | undefined;
 
-        for (const n of [0, 1, 8, 50]) {
+        for (const n of [0, 1, 8, 13, 50]) {
           // 1. Reverse read-sessions O(1) SQL (single short-read tx!), 0 locks, fixed upper bound <= 6!
           statements.length = 0;
           const tRev = performance.now();
