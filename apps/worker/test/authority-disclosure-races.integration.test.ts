@@ -23,6 +23,7 @@ import {
   accountPortalDeadlineHeader,
   brandMediaRelease,
   brandMediaConversationSelector,
+  BrandMediaAiTicketSchema,
   encodeEmployeeFileMention,
   DEntryAccountWorkbenchRootSchema,
   DEntryModelDisclosureSchema,
@@ -93,6 +94,7 @@ import { accountBrandMediaDescriptor } from '../src/native-web/account-brand-med
 import { withAccountPromptScope } from '../src/native-web/account-prompt-scope.js';
 import { setupNativeWebFixture } from '../src/native-web/owner.native.fixture.js';
 import { publishBrandMediaReference } from './account-brand-media-reference.fixture.js';
+import { enqueueBrandMediaFixture } from './account-brand-media-ai.fixture.js';
 import { openBrandMediaControlFixture } from './account-brand-media-control.fixture.js';
 import { openBrandMediaModelFixture } from './account-brand-media-model.fixture.js';
 import { AccountWorkbenchCarrierLoginDenied } from '../src/native-web/account-authority-cache.js';
@@ -1127,16 +1129,22 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                                 panelEmployeeInstanceId: employee.id,
                               }),
                             }) ?? probeAccountWorkbench(input))
-                          : url.pathname.endsWith('/brand-media/workspace')
-                            ? commandEmployeeBrandMedia(input, {
+                          : url.pathname === panel + '/workspace/ai'
+                            ? employeeBrandMediaAi(input, {
                                 params: Promise.resolve({
                                   panelEmployeeInstanceId: employee.id,
                                 }),
                               })
-                            : controlAccountWorkbench(
-                                input,
-                                url.pathname.split('/').at(-1)!,
-                              ),
+                            : url.pathname.endsWith('/brand-media/workspace')
+                              ? commandEmployeeBrandMedia(input, {
+                                  params: Promise.resolve({
+                                    panelEmployeeInstanceId: employee.id,
+                                  }),
+                                })
+                              : controlAccountWorkbench(
+                                  input,
+                                  url.pathname.split('/').at(-1)!,
+                                ),
                   ),
               );
               response.statusCode = result.status;
@@ -3238,6 +3246,75 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         if (index + 1 < readerCases.length)
           revision = (await setBrand(revision, true)).binding.revision;
       }
+
+      revision = (await setBrand(revision, true)).binding.revision;
+      const aiStore = createDEntryAccountHostStore(db, undefined, {
+        requireCutover: true,
+      });
+      const aiQueue = createDEntryTaskQueue(db, aiStore, {
+        requireCutover: true,
+      });
+      const direction = '待发送的品牌 AI 任务方向';
+      const ai = await enqueueBrandMediaFixture({
+        context: historyContext,
+        ticket: BrandMediaAiTicketSchema.parse({
+          identity: { ...identity, threadId: thread.id },
+          bindingRevision: revision,
+          input: { operation: 'topics', requestId: randomUUID(), direction },
+        }),
+        host,
+        store: aiStore,
+        nativeWorkspaceId: root.nativeWorkspaceId,
+        queue: aiQueue,
+        signal: stop.signal,
+      });
+      const aiUrl = new URL(panel + '/workspace/ai', origin);
+      aiUrl.searchParams.set('threadId', thread.id);
+      aiUrl.searchParams.set('workspaceId', workspaceId);
+      const aiHeaders = {
+        origin,
+        cookie: 'allrice_session=' + historyLogin.token,
+        'x-allrice-expected-session-id': historyLogin.id,
+        'x-allrice-expected-viewer-id': personId,
+        'x-allrice-organization-id': organizationId,
+        'x-allrice-workspace-id': workspaceId,
+        'x-allrice-module-binding-revision': String(revision),
+        'x-allrice-employee-revision': String(identity.employeeRevision),
+        'x-allrice-employee-version-id': identity.employeeVersionId,
+      };
+      trial = queueTrial('http-body', historyLogin, false);
+      const pendingAi = await fetch(aiUrl, { headers: aiHeaders });
+      expect(pendingAi.status).toBe(200);
+      expect(await pendingAi.json()).toContainEqual(
+        expect.objectContaining({
+          id: ai.task.id,
+          state: 'queued',
+          input: expect.objectContaining({ direction }),
+        }),
+      );
+      const heldAi = (trial = queueTrial('http-body', historyLogin, true));
+      const cancellingAi = fetch(aiUrl, {
+        method: 'POST',
+        headers: { ...aiHeaders, 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'cancel', id: ai.task.id }),
+      });
+      try {
+        await Promise.race([
+          heldAi.atGate!.promise,
+          cancellingAi.then(({ status }) => {
+            throw Error('Brand AI cancellation ended before Web: ' + status);
+          }),
+        ]);
+        expect(
+          await db`select state from allrice_d_entry_task_queue where id=${ai.task.id}`,
+        ).toEqual([{ state: 'cancelled' }]);
+        await setBrand(revision, false);
+      } finally {
+        heldAi.resume!.resolve();
+      }
+      const deniedAi = await cancellingAi;
+      expect(deniedAi.status).toBe(403);
+      expect((await deniedAi.arrayBuffer()).byteLength).toBe(0);
 
       const result = verifyAuthorityAcceptance(samples);
       expect(result).toHaveLength(10);

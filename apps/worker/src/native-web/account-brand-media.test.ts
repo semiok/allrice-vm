@@ -313,16 +313,21 @@ it.for([
     const ctx = new Context();
     const lifetime = new AbortController();
     await loadFixtureSessionServices(ctx);
+    const parent =
+      turnKind === 'subagent'
+        ? await createFixtureSession(ctx, SessionId('native-parent'))
+        : undefined;
     const session = await createFixtureSession(
       ctx,
       SessionId('memory-replay'),
       {
-        ...(turnKind === 'subagent' && {
-          meta: { parentSession: SessionId('parent'), origin: 'subagent' },
+        ...(parent && {
+          meta: { parentSession: parent.id, origin: 'subagent' },
         }),
       },
     );
     provideFixtureSessionQuery(ctx);
+    if (parent) expect(session.header.parentSession).toBe(parent.id);
     const agent = { id: session.id, session } as Agent;
     const grant = vi.fn(async () => null);
     const read = vi.fn();
