@@ -1520,6 +1520,8 @@ describe('Microsandbox public CLI protocol through real child processes (no actu
         `allrice-${binding.vmId}-web`,
       ]);
     },
+    // A failed restore adds a second real CLI sequence before the cold start.
+    15_000,
   );
   it.each([false, true])(
     'preserves an absent retained compute and its manifest after conversion=%s',
